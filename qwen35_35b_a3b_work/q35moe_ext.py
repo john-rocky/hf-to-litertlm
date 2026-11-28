@@ -204,7 +204,7 @@ class Qwen35MoeExperts(nn.Module):
   """Routed experts. fp32 mode: parameters `w_gate` / `w_ff1` [I, E, 1, D] and `w_lin` [D, E, 1, I], already in the
   op's layout. They are filled by `Qwen35MoeExtension.resolve_checkpoint_tensor` from the checkpoint's
   `mlp.experts.gate_up_proj` [E, 2I, D] / `down_proj` [E, D, I] (slice + permute in torch at load time): any torch op
-  on the expert weights inside forward becomes a constant fold in the converter (F0 2026-11-09 19:37: TFL::SliceOp::fold
+  on the expert weights inside forward becomes a constant fold in the converter (TFL::SliceOp::fold
   on the 268M-element halves of gate_up_proj ran on one core for 7+ min while the footprint grew past 43 GB)."""
 
   def __init__(self, config, layer_idx):
