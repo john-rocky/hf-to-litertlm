@@ -1,4 +1,4 @@
-"""Round 8 acceptance 5: Mac wall time of a request with pictures on the host's path (host/d1_litert.py D1Host,
+"""Mac wall time of a request with pictures on the host's path (host/d1_litert.py D1Host,
 item 9), per part, through the CompiledModel API.
 
     $EXPORT \
@@ -9,7 +9,7 @@ item 9), per part, through the CompiledModel API.
     $EXPORT scripts/d1_image_timing.py --merge cache/real/image/timing_gpu_f32.json \
         cache/real/image/timing_cpu.json --out results/timing_mac_image.json
 
-Run it only inside the measurement window (quiet_hold.py; label with `timing`). Sets = requests of
+Run it only while no other heavy work runs (inside a wrapper that holds the GPU lock file named by D1_GPU_LOCK). Sets = requests of
 results/real_vision_e2e_ref.json: one_picture = one_tile (card_cats_001/cats + the card's COCO photo: 1 tile, 271
 tokens, the L512 row graph) = the card's picture column; split_picture = split_thumbnail (tv4x_qnli_07 + the synthetic
 s1280x853: 2 x 3 tiles + thumbnail = 7 tower calls and 7 projector calls, 1,856 tokens, L2048). Files = the shipping
@@ -25,7 +25,7 @@ A round answers the request the way D1Host.decide does (the same functions, in i
   readout     host CPU: the read-out and the answer
   total       the round's wall time
 --warmup rounds (5) then --reps timed rounds (20): median / min / max per part. load1 before and after each set; top,
-swap and the window lock line before and after the run; each graph's compile seconds and is_fully_accelerated; the
+swap and the GPU lock file's line before and after the run; each graph's compile seconds and is_fully_accelerated; the
 first round's probabilities must be finite and equal, bit for bit, to D1Host.decide's on the same request.
 Outputs (never overwritten): --out json; --merge writes one table (set x accelerator x part) and the card columns.
 """

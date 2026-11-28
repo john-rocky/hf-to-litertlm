@@ -1,4 +1,4 @@
-"""Round 2 acceptance 4-6: one exported row graph on the Mac through the CompiledModel API against the torch rows.
+"""One exported row graph on the Mac through the CompiledModel API against the torch rows.
 
     $EXPORT scripts/d1_check.py --tflite exports/tiny_rowprefill_L64_fp32.tflite --accel cpu
     $EXPORT scripts/d1_check.py \
@@ -20,7 +20,7 @@ Outputs (never overwritten): results/{stem}_{accel}_check.json, cache/{tag}/lite
 hidden of every row). accel = cpu | gpu_f32 | gpu_default. Times are informational (the Mac is shared).
 --reference <results/reference_<tag>.json of d1_reference.py> --table <readout_table.safetensors>
 [--reference-hidden <results/reference_<tag>_hidden.npz>] [--near-tie-from <results/reference_summary.json>]
-[--stop-on-bar] (round 6b, the real weights): after the check rows, every question of the reference whose row fits
+[--stop-on-bar] (the real weights): after the check rows, every question of the reference whose row fits
 the graph (ids from the reference, asserted equal to fixtures/rows.json; right-padded with the contract's pad id) and
 every red arm of its `red_arms` (fixtures/red_arms.json) run through this file in the same compiled model; the
 answer-slot hidden is read out with the host's own code (host/d1_litert.py `readout`: float32 logits of the table's
@@ -35,7 +35,7 @@ bar set before the runs). With --compare, the answer-slot hidden and probabiliti
 (its npz keeps `hsel/<id>/<qid>`). The npz gains `hsel/<id>/<qid>` per row. --stop-on-bar: exit 1 when
 bar_near_tie_apart is false or a red arm does not move (the stop conditions for the float32 file on the CPU
 and for v2 on Metal float32); without it a bar outside is recorded and the run still exits 0.
-Round 6c:
+Row sets, the embedding table and the per-question rows file:
 --ref-subset smallest-head [--ref-head 20]: the questions whose smallest bucket (host BUCKETS 256..4096) is this L,
 plus the first --ref-head questions of the reference (any length that fits), plus the red arms (the CPU row set of
 the long buckets; default `all` = every question that fits L). The set is recorded (`row_set`).
@@ -44,13 +44,13 @@ the host's float32 rows of the bfloat16 table (d1_tables.EmbedTable) for every i
 check rows and for --reference; without it an embeds graph reads --embed-weights (the tiny float32 table).
 The per-question rows of --reference go to cache/{tag}/refrows_{stem}_{accel}.json (gitignored; `rows_file` +
 sha256 in the json), so the results json keeps the summary, the red arms and the check rows only.
-Round 10:
+Runs at another L and in parts:
 --compare <npz> of a run at another L (the new L128 bucket against the L256 ids float32 file's CPU run): the check
 rows differ in n, so they are compared only where the npz holds a check row of the same shape (else the row records
 `compare_row`: none); the questions are compared by `hsel/<id>/<qid>` as before.
 --ref-part k/n: the k-th contiguous part of the --reference row set (sizes differ by at most one), the red arms in the
 last part only; the outputs carry `_part{k}of{n}` after the accelerator; in parts 1..n-1 --stop-on-bar reads the bar
-alone (no arms there). For Metal runs inside short measurement windows (the L4096 bucket: 2.2 s per row).
+alone (no arms there). For Metal runs of at most 5 minutes each (the L4096 bucket: 2.2 s per row).
 --merge-parts <the n part jsons>: one json under the whole run's names (results/{stem}_{acc}_check.json, the refrows
 file and the npz), its summary computed by the same `parity_summary` over every part's rows and the last part's arms
 (the parts must be 1..n of one file, accelerator, reference and row set, and together the row set in order); exit 1
@@ -188,7 +188,7 @@ def part_bounds(count: int, part) -> tuple[int, int]:
 def parity_summary(rows: list, arm_out: list, *, n_questions_reference: int, n_fit_all: int, fit_near_tie: dict,
                    n_arm_recs: int, n_arms_fit: int, row_set: dict, near_tie_check, ms_all: list, seconds_all: float,
                    compare_npz, part=None) -> dict:
-    """The --reference summary (module docstring) of question rows and red-arm rows; round 10: shared by a whole run, a
+    """The --reference summary (module docstring) of question rows and red-arm rows; shared by a whole run, a
     --ref-part run (its red arms run in the last part only; stop_bar_pass then reads the bar alone in the other parts)
     and --merge-parts (all parts' rows = the whole run's)."""
     qrows = [r for r in rows if r.get("probs") is not None]
@@ -387,7 +387,7 @@ def reference_parity(run_row, L: int, d: int, a, cmp, store: dict) -> dict:
 
 
 def merge_parts(paths: list) -> int:
-    """--merge-parts (round 10): the n --ref-part runs of one file and accelerator -> results/{stem}_{acc}_check.json,
+    """--merge-parts: the n --ref-part runs of one file and accelerator -> results/{stem}_{acc}_check.json,
     cache/{tag}/refrows_{stem}_{acc}.json and cache/{tag}/litert_{stem}_{acc}.npz, the names of a whole run (so the
     chain's D1_RESUME and the contract see the gate). The parts must be 1..n of one n, of one file (bytes), accelerator,
     reference, table and row set, and together the row set in order (re-derived from the reference); the summary is
@@ -488,7 +488,7 @@ def main() -> int:
     ap.add_argument("--rows", default="", help="check rows npz (default cache/{tag}/check_rows_L{L}.npz)")
     ap.add_argument("--compare", default="", help="npz of an earlier d1_check run on the same rows")
     ap.add_argument("--reference", default="", help="results/reference_<tag>.json: every question row that fits L and "
-                                                     "the red arms against the reference (round 6b)")
+                                                     "the red arms against the reference")
     ap.add_argument("--reference-hidden", default="", help="results/reference_<tag>_hidden.npz (answer-slot hidden)")
     ap.add_argument("--table", default="", help="readout_table.safetensors for --reference")
     ap.add_argument("--near-tie-from", default="", help="results/reference_summary.json: its near-tie list is checked "
@@ -498,14 +498,14 @@ def main() -> int:
     ap.add_argument("--embed-weights", default="cache/tiny/tiny_lfm2_seed0.safetensors",
                     help="safetensors with embed_tokens.weight (float32) for a D1PrefillEmbeds file")
     ap.add_argument("--embed-table", default="", help="embed_table.safetensors (bfloat16, d1_tables.py --full-embed): "
-                                                      "the host's rows for a D1PrefillEmbeds file (round 6c)")
+                                                      "the host's rows for a D1PrefillEmbeds file")
     ap.add_argument("--ref-subset", choices=["all", "smallest-head"], default="all",
                     help="--reference rows: all that fit L, or those whose smallest bucket is L + the first --ref-head")
     ap.add_argument("--ref-head", type=int, default=20)
     ap.add_argument("--ref-part", default="", help="k/n: the k-th contiguous part of the --reference row set, the red "
-                                                    "arms in the last part only (round 10: Metal runs of <= 5 min)")
+                                                    "arms in the last part only (for Metal runs of <= 5 min)")
     ap.add_argument("--merge-parts", nargs="+", default=[], help="the n part jsons of one file and accelerator -> the "
-                                                                 "whole run's json (round 10; module docstring)")
+                                                                 "whole run's json (module docstring)")
     a = ap.parse_args()
     if a.merge_parts:
         return merge_parts(a.merge_parts)
@@ -598,7 +598,7 @@ def main() -> int:
                    "max_abs_real_vs_provider": float(np.abs(real.astype(np.float64) - rows[f"provider_{k}"]).max()),
                    "max_abs_hidden_real": float(np.abs(real).max()),
                    "nonfinite_real": int((~np.isfinite(real)).sum()), "nonfinite_all": int((~np.isfinite(h)).sum())}
-            if cmp is not None:   # round 10: a compare run of another L has other check rows (n differs)
+            if cmp is not None:   # a compare run of another L has other check rows (n differs)
                 if f"real_{k}" in cmp.files and cmp[f"real_{k}"].shape == real.shape:
                     row["max_abs_real_vs_compare"] = float(np.abs(real.astype(np.float64) - cmp[f"real_{k}"]).max())
                 else:

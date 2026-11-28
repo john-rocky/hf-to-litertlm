@@ -1,10 +1,10 @@
-"""Round 2 acceptance 8 (speed groundwork): Mac wall time of row graphs through the CompiledModel API.
+"""Mac wall time of row graphs through the CompiledModel API.
 
     $EXPORT scripts/d1_clock_mac.py \
         --tflite exports/tiny_rowprefill_L64_fp32.tflite --tflite exports/tiny_rowprefill_L256_fp32.tflite \
         --accel cpu --accel gpu_f32 --accel gpu_default
 
-Run it only inside a measurement window (a wrapper that holds the GPU lock file named by D1_GPU_LOCK for the whole
+Run it only while no other heavy work runs (inside a wrapper that holds the GPU lock file named by D1_GPU_LOCK for the whole
 run; this script does not take it itself). Per file and accelerator (cpu = XNNPACK with --threads, gpu_f32 = Metal with
 GpuOptions(enforce_f32=True), gpu_default = Metal default precision): compile once, then per row of
 cache/{tag}/check_rows_L{L}.npz chosen by --rows (default: the full row n = L and the half row n = L/2+1) 5 warm-up calls
@@ -13,7 +13,7 @@ The graph computes all L positions, so the time follows L, not the number of rea
 must be finite. Load and memory lines (top, vm.swapusage) are recorded before and after. Output (never overwritten):
 results/{tag}_clock_mac_<label>.json. Numbers from the tiny model only show that the script runs: never a card number.
 
-Round 6c, the real weights (--real; run it inside `quiet_hold.py d1a-r6c-timing-<L> -- ...`):
+The real weights (--real; run it inside the same kind of wrapper):
     $EXPORT \
         scripts/d1_clock_mac.py --real --tflite exports/real_rowprefill_L256_v2_fp16fc_i8emb.tflite \
         --accel gpu_f32 --accel cpu --out results/timing_mac_real_L256.json
@@ -26,7 +26,7 @@ compile once (seconds, is_fully_accelerated, the process's phys_footprint after 
 calls and --reps timed rounds (default 5 + 20; --reps 1 --warmup 1 = a single reference value); a call = write (an
 embeds graph: the host's gather of the bfloat16 rows + float32 widening, d1_tables.EmbedTable, is inside the write) +
 run + read-back of the whole hidden output, also timed as run only; a request set records the round total and every
-call. load1 (os.getloadavg) before and after every set, top / swap / the window lock line before and after the run,
+call. load1 (os.getloadavg) before and after every set, top / swap / the GPU lock file's line before and after the run,
 the first call's hidden finite. --cpu-reference-above <L>: on the CPU, files whose L is above it get --reps 1
 --warmup 1 (the plan: the CPU is timed fully at L256 and L512 only). --merge <json>...: one table
 (bucket x form x accelerator x set) from several outputs -> --out.
@@ -148,7 +148,7 @@ def phys_footprint() -> dict:
               "ri_lifetime_max_phys_footprint", "ri_instructions", "ri_cycles", "ri_billed_energy", "ri_serviced_energy",
               "ri_interval_max_phys_footprint", "ri_runnable_time")
     # the whole rusage_info_v4: the kernel writes all of it (a shorter struct here was overrun: heap corruption, then a
-    # bus error at the next allocation-heavy step, round 6c)
+    # bus error at the next allocation-heavy step)
 
     class Info(ctypes.Structure):
         _fields_ = [("ri_uuid", ctypes.c_uint8 * 16)] + [(n, ctypes.c_uint64) for n in fields]
@@ -168,7 +168,7 @@ def load1() -> float:
 
 
 def real_sets(L: int) -> list[dict]:
-    """The rows timed on an L-token file (module docstring, round 6c)."""
+    """The rows timed on an L-token file (module docstring)."""
     rows = json.loads((K / "fixtures/rows.json").read_text())["rows"]
     text = [r for r in rows if not (r.get("images") or r.get("image_expansion_pending"))]
     smallest = lambda n: next(b for b in BUCKETS if n <= b)
@@ -341,7 +341,7 @@ def main() -> int:
     ap.add_argument("--rows", default="0,2", help="row indices of check_rows_L{L}.npz (0 = n L, 2 = n L/2+1)")
     ap.add_argument("--label", default="r2")
     ap.add_argument("--embed-weights", default="cache/tiny/tiny_lfm2_seed0.safetensors")
-    ap.add_argument("--real", action="store_true", help="round 6c: real rows (module docstring)")
+    ap.add_argument("--real", action="store_true", help="real rows (module docstring)")
     ap.add_argument("--out", default="", help="--real / --merge output json")
     ap.add_argument("--warmup", type=int, default=WARMUP)
     ap.add_argument("--reps", type=int, default=REPS)
