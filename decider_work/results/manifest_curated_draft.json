@@ -53,7 +53,7 @@
         {
           "device": "Galaxy S26 (SM-S942Q)",
           "backend": "cpu",
-          "runtime": "litert_lm_advanced_main v0.16.0 S4 kit (2026-08-17)",
+          "runtime": "litert_lm_advanced_main v0.16.0 (2026-08-17)",
           "prompt_tokens": 262,
           "source_prompt_tokens": 262,
           "decode_tokens": 3834,
@@ -110,7 +110,7 @@
       ],
       "requirements": {
         "platform_notes": [
-          "Requires LiteRT-LM >=0.15 for hybrid state binding; Mac 0.17.1 and S26 S4-kit 0.16.0 measured.",
+          "Requires LiteRT-LM >=0.15 for hybrid state binding; Mac 0.17.1 and S26 0.16.0 measured.",
           "Graph probability gates: ai-edge-litert 2.2.0, Metal enforce_f32=True. 4096-token CPU cache; GPU row limit 1024.",
           "GPU decision readout requires ONE padded prefill chunk using token ID 0 and the graph pad convention, then decode the last token; GPU multi-chunk prefill corrupts carried hybrid state. Route rows longer than 1024 tokens to CPU. Included reference is CPU-only."
         ]
@@ -139,7 +139,7 @@
         {
           "device": "Galaxy S26 (SM-S942Q)",
           "backend": "gpu",
-          "runtime": "litert_lm_advanced_main v0.16.0 S4 kit",
+          "runtime": "litert_lm_advanced_main v0.16.0",
           "prompt_tokens": 262,
           "source_prompt_tokens": 262,
           "decode_tokens": 3834,
@@ -166,7 +166,7 @@
         {
           "device": "Galaxy S26 (SM-S942Q)",
           "backend": "gpu",
-          "runtime": "litert_lm_advanced_main v0.16.0 S4 kit",
+          "runtime": "litert_lm_advanced_main v0.16.0",
           "prompt_tokens": 503,
           "source_prompt_tokens": 503,
           "decode_tokens": 3,
@@ -193,7 +193,7 @@
         {
           "device": "Galaxy S26 (SM-S942Q)",
           "backend": "cpu",
-          "runtime": "litert_lm_advanced_main v0.16.0 S4 kit",
+          "runtime": "litert_lm_advanced_main v0.16.0",
           "prompt_tokens": 262,
           "source_prompt_tokens": 262,
           "decode_tokens": 3834,

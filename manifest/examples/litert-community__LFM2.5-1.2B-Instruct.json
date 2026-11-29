@@ -128,7 +128,7 @@
           "platform": "android",
           "device_class": "flagship",
           "backend": "gpu",
-          "reason": "measured on one Galaxy S26 with one binary (S7 Android backfill 2026-09-05, 205-token prompt, 2 cold runs per backend, cooled before each run): gpu decodes 54.5 tok/s against cpu's 40.46 (1.3x), prefill 1018.3 vs 79.6-86.5 tok/s, peak 618 vs 1332 MB, engine init 6.6 vs 4.4 s. Same-device CPU control taken - a measured win for gpu on decode. int4_gpu is the GPU-lineage export; on this handset's CPU it decodes 40 tok/s, level with the CPU-lineage int8 file (39-41 tok/s, same day, same harness), so the GPU is where the flagship class gains. Both backends answered the probe correctly"
+          "reason": "measured on one Galaxy S26 with one binary (Android run of 2026-09-05, 205-token prompt, 2 cold runs per backend, cooled before each run): gpu decodes 54.5 tok/s against cpu's 40.46 (1.3x), prefill 1018.3 vs 79.6-86.5 tok/s, peak 618 vs 1332 MB, engine init 6.6 vs 4.4 s. Same-device CPU control taken - a measured win for gpu on decode. int4_gpu is the GPU-lineage export; on this handset's CPU it decodes 40 tok/s, level with the CPU-lineage int8 file (39-41 tok/s, same day, same harness), so the GPU is where the flagship class gains. Both backends answered the probe correctly"
         }
       ],
       "requirements": {
@@ -214,7 +214,7 @@
           "cache": "no",
           "runs": 2,
           "date": "2026-09-05",
-          "source": "S7 Android backfill: 205-token prompt with --benchmark, 2 cold runs (compile/weight caches deleted between runs, device cooled below 42 C before each run); GPU gate full LITERT_CL delegation (6440 ops across 12 subgraphs), generation verified on the gate prompt; the cpu row of the same date is the same-device control"
+          "source": "Android run of 2026-09-05: 205-token prompt with --benchmark, 2 cold runs (compile/weight caches deleted between runs, device cooled below 42 C before each run); GPU gate full LITERT_CL delegation (6440 ops across 12 subgraphs), generation verified on the gate prompt; the cpu row of the same date is the same-device control"
         },
         {
           "device": "Galaxy S26 (SM-S942Q, Qualcomm SM8850, Adreno)",
@@ -230,7 +230,7 @@
           "cache": "no",
           "runs": 2,
           "date": "2026-09-05",
-          "source": "S7 Android backfill: same-device CPU control - identical binary, prompt file and flags, only --backend differs; 205-token prompt with --benchmark, 2 cold runs (compile/weight caches deleted between runs, device cooled below 42 C before each run); same-device control for the gpu row of the same date"
+          "source": "Android run of 2026-09-05: same-device CPU control - identical binary, prompt file and flags, only --backend differs; 205-token prompt with --benchmark, 2 cold runs (compile/weight caches deleted between runs, device cooled below 42 C before each run); same-device control for the gpu row of the same date"
         }
       ],
       "known_issues": [
@@ -279,7 +279,7 @@
           "cache": "no",
           "runs": 2,
           "date": "2026-09-05",
-          "source": "S7 Android backfill: same-device CPU control - identical binary, prompt file and flags, only --backend differs; 205-token prompt with --benchmark, 2 cold runs (compile/weight caches deleted between runs, device cooled below 42 C before each run); the GPU path does not run for this file on this handset, so this row has no GPU counterpart"
+          "source": "Android run of 2026-09-05: same-device CPU control - identical binary, prompt file and flags, only --backend differs; 205-token prompt with --benchmark, 2 cold runs (compile/weight caches deleted between runs, device cooled below 42 C before each run); the GPU path does not run for this file on this handset, so this row has no GPU counterpart"
         },
         {
           "device": "Pixel 8a (Tensor G3, Mali-G715, 7.75 GB RAM)",
@@ -295,7 +295,7 @@
           "cache": "no",
           "runs": 2,
           "date": "2026-09-05",
-          "source": "S7 Android backfill: same-device CPU control - identical binary, prompt file and flags, only --backend differs; 205-token prompt with --benchmark, 2 cold runs (compile/weight caches deleted between runs, device cooled below 42 C before each run); the GPU path does not run for this file on this handset, so this row has no GPU counterpart"
+          "source": "Android run of 2026-09-05: same-device CPU control - identical binary, prompt file and flags, only --backend differs; 205-token prompt with --benchmark, 2 cold runs (compile/weight caches deleted between runs, device cooled below 42 C before each run); the GPU path does not run for this file on this handset, so this row has no GPU counterpart"
         }
       ],
       "default_backend": "cpu",
