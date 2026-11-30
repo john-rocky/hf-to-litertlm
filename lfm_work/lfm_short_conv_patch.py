@@ -15,7 +15,7 @@ Lfm2Model passes `attention_mask` through as `linear_attention`; it is None
 during decode, where padding cannot occur). Real rows contain 0.0 entries; pad
 rows stay at the fill value — so a row is valid iff its max is ~0. This patch
 zeroes the pad columns and gathers the conv state from the last (L_cache - 1)
-VALID columns. Decode keeps the stock fast path. With the patch, engine output
+VALID columns. Decode keeps the stock fast path. With the patch, LiteRT-LM output
 is token-identical to an exact per-token decode loop at every prompt length.
 
 Usage: import and call `apply_patch()` BEFORE running the litert-torch export.
