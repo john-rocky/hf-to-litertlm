@@ -5,7 +5,8 @@
 # usage: s26_timing.sh   (waits for device/followon.log "followon done"; env NOWAIT=1 skips the wait)
 set -u
 W=${W:-$(cd "$(dirname "$0")/.." && pwd)}; cd "$W"
-A() { adb -s RFGL80R6A6H "$@"; }
+: "${ANDROID_SERIAL:?set ANDROID_SERIAL to the adb serial of the phone}"
+A() { adb -s "$ANDROID_SERIAL" "$@"; }
 [ -n "${NOWAIT:-}" ] || until grep -q "followon done" device/followon.log; do sleep 15; done
 [ -f device/HOLD_ACQUIRED ] || { echo "hold lost"; exit 4; }
 rest() {

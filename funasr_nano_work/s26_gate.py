@@ -89,7 +89,7 @@ def check_hold():
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--serial", default="RFGL80R6A6H")
+    ap.add_argument("--serial", default=os.environ.get("ANDROID_SERIAL"), required=not os.environ.get("ANDROID_SERIAL"))
     ap.add_argument("--bin", default=BIN)
     ap.add_argument("--libs", default=LIBS)
     ap.add_argument("--bin-label", default="v0.16.1 tag build (sha256 ea5bf071...)")

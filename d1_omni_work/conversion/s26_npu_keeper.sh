@@ -15,7 +15,7 @@
 set -u
 SIG=${1:?signal dir}; LOCK=${2:?hold file}; NAME=${3:?script name}
 CA=${CA:?set CA to the directory of the shared-device hold tools (queue_cli.py, hold_cli.py)}
-SERIAL=${D1_SERIAL:-RFGL80R6A6H}
+SERIAL=${D1_SERIAL:-${ANDROID_SERIAL:?set D1_SERIAL or ANDROID_SERIAL to the adb serial of the phone}}
 HOLD_LIMIT=${HOLD_LIMIT:-1800}
 WAIT_LIMIT=${WAIT_LIMIT:-14400}
 mkdir -p "$SIG"; rm -f "$SIG/HOLD_ACQUIRED" "$SIG/RELEASE_HOLD" "$SIG/HOLD_RELEASED" "$SIG/GAVE_UP"

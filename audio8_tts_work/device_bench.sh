@@ -5,7 +5,7 @@
 # (scaling_max_freq == cpuinfo_max_freq on every policy) and records the caps + thermal status.
 # Assumes the S26 hold is already owned by the caller.
 set -u
-export ANDROID_SERIAL=${ANDROID_SERIAL:-RFGL80R6A6H}
+export ANDROID_SERIAL=${ANDROID_SERIAL:?set ANDROID_SERIAL to the adb serial of the phone}
 LOCAL=$1; NAME=$2; SIG=$3; BE=$4; RUNS=${5:-20}; THR=${6:-4}
 D=/data/local/tmp/audio8_gate; BM=/data/local/tmp/litert-cli/benchmark_model
 adb shell "test -f $D/$NAME" 2>/dev/null || adb push "$LOCAL" "$D/$NAME" >/dev/null 2>&1

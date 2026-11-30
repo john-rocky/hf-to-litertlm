@@ -16,7 +16,7 @@ with [LFM2.5-1.2B-Instruct](https://huggingface.co/litert-community/LFM2.5-1.2B-
 It covers OS/SDK and memory/storage conditions, a pinned model revision and GPU profile,
 Maven installation, complete imports, download → initialize → generate → release,
 the expected **42** answer, and failure reporting. A Pixel 8a (8 GB RAM, Android 16)
-[device log](https://github.com/john-rocky/hfmodels-android/blob/6410dfc48c53d13364ab0b911f3d790e6ef8585b/litertlm/results/2026-09-08-4C131JEKB15210-0.16.1-device-check.log)
+[device log](https://github.com/john-rocky/hfmodels-android/blob/main/litertlm/results/2026-09-08-pixel-8a-0.16.1-device-check.log)
 records all those steps plus Stop. This path uses the SDK's `hfmodels.json` descriptor;
 installing these TS/Dart reference readers is not required. A reference-reader source
 version does not identify the code inside a published mobile SDK.

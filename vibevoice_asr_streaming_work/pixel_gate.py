@@ -27,8 +27,8 @@ from mac_gate import load_wav, windows_of, write_wav, norm_text, wer_counts, SR 
 
 BITNET = os.path.join(os.path.dirname(HERE), "vibevoice_asr_work")
 D = "/data/local/tmp/vvs_gate"
-DEFAULT_LIBS = {"RFGL80R6A6H": "/data/local/tmp/docling_gate",   # Galaxy S26 (SM-S942Q)
-                "4C131JEKB15210": "/data/local/tmp/g41_gate"}     # Pixel 8a
+DEFAULT_LIBS = {"SM_S942Q": "/data/local/tmp/docling_gate",   # Galaxy S26 (SM-S942Q)
+                "Pixel_8a": "/data/local/tmp/g41_gate"}     # Pixel 8a
 PROMPT_MARK = "Please enter the prompt (or press Enter to end): "
 LOG_RE = re.compile(r"^(I\d{4} |W\d{4} |E\d{4} |VERBOSE:|INFO:|WARNING:|ERROR:|real\t|user\t|sys\t)")
 
@@ -38,9 +38,19 @@ def adb(serial, args, timeout=600, check=True):
                           timeout=timeout, check=check)
 
 
+def phone_model(serial):
+    """The phone's model as `adb devices -l` lists it (SM_S942Q, Pixel_8a): read on the host, before any hold."""
+    out = subprocess.run(["adb", "devices", "-l"], capture_output=True, text=True, timeout=60).stdout
+    for line in out.splitlines():
+        f = line.split()
+        if f and f[0] == serial:
+            return next((x[len("model:"):] for x in f if x.startswith("model:")), "")
+    return ""
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--serial", default=os.environ.get("SERIAL", "RFGL80R6A6H"))
+    ap.add_argument("--serial", default=os.environ.get("SERIAL") or os.environ.get("ANDROID_SERIAL"), required=not (os.environ.get("SERIAL") or os.environ.get("ANDROID_SERIAL")))
     ap.add_argument("--libs", default="")
     ap.add_argument("--bundle", default="VibeVoice-ASR-Streaming-1.5B.litertlm")
     ap.add_argument("--local-bundle", default=os.path.join(HERE, "out", "bundle_wi8", "VibeVoice-ASR-Streaming-1.5B.litertlm"))
@@ -53,7 +63,8 @@ def main():
     ap.add_argument("--push-windows", action="store_true")
     args = ap.parse_args()
     s = args.serial
-    libs = args.libs or DEFAULT_LIBS.get(s, D)
+    model = phone_model(s)
+    libs = args.libs or DEFAULT_LIBS.get(model, D)
     model = adb(s, ["shell", "getprop", "ro.product.model"]).stdout.strip()
     got = adb(s, ["shell", f"toybox stat -c %s {D}/{args.bundle}"]).stdout.strip()
     if os.path.exists(args.local_bundle):

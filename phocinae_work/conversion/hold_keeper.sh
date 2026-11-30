@@ -22,7 +22,7 @@ if ! python3 "$CA/queue_cli.py" wait "$LOCK" "$NAME" $$ --timeout "$WAIT_LIMIT" 
   echo "gave up waiting $(date '+%F %T')"; date '+%F %T' > "$SIG/GAVE_UP"; python3 "$CA/queue_cli.py" dequeue "$LOCK" "$NAME"; exit 3
 fi
 ACQ=$(date +%s)
-echo "RFGL80R6A6H" > "$SIG/HOLD_ACQUIRED"
+echo "$NAME" > "$SIG/HOLD_ACQUIRED"
 echo "HOLD ACQUIRED by pid $$ at $(date '+%F %T')"
 python3 "$CA/hold_cli.py" read "$LOCK"
 while [ ! -f "$SIG/RELEASE_HOLD" ]; do

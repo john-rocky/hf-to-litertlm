@@ -12,7 +12,7 @@
 # `timeout adb ...` (it kills only the host's client: the phone side keeps running).
 # Exit 9 = the phone left adb (hard stop: the caller must not retry); the time goes to <out>/DEVICE_LOST.txt.
 set -u
-SERIAL=${D1_SERIAL:-RFGL80R6A6H}
+SERIAL=${D1_SERIAL:-${ANDROID_SERIAL:?set D1_SERIAL or ANDROID_SERIAL to the adb serial of the phone}}
 ADB=${ADB:-adb}
 PKG=com.mlboydaisuke.d1omni.gate
 OUT=${D1_DEVICE_OUT:?D1_DEVICE_OUT = the round dir}

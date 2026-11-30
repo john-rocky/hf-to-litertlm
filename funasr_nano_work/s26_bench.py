@@ -33,7 +33,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from s26_gate import BIN, D, LIBS, adb, check_hold, device_state, uptime  # noqa: E402
 
-SERIAL = "RFGL80R6A6H"
+SERIAL = os.environ.get("ANDROID_SERIAL") or sys.exit("set ANDROID_SERIAL to the adb serial of the phone")
 BUNDLE = "Fun-ASR-Nano-2512.litertlm"
 PROMPT_LOCAL = os.path.join(HERE, "..", "minicpm5_work", "ship_lfm25_gpu_variant_20260812", "prompt256.txt")
 B = os.path.join(HERE, "bench")

@@ -26,8 +26,8 @@ import common as C  # noqa: E402
 
 D = "/data/local/tmp/vv_gate"
 # LiteRt accelerator .so kits already staged on each phone (v0.16.x tag libs).
-DEFAULT_LIBS = {"RFGL80R6A6H": "/data/local/tmp/docling_gate",   # Galaxy S26 (SM-S942Q)
-                "4C131JEKB15210": "/data/local/tmp/g41_gate"}     # Pixel 8a
+DEFAULT_LIBS = {"SM_S942Q": "/data/local/tmp/docling_gate",   # Galaxy S26 (SM-S942Q)
+                "Pixel_8a": "/data/local/tmp/g41_gate"}     # Pixel 8a
 LOG_RE = re.compile(r"^(I\d{4} |W\d{4} |E\d{4} |VERBOSE:|INFO:|WARNING:|ERROR:|real\t|user\t|sys\t)")
 
 
@@ -36,10 +36,20 @@ def adb(serial, args, timeout=600, check=True):
                           timeout=timeout, check=check)
 
 
+def phone_model(serial):
+    """The phone's model as `adb devices -l` lists it (SM_S942Q, Pixel_8a): read on the host, before any hold."""
+    out = subprocess.run(["adb", "devices", "-l"], capture_output=True, text=True, timeout=60).stdout
+    for line in out.splitlines():
+        f = line.split()
+        if f and f[0] == serial:
+            return next((x[len("model:"):] for x in f if x.startswith("model:")), "")
+    return ""
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--serial", default=os.environ.get("SERIAL", "RFGL80R6A6H"))
-    ap.add_argument("--libs", default="", help="LD_LIBRARY_PATH dir on the phone (default per serial)")
+    ap.add_argument("--serial", default=os.environ.get("SERIAL") or os.environ.get("ANDROID_SERIAL"), required=not (os.environ.get("SERIAL") or os.environ.get("ANDROID_SERIAL")))
+    ap.add_argument("--libs", default="", help="LD_LIBRARY_PATH dir on the phone (default per phone model)")
     ap.add_argument("--bundle", default="VibeVoice-ASR-BitNet.litertlm")
     ap.add_argument("--backend", default="cpu")
     ap.add_argument("--audio-backend", default="cpu")
@@ -48,9 +58,10 @@ def main():
     ap.add_argument("--tag", default="")
     args = ap.parse_args()
     s = args.serial
-    libs = args.libs or DEFAULT_LIBS.get(s, D)
+    model = phone_model(s)
+    libs = args.libs or DEFAULT_LIBS.get(model, D)
     hold = None
-    if s == "RFGL80R6A6H":  # shared S26: owned hold (community_accel_work/device_hold.py)
+    if model == "SM_S942Q":  # shared S26: owned hold (community_accel_work/device_hold.py)
         sys.path.insert(0, os.path.join(C.WORK, "..", "community_accel_work"))
         try:
             import device_hold

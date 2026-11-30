@@ -8,7 +8,7 @@
 # Never clears logcat; reads it from a device timestamp taken before each launch. Reports land in device/.
 set -u
 G=${W:-$(cd "$(dirname "$0")/.." && pwd)}
-SERIAL=${SERIAL:-RFGL80R6A6H}
+SERIAL=${SERIAL:-${ANDROID_SERIAL:?set SERIAL or ANDROID_SERIAL to the adb serial of the phone}}
 PKG=com.phocinae.gate
 OUT=$G/device
 STAGE=/data/local/tmp/phocinae_gate
