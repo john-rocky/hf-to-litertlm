@@ -5,8 +5,8 @@ litert-community models use this — simple `<|im_start|>role\n` prefixes). With
 --use_jinja_template, litert-torch's `parse_chat_template` tries to extract that
 structured form by applying the tokenizer's chat_template to sample messages — but
 for COMPLEX templates (LFM2 namespaces, Qwen/MiniCPM tool+thinking logic) the
-extraction fails and it falls back to embedding the raw jinja, which the runtime's
-minimal jinja engine (minja) can't render → empty / garbage output on device.
+extraction fails and litert-torch falls back to embedding the raw jinja template
+in the bundle.
 
 Fix: monkeypatch the tokenizer's chat_template to a minimal ChatML template before
 export, so parse_chat_template cleanly extracts the structured prefixes — matching
@@ -22,7 +22,7 @@ import sys
 #     transitively when litert_torch calls AttentionInterface.register) imports
 #     scipy.optimize. Neither is used by LLM conversion — stub the broken leaves so the
 #     import chain succeeds; the REAL csgraph / sparse.linalg then load. No-op on a clean
-#     scipy (e.g. .venv 1.17). Mirrors scripts/probe_convert.py. ---
+#     scipy (e.g. .venv 1.17). ---
 import types as _types  # noqa: E402
 
 
@@ -89,7 +89,7 @@ def _patched_from_pretrained(*args, **kwargs):
   # the question. It answered five of eight test questions correctly with that token
   # and all eight without it. The bf16 PyTorch model reproduced both, confirming a prompt bug.
   # Set this for any checkpoint whose tokenizer_config has add_bos_token: False.
-  # (To repair a bundle that is already built: scripts/strip_start_token.py.)
+  # (To repair a bundle that is already built: granite41_work/strip_start_token.py.)
   if os.environ.get("NO_START_TOKEN"):
     try:
       tok.bos_token = None
@@ -101,10 +101,10 @@ def _patched_from_pretrained(*args, **kwargs):
 
 transformers.AutoTokenizer.from_pretrained = _patched_from_pretrained
 
-# Force a SentencePiece tokenizer in the .litertlm. export_tokenizer defaults to
-# saving the HF tokenizer.json (→ HF_Tokenizer_Zlib), which the runtime
-# MIS-TOKENIZES (the prompt comes out as garbage → degenerate output). The working
-# official litert-community models embed SP_Tokenizer (HF→sentencepiece converted).
+# FORCE_SPM=1 converts the Hugging Face tokenizer to SentencePiece and embeds
+# it as SP_Tokenizer in the .litertlm. The default export_tokenizer saves the
+# Hugging Face tokenizer.json as HF_Tokenizer_Zlib. The switch is off by
+# default, and the Granite 4.2 driver leaves it off.
 import os  # noqa: E402
 import dataclasses  # noqa: E402
 from litert_torch.generative.export_hf.core import export_lib  # noqa: E402
@@ -351,10 +351,10 @@ if os.environ.get("STRIP_SOFTMAX_COMPOSITE"):
   _attn.composite = _SNS(StableHLOCompositeBuilder=_PassthroughComposite)
   print("STRIPPED odml.softmax composite marker (GPU delegate on converter 0.3.0)")
 
-# use_jinja_template defaults to True (→ embeds raw jinja, which the runtime's
-# minja can't render → broken prompt). Force False so parse_chat_template extracts
-# the STRUCTURED prompt_templates (simple ChatML prefixes) the runtime applies —
-# matching the official litert-community models.
+# use_jinja_template defaults to True, which embeds the raw jinja template.
+# This script sets it to False unless USE_JINJA=1, so parse_chat_template
+# extracts the structured prompt_templates (simple ChatML prefixes), matching
+# the format used by official litert-community models.
 # "NONE" / "FP32" → no quantization (fp32 reference, for logit-parity isolation of the
 # converter). This must be the STRING "none", not Python None: export() drops every
 # None-valued kwarg before building ExportableModuleConfig, whose quantization_recipe
