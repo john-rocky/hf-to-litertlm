@@ -85,9 +85,9 @@ def _patched_from_pretrained(*args, **kwargs):
   # unconditionally and never reads `add_bos_token` — so a model whose tokenizer
   # says add_bos_token=False gets a token prepended at inference that it never saw
   # in that position. Measured on granite-4.1-3b (bos == eos == <|end_of_text|>):
-  # the leading BOS reads as "document already finished" and the model echoes the
-  # question back instead of answering — 8Q 5/8 with it, 8/8 without, and the bf16
-  # PyTorch model reproduces both halves, so it is a prompt bug, not quantization.
+  # the leading BOS reads as "document already finished" and can make the model echo
+  # the question. It answered five of eight test questions correctly with that token
+  # and all eight without it. The bf16 PyTorch model reproduced both, confirming a prompt bug.
   # Set this for any checkpoint whose tokenizer_config has add_bos_token: False.
   # (To repair a bundle that is already built: scripts/strip_start_token.py.)
   if os.environ.get("NO_START_TOKEN"):
@@ -332,7 +332,7 @@ if os.environ.get("PHI3_STATIC_ROPE"):
 # creation fails, while CPU is unaffected. Replacing the composite builder with a
 # passthrough emits the same math without the marker. Default off so the pre-0.9.2
 # recipes in REPRODUCE.md reproduce byte-for-byte; set it for any export that has to
-# pass a GPU gate on converter 0.3.0. (Fixed upstream in litert-converter >= 0.4.0.dev.)
+# run fully on the GPU with converter 0.3.0. (Fixed upstream in litert-converter >= 0.4.0.dev.)
 if os.environ.get("STRIP_SOFTMAX_COMPOSITE"):
   from types import SimpleNamespace as _SNS  # noqa: E402
   from litert_torch.generative.export_hf.core import attention as _attn  # noqa: E402

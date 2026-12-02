@@ -41,7 +41,7 @@ SRC=${SRC:-src_models/granite-4.2-3b}
 OUT=granite42_work
 
 export CACHE=${CACHE:-4096}
-# 6-signature ladder, not 11: every exported signature is charged engine memory whether
+# Six prefill signatures, not 11: every exported signature is charged engine memory whether
 # or not it is called — granite-4.1's 11-signature build was killed by iOS at Metal
 # engine init, and the 6-signature build of the same weights passed. Start at 6.
 export PREFILL=${PREFILL:-1024,256,64,16,4,1}
