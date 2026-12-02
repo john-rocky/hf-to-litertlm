@@ -1,12 +1,12 @@
 """Export an HF model to .litertlm but FORCE a simple ChatML chat template.
 
 The runtime applies the LlmMetadata's *structured* prompt_templates (the official
-litert-community models use this — simple `<|im_start|>role\n` prefixes). Without
---use_jinja_template, litert-torch's `parse_chat_template` tries to extract that
+litert-community models use this — simple `<|im_start|>role\n` prefixes). With
+use_jinja_template=False, litert-torch's `parse_chat_template` tries to extract that
 structured form by applying the tokenizer's chat_template to sample messages — but
 for COMPLEX templates (LFM2 namespaces, Qwen/MiniCPM tool+thinking logic) the
-extraction fails and litert-torch falls back to embedding the raw jinja template
-in the bundle.
+extraction fails, and litert-torch 0.9.3 then writes no structured prompt_templates
+into the bundle.
 
 Fix: monkeypatch the tokenizer's chat_template to a minimal ChatML template before
 export, so parse_chat_template cleanly extracts the structured prefixes — matching
@@ -80,9 +80,9 @@ def _patched_from_pretrained(*args, **kwargs):
     tok.chat_template = SIMPLE_TEMPLATE
   except Exception as e:  # pylint: disable=broad-except
     print(f"WARN could not set chat_template: {e}")
-  # NO_START_TOKEN=1: drop bos_token so litert-lm-builder writes NO `start_token`
-  # into the LlmMetadata. The builder sets it from tokenizer.bos_token
-  # unconditionally and never reads `add_bos_token` — so a model whose tokenizer
+  # NO_START_TOKEN=1: drop bos_token so litert-torch's metadata builder writes NO
+  # `start_token` into the LlmMetadata. In litert-torch 0.9.3 it sets that field from
+  # tokenizer.bos_token and never reads `add_bos_token` — so a model whose tokenizer
   # says add_bos_token=False gets a token prepended at inference that it never saw
   # in that position. Measured on granite-4.1-3b (bos == eos == <|end_of_text|>):
   # the leading BOS reads as "document already finished" and can make the model echo
@@ -352,7 +352,7 @@ if os.environ.get("STRIP_SOFTMAX_COMPOSITE"):
   print("STRIPPED odml.softmax composite marker (GPU delegate on converter 0.3.0)")
 
 # use_jinja_template defaults to True, which embeds the raw jinja template.
-# This script sets it to False unless USE_JINJA=1, so parse_chat_template
+# This script sets it to False unless USE_JINJA is set, so parse_chat_template
 # extracts the structured prompt_templates (simple ChatML prefixes), matching
 # the format used by official litert-community models.
 # "NONE" / "FP32" → no quantization (fp32 reference, for logit-parity isolation of the
@@ -381,7 +381,7 @@ export(
     # <think> channel only on this path. Default stays the structured form.
     use_jinja_template=bool(os.environ.get("USE_JINJA")),
     experimental_use_mixed_precision=bool(os.environ.get("MIXED")),
-    # EXTERNALIZE_EMBEDDER=1 splits the (tied) embedding into its own .litertlm
+    # EXTERNALIZE_EMBEDDER=1 splits the input embedding into its own .litertlm
     # section — the generic equivalent of Gemma's PLE embedding-mmap. Keeps the main
     # TFLiteModel weights section under the iOS ~2GiB single-section mmap limit so
     # big (28-layer 3B) models load on iPhone. No effect on weights/parity.
