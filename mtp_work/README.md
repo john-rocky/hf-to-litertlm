@@ -4,6 +4,8 @@ This directory converts Qwen3.5-0.8B / 2B into `.litertlm` bundles that run unde
 
 **Status (2026-09-04): built and checked, not shipped.** Two runtime findings hold it back: (1) the runtime does not commit the turn-final stop token under the flag, so multi-turn conversations see a malformed transcript (LiteRT-LM [#3439](https://github.com/google-ai-edge/LiteRT-LM/issues/3439), reproduces on litert-lm 0.16.0 and 0.16.1); (2) on iPhone the flag-on run decodes slower than flag-off in our harness (iOS-runtime per-round overhead; the fp16-activation hypothesis was refuted with an fp32-activation pair). Single-turn generation and benchmarks are unaffected by (1). A ready-made 0.8B bundle for reproducing #3439 is public at [mlboydaisuke/Qwen3.5-0.8B-MTP-repro-LiteRT](https://huggingface.co/mlboydaisuke/Qwen3.5-0.8B-MTP-repro-LiteRT).
 
+**Update (2026-12-02):** LiteRT-LM [#3439](https://github.com/google-ai-edge/LiteRT-LM/issues/3439) was closed as completed. With litert-lm 0.20.0 on a Mac (CPU), the #3439 test below, run on the ready-made 0.8B file, shows the turn-final stop token committed on every turn with the flag on, as with the flag off. Finding (2), the Galaxy S26 numbers and the 2B file were not re-measured on 0.20.0.
+
 ## Recipe (three steps)
 
 ```bash
