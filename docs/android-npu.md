@@ -11,7 +11,10 @@ For a 4B-class LLM the on-device compile did not fit a 12 GB phone (measured on 
 **Verified on:** Galaxy S26 (SM8850, Hexagon **v81**), QAIRT 2.47.0, with LiteRT 2.2.0
 (the Android AAR) for classic `.tflite` models and a LiteRT-LM 0.16-line runtime for LLM
 bundles. Other SoCs, other Hexagon generations, and other runtime versions are
-**untested** — the mechanism should carry over, but none of the numbers below do.
+**untested** unless a paragraph says otherwise, and none of the numbers below carry over to
+them. LiteRT-LM v0.20.1 works differently: its Kotlin API cannot compile an NPU file on the
+phone (§3, App wiring), and its CLI compiles one only when given `--litert_compiler_lib_dir`
+(§3, CLI).
 
 ---
 
@@ -123,7 +126,30 @@ build). This is per process start, not per prompt. Plan your UX around it.
 
 ### App wiring
 
-Almost nothing: LiteRT-LM derives the compiler-plugin directory from the dispatch-library
+With LiteRT-LM v0.20.1, the Kotlin API cannot compile an NPU file on the phone: it gives the NPU backend only the dispatch-library directory and has no setting for the compiler-plugin directory ([`jni/litertlm.cc` L765–798](https://github.com/google-ai-edge/LiteRT-LM/blob/v0.20.1/kotlin/java/com/google/ai/edge/litertlm/jni/litertlm.cc#L765-L798)). On a Galaxy S26 (Snapdragon, SM8850), with the compiler plugin in the app's native library directory and `Backend.NPU(applicationInfo.nativeLibraryDir)`, gemma-3-270m's NPU file `gemma-3-270m-it_npu-srq_c896_rope1024.litertlm` answered "What is the capital of France?" correctly in all three runs. But logcat showed no plugin load, no QNN compile and no `DispatchDelegate`. In one benchmark run in the app, the file decoded at 2.37 tokens/s, against 44.26 when the CLI below was given the compiler-plugin directory (a 256-token prefill and 128 decoded tokens each, with none of the four NPU options below set). The SM8850 MNN-Pocket-0.3B file in the same app did show `DispatchDelegate`.
+
+**On v0.20.1, use a SoC file in the app and, for the two named below, set the four NPU options of `ExperimentalFlags` to `true` before `Engine.initialize()`.** The SoC files we ran on v0.20.1 are `MNN-Pocket-0.3B_qualcomm_sm8850_ekv2048.litertlm` in [litert-community/MNN-Pocket-0.3B](https://huggingface.co/litert-community/MNN-Pocket-0.3B) and `NVIDIA-Nemotron-3.5-Bolt-E4B_qualcomm_sm8850.litertlm` in [litert-community/NVIDIA-Nemotron-3.5-Bolt-E4B](https://huggingface.co/litert-community/NVIDIA-Nemotron-3.5-Bolt-E4B), both for the SM8850.
+
+```kotlin
+// LiteRT-LM v0.20.1: set these before Engine.initialize(); needs @OptIn(ExperimentalApi::class)
+ExperimentalFlags.useHwPleForNpu = true
+ExperimentalFlags.useHwMaskingForNpu = true
+ExperimentalFlags.useHwCacheUpdateForNpu = true
+ExperimentalFlags.enableNeonForNpuGreedySampling = true
+val engine = Engine(
+  EngineConfig(
+    modelPath = socFilePath,
+    backend = Backend.NPU(applicationInfo.nativeLibraryDir),
+    cacheDir = ":nocache",
+  )
+)
+engine.initialize()
+```
+
+In v0.20.1, each of the four options that the app leaves unset takes its value from the file's `LlmNpuExecutorMetadata`, or `false` if the file has none, except that ring-buffer models still use the handwritten KV-cache update ([`ExperimentalFlags.kt` L145–187](https://github.com/google-ai-edge/LiteRT-LM/blob/v0.20.1/kotlin/java/com/google/ai/edge/litertlm/ExperimentalFlags.kt#L145-L187)). Neither SoC file carries one: both lack the `ExecutorMetadataProto` section that would hold it. Without the options, the Nemotron file decoded at 3.10 to 5.59 tokens/s, against 11.53 to 11.91 with all four set to `true` (1,024-token prefill, 256 tokens decoded, three runs each). The MNN-Pocket-0.3B file began its reply to "Which is larger: 0.9 or 0.11? Answer briefly." with `0.11 is larger than 0.9` without them and `0.9 is larger than 0.11` with them, in three runs each.
+
+On the LiteRT-LM 0.16-line runtime named at the top of this page, the wiring is almost
+nothing: LiteRT-LM derives the compiler-plugin directory from the dispatch-library
 directory automatically. Point the dispatch library dir at the folder holding the 10 `.so`
 files, select the NPU backend, done.
 
@@ -145,9 +171,13 @@ adb shell "cd $D && export LD_LIBRARY_PATH=\$D:\$D/jit && \
     --input_prompt='What is the capital of France? Answer in one sentence.'"
 ```
 
+**On LiteRT-LM v0.20.1, add `--litert_compiler_lib_dir` inside the quoted `adb shell` command**, set to the same directory as `--litert_dispatch_lib_dir`. Without it, v0.20.1 does not compile the NPU file, and the log prints `litert_compiler_lib_dir: Not set`. The flag's help text says that without it, models not compiled ahead of time run on the CPU ([`shared_flags.cc` L166–169](https://github.com/google-ai-edge/LiteRT-LM/blob/v0.20.1/runtime/engine/shared_flags.cc#L166-L169)). On a Galaxy S26 (Snapdragon, SM8850), gemma-3-270m's NPU file gave the right reply either way, but decoded at 2.50 tokens/s without the flag and 44.26 with it (one benchmark run each: a 256-token prefill and 128 decoded tokens, none of the four NPU options set).
+
 Check the same delegate lines as in §2, plus
 `1 compiler plugins were applied successfully: Qualcomm compiler plugin`. Note that
 `--min_log_severity=3` hides both; capture the verdict logs at default severity.
+
+Run the two SoC files named in App wiring without the compiler plugin and without `--litert_compiler_lib_dir`, as in Startup cost. On v0.20.1, pass them the four NPU options from App wiring as flags: `--use_hw_ple_for_npu=true --use_hw_masking_for_npu=true --use_hw_cache_update_for_npu=true --enable_neon_for_npu_greedy_sampling=true`.
 
 ### Pixel phones (Google Tensor)
 
