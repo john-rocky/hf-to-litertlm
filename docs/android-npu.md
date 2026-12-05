@@ -164,10 +164,10 @@ the plugin — followed by a **silent XNNPACK fallback that keeps running at CPU
 ```sh
 # libs pushed to $D/jit, model to $D; binary = LiteRT-LM built with the NPU backend
 D=/data/local/tmp/npu
-adb shell "cd $D && export LD_LIBRARY_PATH=\$D:\$D/jit && \
-  export ADSP_LIBRARY_PATH=\"\$D/jit;/system/lib/rfsa/adsp;/vendor/lib/rfsa/adsp;/dsp\" && \
-  ./litert_lm_advanced_main --backend=npu --model_path=\$D/model_srq.litertlm \
-    --litert_dispatch_lib_dir=\$D/jit --max_output_tokens=64 \
+adb shell "cd $D && export LD_LIBRARY_PATH=$D:$D/jit && \
+  export ADSP_LIBRARY_PATH=\"$D/jit;/system/lib/rfsa/adsp;/vendor/lib/rfsa/adsp;/dsp\" && \
+  ./litert_lm_advanced_main --backend=npu --model_path=$D/model_srq.litertlm \
+    --litert_dispatch_lib_dir=$D/jit --max_output_tokens=64 \
     --input_prompt='What is the capital of France? Answer in one sentence.'"
 ```
 
