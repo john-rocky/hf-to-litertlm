@@ -2010,6 +2010,7 @@ def check_runtime_template(report, bundle, export_src, record):
     a case whose basis is parts (a template with its own list branch) — the
     bundle's start token in front when it keeps one, whole or as the increment
     after the history. Anything else stops the run."""
+    import jinja2
     from transformers import AutoTokenizer
     from chat_template_dual import RUNTIME_CASES, cases
     tok = AutoTokenizer.from_pretrained(str(export_src))
@@ -2029,11 +2030,18 @@ def check_runtime_template(report, bundle, export_src, record):
         msgs = [{"role": r, "content": t if form == "string" else [{"type": "text", "text": t}]}
                 for r, t in turns]
         full = tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
-        hist = (tok.apply_chat_template(msgs[:-1], tokenize=False, add_generation_prompt=False)
-                if len(msgs) > 1 else "")
         if got[name] and start + got[name] == full:
             result[name] = form
-        elif got[name] and hist and full.startswith(hist) and got[name] == full[len(hist):]:
+            continue
+        # the history is rendered only for the increment form: some templates (Qwen3.5's small VLMs) raise
+        # "No user query found in messages" on a prefix without a user turn; then only the whole match counts
+        hist = ""
+        if len(msgs) > 1:
+            try:
+                hist = tok.apply_chat_template(msgs[:-1], tokenize=False, add_generation_prompt=False)
+            except jinja2.exceptions.TemplateError as e:
+                print(f"chat template: {name}: the history alone does not render ({e}); whole match only")
+        if got[name] and hist and full.startswith(hist) and got[name] == full[len(hist):]:
             result[name] = form + " increment"
         else:
             fail(f"the runtime's prompt for {name} is not what transformers renders ({form} "
