@@ -144,11 +144,10 @@ def loop_vars(source):
         return set(LOOP_VAR.findall(source))
     names = set()
     for loop in tree.find_all(nodes.For):
-        it = loop.iter
-        while not isinstance(it, nodes.Name) and isinstance(getattr(it, "node", None), nodes.Node):
-            it = it.node  # messages[1:], messages | reverse, ...
-        if isinstance(it, nodes.Name) and it.name in ("messages", "loop_messages") and isinstance(loop.target,
-                                                                                                 nodes.Name):
+        # messages, messages[1:], messages | reverse, messages + [...]: the messages name anywhere in what is looped
+        over = [loop.iter] if isinstance(loop.iter, nodes.Name) else list(loop.iter.find_all(nodes.Name))
+        if any(n.name in ("messages", "loop_messages") and n.ctx == "load" for n in over) and \
+                isinstance(loop.target, nodes.Name):
             names.add(loop.target.name)
     return names
 
