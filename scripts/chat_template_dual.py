@@ -8,7 +8,7 @@ a map has no Python methods. A template written for transformers then drops the 
 or prints the list. Two edits, each applied only when the template cannot render without it:
   1. `X.get('k')` -> `X['k']` (a missing key is undefined, which the runtime's `none` test reads as
      the None that .get returns); `(X['k'] if X['k'] is defined else none)` where the result meets
-     an `is none` test;
+     an `is none` test. An explicit empty string or empty list default becomes a `default` filter;
   2. the dual form: LiteRT-LM's `format_content` macro prepended and every direct content read
      (`message.content`, `message['content']`, `messages[0].content`) routed through it.
 
@@ -58,7 +58,8 @@ MACRO_SOURCE = "LiteRT-LM a8178d7d models/qwen3/chat_template.jinja (format_cont
 QUOTED = r"'(?:\\.|[^'\\])*'|\"(?:\\.|[^\"\\])*\""
 # the loop variable of `{% for m in messages %}`: its content reads are message reads under another name
 LOOP_VAR = re.compile(r"\{%-?\s*for\s+([A-Za-z_]\w*)\s+in\s+(?:messages|loop_messages)\b")
-GET = (r"(?P<obj>\b[A-Za-z_]\w*(?:\.[A-Za-z_]\w*|\[[^\[\]]*\])*)\.get\(\s*(?P<key>'[^'\\]*'|\"[^\"\\]*\")\s*\)"
+GET = (r"(?P<obj>\b[A-Za-z_]\w*(?:\.[A-Za-z_]\w*|\[[^\[\]]*\])*)\.get\(\s*(?P<key>'[^'\\]*'|\"[^\"\\]*\")"
+       r"\s*(?:,\s*(?P<default>''|\"\"|\[\s*\])\s*)?\)"
        r"(?P<none>\s+is\s+(?:not\s+)?none\b)?")
 # a content read of any name, for naming what a failed proof left unwrapped
 ANY_ACCESS = re.compile(r"\b[A-Za-z_][\w\[\]0-9]*(?:\.content|\[\s*['\"]content['\"]\s*\])")
@@ -118,11 +119,14 @@ def edit_expressions(source, pattern, replace):
 
 
 def rewrite_get(source):
-    """`X.get('k')` -> `X['k']`; before an `is none` test, the defined-or-none form."""
-    counts = {"get->index": 0, "get->defined-or-none": 0}
+    """Rewrite map lookups, preserving explicit empty defaults and none tests."""
+    counts = {"get->index": 0, "get->defined-or-none": 0, "get->default-filter": 0}
 
     def rep(m):
         index = f"{m.group('obj')}[{m.group('key')}]"
+        if m.group("default") is not None:
+            counts["get->default-filter"] += 1
+            return f"({index} | default({m.group('default')})){m.group('none') or ''}"
         if m.group("none"):
             counts["get->defined-or-none"] += 1
             return f"({index} if {index} is defined else none){m.group('none')}"
