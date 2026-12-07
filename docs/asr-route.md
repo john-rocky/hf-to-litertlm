@@ -8,10 +8,13 @@ file in the form of litert-torch
 own `tokenizer.json` and one `.tflite` with the `encode` / `decode` / `decode_1` signatures that LiteRT-LM's
 Parakeet runtime runs. It gates the file by transcribing LibriSpeech clips through MediaPipe's
 `AudioTranscriber` on the CPU. No NeMo: the graphs are plain PyTorch modules over the transformers checkpoint.
+Cohere Transcribe 2 (model_type `cohere_asr_v2`) takes the same route into LiteRT-LM's Whisper type
+(section [Cohere Transcribe 2](#cohere-transcribe-2-cohere_asr_v2-the-whisper-type)).
 
 ```bash
 uv run python scripts/convert.py nvidia/parakeet-tdt-0.6b-v3 --smoke   # model_type parakeet_tdt takes the route by itself
 uv run python scripts/convert.py <org>/<parakeet-tdt finetune> --task asr
+uv run python scripts/convert.py CohereLabs/cohere-transcribe-2.0-nano  # model_type cohere_asr_v2, the Whisper type
 # -> out/<name>/<name>_int8.litertlm, <name>.lock.json, convert_report.json, asr_gate.json
 ```
 
@@ -46,6 +49,8 @@ transformers 5.14.1).
 | model_type | route | why |
 |---|---|---|
 | `parakeet_tdt` (transformers `ParakeetForTDT`) | converted | nvidia/parakeet-tdt-0.6b-v3 and finetunes saved with transformers |
+| `cohere_asr_v2` (Cohere Transcribe 2) | converted, as the Whisper type | CohereLabs/cohere-transcribe-2.0 and -nano; the section [Cohere Transcribe 2](#cohere-transcribe-2-cohere_asr_v2-the-whisper-type) |
+| `cohere_asr` (Cohere Transcribe 03-2026) | refused | its FastConformer with relative-position attention and its decoder are not exported yet |
 | `parakeet_ctc` | refused | an encoder-only CTC graph (`TF_LITE_AUDIO_ENCODER`); this route exports TDT only so far |
 | `parakeet_rnnt` | refused | RNN-T without durations; the v0.19.0 Parakeet runtime decodes TDT logits |
 | `whisper`, `moonshine` | refused | their encoder-decoder graphs are not exported by this route; litert-torch's own `Whisper` and `Moonshine` wrappers (transformers models, no NeMo) get their Speech2TextMetadata in PR #1426 |
@@ -163,6 +168,71 @@ architecture with no `processor_config.json`, so the runtime's default front end
 
   1 word error of 17 (an extra "God." before "gospel."; the clip spans two of the runtime's 5 s windows),
   WER 0.0588: passes the 0.2 bar.
+
+luvette/parakeet-tdt-0.6b-v3-ca at `0f676795f29671bebba3cf4571cd8f902e54a9a1` (a Catalan finetune of the
+same architecture), on an x86-64 Ubuntu 24.04 server without a GPU (2026-12-08): the 73-clip gate WER
+0.0878. Against the author's model (transformers' `ParakeetForTDT.generate` on the whole clip) on the first
+8 clips: 3 texts the same after the gate's normalization, 16 word edits of 198; the differences sit where the
+runtime's 5 s windows meet ("roast beef looming" became "Blooming before"), the windowing noted above.
+
+## Cohere Transcribe 2 (`cohere_asr_v2`): the Whisper type
+
+Cohere Transcribe 2 (CohereLabs/cohere-transcribe-2.0 and -nano, 2026-12-04) is an attention
+encoder-decoder: a Conformer encoder (rotary positions, per-head QK RMSNorm, SwiGLU, 8x subsampling)
+and a Transformer decoder (grouped-query self-attention, cross-attention, RoPE) that writes the transcript
+after a 6-token prompt. LiteRT-LM has no type of its own for it; its Whisper type carries everything the
+model needs, because the Speech2TextMetadata states the front end, the prompt and the stop token:
+
+- the front end: Cohere's feature extractor is NeMo's (16 kHz, pre-emphasis 0.97, 512-point FFT, 160-sample
+  hop, power spectrum, 128 Slaney mel bins, log(x + 2^-24), per-bin mean and std over the clip's frames), the
+  one the runtime computes for Parakeet. The metadata sets `n_fft` 512, `n_mels` 128, `hop_length` 160,
+  `preemphasis` 0.97, `mel_floor` 2^-24, `slaney_mel`, `power_spectrum` and `norm_type` NONE, so the Whisper
+  session's own defaults (`n_fft` 400, Whisper's normalization) never apply; `n_frames` 3000 = a 30 s window.
+- the prompt: `decode_start_token_ids` = the word-start token and
+  `<|startofcontext|><|startoftranscript|><|pnc|><|verbatim|><|en|>` (13764, 7, 4, 5, 221, 62 for both
+  models), the prompt `CohereAsrV2Processor.apply_transcription_request(audio, language="en")` writes;
+  `decode_stop_token_id` = `<|endoftext|>` (3). The language is fixed when the file is written
+  (`--language` of the export; English by default).
+- the decoder: LiteRT-LM v0.19.0's Whisper session runs `StatelessDecoder` (`omni/speech2text/whisper.cc`,
+  `stateless_decoder.cc`): each step feeds the whole token buffer with a causal mask and reads the logits at
+  the current position. On LiteRT-LM main (2026-12-07) the session first tries a stateful decoder, which
+  refuses this graph (its state inputs and outputs do not pair up: InvalidArgument) and falls back to the
+  same stateless decoder.
+
+MediaPipe 1.2.0's `AudioTranscriber` picks the Whisper session from the file's content:
+litert-community/whisper-tiny's `whisper_tiny_30s_i8.litertlm`, copied to `model.litertlm`, transcribed the
+same two clips as under its own name (Linux, 2026-12-08).
+
+The `.tflite` (`asr/export_cohere_asr_v2.py`; shapes for -nano, whose decoder has 4 layers of 8 heads × 128):
+
+| signature | inputs | outputs |
+|---|---|---|
+| `encode` | `args_0` [1, 128, 3000] f32 (the runtime's log-mel, mel-major) | `output_0` [8, 8, 375, 128] f32 (each decoder layer's cross-attention keys and values, computed once per window), `output_1` [1, 1, 1, 375] f32 (0 on the clip's encoder frames, -1e9 on the padding) |
+| `decode` | `args_0`, `args_1` = the encode outputs, `args_2` [1, 192] i32 tokens, `args_3` [1, 1, 192, 192] f32 causal mask | `output_0` [1, 192, 16384] f32 logits |
+
+The runtime writes exact zeros after the clip's frames, so the encoder counts the frames itself (a frame with
+any non-zero mel value) and masks the padding where transformers masks it with the feature extractor's
+attention mask: around each subsampling convolution, in the self-attention keys, before the depthwise
+convolution and in the decoder's cross-attention. 192 token slots hold the prompt and the transcript of a full
+window (transformers wrote 126 tokens for the longest LibriSpeech dummy clip, 29.4 s). transformers 5.14.1 has
+no `cohere_asr_v2`, so the export reads `model.safetensors` into plain PyTorch modules under the checkpoint's own
+tensor names; `--parity <npz>` checks them against an encoder output and decoder logits written with
+transformers main.
+
+### Measured (2026-12-08, x86-64 Ubuntu 24.04 server, no GPU)
+
+CohereLabs/cohere-transcribe-2.0-nano at `5c711e69110b7a9759876fe2e1ad4d831ab7bdc8`:
+
+- against transformers main (`4d3c8dcf`, float32, the first LibriSpeech clip): the export's PyTorch modules
+  give the encoder output within 3.8e-7 and the decoder logits within 1.8e-5 of transformers', the same argmax
+  at every position; the PyTorch modules, the float32 `.tflite` and the int8 `.tflite` each decode the 25
+  tokens `generate` writes for that clip.
+- export 80 s; int8 `.tflite` 450,825,104 B (float32: 1.65 GiB); the bundle 451,267,472 B, sha256
+  `9b7a968c1f7f0b1ca57da73f179fb547ff940896c98cf912e24a807655e5d910`.
+- the 73-clip gate (MediaPipe 1.2.0, CPU): WER 0.0278. Its transcribe calls took 110 s for 481 s of audio.
+- against the author's model (transformers main, `apply_transcription_request(language="en")`, greedy) on
+  the first 8 clips: 7 texts the same after the gate's normalization; the 29.4 s clip differs in 3 words of 66
+  ("UpGuards and Adam" / "up guards and atom").
 
 ## Not done yet
 

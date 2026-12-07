@@ -11,7 +11,8 @@ cache and passes it as --parquet; run alone, this script downloads it into --cac
 first, 1272-128104-0000 (5.86 s: two of the runtime's 5 s windows); --clips 73 takes all of them (the gate).
 --wav / --ref scores one file of your own instead. --preflight (no bundle) only loads MediaPipe's native library, the
 check scripts/asr_route.py runs before an export: on Linux that library links libEGL.so.1 and libGLESv2.so.2, which a
-headless server may lack (Debian/Ubuntu: apt-get install libegl1 libgles2). Every clip goes through a fresh transcriber, one call with
+headless server may lack (Debian/Ubuntu: apt-get install libegl1 libgles2). --save-clip writes the first clip as
+.npy for an export's own checks (the converter's environment has no parquet reader). Every clip goes through a fresh transcriber, one call with
 end_of_stream=True. The word error rate is over lowercased words with punctuation dropped and the transcript's
 spoken-form abbreviations expanded (mr -> mister, ...), summed over the clips (edits / reference words).
 Exit 0 = every clip produced text and the WER is at most --bar, 1 = not, 3 = the run failed. One JSON report.
@@ -81,6 +82,9 @@ def main():
     ap.add_argument("bundle", nargs="?")
     ap.add_argument("--preflight", action="store_true",
                     help="only load MediaPipe's native library (no bundle, no clips): exit 0 = it loads")
+    ap.add_argument("--save-clip", metavar="OUT_NPY",
+                    help="only write the first clip of --parquet as float32 .npy (and OUT_NPY.json: id, sample "
+                         "rate, transcript), for an export's own checks in the converter's environment")
     ap.add_argument("--clips", type=int, default=1)
     ap.add_argument("--wav")
     ap.add_argument("--ref")
@@ -93,6 +97,13 @@ def main():
         from mediapipe.tasks.python.core import mediapipe_c_bindings
         mediapipe_c_bindings.load_raw_library()
         print("preflight: MediaPipe's native library loads", flush=True)
+        return 0
+    if a.save_clip:
+        import numpy as np
+        cid, x, sr, ref = next(dummy_clips(a.cache, 1, a.parquet))
+        np.save(a.save_clip, (x.mean(axis=1) if x.ndim > 1 else x).astype(np.float32))
+        with open(a.save_clip + ".json", "w") as f:
+            json.dump({"id": cid, "sample_rate": sr, "reference": ref}, f)
         return 0
     if not a.bundle:
         ap.error("a bundle is required (or --preflight)")

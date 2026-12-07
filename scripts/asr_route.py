@@ -4,13 +4,14 @@
 
 Taken with --task asr, or without it when config.json's model_type is a standalone speech recognition type. Today
 it converts transformers' ParakeetForTDT checkpoints (model_type parakeet_tdt: nvidia/parakeet-tdt-0.6b-v3 and its
-finetunes saved by transformers); every other speech recognition type is refused with its reason. Design, the field
-by field match with litert-torch PR #1426 and the measurements: docs/asr-route.md.
+finetunes saved by transformers) and Cohere Transcribe 2 (model_type cohere_asr_v2: CohereLabs/cohere-transcribe-2.0
+and -nano); every other speech recognition type is refused with its reason. Design, the field by field match with
+litert-torch PR #1426 and the measurements: docs/asr-route.md.
 
   1. entry gate   config.json and the repo's files (convert.py's gated check has already run)
   2. fetch        the configs, tokenizer.json and the safetensors at the pinned commit, each checked against the Hub
-  3. convert      asr/export_parakeet_tdt.py in this environment (litert-torch 0.9.4, transformers 5.14.1): the
-                  encode / decode / decode_1 graphs, int8 weights (dynamic_wi8_afp32), PyTorch checks
+  3. convert      asr/export_<model_type>.py in this environment (litert-torch 0.9.4, transformers 5.14.1): the
+                  encode / decode (/ decode_1) graphs, int8 weights (dynamic_wi8_afp32), PyTorch checks
   4. bundle       asr/pack_speech2text.py in the asr/ environment (asr/uv.lock: litert-lm-builder 0.19.0) with the
                   header's uuid and timestamp derived from the source
   5. gate         asr/smoke.py in the asr/ environment (mediapipe 1.2.0 AudioTranscriber, CPU): --smoke = one
@@ -33,12 +34,21 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 ASR_ENV = REPO_ROOT / "asr"
-EXPORTERS = {"parakeet_tdt": ASR_ENV / "export_parakeet_tdt.py"}
+EXPORTERS = {"parakeet_tdt": ASR_ENV / "export_parakeet_tdt.py",
+             "cohere_asr_v2": ASR_ENV / "export_cohere_asr_v2.py"}
+# Each exporter's window: the export arguments the lock records. Parakeet = litert-community/parakeet-tdt-0.6b-v3's
+# 5 s stateful export; Cohere Transcribe 2 = the Whisper runtime's 30 s window with 192 token slots (the decoder
+# prompt's 6 included; transformers wrote 126 for the longest LibriSpeech dummy clip, 29.4 s).
+WINDOWS = {"parakeet_tdt": {"input_sec": 5.0, "stateful_after": 4},
+           "cohere_asr_v2": {"input_sec": 30.0, "decode_tokens": 192}}
 # Standalone speech recognition model types this route answers for (with a refusal when unsupported).
 # LLM-based speech recognition (qwen3_asr, granite_speech, voxtral, ...) is not here: those are audio-in
 # LLM bundles (LlmMetadata + an audio encoder), REPRODUCE.md "Qwen3-ASR-1.7B" and the other audio-in entries.
 STANDALONE_ASR = {
     "parakeet_tdt": None,
+    "cohere_asr_v2": None,
+    "cohere_asr": "Cohere Transcribe (03-2026: a FastConformer with relative-position attention and a Transformer "
+                  "decoder) is not exported by this route yet; it exports cohere_asr_v2 (Cohere Transcribe 2)",
     "parakeet_ctc": "an encoder-only CTC graph (Speech2TextMetadata TF_LITE_AUDIO_ENCODER); this route exports "
                     "TDT only so far",
     "parakeet_rnnt": "RNN-T without durations: LiteRT-LM v0.19.0's Parakeet runtime decodes TDT logits",
@@ -51,7 +61,6 @@ STANDALONE_ASR = {
 }
 SOURCE_FILES = ("config.json", "generation_config.json", "processor_config.json", "preprocessor_config.json",
                 "tokenizer.json", "tokenizer_config.json")
-INPUT_SEC, STATEFUL_AFTER = 5.0, 4  # litert-community/parakeet-tdt-0.6b-v3's 5 s stateful export
 SMOKE_CLIPS, SMOKE_BAR = 1, 0.2
 GATE_CLIPS, GATE_BAR = 73, 0.10
 # the gate's clips (asr/smoke.py checks the file's sha256): 73 LibriSpeech dev-clean utterances, CC BY 4.0
@@ -109,7 +118,8 @@ def run(cv, args, report, info, api, out_dir):
                                         "route knows"
         cv.refuse(report, "asr_unsupported", f"{mt}: {why}",
                   "supported: model_type parakeet_tdt (transformers ParakeetForTDT, e.g. "
-                  "nvidia/parakeet-tdt-0.6b-v3); docs/asr-route.md lists the rest")
+                  "nvidia/parakeet-tdt-0.6b-v3) and cohere_asr_v2 (CohereLabs/cohere-transcribe-2.0, -nano); "
+                  "docs/asr-route.md lists the rest")
     if args.recipe != "int8":
         cv.refuse(report, "asr_recipe", f"--recipe {args.recipe}: the ASR route writes int8 weights only "
                   "(dynamic_wi8_afp32, the form of litert-community/parakeet-tdt-0.6b-v3's i8 file)",
@@ -126,7 +136,7 @@ def run(cv, args, report, info, api, out_dir):
     names = sorted(set(weights) | {f for f in picked if f in SOURCE_FILES})
     report["decisions"]["source_files"] = names
     report["decisions"]["params"] = getattr(getattr(info, "safetensors", None), "total", None)
-    report["decisions"]["window"] = {"input_sec": INPUT_SEC, "stateful_after": STATEFUL_AFTER}
+    report["decisions"]["window"] = dict(WINDOWS[mt])
     if side_env(["-V"]) is None:
         cv.fail("uv not found: the bundle and gate steps run in the asr/ environment", stage="gate",
                 code=2)
@@ -156,11 +166,30 @@ def run(cv, args, report, info, api, out_dir):
     report["stage"] = "convert"
     work = out_dir / "asr_work"
     exporter = EXPORTERS[mt]
-    export_args = [str(snap), str(work), "--input-sec", str(INPUT_SEC), "--stateful-after", str(STATEFUL_AFTER),
-                   "--recipe", "int8"]
+    export_args = [str(snap), str(work)]
+    for k, v in WINDOWS[mt].items():
+        export_args += ["--" + k.replace("_", "-"), str(v)]
+    export_args += ["--recipe", "int8"]
+    check_args = []  # not in the lock: they choose the export's own checks, not the bytes
+    if mt == "cohere_asr_v2":
+        # the Cohere export checks its graphs on the gate's first clip (random features give no transcript),
+        # written as .npy in the asr/ environment (the converter's environment has no parquet reader)
+        work.mkdir(parents=True, exist_ok=True)
+        clip = work / "check_clip.npy"
+        try:
+            p = subprocess.run(side_env([ASR_ENV / "smoke.py", "--parquet", clip_file(), "--save-clip", clip]),
+                               capture_output=True, text=True, env=side_env_vars())
+            if p.returncode == 0 and clip.exists():
+                check_args = ["--clip-npy", str(clip)]
+            else:
+                print(f"NOTE: the check clip was not written ({(p.stderr.strip().splitlines() or [''])[-1]}); the "
+                      "export checks its graphs on random features", file=sys.stderr)
+        except Exception as e:  # noqa: BLE001 — the export then checks on random features
+            print(f"NOTE: the gate's clips are not available ({type(e).__name__}); the export checks its graphs "
+                  "on random features", file=sys.stderr)
     cv.write_report(report)
     t0 = time.time()
-    rc = subprocess.call([sys.executable, str(exporter), *export_args])
+    rc = subprocess.call([sys.executable, str(exporter), *export_args, *check_args])
     exp_path = work / "export.json"
     exp = json.loads(exp_path.read_text()) if exp_path.exists() else {}
     if rc == 2:

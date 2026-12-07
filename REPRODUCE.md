@@ -6449,3 +6449,15 @@ Run on 2026-11-15 (the int8 file 15:13–16:37 JST, the CPU file 18:02–19:42 J
 - The environment: `requirements.txt` is the whole environment the conversion ran in (79 packages, frozen from it) and tiktoken 0.14.0 for step 1, the tokenizer, with one difference, `backports-strenum` 1.2.8 for 1.3.1: 1.3.1 declares Python < 3.11 and pip does not install it on 3.12, and on Python 3.11 or later the packages that require it import `enum.StrEnum` instead. litert-torch is installed from source at `67f11e89` with `--no-deps`. This run's venv (Python 3.12.13) passes `pip check`, and its `pip freeze` lists the pins of `requirements.txt` and litert-torch at `67f11e89`, nothing else.
 - The files need a runtime with SiLU in the `moe` op: LiteRT-LM 0.19.2 and 0.19.1 from PyPI refuse them on the CPU (`moe node #708 unsupported activation='silu'`) and on the GPU (`moe only supports activation='gelu_tanh' (or its legacy spelling 'gelu')`). The README has the build with LiteRT pull requests #11192 and #11188.
 - How each part was checked: the README. Speeds and answers: the model card.
+
+## Cohere Transcribe 2 nano (`cohere_asr_v2`) — speech recognition as LiteRT-LM's Whisper type, through convert.py's speech recognition route (2026-12-08)
+
+```bash
+uv run python scripts/convert.py CohereLabs/cohere-transcribe-2.0-nano --revision 5c711e69110b7a9759876fe2e1ad4d831ab7bdc8
+# -> out/cohere-transcribe-2.0-nano/cohere-transcribe-2.0-nano_int8.litertlm, .lock.json, convert_report.json, asr_gate.json
+```
+
+model_type `cohere_asr_v2` takes the speech recognition route by itself ([`docs/asr-route.md`](docs/asr-route.md), section "Cohere Transcribe 2"). `asr/export_cohere_asr_v2.py` writes the Conformer encoder and the Transformer decoder as plain PyTorch modules over `model.safetensors` (transformers 5.14.1 has no `cohere_asr_v2`) into the `encode` / `decode` signatures that LiteRT-LM's Whisper session runs with its stateless decoder; the Speech2TextMetadata states the NeMo front end (512-point FFT, 128 Slaney mel bins, per-bin normalization), the English prompt `13764, 7, 4, 5, 221, 62` and the stop token 3. The int8 weights are `dynamic_wi8_afp32`, as for Parakeet.
+
+- The file: 451,267,472 B, sha256 `9b7a968c1f7f0b1ca57da73f179fb547ff940896c98cf912e24a807655e5d910` (x86-64 Ubuntu 24.04, `PYTHONHASHSEED=0`); sections Speech2TextMetadata, the repo's `tokenizer.json`, the `.tflite` (450,825,104 B).
+- The checks: the export's modules against transformers main (`4d3c8dcf`): encoder output within 3.8e-7, decoder logits within 1.8e-5, the same argmax at every position; the float32 and the int8 `.tflite` decode the same 25 tokens as `generate` on the first LibriSpeech clip. The 73-clip gate through MediaPipe 1.2.0 on the CPU: WER 0.0278.
