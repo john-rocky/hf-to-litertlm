@@ -56,7 +56,8 @@ FORMAT_CONTENT = """{%- macro format_content(content) -%}
 MACRO_SOURCE = "LiteRT-LM a8178d7d models/qwen3/chat_template.jinja (format_content, Apache-2.0)"
 
 QUOTED = r"'(?:\\.|[^'\\])*'|\"(?:\\.|[^\"\\])*\""
-ACCESS = r"\b(?:messages\[0\]|message)(?:\.content|\[\s*['\"]content['\"]\s*\])"
+# the loop variable of `{% for m in messages %}`: its content reads are message reads under another name
+LOOP_VAR = re.compile(r"\{%-?\s*for\s+([A-Za-z_]\w*)\s+in\s+(?:messages|loop_messages)\b")
 GET = (r"(?P<obj>\b[A-Za-z_]\w*(?:\.[A-Za-z_]\w*|\[[^\[\]]*\])*)\.get\(\s*(?P<key>'[^'\\]*'|\"[^\"\\]*\")\s*\)"
        r"(?P<none>\s+is\s+(?:not\s+)?none\b)?")
 # a content read of any name, for naming what a failed proof left unwrapped
@@ -134,7 +135,10 @@ def rewrite_get(source):
 
 def wrap_content_reads(source):
     """The dual form: every direct content read through format_content, the macro in front."""
-    body, n = edit_expressions(source, ACCESS, lambda m: "format_content(" + m.group(0) + ")")
+    names = sorted({"message", *LOOP_VAR.findall(source)} - {"messages"})
+    access = (r"\b(?:messages\[0\]|" + "|".join(map(re.escape, names)) + r")"
+              r"(?:\.content|\[\s*['\"]content['\"]\s*\])")
+    body, n = edit_expressions(source, access, lambda m: "format_content(" + m.group(0) + ")")
     return FORMAT_CONTENT + "\n" + body, n
 
 
