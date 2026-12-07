@@ -19,7 +19,13 @@ budget thinking and never reach the later answers (a false fail, not a collapse)
 Per-question isolates the model's actual correctness and still catches any
 collapse (a broken quant degenerates on every question, not just one).
 
-    python3 scripts/verify_quality.py <model.litertlm> [--min-correct N] [--json out.json]
+    python3 scripts/verify_quality.py <model.litertlm> [--min-correct N] [--reference run.json]
+                                      [--json out.json]
+
+With --reference, the bar comes from the source model: a float32 run of the author's model (a JSON with
+"dtype": "float32" and a "prompts" list whose entries have "messages" and "decoded_text") is scored with the
+same answer_ok, and the bar is that score, never above --min-correct. A source model that answers 4 of the 8 right cannot be asked to convert into one that answers
+6. The degenerate check is unchanged. Without --reference the bar is --min-correct (default 6).
 
 Exit 0 = PASS (safe to publish), 1 = FAIL (do not publish), 2 = harness error.
 """
@@ -161,6 +167,36 @@ def degenerate(text):
     return False
 
 
+class ReferenceFileError(ValueError):
+    pass
+
+
+def reference_score(path):
+    """(score, {label: ok}) of the source model's own answers to the 8 questions, read from a float32 reference
+    run (see the module doc) and judged by answer_ok on strip_think(decoded_text). Each question must appear
+    exactly once, as messages equal to one user message whose content is the question and SUFFIX. Raises ReferenceFileError otherwise."""
+    try:
+        data = json.loads(Path(path).read_text())
+    except (OSError, ValueError) as e:
+        raise ReferenceFileError(f"cannot read reference {path}: {e}") from e
+    if not isinstance(data, dict) or data.get("dtype") != "float32":
+        raise ReferenceFileError(f"reference {path} is not a float32 run (dtype {data.get('dtype') if isinstance(data, dict) else None!r})")
+    prompts = data.get("prompts")
+    if not isinstance(prompts, list):
+        raise ReferenceFileError(f"reference {path} has no prompts list")
+    oks = {}
+    for label, q, pat in QUESTIONS:
+        want = [{"role": "user", "content": q + SUFFIX}]
+        hits = [p for p in prompts if isinstance(p, dict) and p.get("messages") == want]
+        if len(hits) != 1:
+            raise ReferenceFileError(f"reference {path} holds question {label!r} {len(hits)} times (needs exactly 1)")
+        text = hits[0].get("decoded_text")
+        if not isinstance(text, str):
+            raise ReferenceFileError(f"reference {path}: question {label!r} has no decoded_text")
+        oks[label] = answer_ok(pat, strip_think(text))
+    return sum(oks.values()), oks
+
+
 class VerifierStartupError(RuntimeError):
     pass
 
@@ -224,6 +260,9 @@ def main():
                          "from the stock export (e.g. qwen3_5) are not GPU-"
                          "delegable, and the verifier's default engine path "
                          "fails outright instead of falling back — pass cpu")
+    ap.add_argument("--reference",
+                    help="float32 run of the source model (JSON: dtype, prompts[].messages, .decoded_text): the bar becomes "
+                         "its own score on the 8 questions, never above --min-correct")
     ap.add_argument("--json", help="write a JSON report to this path")
     ap.add_argument("--name", help="display name (default: parent dir name)")
     args = ap.parse_args()
@@ -237,6 +276,16 @@ def main():
               f"  build it: swift build -c release --package-path ~/code/litert-mac-verify",
               file=sys.stderr)
         return 127
+
+    bar, ref = args.min_correct, None
+    if args.reference:
+        try:
+            ref_score, ref_oks = reference_score(args.reference)
+        except ReferenceFileError as e:
+            print(f"ERROR: {e}", file=sys.stderr)
+            return 2
+        bar = min(args.min_correct, ref_score)
+        ref = {"path": str(args.reference), "score": ref_score, "ok": ref_oks}
 
     name = args.name or model.parent.name
     print(f"== quality gate: {name} ==")
@@ -280,20 +329,24 @@ def main():
     score = sum(r["ok"] for r in results)
     any_degen = any(r["degenerate"] for r in results)
     median_tok = sorted(toks)[len(toks) // 2] if toks else None
-    passed = (score >= args.min_correct) and (not any_degen)
+    passed = (score >= bar) and (not any_degen)
 
     print(f"\n   correct: {score}/8   degenerate: {'⚠️ YES' if any_degen else 'no'}"
           f"   decode~{median_tok:.0f} tok/s" if median_tok else
           f"\n   correct: {score}/8   degenerate: {'⚠️ YES' if any_degen else 'no'}")
     print(f"   VERDICT: {'✅ PASS — safe to publish' if passed else '❌ FAIL — do NOT publish'}"
-          f"  (threshold {args.min_correct}/8, non-degenerate)")
+          f"  (threshold {bar}/8, non-degenerate)")
+    if ref:
+        print(f"   threshold from the float32 reference: it scores {ref['score']}/8 "
+              f"(bar = min(--min-correct {args.min_correct}, {ref['score']}); {ref['path']})")
 
     if args.json:
         report = {
             "name": name, "model": str(model),
             "score": score, "of": 8, "degenerate": any_degen,
             "median_decode_tok_s": median_tok,
-            "min_correct": args.min_correct, "passed": passed,
+            "min_correct": bar, "passed": passed,
+            **({"min_correct_asked": args.min_correct, "reference": ref} if ref else {}),
             "questions": [{k: r[k] for k in ("label", "ok", "retried", "degenerate", "answer")}
                           for r in results],
         }

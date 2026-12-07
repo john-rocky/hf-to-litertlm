@@ -11,6 +11,7 @@ a passage cut here for length); the two marked "made up" show a case no record h
     VERIFY_QUALITY=/path/to/verify_quality.py python3 scripts/test_verify_quality.py   # another copy of it
 """
 import importlib.util
+import json
 import os
 import re
 import unittest
@@ -105,6 +106,119 @@ class Judge(unittest.TestCase):
         self.assertEqual(vq.strip_think("[thought] 42 [/thought]\n\n7"), "7")
         self.assertEqual(vq.strip_think("<think>17 + 25 = 42, so"), "")  # cut off mid-thought
         self.assertEqual(vq.strip_think("42"), "42")
+
+
+# The eight answers of udgamlabs/alder-1.6b (revision f306965c) in float32 transformers on the Mac CPU, greedy
+# (2026-12-06): the source model answers 4 of the 8 right.
+ALDER_FLOAT32 = {
+    "17+25=42": "42.",
+    "capital=Tokyo": "Tokyo.",
+    "opp(hot)=cold": "cold.",
+    "days/week=7": "Monday is the 1st day of the week. Tuesday is the 2nd, Wednesday the 3rd, Thursday the 4th, "
+                   "Friday the 5th, Saturday the 6th, Sunday the 7th, and so on.",
+    "thanks(fr)=merci": "Bonjour! I'm sorry, but I don't have a direct translation for \"thank you\" in French. "
+                        "However, you can say \"bonjour\" (literally \"hello\") in French, which is a common way to "
+                        "express gratitude.",
+    "8*7=56": "56.",
+    "0.9>0.11": "0.11 is larger than 0.09.",
+    "rhyme=blue": "violet",
+}
+RIGHT8 = {"17+25=42": "42", "capital=Tokyo": "Tokyo", "opp(hot)=cold": "cold", "days/week=7": "7",
+          "thanks(fr)=merci": "Merci", "8*7=56": "56", "0.9>0.11": "0.9 is larger.", "rhyme=blue": "blue"}
+
+FAKE_VERIFIER = '''import json, os, sys
+answers = json.load(open(os.environ["FAKE_ANSWERS"]))
+print("OUTPUT: [" + answers[sys.argv[2]].replace("\\n", "⏎") + "]")
+'''
+
+
+@unittest.skipUnless(hasattr(vq, "reference_score"), "verify_quality.py before --reference")
+class ReferenceBar(unittest.TestCase):
+    """--reference: the bar is the float32 source model's own score, never above --min-correct."""
+
+    def setUp(self):
+        import tempfile
+        self.dir = Path(tempfile.mkdtemp(prefix="vq-ref-"))
+        self.addCleanup(__import__("shutil").rmtree, self.dir, True)
+
+    def reference(self, answers, dtype="float32", drop=None, extra=()):
+        prompts = [{"id": f"gate-{i:02d}", "label": label,
+                    "messages": [{"role": "user", "content": q + vq.SUFFIX}], "decoded_text": answers[label]}
+                   for i, (label, q, _) in enumerate(vq.QUESTIONS, 1) if label != drop]
+        prompts += [{"id": "chat-01", "messages": [{"role": "user", "content": "Hi"}], "decoded_text": "Hello."}]
+        prompts += list(extra)
+        path = self.dir / f"ref-{len(list(self.dir.iterdir()))}.json"
+        path.write_text(json.dumps({"dtype": dtype, "prompts": prompts}))
+        return path
+
+    def gate(self, candidate, *extra):
+        """(exit code, JSON report) of verify_quality.py on a fake model whose answers are `candidate`."""
+        import subprocess
+        import sys
+        model = self.dir / "m.litertlm"
+        model.write_bytes(b"x")
+        verifier = self.dir / "fake_verifier.py"
+        verifier.write_text(FAKE_VERIFIER)
+        answers = self.dir / "answers.json"
+        answers.write_text(json.dumps({q + vq.SUFFIX: candidate[label] for label, q, _ in vq.QUESTIONS}))
+        out = self.dir / "report.json"
+        proc = subprocess.run([sys.executable, PATH, str(model), "--verifier", str(verifier), "--json", str(out),
+                               *extra], capture_output=True, text=True,
+                              env=dict(os.environ, FAKE_ANSWERS=str(answers)))
+        return proc.returncode, (json.loads(out.read_text()) if out.exists() else None)
+
+    def test_reference_score_alder(self):
+        score, oks = vq.reference_score(self.reference(ALDER_FLOAT32))
+        self.assertEqual(score, 4)
+        self.assertEqual([label for label, ok in oks.items() if not ok],
+                         ["days/week=7", "thanks(fr)=merci", "0.9>0.11", "rhyme=blue"])
+
+    def test_bad_references_refused(self):
+        bad = [self.reference(ALDER_FLOAT32, dtype="bfloat16"),
+               self.reference(ALDER_FLOAT32, drop="rhyme=blue"),
+               self.reference(ALDER_FLOAT32, extra=[{"messages": [{"role": "user", "content": vq.QUESTIONS[0][1]
+                                                                   + vq.SUFFIX}], "decoded_text": "42"}])]
+        missing = self.dir / "none.json"
+        for path in bad + [missing]:
+            with self.subTest(path=path.name), self.assertRaises(vq.ReferenceFileError):
+                vq.reference_score(path)
+        rc, report = self.gate(ALDER_FLOAT32, "--reference", str(bad[0]))
+        self.assertEqual((rc, report), (2, None))
+
+    def test_source_answers_pass_with_reference_only(self):
+        rc, report = self.gate(ALDER_FLOAT32)
+        self.assertEqual((rc, report["score"], report["min_correct"], report["passed"]), (1, 4, 6, False))
+        self.assertNotIn("reference", report)
+        rc, report = self.gate(ALDER_FLOAT32, "--reference", str(self.reference(ALDER_FLOAT32)))
+        self.assertEqual((rc, report["score"], report["min_correct"], report["passed"]), (0, 4, 4, True))
+        self.assertEqual((report["min_correct_asked"], report["reference"]["score"]), (6, 4))
+
+    def test_below_the_source_fails(self):
+        worse = dict(ALDER_FLOAT32, **{"8*7=56": "54."})
+        rc, report = self.gate(worse, "--reference", str(self.reference(ALDER_FLOAT32)))
+        self.assertEqual((rc, report["score"], report["min_correct"]), (1, 3, 4))
+
+    def test_bar_never_above_min_correct(self):
+        ref = str(self.reference(RIGHT8))
+        six = dict(RIGHT8, **{"rhyme=blue": "violet", "0.9>0.11": "0.11"})
+        rc, report = self.gate(six, "--reference", ref)
+        self.assertEqual((rc, report["score"], report["min_correct"]), (0, 6, 6))
+        rc, report = self.gate(six, "--reference", ref, "--min-correct", "7")
+        self.assertEqual((rc, report["min_correct"]), (1, 7))
+
+    def test_degenerate_still_fails(self):
+        loop = dict(ALDER_FLOAT32, **{"thanks(fr)=merci": "merci merci merci merci merci merci merci merci merci "
+                                                          "merci merci merci"})
+        rc, report = self.gate(loop, "--reference", str(self.reference(ALDER_FLOAT32)))
+        self.assertEqual((rc, report["score"], report["min_correct"], report["degenerate"], report["passed"]),
+                         (1, 5, 4, True, False))
+
+    def test_reference_reasoning_not_scored(self):
+        """The reference's answer is read after its reasoning, as the candidate's is."""
+        think = dict(ALDER_FLOAT32, **{"rhyme=blue": "<think>violets are blue</think>violet",
+                                       "0.9>0.11": "<think>0.9 is larger</think>0.9 is larger."})
+        score, oks = vq.reference_score(self.reference(think))
+        self.assertEqual((score, oks["rhyme=blue"], oks["0.9>0.11"]), (5, False, True))
 
 
 if __name__ == "__main__":

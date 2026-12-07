@@ -44,7 +44,8 @@ adaptation for the runtime). It adds only:
   2. two opt-ins — EXTERNALIZE_EMBEDDER when the model is >=3B params (keeps
      the main weights section under the iOS ~2GiB mmap limit), and the proven
      int4 recipe (blockwise-32 OCTAV + int8 embedding) behind --int4;
-  3. an exit gate — scripts/verify_quality.py (8 questions, bar 6/8), with a
+  3. an exit gate — scripts/verify_quality.py (8 questions, bar 6/8, or the source
+     model's own score when --reference gives its float32 answers and it is lower), with a
      3200-token budget for <think> models so a long thought is not scored as
      degeneracy; plus a template lint that WARNS (does not block) when the
      embedded Jinja needs Python-style methods — current runtimes render
@@ -119,8 +120,15 @@ HASH_SEED = os.environ.get("HF_TO_LITERTLM_HASH_SEED", "0")
 LOCK_VERSION = 1
 
 # --recipe -> the export's quantization_recipe. int8 is the export's own default
-# (dynamic_wi8_afp32); int4 is the proven blockwise-32 OCTAV recipe file.
-RECIPES = {"int8": "dynamic_wi8_afp32", "int4": str(INT4_RECIPE)}
+# (dynamic_wi8_afp32); int4 is the proven blockwise-32 OCTAV recipe file. int8-wo is
+# ai-edge-quantizer's weight_only_wi8_afp32: the same channelwise int8 weights, dequantized to
+# float32 before each layer, so no activation is quantized. It is for a model whose greedy text
+# leaves the float32 source's under dynamic int8 at a token the source picks by a clear margin
+# (a dynamic int8 graph moved such a winner by 0.25 logits; the weight-only graph kept it).
+# It is slower on the CPU than int8.
+RECIPES = {"int8": "dynamic_wi8_afp32", "int8-wo": "weight_only_wi8_afp32",
+           "int4": str(INT4_RECIPE)}
+QUANT_NAMES = {"int8": "default_int8", "int8-wo": "weight_only_int8", "int4": "int4_block32_octav"}
 # The export's defaults (litert-torch 0.9.4 ExportableModuleConfig), passed explicitly so the
 # lock pins them even if a later release moves a default.
 EXPORT_DEFAULTS = {"prefill_lengths": [128], "cache_length": 4096}
@@ -425,11 +433,11 @@ def convert_via_recipe(report, recipe, export_src, out_dir, args):
     import os
     checkout = REPO_ROOT / recipe["checkout"]
     script = REPO_ROOT / recipe["script"]
-    if args.int4:
+    if args.recipe != "int8":
         refuse(report, "recipe_no_int4",
                "this family's recipe ships post-hoc int8 over linears+embedding only "
                "(export-time conv-int8 measurably costs quality on it)",
-               "rerun without --int4")
+               f"rerun without --recipe {args.recipe}")
     if not (checkout / "litert_torch").exists():
         refuse(report, "recipe_checkout_missing",
                f"model_type {report['decisions']['model_type']} converts only via the "
@@ -1119,6 +1127,41 @@ class StageTracker:
         wrap(hf_bundle, "package_model", "bundle")
 
 
+def install_int4_scale_floor(report):
+    """int4 only: floor every blockwise 4-bit symmetric scale at 2^-14 before the weights are
+    quantized with it. ai-edge-quantizer can return a zero or subnormal fp16 block scale for a
+    block of near-zero weights; XNNPACK prepares a blockwise int4 FULLY_CONNECTED layer only when
+    every scale is a normal float (std::isnormal), so one such block stops the CPU engine
+    ("scale 0.000000 at channel N"), and a zero scale also hides a w/0 payload. Which model gets
+    them cannot be told before the export. The floor is a no-op where every scale is normal.
+    Every caller (octav, naive_min_max, gptq) looks the function up as a module attribute at
+    call time, so replacing the attribute is enough. Channelwise and int8 requests pass through.
+    The counts go to convert_report.json decisions.int4_scale_floor."""
+    import numpy as np
+    from ai_edge_quantizer.algorithms.uniform_quantize import uniform_quantize_tensor as uq
+
+    floor = np.float32(2.0 ** -14)
+    stats = {"floor": "2^-14", "tensors": 0, "scales": 0}
+    report["decisions"]["int4_scale_floor"] = stats
+    orig = uq.tensor_zp_scale_from_min_max
+
+    def floored(min_value, max_value, num_bits, symmetric, granularity, clipping_values=None):
+        zp, scale = orig(min_value, max_value, num_bits, symmetric, granularity, clipping_values)
+        if uq.is_blockwise(granularity) and num_bits == 4:
+            if not symmetric:
+                raise ValueError("int4 scale floor: asymmetric blockwise int4 is not covered")
+            low = scale < floor
+            n = int(np.count_nonzero(low))
+            if n:
+                scale = np.where(low, floor, scale).astype(scale.dtype)
+                stats["tensors"] += 1
+                stats["scales"] += n
+                print(f"int4 scale floor 2^-14: {n} of {scale.size} block scales", flush=True)
+        return zp, scale
+
+    uq.tensor_zp_scale_from_min_max = floored
+
+
 def run_capped(args, out_dir):
     """--max-minutes: rerun this command as a child and kill its process group
     at the cap. The child keeps convert_report.json's `stage` current, so a kill
@@ -1427,11 +1470,15 @@ def main():
                     help="commit sha, branch or tag to convert (default: main, resolved "
                          "to its commit sha; the lock records the sha)")
     ap.add_argument("--recipe", choices=sorted(RECIPES),
-                    help="int8 = the export's dynamic_wi8_afp32 (default); int4 = the "
-                         "proven blockwise-32 OCTAV recipe with an int8 embedding")
+                    help="int8 = the export's dynamic_wi8_afp32 (default); int8-wo = int8 weights "
+                         "with float32 compute (weight_only_wi8_afp32); int4 = the proven "
+                         "blockwise-32 OCTAV recipe with an int8 embedding")
     ap.add_argument("--int4", action="store_true", help="alias of --recipe int4")
     ap.add_argument("--out", help="output dir (default: out/<name>)")
     ap.add_argument("--min-correct", type=int, default=6, help="exit-gate bar (of 8)")
+    ap.add_argument("--reference",
+                    help="float32 run of the source model (JSON: dtype, prompts[].messages, .decoded_text) "
+                         "for the 8-question check: the bar becomes the source model's own score, never above --min-correct")
     ap.add_argument("--keep-merged", action="store_true",
                     help="keep the temporary merged dir of an adapter conversion")
     ap.add_argument("--gate-script",
@@ -1463,6 +1510,17 @@ def main():
                          "docs/asr-route.md). Without it, a standalone speech recognition model_type "
                          "takes the asr route")
     args = ap.parse_args()
+    if args.reference:  # checked before anything downloads
+        other = [f for f, on in (("--gate-script", args.gate_script), ("--smoke", args.smoke),
+                                 ("--no-gate", args.no_gate), ("--check", args.check),
+                                 ("--task asr", args.task == "asr")) if on]
+        if other:
+            ap.error(f"--reference sets the bar of the 8-question check, which {other[0]} does not run")
+        from verify_quality import ReferenceFileError, reference_score
+        try:
+            reference_score(args.reference)
+        except ReferenceFileError as e:
+            ap.error(str(e))
     if args.int4:
         args.recipe = "int4"
     gemma4 = in_gemma4_env()
@@ -1609,7 +1667,7 @@ def main():
     if externalize:
         export_kwargs["externalize_embedder"] = True
     export_kwargs["quantization_recipe"] = RECIPES[args.recipe]
-    report["decisions"]["quantization"] = "int4_block32_octav" if args.int4 else "default_int8"
+    report["decisions"]["quantization"] = QUANT_NAMES[args.recipe]
 
     # ≥3B models get the reduced prefill ladder the shipped Qwen3.5-4B and
     # granite-4.1-3b use (6 prefill lengths + decode = 7 signatures instead of
@@ -1720,6 +1778,8 @@ def main():
         pin_system_metadata(system_metadata["uuid"], system_metadata["creation_timestamp"])
         builder_compat(report)
         StageTracker(report).install()
+        if args.int4:
+            install_int4_scale_floor(report)
         report["stage"] = "load"
         from litert_torch.generative.export_hf.export import export
         t0 = time.time()
@@ -1809,6 +1869,7 @@ def finish_conversion(args, report, out_dir, bundle, lock, lock_path, *, recipe=
     from check_bundle import check as check_bundle
     cli = resolve_litert_lm_cli()
     gate_json = out_dir / "gate.json"
+    gate_json.unlink(missing_ok=True)  # a gate that ends without writing it must not be read as an earlier run's
     t0 = time.time()
     proc = None
     if args.smoke:
@@ -1834,6 +1895,8 @@ def finish_conversion(args, report, out_dir, bundle, lock, lock_path, *, recipe=
         gate_cmd = [sys.executable, str(VERIFY), str(bundle),
                     "--max-tokens", str(max_tokens), "--min-correct", str(args.min_correct),
                     "--json", str(gate_json)]
+        if args.reference:
+            gate_cmd += ["--reference", str(Path(args.reference).resolve())]
         env = None
         if recipe:
             if gate_backend:
@@ -1847,6 +1910,8 @@ def finish_conversion(args, report, out_dir, bundle, lock, lock_path, *, recipe=
         proc = subprocess.run(gate_cmd, text=True, env=env)
         gate = json.loads(gate_json.read_text()) if proc.returncode != 127 and gate_json.exists() else None
         report["gate"] = {k: gate[k] for k in ("score", "of", "degenerate", "passed")} if gate else None
+        if gate and "reference" in gate:  # the bar was min(--min-correct, the source model's own score)
+            report["gate"].update(min_correct=gate["min_correct"], reference=gate["reference"])
         if report["gate"] is not None and not recipe:
             report["gate"]["engine"] = "litert-lm CLI (scripts/litert_lm_cli_verifier.py)"
             report["gate"]["backend"] = gate_backend or "cpu"
@@ -1884,7 +1949,7 @@ def finish_conversion(args, report, out_dir, bundle, lock, lock_path, *, recipe=
         report["failure"] = checked.get("failure") and {**checked["failure"], **failure_fields()}
     elif not passed:
         g = report["gate"] or {}
-        what = (f"8-question gate {g['score']}/8 (bar {args.min_correct}/8"
+        what = (f"8-question check {g['score']}/8 (bar {g.get('min_correct', args.min_correct)}/8"
                 + (", degenerate)" if g.get("degenerate") else ")")
                 if "score" in g else f"gate {args.gate_script or 'harness'} failed (exit "
                 f"{proc.returncode if proc else '?'})")

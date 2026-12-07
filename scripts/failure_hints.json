@@ -80,8 +80,8 @@
       "stages": [
         "generate"
       ],
-      "match": "8-question gate \\d+/8",
-      "hint": "the bundle loads but fails the 8-question gate: read gate.json in the output dir (which answers are wrong, whether they loop) before changing the recipe",
+      "match": "8-question (?:check|gate) \\d+/8",
+      "hint": "the bundle loads but fails the 8-question check: read gate.json in the output dir (which answers are wrong, whether they loop) before changing the recipe",
       "source": "scripts/verify_quality.py (8 questions, bar 6/8, degeneracy check)"
     },
     {

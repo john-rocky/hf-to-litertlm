@@ -88,7 +88,9 @@ with Google.
 ## Rules
 
 1. **A file that loads is not done.** The quality check decides: `scripts/verify_quality.py`, 8 fixed
-   questions, bar 6/8. `convert.py` exits 0 = converted and checked, 1 = converted but the quality check or
+   questions, bar 6/8; with `--reference <float32 run of the source model>` the bar is the source
+   model's own score on the same questions when that is lower (degenerate output still fails).
+   `convert.py` exits 0 = converted and checked, 1 = converted but the quality check or
    the one-prompt check (`scripts/check_bundle.py`) failed, 2 = refused or stopped before any
    download, 3 = any later failure. Report the
    exit code and `out/<model>/convert_report.json`, not "it ran".
