@@ -133,10 +133,29 @@ def rewrite_get(source):
     return text, {k: v for k, v in counts.items() if v}
 
 
+def loop_vars(source):
+    """Names a template loops over its messages with ({% for m in messages %}, also messages[1:] or a filter), read
+    from jinja2's parse tree, so a loop inside a comment or a string names nothing; the regex when it does not parse."""
+    import jinja2
+    from jinja2 import nodes
+    try:
+        tree = jinja2.Environment(extensions=["jinja2.ext.loopcontrols"]).parse(source)
+    except jinja2.TemplateError:
+        return set(LOOP_VAR.findall(source))
+    names = set()
+    for loop in tree.find_all(nodes.For):
+        it = loop.iter
+        while not isinstance(it, nodes.Name) and isinstance(getattr(it, "node", None), nodes.Node):
+            it = it.node  # messages[1:], messages | reverse, ...
+        if isinstance(it, nodes.Name) and it.name in ("messages", "loop_messages") and isinstance(loop.target,
+                                                                                                 nodes.Name):
+            names.add(loop.target.name)
+    return names
+
+
 def wrap_content_reads(source):
     """The dual form: every direct content read through format_content, the macro in front."""
-    code = re.sub(r"\{#.*?#\}", "", source, flags=re.S)  # a loop written inside a Jinja comment names nothing
-    names = sorted({"message", *LOOP_VAR.findall(code)} - {"messages"})
+    names = sorted({"message", *loop_vars(source)} - {"messages"})
     access = (r"\b(?:messages\[0\]|" + "|".join(map(re.escape, names)) + r")"
               r"(?:\.content|\[\s*['\"]content['\"]\s*\])")
     body, n = edit_expressions(source, access, lambda m: "format_content(" + m.group(0) + ")")
