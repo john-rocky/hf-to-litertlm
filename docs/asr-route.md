@@ -15,6 +15,10 @@ uv run python scripts/convert.py <org>/<parakeet-tdt finetune> --task asr
 # -> out/<name>/<name>_int8.litertlm, <name>.lock.json, convert_report.json, asr_gate.json
 ```
 
+On Linux, MediaPipe's native library links `libEGL.so.1` and `libGLESv2.so.2`, which a headless server
+may not have (Debian/Ubuntu: `sudo apt-get install -y libegl1 libgles2`). Before the export, the route
+checks that the library loads (`asr/smoke.py --preflight`) and names the packages when it does not.
+
 `--check` runs the entry gate only; `--smoke` gates on one clip (word error rate ≤ 0.2), the default
 gate on 73 clips (≤ 0.10); `--no-gate` builds and locks only. The clips come through the Hugging Face cache
 (`hf-internal-testing/librispeech_asr_dummy` at `5be91486`, sha256-checked). Exit codes and the report's

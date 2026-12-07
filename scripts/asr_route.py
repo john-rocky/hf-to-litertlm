@@ -136,6 +136,17 @@ def run(cv, args, report, info, api, out_dir):
         print(json.dumps(report, indent=2))
         return 0
 
+    if not args.no_gate:
+        # the gate's runtime must load before the export spends its minutes: MediaPipe's Linux library links
+        # libEGL / libGLESv2, which a headless server may lack (scripts/failure_hints.json names the packages)
+        p = subprocess.run(side_env([ASR_ENV / "smoke.py", "--preflight"]), capture_output=True, text=True,
+                           env=side_env_vars())
+        if p.returncode != 0:
+            err = p.stderr.strip().splitlines()
+            line = next((x for x in reversed(err) if x.startswith("FAIL smoke:")), err[-1] if err else "")
+            cv.fail(f"the gate's runtime (MediaPipe, asr/ environment) does not load: {line}", stage="engine-load",
+                    context=p.stderr[-4000:])
+
     report["stage"] = "fetch"
     snap, cached = cv.download_source(report, args.model, sha, names)
     source_files = cv.verify_source(report, api, args.model, sha, snap, names, cached)
@@ -199,9 +210,12 @@ def run(cv, args, report, info, api, out_dir):
         except Exception as e:  # noqa: BLE001 — one FAIL line
             cv.fail(f"the gate's clips ({CLIPS['repo']}): {type(e).__name__}: {str(e)[:200]}", stage="fetch")
         t0 = time.time()
-        rc = subprocess.call(side_env([ASR_ENV / "smoke.py", bundle, "--clips", clips, "--bar", bar,
-                                       "--parquet", parquet, "--json", gate_json]),
-                             env=side_env_vars())
+        p = subprocess.run(side_env([ASR_ENV / "smoke.py", bundle, "--clips", clips, "--bar", bar,
+                                     "--parquet", parquet, "--json", gate_json]),
+                           env=side_env_vars(), stderr=subprocess.PIPE, text=True)
+        sys.stderr.write(p.stderr[-4000:])
+        rc = p.returncode
+        smoke_fail = next((x for x in reversed(p.stderr.splitlines()) if x.startswith("FAIL smoke:")), "")
         g = json.loads(gate_json.read_text()) if gate_json.exists() else {}
         first = (g.get("clips") or [{}])[0]
         gate = {"kind": "smoke" if args.smoke else "gate", "runtime": g.get("runtime"), "clips": clips, "bar": bar,
@@ -248,7 +262,7 @@ def run(cv, args, report, info, api, out_dir):
                                            **cv.failure_fields())
         else:
             report["failure"] = cv.failure("engine-load", f"asr/smoke.py exit {gate['exit']}: no transcript",
-                                           hint="the FAIL smoke line above names the error",
+                                           context=smoke_fail, hint="the FAIL smoke line above names the error",
                                            **cv.failure_fields())
         cv.write_report(report)
         print(report["failure"]["line"], file=sys.stderr)

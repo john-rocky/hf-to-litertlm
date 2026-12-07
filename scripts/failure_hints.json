@@ -85,6 +85,15 @@
       "source": "scripts/verify_quality.py (8 questions, bar 6/8, degeneracy check)"
     },
     {
+      "id": "asr_gate_system_gl",
+      "stages": [
+        "engine-load"
+      ],
+      "match": "libEGL\\.so|libGLESv2\\.so",
+      "hint": "install the system GL libraries that MediaPipe's Linux library links (Debian/Ubuntu: sudo apt-get install -y libegl1 libgles2), then rerun",
+      "source": "luvette/parakeet-tdt-0.6b-v3-ca on Ubuntu 24.04 (EC2, no GPU): asr/smoke.py OSError libEGL.so.1; after apt-get install libegl1 libgles2 the same bundle transcribed the smoke clip with 0 word errors (2026-12-08)"
+    },
+    {
       "id": "time_cap",
       "stages": [
         "fetch",

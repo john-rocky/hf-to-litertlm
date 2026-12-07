@@ -9,7 +9,9 @@ Default clips: hf-internal-testing/librispeech_asr_dummy at a pinned commit (73 
 16 kHz FLAC, CC BY 4.0; a 9.2 MB parquet, sha256-checked). scripts/asr_route.py fetches it through the Hugging Face
 cache and passes it as --parquet; run alone, this script downloads it into --cache. --clips 1 (the smoke) takes the
 first, 1272-128104-0000 (5.86 s: two of the runtime's 5 s windows); --clips 73 takes all of them (the gate).
---wav / --ref scores one file of your own instead. Every clip goes through a fresh transcriber, one call with
+--wav / --ref scores one file of your own instead. --preflight (no bundle) only loads MediaPipe's native library, the
+check scripts/asr_route.py runs before an export: on Linux that library links libEGL.so.1 and libGLESv2.so.2, which a
+headless server may lack (Debian/Ubuntu: apt-get install libegl1 libgles2). Every clip goes through a fresh transcriber, one call with
 end_of_stream=True. The word error rate is over lowercased words with punctuation dropped and the transcript's
 spoken-form abbreviations expanded (mr -> mister, ...), summed over the clips (edits / reference words).
 Exit 0 = every clip produced text and the WER is at most --bar, 1 = not, 3 = the run failed. One JSON report.
@@ -76,7 +78,9 @@ def dummy_clips(cache, n, parquet=None):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("bundle")
+    ap.add_argument("bundle", nargs="?")
+    ap.add_argument("--preflight", action="store_true",
+                    help="only load MediaPipe's native library (no bundle, no clips): exit 0 = it loads")
     ap.add_argument("--clips", type=int, default=1)
     ap.add_argument("--wav")
     ap.add_argument("--ref")
@@ -85,6 +89,13 @@ def main():
     ap.add_argument("--cache", default=os.path.join("out", "_asr_clips"))
     ap.add_argument("--json")
     a = ap.parse_args()
+    if a.preflight:
+        from mediapipe.tasks.python.core import mediapipe_c_bindings
+        mediapipe_c_bindings.load_raw_library()
+        print("preflight: MediaPipe's native library loads", flush=True)
+        return 0
+    if not a.bundle:
+        ap.error("a bundle is required (or --preflight)")
 
     import numpy as np
     import soundfile as sf
