@@ -135,7 +135,8 @@ def rewrite_get(source):
 
 def wrap_content_reads(source):
     """The dual form: every direct content read through format_content, the macro in front."""
-    names = sorted({"message", *LOOP_VAR.findall(source)} - {"messages"})
+    code = re.sub(r"\{#.*?#\}", "", source, flags=re.S)  # a loop written inside a Jinja comment names nothing
+    names = sorted({"message", *LOOP_VAR.findall(code)} - {"messages"})
     access = (r"\b(?:messages\[0\]|" + "|".join(map(re.escape, names)) + r")"
               r"(?:\.content|\[\s*['\"]content['\"]\s*\])")
     body, n = edit_expressions(source, access, lambda m: "format_content(" + m.group(0) + ")")
