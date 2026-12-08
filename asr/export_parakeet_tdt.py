@@ -16,8 +16,9 @@ parakeet_tdt_0.6b_v3_5s_i8_stateful.tflite, read back 2026-11-03):
   decode_1  the same with U = 1 (the runtime switches to it once the U slots of `decode` are full)
 
 F = round(input_sec * 100) mel frames (10 ms hop), T = the encoder's frames after 8x subsampling, D = 1024 (the
-runtime reads T as numel / 1024), V + 1 = the vocabulary with the blank last, K = len(durations) (the runtime
-reads the duration index as the frame step, so durations must be 0..K-1), L x H = the LSTM's layers x width.
+runtime reads T as numel / 1024), V + 1 = the vocabulary with the blank last, K = len(durations) = 5 (the runtime
+reads the last 5 logits of a row as durations and the duration index as the frame step, so durations must be
+0..4), L x H = the LSTM's layers x width. The mel bin count n_mels goes into the metadata when it is not 128.
 
 The LSTM is written as explicit gates (torch's LSTMCell arithmetic, the token loop unrolled), as in
 parakeet_redux_work/scripts/r2_graphs.py; the joint head runs on [1, T * U, H] (litert-torch PR #1426's
@@ -43,6 +44,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 N_FEATURES_RUNTIME = 1024  # omni/speech2text/tdt_decoder.cc kNumFeatures (v0.19.0)
+N_DURATIONS_RUNTIME = 5  # omni/speech2text/tdt_decoder.cc kNumDurations (v0.19.0): the last 5 logits of a row
 MEL_FRAMES_PER_SECOND = 100  # 10 ms hop; PR #1426 passes mel_frames_per_second=100 for Parakeet
 
 
@@ -117,19 +119,25 @@ def check_config(cfg, fe):
     if enc.hidden_size != N_FEATURES_RUNTIME:
         why.append(f"encoder hidden_size {enc.hidden_size} != {N_FEATURES_RUNTIME} (LiteRT-LM v0.19.0 "
                    "tdt_decoder.cc reads the encoder frames as numel / 1024)")
-    if list(cfg.durations) != list(range(len(cfg.durations))):
-        why.append(f"durations {list(cfg.durations)} are not 0..K-1 (the runtime steps by the duration index)")
+    if list(cfg.durations) != list(range(N_DURATIONS_RUNTIME)):
+        why.append(f"durations {list(cfg.durations)} are not 0..4 (the v0.19.0 runtime reads 5 duration logits and "
+                   "steps by the duration index)")
     if cfg.blank_token_id != cfg.vocab_size - 1:
         why.append(f"blank_token_id {cfg.blank_token_id} is not the last of vocab_size {cfg.vocab_size}")
-    if enc.num_mel_bins != RUNTIME_FRONT_END["feature_size"]:
-        why.append(f"encoder num_mel_bins {enc.num_mel_bins}, the runtime's Parakeet front end makes 128")
+    # the mel bin count is not compared with the runtime's default: the bundle's metadata names it (n_mels) when it
+    # is not 128, and the runtime reads it (v0.19.0 omni/speech2text/asr_session.cc: `if (l.has_n_mels())
+    # cfg.n_mels = l.n_mels();`). The feature extractor must make what the encoder reads.
+    if fe and "feature_size" in fe and int(fe["feature_size"]) != enc.num_mel_bins:
+        why.append(f"feature extractor feature_size={fe['feature_size']!r}, the encoder reads num_mel_bins "
+                   f"{enc.num_mel_bins}")
     for k, v in (fe or {}).items():
-        if k in RUNTIME_FRONT_END and abs(float(v) - RUNTIME_FRONT_END[k]) > 1e-6:
+        if k != "feature_size" and k in RUNTIME_FRONT_END and abs(float(v) - RUNTIME_FRONT_END[k]) > 1e-6:
             why.append(f"feature extractor {k}={v!r}, the runtime's Parakeet front end is {RUNTIME_FRONT_END[k]}")
     return why
 
 
-# omni/speech2text/parakeet_tdt.cc ResolveMetadata defaults (v0.19.0) and the 16 kHz / 25 ms / 10 ms framing
+# omni/speech2text/parakeet_tdt.cc ResolveMetadata defaults (v0.19.0) and the 16 kHz / 25 ms / 10 ms framing; the
+# mel bin count (feature_size) is the one default the bundle's metadata overrides (log_mel_spectrogram_config.n_mels)
 RUNTIME_FRONT_END = {"feature_size": 128, "sampling_rate": 16000, "hop_length": 160, "win_length": 400,
                      "n_fft": 512, "preemphasis": 0.97}
 
@@ -138,7 +146,7 @@ def feature_extractor_config(snapshot):
     """The feature extractor's settings from processor_config.json (or preprocessor_config.json), read as JSON:
     the runtime computes the log-mel itself, and transformers' ParakeetFeatureExtractor would need librosa.
     None when the repo has neither file (a finetune that ships config.json, the weights and tokenizer.json only:
-    the runtime's front end is then assumed, with the encoder's num_mel_bins checked)."""
+    the runtime's framing is then assumed, with the encoder's num_mel_bins as the mel bin count)."""
     for name in ("processor_config.json", "preprocessor_config.json"):
         p = os.path.join(snapshot, name)
         if os.path.exists(p):
@@ -293,6 +301,8 @@ def main():
 
     meta = {"asr_model_type": {"parakeet": {}}, "input_milliseconds": round(a.input_sec * 1000),
             "log_mel_spectrogram_config": {"n_frames": n_frames}}
+    if cfg.encoder_config.num_mel_bins != RUNTIME_FRONT_END["feature_size"]:  # the runtime's default is 128
+        meta["log_mel_spectrogram_config"]["n_mels"] = cfg.encoder_config.num_mel_bins
     if a.stateful_after > 0:
         meta["decode_statefully_after"] = a.stateful_after
     if cfg.blank_token_id != 8192:  # the runtime's Parakeet default start (blank) token
@@ -307,4 +317,9 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except Exception:  # noqa: BLE001 — exit 3 = the export raised (exit 1 is a failed check)
+        import traceback
+        traceback.print_exc()
+        sys.exit(3)

@@ -62,11 +62,16 @@ transformers 5.14.1).
 
 The export also refuses a `parakeet_tdt` checkpoint the v0.19.0 runtime would read wrong: an encoder
 width other than 1024 (`tdt_decoder.cc` reads the encoder frames as numel / 1024), durations other than
-0..K−1 (it steps by the duration index), a blank that is not the last token, or a front end other than the
-runtime's Parakeet default (128 mel bins, 16 kHz, 25 ms window, 10 ms hop, n_fft 512, pre-emphasis 0.97).
+0..4 (it reads the last 5 logits of a row as durations, `kNumDurations = 5`, and steps by the duration index), a
+blank that is not the last token, or framing other than the runtime's Parakeet default (16 kHz, 25 ms window, 10 ms
+hop, n_fft 512, pre-emphasis 0.97). The mel bin count is
+not compared with the runtime's default of 128: the bundle's metadata names it (`log_mel_spectrogram_config.n_mels`)
+when it is not 128, and the v0.19.0 runtime reads it (`omni/speech2text/asr_session.cc`: `if (l.has_n_mels())
+cfg.n_mels = l.n_mels();`; MediaPipe 1.2.0's `AudioTranscriber` read it too, section [NeMo `.nemo`
+repos](#nemo-nemo-repos)). The feature extractor's `feature_size` must equal the encoder's `num_mel_bins`.
 A repo without `processor_config.json` (moondream/parakeet-ultra ships `config.json`, the weights and
-`tokenizer.json` only) is taken with that default front end, the encoder's `num_mel_bins` checked, and the
-report says so.
+`tokenizer.json` only) is taken with the default framing and the encoder's `num_mel_bins` as the mel bin count,
+and the report says so.
 
 ## The file
 
@@ -74,7 +79,7 @@ Three sections, in the order PR #1426's `package_speech2text_model` writes them:
 
 | # | section | content |
 |---|---|---|
-| 0 | `Speech2TextMetadataProto` (value 11; litert-lm-builder 0.18.0's schema names the same value `AsrMetadataProto`, the name in the lock's section list) | `asr_model_type { parakeet {} }`, `input_milliseconds: 5000`, `log_mel_spectrogram_config { n_frames: 500 }`, `decode_statefully_after: 4` |
+| 0 | `Speech2TextMetadataProto` (value 11; litert-lm-builder 0.18.0's schema names the same value `AsrMetadataProto`, the name in the lock's section list) | `asr_model_type { parakeet {} }`, `input_milliseconds: 5000`, `log_mel_spectrogram_config { n_frames: 500 }` (and `n_mels` when the encoder's mel bin count is not 128), `decode_statefully_after: 4` (and `decode_start_token_ids: [<blank>]` when the blank is not 8192) |
 | 1 | `HF_Tokenizer_Zlib` | the repo's `tokenizer.json` at the pinned commit |
 | 2 | `TFLiteModel`, `model_type: tf_lite_encoder_decoder` | the graphs below, int8 weights |
 

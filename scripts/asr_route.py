@@ -260,8 +260,8 @@ def run(cv, args, report, info, api, out_dir):
                                                 "speech2text_metadata", "signatures")}
     if (exp.get("front_end") or {}).get("assumed"):
         print("NOTE: the repo has no processor_config.json; the bundle relies on the runtime's Parakeet front end "
-              "(128 mel bins, 16 kHz, 25 ms / 10 ms framing, pre-emphasis 0.97), with the encoder's num_mel_bins "
-              "checked")
+              "(16 kHz, 25 ms / 10 ms framing, pre-emphasis 0.97), with the encoder's num_mel_bins as the mel bin "
+              "count (written to the metadata when it is not 128)")
     report["export"]["seconds"] = round(time.time() - t0, 1)
     report["export_seconds"] = round(time.time() - t0)
 
