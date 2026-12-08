@@ -221,7 +221,7 @@ text is the same as NeMo's on 57 of the 73 clips after the gate's normalization,
 resident set 16.16 GB (15,779,492 KiB), 3:46 for the whole run.
 
 nvidia/parakeet-tdt-1.1b at `53276c6469d1f17a1352e30c4d11be3d0d7e9575` (`parakeet-tdt-1.1b.nemo`, sha256
-`9c563d52bdffeacbac0c5b894fdea9be82fea3a6bd8bb8018ff57888e2b5d988`; 2026-12-08, a 16-core rented Linux host): 80 mel
+`9c563d52bdffeacbac0c5b894fdea9be82fea3a6bd8bb8018ff57888e2b5d988`; 2026-12-08, an x86-64 Linux host with 16 vCPUs): 80 mel
 bins, vocabulary 1,025 (blank 1024), a 42 × 1024 encoder, durations 0..4. The bundle (1,047,690,480 B, sha256
 `05dc2b82b5cee3e79ceabb2f9ef748a0824badd9c438d06dd5551f2c001a3cc5`) carries `n_mels: 80` in its metadata and its
 `encode` input is [1, 80, 500]; it passed the 73-clip gate through MediaPipe 1.2.0 at WER 0.0348. NeMo 3.0.0's own

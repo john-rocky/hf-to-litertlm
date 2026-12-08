@@ -128,11 +128,13 @@ def check_config(cfg, fe):
     # is not 128, and the runtime reads it (v0.19.0 omni/speech2text/asr_session.cc: `if (l.has_n_mels())
     # cfg.n_mels = l.n_mels();`). The feature extractor must make what the encoder reads: a processor config without
     # feature_size makes transformers' default (TRANSFORMERS_FEATURE_SIZE), and the runtime refuses n_mels <= 0.
-    if not (isinstance(enc.num_mel_bins, int) and enc.num_mel_bins > 0):
+    def whole(x):  # a positive whole number written as an int or a float, not a bool
+        return (type(x) is int or (type(x) is float and x.is_integer())) and 0 < x < 1 << 16
+    if not whole(enc.num_mel_bins):
         why.append(f"encoder num_mel_bins {enc.num_mel_bins!r} is not a positive whole number")
     if fe is not None:
         fs = fe.get("feature_size", TRANSFORMERS_FEATURE_SIZE)
-        if not (isinstance(fs, (int, float)) and float(fs) == enc.num_mel_bins):
+        if not (whole(fs) and int(fs) == enc.num_mel_bins):
             why.append(f"feature extractor feature_size={fs!r}"
                        f"{'' if 'feature_size' in fe else ' (transformers default)'}, the encoder reads num_mel_bins "
                        f"{enc.num_mel_bins}")
