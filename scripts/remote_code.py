@@ -1,0 +1,120 @@
+#!/usr/bin/env python3
+"""Remote-code families scripts/convert.py converts, without importing the repo's Python.
+
+A repo whose config.json declares `auto_map` for a model_type transformers does not register ships its
+architecture as Python. convert.py refuses those, except the families in RECIPES: for each, this repo carries a
+static writer of that architecture (a family recipe script), written from the author's code and checked against
+it on the 8 questions (identical greedy ids). The recipe reads config.json, generation_config.json, the tokenizer
+files and the safetensors; the repo's .py files are never downloaded.
+
+Each entry is pinned to the git blob ids of the repo code it was written from. A repo whose code differs (a new
+revision, a finetune with edited code) is refused until the writer is checked against the new code again.
+`reference` names a measured float32 run of the author's model (verify_quality.py --reference format) for one
+exact repo@revision; the exit gate uses it only for that revision.
+
+    from remote_code import RECIPES, vet
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+
+class Refused(Exception):
+    def __init__(self, reason: str, detail: str, action: str):
+        super().__init__(detail)
+        self.reason, self.detail, self.action = reason, detail, action
+
+
+@dataclass
+class Recipe:
+    script: str              # the family recipe, relative to the repo root: SNAPSHOT OUT_DIR [--recipe] [--name]
+    code_blobs: dict         # repo code file -> git blob id it was written from and checked against
+    measured: str            # where the writer was checked against the author's code
+    leaves_out: str          # what the bundle does not carry of the author's model, one line
+    template_sha256: str     # sha256 of the author's chat template the recipe's own template was proven against
+    pipeline_tag: str        # the Hub pipeline_tag the recipe converts for (its graph is text in, text out)
+    reference: dict = field(default_factory=dict)  # "repo@revision" -> reference JSON, relative to the repo root
+    requires: dict = field(default_factory=dict)   # config.json key -> required value (auto_map included: the
+                                                   # classes the pinned files must be the ones loaded)
+
+
+RECIPES = {
+    "klm": Recipe(
+        script="klm_work/convert_klm.py",
+        code_blobs={"modeling_klm.py": "914453dc777a93b89701deb4c6056da2f2d81fe6",
+                    "configuration_klm.py": "b529cad4fcfbdda633eb4a4d786fc9b6f4aa6948"},
+        measured="MinimaLabs/KLM-1.6-Chat@8fb7672abf4334913d92627c1bd2b568e0c7e5c1: klm_work/klm_parity.py, "
+                 "8 of 8 questions with identical greedy ids (REPRODUCE.md)",
+        leaves_out="document resets after <eos> inside one sequence (a chat holds no <eos> in its context)",
+        template_sha256="548f6325967910da34f6df2bbd2d421eb7b9318e97646bb9764ab06c337d82e3",
+        pipeline_tag="text-generation",
+        reference={"MinimaLabs/KLM-1.6-Chat@8fb7672abf4334913d92627c1bd2b568e0c7e5c1":
+                   "klm_work/reference_8q.json"},
+        requires={"auto_map": {"AutoConfig": "configuration_klm.KLMConfig",
+                               "AutoModelForCausalLM": "modeling_klm.KLMForCausalLM"},
+                  "architectures": ["KLMForCausalLM"], "attention_every": 4, "tie_word_embeddings": True},
+    ),
+}
+
+
+def author_template(names, read):
+    """The chat template transformers 5.14.1 loads: chat_template.jinja when the repo has one, else
+    tokenizer_config.json's chat_template. `names` = the repo's file paths; `read(name)` its text. A repo with
+    named templates (a *.jinja directly in additional_chat_templates/, which transformers loads, or a dict in
+    tokenizer_config.json) or a listed file that cannot be read is refused: only a single template read in full
+    is compared."""
+    import json
+    if any(n.startswith("additional_chat_templates/") and n.endswith(".jinja") and n.count("/") == 1
+           for n in names):
+        raise Refused("remote_recipe_template",
+                      "the repo carries named chat templates (additional_chat_templates/*.jinja)",
+                      "not converted: only a single chat template was proven for the recipe")
+
+    def need(name):
+        text = read(name)
+        if text is None:
+            raise Refused("remote_recipe_template", f"{name} is listed in the repo but could not be read",
+                          "retry; the template must be read before the repo is accepted")
+        return text
+
+    if "chat_template.jinja" in names:
+        return need("chat_template.jinja")
+    if "tokenizer_config.json" not in names:
+        return None
+    tc = json.loads(need("tokenizer_config.json")).get("chat_template")
+    if tc is not None and not isinstance(tc, str):
+        raise Refused("remote_recipe_template", "tokenizer_config.json carries named chat templates",
+                      "not converted: only a single chat template was proven for the recipe")
+    return tc
+
+
+def vet(model_type: str, cfg: dict, code_blobs: dict, pipeline_tag, template) -> Recipe:
+    """The recipe for this repo, or Refused. `code_blobs` = repo .py file -> git blob id; `pipeline_tag`
+    the Hub's; `template` the author's chat template text (author_template)."""
+    import hashlib
+    rc = RECIPES[model_type]
+    if pipeline_tag != rc.pipeline_tag:
+        raise Refused("remote_recipe_modality",
+                      f"the Hub pipeline_tag is {pipeline_tag!r}; the {model_type} recipe writes a "
+                      f"{rc.pipeline_tag} graph",
+                      "not converted: a model of another modality is not converted through a text graph")
+    for key, want in rc.requires.items():
+        if cfg.get(key) != want:
+            raise Refused("remote_recipe_config",
+                          f"{key} = {cfg.get(key)!r}, the {model_type} recipe was checked with {want!r}",
+                          "not converted: the recipe covers only the configuration it was checked on")
+    for name, blob in rc.code_blobs.items():
+        if code_blobs.get(name) != blob:
+            raise Refused(
+                "remote_recipe_code_changed",
+                f"{name} is blob {code_blobs.get(name)}, the {model_type} recipe was written from {blob} "
+                f"({rc.measured})",
+                "not converted: the repo code differs from the code the recipe was written from; read the new "
+                "code and re-check the recipe against it before adding its blob")
+    got = hashlib.sha256(template.encode()).hexdigest() if isinstance(template, str) else None
+    if got != rc.template_sha256:
+        raise Refused("remote_recipe_template",
+                      f"the repo's chat template is sha256 {got}; the recipe's template was proven against "
+                      f"{rc.template_sha256}",
+                      "not converted: prove the recipe's template against this one first")
+    return rc

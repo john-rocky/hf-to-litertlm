@@ -1,0 +1,146 @@
+#!/usr/bin/env python3
+"""klm_parity.py SNAPSHOT OUT_DIR [--max-new-tokens 1024] [--cache 2048]
+
+THIS RUNS THE REPO'S PYTHON (trust_remote_code=True) to load the author's KLM: read modeling_klm.py and
+configuration_klm.py first and run it only on a machine meant for that. convert_klm.py never does this.
+
+Checks klm_ext.py (the static writer, in PyTorch, fp32, before any conversion) against the author's model on the
+chat-rendered 8 questions of scripts/verify_quality.py:
+  - teacher-forced logits on every prompt position (one prefill window): max |author - writer|, argmax agreement;
+  - greedy decoding the way LiteRT-LM drives the graph (prefill windows of T over the prompt but its last token,
+    then decode steps from the last token on), with generation_config.json's suppress_tokens applied to both,
+    against the author's generate(do_sample=False): the token ids must be identical.
+Writes OUT_DIR/parity.json and OUT_DIR/reference.json (the author's answers, the float32 reference format of
+verify_quality.py --reference). Exit 0 = identical greedy ids on every question, 1 = not.
+"""
+import argparse
+import importlib.util
+import json
+import os
+import sys
+import time
+
+import torch
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(os.path.dirname(HERE), "scripts"))
+from verify_quality import QUESTIONS, SUFFIX  # noqa: E402
+
+_spec = importlib.util.spec_from_file_location("klm_ext", os.path.join(HERE, "klm_ext.py"))
+ke = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(ke)
+
+T = 128
+
+
+def causal_mask(input_pos, cache):
+  t = input_pos.shape[0]
+  cols = torch.arange(cache).reshape(1, cache)
+  ok = cols <= input_pos.reshape(t, 1)
+  return torch.where(ok, 0.0, -0.7 * torch.finfo(torch.float32).max).reshape(1, 1, t, cache)
+
+
+def zero_state(model, cache):
+  return {k: torch.zeros(v) for k, v in model.state_shapes(cache).items()}
+
+
+def window(ids, start):
+  """One prefill window: ids padded with the pad id, positions continuing then 0 for pads (the executor's fill)."""
+  n = len(ids)
+  tok = torch.tensor([ids + [ke.PAD_ID] * (T - n)], dtype=torch.int32)
+  pos = torch.tensor([start + i for i in range(n)] + [0] * (T - n), dtype=torch.int32)
+  return tok, pos
+
+
+def writer_greedy(model, prompt, eos, suppress, max_new, cache):
+  state = zero_state(model, cache)
+  body, last = prompt[:-1], prompt[-1]
+  with torch.no_grad():
+    for s in range(0, len(body), T):
+      tok, pos = window(body[s:s + T], s)
+      state = model.run(tok, pos, causal_mask(pos, cache), state, decode=False)["kv_cache"]
+    cur, p, new = last, len(prompt) - 1, []
+    for _ in range(max_new):
+      pos = torch.tensor([p], dtype=torch.int32)
+      out = model.run(torch.tensor([[cur]], dtype=torch.int32), pos, causal_mask(pos, cache), state, decode=True)
+      state = out["kv_cache"]
+      logits = out["logits"][0, -1].clone()
+      logits[suppress] = float("-inf")
+      cur = int(logits.argmax())
+      new.append(cur)
+      p += 1
+      if cur in eos:
+        break
+  return new
+
+
+def main():
+  ap = argparse.ArgumentParser()
+  ap.add_argument("snap")
+  ap.add_argument("out")
+  ap.add_argument("--max-new-tokens", type=int, default=1024)
+  ap.add_argument("--cache", type=int, default=2048)
+  a = ap.parse_args()
+  from transformers import AutoModelForCausalLM, AutoTokenizer
+  os.makedirs(a.out, exist_ok=True)
+  torch.manual_seed(0)
+  cfg = json.load(open(os.path.join(a.snap, "config.json")))
+  gen = json.load(open(os.path.join(a.snap, "generation_config.json")))
+  eos = gen.get("eos_token_id", cfg["eos_token_id"])
+  eos = set(eos if isinstance(eos, list) else [eos])
+  suppress = list(gen.get("suppress_tokens") or [])
+  tok = AutoTokenizer.from_pretrained(a.snap)
+  messages = [[{"role": "user", "content": q + SUFFIX}] for _, q, _ in QUESTIONS]
+  prompts = []
+  for m in messages:
+    p = tok.apply_chat_template(m, add_generation_prompt=True, tokenize=True, return_dict=False)
+    prompts.append(list(p["input_ids"]) if isinstance(p, dict) else list(p))
+  assert max(len(p) for p in prompts) <= T
+
+  author = AutoModelForCausalLM.from_pretrained(a.snap, trust_remote_code=True, dtype=torch.float32).eval()
+  writer = ke.KLMStatic(cfg, [T]).eval()
+  ke.load(writer, a.snap)
+
+  rows = []
+  for (label, _, _), m, ids in zip(QUESTIONS, messages, prompts):
+    with torch.no_grad():
+      ref = author(input_ids=torch.tensor([ids]), use_cache=False).logits[0].float()
+      tok_w, pos_w = window(ids, 0)
+      got = writer.forward_logits(tok_w, pos_w, causal_mask(pos_w, a.cache), zero_state(writer, a.cache))[0, :len(ids)]
+    diff = (ref - got).abs().max().item()
+    agree = (ref.argmax(-1) == got.argmax(-1)).float().mean().item()
+    t0 = time.time()
+    with torch.no_grad():
+      g = author.generate(torch.tensor([ids]), do_sample=False, max_new_tokens=a.max_new_tokens,
+                          suppress_tokens=suppress or None, eos_token_id=sorted(eos), pad_token_id=ke.PAD_ID)
+    a_new = g[0, len(ids):].tolist()
+    t_a = time.time() - t0
+    t0 = time.time()
+    w_new = writer_greedy(writer, ids, eos, suppress, a.max_new_tokens, a.cache)
+    t_w = time.time() - t0
+    rows.append({"label": label, "prompt_tokens": len(ids), "max_abs_logit_diff": diff, "argmax_agreement": agree,
+                 "greedy_identical": a_new == w_new, "author_tokens": len(a_new), "writer_tokens": len(w_new),
+                 "first_divergence": next((i for i, (x, y) in enumerate(zip(a_new, w_new)) if x != y), None),
+                 "author_text": tok.decode([x for x in a_new if x not in eos]),
+                 "writer_text": tok.decode([x for x in w_new if x not in eos]),
+                 "author_seconds": round(t_a, 1), "writer_seconds": round(t_w, 1)})
+    r = rows[-1]
+    print(f"{label:18s} diff {diff:.3g} argmax {agree:.3f} greedy {'==' if r['greedy_identical'] else '!='} "
+          f"({r['author_tokens']} / {r['writer_tokens']} tok, first diff {r['first_divergence']}) "
+          f"| {r['author_text'][-80:]!r}", flush=True)
+  ok = all(r["greedy_identical"] for r in rows)
+  res = {"snapshot": os.path.abspath(a.snap), "dtype": "float32", "torch": torch.__version__, "chunk": ke.CHUNK,
+         "prefill_window": T, "cache": a.cache, "max_new_tokens": a.max_new_tokens,
+         "max_abs_logit_diff": max(r["max_abs_logit_diff"] for r in rows), "greedy_identical_all": ok,
+         "prompts": rows}
+  json.dump(res, open(os.path.join(a.out, "parity.json"), "w"), indent=1, ensure_ascii=False)
+  json.dump({"dtype": "float32", "source": "author code (trust_remote_code), greedy, klm_work/klm_parity.py",
+             "max_new_tokens": a.max_new_tokens,
+             "prompts": [{"messages": m, "decoded_text": r["author_text"]} for m, r in zip(messages, rows)]},
+            open(os.path.join(a.out, "reference.json"), "w"), indent=1, ensure_ascii=False)
+  print(("IDENTICAL" if ok else "NOT IDENTICAL") + f": max |logit diff| {res['max_abs_logit_diff']:.3g}")
+  return 0 if ok else 1
+
+
+if __name__ == "__main__":
+  sys.exit(main())

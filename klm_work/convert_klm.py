@@ -1,0 +1,200 @@
+#!/usr/bin/env python3
+"""convert_klm.py SNAPSHOT OUT_DIR [--prefill 128] [--cache 4096] [--recipe int8|fp32]
+
+Converts a KLM checkpoint (MinimaLabs/KLM-1.6-Chat: model_type `klm`, remote code) into one .litertlm with
+klm_ext.py, the static writer: never imports the repo's Python, reads config.json, generation_config.json,
+tokenizer files and model.safetensors.
+
+  1. the writer, filled from model.safetensors (klm_ext.load; every tensor used);
+  2. signatures prefill_<T> and decode (litert-torch's Converter, export_hf's post pass), fp32 weights;
+  3. int8: export_hf's quantizer with `dynamic_wi8_afp32` (int8 weights, fp32 activations), as scripts/convert.py;
+  4. the bundle: LlmMetadata (stop ids from generation_config.json: <|im_end|> and <eos>; pad <pad> = 0, the id the
+     prefill graph masks; no start token: add_bos_token false and the template writes none; generic_model;
+     the sampler the author's generate() uses: generation_config.json (top-p 0.9, temperature 0.7) and
+     transformers' default top-k 50 where it is silent, and its suppress_tokens; the template
+     chat_template.lite.jinja: the author's with LiteRT-LM's format_content on each
+     content read and its split written for the runtime's minijinja, proven byte for byte by check_template.py),
+     ExecutorMetadata (the state buffers klm_ext writes), the repo's tokenizer.json byte for byte, the graph.
+
+Writes OUT_DIR/<name>_<recipe>.litertlm and OUT_DIR/build.json (inputs, sha256, the metadata as text).
+"""
+import argparse
+import hashlib
+import importlib.util
+import json
+import os
+import shutil
+import sys
+import time
+
+import torch
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+_spec = importlib.util.spec_from_file_location("klm_ext", os.path.join(HERE, "klm_ext.py"))
+ke = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(ke)
+AUTHOR_TEMPLATE_SHA256 = "548f6325967910da34f6df2bbd2d421eb7b9318e97646bb9764ab06c337d82e3"  # KLM-1.6-Chat @8fb7672a
+
+
+def sha256(path):
+  h = hashlib.sha256()
+  with open(path, "rb") as f:
+    for c in iter(lambda: f.read(64 << 20), b""):
+      h.update(c)
+  return h.hexdigest()
+
+
+def author_template(snap):
+  """The chat template transformers 5.14.1 loads: chat_template.jinja when the repo has one, else
+  tokenizer_config.json's chat_template (tokenization_utils_base: the standalone file wins). A repo with
+  named templates (a *.jinja directly in additional_chat_templates/, which transformers loads) is refused:
+  none was proven."""
+  extra = os.path.join(snap, "additional_chat_templates")
+  if os.path.isdir(extra) and any(f.endswith(".jinja") for f in os.listdir(extra)):
+    raise SystemExit("the repo carries named chat templates (additional_chat_templates/*.jinja); "
+                     "only a single template was proven")
+  f = os.path.join(snap, "chat_template.jinja")
+  if os.path.exists(f):
+    return open(f).read()
+  tc = json.load(open(os.path.join(snap, "tokenizer_config.json"))).get("chat_template")
+  if tc is not None and not isinstance(tc, str):
+    raise SystemExit("tokenizer_config.json carries named chat templates; only a single template was proven")
+  return tc
+
+
+def build_model(snap, prefill):
+  cfg = json.load(open(os.path.join(snap, "config.json")))
+  model = ke.KLMStatic(cfg, prefill).eval()
+  ke.load(model, snap)
+  return cfg, model
+
+
+def export_tflite(model, prefill, cache, out_path):
+  from litert_torch._convert import interface as converter_utils
+  from litert_torch.generative.export_hf.core.mu import mu_pass_lib
+  pre, dec = ke.Prefill(model).eval(), ke.Decode(model).eval()
+  conv = converter_utils.Converter()
+  for t in prefill:
+    conv.add_signature(f"prefill_{t}", pre, sample_kwargs=ke.sample_inputs(model, t, cache))
+  conv.add_signature("decode", dec, sample_kwargs=ke.sample_inputs(model, 1, cache))
+  with torch.no_grad():
+    lrt = conv.convert(strict_export=False)
+  lrt = mu_pass_lib.update_model(lrt)
+  lrt.export(out_path)
+  return out_path
+
+
+def bundle(snap, cfg, model, tflite, cache, template, out_path, act="fp32"):
+  import litert_lm_builder as lb
+  from google.protobuf import text_format
+  from litert_lm_builder.runtime.proto import executor_metadata_pb2 as em
+  from litert_lm_builder.runtime.proto import llm_metadata_pb2
+  from litert_lm_builder.runtime.proto import sampler_params_pb2
+
+  gen = json.load(open(os.path.join(snap, "generation_config.json")))
+  eos = gen.get("eos_token_id", cfg["eos_token_id"])
+  eos = eos if isinstance(eos, list) else [eos]
+  md = llm_metadata_pb2.LlmMetadata()
+  for e in eos:
+    md.stop_tokens.add().token_ids.ids.append(int(e))
+  md.pad_token.token_ids.ids.append(ke.PAD_ID)
+  md.max_num_tokens = cache
+  md.llm_model_type.generic_model.SetInParent()
+  if gen.get("do_sample"):
+    # transformers 5 samples with its global defaults where generation_config.json is silent
+    # (GenerationConfig._get_default_generation_params: top_k 50, top_p 1.0, temperature 1.0), and
+    # LiteRT-LM's top-p sampler refuses k = 0 on every message ("k must be positive").
+    from transformers import GenerationConfig
+    dflt = GenerationConfig._get_default_generation_params()  # pylint: disable=protected-access
+    sp = md.sampler_params
+    k = int(gen["top_k"] if gen.get("top_k") is not None else dflt["top_k"])
+    sp.k = k if k > 0 else int(cfg["vocab_size"])  # top_k 0 = no top-k filter in transformers
+    sp.p = float(gen["top_p"] if gen.get("top_p") is not None else dflt["top_p"])
+    sp.temperature = float(gen["temperature"] if gen.get("temperature") is not None else dflt["temperature"])
+    sp.type = sampler_params_pb2.SamplerParameters.TOP_P
+  for s in gen.get("suppress_tokens") or []:
+    md.suppress_tokens.ids.append(int(s))
+  md.jinja_prompt_template = template
+  base = os.path.splitext(out_path)[0]
+  md_path = base + ".llm_metadata.pb"
+  open(md_path, "wb").write(md.SerializeToString())
+  shown = llm_metadata_pb2.LlmMetadata()
+  shown.CopyFrom(md)
+  shown.ClearField("jinja_prompt_template")
+
+  ex = em.ExecutorMetadata()
+  lm = ex.llm_executor_metadata
+  layout = []
+  for name in model.state_shapes(cache):
+    kind = name.split("_")[0]
+    typ = {"k": em.StateBuffer.TYPE_GLOBAL_KEY_CACHE, "v": em.StateBuffer.TYPE_GLOBAL_VALUE_CACHE}.get(
+        kind, em.StateBuffer.TYPE_LINEAR_ATTENTION)
+    b = lm.state_buffers.add()
+    b.prefill_input_name = b.prefill_output_name = b.decode_input_name = b.decode_output_name = f"kv_cache_{name}"
+    b.policy = em.StateBuffer.POLICY_DEFAULT
+    b.type = typ
+    if kind in ("k", "v"):
+      b.sequence_axis = 2
+      b.maximum_sequence_length = cache
+    layout.append(f"kv_cache_{name}")
+  ex_path = base + ".executor_metadata.pb"
+  open(ex_path, "wb").write(ex.SerializeToString())
+
+  tok = os.path.join(snap, "tokenizer.json")
+  bld = lb.LitertLmFileBuilder()
+  bld.add_system_metadata(lb.Metadata(key="Authors", value="", dtype=lb.DType.STRING))
+  bld.add_llm_metadata(md_path)
+  bld.add_executor_metadata(ex_path)
+  bld.add_hf_tokenizer(tok)
+  bld.add_tflite_model(tflite, lb.TfLiteModelType.PREFILL_DECODE, prefer_activation_type=act)
+  with open(out_path, "wb") as f:
+    bld.build(f)
+  return {"llm_metadata_text": text_format.MessageToString(shown),
+          "executor_metadata_text": text_format.MessageToString(ex), "state_buffers": layout,
+          "tokenizer_sha256": sha256(tok)}
+
+
+def main():
+  ap = argparse.ArgumentParser()
+  ap.add_argument("snap")
+  ap.add_argument("out")
+  ap.add_argument("--prefill", default="128")
+  ap.add_argument("--cache", type=int, default=4096)
+  ap.add_argument("--recipe", default="int8", choices=["int8", "fp32"])
+  ap.add_argument("--template", help="a jinja file for the bundle (default: chat_template.lite.jinja, used only "
+                                     "when the author's template is the one it was proven against)")
+  ap.add_argument("--name", default="KLM-1.6-Chat")
+  a = ap.parse_args()
+  prefill = [int(x) for x in a.prefill.split(",")]
+  os.makedirs(a.out, exist_ok=True)
+  t0 = time.time()
+  cfg, model = build_model(a.snap, prefill)
+  fp32 = os.path.join(a.out, "klm_fp32.tflite")
+  export_tflite(model, prefill, a.cache, fp32)
+  t_export = round(time.time() - t0)
+  tfl = fp32
+  if a.recipe == "int8":
+    from litert_torch.generative.export_hf.core import export_lib
+    tfl = export_lib.quantize_model(fp32, "dynamic_wi8_afp32")
+  # The bundle's template: chat_template.lite.jinja, proven against the author's template of this sha256
+  # (check_template.py); another author template stops here.
+  author = author_template(a.snap)
+  got = hashlib.sha256(author.encode()).hexdigest() if isinstance(author, str) else None
+  if not a.template and got != AUTHOR_TEMPLATE_SHA256:
+    raise SystemExit(f"the author's chat template is sha256 {got}, chat_template.lite.jinja was proven against "
+                     f"{AUTHOR_TEMPLATE_SHA256}: run check_template.py on it first (or pass --template)")
+  template = open(a.template or os.path.join(HERE, "chat_template.lite.jinja")).read()
+  out = os.path.join(a.out, f"{a.name}_{a.recipe}.litertlm")
+  info = bundle(a.snap, cfg, model, tfl, a.cache, template, out)
+  rec = {"snapshot": os.path.abspath(a.snap), "bundle": out, "bytes": os.path.getsize(out),
+         "bundle_sha256": sha256(out), "tflite": tfl, "tflite_sha256": sha256(tfl), "recipe": a.recipe,
+         "prefill": prefill, "cache": a.cache, "chunk": ke.CHUNK, "template_sha256":
+         hashlib.sha256(template.encode()).hexdigest(), "export_seconds": t_export,
+         "wall_seconds": round(time.time() - t0), "torch": torch.__version__, **info}
+  json.dump(rec, open(os.path.join(a.out, "build.json"), "w"), indent=1)
+  print("KLM_BUNDLE_DONE", out, rec["bytes"], "B", rec["bundle_sha256"][:16])
+  return 0
+
+
+if __name__ == "__main__":
+  sys.exit(main())

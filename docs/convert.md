@@ -56,6 +56,10 @@ One run does five things:
   before anything downloads. A repo that declares `auto_map` for a model_type transformers
   now registers natively is *not* remote-code: the pinned library implementation loads and
   the repo's Python is never imported, so it converts (measured on Nemotron-3-Nano-4B).
+  A remote-code family for which this repo carries a static writer converts through it
+  (`scripts/remote_code.py`; today `klm`, MinimaLabs/KLM-1.6-Chat → `klm_work/`): the writer
+  reads the repo's config, tokenizer and safetensors, never its Python, and is pinned to the
+  repo code it was written from and checked against; a repo whose code differs is refused.
 - **Adapter merge.** A LoRA/PEFT repo is merged into its base first (subprocess-isolated);
   the adapter's own tokenizer, chat template, and generation config win over the base's.
 - **Export.** Stock litert-torch defaults for dense models; pinned family recipes for the

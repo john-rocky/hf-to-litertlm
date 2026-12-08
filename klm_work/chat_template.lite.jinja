@@ -1,0 +1,40 @@
+{%- macro format_content(content) -%}
+    {%- if content is string -%}
+        {{- content -}}
+    {%- elif content is sequence -%}
+        {%- for item in content -%}
+            {%- if item['type'] == 'text' -%}
+                {{- item['text'] -}}
+            {%- endif -%}
+        {%- endfor -%}
+    {%- endif -%}
+{%- endmacro -%}
+{%- set think = enable_thinking if enable_thinking is defined else true -%}
+{%- set ns = namespace(system='', last_user=-1) -%}
+{%- if messages and messages[0]['role'] == 'system' -%}
+  {%- set ns.system = format_content(messages[0]['content']) -%}
+  {%- set rest = messages[1:] -%}
+{%- else -%}
+  {%- set rest = messages -%}
+{%- endif -%}
+{%- if tools -%}
+  {%- set lines = namespace(text='You can use these tools:') -%}
+  {%- for tool in tools -%}
+    {%- set lines.text = lines.text + '\n' + ((tool['function'] if tool['function'] is defined else tool) | tojson) -%}
+  {%- endfor -%}
+  {%- set lines.text = lines.text + '\n\nTo use one, write <tool_call>{"name": "<tool name>", "arguments": {...}}</tool_call> and stop. The result comes back in a tool message.' -%}
+  {%- set ns.system = (ns.system + '\n\n' + lines.text) if ns.system else lines.text -%}
+{%- endif -%}
+{%- set flag = '/think' if think else '/no_think' -%}
+{%- set ns.system = ((ns.system | rstrip) + '\n\n' + flag) if ns.system else flag -%}
+{{- '<|im_start|>system\n' + ns.system + '<|im_end|>\n' -}}
+{%- for m in rest -%}
+  {%- set content = format_content(m['content']) -%}
+  {%- if m['role'] == 'assistant' and content is startingwith '<think>' and '</think>' in content -%}
+    {%- set content = (content | split('</think>', 1))[1] | trim -%}
+  {%- endif -%}
+  {{- '<|im_start|>' + m['role'] + '\n' + content + '<|im_end|>\n' -}}
+{%- endfor -%}
+{%- if add_generation_prompt -%}
+  {{- '<|im_start|>assistant\n' + ('<think>\n' if think else '<think>\n\n</think>\n\n') -}}
+{%- endif -%}

@@ -78,6 +78,12 @@ adaptation for the runtime). It adds only:
   7. one toolchain-skew shim — litert-torch 0.9.4 writes a Gemma4 metadata
      field litert-lm-builder 0.18.0 dropped; the one assignment is skipped
      when both are installed, as litert-torch main does (builder_compat).
+  8. remote-code families with a static writer in this repo (scripts/remote_code.py
+     RECIPES; klm -> klm_work/convert_klm.py): the recipe reads the repo's config,
+     tokenizer and safetensors, never its Python, and the bundle gates on CPU. Each
+     recipe is pinned to the git blob ids of the repo code it was written from and
+     checked against (8 of 8 questions with identical greedy ids); a repo whose code
+     differs is refused as remote code, as is every other remote-code architecture.
 
 Exit codes: 0 = converted and gate passed, 1 = converted but gate (or check) failed,
 2 = stopped at the entry gate (fetch / gate stage; refusals also print their JSON),
@@ -101,6 +107,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from failure_line import failure, first_line  # noqa: E402
 import asr_route  # noqa: E402
 import gemma4_v2  # noqa: E402
+import remote_code  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 INT4_RECIPE = REPO_ROOT / "recipes" / "qwen3_int4_block32_octav.json"
@@ -551,6 +558,66 @@ def convert_via_recipe(report, recipe, export_src, out_dir, args):
         report["decisions"]["start_token"] = "dropped"
         print("start-token guard: dropped (family template has no leading BOS)")
     report["decisions"]["recipe"] = recipe["script"]
+    return bundle
+
+
+def vet_remote_recipe(report, api, model_id, revision, cfg, pipeline_tag):
+    """A remote-code repo whose family has a static writer here (remote_code.RECIPES): the
+    recipe, or a refusal when its modality, config, code or chat template differs from what the
+    writer was checked against. Reads the git blob ids of the repo's .py files from the Hub tree
+    and the template files; imports none."""
+    tree = list(api.list_repo_tree(model_id, revision=revision, recursive=True))
+    blobs = {f.path: getattr(f, "blob_id", None) for f in tree if f.path.endswith(".py")}
+    names = {f.path for f in tree}
+    try:
+        template = remote_code.author_template(names, lambda n: hub_text(model_id, n, revision))
+        rc = remote_code.vet(cfg["model_type"], cfg, blobs, pipeline_tag, template)
+    except remote_code.Refused as e:
+        refuse(report, e.reason, e.detail, e.action)
+    report["decisions"]["remote_template_sha256"] = rc.template_sha256
+    report["decisions"]["remote_recipe"] = {"model_type": cfg["model_type"], "script": rc.script,
+                                            "code_blobs": dict(rc.code_blobs), "measured": rc.measured,
+                                            "leaves_out": rc.leaves_out}
+    print(f"NOTE: config declares auto_map for {cfg['model_type']!r} (not in transformers); this repo "
+          f"carries a static writer of it ({rc.script}) — the repo code is never downloaded")
+    return rc, template
+
+
+def convert_via_remote_recipe(report, rc, model_id, revision, out_dir, name):
+    """Download the repo without its .py files and run the family's static writer on it."""
+    import os
+    from huggingface_hub import snapshot_download
+    report["stage"] = "fetch"
+    snap = Path(snapshot_download(model_id, revision=revision,
+                                  allow_patterns=["*.safetensors", "*.json", "*.jinja", "*.txt",
+                                                  "*.model", "*.tiktoken"]))
+    names = {str(p.relative_to(snap)) for p in snap.rglob("*") if p.is_file()}
+    try:
+        template = remote_code.author_template(names, lambda n: (snap / n).read_text())
+    except remote_code.Refused as e:
+        refuse(report, e.reason, e.detail, e.action)
+    got = hashlib.sha256(template.encode()).hexdigest() if isinstance(template, str) else None
+    if got != rc.template_sha256:
+        refuse(report, "remote_recipe_template",
+               f"the repo's chat template is sha256 {got}; the recipe's template was proven against "
+               f"{rc.template_sha256}",
+               "not converted: prove the recipe's template against this one first")
+    report["stage"] = "convert"
+    env = dict(os.environ)
+    env["PATH"] = os.pathsep.join([str(Path(sys.executable).parent), env.get("PATH", "")])
+    print(f"recipe export ({rc.script}): {snap} -> {out_dir}")
+    t0 = time.time()
+    proc = subprocess.run([sys.executable, str(REPO_ROOT / rc.script), str(snap), str(out_dir),
+                           "--recipe", "int8", "--name", name], env=env, text=True)
+    if proc.returncode:
+        report["status"] = "export_failed"
+        write_report(report)
+        fail(f"recipe converter failed (exit {proc.returncode})", stage="convert")
+    report["export_seconds"] = round(time.time() - t0)
+    bundle = out_dir / f"{name}_int8.litertlm"
+    if not bundle.exists():
+        fail(f"recipe converter finished without producing {bundle.name}", stage="bundle")
+    report["decisions"]["recipe"] = rc.script
     return bundle
 
 
@@ -1300,6 +1367,12 @@ def vet_adapter_base(report, model_id, files, api, revision):
     if not base_cfg_text:
         fail(f"could not fetch base config.json for {base_id}", stage="fetch")
     base_cfg = json.loads(base_cfg_text)
+    if (base_cfg.get("model_type") in remote_code.RECIPES
+            and not native_model_type(base_cfg.get("model_type"))):
+        refuse(report, "remote_code",
+               f"base {base_id} is model_type {base_cfg.get('model_type')!r}, which converts only through "
+               "its family recipe; an adapter on it would need the repo's code to merge",
+               "not converted: merge the adapter into the base yourself, then convert the merged repo")
     if base_cfg.get("auto_map"):
         if native_model_type(base_cfg.get("model_type")):
             report["decisions"]["auto_map"] = "compat_shim_ignored_native_arch"
@@ -1672,7 +1745,7 @@ def main():
 
     report["stage"] = "gate"
     files = {s.rfilename for s in (info.siblings or [])}
-    merged_dir = base_info = gate_backend = normalized_dir = None
+    merged_dir = base_info = gate_backend = normalized_dir = remote = None
     is_adapter = "adapter_config.json" in files
     if is_adapter:
         base_id, base_info, base_cfg, gate_backend = vet_adapter_base(
@@ -1690,7 +1763,13 @@ def main():
         if not cfg_text:
             fail("could not fetch config.json", stage="fetch", code=2)
         cfg = json.loads(cfg_text)
-        if cfg.get("auto_map"):
+        remote_template = None
+        if (cfg.get("model_type") in remote_code.RECIPES
+                and not native_model_type(cfg.get("model_type"))):
+            # with or without auto_map: vet() refuses a repo whose auto_map is not the measured one
+            remote, remote_template = vet_remote_recipe(report, api, args.model, sha, cfg,
+                                                        getattr(info, "pipeline_tag", None))
+        elif cfg.get("auto_map"):
             if native_model_type(cfg.get("model_type")):
                 report["decisions"]["auto_map"] = "compat_shim_ignored_native_arch"
                 print(f"NOTE: config declares auto_map but model_type "
@@ -1756,9 +1835,24 @@ def main():
                "recipe and a patched litert-torch checkout, which the package does not carry",
                f"in a clone of {REPO_URL}: {recipe['setup']} ; then "
                f"uv run python scripts/convert.py {args.model}")
+    if remote:
+        if PACKAGE:
+            refuse(report, "recipe_needs_repo",
+                   f"model_type {cfg['model_type']} converts only through its family recipe "
+                   f"{remote.script}, which the package does not carry",
+                   f"in a clone of {REPO_URL}: uv run python scripts/convert.py {args.model}")
+        if args.recipe != "int8":
+            refuse(report, "recipe_no_int4",
+                   f"the {cfg['model_type']} recipe was checked with int8 weights only",
+                   f"rerun without --recipe {args.recipe}")
+        measured_ref = remote.reference.get(f"{args.model}@{sha}")
+        if measured_ref and not args.reference:
+            args.reference = str(REPO_ROOT / measured_ref)
+            report["decisions"]["reference"] = measured_ref
+            print(f"NOTE: exit gate bar from the author's measured float32 run ({measured_ref})")
     # The lock covers the generic stock path from a plain repo; an adapter merge,
     # a rope-normalized source and a family recipe carry none yet.
-    lockable = not (is_adapter or normalized_dir or recipe or report["decisions"].get(
+    lockable = not (is_adapter or normalized_dir or recipe or remote or report["decisions"].get(
         "rope_normalization") or report["decisions"].get("vlm_text_extraction"))
     report["decisions"]["lock"] = lockable
 
@@ -1786,7 +1880,7 @@ def main():
     gemma4_config_compat(report)
 
     # ---------------- template lint (warn only) ----------------
-    template = get_chat_template(export_src, sha)
+    template = remote_template if remote else get_chat_template(export_src, sha)
     if template is None and base_info is not None:
         template = get_chat_template(report["decisions"]["adapter_base"], base_info.sha)
     methods = sorted(set(PY_METHOD_RE.findall(template))) if template else []
@@ -1809,7 +1903,7 @@ def main():
     # edited template goes into the export only once its runtime render equals
     # transformers' byte for byte (scripts/chat_template_dual.py).
     template_record = template_path = None
-    if not recipe:
+    if not recipe and not remote:  # a remote-code recipe proves its own template
         template_record, template_path = prepare_template(report, export_src, out_dir)
         if template_path:
             export_kwargs["jinja_chat_template_override"] = str(template_path)
@@ -1818,7 +1912,12 @@ def main():
     toolchain = toolchain_info()
     report["toolchain"] = {k: toolchain[k] for k in ("id", "python", "pinned_env", "uv_lock_sha256")}
     lock = lock_path = None
-    if recipe:
+    if remote:
+        gate_backend = "cpu"
+        report["decisions"]["gate_backend"] = "cpu"
+        bundle = convert_via_remote_recipe(report, remote, args.model, sha, out_dir, name)
+        report["bundle_bytes"] = bundle.stat().st_size
+    elif recipe:
         gate_backend = "cpu"
         report["decisions"]["gate_backend"] = "cpu"
         bundle = convert_via_recipe(report, recipe, str(export_src), out_dir, args)
