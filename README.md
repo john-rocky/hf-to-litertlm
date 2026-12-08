@@ -1,6 +1,6 @@
 # hf-to-litertlm
 
-Convert open-weight Hugging Face LLMs and VLMs into `.litertlm` files for Google's LiteRT-LM runtime (Android, iOS, macOS, Windows, Linux). There are 120 published conversions below, most with speeds measured on a phone and a Mac.
+Convert open-weight Hugging Face LLMs and VLMs into `.litertlm` files for Google's LiteRT-LM runtime (Android, iOS, macOS, Windows, Linux). There are 121 published conversions below, most with speeds measured on a phone and a Mac.
 
 <p align="center">
 <picture>
@@ -177,6 +177,7 @@ The list runs from LFM2.5-230M to Qwen3.5-122B-A10B: chat, reasoning, vision, OC
 | [VibeVoice-ASR-BitNet](https://huggingface.co/litert-community/VibeVoice-ASR-BitNet) | 2.2B | speech to text | Galaxy S26 GPU 51.2 | M4 Max GPU 138.6 | [card](cards/vibevoice-asr-bitnet-litert.md) |
 | [decider-2b-vision](https://huggingface.co/litert-community/decider-2b-vision-LiteRT) | 2.21B | decisions from an image with calibrated option probabilities (System One) | Galaxy S26 GPU 8.6 | — | [recipe](REPRODUCE.md#decider-2b-vision-mapika--a-vision-system-one-model-on-the-qwen35-2b-hybrid-recipe-the-authors-m-rope-positions-are-derived-inside-the-graph-2026-09-29) |
 | [granite-speech-5.0-2b](https://huggingface.co/litert-community/granite-speech-5.0-2b) | 2.31B | speech to text and speech translation (en, fr, de, es, pt, ja) | Galaxy S26 GPU 25.9 | M4 Max GPU 109.9 | [recipe](REPRODUCE.md#granite-speech-50-2b--speech-in-text-out-through-one-generic_model-litertlm-file-the-log-mel-front-end-the-conformer-and-the-q-former-projector-as-one-audio-encoder-graph-with-fp16-weights-for-a-36-second-window-and-the-40-layer-granite-language-model-with-int8-weights-2026-11-06) |
+| [qwen3_asr_1.7b_ko](https://huggingface.co/mlboydaisuke/qwen3_asr_1.7b_ko-LiteRT) | 2.35B | speech to text (Korean) | — | — | [recipe](REPRODUCE.md#a-finetune-in-qwens-original-layout-teamunivaqwen3_asr_17b_ko-korean-2026-12-08) |
 | [VibeVoice-ASR-Streaming-1.5B](https://huggingface.co/litert-community/VibeVoice-ASR-Streaming-1.5B) | 2.8B | streaming speech to text | Galaxy S26 GPU 51.7 | M4 Max GPU 139.6 | [card](cards/vibevoice-asr-streaming-1.5b-litert.md) |
 | [Shieldstral-1.0-3B](https://huggingface.co/litert-community/Shieldstral-1.0-3B) | 3B | safety classifier, text + image | Galaxy S26 GPU 10.8 | — | [recipe](REPRODUCE.md#shieldstral-10-3b-a-single-token-safety-classifier-not-a-chat-model) |
 <!-- models-table:end -->

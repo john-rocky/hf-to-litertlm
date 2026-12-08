@@ -383,6 +383,7 @@
   "Confucius4-R2T2": {"task": "streaming speech to text (zh / en / ja)", "group": 4, "recipe": "cards/confucius4-r2t2-litert.md"},
   "Qwen3-ASR-1.7B": {"task": "speech to text (scored on zh / en / ja)", "group": 4, "recipe": "cards/qwen3-asr-1.7b-litert.md"},
   "cohere-transcribe-2.0-nano": {"task": "speech to text (English)", "group": 4, "recipe": "cards/cohere-transcribe-2.0-nano-litert.md"},
+  "qwen3_asr_1.7b_ko": {"task": "speech to text (Korean)", "group": 4, "recipe": "REPRODUCE.md#a-finetune-in-qwens-original-layout-teamunivaqwen3_asr_17b_ko-korean-2026-12-08"},
   "Zamba2-1.2B-instruct": {
     "task": "chat",
     "group": 1,
