@@ -6510,3 +6510,16 @@ $A asr/smoke.py cohere-transcribe-arabic-07-2026_en_int8.litertlm --clips 73 --b
 For the Arabic file, copy `work/speech2text_metadata.json` with `decode_start_token_ids` set to the Arabic prompt below and pack the same `.tflite` with `--uuid 00000000-0000-0000-0000-000000000002`.
 
 The Arabic file is the same graph with the Arabic prompt in its metadata (`decode_start_token_ids` 13764, 7, 4, 16, 28, 28, 5, 9, 11, 13; the English prompt has 62 for both language tokens). [`docs/asr-route.md`](docs/asr-route.md), section "Cohere Transcribe 03-2026", has the measurements: transformers 5.14.1 against the export's arithmetic (encoder within 7.2e-7, logits within 2.1e-5, the same argmax), the English file's 73-clip WER 0.0183 and 7 of 8 clips the same text as the author's model after the gate's normalization, the Arabic file the same text as the author's model on the repo's two Arabic examples.
+
+## parakeet-tdt-1.1b (a `.nemo`-only repo with 80 mel bins) — the mel bin count goes into the bundle's metadata (2026-12-08)
+
+```bash
+uv run python scripts/convert.py nvidia/parakeet-tdt-1.1b --revision 53276c6469d1f17a1352e30c4d11be3d0d7e9575
+# -> out/parakeet-tdt-1.1b/parakeet-tdt-1.1b_int8.litertlm, .lock.json, convert_report.json, asr_gate.json
+```
+
+The same route as parakeet-tdt-0.6b-v2 above. Its encoder reads 80 mel bins where the runtime's Parakeet default is 128, so the export writes `n_mels: 80` into the Speech2TextMetadata's `log_mel_spectrogram_config`, which LiteRT-LM v0.19.0 reads (`omni/speech2text/asr_session.cc`); the `encode` signature takes [1, 80, 500].
+
+- The file: 1,047,690,480 B, sha256 `05dc2b82b5cee3e79ceabb2f9ef748a0824badd9c438d06dd5551f2c001a3cc5` (x86-64 Ubuntu 24.04.5, `PYTHONHASHSEED=0`, converter 45cf0d0; the same bytes from two runs), from `parakeet-tdt-1.1b.nemo` sha256 `9c563d52bdffeacbac0c5b894fdea9be82fea3a6bd8bb8018ff57888e2b5d988`.
+- The checks: the 73-clip gate through MediaPipe 1.2.0 on the CPU: WER 0.0348. NeMo 3.0.0's own transcripts of the same clips: WER 0.0191; the bundle gives NeMo's text on 52 of the 73 clips after the gate's normalization (25 word edits of 1,147). The same export's float32 graph through the same gate: WER 0.0330, NeMo's text on the same 52 clips, and the int8 and float32 bundles agree on 70 of the 73 clips: the gap to NeMo is not the int8 weights. Of the 21 clips that differ from NeMo, 20 differ by one or two words (among them a word or syllable written twice, or a short word added at a clip's end) and one by three; NeMo reads each clip whole and the runtime in 5 s windows, and which part of the runtime path makes the difference was not separated. On this runtime the 0.6b-v2 file above scores better (WER 0.0313) at 58 % of the size.
+- Run on a 16-core rented Linux host with another job beside it: 6 min 43 s for the whole run with the archive already in the Hugging Face cache, peak resident set 29.01 GB.
