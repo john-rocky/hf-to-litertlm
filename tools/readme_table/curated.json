@@ -582,5 +582,10 @@
     "task": "chat (LiteRT-LM built from source)",
     "group": 1,
     "recipe": "REPRODUCE.md#kimi-linear-48b-a3b-instruct--the-27-layer-hybrid-moe-decoder-kimi-delta-attention-and-mla-written-with-a-graph-writer-for-litert-torch-the-256-silu-experts-of-each-moe-layer-in-one-moe-custom-op-with-int8-per-channel-weights-a-4096-token-cache-for-a-litert-lm-built-with-two-open-litert-pull-requests-2026-11-15"
+  },
+  "KLM-1.6-Chat": {
+    "task": "chat, thinking",
+    "group": 1,
+    "recipe": "REPRODUCE.md#klm-16-chat--a-remote-code-hybrid-gated-deltanet-2-attention-every-fourth-block-n-gram-rows-block-attention-residuals-written-again-for-litert-torch-and-converted-by-scriptsconvertpy-without-the-repos-code-2026-12-08"
   }
 }
