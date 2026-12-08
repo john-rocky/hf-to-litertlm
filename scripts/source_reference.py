@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """source_reference.py ORG/NAME|DIR OUT_JSON [--revision SHA] [--max-tokens 512] [--content string|parts]
 
-The source model in float32 on CPU (transformers' own architecture; a repo whose config declares auto_map is
-refused, its code is never run) on the 8 questions of scripts/verify_quality.py, each question rendered with the
-repo's chat template as one user message: its content a string, or with --content parts a list of one text part
+The source model in float32 on CPU (transformers' own architecture; a repo whose config declares auto_map for a
+model_type transformers does not register is refused, and repo code is never run: an auto_map next to a native
+model_type is the back-compat shim convert.py ignores too, so the native class loads with trust_remote_code False)
+on the 8 questions of scripts/verify_quality.py, each question rendered with the repo's chat template as one user message: its content a string, or with --content parts a list of one text part
 (the form convert.py proved the bundle's template renders as transformers does). Writes the verify_quality.py
 --reference file (dtype, prompts[].messages, .decoded_text, the prompt and reply ids) and prints the source model's
 own score and whether its answers loop, judged as the exit gate judges a bundle (answer_ok and degenerate on the
@@ -270,12 +271,19 @@ def reply(model, tok, ids, budget, stop, opened, watch=False):
     return new, text, strip_think(text)
 
 
+def native_model_type(model_type):
+    """True when the installed transformers registers this model_type (convert.py native_model_type): an auto_map next
+    to it is a back-compat shim, and without trust_remote_code the library class loads."""
+    from transformers.models.auto.configuration_auto import CONFIG_MAPPING_NAMES
+    return model_type in CONFIG_MAPPING_NAMES
+
+
 def load_model(snap, stop, pad):
     """The model in float32 for greedy runs: the repo's generation settings replaced whole, only its end and pad ids
     kept."""
     import torch
     from transformers import AutoModelForCausalLM, GenerationConfig
-    model = AutoModelForCausalLM.from_pretrained(snap, dtype=torch.float32).eval()
+    model = AutoModelForCausalLM.from_pretrained(snap, dtype=torch.float32, trust_remote_code=False).eval()
     model.generation_config = GenerationConfig(do_sample=False, num_beams=1, eos_token_id=stop or None,
                                                pad_token_id=pad if pad is not None else (stop or [None])[0])
     return model
@@ -348,9 +356,10 @@ def main():
     # a local model has a config.json; a folder without one (a Hub id's output folder) is not
     snap = Path(a.model) if (Path(a.model) / "config.json").is_file() else fetch(a.model, a.revision)
     cfg = json.loads((snap / "config.json").read_text())
-    if cfg.get("auto_map"):
-        sys.exit(f"{a.model}: config.json declares auto_map: the architecture is repo code, not run here")
-    tok = AutoTokenizer.from_pretrained(snap)
+    if cfg.get("auto_map") and not native_model_type(cfg.get("model_type")):
+        sys.exit(f"{a.model}: config.json declares auto_map for model_type {cfg.get('model_type')!r}, which transformers "
+                 "does not register: the architecture is repo code, not run here")
+    tok = AutoTokenizer.from_pretrained(snap, trust_remote_code=False)
     if not isinstance(tok.chat_template, str) or not tok.chat_template.strip():
         sys.exit(f"{a.model}: the tokenizer has no single chat template")
     gen_path = snap / "generation_config.json"
