@@ -1432,7 +1432,8 @@ def install_tokenizer_null_guard(report):
     export_tokenizer's broad except then converts the tokenizer to sentencepiece instead, and that file carries an
     empty piece, so LiteRT-LM refuses the bundle at engine creation ("piece must not be empty", measured 2026-12-09).
     The patch only rewrites a Metaspace pre-tokenizer, so a file whose pre_tokenizer or model is not an object needs
-    none: it is skipped and the saved tokenizer.json goes into the bundle as it is."""
+    none: it is skipped and the saved tokenizer.json goes into the bundle as it is. litert-torch main already reads
+    data.get('pre_tokenizer') or {} (read 2026-12-09), so this guard can go once the pinned wheel has that."""
     from litert_torch.generative.export_hf.core import export_lib
     patch = export_lib._maybe_patch_tokenizer
 
