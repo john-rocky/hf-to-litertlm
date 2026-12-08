@@ -50,7 +50,11 @@ adaptation for the runtime). It adds only:
      the main weights section under the iOS ~2GiB mmap limit), and the proven
      int4 recipe (blockwise-32 OCTAV + int8 embedding) behind --int4;
   3. an exit gate — scripts/verify_quality.py (8 questions, bar 6/8, or the source
-     model's own score when --reference gives its float32 answers and it is lower), with a
+     model's own score when --reference gives its float32 answers and it is lower; a stock
+     bundle that fails it (with a known parameter count) runs the source model itself,
+     scripts/source_reference.py, up to 4B parameters: the report and the failure line carry
+     its score and the questions the bundle gets wrong that it answers right (their count when
+     more than two); the run never lowers the bar), with a
      3200-token budget for <think> models so a long thought is not scored as
      degeneracy; plus a template lint that WARNS (does not block) when the
      embedded Jinja needs Python-style methods — current runtimes render
@@ -890,9 +894,12 @@ def refuse(report, reason, detail, action):
 
 
 def write_report(report):
+    """convert_report.json, written whole or not at all (a --max-minutes kill mid-write leaves the last one)."""
     out = Path(report["output_dir"])
     out.mkdir(parents=True, exist_ok=True)
-    (out / "convert_report.json").write_text(json.dumps(report, indent=2))
+    tmp = out / f".convert_report.json.{uuid.uuid4().hex[:8]}"
+    tmp.write_text(json.dumps(report, indent=2))
+    tmp.replace(out / "convert_report.json")
 
 
 def hub_text(model_id, filename, revision):
@@ -2085,6 +2092,149 @@ def main():
                       normalized_dir=normalized_dir)
 
 
+SOURCE_REFERENCE_MAX_PARAMS = 4_000_000_000  # the source model in float32 on CPU: 16 GB of weights
+
+
+def is_local_model(model):
+    """True when the model argument is a local model directory (a config.json in it). A folder of that name that
+    holds no model, such as the output folder of `org/model --out org/model`, is not."""
+    return (Path(model) / "config.json").is_file()
+
+
+def source_reference(args, report, out_dir, max_tokens, plain):
+    """The source model's own answers to the 8 questions (scripts/source_reference.py: transformers in float32 on
+    CPU, greedy, the repo's chat template in the content form the bundle's template was proven in), for a stock bundle
+    below the bar. Recorded as report["source_reference"] and returned ({score, degenerate, empty, right, file,
+    seconds}); None when it does not apply (a local model, an adapter merge or an edited source, no chat template,
+    more than SOURCE_REFERENCE_MAX_PARAMS parameters) or its run fails (the report then records the run's last error
+    line). The file is this run's own (named by the revision and a random token) and must name this repo and
+    revision; the score, the questions answered right and the looping are read again from its answers (verify_quality's
+    reference_score, strip_think and degenerate), not from the numbers stored with them."""
+    d = report["decisions"]
+    params = d.get("params") or 0
+    tmpl = d.get("template") or {}
+    if (not plain or is_local_model(args.model) or not report.get("revision")
+            or tmpl.get("form") in (None, "none") or not 0 < params <= SOURCE_REFERENCE_MAX_PARAMS):
+        return None
+    path = out_dir / f"source_reference.{report['revision'][:12]}.{uuid.uuid4().hex[:12]}.json"
+    form = (tmpl.get("basis") or {}).get("c1") or "string"
+    cmd = [sys.executable, str(REPO_ROOT / "scripts" / "source_reference.py"), args.model, str(path),
+           "--revision", report["revision"], "--max-tokens", str(max_tokens), "--content", form]
+    print("the source model on the 8 questions: " + " ".join(cmd[2:]))
+    stage, report["stage"] = report.get("stage"), "generate"
+    write_report(report)  # a --max-minutes kill names this stage and keeps the first gate's result
+    t0 = time.time()
+    proc = subprocess.run(cmd, text=True, capture_output=True)
+    sys.stdout.write(proc.stdout)
+    sys.stderr.write(proc.stderr)
+    report["stage"] = stage
+    from verify_quality import QUESTIONS, SUFFIX, ReferenceFileError, degenerate, reference_score, strip_think
+    err = data = None
+    try:
+        data = json.loads(path.read_text()) if proc.returncode == 0 else None
+        if data is not None and not isinstance(data, dict):
+            err = f"{path.name} is not a JSON object"
+        elif data and (data.get("model") != args.model or data.get("revision") != report["revision"]):
+            err = f"{path.name} names {data.get('model')}@{data.get('revision')}"
+        elif data and not str(data.get("source", "")).endswith(SOURCE_RUN):
+            err = f"{path.name} does not say {SOURCE_RUN} wrote it"
+        elif data:
+            score, oks = reference_score(path)  # each question exactly once, as one user message
+            answers = [strip_think(next(p for p in data["prompts"] if isinstance(p, dict) and p.get("messages") ==
+                                        [{"role": "user", "content": q + SUFFIX}])["decoded_text"])
+                       for _, q, _ in QUESTIONS]
+    except (OSError, ValueError, ReferenceFileError, KeyError, TypeError, AttributeError, StopIteration) as e:
+        err = first_line(f"{path.name}: {type(e).__name__}: {e}")
+    if not data or err:
+        err = err or (proc.stderr.strip().splitlines() or [f"exit {proc.returncode}"])[-1][:200]
+        report["source_reference"] = {"error": err, "exit": proc.returncode}
+        print(f"NOTE: the source model's run gave no answers ({err}); the failure line says so")
+        return None
+    source = {"score": score, "degenerate": any(not a.strip() or degenerate(a) for a in answers),
+              "empty": sum(not a.strip() for a in answers), "right": sorted(lb for lb, ok in oks.items() if ok),
+              "thinking_template": data.get("thinking_template"),
+              "turn_end": data.get("turn_end"), "marked": int(data.get("marked") or 0), "file": str(path),
+              "seconds": round(time.time() - t0)}
+    report["source_reference"] = source
+    return source
+
+
+def write_json(path, obj):
+    """Write a JSON file whole or not at all (a kill mid-write leaves the old file)."""
+    tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex[:8]}")
+    tmp.write_text(json.dumps(obj, indent=2))
+    tmp.replace(path)
+
+
+def lost_answers(right, gate):
+    """The questions in `right` (labels the source model answers right) that the bundle gets wrong (gate.json's
+    questions)."""
+    bundle_right = {q["label"] for q in gate.get("questions", []) if q.get("ok")}
+    return [label for label in right if label not in bundle_right]
+
+
+SOURCE_RUN = "scripts/source_reference.py"  # the end of the "source" field the source run writes
+
+
+def source_run_reference(gate):
+    """gate.json's reference when scripts/source_reference.py wrote its file (read from the file's own "source"
+    field, not its name), else None."""
+    ref = gate.get("reference") if gate else None
+    if not ref:
+        return None
+    try:
+        return ref if str(json.loads(Path(ref["path"]).read_text()).get("source", "")).endswith(SOURCE_RUN) else None
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+
+
+def hold_to_source_answers(gate_json, gate):
+    """A gate on a source_reference.py file also needs every question that run answers right: the labels the bundle
+    gets wrong of those (gate.json then records them and passed false), else []."""
+    ref = source_run_reference(gate)
+    lost = lost_answers([label for label, ok in ref["ok"].items() if ok], gate) if ref else []
+    if lost:
+        gate.update(passed=False, lost=lost)
+        write_json(gate_json, gate)
+    return lost
+
+
+def gate_summary(gate, recipe, gate_backend):
+    """report["gate"] from gate.json."""
+    if not gate:
+        return None
+    g = {k: gate[k] for k in ("score", "of", "degenerate", "passed")}
+    g.update({k: gate[k] for k in ("min_correct", "reference", "lost") if k in gate})
+    if not recipe:
+        g.update(engine="litert-lm CLI (scripts/litert_lm_cli_verifier.py)", backend=gate_backend or "cpu")
+    return g
+
+
+def gate_failure_what(g, min_correct, source=None, template_absent=False, harness_exit="?", gate_script=None):
+    """The `what` of a failed 8-question check: score, bar and degeneracy; the questions the bundle gets wrong of
+    those a source_reference.py run answers right; the source model's own score when it was measured (or why its run
+    gave none, or from the reference file the check used); or that the repo has no chat template at all."""
+    if "score" not in g:
+        return f"gate {gate_script or 'harness'} failed (exit {harness_exit})"
+    what = (f"8-question check {g['score']}/8 (bar {g.get('min_correct', min_correct)}/8"
+            + (", degenerate)" if g.get("degenerate") else ")"))
+    if source and "error" in source:
+        what += f"; the source model's own run gave no answers: {source['error']}"
+    elif source:
+        what += f"; the source model in float32: {source['score']}/8" + (", degenerate" if source["degenerate"] else "")
+        if source.get("marked"):  # no answer read from a reply with a special token inside: not a loop
+            what += f", {source['marked']} replies with special or added tokens inside"
+    elif source_run_reference(g):
+        what += f"; the source model in float32: {g['reference']['score']}/8"
+    elif template_absent:
+        what += "; the repo has no chat template"
+    lost = g.get("lost") or (source or {}).get("lost")
+    if lost:  # last, and short: the failure line keeps 200 characters
+        what += ("; wrong on " + (", ".join(lost) if len(lost) <= 2 else f"{len(lost)} questions")
+                 + " the source model answers right")
+    return what
+
+
 def finish_conversion(args, report, out_dir, bundle, lock, lock_path, *, recipe=None,
                       gate_backend=None, is_think=False, merged_dir=None, normalized_dir=None):
     if args.no_gate:
@@ -2100,7 +2250,7 @@ def finish_conversion(args, report, out_dir, bundle, lock, lock_path, *, recipe=
     gate_json = out_dir / "gate.json"
     gate_json.unlink(missing_ok=True)  # a gate that ends without writing it must not be read as an earlier run's
     t0 = time.time()
-    proc = None
+    proc = gate_seconds = None
     if args.smoke:
         report["stage"] = "engine-load"
         result = check_bundle(bundle)
@@ -2121,9 +2271,12 @@ def finish_conversion(args, report, out_dir, bundle, lock, lock_path, *, recipe=
         passed = proc.returncode == 0
     else:
         max_tokens = 3200 if is_think else 512
+        # the verifier writes this run's own file, read before it becomes gate.json: another run with the same
+        # output directory cannot put its answers in this run's result
+        own_gate = out_dir / f".gate.{uuid.uuid4().hex[:12]}.json"
         gate_cmd = [sys.executable, str(VERIFY), str(bundle),
                     "--max-tokens", str(max_tokens), "--min-correct", str(args.min_correct),
-                    "--json", str(gate_json)]
+                    "--json", str(own_gate)]
         if args.reference:
             gate_cmd += ["--reference", str(Path(args.reference).resolve())]
         env = None
@@ -2137,15 +2290,27 @@ def finish_conversion(args, report, out_dir, bundle, lock, lock_path, *, recipe=
             env = dict(os.environ, LITERT_LM_CLI=cli or "")
         print("exit gate: " + " ".join(gate_cmd[1:]))
         proc = subprocess.run(gate_cmd, text=True, env=env)
-        gate = json.loads(gate_json.read_text()) if proc.returncode != 127 and gate_json.exists() else None
-        report["gate"] = {k: gate[k] for k in ("score", "of", "degenerate", "passed")} if gate else None
-        if gate and "reference" in gate:  # the bar was min(--min-correct, the source model's own score)
-            report["gate"].update(min_correct=gate["min_correct"], reference=gate["reference"])
-        if report["gate"] is not None and not recipe:
-            report["gate"]["engine"] = "litert-lm CLI (scripts/litert_lm_cli_verifier.py)"
-            report["gate"]["backend"] = gate_backend or "cpu"
+        gate = json.loads(own_gate.read_text()) if proc.returncode != 127 and own_gate.exists() else None
+        gate_seconds = round(time.time() - t0)
         passed = proc.returncode == 0
-    report["gate_seconds"] = round(time.time() - t0)
+        if gate and hold_to_source_answers(own_gate, gate) and passed:  # before it is published as gate.json
+            passed = False  # a source run's reference holds each answer it gives, not only as many
+            print(f"   convert.py: the count passes, but the bundle is wrong on {', '.join(gate['lost'])}, which "
+                  f"the source model answers right: FAIL")
+        if own_gate.exists():
+            own_gate.replace(gate_json)
+        report["gate"], report["gate_seconds"] = gate_summary(gate, recipe, gate_backend), gate_seconds
+        if not passed and proc.returncode != 127 and gate and not recipe and not args.reference:
+            # below the bar: the source model's own answers tell a conversion that lost answers from a source
+            # model that does not reach the bar (or loops) itself
+            source = source_reference(args, report, out_dir, max_tokens,
+                                      plain=merged_dir is None and normalized_dir is None)
+            if source:
+                source["lost"] = lost_answers(source["right"], gate)
+        report["gate"] = gate_summary(gate, recipe, gate_backend)
+        report["stage"], report["gate_seconds"] = "generate", gate_seconds  # the source run has its own seconds
+        write_report(report)  # a --max-minutes kill in the one-prompt check keeps this gate's result and stage
+    report["gate_seconds"] = gate_seconds if gate_seconds is not None else round(time.time() - t0)
 
     # ---------------- check (the pinned CLI loads it and the user's text reaches the model) ----------------
     startup_failed = proc is not None and proc.returncode == 127
@@ -2179,10 +2344,9 @@ def finish_conversion(args, report, out_dir, bundle, lock, lock_path, *, recipe=
         report["failure"] = checked.get("failure") and {**checked["failure"], **failure_fields()}
     elif not passed:
         g = report["gate"] or {}
-        what = (f"8-question check {g['score']}/8 (bar {g.get('min_correct', args.min_correct)}/8"
-                + (", degenerate)" if g.get("degenerate") else ")")
-                if "score" in g else f"gate {args.gate_script or 'harness'} failed (exit "
-                f"{proc.returncode if proc else '?'})")
+        what = gate_failure_what(g, args.min_correct, report.get("source_reference"),
+                                 bool((report["decisions"].get("template") or {}).get("absent")),
+                                 proc.returncode if proc else "?", args.gate_script)
         report["failure"] = failure("generate", what, **failure_fields())
     if image_failed:
         prior = report.get("failure")
@@ -2218,7 +2382,9 @@ def prepare_template(report, export_src, out_dir):
     from chat_template_dual import prove
     tmpl = AutoTokenizer.from_pretrained(str(export_src)).chat_template
     if not isinstance(tmpl, str) or not tmpl.strip():
-        report["decisions"]["template"] = {"form": "none"}
+        # absent = no template at all (a base model); named templates (a dict) are not absent
+        absent = tmpl is None or (isinstance(tmpl, str) and not tmpl.strip())
+        report["decisions"]["template"] = {"form": "none", **({"absent": True} if absent else {})}
         return {"form": "none", "reason": "the tokenizer has no single string chat template"}, None
     report["stage"] = "template"
     proof, final = prove(tmpl)

@@ -76,6 +76,33 @@
       "source": "Qwen3-1.7B stock bundle on litert-lm 0.18.0: the user turn rendered empty and the model answered about an empty message (2026-10-19)"
     },
     {
+      "id": "source_loops",
+      "stages": [
+        "generate"
+      ],
+      "match": "the source model in float32: \\d/8, degenerate",
+      "hint": "the source model itself loops or gives no answer on the 8 questions in float32 (source_reference.*.json in the output dir), so it fails the check before any conversion and a file of it is not published",
+      "source": "scripts/source_reference.py on Grand011/Voidling-67M-Instruct (1/8, degenerate, as its int8 bundle; 2026-12-08)"
+    },
+    {
+      "id": "lost_source_answers",
+      "stages": [
+        "generate"
+      ],
+      "match": "the source model answers right$",
+      "hint": "the conversion lost answers the source model gives in float32 (gate.json and the source model's answers: convert_report.json names their file): another quantization form may keep them (after int8, int4); a weight-only form runs on the CPU only and is not shipped",
+      "source": "Peterdgd/Triangulum int8: 17 + 25 = 32 where the source model answers 42 (2026-12-08)"
+    },
+    {
+      "id": "no_chat_template",
+      "stages": [
+        "generate"
+      ],
+      "match": "the repo has no chat template",
+      "hint": "the repo has no chat template (a base model): the 8-question check asks chat questions, so it does not apply, and a file of it is not published as a chat model",
+      "source": "KorshLAB/KorshZero-0.33B and stanfordasl/diet-traj-olmo2-medium-dolma-dense-seed4 (2026-12-08)"
+    },
+    {
       "id": "quality_gate",
       "stages": [
         "generate"
