@@ -78,7 +78,7 @@ def dummy_clips(cache, n, parquet=None):
         yield r["id"], x, sr, r["text"]
 
 
-STEP = ["args"]  # the step the FAIL line names: preflight, clips, engine, transcribe
+STEP = ["args"]  # the step the FAIL line names: args, preflight, imports, clips, engine, transcribe, report
 
 
 def main():
@@ -114,6 +114,7 @@ def main():
     if not a.bundle:
         ap.error("a bundle is required (or --preflight)")
 
+    STEP[0] = "imports"
     import numpy as np
     import soundfile as sf
     from mediapipe.tasks.python.audio import audio_transcriber
@@ -159,6 +160,7 @@ def main():
     rep["wer"] = round(tot_e / tot_w, 4) if tot_w else None
     rep["pass"] = bool(all_text and (rep["wer"] is None or rep["wer"] <= a.bar))
     print(f"{'PASS' if rep['pass'] else 'FAIL'}: {len(clips)} clip(s), WER {rep['wer']} (bar {a.bar})", flush=True)
+    STEP[0] = "report"
     if a.json:
         with open(a.json, "w") as f:
             json.dump(rep, f, indent=1, ensure_ascii=False)

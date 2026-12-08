@@ -69,6 +69,8 @@ STANDALONE_ASR = {
 SOURCE_FILES = ("config.json", "generation_config.json", "processor_config.json", "preprocessor_config.json",
                 "tokenizer.json", "tokenizer_config.json")
 SMOKE_CLIPS, SMOKE_BAR = 1, 0.2
+# asr/smoke.py steps (its FAIL line) that fail outside the bundle: the run fails at that stage, with no gate verdict
+SMOKE_INFRA = {"args": "gate", "imports": "engine-load", "clips": "fetch", "report": "gate"}
 GATE_CLIPS, GATE_BAR = 73, 0.10
 # the gate's clips (asr/smoke.py checks the file's sha256): 73 LibriSpeech dev-clean utterances, CC BY 4.0
 CLIPS = {"repo": "hf-internal-testing/librispeech_asr_dummy", "revision": "5be91486e11a2d616f4ec5db8d3fd248585ac07a",
@@ -160,15 +162,23 @@ def run(cv, args, report, info, api, out_dir):
         # convert.py's own pick, narrowed to what this route reads (so a prefetch by pick_source_files covers it)
         picked = cv.pick_source_files(files)
         weights = [f for f in picked if f.endswith(".safetensors")]
+        index = "model.safetensors.index.json" if "model.safetensors.index.json" in files else None
+        if index:
+            # a sharded checkpoint: the shards are the ones its index names (the exporters and from_pretrained open
+            # them through the index), each fetched and hashed into the lock
+            idx = json.loads(cv.hub_text(args.model, index, sha) or "{}")
+            weights = sorted(set((idx.get("weight_map") or {}).values()))
+            absent = [w for w in weights if w not in files]
+            if not weights or absent:
+                cv.refuse(report, "no_weights", f"{index} names shards the repo does not have: {absent[:4]}" if absent
+                          else f"{index} has no weight_map", "point at a repo whose index matches its files")
         if not weights:
             cv.refuse(report, "no_weights", "no top-level safetensors file",
                       "point at a repo with transformers weights, or a NeMo repo with one top-level .nemo file")
         if "tokenizer.json" not in files:
             cv.refuse(report, "asr_no_tokenizer", "no tokenizer.json (the bundle carries the repo's own file)",
                       "point at a repo that ships tokenizer.json")
-        # a sharded checkpoint's index names its shards (the exporters and from_pretrained open it)
-        names = sorted(set(weights) | {f for f in picked if f in SOURCE_FILES
-                                       or f.endswith(".safetensors.index.json")})
+        names = sorted(set(weights) | {f for f in picked if f in SOURCE_FILES} | ({index} if index else set()))
     report["decisions"]["source_files"] = names
     report["decisions"]["params"] = getattr(getattr(info, "safetensors", None), "total", None)
     report["decisions"]["window"] = dict(WINDOWS[mt])
@@ -345,6 +355,12 @@ def run(cv, args, report, info, api, out_dir):
                                        "nemo_sha256": (report.get("nemo") or {}).get("nemo_sha256")}
     cv.write_lock(out_dir / f"{name}.lock.json", lock)
     report["lock"] = str(out_dir / f"{name}.lock.json")
+    step = re.match(r"FAIL smoke: \[(\w+)\]", smoke_fail) if gate is not None else None
+    step = step.group(1) if step else None
+    if gate is not None and not gate["pass"] and gate["wer"] is None and step in SMOKE_INFRA:
+        # asr/smoke.py stopped before it transcribed anything, for a reason outside the bundle: no verdict
+        cv.fail(f"asr/smoke.py exit {gate['exit']} at its {step} step: {smoke_fail}", stage=SMOKE_INFRA[step],
+                context=smoke_fail, hint="the FAIL smoke line names the error; the bundle and its lock are written")
     if gate is not None and not gate["pass"]:
         report["status"] = "smoke_failed" if args.smoke else "converted_gate_failed"
         if gate["wer"] is not None and gate["wer"] <= gate["bar"]:  # under the bar, but a clip came back empty
@@ -356,9 +372,8 @@ def run(cv, args, report, info, api, out_dir):
             report["failure"] = cv.failure("gate", f"WER {gate['wer']} > {gate['bar']} on {gate['clips']} clip(s)",
                                            hint="read asr_gate.json: each clip's text against its transcript",
                                            **cv.failure_fields())
-        else:  # asr/smoke.py stopped before a verdict: its FAIL line names the step ([clips], [engine], ...)
-            step = re.match(r"FAIL smoke: \[(\w+)\]", smoke_fail)
-            report["failure"] = cv.failure("fetch" if step and step.group(1) == "clips" else "engine-load",
+        else:  # the bundle did not load ([engine]) or a transcription raised ([transcribe])
+            report["failure"] = cv.failure("gate" if step == "transcribe" else "engine-load",
                                            f"asr/smoke.py exit {gate['exit']}: no transcript",
                                            context=smoke_fail, hint="the FAIL smoke line above names the error",
                                            **cv.failure_fields())

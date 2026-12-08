@@ -4282,6 +4282,32 @@ python speed/scripts/parity_r3.py --hyp speed/r5/rt_F6_cpu.jsonl --out speed/r5/
 
 Speed rows (response = audio encoder + prefill + decode, the 6.4 s English demo clip, warm): Mac M4 Max GPU 0.341 s / CPU 0.847 s (litert-lm-api 0.18.0), Galaxy S26 GPU 1.40–1.51 s / CPU 1.55 s, Pixel 8a GPU 5.03–6.33 s / CPU 5.10 s (v0.18.0 prebuilt CLI); the 30 s file on the same days 0.538 / 1.191, 2.11–2.81 / 2.11, 9.86–9.98 / 8.39 s. Other forms were tried (int4 LM = parity FAIL, encoder int8 = runtime refusal unless the log-mel stays float, KV 512 = GPU parity FAIL on Japanese, prefill buckets on the 30 s window).
 
+### A finetune in Qwen's original layout: TeamUNIVA/qwen3_asr_1.7b_ko (Korean, 2026-12-08)
+
+TeamUNIVA/qwen3_asr_1.7b_ko at `a8b7485274ac50e80a685f3813489fed475adc5f` (Apache 2.0) is a Qwen3-ASR-1.7B finetune saved in Qwen's original layout (`thinker_config`). transformers' own converter writes the layout this recipe reads; the 30 s recipe above then builds it with two changes, the checkpoint's own chat template and jax 0.11.2:
+
+```sh
+python convert_qwen3_asr_to_hf.py --src_dir <snapshot> --dst_dir ko-hf    # transformers main 4d3c8dcf (2026-12-07), src/transformers/models/qwen3_asr/
+cd qwen3_asr17_work
+P=<ko_asr_benchmarks>/data/fleurs_ko/test-00000-of-00001.parquet    # TeamUNIVA/ko_asr_benchmarks
+python ko/make_fixture.py "$P" out/fix_ko5 5 && python ko/make_fixture.py "$P" out/fix_ko 100
+export QWEN3_ASR17_DIR=../ko-hf C4_FIXTURES=out/fix_ko5    # the export's own parity clips: 5 Korean clips
+PYTHONPATH=out/pyoverlay_builder017 python export_fp32.py --model ../ko-hf --out out/export/ko_f32_30s
+litert-lm unpack out/export/ko_f32_30s/model.litertlm --output-dir out/unpack/ko_f32_30s
+PYTHONPATH=out/pyoverlay_builder017 python quant_sections.py --src out/unpack/ko_f32_30s --tag ko_30s --arm ko_30s_C \
+  --lm dynamic_wi8_afp32 --emb dynamic_wi8_afp32 --enc fp16 --pack
+litert-lm unpack out/export/ko_30s_C/model.litertlm --output-dir out/unpack/ko_30s_C_src
+PYTHONPATH=out/pyoverlay_builder017 python export_bundle.py --window 30 --src out/unpack/ko_30s_C_src --name ko_30s_C_off --prompt official
+C4_FIXTURES=out/fix_ko python runtime_gate.py --bundle out/export/ko_30s_C_off/model.litertlm --clips all --out out/rt/ko_off.jsonl
+python ko/author_qwen_asr.py <snapshot> out/fix_ko out/ref/ko_author.json      # qwen-asr 0.0.6 (its own venv: transformers 4.57.6)
+python ko/score_cer.py out/fix_ko author=out/ref/ko_author.json off=out/rt/ko_off.jsonl
+```
+
+- The template: `--prompt official` bakes the checkpoint's chat template (an empty system turn). With the recipe's default `--prompt litert` the same weights ended 22 of the 100 Korean clips at their first token (no text); on the other 78 their CER was 0.0232, the author's 0.0205 on the same clips.
+- jax: the export venv is the recipe's (torch 2.13.0, transformers 5.14.1, litert-torch 0.10.0, ai-edge-quantizer 0.9.0, ai-edge-litert 2.2.0, builder 0.17.0 as the overlay; Python 3.12) with jax 0.11.2 and jaxlib 0.11.2, the converter's `uv.lock` pins. With jax 0.12.1 the audio encoder's export stopped at "Failed to serialize StableHLO to plugin version 1.19.0".
+- The file: 2,693,128,832 B, sha256 `c693cfaedad4af6e01962b040b5cd0299ef4471c8d6e47914a4fc553ad9f75e0` (x86-64 Ubuntu 24.04, CPU; the header's uuid and timestamp change with each pack).
+- The check: the first 100 clips of TeamUNIVA/ko_asr_benchmarks `fleurs_ko` (test), litert-lm-api 0.17.1 on the CPU: CER 0.0184 (characters after NFC, lower case and removing punctuation and spaces; per clip the smallest error against the set's raw, TN and ITN transcripts), the author's qwen-asr (the model card's usage, no forced language, float32) 0.0180; the same text as the author's on 79 of the 100 clips after that normalization, 36 character edits of 4,329.
+
 ## Kev-0.8B and Kev-4B (jaredpalmer) — decision models that never generate text, as raw LiteRT graphs: row graphs at six lengths and shared-state pairs; Kev-0.8B on the Galaxy S26 GPU and, up to 256 tokens, on its NPU (2026-10-05)
 
 Published: [litert-community/Kev-0.8B-LiteRT](https://huggingface.co/litert-community/Kev-0.8B-LiteRT) with six row graphs `kev-0.8b_rowprefill_L{64,128,256,512,1024,2048}_fp16fc_i8emb.tflite` (1,258,031,552 B, sha256 `86c5c915…`; 1,258,444,912 B, `64fbd072…`; 1,259,246,704 B, `436d8321…`; 1,261,233,328 B, `3ca6d890…`; 1,266,799,568 B, `e3c04777…`; 1,284,223,520 B, `43d9d551…`), two shared-state pairs `kev-0.8b_sharedstate_Ls{128,256}_Lq64_fp16fc_i8emb.tflite` (1,261,368,160 B, `f06672e0…`; 1,261,918,016 B, `15197866…`) and `head/kev_0.8b_pointer_head.safetensors` (2,099,632 B, plus a JSON with the temperature 2.3510958125672174), and [litert-community/Kev-4B-LiteRT](https://huggingface.co/litert-community/Kev-4B-LiteRT) with the same eight files for Kev-4B, `kev-4b_rowprefill_L{64,128,256,512,1024,2048}_fp16fc_i8emb.tflite` (7,785,929,712 B, `9c6b332e…`; 7,786,450,960 B, `fdd03b44…`; 7,787,432,576 B, `e039d17b…`; 7,789,789,264 B, `db9650b7…`; 7,796,075,120 B, `439f2c36…`; 7,814,938,320 B, `37561dfa…`) and `kev-4b_sharedstate_Ls{128,256}_Lq64_fp16fc_i8emb.tflite` (7,789,323,680 B, `6df68c4c…`; 7,789,936,224 B, `a7fe4ba5…`), and `head/kev_4b_pointer_head.safetensors` (5,245,360 B, temperature 2.406050072164233). The L512, L1024 and L2048 files keep their 2026-10-04 names with new contents. The sources are `jaredpalmer/kev-0.8b` and `jaredpalmer/kev-4b` at tag `v1.0` (Apache-2.0): `Qwen/Qwen3.5-0.8B-Base` and `Qwen/Qwen3.5-4B-Base` adapted with a rank-16 LoRA, plus a pointer head that reads the hidden states. Given a text (the state) and typed questions about it (noul, choice, score) in the `/v1/systemone` shape of the author's server, they return an answer with probabilities per question; they never generate text. The files are raw LiteRT graphs, not `.litertlm` bundles: no LM head, the hidden states after the final RMSNorm as the output, the same weights in all eight files of a model, and the pointer head applied by the host in float32. The reference is the author's fp32 code at tag `kev-1.0` (post-temperature probabilities; 377 requests with 402 questions). A near tie is a question whose two most likely options in the reference are 0.02 or less apart, and the tolerance, set before the runs, is the same most likely option on every other question, max |Δp| ≤ 0.02 and mean ≤ 0.002. Every Kev-0.8B file gives the reference's most likely option on every question that is not a near tie, with max |Δp| 0.0104 on the Mac CPU and on Metal at float32 with ai-edge-litert 2.2.0 (L512: 377/377 + 13/15, mean 9.1e-4), 0.0110 on the Galaxy S26 GPU at `FP16_WITH_FP32_ACCUM` and 0.0134 on the S26 NPU (L64, L128 and L256 only). Every Kev-4B file gives it on every question, near ties included, with max |Δp| 0.0152 on Metal at float32 (L512: 383/383 + 9/9, mean 4.5e-4) and the same numbers on the Mac CPU for L1024 and both pairs. On the Galaxy S26, a Kev-0.8B call of about 130 tokens takes 199.4 ms on L256 at `FP16_WITH_FP32_ACCUM` while no clock cap is lowered ("cool"; 220.5 ms "sustained", after a cap) and 126.7 ms on the NPU (the L256 graph computes all 256 positions at any row length). The 2026-10-04 L512 file took 630 ms at FP32, sustained load included. On the S26, a 5-question request takes 624.8 ms through the Ls128 pair, or 430.9 ms with constant tensor sharing off. Kev-4B did not fit the 12 GB phone.
@@ -6499,17 +6525,19 @@ An ungated `cohere_asr` repo takes the speech recognition route by itself (`uv r
 
 ```bash
 A="env -u VIRTUAL_ENV -u UV_PROJECT_ENVIRONMENT uv run --frozen --project asr python"   # the asr/ environment
-P=<the gate's LibriSpeech parquet>
-$A asr/smoke.py --parquet $P --save-clip check_clip.npy
-uv run --frozen python asr/export_cohere_asr.py <snapshot> work --language en --clip-npy check_clip.npy   # -> work/asr_model_int8.tflite
-$A asr/pack_speech2text.py work/asr_model_int8.tflite <snapshot>/tokenizer.json work/speech2text_metadata.json \
+SNAP=/path/to/the/repo/snapshot                       # the local copy at b4ed0097
+P=/path/to/clean/validation-00000-of-00001.parquet    # the gate's clips (hf-internal-testing/librispeech_asr_dummy @5be91486)
+$A asr/smoke.py --parquet "$P" --save-clip check_clip.npy
+PYTHONHASHSEED=0 uv run --frozen python asr/export_cohere_asr.py "$SNAP" work --language en --clip-npy check_clip.npy \
+  --threads 5                                         # -> work/asr_model_int8.tflite
+$A asr/pack_speech2text.py work/asr_model_int8.tflite "$SNAP/tokenizer.json" work/speech2text_metadata.json \
   cohere-transcribe-arabic-07-2026_en_int8.litertlm --uuid 00000000-0000-0000-0000-000000000001 --timestamp 2026-07-01T00:00:00+00:00
-$A asr/smoke.py cohere-transcribe-arabic-07-2026_en_int8.litertlm --clips 73 --bar 0.1 --parquet $P --json asr_gate_en.json
+$A asr/smoke.py cohere-transcribe-arabic-07-2026_en_int8.litertlm --clips 73 --bar 0.1 --parquet "$P" --json asr_gate_en.json
 ```
 
-For the Arabic file, copy `work/speech2text_metadata.json` with `decode_start_token_ids` set to the Arabic prompt below and pack the same `.tflite` with `--uuid 00000000-0000-0000-0000-000000000002`.
+For the Arabic file, copy `work/speech2text_metadata.json` with `decode_start_token_ids` set to the Arabic prompt below and pack the same `.tflite` with `--uuid 00000000-0000-0000-0000-000000000002 --timestamp 2026-07-01T00:00:00+00:00`.
 
-The Arabic file is the same graph with the Arabic prompt in its metadata (`decode_start_token_ids` 13764, 7, 4, 16, 28, 28, 5, 9, 11, 13; the English prompt has 62 for both language tokens). [`docs/asr-route.md`](docs/asr-route.md), section "Cohere Transcribe 03-2026", has the measurements: transformers 5.14.1 against the export's arithmetic (encoder within 7.2e-7, logits within 2.1e-5, the same argmax), the English file's 73-clip WER 0.0183 and 7 of 8 clips the same text as the author's model after the gate's normalization, the Arabic file the same text as the author's model on the repo's two Arabic examples.
+The Arabic file is the same graph with the Arabic prompt in its metadata (`decode_start_token_ids` 13764, 7, 4, 16, 28, 28, 5, 9, 11, 13; the English prompt has 62 for both language tokens). [`docs/asr-route.md`](docs/asr-route.md), section "Cohere Transcribe 03-2026", has the measurements: transformers 5.14.1 against the export's arithmetic (encoder within 7.2e-7, logits within 2.1e-5, the same argmax), the English file's 73-clip WER 0.0183 and 7 of 8 clips the same text as the author's model after the gate's normalization, the Arabic file the same text as the author's model on the repo's two Arabic examples once the leading space of the author's text is stripped.
 
 ## parakeet-tdt-1.1b (a `.nemo`-only repo with 80 mel bins) — the mel bin count goes into the bundle's metadata (2026-12-08)
 

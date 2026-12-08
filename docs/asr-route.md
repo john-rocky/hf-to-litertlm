@@ -182,7 +182,7 @@ same architecture), on an x86-64 Ubuntu 24.04.5 server, CPU only (2026-12-08): t
 0.0878. Against the author's model (transformers' `ParakeetForTDT.generate` on the whole clip) on the first
 8 clips: 3 texts the same after the gate's normalization, 16 word edits of 198. No word-to-window alignment
 was recorded, so how many of the edits come from the runtime's 5 s windows is not known; a 4.8 s clip, inside one
-window, gained a trailing "The.".
+window, gained a trailing "The".
 
 ## NeMo `.nemo` repos
 
@@ -192,21 +192,26 @@ the archive holds is read only after the download: `--check` accepts such a repo
 (a Canary, a CTC-only model) is refused after it is fetched. A repo with both `config.json` and a `.nemo` file takes
 the `config.json` path; the archive is not read as a fallback for missing weights.
 `asr/nemo_to_hf.py` reads three members of the archive into fixed file names (`model_config.yaml`,
-`model_weights.ckpt`, and the SentencePiece model that the config's `tokenizer.model_path` names, else the
-archive's only `.model` file), writes the transformers `ParakeetForTDT` layout from them and hands that to `asr/export_parakeet_tdt.py`; the
+`model_weights.ckpt`, and the SentencePiece model at the path the config's `tokenizer.model_path` names, else,
+when the config names none, the archive's only `.model` file), writes the transformers `ParakeetForTDT` layout from them and hands that to `asr/export_parakeet_tdt.py`; the
 bundle carries the archive's SentencePiece model as its tokenizer. The config fields and the tensor names follow
 transformers' own converter (`models/parakeet/convert_nemo_to_hf.py` on its main branch, 2026-12-07, the TDT
 part), here on transformers 5.14.1, with one addition: the encoder's feed-forward width comes from the NeMo config
-(`d_model × ff_expansion_factor`) instead of transformers' default of 4096. Unlike that converter it requires the
-durations in the config (it does not default them to 0..4) and takes the blank as the padding id when the labels
-have no `<pad>`; like it, it writes the duration classes into `generation_config.suppress_tokens`.
+(`d_model × ff_expansion_factor`) instead of transformers' default of 4096, and NeMo's own defaults stand where
+the config leaves a field out (a 31-wide convolution kernel, a 20 ms window). Unlike that converter it requires the
+durations in the config (`decoding.durations`, `model_defaults.tdt_durations` or the TDT loss's
+`tdt_kwargs.durations`; it does not default them to 0..4), reads the labels from the joint's vocabulary first (what
+NeMo's `change_vocabulary()` rewrites), and takes the blank as the padding id when the labels have no `<pad>`; like
+it, it writes the duration classes into `generation_config.suppress_tokens`.
 
 It converts FastConformer + TDT checkpoints whose encoder transformers' `ParakeetEncoder` computes (relative-
 position attention with per-layer biases, depthwise-striding subsampling, batch norm, full attention context, no
-causal or reduced convolutions, a centred convolution), whose joint is ReLU, whose front end is the per-feature
-log power mel from 0 Hz to half the sample rate, and whose SentencePiece pieces are the decoder labels in id
+causal or reduced convolutions, a centred convolution), whose joint is ReLU (with or without its dropout layer),
+whose front end is what the runtime computes (per-feature log power Slaney mel from 0 Hz to half the sample rate,
+Hann, the log guard `add` 2^-24, no frame splicing), and whose SentencePiece pieces are the decoder labels in id
 order; a hybrid TDT-CTC checkpoint converts its TDT branch. Anything else, and a tensor of another shape, is
-refused with its reason (exit 2, `nemo.json`). The Parakeet runtime's own limits still apply
+refused with its reason (exit 2, `nemo.json`); the framing (window and hop) is checked against the runtime's by
+the export. The Parakeet runtime's own limits still apply
 (an encoder width of 1024, durations 0..4), so a 512-wide encoder converts and is then refused by the export:
 nvidia/parakeet-tdt_ctc-110m at `431a349f3051ab85c22b9b7a2741b5fe77065665` converted to a 17 × 512 encoder and
 convert.py exited 2 with `asr_unsupported` (encoder hidden_size 512 != 1024; 2026-12-08).
