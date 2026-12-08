@@ -54,7 +54,10 @@ adaptation for the runtime). It adds only:
      bundle that fails it (with a known parameter count) runs the source model itself,
      scripts/source_reference.py, up to 4B parameters: the report and the failure line carry
      its score and the questions the bundle gets wrong that it answers right (their count when
-     more than two); the run never lowers the bar), with a
+     more than two); the run never lowers the bar; with --source-check the source model is
+     screened before the export, its replies cut short unless one starts to loop, and for a
+     template that ends a turn with one special token and has no thought tags, one whose whole
+     answer loops is refused unconverted), with a
      3200-token budget for <think> models so a long thought is not scored as
      degeneracy; plus a template lint that WARNS (does not block) when the
      embedded Jinja needs Python-style methods — current runtimes render
@@ -1644,6 +1647,10 @@ def main():
     ap.add_argument("--reference",
                     help="float32 run of the source model (JSON: dtype, prompts[].messages, .decoded_text) "
                          "for the 8-question check: the bar becomes the source model's own score, never above --min-correct")
+    ap.add_argument("--source-check", action="store_true",
+                    help="before the export, screen the source model in float32 on the 8 questions "
+                         "(scripts/source_reference.py --stop-on-degenerate) and refuse it, unconverted, when an "
+                         "answer loops: its bundle would fail the check as its source does")
     ap.add_argument("--keep-merged", action="store_true",
                     help="keep the temporary merged dir of an adapter conversion")
     ap.add_argument("--gate-script",
@@ -1696,6 +1703,14 @@ def main():
             reference_score(args.reference)
         except ReferenceFileError as e:
             ap.error(str(e))
+    if args.source_check:  # the screen stands for the 8-question check of a text bundle
+        other = [f for f, on in (("--gate-script", args.gate_script), ("--smoke", args.smoke),
+                                 ("--no-gate", args.no_gate), ("--check", args.check),
+                                 ("--reference", args.reference), ("--curated", args.curated),
+                                 (f"--task {args.task}", args.task in ("asr", "vlm", "tts"))) if on]
+        if other:
+            ap.error(f"--source-check screens the source model before the 8-question check of a stock text "
+                     f"bundle; it does not go with {other[0]}")
     if args.int4 and args.recipe == "gpu":
         ap.error("--int4 and --recipe gpu select different recipes")
     if args.int4:
@@ -1974,6 +1989,30 @@ def main():
         if template_path:
             export_kwargs["jinja_chat_template_override"] = str(template_path)
 
+    # ---------------- the source model before the export (--source-check) ----------------
+    # A source model whose own answer loops in float32 makes a bundle that fails the exit gate's degenerate test
+    # (Grand011/Voidling-67M-Instruct, nanopidor/nodream-1-lite, abcsnoobai/Noobie-1, 2026-12-08; the screen stops
+    # Voidling at its third question, as its first loops only past the cut), so it is refused before the export spends
+    # its minutes. The screen cuts each reply short unless it starts to loop (that one runs whole and is judged as the
+    # gate judges it) and runs only where a reply's end is read as the runtime reads it; a loop it does not see is
+    # still named by the gate's source run.
+    if args.source_check and not recipe and not remote:
+        screen = source_screen(args, report, out_dir, 3200 if is_think else 512,
+                               plain=merged_dir is None and normalized_dir is None)
+        if screen is None:
+            print("NOTE: --source-check does not apply here (a local model, an adapter merge or an edited source, no "
+                  "chat template, more than 4B parameters, or its run failed); the export goes on")
+        elif not screen["applies"]:
+            print("source check: does not apply (no special turn end, or a thinking template); the export goes on")
+        elif screen["loops"]:
+            refuse(report, "source_degenerate",
+                   f"the source model in float32 loops on {screen['stopped_at']} ({screen['asked']} of 8 asked; "
+                   f"{Path(screen['file']).name}): {screen['answer'][:120]!r}",
+                   "not converted: its bundle would loop as the source model does; a file of it is not published")
+        else:
+            print(f"source check: the source model's replies to the 8 questions do not start to loop "
+                  f"({screen['seconds']} s)")
+
     # ---------------- export (stock, or family recipe) ----------------
     toolchain = toolchain_info()
     report["toolchain"] = {k: toolchain[k] for k in ("id", "python", "pinned_env", "uv_lock_sha256")}
@@ -2101,6 +2140,91 @@ def is_local_model(model):
     return (Path(model) / "config.json").is_file()
 
 
+def source_run_applies(args, report, plain):
+    """True when the source model may be run on the 8 questions (source_reference, source_screen): a Hub model at a
+    pinned revision, not merged or edited (`plain`), with a chat template, of at most SOURCE_REFERENCE_MAX_PARAMS
+    parameters."""
+    d = report["decisions"]
+    params = d.get("params") or 0
+    tmpl = d.get("template") or {}
+    return bool(plain and not is_local_model(args.model) and report.get("revision")
+                and tmpl.get("form") not in (None, "none") and 0 < params <= SOURCE_REFERENCE_MAX_PARAMS)
+
+
+SCREEN_SOURCE = "transformers float32 CPU, greedy, scripts/source_reference.py --stop-on-degenerate"
+
+
+def source_screen(args, report, out_dir, max_tokens, plain):
+    """--source-check, before the export: the source model screened on the 8 questions (scripts/source_reference.py
+    --stop-on-degenerate: transformers in float32 on CPU, greedy, the repo's chat template in the content form the
+    bundle's template was proven in; each reply cut short unless it starts to loop, when it runs whole; the run
+    stops at the first whole answer that loops, exit 4). Recorded as report["source_check"] and returned ({applies,
+    loops, asked, stopped_at, answer, thinking_template, turn_end, file, seconds}); None when the source run does not
+    apply (source_run_applies) or the screen fails (the report then records its last error line). The file is this
+    run's own and must name this repo, revision and budget and say the screen wrote it; whether an answer loops is
+    read again from its replies (strip_think, and source_reference.py's whole and answer_loops on the prompt and reply
+    ids and the end ids), not from the flags stored with them, and must agree with the exit status."""
+    if not source_run_applies(args, report, plain):
+        return None
+    path = out_dir / f"source_check.{report['revision'][:12]}.{uuid.uuid4().hex[:12]}.json"
+    form = (report["decisions"]["template"].get("basis") or {}).get("c1") or "string"
+    cmd = [sys.executable, str(REPO_ROOT / "scripts" / "source_reference.py"), args.model, str(path),
+           "--revision", report["revision"], "--max-tokens", str(max_tokens), "--content", form,
+           "--stop-on-degenerate"]
+    print("the source model screened on the 8 questions: " + " ".join(cmd[2:]))
+    stage, report["stage"] = report.get("stage"), "generate"
+    write_report(report)  # a --max-minutes kill names this stage
+    t0 = time.time()
+    proc = subprocess.run(cmd, text=True, capture_output=True)
+    sys.stdout.write(proc.stdout)
+    sys.stderr.write(proc.stderr)
+    report["stage"] = stage
+    err = data = None
+    looping = []
+    try:
+        from source_reference import answer_loops, whole  # a package without the script has no screen: no result
+        from verify_quality import QUESTIONS, SUFFIX, strip_think
+        data = json.loads(path.read_text()) if proc.returncode in (0, 4) else None
+        if data is not None and not isinstance(data, dict):
+            err = f"{path.name} is not a JSON object"
+        elif data and (data.get("model") != args.model or data.get("revision") != report["revision"]):
+            err = f"{path.name} names {data.get('model')}@{data.get('revision')}"
+        elif data and data.get("source") != SCREEN_SOURCE:
+            err = f"{path.name} does not say the screen wrote it"
+        elif data and data.get("max_tokens") != max_tokens:
+            err = f"{path.name} ran with --max-tokens {data.get('max_tokens')}"
+        elif data:
+            rows, stop = data["screen_rows"], set(data["stop_ids"])
+            applies = data.get("applies") is True
+            # it applies only where a reply's end is read as the runtime reads it: a turn end, no thinking template
+            if applies != (data.get("turn_end") is not None and data.get("thinking_template") is False):
+                err = f"{path.name}: applies {data.get('applies')} with turn end {data.get('turn_end')} and " \
+                      f"thinking template {data.get('thinking_template')}"
+            elif rows and not applies:
+                err = f"{path.name}: replies where the screen does not apply"
+            for row in rows:  # each one of the 8 questions, as one user message
+                label = next(lb for lb, q, _ in QUESTIONS if row["messages"] == [{"role": "user", "content": q + SUFFIX}])
+                ans, ids = strip_think(row["decoded_text"]), row["reply_ids"]
+                if answer_loops(ans, row["marked_tokens_inside"], whole(ids, len(row["prompt_ids"]), stop, max_tokens)):
+                    looping.append((label, ans))
+            if (proc.returncode == 4) != bool(looping):
+                err = err or f"{path.name}: exit {proc.returncode} with {len(looping)} answers that loop"
+            screen = {"applies": applies, "loops": bool(looping), "asked": len(rows),
+                      "stopped_at": looping[0][0] if looping else None,
+                      "answer": looping[0][1][:300] if looping else None,
+                      "thinking_template": data.get("thinking_template"), "turn_end": data.get("turn_end"),
+                      "file": str(path), "seconds": round(time.time() - t0)}
+    except (ImportError, OSError, ValueError, KeyError, TypeError, AttributeError, StopIteration) as e:
+        err = first_line(f"{path.name}: {type(e).__name__}: {e}")
+    if not data or err:
+        err = err or (proc.stderr.strip().splitlines() or [f"exit {proc.returncode}"])[-1][:200]
+        report["source_check"] = {"error": err, "exit": proc.returncode}
+        print(f"NOTE: the source model's screen gave no result ({err})")
+        return None
+    report["source_check"] = screen
+    return screen
+
+
 def source_reference(args, report, out_dir, max_tokens, plain):
     """The source model's own answers to the 8 questions (scripts/source_reference.py: transformers in float32 on
     CPU, greedy, the repo's chat template in the content form the bundle's template was proven in), for a stock bundle
@@ -2110,14 +2234,10 @@ def source_reference(args, report, out_dir, max_tokens, plain):
     line). The file is this run's own (named by the revision and a random token) and must name this repo and
     revision; the score, the questions answered right and the looping are read again from its answers (verify_quality's
     reference_score, strip_think and degenerate), not from the numbers stored with them."""
-    d = report["decisions"]
-    params = d.get("params") or 0
-    tmpl = d.get("template") or {}
-    if (not plain or is_local_model(args.model) or not report.get("revision")
-            or tmpl.get("form") in (None, "none") or not 0 < params <= SOURCE_REFERENCE_MAX_PARAMS):
+    if not source_run_applies(args, report, plain):
         return None
     path = out_dir / f"source_reference.{report['revision'][:12]}.{uuid.uuid4().hex[:12]}.json"
-    form = (tmpl.get("basis") or {}).get("c1") or "string"
+    form = (report["decisions"]["template"].get("basis") or {}).get("c1") or "string"
     cmd = [sys.executable, str(REPO_ROOT / "scripts" / "source_reference.py"), args.model, str(path),
            "--revision", report["revision"], "--max-tokens", str(max_tokens), "--content", form]
     print("the source model on the 8 questions: " + " ".join(cmd[2:]))

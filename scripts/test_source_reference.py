@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """The source model's own run on the 8 questions (scripts/source_reference.py) and what convert.py does with it
 when a stock bundle falls below the bar: when the run applies, what it records, a
-reference of its own held to each answer, and the failure line and hint it leaves.
+reference of its own held to each answer, and the failure line and hint it leaves; and the screen convert.py
+--source-check runs before an export (source_reference.py --stop-on-degenerate).
 
     python3 scripts/test_source_reference.py
 """
@@ -222,6 +223,173 @@ class Applies(unittest.TestCase):
         self.assertEqual(len(self.calls), 1)
 
 
+LOOP = "the the the the the the the the the the the the"
+
+
+class Screen(unittest.TestCase):
+    """convert.py --source-check: source_screen reads the screen's file (source_reference.py --stop-on-degenerate)."""
+
+    def setUp(self):
+        self.out = Path(tempfile.mkdtemp())
+        self.args = SimpleNamespace(model="org/model-that-is-not-a-local-dir")
+        self.calls = []
+        self.real_run = cv.subprocess.run
+        self.screened({ADD: ("42", "end"), "capital=Tokyo": ("Tokyo", "end"), "opp(hot)=cold": (LOOP, "end")}, 4)
+
+    def tearDown(self):
+        cv.subprocess.run = self.real_run
+
+    def screened(self, answers, code, marked=(), **fields):
+        """The screen's run: exit `code`, a file with the replies of `answers` (label -> (answer, how the reply
+        ended: "end" at an end id, "budget" at --max-tokens 512, "cut" before either)) in the questions' order, its
+        flags all claiming no loop; the labels in `marked` have a special token inside."""
+        ends = {"end": [7, 7, 2], "budget": [7] * 502, "cut": [7] * 128}
+
+        def run(cmd, text=True, capture_output=False):
+            self.calls.append(cmd)
+            rows = [{"label": label, "messages": [{"role": "user", "content": q + SUFFIX}], "prompt_ids": [5] * 10,
+                     "decoded_text": answers[label][0], "reply_ids": ends[answers[label][1]],
+                     "marked_tokens_inside": [9] if label in marked else [], "whole": True, "loops": False}
+                    for label, q, _ in QUESTIONS if label in answers]
+            Path(cmd[3]).write_text(json.dumps(dict({
+                "model": "org/model-that-is-not-a-local-dir", "revision": "abcdef0123456789",
+                "source": cv.SCREEN_SOURCE, "max_tokens": 512, "applies": True, "thinking_template": False,
+                "turn_end": 2, "stop_ids": [1, 2], "asked": len(rows), "screen_rows": rows}, **fields)))
+            return SimpleNamespace(returncode=code, stdout="", stderr="")
+        cv.subprocess.run = run
+
+    def report(self, params=134_515_008, form="dual", basis="string"):
+        return {"revision": "abcdef0123456789", "output_dir": str(self.out), "stage": "template",
+                "decisions": {"params": params, "template": {"form": form, "basis": {"c1": basis}}}}
+
+    def screen(self, max_tokens=512):
+        r = self.report()
+        return cv.source_screen(self.args, r, self.out, max_tokens, plain=True), r
+
+    def test_stops_at_a_loop(self):  # read again from the replies, not from the flags stored with them
+        r = self.report(basis="parts")
+        s = cv.source_screen(self.args, r, self.out, 512, plain=True)
+        self.assertEqual(self.calls[0][2:], ["org/model-that-is-not-a-local-dir", self.calls[0][3], "--revision",
+                                             "abcdef0123456789", "--max-tokens", "512", "--content", "parts",
+                                             "--stop-on-degenerate"])
+        self.assertRegex(Path(self.calls[0][3]).name, r"^source_check\.abcdef012345\.[0-9a-f]{12}\.json$")
+        self.assertEqual((s["applies"], s["loops"], s["stopped_at"], s["asked"], s["answer"]),
+                         (True, True, "opp(hot)=cold", 3, LOOP))
+        self.assertEqual((s["turn_end"], s["thinking_template"]), (2, False))  # main() refuses the model on these
+        self.assertEqual(cv.SCREEN_SOURCE, sr.SCREEN_SOURCE)
+        self.assertIs(r["source_check"], s)
+        self.assertNotIn("source_reference", r)  # the gate's source run is another record
+        self.assertEqual(r["stage"], "template")
+
+    def test_only_a_whole_reply_loops(self):  # a cut reply is not judged; one that filled the budget is whole
+        self.screened({ADD: (LOOP, "cut")}, 0)
+        self.assertFalse(self.screen()[0]["loops"])
+        self.screened({ADD: (LOOP, "budget")}, 4)
+        self.assertTrue(self.screen()[0]["loops"])
+        self.screened({ADD: ("ab" * 20, "end")}, 4)  # degenerate as the gate judges it, not only loops_for_good
+        self.assertTrue(self.screen()[0]["loops"])
+        self.screened({ADD: ("", "end")}, 0)  # no answer is not a loop
+        self.assertFalse(self.screen()[0]["loops"])
+
+    def test_marked_token_inside_is_no_loop(self):  # a reply that runs into a turn of its own gives no answer
+        self.screened({ADD: (LOOP, "end")}, 0, marked=(ADD,))
+        self.assertFalse(self.screen()[0]["loops"])
+
+    def test_exit_status_must_agree(self):
+        self.screened({ADD: ("42", "end")}, 4)  # exit 4 with no answer that loops
+        s, r = self.screen()
+        self.assertIsNone(s)
+        self.assertIn("exit 4 with 0 answers that loop", r["source_check"]["error"])
+        self.screened({ADD: (LOOP, "end")}, 0)  # a loop the run did not stop at
+        s, r = self.screen()
+        self.assertIsNone(s)
+        self.assertIn("exit 0 with 1 answers that loop", r["source_check"]["error"])
+
+    def test_not_a_screen_file(self):
+        for fields, said in (({"source": "transformers float32 CPU, greedy, scripts/source_reference.py"},
+                              "does not say the screen wrote it"),
+                             ({"model": "other/model"}, "names other/model"),
+                             ({"max_tokens": 3200}, "ran with --max-tokens 3200"),
+                             ({"applies": False, "turn_end": None}, "replies where the screen does not apply")):
+            self.screened({ADD: (LOOP, "end")}, 4, **fields)
+            s, r = self.screen()
+            self.assertIsNone(s)
+            self.assertIn(said, r["source_check"]["error"])
+        for bad in ({"screen_rows": [{"messages": []}]}, {"screen_rows": None}):  # rows not of the 8 questions
+            self.screened({ADD: (LOOP, "end")}, 4, **bad)
+            s, r = self.screen()
+            self.assertIsNone(s)
+            self.assertIn("error", r["source_check"])
+        self.screened({}, 1)
+        s, r = self.screen()
+        self.assertIsNone(s)
+        self.assertEqual(r["source_check"]["exit"], 1)
+
+    def test_does_not_apply(self):
+        self.screened({}, 0, applies=False, turn_end=None)
+        s, _ = self.screen()
+        self.assertEqual((s["applies"], s["loops"], s["asked"]), (False, False, 0))
+        self.screened({}, 0, applies=False, thinking_template=True)
+        self.assertFalse(self.screen()[0]["applies"])
+        calls = len(self.calls)
+        for r, plain in ((self.report(form="none"), True), (self.report(params=8_000_000_000), True),
+                         (self.report(), False)):
+            self.assertIsNone(cv.source_screen(self.args, r, self.out, 512, plain=plain))
+            self.assertNotIn("source_check", r)
+        local = Path(tempfile.mkdtemp())
+        (local / "config.json").write_text("{}")
+        self.assertIsNone(cv.source_screen(SimpleNamespace(model=str(local)), self.report(), self.out, 512, True))
+        self.assertEqual(len(self.calls), calls)
+
+    def test_malformed_files_are_no_result(self):  # recorded, never a crash and never a refusal
+        cases = (({"applies": None, "screen_rows": []}, 0, "applies None"),  # no "applies" in the file
+                 ({"turn_end": None}, 4, "applies True with turn end None"),  # applies where it cannot
+                 ({"thinking_template": True}, 4, "thinking template True"),
+                 ({"thinking_template": None}, 4, "thinking template None"))
+        for fields, code, said in cases:
+            self.screened({ADD: (LOOP, "end")}, code, **fields)
+            if fields.get("applies", 0) is None:
+                real = cv.subprocess.run
+
+                def without_key(cmd, text=True, capture_output=False, real=real):
+                    res = real(cmd, text, capture_output)
+                    data = json.loads(Path(cmd[3]).read_text())
+                    del data["applies"]
+                    Path(cmd[3]).write_text(json.dumps(data))
+                    return res
+                cv.subprocess.run = without_key
+            s, r = self.screen()
+            self.assertIsNone(s)
+            self.assertIn(said, r["source_check"]["error"])
+
+    def test_no_script_is_no_result(self):  # a package built without scripts/source_reference.py
+        saved = sys.modules.get("source_reference")
+        sys.modules["source_reference"] = None  # the import raises ImportError
+        try:
+            s, r = self.screen()
+        finally:
+            if saved is None:
+                sys.modules.pop("source_reference", None)
+            else:
+                sys.modules["source_reference"] = saved
+        self.assertIsNone(s)
+        self.assertIn("ModuleNotFoundError: import of source_reference", r["source_check"]["error"])
+
+    def test_only_with_the_stock_text_gate(self):  # refused before anything downloads
+        for extra in (["--no-gate"], ["--smoke"], ["--gate-script", "g.py"], ["--check"], ["--task", "asr"],
+                      ["--task", "tts"], ["--task", "vlm"]):
+            proc = self.real_run([sys.executable, str(HERE / "convert.py"), "org/model", "--source-check", *extra],
+                                 capture_output=True, text=True)  # setUp put a fake in subprocess.run
+            self.assertEqual(proc.returncode, 2, (extra, proc.stderr[-500:]))
+            self.assertIn("--source-check screens the source model", proc.stderr)
+
+    def test_screen_file_is_no_reference(self):  # most replies are cut: verify_quality --reference refuses it
+        from verify_quality import ReferenceFileError
+        self.screen()
+        with self.assertRaises(ReferenceFileError):
+            reference_score(self.calls[0][3])
+
+
 _sspec = importlib.util.spec_from_file_location("source_reference", HERE / "source_reference.py")
 sr = importlib.util.module_from_spec(_sspec)
 _sspec.loader.exec_module(sr)
@@ -286,6 +454,33 @@ class Reply(unittest.TestCase):
                          ["config.json", "model.safetensors", "model.safetensors.index.json"])
         self.assertEqual(sr.top_level(["config.json", "original.safetensors"]), ["config.json"])
 
+    def test_loops_for_good(self):  # the signal to run a cut reply whole: what more plain text does not undo
+        from verify_quality import degenerate
+        self.assertTrue(sr.loops_for_good("week " * 11))
+        self.assertTrue(sr.loops_for_good("<|x|> " * 5))
+        self.assertFalse(sr.loops_for_good("a b c d e f g h i j k l"))
+        self.assertFalse(sr.loops_for_good("a b c d e a b c d e a b c d e"))  # the last word may still grow
+        self.assertTrue(sr.loops_for_good("a b c d e a b c d e a b c d e a"))
+        few_chars = "ab" * 20  # degenerate now, but more text may add characters
+        self.assertTrue(degenerate(few_chars))
+        self.assertFalse(sr.loops_for_good(few_chars))
+
+    def test_whole_answer_loops(self):  # the gate's test, on a whole reply only
+        self.assertTrue(sr.whole([7, 1], 10, [1, 2], 512))  # ended at an end id
+        self.assertTrue(sr.whole([7] * 502, 10, [1, 2], 512))  # filled the budget
+        self.assertFalse(sr.whole([7] * 128, 10, [1, 2], 512))  # cut
+        self.assertFalse(sr.whole([], 10, [1, 2], 512))
+        loop = "the " * 12
+        self.assertTrue(sr.answer_loops("ab" * 20, [], True))
+        self.assertFalse(sr.answer_loops(loop, [], False))
+        self.assertFalse(sr.answer_loops(loop, [9], True))  # a special token inside: no answer
+        self.assertFalse(sr.answer_loops("", [], True))  # no answer is not a loop
+        self.assertFalse(sr.answer_loops("42", [], True))
+
+    def test_screen_budget(self):
+        self.assertEqual(sr.screen_budget(512, 30), 30 + sr.SCREEN_TOKENS)
+        self.assertEqual(sr.screen_budget(512, 500), 512)
+
     def test_marked_tokens_inside_a_reply(self):  # "32", a turn end the stops missed, "42" from a turn of its own
         self.assertEqual(sr.marked_inside([7, 9, 8, 1], marked={9, 1}, stop=[1]), [9])
         self.assertEqual(sr.marked_inside([7, 8, 1], marked={9, 1}, stop=[1]), [])
@@ -307,12 +502,15 @@ class Script(unittest.TestCase):
     PARTS = ("{% for m in messages %}{{ m['role'] }} : {% for p in m['content'] %}{{ p['text'] }}{% endfor %} "
              "{% endfor %}{% if add_generation_prompt %}assistant : {% endif %}")
 
-    def model_dir(self, template, special=(), added=()):
-        from tokenizers import Tokenizer, models, pre_tokenizers
+    def model_dir(self, template, special=(), added=(), fuse=False):
+        """A tiny random llama with a word-level tokenizer; `fuse` decodes its tokens with no space between them."""
+        from tokenizers import Tokenizer, decoders, models, pre_tokenizers
         from transformers import LlamaConfig, LlamaForCausalLM, PreTrainedTokenizerFast
         d = Path(tempfile.mkdtemp())
         tk = Tokenizer(models.WordLevel({w: i for i, w in enumerate(self.WORDS)}, unk_token="<unk>"))
         tk.pre_tokenizer = pre_tokenizers.Whitespace()
+        if fuse:
+            tk.decoder = decoders.Fuse()
         tok = PreTrainedTokenizerFast(tokenizer_object=tk, unk_token="<unk>", eos_token="<eos>")
         if special:
             tok.add_special_tokens({"additional_special_tokens": list(special)})
@@ -467,6 +665,67 @@ class Script(unittest.TestCase):
              "{% if add_generation_prompt %}assistant : {% endif %}")
         tok = AutoTokenizer.from_pretrained(self.model_dir(t, added=("<T>",)))
         self.assertIsNone(sr.turn_end_id(tok, [{"role": "user", "content": "What is 17 + 25? Answer briefly."}]))
+
+    CHATML = ("{% for m in messages %}{{ m['role'] }} : {{ m['content'] }} <|im_end|> {% endfor %}"
+              "{% if add_generation_prompt %}assistant : {% endif %}")
+
+    def one_word_model(self, template, special=(), fuse=False):
+        """A model that answers every prompt with the word "week", over and over: the layers add nothing to the
+        token's embedding, whose first dimension is 1, and only that dimension reaches the logit of "week"."""
+        import torch
+        from transformers import LlamaForCausalLM
+        d = self.model_dir(template, special=special, fuse=fuse)
+        m = LlamaForCausalLM.from_pretrained(d)
+        with torch.no_grad():
+            for layer in m.model.layers:
+                layer.self_attn.o_proj.weight.zero_()
+                layer.mlp.down_proj.weight.zero_()
+            m.model.embed_tokens.weight[:, 0] = 1.0
+            m.model.norm.weight.zero_()
+            m.model.norm.weight[0] = 1.0
+            m.lm_head.weight.zero_()
+            m.lm_head.weight[self.WORDS.index("week"), 0] = 1.0
+        m.save_pretrained(d)
+        return d
+
+    def screen(self, d):
+        """(process, file data, file path) of the screen on the model in `d`."""
+        out = d / "screen.json"
+        proc = subprocess.run([sys.executable, str(HERE / "source_reference.py"), str(d), str(out),
+                               "--max-tokens", "200", "--stop-on-degenerate"], capture_output=True, text=True)
+        return proc, (json.loads(out.read_text()) if out.exists() else None), out
+
+    def test_screen_stops_at_the_first_loop(self):  # a turn end, no thought: the first reply loops, exit 4
+        from verify_quality import ReferenceFileError
+        proc, data, out = self.screen(self.one_word_model(self.CHATML, special=("<|im_end|>",)))
+        self.assertEqual(proc.returncode, 4, proc.stderr[-2000:])
+        self.assertEqual((data["applies"], data["asked"], data["stopped_at"]), (True, 1, "17+25=42"))
+        row = data["screen_rows"][0]
+        # it stopped at the first look (LOOK_EVERY tokens), then ran whole to the budget, as the gate's run would
+        self.assertEqual(row["screened_tokens"], sr.LOOK_EVERY)
+        self.assertEqual((row["run_whole"], row["whole"], row["loops"]), (True, True, True))
+        self.assertEqual(len(row["prompt_ids"]) + len(row["reply_ids"]), 200)
+        self.assertEqual(set(row["reply_ids"]), {self.WORDS.index("week")})
+        self.assertIn("SOURCE_SCREEN", proc.stdout)
+        with self.assertRaises(ReferenceFileError):  # never read as a --reference
+            reference_score(out)
+
+    def test_screen_cuts_a_reply(self):  # no lasting loop: cut at SCREEN_TOKENS, not judged, all 8 asked, exit 0
+        # "weekweekweek...": one word, so no 5-word run; degenerate on its few characters, but a cut reply is not judged
+        proc, data, _ = self.screen(self.one_word_model(self.CHATML, special=("<|im_end|>",), fuse=True))
+        self.assertEqual(proc.returncode, 0, proc.stderr[-2000:])
+        self.assertEqual((data["applies"], data["asked"], data["stopped_at"]), (True, 8, None))
+        for row in data["screen_rows"]:
+            self.assertEqual((row["screened_tokens"], len(row["reply_ids"]), row["run_whole"], row["whole"],
+                              row["loops"]), (sr.SCREEN_TOKENS, sr.SCREEN_TOKENS, False, False, False))
+            self.assertTrue(row["decoded_text"].startswith("weekweek"))
+
+    def test_screen_does_not_apply_without_a_turn_end(self):  # no weights loaded, nothing asked, exit 0
+        proc, data, _ = self.screen(self.one_word_model(self.STRING))
+        self.assertEqual(proc.returncode, 0, proc.stderr[-2000:])
+        self.assertEqual((data["applies"], data["asked"], data["screen_rows"], data["load_seconds"]),
+                         (False, 0, [], None))
+        self.assertIn("does not apply (no turn end)", proc.stdout)
 
     def test_template_kind_recorded(self):
         _, plain, _ = self.run_script(self.model_dir(self.STRING))

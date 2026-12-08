@@ -23,8 +23,19 @@ turn_end records the one registered special token the template writes after ever
 a thought tag, opening or closing, in its text or in any render of the 8 prompts (both recorded for the reader of
 the report). Only the top-level files a transformers load reads are fetched (model.safetensors, else the shards the
 index names); a directory with a config.json is a local model.
+
+--stop-on-degenerate screens the source model instead (convert.py --source-check, before an export): each reply gets at
+most SCREEN_TOKENS new tokens within --max-tokens and stops once its final answer loops for good (loops_for_good, read
+every LOOK_EVERY new tokens). A reply cut there whose answer loops for good is run again whole (the normal run's
+budget, no stop of its own), and only a whole reply is judged: its answer loops when the reply has no special or added
+token inside and degenerate judges the answer, not empty, a loop (answer_loops: the exit gate's test). The run stops
+at the first answer that loops and exits 4; otherwise it exits 0. The screen applies only where the end of a reply is
+read here as the runtime reads it (a turn end, no thinking template); elsewhere it loads no weights and its file says
+applies: false. The file keeps the replies under screen_rows, never prompts, so it is never read as a --reference
+(most of its replies are cut).
 """
 import argparse
+from collections import Counter
 import fnmatch
 import json
 import re
@@ -189,19 +200,135 @@ def fetch(model, revision):
     return get(top_level(names, index))
 
 
-def reply(model, tok, ids, budget, stop, opened):
+SCREEN_TOKENS = 128  # --stop-on-degenerate: the most new tokens a screened reply gets
+LOOK_EVERY = 16  # --stop-on-degenerate reads a reply's answer so far every this many new tokens
+SCREEN_SOURCE = "transformers float32 CPU, greedy, scripts/source_reference.py --stop-on-degenerate"
+
+
+def loops_for_good(answer):
+    """The parts of verify_quality's degenerate test that more plain text does not undo: a 5-word run seen 3 times
+    (the last word left out, as the next token may still extend it) in 10 or more words, or 5 or more "<|" or "<pad>".
+    The screen's signal to run a cut reply whole; a thought tag that closes later can still undo it."""
+    words = answer.split()[:-1]
+    if len(words) >= 10:
+        grams = Counter(" ".join(words[i:i + 5]) for i in range(len(words) - 4))
+        if grams.most_common(1)[0][1] >= 3:
+            return True
+    return answer.count("<|") >= 5 or answer.count("<pad>") >= 5
+
+
+def whole(reply_ids, prompt_len, stop, max_tokens):
+    """True when a reply is whole: it ended at an end id, or it filled the max_tokens budget (as the normal run and the
+    gate's runtime stop)."""
+    return bool(reply_ids) and (reply_ids[-1] in stop or prompt_len + len(reply_ids) >= max_tokens)
+
+
+def answer_loops(answer, inside, is_whole):
+    """True when a reply's final answer loops as the exit gate judges it: the reply is whole, has no special or added
+    token inside (`inside` = those ids), and degenerate judges its answer, not empty, a loop."""
+    return bool(is_whole and not inside and answer.strip() and degenerate(answer))
+
+
+def screen_budget(max_tokens, prompt_len):
+    """The context budget of a screened reply: at most SCREEN_TOKENS new tokens, within max_tokens."""
+    return min(max_tokens, prompt_len + SCREEN_TOKENS)
+
+
+def loop_stop(tok, start, stop, opened):
+    """A transformers stopping criterion: true once the reply's final answer so far (the ids after `start` without the
+    end ids, read as reply() reads them) loops for good."""
+    import torch
+    from transformers import StoppingCriteria
+
+    class LoopStop(StoppingCriteria):
+        def __call__(self, input_ids, scores, **kwargs):
+            n = input_ids.shape[1] - start
+            hit = bool(n and n % LOOK_EVERY == 0 and loops_for_good(strip_think(opened + tok.decode(
+                [t for t in input_ids[0, start:].tolist() if t not in stop], skip_special_tokens=False))))
+            return torch.full((input_ids.shape[0],), hit, dtype=torch.bool, device=input_ids.device)
+
+    return LoopStop()
+
+
+def reply(model, tok, ids, budget, stop, opened, watch=False):
     """(reply ids, decoded reply with the opened tag in front, final answer) of a greedy run within `budget` tokens
-    of context; `opened` = the thought tag the prompt left open, or ""."""
+    of context; `opened` = the thought tag the prompt left open, or "". With `watch` the reply stops once its answer
+    loops for good."""
     import torch
     room = budget - len(ids)
     if room <= 0:
         return [], opened, ""
     x = torch.tensor([ids])
+    extra = {}
+    if watch:
+        from transformers import StoppingCriteriaList
+        extra["stopping_criteria"] = StoppingCriteriaList([loop_stop(tok, len(ids), set(stop), opened)])
     with torch.no_grad():
-        g = model.generate(x, attention_mask=torch.ones_like(x), max_new_tokens=room)
+        g = model.generate(x, attention_mask=torch.ones_like(x), max_new_tokens=room, **extra)
     new = g[0, len(ids):].tolist()
     text = opened + tok.decode([t for t in new if t not in stop], skip_special_tokens=False)
     return new, text, strip_think(text)
+
+
+def load_model(snap, stop, pad):
+    """The model in float32 for greedy runs: the repo's generation settings replaced whole, only its end and pad ids
+    kept."""
+    import torch
+    from transformers import AutoModelForCausalLM, GenerationConfig
+    model = AutoModelForCausalLM.from_pretrained(snap, dtype=torch.float32).eval()
+    model.generation_config = GenerationConfig(do_sample=False, num_beams=1, eos_token_id=stop or None,
+                                               pad_token_id=pad if pad is not None else (stop or [None])[0])
+    return model
+
+
+def screen(a, snap, tok, form, stop, pad, turn_end):
+    """--stop-on-degenerate (see the module doc): writes a.out and returns the exit status, 4 when an answer loops."""
+    import torch
+    thinking = thinking_template(tok, [form(q + SUFFIX) for _, q, _ in QUESTIONS])
+    applies = turn_end is not None and not thinking
+    rows, stopped_at, load_s = [], None, None
+    if not applies:
+        print(f"NOTE: the screen does not apply ({'a thinking template' if thinking else 'no turn end'}): the end of a "
+              "reply is not read here as the runtime reads it; no weights loaded", flush=True)
+    else:
+        t0 = time.time()
+        model = load_model(snap, stop, pad)
+        load_s = round(time.time() - t0, 1)
+        marked = set(tok.all_special_ids) | set(tok.added_tokens_decoder)
+        for label, q, _ in QUESTIONS:
+            shown = form(q + SUFFIX)
+            ids = tok.apply_chat_template(shown, add_generation_prompt=True, tokenize=True, return_dict=False)
+            ids = list(ids["input_ids"]) if isinstance(ids, dict) else list(ids)
+            opened = opened_tag(generation_prompt(tok, shown))
+            t0 = time.time()
+            new, text, ans = reply(model, tok, ids, screen_budget(a.max_tokens, len(ids)), stop, opened, watch=True)
+            screened = len(new)
+            again = (not whole(new, len(ids), stop, a.max_tokens) and loops_for_good(ans)
+                     and not marked_inside(new, marked, stop))
+            if again:  # a cut reply that loops for good: the gate judges the whole one
+                new, text, ans = reply(model, tok, ids, a.max_tokens, stop, opened)
+            inside = marked_inside(new, marked, stop)
+            is_whole = whole(new, len(ids), stop, a.max_tokens)
+            loops = answer_loops(ans, inside, is_whole)
+            rows.append({"label": label, "messages": [{"role": "user", "content": q + SUFFIX}], "prompt_ids": ids,
+                         "reply_ids": new, "decoded_text": text, "marked_tokens_inside": inside, "whole": is_whole,
+                         "screened_tokens": screened, "run_whole": again, "loops": loops,
+                         "seconds": round(time.time() - t0, 1)})
+            print(f"   {'loops' if loops else '     '} {label:16s} {'(whole) ' if again else ''}"
+                  f"-> {' '.join(ans.split())[:90]!r}", flush=True)
+            if loops:
+                stopped_at = label
+                break
+    Path(a.out).parent.mkdir(parents=True, exist_ok=True)
+    json.dump({"model": a.model, "revision": a.revision, "dtype": "float32", "source": SCREEN_SOURCE,
+               "max_tokens": a.max_tokens, "screen_tokens": SCREEN_TOKENS, "content_form": a.content,
+               "stop_ids": stop, "load_seconds": load_s, "torch": torch.__version__, "applies": applies,
+               "thinking_template": thinking, "turn_end": turn_end, "asked": len(rows), "stopped_at": stopped_at,
+               "screen_rows": rows}, open(a.out, "w"), indent=1, ensure_ascii=False)
+    said = (f"loops on {stopped_at} (after {len(rows)} of 8)" if stopped_at
+            else f"no loop in {len(rows)} of 8" if applies else "does not apply")
+    print(f"SOURCE_SCREEN {a.model}: {said} -> {a.out}")
+    return 4 if stopped_at else 0
 
 
 def main():
@@ -211,10 +338,12 @@ def main():
     ap.add_argument("--revision")
     ap.add_argument("--max-tokens", type=int, default=512)
     ap.add_argument("--content", choices=("string", "parts"), default="string")
+    ap.add_argument("--stop-on-degenerate", action="store_true",
+                    help="screen instead: replies cut at SCREEN_TOKENS, stop at the first that loops, exit 4 (module doc)")
     a = ap.parse_args()
 
     import torch
-    from transformers import AutoModelForCausalLM, AutoTokenizer, GenerationConfig
+    from transformers import AutoTokenizer
 
     # a local model has a config.json; a folder without one (a Hub id's output folder) is not
     snap = Path(a.model) if (Path(a.model) / "config.json").is_file() else fetch(a.model, a.revision)
@@ -232,11 +361,10 @@ def main():
     turn_end = turn_end_all(tok, [form(q + SUFFIX) for _, q, _ in QUESTIONS])
     stop = stop_ids(gen, cfg, tok.eos_token_id, turn_end)
     pad = gen.get("pad_token_id", tok.pad_token_id)
+    if a.stop_on_degenerate:
+        return screen(a, snap, tok, form, stop, pad, turn_end)
     t0 = time.time()
-    model = AutoModelForCausalLM.from_pretrained(snap, dtype=torch.float32).eval()
-    # the repo's generation settings replaced whole: only its end and pad ids are kept
-    model.generation_config = GenerationConfig(do_sample=False, num_beams=1, eos_token_id=stop or None,
-                                               pad_token_id=pad if pad is not None else (stop or [None])[0])
+    model = load_model(snap, stop, pad)
     load_s = round(time.time() - t0, 1)
     # a reply with a special or added token inside (a turn end the stops missed, a role marker, a tool tag) may run
     # into a turn of its own: no answer is read from it
