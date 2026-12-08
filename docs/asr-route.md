@@ -18,8 +18,9 @@ uv run python scripts/convert.py CohereLabs/cohere-transcribe-2.0-nano  # model_
 # -> out/<name>/<name>_int8.litertlm, <name>.lock.json, convert_report.json, asr_gate.json
 ```
 
-On Linux, MediaPipe's native library links `libEGL.so.1` and `libGLESv2.so.2`, which a headless server
-may not have (Debian/Ubuntu: `sudo apt-get install -y libegl1 libgles2`). Before the export, the route
+On Linux, MediaPipe's native library links `libEGL.so.1` and `libGLESv2.so.2` and the package imports
+OpenCV, which links `libGL.so.1`; a headless server may not have them (Debian/Ubuntu:
+`sudo apt-get install -y libegl1 libgles2 libgl1`). Before the export, the route
 checks that the library loads (`asr/smoke.py --preflight`) and names the packages when it does not.
 
 `--check` runs the entry gate only; `--smoke` gates on one clip (word error rate ≤ 0.2), the default
@@ -192,7 +193,8 @@ model needs, because the Speech2TextMetadata states the front end, the prompt an
   `<|startofcontext|><|startoftranscript|><|pnc|><|verbatim|><|en|>` (13764, 7, 4, 5, 221, 62 for both
   models), the prompt `CohereAsrV2Processor.apply_transcription_request(audio, language="en")` writes;
   `decode_stop_token_id` = `<|endoftext|>` (3). The language is fixed when the file is written
-  (`--language` of the export; English by default).
+  (`--language` of the export; English by default). `--language auto` writes `<|unklang|>` (13764, 7, 4, 5,
+  221, 21), the prompt of `apply_transcription_request(language=None)`: the model detects the language.
 - the decoder: LiteRT-LM v0.19.0's Whisper session runs `StatelessDecoder` (`omni/speech2text/whisper.cc`,
   `stateless_decoder.cc`): each step feeds the whole token buffer with a causal mask and reads the logits at
   the current position. On LiteRT-LM main (2026-12-07) the session first tries a stateful decoder, which
@@ -233,6 +235,8 @@ CohereLabs/cohere-transcribe-2.0-nano at `5c711e69110b7a9759876fe2e1ad4d831ab7bd
 - against the author's model (transformers main, `apply_transcription_request(language="en")`, greedy) on
   the first 8 clips: 7 texts the same after the gate's normalization; the 29.4 s clip differs in 3 words of 66
   ("UpGuards and Adam" / "up guards and atom").
+- the same export with `--language auto`: the 73-clip gate WER 0.0287; against the author's model with
+  `language=None` on the first 8 clips, 7 texts the same, 5 word edits of 198.
 
 ## Not done yet
 

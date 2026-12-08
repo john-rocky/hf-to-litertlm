@@ -349,6 +349,8 @@ def prompt_ids(snapshot, pc, language, mode="verbatim"):
     tok = Tokenizer.from_file(os.path.join(snapshot, "tokenizer.json"))
     template = (pc or {}).get("prompt_template") or \
         ["▁", "<|startofcontext|>", "<|startoftranscript|>", "<|pnc|>", "<|{transcript_mode}|>", "<|{language}|>"]
+    if language == "auto":  # the model detects the language: processor_config.json's prompt_slots.language.auto
+        language = (((pc or {}).get("prompt_slots") or {}).get("language") or {}).get("auto") or "unklang"
     names = [t.replace("{transcript_mode}", mode).replace("{language}", language) for t in template]
     ids = [tok.token_to_id(n) for n in names]
     if any(i is None for i in ids):
@@ -437,7 +439,7 @@ def main():
     ap.add_argument("--decode-tokens", type=int, default=192, help="N: the token buffer, prompt included")
     ap.add_argument("--recipe", choices=("int8", "fp32"), default="int8")
     ap.add_argument("--language", default="en", help="the decoder prompt's language token (the runtime's Whisper "
-                    "session reads the prompt from the metadata)")
+                    "session reads the prompt from the metadata); auto = <|unklang|>, the model detects the language")
     ap.add_argument("--clip-npy", help="the clip that drives the checks (asr/smoke.py --save-clip: the gate's first "
                     "LibriSpeech clip); without it the checks run on random features")
     ap.add_argument("--parity", help="an .npz from transformers main: input_features, enc, ids, logits")

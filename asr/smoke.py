@@ -10,8 +10,9 @@ Default clips: hf-internal-testing/librispeech_asr_dummy at a pinned commit (73 
 cache and passes it as --parquet; run alone, this script downloads it into --cache. --clips 1 (the smoke) takes the
 first, 1272-128104-0000 (5.86 s: two of the runtime's 5 s windows); --clips 73 takes all of them (the gate).
 --wav / --ref scores one file of your own instead. --preflight (no bundle) only loads MediaPipe's native library, the
-check scripts/asr_route.py runs before an export: on Linux that library links libEGL.so.1 and libGLESv2.so.2, which a
-headless server may lack (Debian/Ubuntu: apt-get install libegl1 libgles2). --save-clip writes the first clip as
+check scripts/asr_route.py runs before an export: on Linux that library links libEGL.so.1 and libGLESv2.so.2 and the
+package imports OpenCV (libGL.so.1), which a headless server may lack (Debian/Ubuntu: apt-get install libegl1 libgles2
+libgl1). --save-clip writes the first clip as
 .npy for an export's own checks (the converter's environment has no parquet reader). Every clip goes through a fresh transcriber, one call with
 end_of_stream=True. The word error rate is over lowercased words with punctuation dropped and the transcript's
 spoken-form abbreviations expanded (mr -> mister, ...), summed over the clips (edits / reference words).

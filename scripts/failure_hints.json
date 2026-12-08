@@ -89,9 +89,9 @@
       "stages": [
         "engine-load"
       ],
-      "match": "libEGL\\.so|libGLESv2\\.so",
-      "hint": "install the system GL libraries that MediaPipe's Linux library links (Debian/Ubuntu: sudo apt-get install -y libegl1 libgles2), then rerun",
-      "source": "luvette/parakeet-tdt-0.6b-v3-ca on Ubuntu 24.04 (EC2, no GPU): asr/smoke.py OSError libEGL.so.1; after apt-get install libegl1 libgles2 the same bundle transcribed the smoke clip with 0 word errors (2026-12-08)"
+      "match": "lib(EGL|GLESv2|GL|GLX|X11)\\.so",
+      "hint": "install the system GL libraries that MediaPipe's Linux library links and the OpenCV it imports (Debian/Ubuntu: sudo apt-get install -y libegl1 libgles2 libgl1), then rerun",
+      "source": "luvette/parakeet-tdt-0.6b-v3-ca on Ubuntu 24.04 (EC2, no GPU): asr/smoke.py OSError libEGL.so.1; after apt-get install libegl1 libgles2 the same bundle transcribed the smoke clip with 0 word errors (2026-12-08); babybirdprd/Underdog-Bark-3.0-Pro on a host with libegl1 and libgles2 but no libgl1: ImportError libGL.so.1 (2026-12-08)"
     },
     {
       "id": "time_cap",

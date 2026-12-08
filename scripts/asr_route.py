@@ -148,7 +148,8 @@ def run(cv, args, report, info, api, out_dir):
 
     if not args.no_gate:
         # the gate's runtime must load before the export spends its minutes: MediaPipe's Linux library links
-        # libEGL / libGLESv2, which a headless server may lack (scripts/failure_hints.json names the packages)
+        # libEGL / libGLESv2 and its OpenCV libGL, which a headless server may lack (scripts/failure_hints.json
+        # names the packages)
         p = subprocess.run(side_env([ASR_ENV / "smoke.py", "--preflight"]), capture_output=True, text=True,
                            env=side_env_vars())
         if p.returncode != 0:
