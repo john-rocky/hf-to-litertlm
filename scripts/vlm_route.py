@@ -1,6 +1,7 @@
 """Explicit Qwen3.5 fast_vlm image route for scripts/convert.py."""
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -26,6 +27,152 @@ def wants_vlm(args):
 def supports(cfg):
     vision = (cfg or {}).get("vision_config")
     return isinstance(vision, dict) and bool(vision) and cfg.get("model_type") == "qwen3_5"
+
+
+SOURCE_IMAGE = "<|vision_start|><|image_pad|><|vision_end|>"
+RUNTIME_IMAGE = "<|vision_start|><image_soft_token><|vision_end|>"
+
+
+def template_cases(image_path=None):
+    from chat_template_dual import ANS, Q, Q2, SYS, messages
+
+    user = messages([("user", "What do you see?")], "parts")
+    photo = {"type": "image"}
+    if image_path:
+        photo["path"] = str(image_path)
+    image = [{"role": "user", "content": [photo, *user[0]["content"]]}]
+    system = messages([("system", SYS)], "parts")
+    history = image + messages([("assistant", ANS)], "parts")
+    inline_history = image + messages([("assistant", "<think>\nCount the colors.\n</think>\n\n" + ANS)], "parts")
+    followup = messages([("user", Q2)], "parts")
+    text_history = messages([("user", Q), ("assistant", ANS)], "parts")
+    return {"text_assistant_history": (text_history, False), "text_multi_turn": (text_history + followup, True),
+            "text_two_turn_history": (text_history + followup + messages([("assistant", "Paris is in France.")], "parts"),
+                                      False),
+            "inline_history_before_followup": (inline_history, False),
+            "system_history_before_followup": (system + history, False),
+            "text": (user, True), "image_text": (image, True),
+            "system_text": (system + user, True), "system_image_text": (system + image, True),
+            "no_generation_prompt": (user, False), "assistant_history": (history, False),
+            "multi_turn": (history + followup, True), "system_multi_turn": (system + history + followup, True),
+            "inline_assistant_history": (inline_history + followup, True)}
+
+
+# Match the two complete outputs as well as the condition. Only their think
+# block may depend on the position of a later query. Leave other branches alone.
+_HISTORY_OUTPUT = r"""
+            {{- '<|im_start|>' + message.role + '\n<think>\n' + reasoning_content + '\n</think>\n\n' + content }}
+        {%- else %}
+            {{- '<|im_start|>' + message.role + '\n' + content }}
+        {%- endif %}"""
+
+
+def keep_history_thinking(template):
+    # Keep any further conditions on the block (for example, requiring
+    # nonempty reasoning). Only the last-query comparison becomes true.
+    guard = r"({%- if )loop\.index0 > ns\.last_query_index"
+    tail = r"(?=(?: and [^%{}\n]+)? %}" + re.escape(_HISTORY_OUTPUT) + ")"
+    edited, count = re.subn(guard + tail, r"\g<1>true", template)
+    if count > 1:
+        raise ValueError("ambiguous assistant history: multiple matching think-block branches")
+    if count:
+        # The same characters can also occur in comments or quoted text.
+        # Require the edit to hit exactly one executable condition.
+        from chat_template_dual import edit_expressions
+        checked, edits = edit_expressions(template, r"\bif loop\.index0 > ns\.last_query_index\b",
+                                          lambda _: "if true")
+        if edits != 1 or checked != edited:
+            raise ValueError("could not isolate the assistant think-block condition")
+        return edited
+    # A source may already preserve history. The prefix checks decide whether
+    # it can ship without an edit.
+    return template
+
+
+def compare_conversation(processor, template, chat, generate):
+    from chat_template_dual import render_native
+
+    source = processor.apply_chat_template(chat, tokenize=False, enable_thinking=False,
+                                           add_generation_prompt=generate)
+    bundle = render_native(template, chat, generate)
+    mapped = bundle.replace(RUNTIME_IMAGE, SOURCE_IMAGE)
+    images = sum(part["type"] == "image" for msg in chat for part in msg["content"])
+    prefixes, kept = [], []
+    for i, msg in enumerate(chat[:-1]):
+        if msg["role"] != "assistant":
+            continue
+        history = render_native(template, chat[:i + 1], False)
+        prefixes.append({"through_message": i, "bundle": history, "is_prefix": bundle.startswith(history)})
+        # Only erase a block at the start of this particular assistant's body.
+        # Get its contents from the test message, independently of the template.
+        before = render_native(template, chat[:i], False).replace(RUNTIME_IMAGE, SOURCE_IMAGE)
+        header = "<|im_start|>assistant\n"
+        body = msg["content"][0]["text"]
+        block = "<think>\n\n</think>\n\n"
+        if body.startswith("<think>\n"):
+            block, _, body = body.partition("</think>\n\n")
+            block += "</think>\n\n"
+        pos = len(before + header) - sum(len(item["block"]) for item in kept)
+        if (history.replace(RUNTIME_IMAGE, SOURCE_IMAGE) == before + header + block + body + "<|im_end|>\n"
+                and mapped[pos:].startswith(block + body) and source[pos:].startswith(body)):
+            kept.append({"message": i, "block": block})
+            mapped = mapped[:pos] + mapped[pos + len(block):]
+    return {"source": source, "bundle": bundle,
+            "equal_after_image_mapping": bundle.replace(RUNTIME_IMAGE, SOURCE_IMAGE) == source,
+            "kept_think_blocks": kept, "bundle_after_mapping_and_removal": mapped, "prefixes": prefixes,
+            "passed": bundle.count(RUNTIME_IMAGE) == images and mapped == source
+                      and all(row["is_prefix"] for row in prefixes)}
+
+
+def prepare_vlm_template(snapshot):
+    from chat_template_dual import prove
+    from transformers import AutoProcessor
+
+    processor = AutoProcessor.from_pretrained(snapshot, local_files_only=True)
+    source = processor.chat_template
+    if isinstance(source, dict):
+        source = source.get("default")
+    if not isinstance(source, str) or not source.strip():
+        raise ValueError("the image processor has no default chat template")
+    if processor.tokenizer.get_chat_template() != source:
+        raise ValueError("the tokenizer and processor have different default chat templates")
+    proof, template = prove(source)
+    if not proof["pass"]:
+        raise ValueError(proof["reason"])
+    template = template.replace(SOURCE_IMAGE, RUNTIME_IMAGE)
+    if "enable_thinking" in template:
+        template = "{% set enable_thinking = enable_thinking | default(false) %}" + template
+
+    template = keep_history_thinking(template)
+    cases = {name: compare_conversation(processor, template, chat, generate)
+             for name, (chat, generate) in template_cases().items()}
+    return template, cases
+
+
+def packed_renders(bundle, image):
+    import litert_lm
+
+    cpu = litert_lm.Backend.CPU()
+    rendered = {}
+    with litert_lm.Engine(str(bundle), backend=cpu, vision_backend=cpu, cache_dir=":nocache") as engine:
+        for name, (chat, generate) in template_cases(image).items():
+            if generate:
+                with engine.create_conversation(messages=chat[:-1] or None) as conv:
+                    rendered[name] = conv.render_message_to_string(chat[-1])
+
+        live = []
+        sampler = litert_lm.SamplerConfig(top_k=1)
+        with engine.create_conversation(max_output_tokens=64, sampler_config=sampler) as conv:
+            for question in ("What is two plus two?", "What is three plus three?"):
+                prompt = conv.render_message_to_string(question)
+                turn = {"question": question, "render": prompt, "answer": ""}
+                live.append(turn)
+                try:
+                    turn["answer"] = str(conv.send_message(question))
+                except RuntimeError as exc:
+                    turn["error"] = str(exc)
+                    break
+    return {**rendered, "live_two_turn": live}
 
 
 def run(cv, args, report, info, api, out_dir):
@@ -55,7 +202,7 @@ def run(cv, args, report, info, api, out_dir):
                      vision_adapter=ADAPTER, decoder_activation="fp32", prefill=PREFILL, cache=4096,
                      float_fc_regex=FLOAT_FC, decoder_exporter=f"{TORCH_REPO}@{TORCH_REV}",
                      decoder_patch=str(PATCH.relative_to(ROOT)), gate_backend="cpu",
-                     template_check="compare source and bundle prompts for text and image+text",
+                     template_check="compare source prompts with MiniJinja under runtime settings and check assistant history prefixes",
                      gates=[] if args.no_gate else gates)
     def stage(name):
         report["stage"] = name
@@ -68,20 +215,26 @@ def run(cv, args, report, info, api, out_dir):
     cv.verify_source(report, api, args.model, sha, snap, metadata, cached)
     stage("template")
     sys.path.insert(0, str(SCRIPTS))
-    from build_qwen35vl_bundle import compare_templates
     from fixtures import IMAGES
     from vision_ops import op_hist
 
     try:
-        cases = compare_templates(snap)
+        template, cases = prepare_vlm_template(snap)
     except Exception as e:
         cv.refuse(report, "vlm_template", f"could not render source and bundle prompts: {e}",
                   "check the source chat template and image processor")
     decisions["template"] = cases
     for turn, case in cases.items():
-        if not case["equal"]:
-            cv.refuse(report, "vlm_template", f"source and bundle chat prompts differ for {turn}",
-                      "compare the rendered prompts in decisions.template")
+        if not case["passed"]:
+            lost = [row["through_message"] for row in case["prefixes"] if not row["is_prefix"]]
+            reason = (f"unsupported history template: assistant prefix lost after message {lost[0]}"
+                      if lost else "prompt differs beyond the allowed image mapping and retained think block")
+            cv.refuse(report, "vlm_template", f"{turn}: {reason}", "see the renders in decisions.template")
+    from build_qwen35vl_bundle import session_templates
+    try:
+        decisions["session_prompt_templates"] = session_templates(template)
+    except ValueError as e:
+        cv.refuse(report, "vlm_template", str(e), "check the single-turn ChatML prefixes and suffixes")
     if args.check:
         report["status"] = "accepted"
         cv.write_report(report)
@@ -157,7 +310,10 @@ def run(cv, args, report, info, api, out_dir):
                 PREFILL=PREFILL, CACHE="4096", QWEN35_FLOAT_FC_REGEX=FLOAT_FC, PYTHONPATH=str(checkout))
         report["export_seconds"] = round(time.monotonic() - start)
         stage("bundle")
-        command([sys.executable, SCRIPTS / "build_qwen35vl_bundle.py"], DEC=str(dec), VIS=str(vis),
+        template_path = work / "chat_template.bundle.jinja"
+        template_path.write_text(template)
+        command([sys.executable, SCRIPTS / "build_qwen35vl_bundle.py", "--chat-template", template_path],
+                DEC=str(dec), VIS=str(vis),
                 TOK=str(snap / "tokenizer.json"), VENC=ENCODER, VADP=ADAPTER, DEC_ACT="fp32",
                 CACHE="4096", OUT_DIR=temp, OUT_NAME="raw.litertlm")
         # The raw float decoder alone can take several GB. Packing executor metadata
@@ -171,6 +327,16 @@ def run(cv, args, report, info, api, out_dir):
         (work / "raw.litertlm").unlink()
         report.update(bundle=str(bundle), bundle_bytes=bundle.stat().st_size)
         decisions["executor_metadata"] = "retrofitted"
+        rendered = cv.read_runtime_renders(bundle, fixtures / next(iter(IMAGES)))
+        live = rendered.pop("live_two_turn")
+        decisions["live_two_turn"] = live
+        decisions["template_runtime"] = rendered
+        for name, (_, generate) in template_cases().items():
+            if generate and rendered.get(name) != cases[name]["bundle"]:
+                cv.fail(f"packed bundle prompt differs for {name}", stage="bundle",
+                        hint="compare decisions.template_runtime with decisions.template")
+        if len(live) != 2 or not all(t["question"] in t["render"] and t["answer"].strip() for t in live):
+            cv.fail("packed bundle failed the live two-turn text check", stage="bundle")
         if not args.no_gate and not args.smoke:
             stage("generate")
             image_start = time.monotonic()

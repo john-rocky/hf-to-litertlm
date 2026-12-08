@@ -1,14 +1,11 @@
 """Hand-assemble the Qwen3.5 fast_vlm `.litertlm` bundle (build_northmv_bundle.py
-with ChatML + the Qwen3.5 think-scaffold template and NO start token):
+with the checked source template and NO start token on the convert.py route):
 
   EMBEDDER       : token_ids[1,1] -> [1,1,2048]
   PREFILL_DECODE : embeddings + hybrid states -> logits + states
   VISION_ENCODER : image NHWC[1,512,512,3] in [0,1] -> [1,1024,1024]
   VISION_ADAPTER : [1,1024,1024] -> [1,256,2048]
   + LlmMetadata  : FastVlm(image 512x512), NO start token (Qwen3.5 no-BOS rule),
-                   ChatML turns with the empty <think> block kept in BOTH the
-                   generation prompt and history assistant renders (the engine's
-                   incremental-render prefix contract, qwen35_work/convert_qwen35_hybrid.py),
                    image rendered <|vision_start|><image_soft_token><|vision_end|>
                    (HF: <|vision_start|><|image_pad|><|vision_end|>; the runtime
                    splits on the literal <image_soft_token> and drops the 256
@@ -30,8 +27,11 @@ declares prefer_activation_type on the VISION_ENCODER section, e.g. fp16.
     DEC=out/qwen35vl-decoder VIS=out/qwen35vl-vision TOK=<tokenizer.json> \
       .venv-092/bin/python qwen35vl_work/build_qwen35vl_bundle.py
 """
+import argparse
 import json
 import os
+import sys
+from pathlib import Path
 
 IMG_RENDER = "<|vision_start|><image_soft_token><|vision_end|>"
 
@@ -68,26 +68,27 @@ JINJA = (
 )
 
 
-def compare_templates(snapshot):
-  from pathlib import Path
-  import sys
-  from transformers import AutoProcessor
+def session_templates(template):
+  """Check the basic Session wrappers against complete single-turn prompts."""
+  sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+  from chat_template_dual import messages, render_native
 
-  sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools/chat_template_prefix"))
-  from desk_render import Renderer
-
-  source = AutoProcessor.from_pretrained(snapshot, local_files_only=True)
-  runtime = Renderer(JINJA, engine="minijinja")
-  text = {"type": "text", "text": "What do you see?"}
-  cases = {}
-  for name, content in (("text", [text]), ("image_text", [{"type": "image"}, text])):
-    messages = [{"role": "user", "content": content}]
-    expected = source.apply_chat_template(messages, tokenize=False, enable_thinking=False,
-                                          add_generation_prompt=True)
-    actual = runtime.render(messages, True, extra_context={"enable_thinking": False})
-    cases[name] = {"source": expected, "bundle": actual,
-                   "equal": actual.replace("<image_soft_token>", "<|image_pad|>") == expected}
-  return cases
+  system, user, answer = "SYSTEM_AUDIT", "USER_AUDIT", "ANSWER_AUDIT"
+  chat = messages([("user", user)], "parts")
+  plain = render_native(template, chat, False)
+  prefix, marker, suffix = plain.partition(user)
+  single = render_native(template, chat, True)
+  model = single.removeprefix(plain)
+  explicit = messages([("system", system)], "parts") + chat
+  history = chat + messages([("assistant", answer)], "parts")
+  if (not marker or single != plain + model or not prefix.endswith(U_PRE) or suffix != U_SUF
+      or model not in (M_PRE, M_PRE.removesuffix(THINK))
+      or render_native(template, explicit, True) != S_PRE + system + S_SUF + U_PRE + user + U_SUF + model
+      or render_native(template, history, False) != plain + model + answer + M_SUF):
+    raise ValueError("single-turn template does not match the Session ChatML prefixes and suffixes")
+  # A Session has no conditional default system message. Include the source's
+  # implicit preamble in its user prefix so a single user query gets it too.
+  return {"user": (prefix, suffix), "model": (model, M_SUF), "system": (S_PRE, S_SUF)}
 
 
 def find_tflite(d, *keywords):
@@ -103,6 +104,10 @@ def main():
   import litert_lm_builder as litertlm_builder
   from litert_lm_builder.runtime.proto import llm_metadata_pb2
   from litert_lm_builder.runtime.proto import llm_model_type_pb2
+
+  parser = argparse.ArgumentParser()
+  parser.add_argument("--chat-template", type=Path, help="embed this checked source template")
+  args = parser.parse_args()
 
   DEC = os.environ.get("DEC", "out/qwen35vl-decoder")
   VIS = os.environ.get("VIS", "out/qwen35vl-vision")
@@ -140,13 +145,15 @@ def main():
   md = llm_metadata_pb2.LlmMetadata()
   md.max_num_tokens = MAX_TOKENS
   # NO start_token: Qwen3.5 templates begin directly with <|im_start|>.
-  md.prompt_templates.user.prefix = U_PRE
-  md.prompt_templates.user.suffix = U_SUF
-  md.prompt_templates.model.prefix = M_PRE
-  md.prompt_templates.model.suffix = M_SUF
-  md.prompt_templates.system.prefix = S_PRE
-  md.prompt_templates.system.suffix = S_SUF
-  md.jinja_prompt_template = JINJA.replace(IMG_RENDER, os.environ.get("IMG_RENDER", IMG_RENDER))
+  if args.chat_template:
+    md.jinja_prompt_template = args.chat_template.read_text()
+    wrappers = session_templates(md.jinja_prompt_template)
+  else:
+    md.jinja_prompt_template = JINJA.replace(IMG_RENDER, os.environ.get("IMG_RENDER", IMG_RENDER))
+    wrappers = {"user": (U_PRE, U_SUF), "model": (M_PRE, M_SUF), "system": (S_PRE, S_SUF)}
+  for role, (prefix, suffix) in wrappers.items():
+    wrapper = getattr(md.prompt_templates, role)
+    wrapper.prefix, wrapper.suffix = prefix, suffix
   md.llm_model_type.CopyFrom(
       llm_model_type_pb2.LlmModelType(fast_vlm=llm_model_type_pb2.FastVlm()))
   md.llm_model_type.fast_vlm.image_tensor_height = IMAGE_H

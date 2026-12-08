@@ -2527,6 +2527,19 @@ def prepare_template(report, export_src, out_dir):
     return record, path
 
 
+def read_runtime_renders(bundle, vlm_image=None):
+    """Load the packed bundle in a separate CPU process and return its engine renders."""
+    cmd = [sys.executable, str(REPO_ROOT / "scripts/chat_template_dual.py"), "--runtime-render", str(bundle)]
+    if vlm_image:
+        cmd += ["--vlm-image", str(vlm_image)]
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout).strip().splitlines()
+        fail("runtime render failed: " + (err[-1] if err else f"exit {proc.returncode}"),
+             stage="engine-load", context=proc.stderr[-4000:])
+    return json.loads(proc.stdout.strip().splitlines()[-1])
+
+
 def check_runtime_template(report, bundle, export_src, record):
     """The prompt the runtime builds is the prompt the proof compared with:
     litert-lm's Conversation.render_message_to_string (scripts/chat_template_dual.py
@@ -2539,13 +2552,7 @@ def check_runtime_template(report, bundle, export_src, record):
     from transformers import AutoTokenizer
     from chat_template_dual import RUNTIME_CASES, cases
     tok = AutoTokenizer.from_pretrained(str(export_src))
-    proc = subprocess.run([sys.executable, str(REPO_ROOT / "scripts" / "chat_template_dual.py"),
-                           "--runtime-render", str(bundle)], capture_output=True, text=True)
-    if proc.returncode != 0:
-        err = (proc.stderr or proc.stdout).strip().splitlines()
-        fail("runtime render failed: " + (err[-1] if err else f"exit {proc.returncode}"),
-             stage="engine-load", context=proc.stderr[-4000:])
-    got = json.loads(proc.stdout.strip().splitlines()[-1])
+    got = read_runtime_renders(bundle)
     start = tok.bos_token if report["decisions"].get("start_token") == "kept_matches_reference" else ""
     result = {}
     for name, turns, _ in cases(""):

@@ -204,15 +204,17 @@ def _result(fn):
         return {"ok": False, "error": f"{type(e).__name__}: {str(e).splitlines()[0][:200]}"}
 
 
+def render_native(source, chat, add_generation_prompt, extra=None):
+    """Render native MiniJinja maps and sequences, including multimodal content parts."""
+    body = desk_render.none_test_to_undefined(desk_render.edit_for_minijinja(source))
+    env = desk_render.make_minijinja_env()
+    env.add_template("t", "{% set messages = " + literal(chat) + " %}" + body)
+    return env.render_template("t", add_generation_prompt=add_generation_prompt, now=desk_render.NOW_TS,
+                               bos_token="", eos_token="", **(extra or {}))
+
+
 def runtime_render(source, turns, form, extra):
-    """The runtime's way: desk_render's settings, the messages as literals at the head."""
-    def go():
-        body = desk_render.none_test_to_undefined(desk_render.edit_for_minijinja(source))
-        env = desk_render.make_minijinja_env()
-        env.add_template("t", "{% set messages = " + literal(messages(turns, form)) + " %}" + body)
-        return env.render_template("t", add_generation_prompt=True, now=desk_render.NOW_TS,
-                                   bos_token="", eos_token="", **extra)
-    return _result(go)
+    return _result(lambda: render_native(source, messages(turns, form), True, extra))
 
 
 def reference_render(source, turns, form, extra):
@@ -342,9 +344,15 @@ def main():
     ap.add_argument("--json", help="write the proof here")
     ap.add_argument("--runtime-render", metavar="BUNDLE",
                     help="print the runtime's render of c1-c3 for this bundle as JSON")
+    ap.add_argument("--vlm-image", help="render the image route's conversations with this photo")
     args = ap.parse_args()
     if args.runtime_render:
-        print(json.dumps(runtime_renders(args.runtime_render)))
+        if args.vlm_image:
+            from vlm_route import packed_renders
+            rendered = packed_renders(args.runtime_render, args.vlm_image)
+        else:
+            rendered = runtime_renders(args.runtime_render)
+        print(json.dumps(rendered))
         return 0
     if not args.template:
         ap.error("a template file or --runtime-render BUNDLE")
