@@ -1350,16 +1350,28 @@ def install_static_longrope(report, cfg, cache_length):
     export_lib.load_model = load_static_longrope
 
 
-def uniform_sliding_window(cfg):
-    """The window of a model whose every layer attends through one sliding window (sliding_window set and no
-    layer_types naming sliding layers: Phi-3, Phi-4-mini), else None."""
-    window = cfg.get("sliding_window")
-    if not window or any("sliding" in str(t) for t in cfg.get("layer_types") or []):
+def uniform_sliding_window(source):
+    """The window of a model whose every layer attends through one sliding window (Phi-3, Phi-4-mini), else None.
+    Read from the config as transformers loads it, never from config.json alone: the config class fills layer_types
+    from sliding_window_pattern (Gemma 3: a 512-token window on five layers of six, which litert-torch masks itself),
+    or clears sliding_window when use_sliding_window is false (Qwen2), so a config.json with a window and no
+    layer_types is not yet a model that slides on every layer. Mistral is left out: litert-torch builds its mask
+    (is_mistral). A config that does not load without remote code gives None, and the export goes on as before."""
+    from transformers import AutoConfig
+    try:
+        # trust_remote_code=False refuses at once (unset, transformers asks on stdin and waits for its timeout)
+        loaded = AutoConfig.from_pretrained(str(source), trust_remote_code=False)
+    except Exception:  # noqa: BLE001 - not a native transformers config: nothing is changed
+        return None
+    window = getattr(loaded, "sliding_window", None)
+    if not window or getattr(loaded, "model_type", "") == "mistral":
+        return None
+    if any("sliding" in str(t) for t in getattr(loaded, "layer_types", None) or []):
         return None
     return int(window)
 
 
-def install_uniform_sliding(report, cfg, export_kwargs):
+def install_uniform_sliding(report, source, export_kwargs):
     """A model whose every layer slides (Phi-3, Phi-4-mini) builds its mask with transformers'
     create_sliding_window_causal_mask, which litert-torch 0.9.4's export does not supply, so its attention gets no mask
     ("Mask should not be None!", measured 2026-12-08 on microsoft/Phi-3-mini-4k-instruct and
@@ -1367,7 +1379,7 @@ def install_uniform_sliding(report, cfg, export_kwargs):
     (masking_utils sliding_window_overlay), so over a context no longer than the window it is the causal mask: the
     loaded model runs with sliding_window None, and a window shorter than the export's context shortens the context
     to the window (Phi-3-mini-4k: 2047), so every position the bundle reaches gets the model's own mask."""
-    window = uniform_sliding_window(cfg)
+    window = uniform_sliding_window(source)
     if window is None:
         return
     cache = export_kwargs.get("cache_length", EXPORT_DEFAULTS["cache_length"])
@@ -2166,7 +2178,7 @@ def main():
         ensure_no_spurious_start_token(bundle, export_src, report)
     else:
         src_cfg = base_cfg if is_adapter else cfg
-        install_uniform_sliding(report, src_cfg, export_kwargs)  # before the options print and the lock record
+        install_uniform_sliding(report, export_src, export_kwargs)  # before the options print and the lock record
         print(f"exporting {export_src} -> {out_dir}  (stock, opts={export_kwargs})")
         system_metadata = {
             "uuid": str(uuid.uuid5(uuid.NAMESPACE_URL,
