@@ -2670,6 +2670,70 @@ def finish_conversion(args, report, out_dir, bundle, lock, lock_path, *, recipe=
     sys.exit(0 if report["status"] in ("converted_pass", "smoke_pass") else 1)
 
 
+EOS_LITERAL_SAFE = re.compile(r"[^'\\\r\n{}%]+")
+JINJA_BLOCK = re.compile(r"\{\{.*?\}\}|\{%.*?%\}", re.S)
+JINJA_QUOTED = re.compile(r"'(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\"", re.S)
+
+
+def replace_eos_variable(text, eos):
+    """(text with every eos_token variable inside {{ }} / {% %} replaced by the literal 'eos', count). Quoted strings
+    are left as they are; a template that assigns or loops over eos_token is not edited (count 0)."""
+    if re.search(r"\{%-?\s*(?:set|for)\b[^%]*\beos_token\b", text):
+        return text, 0
+    count = 0
+
+    def in_block(m):
+        nonlocal count
+        block, out, pos = m.group(0), [], 0
+        for q in JINJA_QUOTED.finditer(block):
+            part, k = re.subn(r"\beos_token\b", f"'{eos}'", block[pos:q.start()])
+            out += [part, q.group(0)]
+            count += k
+            pos = q.end()
+        part, k = re.subn(r"\beos_token\b", f"'{eos}'", block[pos:])
+        count += k
+        return "".join(out) + part
+    return JINJA_BLOCK.sub(in_block, text), count
+
+
+def inline_eos_token(final, original, eos, basis):
+    """(template, count). The runtime renders eos_token as "" (scripts/chat_template_dual.py binds it so for the
+    same reason), while transformers renders the tokenizer's eos_token. A template that writes it inside the turns
+    the runtime renders (OLMoE / Tulu after each assistant turn, Zephyr and TinyLlama-Chat after every message) gives
+    the runtime a prompt without the end-of-turn token, and check_runtime_template stops it (allenai/OLMoE-1B-7B-0125-
+    Instruct, 2026-12-09: "the runtime's prompt for c3 is not what transformers renders"). When transformers' render
+    of any case changes with the real eos_token (bos "" on both sides, as the proof has it), the variable becomes the
+    eos string as a literal, and the edit is kept only when the runtime's render of the edited template equals
+    transformers' render with the real eos_token in every case, the way prove() compares; otherwise the template is
+    returned unchanged (the runtime check then decides as before)."""
+    from chat_template_dual import cases, messages, runtime_render
+    from transformers.utils.chat_template_utils import render_jinja_template
+    if not isinstance(eos, str) or not EOS_LITERAL_SAFE.fullmatch(eos) or not re.search(r"\beos_token\b", final):
+        return final, 0
+    all_cases = cases(original)
+
+    def ref(turns, form, extra, e):
+        out = render_jinja_template(conversations=[messages(turns, form)], chat_template=original,
+                                    add_generation_prompt=True, bos_token="", eos_token=e, **extra)
+        return (out[0] if isinstance(out, tuple) else out)[0]
+    try:
+        want = {n: {f: ref(t, f, x, eos) for f in ("string", basis.get(n, "string"))} for n, t, x in all_cases}
+        if all(want[n]["string"] == ref(t, "string", x, "") for n, t, x in all_cases):
+            return final, 0  # the real eos_token changes no case the runtime renders
+    except Exception:  # noqa: BLE001 - a case transformers cannot render: leave the template to the checks
+        return final, 0
+    edited, count = replace_eos_variable(final, eos)
+    if not count:
+        return final, 0
+    for n, t, x in all_cases:
+        got_p = runtime_render(edited, t, "parts", x)
+        got_s = runtime_render(edited, t, "string", x)
+        if not (got_p["ok"] and got_p["text"] == want[n][basis.get(n, "string")]
+                and got_s["ok"] and got_s["text"] == want[n]["string"]):
+            return final, 0
+    return edited, count
+
+
 def prepare_template(report, export_src, out_dir):
     """Prove the template the export would embed (the tokenizer's chat_template)
     renders on the runtime as transformers renders it (scripts/chat_template_dual.py),
@@ -2678,8 +2742,9 @@ def prepare_template(report, export_src, out_dir):
     record, path or None); a template that cannot be proven stops the run before
     the export (no bundle)."""
     from transformers import AutoTokenizer
-    from chat_template_dual import prove
-    tmpl = AutoTokenizer.from_pretrained(str(export_src)).chat_template
+    from chat_template_dual import prove, sha
+    tok = AutoTokenizer.from_pretrained(str(export_src))
+    tmpl = tok.chat_template
     if not isinstance(tmpl, str) or not tmpl.strip():
         # absent = no template at all (a base model); named templates (a dict) are not absent
         absent = tmpl is None or (isinstance(tmpl, str) and not tmpl.strip())
@@ -2693,6 +2758,14 @@ def prepare_template(report, export_src, out_dir):
     if not proof["pass"]:
         fail(f"content read left unwrapped: {proof['unwrapped']}" if proof.get("unwrapped")
              else proof["reason"], stage="template")
+    final, n_eos = inline_eos_token(final, tmpl, tok.eos_token, proof["basis"])
+    if n_eos:
+        record["edits"] = {**(record["edits"] or {}), "eos_literal": n_eos}
+        record["form"] = "eos" if record["form"] == "unchanged" else record["form"] + "+eos"
+        record["final_sha256"] = sha(final)
+        report["decisions"]["template"] = {k: record[k] for k in ("form", "edits", "classes", "basis")}
+        print(f"chat template: eos_token inside the turns -> the literal {tok.eos_token!r} ({n_eos} place(s); "
+              "the runtime renders the variable as \"\", transformers as the token)")
     if final == tmpl:
         print(f"chat template: unchanged (the runtime renders it as transformers does; basis "
               f"{proof['basis']})")
@@ -2700,7 +2773,7 @@ def prepare_template(report, export_src, out_dir):
     path = out_dir / "chat_template.bundle.jinja"
     out_dir.mkdir(parents=True, exist_ok=True)
     path.write_text(final)
-    print(f"chat template: {proof['form']} ({proof['edits']}; the original on the runtime: "
+    print(f"chat template: {record['form']} ({record['edits']}; the original on the runtime: "
           f"{proof['classes']}; the edited template renders transformers' prompt byte for byte, "
           f"basis {proof['basis']}) -> {path.name}")
     return record, path
