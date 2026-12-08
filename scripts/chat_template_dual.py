@@ -5,7 +5,10 @@ From litert-lm 0.18.0 the runtime renders the template with minijinja on native 
 message `content` is a list of text parts, never a string (tools/chat_template_parts/README.md), and
 a map has no Python methods. A template written for transformers then drops the message (`content =
 ''` when not a string), raises (`'...' + content`, `message.get('k')`: "map has no method named get")
-or prints the list. Two edits, each applied only when the template cannot render without it:
+or prints the list. Three edits, each applied only when the template cannot render without it:
+  0. transformers' assistant-mask markers `{% generation %}` / `{% endgeneration %}` render nothing, but the
+     runtime's rewrite removes only that exact form and minijinja has no such statement (`{%- generation %}` stops
+     the render): each marker becomes an `if true` / `endif` with the same whitespace control;
   1. `X.get('k')` -> `X['k']` (a missing key is undefined, which the runtime's `none` test reads as
      the None that .get returns); `(X['k'] if X['k'] is defined else none)` where the result meets
      an `is none` test. An explicit empty string or empty list default becomes a `default` filter;
@@ -21,7 +24,8 @@ transformers' own render of the original (render_jinja_template, the same bos / 
 c2 system + user, c3 user / assistant / user, c4 user with enable_thinking true and false (when the
 template reads it). A template that renders parts itself (its parts render keeps every text) is
 compared parts with parts; a template that needs the dual form is compared with the string render.
-form = unchanged / get / dual / get+dual; pass = every case byte-identical. Exit 0 = pass, 1 = not.
+form = unchanged / generation / get / dual and their joins (generation+get+dual); pass = every case
+byte-identical. Exit 0 = pass, 1 = not.
 
     uv run python scripts/chat_template_dual.py --runtime-render <bundle.litertlm>
 
@@ -116,6 +120,18 @@ def edit_expressions(source, pattern, replace):
         pieces.append(opener + (body if opener == "{#" else token.sub(sub, body)) + source[b:b + 2])
         pos = b + 2
     return "".join(pieces), count
+
+
+GENERATION = re.compile(r"\{%(-?)\s*(end)?generation\s*(-?)%\}")
+
+
+def neutralize_generation(source):
+    """Each `{% generation %}` / `{% endgeneration %}` (any whitespace control) as `{% if true %}` / `{% endif %}`
+    with the same `-` on each side: it renders nothing, as the marker does in transformers, and trims the same
+    whitespace. Returns (template, count)."""
+    def repl(m):
+        return "{%" + m.group(1) + (" endif " if m.group(2) else " if true ") + m.group(3) + "%}"
+    return GENERATION.subn(repl, source)
 
 
 def rewrite_get(source):
@@ -279,6 +295,11 @@ def prove(source):
 
     form, final = [], source
     checked = matches(final)
+    if not all(c["equal"] for c in checked.values()) and GENERATION.search(final):
+        final, n = neutralize_generation(final)
+        record["edits"]["generation_markers"] = n
+        form.append("generation")
+        checked = matches(final)
     if not all(c["equal"] for c in checked.values()):
         trial = [runtime_render(final, t, "parts", x) for n, t, x in all_cases]
         if any(not r["ok"] and "no method named get" in r["error"] for r in trial):
