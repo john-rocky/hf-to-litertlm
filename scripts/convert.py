@@ -1288,6 +1288,68 @@ class StageTracker:
         wrap(hf_bundle, "package_model", "bundle")
 
 
+def longrope_rope(cfg):
+    """(rope parameters, original_max_position_embeddings) of a longrope model, else (None, None)."""
+    rope = cfg.get("rope_scaling") or cfg.get("rope_parameters") or {}
+    if (rope.get("rope_type") or rope.get("type")) != "longrope":
+        return None, None
+    return rope, cfg.get("original_max_position_embeddings") or rope.get("original_max_position_embeddings")
+
+
+def install_static_longrope(report, cfg, cache_length):
+    """longrope (Phi-3.5, Phi-4-mini): the rotary module's forward runs transformers' dynamic_rope_update, which picks
+    the long or short frequencies on the data-dependent `seq_len > original_max_position_embeddings`
+    (modeling_rope_utils longrope_frequency_update) and stops torch.export (GuardOnDataDependentSymNode on Eq(u0, 1),
+    measured 2026-12-08 on microsoft/Phi-4-mini-reasoning). For every position below original_max_position_embeddings
+    that update registers original_inv_freq, the short-factor frequencies the module computed at init (rope_init_fn
+    with seq_len None), so when the bundle's context (cache_length) is at most original_max_position_embeddings the
+    module's own forward without the wrapper (functools.wraps keeps it as __wrapped__) gives the same values for every
+    position the bundle reaches. The unwrapping is done on the loaded model, through export_lib.load_model (the
+    export calls it as a module attribute). A longer context is refused: there the long factors would be needed."""
+    rope, original = longrope_rope(cfg)
+    if rope is None:
+        return
+    if not original or cache_length > original:
+        fail(f"longrope with a {cache_length}-token context past original_max_position_embeddings={original}",
+             stage="trace", code=2,
+             hint="the export's context must stay within original_max_position_embeddings for the static rotary")
+    import types
+    import torch
+    from litert_torch.generative.export_hf.core import export_lib
+    load = export_lib.load_model
+
+    def without_rope_update(forward):
+        """The function under transformers' dynamic_rope_update in a decorated forward (torch.no_grad wraps it from
+        outside), run under no_grad as before; None when the chain holds no dynamic_rope_update."""
+        chain = []
+        while hasattr(forward, "__wrapped__"):
+            chain.append(forward)
+            forward = forward.__wrapped__
+        # functools.wraps copies __qualname__ from the wrapped function; the code object keeps its own name
+        if not any("dynamic_rope_update" in getattr(getattr(f, "__code__", None), "co_qualname", "") for f in chain):
+            return None
+        return torch.no_grad()(forward)
+
+    def load_static_longrope(*a, **k):
+        artifacts = load(*a, **k)
+        n = 0
+        for module in artifacts.model.modules():
+            if getattr(module, "rope_type", None) != "longrope":
+                continue
+            forward = without_rope_update(type(module).forward)
+            if forward is not None:
+                module.forward = types.MethodType(forward, module)
+                n += 1
+        if not n:
+            fail("no longrope rotary module with a dynamic update to replace", stage="load", code=3)
+        report["decisions"]["static_longrope"] = {"modules": n, "cache_length": cache_length,
+                                                  "original_max_position_embeddings": original}
+        print(f"static longrope: {n} rotary modules run their short-factor frequencies without the dynamic update "
+              f"(context {cache_length} <= original_max_position_embeddings {original})")
+        return artifacts
+    export_lib.load_model = load_static_longrope
+
+
 def install_int4_scale_floor(report):
     """int4 only: floor every blockwise 4-bit symmetric scale at 2^-14 before the weights are
     quantized with it. ai-edge-quantizer can return a zero or subnormal fp16 block scale for a
@@ -2049,6 +2111,8 @@ def main():
         pin_system_metadata(system_metadata["uuid"], system_metadata["creation_timestamp"])
         builder_compat(report)
         StageTracker(report).install()
+        install_static_longrope(report, base_cfg if is_adapter else cfg,
+                                export_kwargs.get("cache_length", EXPORT_DEFAULTS["cache_length"]))
         if args.int4:
             install_int4_scale_floor(report)
         report["stage"] = "load"
