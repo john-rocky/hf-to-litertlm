@@ -363,8 +363,13 @@ gated):
   --revision 541d1f99… --smoke` to the same bundle bytes (`06547994…`, 0 word errors) and `hf-to-litertlm
   verify` on its lock to MATCH. Its first run installs two environments: the converter's (`uv.lock`) and
   `asr/` (25 packages: mediapipe 1.2.0 brings jax, jaxlib, opencv-contrib-python and matplotlib).
-- Phones: MediaPipe on Android and iOS is not run here. `omni_runner` on Android ran one file: the
-  CohereLabs/cohere-transcribe-2.0-nano file (sha256 `728798b8…`) on a Pixel 11 Pro (Android 17, CPU) through
-  LiteRT-LM v0.19.0's `omni_runner` (arm64, built from the v0.19.0 tag with the Linux NDK), `--model_name=whisper`:
-  the first three gate clips came out with the reference words (2026-12-08). The Parakeet files are not run on a
-  phone here.
+- Phones: MediaPipe on Android and iOS is not run here. `omni_runner` on Android (2026-12-08, CPU, one process
+  per clip): the CohereLabs/cohere-transcribe-2.0-nano file (sha256 `728798b8…`) on a Pixel 11 Pro (Android 17)
+  through LiteRT-LM v0.19.0's `omni_runner` (arm64, built from the v0.19.0 tag with the Linux NDK),
+  `--model_name=whisper`: the first three gate clips came out with the reference words. The
+  nvidia/parakeet-tdt-0.6b-v2 file (`--model_name=parakeet-tdt`) on all 73 gate clips: the same text on a Galaxy S26
+  (Android 16) and a Pixel 11 Pro through `omni_runner` built from LiteRT-LM main at 583d8bae, and on the Galaxy S26
+  through the v0.19.0 build too, WER 0.0304; the nvidia/parakeet-tdt-1.1b file on the Pixel 11 Pro, WER 0.0357
+  (REPRODUCE.md, both entries). On the GPU (`--backend=gpu`, OpenCL) the 0.6b-v2 file exited 0 with an empty
+  transcript (Galaxy S26, one clip) and with 2 of 3 transcripts differing from the CPU's (Pixel 11 Pro): the route's
+  Parakeet files run on the CPU.
