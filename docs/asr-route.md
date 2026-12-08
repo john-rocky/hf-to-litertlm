@@ -166,7 +166,7 @@ nvidia/parakeet-tdt-0.6b-v3 at `541d1f99c6b0c3cd0b11a95167540bb8edefd82b`:
 
   The other 9 differ in punctuation and in 1–2 words. Both files lose words where the runtime's 5 s windows
   meet ("after all" / "after And", a clip that ends mid-phrase); that is the runtime's windowing, the same for
-  both. The route's own 73-clip gate run gave the same 0.0626.
+  both. The route's own 73-clip check gave the same 0.0626.
 
 moondream/parakeet-ultra at `73175eb7aeb0d82f1e2a6b53b3aabc10a90bcd0b` (a finetune of the same
 architecture with no `processor_config.json`, so the runtime's default front end): export 55 s, the bundle
@@ -215,6 +215,25 @@ the export. The Parakeet runtime's own limits still apply
 (an encoder width of 1024, durations 0..4), so a 512-wide encoder converts and is then refused by the export:
 nvidia/parakeet-tdt_ctc-110m at `431a349f3051ab85c22b9b7a2741b5fe77065665` converted to a 17 × 512 encoder and
 convert.py exited 2 with `asr_unsupported` (encoder hidden_size 512 != 1024; 2026-12-08).
+
+NeMo's local attention (`self_attention_model: rel_pos_local_attn`, NeMo's `RelPositionMultiHeadAttentionLongformer`)
+is read too, with 0 or 1 global token (`global_attn_separate` false, spacing 1). `asr/nemo_to_hf.py` writes the band
+and the global token count into the encoder config as `nemo_local_attention`, and `asr/export_parakeet_tdt.py`
+computes NeMo's attention in place of transformers' plain one: every query scores the keys inside its band as
+`rel_pos` does and the global key once more by content alone, in one softmax (NeMo does not take the global key out
+of the band), and the global token's own output is its content-only attention over all keys. The export writes a
+window only when it fits the band (63 encoder frames for the 5 s window, against a band of 128 on each side for
+nvidia/parakeet-tdt_ctc-1.1b). With 2 or more global tokens NeMo 3.0.0's `_compute_out_global_to_all` reshapes
+`[batch, g, heads, d]` after `transpose(0, 1)`, which mixes tokens and heads; such checkpoints are refused.
+`asr/check_nemo_local_attention.py` compares one layer with NeMo's own class on random weights (NeMo 3.0.0,
+transformers 5.27.0, 2026-12-08: largest difference 3.8e-5 over windows of 5, 12 and 17 frames in a band of 16, with 0
+and 1 global token). On nvidia/parakeet-tdt_ctc-1.1b (42 × 1024, band [128, 128], 1 global token), the export's
+encoder against NeMo's on the same 5 s of mel features: largest difference 5.6e-6 on a LibriSpeech crop and 2.7e-5 on
+random features, where transformers' plain full attention differs by 3.2 and 1.0. Through convert.py (2026-12-08,
+the same server, at `675e78684c83ae21e2a8fb042726b66d91b9ba3d`): converted_pass, the 73-clip gate WER 0.0513; NeMo
+3.0.0's own transcripts of the same clips WER 0.0322; the bundle gives NeMo's text on 49 of the 73 clips after the
+gate's normalization (42 word edits of 1,144); the float32 graph decodes the same greedy tokens as the PyTorch
+modules; bundle 1,048,029,200 B, sha256 `81496ebf…`; peak resident set 28.86 GB (28,182,508 KiB), 9:25.
 
 Measured (2026-12-08, the same server): nvidia/parakeet-tdt-0.6b-v2 at `c00e38779b028d48624b08ab3d9909952db43901`
 (`parakeet-tdt-0.6b-v2.nemo`, sha256 `d99e39955c9d3d0350d8fb7c75e40c64a2b2eaeb003883d7c941fd2e8747b28c`): the archive
@@ -346,7 +365,7 @@ gated):
   prompt's two language ids (2,054,723,120 B each).
 - the English file: the 73-clip gate WER 0.0183; against the author's model (transformers 5.28.0.dev0,
   `processor(audio, language="en")`, greedy, at most 448 new tokens; 16 to 117 were used) on the first 8 clips,
-  7 texts the same after the gate's normalization (none letter for letter), 1 word edit of 199.
+  7 texts the same after the gate's normalization (6 letter for letter once the leading space of the author's text is stripped), 1 word edit of 199.
 - the Arabic file on the repo's two Arabic examples (`examples/sample1.wav`, `sample2.wav`): the same text as the
   author's model with `language="ar"` on both, once the leading space of the author's text is stripped.
 - the one-command route writes the English prompt and checks on English LibriSpeech. A finetune for another

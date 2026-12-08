@@ -60,6 +60,55 @@ class Encode(nn.Module):
         return h.transpose(1, 2)
 
 
+def nemo_local_forward(self, hidden_states, position_embeddings, attention_mask=None, **kwargs):
+    """ParakeetEncoderAttention.forward for a NeMo encoder with rel_pos_local_attn (RelPositionMultiHeadAttentionLongformer,
+    global_attn_separate false, 0 or 1 global token at spacing 1), on a window that fits the band (every key within the band of
+    every query, checked by the caller), with no padding mask (the export's windows are full):
+    - every query scores every key as rel_pos does (content + bias_u, position + bias_v), and in addition each of the
+      first G (global) keys by content alone (q / sqrt(d) . k_g, no bias, no position), as one more column of the same
+      softmax: NeMo concatenates the global-key scores to the band's and does not take the global keys out of the band;
+    - the output of a global query is replaced by its content-only attention over all keys (NeMo's
+      _compute_out_global_to_all)."""
+    g = self.config.nemo_local_attention["global_tokens"]
+    b, t = hidden_states.shape[:2]
+    shape = (b, t, -1, self.head_dim)
+    q = self.q_proj(hidden_states).view(shape).transpose(1, 2)
+    k = self.k_proj(hidden_states).view(shape).transpose(1, 2)
+    v = self.v_proj(hidden_states).view(shape).transpose(1, 2)
+    h = self.config.num_attention_heads
+    qu = q + self.bias_u.view(1, h, 1, self.head_dim)
+    qv = q + self.bias_v.view(1, h, 1, self.head_dim)
+    rel = self.relative_k_proj(position_embeddings).view(b, -1, h, self.head_dim)
+    bd = self._rel_shift(qv @ rel.permute(0, 2, 3, 1))[..., :t]
+    scores = (qu @ k.transpose(2, 3) + bd) * self.scaling
+    if g > 0:
+        qs = q * self.scaling
+        glob = qs @ k[:, :, :g].transpose(2, 3)  # [b, h, t, g]
+        p = torch.softmax(torch.cat([glob, scores], dim=-1), dim=-1)
+        out = p[..., :g] @ v[:, :, :g] + p[..., g:] @ v
+        out_g = torch.softmax(qs[:, :, :g] @ k.transpose(2, 3), dim=-1) @ v  # [b, h, g, d]
+        out = torch.cat([out_g, out[:, :, g:]], dim=2)
+    else:
+        out = torch.softmax(scores, dim=-1) @ v
+    out = out.transpose(1, 2).reshape(b, t, -1)
+    return self.o_proj(out), None
+
+
+def local_attention_window(cfg, t_enc):
+    """None when the encoder is plain rel_pos or every key of a t_enc-frame window lies in the band of every query;
+    else the reason the export cannot write this window."""
+    la = getattr(cfg.encoder_config, "nemo_local_attention", None)
+    if not la:
+        return None
+    left, right = la["context"]
+    if la.get("global_tokens", 0) not in (0, 1):  # asr/check_nemo_local_attention.py matches NeMo for 0 and 1 only
+        return f"NeMo local attention with {la['global_tokens']} global tokens (0 or 1 is written)"
+    if t_enc - 1 > min(left, right):
+        return (f"NeMo local attention with a band of [{left}, {right}] frames: a window of {t_enc} encoder frames does "
+                "not fit it (lower --input-sec)")
+    return None
+
+
 class Decode(nn.Module):
     """(enc [1, D, T], ids [1, U] i32, h [L, 1, H], c [L, 1, H]) -> (log-probs [1, T, U, V+1+K], h, c)."""
 
@@ -219,6 +268,20 @@ def main():
         return 2
     model = ParakeetForTDT.from_pretrained(a.snapshot, dtype=torch.float32).eval()
     n_frames = round(a.input_sec * MEL_FRAMES_PER_SECOND)
+    la = getattr(cfg.encoder_config, "nemo_local_attention", None)
+    if la:  # asr/nemo_to_hf.py's mark: the encoder computes NeMo's local + global attention, not plain rel_pos
+        import types
+        for layer in model.encoder.layers:
+            layer.self_attn.forward = types.MethodType(nemo_local_forward, layer.self_attn)
+        with torch.no_grad():
+            t_enc = Encode(model)(torch.zeros(1, cfg.encoder_config.num_mel_bins, n_frames)).shape[-1]
+        rec["local_attention"] = dict(la, window_frames=t_enc)
+        reason = local_attention_window(cfg, t_enc)
+        if reason:
+            rec["unsupported"] = [reason]
+            json.dump(rec, open(os.path.join(a.work_dir, "export.json"), "w"), indent=1)
+            print("UNSUPPORTED: " + reason, file=sys.stderr)
+            return 2
     u_slots = a.stateful_after if a.stateful_after > 0 else math.ceil(a.input_sec * 8 / 32) * 32
     L, H = cfg.num_decoder_layers, cfg.decoder_hidden_size
     n_dur = len(cfg.durations)

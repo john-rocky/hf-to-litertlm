@@ -145,7 +145,33 @@ def main():
         rec["unsupported"].append(f"no TDT durations in the config (target {target or '?'}): not a TDT model")
     if not labels:
         rec["unsupported"].append("no labels / decoder vocabulary in the config")
+    # NeMo's local attention (RelPositionMultiHeadAttentionLongformer): a band of att_context_size frames around
+    # each query plus global tokens. It is written to the encoder config as "nemo_local_attention" and computed by
+    # asr/export_parakeet_tdt.py (its windows must fit the band); transformers' ParakeetEncoder alone would compute
+    # plain full attention, so the transformers layout written here is for that export only.
+    local = None
+    if enc.get("self_attention_model") == "rel_pos_local_attn":
+        ctx = enc.get("att_context_size")
+        ctx = ctx[0] if isinstance(ctx, list) and ctx and isinstance(ctx[0], list) and len(ctx) == 1 else ctx
+        g, sp = int(enc.get("global_tokens", 0) or 0), int(enc.get("global_tokens_spacing", 1) or 1)
+        if not (isinstance(ctx, list) and len(ctx) == 2 and all(isinstance(c, int) and c > 0 for c in ctx)):
+            rec["unsupported"].append(f"encoder.att_context_size = {ctx!r} with rel_pos_local_attn (a band of two "
+                                      "positive widths is read)")
+        elif enc.get("att_context_style", "regular") != "regular":
+            rec["unsupported"].append(f"encoder.att_context_style = {enc.get('att_context_style')!r} with "
+                                      "rel_pos_local_attn ('regular' is read)")
+        elif enc.get("global_attn_separate", False) or sp != 1 or g not in (0, 1):
+            # NeMo 3.0.0's _compute_out_global_to_all reshapes [batch, g, heads, d] after transpose(0, 1), which
+            # mixes global tokens and heads when g > 1; asr/check_nemo_local_attention.py matches NeMo for g 0 and 1
+            rec["unsupported"].append(f"encoder global attention: global_tokens {g}, spacing {sp}, separate "
+                                      f"{enc.get('global_attn_separate')!r} (read: 0 or 1 global token, spacing 1, "
+                                      "separate false)")
+        else:
+            local = {"context": [int(ctx[0]), int(ctx[1])], "global_tokens": g}
+    rec["local_attention"] = local
     for k, allowed in ENCODER_REQUIRED.items():
+        if local is not None and k in ("self_attention_model", "att_context_size"):
+            continue
         if k in enc and enc[k] not in allowed:
             rec["unsupported"].append(f"encoder.{k} = {enc[k]!r} (transformers' ParakeetEncoder computes "
                                       f"{allowed[-1]!r})")
@@ -153,7 +179,9 @@ def main():
     if enc.get("conv_context_size") not in (None, [(ks - 1) // 2, (ks - 1) // 2]):
         rec["unsupported"].append(f"encoder.conv_context_size = {enc.get('conv_context_size')!r} (transformers' "
                                   "ParakeetEncoder convolves symmetrically)")
-    unknown = sorted(k for k in enc if k not in ENCODER_KEYS and k not in ENCODER_IGNORED)
+    unknown = sorted(k for k in enc if k not in ENCODER_KEYS and k not in ENCODER_IGNORED
+                     and not ((local is not None or not enc.get("global_tokens"))
+                              and k in ("global_tokens", "global_tokens_spacing", "global_attn_separate")))
     if unknown:
         rec["unsupported"].append(f"encoder keys transformers' converter does not map: {unknown}")
     act = (((cfg.get("joint") or {}).get("jointnet") or {}).get("activation") or "relu").lower()
@@ -205,6 +233,8 @@ def main():
             ec[ENCODER_KEYS[k]] = v
             if k == "use_bias":
                 ec["convolution_bias"] = v
+    if local is not None:
+        ec["nemo_local_attention"] = local
     encoder_config = ParakeetEncoderConfig(**ec)
     prednet = (cfg.get("decoder") or {}).get("prednet") or {}
     blank = len(labels)

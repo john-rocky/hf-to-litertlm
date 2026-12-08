@@ -6540,6 +6540,19 @@ A repo with no `config.json`, one `.nemo` file and the Hub tag `automatic-speech
 - Rebuilt at converter 45cf0d0 on an x86-64 Linux host with 16 vCPUs (Ubuntu 24.04.5): the same bytes; peak resident set 16.17 GB (15,786,272 KiB).
 - On phones (2026-12-08; LiteRT-LM's `omni_runner` built from its main branch at 583d8bae for Android arm64, `--model_name=parakeet-tdt --backend=cpu`, one clip per process, the clips as 16-bit WAV files with the parquet's samples): a Galaxy S26 (SM-S942Q, Android 16) and a Pixel 11 Pro (Android 17) gave the same text on all 73 clips, WER 0.0304, the MediaPipe gate's text on 71 of them; three runs of each of the first three clips gave the same text; the runner's own time was 17.98 s on the Galaxy S26 and 62.77 s on the Pixel 11 Pro for the 481.0 s of audio. With `--backend=gpu` the file exited 0 but returned an empty transcript on the Galaxy S26 (one clip), and on the Pixel 11 Pro 2 of 3 GPU transcripts differed from the CPU's: use the CPU. `omni_runner` built from the LiteRT-LM v0.19.0 tag (83ce6067) gave the same text on all 73 clips on the Galaxy S26.
 
+## parakeet-tdt_ctc-1.1b (a `.nemo`-only repo with NeMo's local attention) — the same route, with the export computing NeMo's local + global attention (2026-12-08)
+
+```bash
+uv run python scripts/convert.py nvidia/parakeet-tdt_ctc-1.1b --revision 675e78684c83ae21e2a8fb042726b66d91b9ba3d
+# -> out/parakeet-tdt_ctc-1.1b/parakeet-tdt_ctc-1.1b_int8.litertlm, .lock.json, convert_report.json, asr_gate.json
+python asr/check_nemo_local_attention.py   # in an environment with nemo_toolkit[asr] and transformers: one layer against NeMo's own class
+```
+
+The encoder (42 × 1024, 80 mel bins) uses `rel_pos_local_attn` with a band of 128 frames on each side and 1 global token. `asr/nemo_to_hf.py` marks it in the encoder config (`nemo_local_attention`) and `asr/export_parakeet_tdt.py` computes NeMo's attention for the 5 s window (63 encoder frames, inside the band); [`docs/asr-route.md`](docs/asr-route.md), section "NeMo `.nemo` repos", has the computation and the checks against NeMo.
+
+- The file: 1,048,029,200 B, sha256 `81496ebf6bea4579c1d83fde4d4d278153867314dc755958de694cfdb241e711` (x86-64 Ubuntu 24.04.5, `PYTHONHASHSEED=0`).
+- The checks: the export's encoder against NeMo 3.0.0's on the same 5 s of mel features: largest difference 5.6e-6 (a LibriSpeech crop) and 2.7e-5 (random features); the 73-clip gate through MediaPipe 1.2.0 on the CPU: WER 0.0513; NeMo 3.0.0's own transcripts of the same clips: WER 0.0322; the bundle gives NeMo's text on 49 of the 73 clips after the gate's normalization (42 word edits of 1,144).
+
 ## Cohere Transcribe Arabic (`cohere_asr`, a gated repo) — the export, the pack and the check as separate steps (2026-12-08)
 
 An ungated `cohere_asr` repo takes the speech recognition route by itself (`uv run python scripts/convert.py <org>/<cohere_asr finetune>`). CohereLabs/cohere-transcribe-arabic-07-2026 is gated, which convert.py refuses, so its file was made by the route's own steps on a local copy of the repo at `b4ed00974b7adaf3089eb34eaecb9c7f955b49e7`:
