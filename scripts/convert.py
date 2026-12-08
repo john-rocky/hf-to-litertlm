@@ -3,7 +3,7 @@
 
     uv sync
     uv run python scripts/convert.py <hf_model_id> [--revision SHA] [--recipe int8|int4]
-                                     [--out DIR] [--min-correct N] [--smoke] [--check] [--task text|asr|vlm]
+                                     [--out DIR] [--min-correct N] [--smoke] [--check] [--task text|asr|vlm|tts]
 
 -> out/<name>/<name>_<recipe>.litertlm, <name>.lock.json, convert_report.json.
 
@@ -11,6 +11,10 @@
 --task asr (or a standalone speech recognition model_type in config.json) takes scripts/asr_route.py
 instead: a transformers ParakeetForTDT checkpoint -> one .litertlm with Speech2TextMetadata, the form of
 litert-torch PR #1426, gated through MediaPipe's AudioTranscriber (docs/asr-route.md).
+
+--task tts (or model_type qwen3_tts / spero-tts in config.json) takes scripts/tts_route.py: a Qwen3-TTS 12 Hz
+checkpoint, or a LoRA release on one, -> the talker / code predictor / codec .tflite files and host tables that
+tts/qwen3_tts_runner.py drives, gated against the author's qwen-tts output (docs/tts-route.md).
 
 The lock (docs/one-command-lock.md) pins the source (repo, commit, size and sha256 of every
 file the export read, each checked against the Hub's tree), the export call, the toolchain
@@ -108,6 +112,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from failure_line import failure, first_line  # noqa: E402
 import asr_route  # noqa: E402
 import vlm_route  # noqa: E402
+import tts_route  # noqa: E402
 import gemma4_v2  # noqa: E402
 import remote_code  # noqa: E402
 
@@ -1646,19 +1651,26 @@ def main():
     ap.add_argument("--no-gate", action="store_true",
                     help="build and lock only, no exit gate and no check "
                          "(scripts/verify_lock.py rebuilds this way)")
-    ap.add_argument("--task", choices=("text", "asr", "vlm"),
+    ap.add_argument("--task", choices=("text", "asr", "vlm", "tts"),
                     help="vlm = a Qwen3.5 fast_vlm image bundle; text = an LLM or VLM bundle (the default);"
                          "asr = a standalone speech "
                          "recognition model -> a Speech2TextMetadata bundle (scripts/asr_route.py, "
-                         "docs/asr-route.md). Without it, a standalone speech recognition model_type "
-                         "takes the asr route")
+                         "docs/asr-route.md); tts = a Qwen3-TTS checkpoint or a LoRA release on one -> "
+                         ".tflite graphs and host tables (scripts/tts_route.py, docs/tts-route.md). "
+                         "Without it, a standalone speech recognition model_type takes the asr route "
+                         "and model_type qwen3_tts / spero-tts the tts route")
+    ap.add_argument("--voice",
+                    help="tts route: the voice to convert, for a release with one adapter per voice "
+                         "(default: the first by name), or the gate's speaker of a CustomVoice "
+                         "checkpoint")
     args = ap.parse_args()
     if args.task == "vlm" and (args.curated or args.gate_script):
         ap.error("--task vlm uses its own image recipe and checks")
     if args.reference:  # checked before anything downloads
         other = [f for f, on in (("--gate-script", args.gate_script), ("--smoke", args.smoke),
                                  ("--no-gate", args.no_gate), ("--check", args.check),
-                                 ("--task asr", args.task == "asr")) if on]
+                                 ("--task asr", args.task == "asr"),
+                                 ("--task tts", args.task == "tts")) if on]
         if other:
             ap.error(f"--reference sets the bar of the 8-question check, which {other[0]} does not run")
         from verify_quality import ReferenceFileError, reference_score
@@ -1668,6 +1680,7 @@ def main():
             ap.error(str(e))
     if args.int4:
         args.recipe = "int4"
+    args.recipe_given = args.recipe is not None  # the tts route has its own default (scripts/tts_route.py)
     gemma4 = in_gemma4_env()
     args.recipe = args.recipe or ("int4" if gemma4 else "int8")
     args.int4 = args.recipe == "int4"
@@ -1754,6 +1767,8 @@ def main():
         sys.exit(vlm_route.run(sys.modules[__name__], args, report, info, api, out_dir))
     if args.task is None and vlm_route.supports(cfg_peek):
         report["decisions"]["image_route"] = "Use --task vlm to include the Qwen3.5 vision tower"
+    if tts_route.wants_tts(args, cfg_peek, {s.rfilename for s in (info.siblings or [])}):
+        sys.exit(tts_route.run(sys.modules[__name__], args, report, info, api, out_dir))
     if asr_route.wants_asr(args, cfg_peek, {s.rfilename for s in (info.siblings or [])}, info):
         sys.exit(asr_route.run(sys.modules[__name__], args, report, info, api, out_dir))
 

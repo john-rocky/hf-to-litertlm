@@ -1,0 +1,27 @@
+[project]
+name = "hf-to-litertlm-tts"
+version = "0.1.0"
+description = "The reference environment of the TTS route: the author's qwen-tts 0.1.1 (on transformers 4.57.3) speaks the gate's texts greedily so the converted graphs are checked against it"
+requires-python = ">=3.12"
+dependencies = [
+    # pinned like the root project: raise by editing the == pins, then `uv lock --project tts`
+    "qwen-tts==0.1.1",  # pins transformers==4.57.3 and accelerate==1.12.0
+    "torch",  # with torchaudio: the newest pair on the CPU index uv.lock records (torchaudio has no 2.13)
+    "torchaudio",
+    "numpy",
+    "pyarrow",  # the Base gate's enrolment clip (the ASR route's LibriSpeech parquet)
+    "safetensors",
+    "soundfile",
+]
+
+[tool.uv]
+package = false
+
+[tool.uv.sources]
+torch = { index = "pytorch-cpu" }
+torchaudio = { index = "pytorch-cpu" }
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
