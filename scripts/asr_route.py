@@ -188,16 +188,21 @@ def run(cv, args, report, info, api, out_dir):
         except Exception as e:  # noqa: BLE001 — the export then checks on random features
             print(f"NOTE: the gate's clips are not available ({type(e).__name__}); the export checks its graphs "
                   "on random features", file=sys.stderr)
+    exp_path = work / "export.json"
+    exp_path.unlink(missing_ok=True)  # a retry must not read an earlier run's record
+    if not exporter.exists():
+        cv.fail(f"{exporter.relative_to(REPO_ROOT)} is missing from this copy of the converter", stage="convert")
     cv.write_report(report)
     t0 = time.time()
     rc = subprocess.call([sys.executable, str(exporter), *export_args, *check_args])
-    exp_path = work / "export.json"
     exp = json.loads(exp_path.read_text()) if exp_path.exists() else {}
     if rc == 2:
         cv.refuse(report, "asr_unsupported", "; ".join(exp.get("unsupported") or ["unsupported checkpoint"]),
                   "docs/asr-route.md lists what the runtime reads")
     if rc != 0:
-        cv.fail(f"{exporter.name} exit {rc}" + (": a PyTorch check failed" if rc == 1 else ""), stage="convert",
+        why = {1: ": a check failed, or the export raised (the lines above say which)",
+               3: ": the export raised (the traceback above)"}.get(rc, "")
+        cv.fail(f"{exporter.name} exit {rc}" + why, stage="convert",
                 context=json.dumps(exp.get("checks", {})))
     report["export"] = {k: exp.get(k) for k in ("shapes", "front_end", "checks", "convert_s", "quantize_s",
                                                 "speech2text_metadata", "signatures")}
@@ -286,7 +291,12 @@ def run(cv, args, report, info, api, out_dir):
     report["lock"] = str(out_dir / f"{name}.lock.json")
     if gate is not None and not gate["pass"]:
         report["status"] = "smoke_failed" if args.smoke else "converted_gate_failed"
-        if gate["wer"] is not None:  # the runtime transcribed, the words are wrong: a verdict, not an op
+        if gate["wer"] is not None and gate["wer"] <= gate["bar"]:  # under the bar, but a clip came back empty
+            report["failure"] = cv.failure("gate", f"a clip gave no text (WER {gate['wer']} <= {gate['bar']} on "
+                                           f"{gate['clips']} clip(s))",
+                                           hint="read asr_gate.json: the clip whose text is empty",
+                                           **cv.failure_fields())
+        elif gate["wer"] is not None:  # the runtime transcribed, the words are wrong: a verdict, not an op
             report["failure"] = cv.failure("gate", f"WER {gate['wer']} > {gate['bar']} on {gate['clips']} clip(s)",
                                            hint="read asr_gate.json: each clip's text against its transcript",
                                            **cv.failure_fields())

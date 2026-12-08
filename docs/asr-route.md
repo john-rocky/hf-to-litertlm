@@ -50,7 +50,7 @@ transformers 5.14.1).
 | model_type | route | why |
 |---|---|---|
 | `parakeet_tdt` (transformers `ParakeetForTDT`) | converted | nvidia/parakeet-tdt-0.6b-v3 and finetunes saved with transformers |
-| `cohere_asr_v2` (Cohere Transcribe 2) | converted, as the Whisper type | CohereLabs/cohere-transcribe-2.0 and -nano; the section [Cohere Transcribe 2](#cohere-transcribe-2-cohere_asr_v2-the-whisper-type) |
+| `cohere_asr_v2` (Cohere Transcribe 2) | converted, as the Whisper type | CohereLabs/cohere-transcribe-2.0-nano (run); -2.0 has the same model_type (not run); the section [Cohere Transcribe 2](#cohere-transcribe-2-cohere_asr_v2-the-whisper-type) |
 | `cohere_asr` (Cohere Transcribe 03-2026) | refused | its FastConformer with relative-position attention and its decoder are not exported yet |
 | `parakeet_ctc` | refused | an encoder-only CTC graph (`TF_LITE_AUDIO_ENCODER`); this route exports TDT only so far |
 | `parakeet_rnnt` | refused | RNN-T without durations; the v0.19.0 Parakeet runtime decodes TDT logits |
@@ -171,10 +171,11 @@ architecture with no `processor_config.json`, so the runtime's default front end
   WER 0.0588: passes the 0.2 bar.
 
 luvette/parakeet-tdt-0.6b-v3-ca at `0f676795f29671bebba3cf4571cd8f902e54a9a1` (a Catalan finetune of the
-same architecture), on an x86-64 Ubuntu 24.04 server without a GPU (2026-12-08): the 73-clip gate WER
+same architecture), on an x86-64 Ubuntu 24.04.5 server, CPU only (2026-12-08): the 73-clip gate WER
 0.0878. Against the author's model (transformers' `ParakeetForTDT.generate` on the whole clip) on the first
-8 clips: 3 texts the same after the gate's normalization, 16 word edits of 198; the differences sit where the
-runtime's 5 s windows meet ("roast beef looming" became "Blooming before"), the windowing noted above.
+8 clips: 3 texts the same after the gate's normalization, 16 word edits of 198. Several differences sit where the runtime's 5 s windows meet ("roast beef looming" became
+"Blooming before"); a 4.8 s clip, inside one window, gained a trailing "The."; no word-to-window alignment was
+recorded.
 
 ## Cohere Transcribe 2 (`cohere_asr_v2`): the Whisper type
 
@@ -185,13 +186,16 @@ after a 6-token prompt. LiteRT-LM has no type of its own for it; its Whisper typ
 model needs, because the Speech2TextMetadata states the front end, the prompt and the stop token:
 
 - the front end: Cohere's feature extractor is NeMo's (16 kHz, pre-emphasis 0.97, 512-point FFT, 160-sample
-  hop, power spectrum, 128 Slaney mel bins, log(x + 2^-24), per-bin mean and std over the clip's frames), the
-  one the runtime computes for Parakeet. The metadata sets `n_fft` 512, `n_mels` 128, `hop_length` 160,
-  `preemphasis` 0.97, `mel_floor` 2^-24, `slaney_mel`, `power_spectrum` and `norm_type` NONE, so the Whisper
-  session's own defaults (`n_fft` 400, Whisper's normalization) never apply; `n_frames` 3000 = a 30 s window.
+  hop, power spectrum, 128 Slaney mel bins, log(x + 2^-24), per-bin mean and std over the clip's frames). The
+  metadata sets `n_fft` 512, `n_mels` 128, `hop_length` 160, `preemphasis` 0.97, `mel_floor` 2^-24,
+  `slaney_mel`, `power_spectrum` and `norm_type` NONE, so the Whisper session's own defaults (`n_fft` 400,
+  Whisper's normalization) never apply; `n_frames` 3000 = a 30 s window. The runtime then computes the features
+  as it does for Parakeet: close to the feature extractor, not the same (its primary path frames 512 samples
+  without centering where the extractor centers a 400-sample window; a centered pass is a retry; it may scale a
+  quiet clip, trim trailing noise or skip a silent chunk). The gate and the comparison with the author's model
+  below measure the result.
 - the prompt: `decode_start_token_ids` = the word-start token and
-  `<|startofcontext|><|startoftranscript|><|pnc|><|verbatim|><|en|>` (13764, 7, 4, 5, 221, 62 for both
-  models), the prompt `CohereAsrV2Processor.apply_transcription_request(audio, language="en")` writes;
+  `<|startofcontext|><|startoftranscript|><|pnc|><|verbatim|><|en|>` (13764, 7, 4, 5, 221, 62 for -nano), the prompt `CohereAsrV2Processor.apply_transcription_request(audio, language="en")` writes;
   `decode_stop_token_id` = `<|endoftext|>` (3). The language is fixed when the file is written
   (`--language` of the export; English by default). `--language auto` writes `<|unklang|>` (13764, 7, 4, 5,
   221, 21), the prompt of `apply_transcription_request(language=None)`: the model detects the language.
@@ -200,6 +204,11 @@ model needs, because the Speech2TextMetadata states the front end, the prompt an
   the current position. On LiteRT-LM main (2026-12-07) the session first tries a stateful decoder, which
   refuses this graph (its state inputs and outputs do not pair up: InvalidArgument) and falls back to the
   same stateless decoder.
+- a session language (read from the source of LiteRT-LM main, 2026-12-07; not run): when a
+  Speech2TextSessionConfig sets `language`, even `en`, main's Whisper session rebuilds the prompt from
+  Whisper's control tokens. Cohere's tokenizer has no `<|translate|>`, so the session takes Whisper's
+  language table (ids from 50258), outside the 16,384-token vocabulary. Leave the session language unset;
+  v0.19.0 and MediaPipe 1.2.0 read the prompt from the file only.
 
 MediaPipe 1.2.0's `AudioTranscriber` picks the Whisper session from the file's content:
 litert-community/whisper-tiny's `whisper_tiny_30s_i8.litertlm`, copied to `model.litertlm`, transcribed the
@@ -212,31 +221,37 @@ The `.tflite` (`asr/export_cohere_asr_v2.py`; shapes for -nano, whose decoder ha
 | `encode` | `args_0` [1, 128, 3000] f32 (the runtime's log-mel, mel-major) | `output_0` [8, 8, 375, 128] f32 (each decoder layer's cross-attention keys and values, computed once per window), `output_1` [1, 1, 1, 375] f32 (0 on the clip's encoder frames, -1e9 on the padding) |
 | `decode` | `args_0`, `args_1` = the encode outputs, `args_2` [1, 192] i32 tokens, `args_3` [1, 1, 192, 192] f32 causal mask | `output_0` [1, 192, 16384] f32 logits |
 
-The runtime writes exact zeros after the clip's frames, so the encoder counts the frames itself (a frame with
-any non-zero mel value) and masks the padding where transformers masks it with the feature extractor's
-attention mask: around each subsampling convolution, in the self-attention keys, before the depthwise
-convolution and in the decoder's cross-attention. 192 token slots hold the prompt and the transcript of a full
-window (transformers wrote 126 tokens for the longest LibriSpeech dummy clip, 29.4 s). transformers 5.14.1 has
-no `cohere_asr_v2`, so the export reads `model.safetensors` into plain PyTorch modules under the checkpoint's own
-tensor names; `--parity <npz>` checks them against an encoder output and decoder logits written with
-transformers main.
+The runtime writes exact zeros after the clip's frames, so the encoder takes the clip's length as 1 + the
+index of the last frame with any non-zero mel value and masks what follows where transformers masks it with the
+feature extractor's attention mask: after each subsampling convolution, in the self-attention keys, before the
+depthwise convolution and in the decoder's cross-attention. The stateless decoder writes at most 186 tokens after
+the 6-token prompt into the 192 slots (it stops one slot before the end); transformers wrote 119 transcript
+tokens and `<|endoftext|>` for the longest LibriSpeech dummy clip (29.4 s). transformers 5.14.1 has no
+`cohere_asr_v2`, so the export reads the checkpoint's safetensors into plain PyTorch modules under the
+checkpoint's own tensor names; `--parity <npz>` checks them against an encoder output and decoder logits written
+with transformers main.
 
-### Measured (2026-12-08, x86-64 Ubuntu 24.04 server, no GPU)
+### Measured (2026-12-08, x86-64 Ubuntu 24.04.5 server, CPU only)
 
 CohereLabs/cohere-transcribe-2.0-nano at `5c711e69110b7a9759876fe2e1ad4d831ab7bdc8`:
 
-- against transformers main (`4d3c8dcf`, float32, the first LibriSpeech clip): the export's PyTorch modules
-  give the encoder output within 3.8e-7 and the decoder logits within 1.8e-5 of transformers', the same argmax
-  at every position; the PyTorch modules, the float32 `.tflite` and the int8 `.tflite` each decode the 25
-  tokens `generate` writes for that clip.
-- export 80 s; int8 `.tflite` 450,825,104 B (float32: 1.65 GiB); the bundle 451,267,472 B, sha256
-  `9b7a968c1f7f0b1ca57da73f179fb547ff940896c98cf912e24a807655e5d910`.
-- the 73-clip gate (MediaPipe 1.2.0, CPU): WER 0.0278. Its transcribe calls took 110 s for 481 s of audio.
+- against transformers main (`4d3c8dcf`, float32, the first LibriSpeech clip, starting from the features its
+  feature extractor wrote): the largest difference of the export's PyTorch modules from transformers' is 3.4e-7 in
+  the encoder output (the clip's frames) and 1.81e-5 in the decoder logits (teacher forced over the 32 tokens
+  `generate` wrote), with the same argmax at every position; the PyTorch modules and the float32 `.tflite` decode
+  the same 25 tokens on that clip from features computed by the export.
+- export 76 s; int8 `.tflite` 450,837,312 B; the bundle 451,279,680 B, sha256
+  `728798b83f9c634cc300f91ba3c105fdf6a3f83e0f0194d4ddfcd7bee1d6d299`. `scripts/verify_lock.py` on its lock
+  rebuilt the same bytes (MATCH, 84 s; the rebuild runs with `--no-gate`). Peak resident set 13.06 GB, 3:20 for the
+  whole run.
+- the 73-clip gate (MediaPipe 1.2.0, CPU): WER 0.0278.
 - against the author's model (transformers main, `apply_transcription_request(language="en")`, greedy) on
   the first 8 clips: 7 texts the same after the gate's normalization; the 29.4 s clip differs in 3 words of 66
   ("UpGuards and Adam" / "up guards and atom").
-- the same export with `--language auto`: the 73-clip gate WER 0.0287; against the author's model with
-  `language=None` on the first 8 clips, 7 texts the same, 5 word edits of 198.
+- longer audio: 3 files of 64.0, 70.1 and 59.6 s made of consecutive dummy clips (0.3 s gaps), one transcribe call
+  each, so the runtime splits each into 2 or 3 windows: 4/151, 4/152 and 1/145 word edits (WER 0.0201).
+- the same export with `--language auto` (before the review changes of the exporter): the 73-clip gate WER 0.0287;
+  against the author's model with `language=None` on the first 8 clips, 7 texts the same, 5 word edits of 198.
 
 ## Not done yet
 

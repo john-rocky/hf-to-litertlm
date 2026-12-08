@@ -25,20 +25,25 @@ encoder output, args_1 [1, 128] i32 tokens, args_2 [1, 1, 128, 128] f32 causal m
 
 M = 128 mel bins, F = round(input_sec * 100), T = the encoder frames after 8x subsampling, L x H x Dh = the decoder's
 layers x heads x head width, N = --decode-tokens (the decoder prompt included), V = the vocabulary. The encoder
-counts the audio's frames itself (a frame with any non-zero mel value is audio; the runtime writes exact zeros after
-it), so the padding of a short window is masked as transformers masks it with the feature extractor's attention mask:
-before and after each subsampling convolution, in the self-attention keys, before the depthwise convolution and in
-the decoder's cross-attention.
+takes the clip's length as 1 + the index of the last frame with any non-zero mel value (the runtime writes exact
+zeros after the clip), and masks what follows as transformers masks it with the feature extractor's attention mask:
+after each subsampling convolution, in the self-attention keys, before the depthwise convolution and in the
+decoder's cross-attention (the padded mel frames are zero already, as the feature extractor's mask makes them).
 
-The front end of Cohere Transcribe 2 is NeMo's (CohereAsrFeatureExtractor: 16 kHz, pre-emphasis 0.97, 512-point FFT
-over a 400-sample Hann window, 160-sample hop, power spectrum, 128 Slaney mel bins, log(x + 2^-24), per-bin mean / std
-over the valid frames), the one the runtime computes for Parakeet; the metadata states each field, so the Whisper
-session's own defaults (n_fft 400, Whisper normalization) do not apply.
+The feature extractor of Cohere Transcribe 2 is NeMo's (CohereAsrFeatureExtractor: 16 kHz, pre-emphasis 0.97,
+512-point FFT over a centered 400-sample Hann window, 160-sample hop, power spectrum, 128 Slaney mel bins,
+log(x + 2^-24), per-bin mean / std over the valid frames). The metadata states these fields, so the Whisper session's
+own defaults (n_fft 400, Whisper normalization) do not apply, and the runtime computes them as it does for Parakeet.
+That is close to the feature extractor, not the same: its primary path frames 512 samples without centering (a
+centered 400-sample pass is a retry), and it may scale a quiet clip, trim trailing noise or skip a silent chunk. The
+route's gate and the comparison with the author's model measure the transcripts; the export's own checks start from
+features computed here.
 
 Writes <work_dir>/asr_model_fp32.tflite, asr_model_<recipe>.tflite (int8 = dynamic_wi8_afp32 via litert_torch's
 quantize_model, as the Parakeet export), speech2text_metadata.json and export.json (shapes, checks, timings).
-Exit 0 = written and every check passed, 1 = a check failed, 2 = the checkpoint is not one this export reads
-(export.json's "unsupported"), 3 = failed.
+Exit 0 = written and the float32 checks passed (the int8 file's tokens are recorded; the route's gate judges the
+int8 file), 1 = a check failed, 2 = the checkpoint is not one this export reads (export.json's "unsupported"), 3 =
+the export raised.
 """
 import argparse
 import json
@@ -73,21 +78,39 @@ def rope_tables(n, dim, theta):
     return emb.cos().float(), emb.sin().float()
 
 
+def clip_frames(x):
+    """[1, F, M] mel -> [1]: the clip's frames = 1 + the index of the last frame with any non-zero mel value (the
+    runtime writes exact zeros after the clip; an all-zero frame inside the clip does not shorten it)."""
+    nonzero = (x.abs().amax(dim=-1) > 0).float()  # [1, F]
+    pos = torch.arange(1, x.shape[1] + 1, dtype=torch.float32)[None, :]
+    return (nonzero * pos).amax(dim=-1)
+
+
 def rotate_half(x):
     h = x.shape[-1] // 2
     return torch.cat([-x[..., h:], x[..., :h]], dim=-1)
 
 
 class Weights:
-    """model.safetensors as float32 tensors under the checkpoint's own names."""
+    """The checkpoint's safetensors (model.safetensors, or the shards model.safetensors.index.json lists) as float32
+    tensors under the checkpoint's own names."""
 
-    def __init__(self, path):
+    def __init__(self, snapshot):
         from safetensors import safe_open
-        self.f = safe_open(path, "pt")
-        self.keys = set(self.f.keys())
+        index = os.path.join(snapshot, "model.safetensors.index.json")
+        if os.path.exists(index):
+            files = sorted(set(json.load(open(index))["weight_map"].values()))
+        else:
+            files = ["model.safetensors"]
+        self.where = {}
+        for f in files:
+            h = safe_open(os.path.join(snapshot, f), "pt")
+            for k in h.keys():
+                self.where[k] = h
+        self.keys = set(self.where)
 
     def __call__(self, name):
-        return self.f.get_tensor(name).float()
+        return self.where[name].get_tensor(name).float()
 
     def p(self, name):
         return nn.Parameter(self(name), requires_grad=False)
@@ -100,9 +123,9 @@ class Encoder(nn.Module):
         super().__init__()
         self.n_layers = ec["num_hidden_layers"]
         self.heads = ec["num_attention_heads"]
-        self.hd = ec["hidden_size"] // self.heads
+        self.hd = ec.get("head_dim") or ec["hidden_size"] // self.heads
         self.eps = ec["rms_norm_eps"]
-        self.ff_scale = ec["feed_forward_residual_scale"]
+        self.ff_scale = 0.5  # transformers' CohereAsrV2EncoderBlock: a fixed 0.5 at both feed-forward residuals
         self.k = ec["subsampling_conv_kernel_size"]
         self.stride = ec["subsampling_conv_stride"]
         n_sub = int(math.log2(ec["subsampling_factor"]))
@@ -165,8 +188,7 @@ class Encoder(nn.Module):
     def hidden(self, mel):
         """The encoder's last_hidden_state [1, T, D] and the key mask [1, 1, 1, T]."""
         x = mel.transpose(1, 2)  # [1, F, M]
-        # the audio's frames: any non-zero mel value (the runtime writes exact zeros after them)
-        length = (x.abs().amax(dim=-1) > 0).float().sum(dim=-1)  # [1]
+        length = clip_frames(x)  # [1]
         h = x.unsqueeze(1)  # [1, 1, F, M]
         cur = length
         pad = (self.k - 1) // 2
@@ -299,7 +321,10 @@ def check_config(cfg, fe, keys):
     """Reasons this export would read the checkpoint wrong (empty = supported)."""
     why = []
     ec, dc = cfg.get("encoder_config") or {}, cfg.get("decoder_config") or {}
-    want_e = {"qk_norm": True, "hidden_act": "silu", "subsampling_act": "silu", "attention_bias": False,
+    if ec.get("subsampler_hidden_act", "silu") != "silu":  # the transformers config's field (default silu)
+        why.append(f"encoder_config.subsampler_hidden_act = {ec.get('subsampler_hidden_act')!r}, this export reads "
+                   "'silu'")
+    want_e = {"qk_norm": True, "hidden_act": "silu", "attention_bias": False,
               "attention_output_bias": True, "mlp_bias": True, "convolution_bias": True,
               "subsampling_factor": 8, "subsampling_conv_kernel_size": 3, "subsampling_conv_stride": 2}
     for k, v in want_e.items():
@@ -459,7 +484,7 @@ def main():
     cfg = json.load(open(os.path.join(a.snapshot, "config.json")))
     pc = processor_config(a.snapshot)
     fe = (pc or {}).get("feature_extractor")
-    w = Weights(os.path.join(a.snapshot, "model.safetensors"))
+    w = Weights(a.snapshot)
     why = check_config(cfg, fe, w.keys)
     try:
         names, prompt = prompt_ids(a.snapshot, pc, a.language)
@@ -592,4 +617,9 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except Exception:  # noqa: BLE001 — exit 3 = the export raised (1 is a failed check, 2 unsupported)
+        import traceback
+        traceback.print_exc()
+        sys.exit(3)
