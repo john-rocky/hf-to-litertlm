@@ -4,8 +4,10 @@
 
 Taken with --task asr, or without it when config.json's model_type is a standalone speech recognition type. Today
 it converts transformers' ParakeetForTDT checkpoints (model_type parakeet_tdt: nvidia/parakeet-tdt-0.6b-v3 and its
-finetunes saved by transformers) and Cohere Transcribe 2 (model_type cohere_asr_v2: CohereLabs/cohere-transcribe-2.0
-and -nano); every other speech recognition type is refused with its reason. Design, the field by field match with
+finetunes saved by transformers), NeMo .nemo-only repos of the same FastConformer + TDT family (asr/nemo_to_hf.py
+writes the transformers layout first: nvidia/parakeet-tdt-0.6b-v2) and Cohere Transcribe 2 (model_type
+cohere_asr_v2: CohereLabs/cohere-transcribe-2.0 and -nano); every other speech recognition type is refused with its
+reason. Design, the field by field match with
 litert-torch PR #1426 and the measurements: docs/asr-route.md.
 
   1. entry gate   config.json and the repo's files (convert.py's gated check has already run)
@@ -34,6 +36,7 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 ASR_ENV = REPO_ROOT / "asr"
+NEMO_TO_HF = ASR_ENV / "nemo_to_hf.py"  # a .nemo-only repo -> the ParakeetForTDT layout the Parakeet export reads
 EXPORTERS = {"parakeet_tdt": ASR_ENV / "export_parakeet_tdt.py",
              "cohere_asr_v2": ASR_ENV / "export_cohere_asr_v2.py"}
 # Each exporter's window: the export arguments the lock records. Parakeet = litert-community/parakeet-tdt-0.6b-v3's
@@ -68,8 +71,15 @@ CLIPS = {"repo": "hf-internal-testing/librispeech_asr_dummy", "revision": "5be91
          "file": "clean/validation-00000-of-00001.parquet"}
 
 
-def wants_asr(args, cfg):
-    return args.task == "asr" or (args.task is None and (cfg or {}).get("model_type") in STANDALONE_ASR)
+def nemo_file(files):
+    """The one top-level .nemo file of a repo that has no config.json (NeMo's own format), else None."""
+    nemo = sorted(f for f in files if "/" not in f and f.endswith(".nemo"))
+    return nemo[0] if len(nemo) == 1 and "config.json" not in files else None
+
+
+def wants_asr(args, cfg, files=()):
+    return args.task == "asr" or (args.task is None and ((cfg or {}).get("model_type") in STANDALONE_ASR
+                                                         or nemo_file(files) is not None))
 
 
 def clip_file():
@@ -100,19 +110,26 @@ def run(cv, args, report, info, api, out_dir):
     name = args.model.split("/")[-1]
     files = {s.rfilename for s in (info.siblings or [])}
     report["stage"] = "gate"
-    cfg_text = cv.hub_text(args.model, "config.json", sha)
-    if not cfg_text:
-        cv.refuse(report, "asr_no_config", "no config.json: this route reads transformers checkpoints",
-                  "point at a repo saved with transformers (a .nemo-only repo is NeMo's format)")
-    cfg = json.loads(cfg_text)
-    mt = cfg.get("model_type")
-    report["decisions"]["model_type"] = mt
-    if cfg.get("auto_map") and not cv.native_model_type(mt):
-        cv.refuse(report, "remote_code", f"config.json declares auto_map and model_type {mt!r} is not in "
-                  "transformers", "not converted: remote-code architectures are out of scope")
-    if cfg.get("quantization_config"):
-        cv.refuse(report, "pre_quantized", "weights are already quantized",
-                  "convert from the full-precision source repo instead")
+    nemo = nemo_file(files)
+    if nemo:
+        # NeMo's own format: asr/nemo_to_hf.py writes the ParakeetForTDT layout from the archive (TDT checkpoints;
+        # it refuses the rest with its reason after the download)
+        mt = "parakeet_tdt"
+        report["decisions"].update(model_type=mt, source_format="nemo", nemo_file=nemo)
+    else:
+        cfg_text = cv.hub_text(args.model, "config.json", sha)
+        if not cfg_text:
+            cv.refuse(report, "asr_no_config", "no config.json and no single .nemo file",
+                      "point at a repo saved with transformers, or a NeMo repo with one top-level .nemo file")
+        cfg = json.loads(cfg_text)
+        mt = cfg.get("model_type")
+        report["decisions"]["model_type"] = mt
+        if cfg.get("auto_map") and not cv.native_model_type(mt):
+            cv.refuse(report, "remote_code", f"config.json declares auto_map and model_type {mt!r} is not in "
+                      "transformers", "not converted: remote-code architectures are out of scope")
+        if cfg.get("quantization_config"):
+            cv.refuse(report, "pre_quantized", "weights are already quantized",
+                      "convert from the full-precision source repo instead")
     if mt not in EXPORTERS:
         why = STANDALONE_ASR.get(mt) or f"model_type {mt!r} is not a standalone speech recognition type this " \
                                         "route knows"
@@ -124,16 +141,19 @@ def run(cv, args, report, info, api, out_dir):
         cv.refuse(report, "asr_recipe", f"--recipe {args.recipe}: the ASR route writes int8 weights only "
                   "(dynamic_wi8_afp32, the form of litert-community/parakeet-tdt-0.6b-v3's i8 file)",
                   "drop --recipe / --int4")
-    # convert.py's own pick, narrowed to what this route reads (so a prefetch by pick_source_files covers it)
-    picked = cv.pick_source_files(files)
-    weights = [f for f in picked if f.endswith(".safetensors")]
-    if not weights:
-        cv.refuse(report, "no_weights", "no top-level safetensors file",
-                  "point at a repo with transformers weights (a .nemo-only repo is NeMo's format)")
-    if "tokenizer.json" not in files:
-        cv.refuse(report, "asr_no_tokenizer", "no tokenizer.json (the bundle carries the repo's own file)",
-                  "point at a repo that ships tokenizer.json")
-    names = sorted(set(weights) | {f for f in picked if f in SOURCE_FILES})
+    if nemo:
+        names = [nemo]
+    else:
+        # convert.py's own pick, narrowed to what this route reads (so a prefetch by pick_source_files covers it)
+        picked = cv.pick_source_files(files)
+        weights = [f for f in picked if f.endswith(".safetensors")]
+        if not weights:
+            cv.refuse(report, "no_weights", "no top-level safetensors file",
+                      "point at a repo with transformers weights, or a NeMo repo with one top-level .nemo file")
+        if "tokenizer.json" not in files:
+            cv.refuse(report, "asr_no_tokenizer", "no tokenizer.json (the bundle carries the repo's own file)",
+                      "point at a repo that ships tokenizer.json")
+        names = sorted(set(weights) | {f for f in picked if f in SOURCE_FILES})
     report["decisions"]["source_files"] = names
     report["decisions"]["params"] = getattr(getattr(info, "safetensors", None), "total", None)
     report["decisions"]["window"] = dict(WINDOWS[mt])
@@ -166,8 +186,23 @@ def run(cv, args, report, info, api, out_dir):
 
     report["stage"] = "convert"
     work = out_dir / "asr_work"
+    export_snap, tokenizer = snap, snap / "tokenizer.json"
+    if nemo:
+        hf_dir = work / "hf"
+        shutil.rmtree(hf_dir, ignore_errors=True)
+        rc = subprocess.call([sys.executable, str(NEMO_TO_HF), str(snap / nemo), str(hf_dir)])
+        rec = json.loads((hf_dir / "nemo.json").read_text()) if (hf_dir / "nemo.json").exists() else {}
+        if rc == 2:
+            cv.refuse(report, "asr_unsupported", "; ".join(rec.get("unsupported") or ["unsupported .nemo"]),
+                      "the .nemo path reads FastConformer + TDT checkpoints (docs/asr-route.md)")
+        if rc != 0:
+            cv.fail(f"{NEMO_TO_HF.name} exit {rc}: the .nemo did not convert (the lines above say why)",
+                    stage="convert")
+        report["nemo"] = {k: rec.get(k) for k in ("target", "nemo_sha256", "config", "feature_extractor",
+                                                  "skipped_count")}
+        export_snap, tokenizer = hf_dir, hf_dir / "tokenizer.model"
     exporter = EXPORTERS[mt]
-    export_args = [str(snap), str(work)]
+    export_args = [str(export_snap), str(work)]
     for k, v in WINDOWS[mt].items():
         export_args += ["--" + k.replace("_", "-"), str(v)]
     export_args += ["--recipe", "int8"]
@@ -217,7 +252,7 @@ def run(cv, args, report, info, api, out_dir):
     bundle = out_dir / f"{name}_int8.litertlm"
     header = {"uuid": str(uuid.uuid5(uuid.NAMESPACE_URL, f"{args.model}@{sha}#asr-int8#{toolchain['id']}")),
               "creation_timestamp": report["decisions"]["commit_date"]}
-    pack_cmd = side_env([ASR_ENV / "pack_speech2text.py", work / "asr_model_int8.tflite", snap / "tokenizer.json",
+    pack_cmd = side_env([ASR_ENV / "pack_speech2text.py", work / "asr_model_int8.tflite", tokenizer,
                          work / "speech2text_metadata.json", bundle, "--uuid", header["uuid"],
                          "--timestamp", header["creation_timestamp"]])
     cv.write_report(report)
@@ -287,6 +322,10 @@ def run(cv, args, report, info, api, out_dir):
         "built_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         "host": cv.host_info(),
     }
+    if nemo:  # the step before the export: the .nemo archive -> the ParakeetForTDT layout
+        lock["recipe"]["nemo_step"] = {"script": str(NEMO_TO_HF.relative_to(REPO_ROOT)),
+                                       "script_sha256": cv.sha256_file(NEMO_TO_HF),
+                                       "nemo_sha256": (report.get("nemo") or {}).get("nemo_sha256")}
     cv.write_lock(out_dir / f"{name}.lock.json", lock)
     report["lock"] = str(out_dir / f"{name}.lock.json")
     if gate is not None and not gate["pass"]:

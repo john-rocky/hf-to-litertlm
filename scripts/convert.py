@@ -1740,7 +1740,7 @@ def main():
             cfg_peek = json.loads(hub_text(args.model, "config.json", sha) or "{}")
         except json.JSONDecodeError:
             cfg_peek = {}
-    if asr_route.wants_asr(args, cfg_peek):
+    if asr_route.wants_asr(args, cfg_peek, {s.rfilename for s in (info.siblings or [])}):
         sys.exit(asr_route.run(sys.modules[__name__], args, report, info, api, out_dir))
 
     report["stage"] = "gate"

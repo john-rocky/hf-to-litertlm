@@ -15,6 +15,7 @@ Cohere Transcribe 2 (model_type `cohere_asr_v2`) takes the same route into LiteR
 uv run python scripts/convert.py nvidia/parakeet-tdt-0.6b-v3 --smoke   # model_type parakeet_tdt takes the route by itself
 uv run python scripts/convert.py <org>/<parakeet-tdt finetune> --task asr
 uv run python scripts/convert.py CohereLabs/cohere-transcribe-2.0-nano  # model_type cohere_asr_v2, the Whisper type
+uv run python scripts/convert.py nvidia/parakeet-tdt-0.6b-v2         # a .nemo-only repo (NeMo's format)
 # -> out/<name>/<name>_int8.litertlm, <name>.lock.json, convert_report.json, asr_gate.json
 ```
 
@@ -57,7 +58,7 @@ transformers 5.14.1).
 | `whisper`, `moonshine` | refused | their encoder-decoder graphs are not exported by this route; litert-torch's own `Whisper` and `Moonshine` wrappers (transformers models, no NeMo) get their Speech2TextMetadata in PR #1426 |
 | `nemotron_asr_streaming`, `nemotron3_5_asr` | refused | a cache-aware streaming RNN-T: Speech2TextModelType has no entry for it; `nemotron_asr_stream_work/` converts it to plain `.tflite` graphs for a host loop |
 | any other, with `--task asr` | refused | not a standalone speech recognition type |
-| a `.nemo`-only repo (nvidia/parakeet-tdt-0.6b-v2) | refused | no transformers `config.json` / safetensors |
+| a `.nemo`-only repo (nvidia/parakeet-tdt-0.6b-v2) | converted, as `parakeet_tdt` | `asr/nemo_to_hf.py` writes the transformers layout from the archive; the section [NeMo `.nemo` repos](#nemo-nemo-repos) |
 
 The export also refuses a `parakeet_tdt` checkpoint the v0.19.0 runtime would read wrong: an encoder
 width other than 1024 (`tdt_decoder.cc` reads the encoder frames as numel / 1024), durations other than
@@ -176,6 +177,32 @@ same architecture), on an x86-64 Ubuntu 24.04.5 server, CPU only (2026-12-08): t
 8 clips: 3 texts the same after the gate's normalization, 16 word edits of 198. Several differences sit where the runtime's 5 s windows meet ("roast beef looming" became
 "Blooming before"); a 4.8 s clip, inside one window, gained a trailing "The."; no word-to-window alignment was
 recorded.
+
+## NeMo `.nemo` repos
+
+A repo with no `config.json` and one top-level `.nemo` file takes the speech recognition route by itself.
+`asr/nemo_to_hf.py` opens the archive (`model_config.yaml`, `model_weights.ckpt` and the SentencePiece model),
+writes the transformers `ParakeetForTDT` layout from it and hands that to `asr/export_parakeet_tdt.py`; the
+bundle carries the archive's SentencePiece model as its tokenizer. The config fields and the tensor names follow
+transformers' own converter (`models/parakeet/convert_nemo_to_hf.py` on its main branch, 2026-12-07, the TDT
+part), here on transformers 5.14.1, with one addition: the encoder's feed-forward width comes from the NeMo config
+(`d_model × ff_expansion_factor`) instead of transformers' default of 4096.
+
+It converts FastConformer + TDT checkpoints whose encoder transformers' `ParakeetEncoder` computes (relative-
+position attention with per-layer biases, depthwise-striding subsampling, batch norm, full attention context, no
+causal or reduced convolutions) and whose front end is the per-feature log power mel; a hybrid TDT-CTC checkpoint
+converts its TDT branch. Anything else is refused with its reason. The Parakeet runtime's own limits still apply
+(an encoder width of 1024, durations 0..4), so a 512-wide encoder such as nvidia/parakeet-tdt_ctc-110m converts
+and is then refused by the export.
+
+Measured (2026-12-08, the same server): nvidia/parakeet-tdt-0.6b-v2 at `c00e38779b028d48624b08ab3d9909952db43901`
+(`parakeet-tdt-0.6b-v2.nemo`, sha256 `d99e39955c9d3d0350d8fb7c75e40c64a2b2eaeb003883d7c941fd2e8747b28c`): the archive
+converted to vocabulary 1,025 (blank 1024), a 24 × 1024 encoder and durations 0..4, every TDT weight mapped (2
+featurizer tensors skipped). The bundle (604,336,912 B, sha256
+`32f3c60dd81ccf1f47b7842e3567a5932d0ab42fe6952fed4a9ac19f8f06a765`) passed the 73-clip gate at WER 0.0313. NeMo
+3.0.0's own `transcribe` of the same 73 clips (the whole clip at once, greedy, CPU) gives WER 0.0287; the bundle's
+text is the same as NeMo's on 57 of the 73 clips after the gate's normalization, 20 word edits of 1,147. Peak
+resident set 15.78 GB, 3:46 for the whole run.
 
 ## Cohere Transcribe 2 (`cohere_asr_v2`): the Whisper type
 
