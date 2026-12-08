@@ -1350,6 +1350,28 @@ def install_static_longrope(report, cfg, cache_length):
     export_lib.load_model = load_static_longrope
 
 
+def install_moe_sequential(report, cfg):
+    """A mixture-of-experts model other than Gemma: litert-torch 0.9.4's default experts implementation, litert_moe,
+    is a custom op whose reference computes GELU-tanh (layers/moe.py _moe_experts_reference, the Gemma 4 FFN) and reads
+    config.top_k_experts (Gemma 4's name), so a SiLU MoE stops at the trace (GraniteMoeConfig has no top_k_experts,
+    measured 2026-12-08 on ibm-granite/granite-3.0-1b-a400m-instruct) and would compute the wrong activation even when
+    the name exists. litert_moe_sequential runs each expert with the module's own act_fn (or
+    ACT2FN[config.hidden_activation]) on pre-split weights. The export reads the choice from its config in
+    export_lib.load_model, so it is set on the config that call receives."""
+    moe = any(cfg.get(k) for k in ("num_experts_per_tok", "num_local_experts", "num_experts"))
+    if not moe or str(cfg.get("model_type", "")).startswith("gemma"):
+        return
+    from litert_torch.generative.export_hf.core import export_lib
+    load = export_lib.load_model
+
+    def load_sequential_moe(model_path, export_config, *a, **k):
+        export_config.moe_exports_implementation = "litert_moe_sequential"
+        return load(model_path, export_config, *a, **k)
+    export_lib.load_model = load_sequential_moe
+    report["decisions"]["moe_experts"] = "litert_moe_sequential"
+    print("moe: litert_moe_sequential (each expert with the model's own activation; litert_moe is Gemma's GELU op)")
+
+
 def install_int4_scale_floor(report):
     """int4 only: floor every blockwise 4-bit symmetric scale at 2^-14 before the weights are
     quantized with it. ai-edge-quantizer can return a zero or subnormal fp16 block scale for a
@@ -2111,8 +2133,9 @@ def main():
         pin_system_metadata(system_metadata["uuid"], system_metadata["creation_timestamp"])
         builder_compat(report)
         StageTracker(report).install()
-        install_static_longrope(report, base_cfg if is_adapter else cfg,
-                                export_kwargs.get("cache_length", EXPORT_DEFAULTS["cache_length"]))
+        src_cfg = base_cfg if is_adapter else cfg
+        install_static_longrope(report, src_cfg, export_kwargs.get("cache_length", EXPORT_DEFAULTS["cache_length"]))
+        install_moe_sequential(report, src_cfg)
         if args.int4:
             install_int4_scale_floor(report)
         report["stage"] = "load"
