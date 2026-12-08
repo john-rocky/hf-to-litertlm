@@ -1350,6 +1350,47 @@ def install_static_longrope(report, cfg, cache_length):
     export_lib.load_model = load_static_longrope
 
 
+def uniform_sliding_window(cfg):
+    """The window of a model whose every layer attends through one sliding window (sliding_window set and no
+    layer_types naming sliding layers: Phi-3, Phi-4-mini), else None."""
+    window = cfg.get("sliding_window")
+    if not window or any("sliding" in str(t) for t in cfg.get("layer_types") or []):
+        return None
+    return int(window)
+
+
+def install_uniform_sliding(report, cfg, export_kwargs):
+    """A model whose every layer slides (Phi-3, Phi-4-mini) builds its mask with transformers'
+    create_sliding_window_causal_mask, which litert-torch 0.9.4's export does not supply, so its attention gets no mask
+    ("Mask should not be None!", measured 2026-12-08 on microsoft/Phi-3-mini-4k-instruct and
+    microsoft/Phi-4-mini-reasoning). transformers' sliding window keeps the keys with kv_idx > q_idx - window
+    (masking_utils sliding_window_overlay), so over a context no longer than the window it is the causal mask: the
+    loaded model runs with sliding_window None, and a window shorter than the export's context shortens the context
+    to the window (Phi-3-mini-4k: 2047), so every position the bundle reaches gets the model's own mask."""
+    window = uniform_sliding_window(cfg)
+    if window is None:
+        return
+    cache = export_kwargs.get("cache_length", EXPORT_DEFAULTS["cache_length"])
+    if window < cache:
+        export_kwargs["cache_length"] = window
+        prefill = export_kwargs.get("prefill_lengths", EXPORT_DEFAULTS["prefill_lengths"])
+        export_kwargs["prefill_lengths"] = [p for p in prefill if p <= window] or [min(prefill + [window])]
+    from litert_torch.generative.export_hf.core import export_lib
+    load = export_lib.load_model
+
+    def load_without_sliding(*a, **k):
+        artifacts = load(*a, **k)
+        for c in {id(x): x for x in (artifacts.model.config, getattr(artifacts, "model_config", None),
+                                     getattr(artifacts, "text_model_config", None)) if x is not None}.values():
+            if getattr(c, "sliding_window", None) is not None:
+                c.sliding_window = None
+        return artifacts
+    export_lib.load_model = load_without_sliding
+    report["decisions"]["uniform_sliding_window"] = {"window": window, "cache_length": export_kwargs["cache_length"]}
+    print(f"sliding window {window} on every layer: context {export_kwargs['cache_length']} <= window, so the "
+          "causal mask is the model's own (sliding_window None on the loaded model)")
+
+
 def install_moe_sequential(report, cfg):
     """A mixture-of-experts model other than Gemma: litert-torch 0.9.4's default experts implementation, litert_moe,
     is a custom op whose reference computes GELU-tanh (layers/moe.py _moe_experts_reference, the Gemma 4 FFN) and reads
@@ -2124,6 +2165,8 @@ def main():
         # granite-350m showed it bites at small scale.
         ensure_no_spurious_start_token(bundle, export_src, report)
     else:
+        src_cfg = base_cfg if is_adapter else cfg
+        install_uniform_sliding(report, src_cfg, export_kwargs)  # before the options print and the lock record
         print(f"exporting {export_src} -> {out_dir}  (stock, opts={export_kwargs})")
         system_metadata = {
             "uuid": str(uuid.uuid5(uuid.NAMESPACE_URL,
@@ -2133,7 +2176,6 @@ def main():
         pin_system_metadata(system_metadata["uuid"], system_metadata["creation_timestamp"])
         builder_compat(report)
         StageTracker(report).install()
-        src_cfg = base_cfg if is_adapter else cfg
         install_static_longrope(report, src_cfg, export_kwargs.get("cache_length", EXPORT_DEFAULTS["cache_length"]))
         install_moe_sequential(report, src_cfg)
         if args.int4:
