@@ -27,6 +27,7 @@ PAYLOAD = [
     "scripts/convert.py", "scripts/verify_lock.py", "scripts/check_bundle.py",
     "scripts/verify_quality.py", "scripts/litert_lm_cli_verifier.py",
     "scripts/chat_template_dual.py", "scripts/failure_line.py", "scripts/failure_hints.json",
+    "scripts/tts_route.py",  # convert.py imports it
     "scripts/section_identity.py", "tools/chat_template_prefix/desk_render.py",
     "scripts/remote_code.py",  # convert.py imports it (the remote-code family recipes need a clone)
     "recipes/qwen3_int4_block32_octav.json", "recipes/curated_index.json",
