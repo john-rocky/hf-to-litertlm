@@ -6485,6 +6485,7 @@ uv run python scripts/convert.py CohereLabs/cohere-transcribe-2.0-nano --revisio
 
 model_type `cohere_asr_v2` takes the speech recognition route by itself ([`docs/asr-route.md`](docs/asr-route.md), section "Cohere Transcribe 2"). `asr/export_cohere_asr_v2.py` writes the Conformer encoder and the Transformer decoder as plain PyTorch modules over `model.safetensors` (transformers 5.14.1 has no `cohere_asr_v2`) into the `encode` / `decode` signatures that LiteRT-LM's Whisper session runs with its stateless decoder; the Speech2TextMetadata states the NeMo front end (512-point FFT, 128 Slaney mel bins, per-bin normalization), the English prompt `13764, 7, 4, 5, 221, 62` and the stop token 3. The int8 weights are `dynamic_wi8_afp32`, as for Parakeet.
 
+- Published as [litert-community/cohere-transcribe-2.0-nano](https://huggingface.co/litert-community/cohere-transcribe-2.0-nano) (the same bytes).
 - The file: 451,279,680 B, sha256 `728798b83f9c634cc300f91ba3c105fdf6a3f83e0f0194d4ddfcd7bee1d6d299` (x86-64 Ubuntu 24.04.5, `PYTHONHASHSEED=0`); sections Speech2TextMetadata, the repo's `tokenizer.json`, the `.tflite` (450,837,312 B). `scripts/verify_lock.py` on its lock rebuilt the same bytes.
 - The checks: the export's modules against transformers main (`4d3c8dcf`) on the first LibriSpeech clip: largest differences 3.4e-7 in the encoder output and 1.81e-5 in the decoder logits, the same argmax at every position. The 73-clip gate through MediaPipe 1.2.0 on the CPU: WER 0.0278; 60–70 s files (2–3 windows each): WER 0.0201.
 
