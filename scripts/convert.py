@@ -304,6 +304,68 @@ def normalize_static_alpha_rope(report, model_id, cfg, out_dir, revision=None):
     return norm
 
 
+def extract_qwen3vl_text(report, model_id, cfg, out_dir, revision=None):
+    """qwen3_vl (Qwen3-VL and its finetunes) has no AutoModelForCausalLM class, so the
+    stock export cannot load it. Its text decoder is a Qwen3 decoder whose rotary
+    embedding is interleaved M-RoPE (mrope_section over t/h/w); with text only, the three
+    position rows are equal, so every frequency rotates by the same position and M-RoPE
+    is plain RoPE. DeepStack only adds visual features at image positions. Writes the
+    decoder as a Qwen3ForCausalLM folder: text_config as a qwen3 config, the tensors
+    under model.language_model.* renamed to model.*, lm_head as is, the vision tower
+    left out, every other file linked from the pinned snapshot. Measured 2026-12-08 on
+    Qwen/Qwen3-VL-2B-Instruct: logits on two chat prompts equal to Qwen3VLForConditional-
+    Generation's (max |d| 0.0, float32) and the same greedy text. Text in, text out:
+    the bundle carries no vision encoder."""
+    from huggingface_hub import snapshot_download
+    from safetensors import safe_open
+    from safetensors.torch import save_file
+    snap = Path(snapshot_download(model_id, revision=revision,
+                                  ignore_patterns=["*.png", "*.jpg", "*.gif", "*.mp4"]))
+    dst = out_dir / "qwen3vl_text_src"
+    dst.mkdir(parents=True, exist_ok=True)
+    tc = dict(cfg["text_config"])
+    rope = tc.pop("rope_scaling", None) or tc.pop("rope_parameters", None) or {}
+    theta = tc.get("rope_theta", rope.get("rope_theta"))
+    text_cfg = {k: v for k, v in tc.items()
+                if k not in ("model_type", "architectures", "rope_parameters")}
+    text_cfg.update(model_type="qwen3", architectures=["Qwen3ForCausalLM"], rope_theta=theta,
+                    tie_word_embeddings=cfg.get("tie_word_embeddings",
+                                                tc.get("tie_word_embeddings", False)))
+    (dst / "config.json").write_text(json.dumps(text_cfg, indent=1))
+    weight_map, kept = {}, 0
+    for f in sorted(snap.glob("*.safetensors")):
+        tensors = {}
+        with safe_open(str(f), framework="pt") as h:
+            for k in h.keys():
+                if k.startswith("model.language_model."):
+                    tensors["model." + k[len("model.language_model."):]] = h.get_tensor(k)
+                elif k == "lm_head.weight":
+                    tensors[k] = h.get_tensor(k)
+        if tensors:
+            save_file(tensors, str(dst / f.name), metadata={"format": "pt"})
+            weight_map.update({k: f.name for k in tensors})
+            kept += len(tensors)
+        del tensors
+    if not kept:
+        fail("qwen3_vl: no model.language_model.* tensors in the checkpoint", stage="load")
+    (dst / "model.safetensors.index.json").write_text(
+        json.dumps({"metadata": {}, "weight_map": weight_map}, indent=1))
+    for f in snap.iterdir():
+        if f.is_dir() or f.name == "config.json" or f.name.endswith(".safetensors") \
+                or f.name == "model.safetensors.index.json":
+            continue
+        link = dst / f.name
+        if not link.exists():
+            link.symlink_to(f.resolve())
+    report["decisions"]["vlm_text_extraction"] = {
+        "from": "qwen3_vl", "to": "qwen3", "tensors": kept,
+        "mrope": {k: rope.get(k) for k in ("mrope_section", "mrope_interleaved")},
+        "vision": "not included"}
+    print(f"NOTE: qwen3_vl: wrote the text decoder ({kept} tensors) as a qwen3 checkpoint; "
+          "text-only M-RoPE equals RoPE, the vision tower is not in the bundle")
+    return dst
+
+
 # State-carrying hybrids whose stock export succeeds on the RELEASED litert-torch
 # (the lfm2 model_ext ships since 0.9.1) but whose 0.9.3 bundling emits no
 # ExecutorMetadata section — litert-lm >= 0.15 then fails at inference with
@@ -1654,6 +1716,11 @@ def main():
                 report["decisions"]["rope_normalization"] = "would_apply_static_alpha_bake"
             else:
                 normalized_dir = normalize_static_alpha_rope(report, args.model, cfg, out_dir, sha)
+        if cfg.get("model_type") == "qwen3_vl":
+            if args.check:
+                report["decisions"]["vlm_text_extraction"] = "would_extract_qwen3_text"
+            else:
+                normalized_dir = extract_qwen3vl_text(report, args.model, cfg, out_dir, sha)
 
     # ---------------- opt-ins ----------------
     params = getattr(getattr(base_info or info, "safetensors", None), "total", None)
@@ -1692,7 +1759,7 @@ def main():
     # The lock covers the generic stock path from a plain repo; an adapter merge,
     # a rope-normalized source and a family recipe carry none yet.
     lockable = not (is_adapter or normalized_dir or recipe or report["decisions"].get(
-        "rope_normalization"))
+        "rope_normalization") or report["decisions"].get("vlm_text_extraction"))
     report["decisions"]["lock"] = lockable
 
     if args.check:
@@ -1959,7 +2026,7 @@ def finish_conversion(args, report, out_dir, bundle, lock, lock_path, *, recipe=
         print(f"removed temporary merged dir {merged_dir} (--keep-merged retains it)")
     if normalized_dir and not args.keep_merged:
         shutil.rmtree(normalized_dir, ignore_errors=True)
-        print(f"removed temporary rope-normalized dir {normalized_dir} (--keep-merged retains it)")
+        print(f"removed temporary source dir {normalized_dir} (--keep-merged retains it)")
     write_report(report)
     print(f"{report['status']}: {bundle} ({report['bundle_bytes']:,} B); "
           f"report: {out_dir / 'convert_report.json'}")
