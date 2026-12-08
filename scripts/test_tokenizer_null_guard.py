@@ -81,6 +81,16 @@ class NullGuard(unittest.TestCase):
             self.assertEqual(json.loads(Path(p).read_text())["pre_tokenizer"]["type"], "ByteLevel")
         self.assertNotIn("tokenizer_patch", self.report["decisions"])
 
+    def test_sentencepiece_vocab_keeps_metaspace(self):
+        """a Llama / Mistral vocab with a stray 'Ġ' piece among many '▁' pieces is not rewritten to ByteLevel"""
+        data = {"model": {"type": "BPE", "vocab": {"▁a": 0, "▁b": 1, "▁c": 2, "Ġx": 3}},
+                "pre_tokenizer": {"type": "Metaspace", "replacement": "▁"}, "decoder": {"type": "Metaspace"}}
+        with tempfile.TemporaryDirectory() as d:
+            p = self.write(d, data)
+            self.export_lib._maybe_patch_tokenizer(p)
+            self.assertEqual(json.loads(Path(p).read_text()), data)
+        self.assertIn("SentencePiece-style", self.report["decisions"]["tokenizer_patch"])
+
     def test_ordinary_bytelevel_untouched(self):
         data = {"model": {"type": "BPE", "vocab": {"Ġa": 0}}, "pre_tokenizer": {"type": "ByteLevel"}}
         with tempfile.TemporaryDirectory() as d:

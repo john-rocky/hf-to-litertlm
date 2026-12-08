@@ -35,7 +35,11 @@ def train_sp(d):
     return Path(d) / "tokenizer.model"
 
 
-def llama_tokenizer(d, added=()):
+CHATML = ("{% for message in messages %}{{ '<|im_start|>' + message['role'] + '\n' + message['content'] + "
+          "'<|im_end|>\n' }}{% endfor %}{% if add_generation_prompt %}{{ '<|im_start|>assistant\n' }}{% endif %}")
+
+
+def llama_tokenizer(d, added=(), template=None):
     """transformers' Llama tokenizer over d/tokenizer.model, with `added` special tokens on top."""
     from transformers import AutoTokenizer
     train_sp(d)
@@ -45,6 +49,8 @@ def llama_tokenizer(d, added=()):
     tok = AutoTokenizer.from_pretrained(d)
     if added:
         tok.add_tokens(list(added), special_tokens=True)
+    if template:
+        tok.chat_template = template
     return tok
 
 
@@ -87,15 +93,28 @@ class Export(unittest.TestCase):
 
     def test_added_tokens_pack_tokenizer_json(self):
         with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as w:
-            tok = llama_tokenizer(d, added=("<|im_start|>", "<|im_end|>"))
+            tok = llama_tokenizer(d, added=("<|im_start|>", "<|im_end|>", "<pad9>"), template=CHATML)
             self.assertTrue(str(tok.vocab_file).endswith("tokenizer.model"), tok.vocab_file)
-            self.assertEqual(len(cv.sp_missing_added(tok)), 2)
+            self.assertEqual(len(cv.sp_missing_added(tok)), 3)
+            self.assertEqual([t for _, t in cv.sp_missing_used(tok)], ["<|im_start|>", "<|im_end|>"])
             out = self.export(tok, w)
             self.assertTrue(out.tokenizer_model_path.endswith("tokenizer.json"), out.tokenizer_model_path)
-            self.assertEqual(self.report["decisions"]["tokenizer_bundle"]["sp_lacks"], 2)
+            self.assertEqual(self.report["decisions"]["tokenizer_bundle"]["sp_lacks_used"], 2)
+            self.assertEqual(self.report["decisions"]["tokenizer_bundle"]["file"], "tokenizer.json")
             self.assertTrue(str(tok.vocab_file).endswith("tokenizer.model"))   # restored after the call
             saved = json.loads(Path(out.tokenizer_model_path).read_text())
             self.assertIn("<|im_start|>", [a["content"] for a in saved.get("added_tokens", [])])
+
+    def test_padding_only_packs_tokenizer_model(self):
+        """added tokens no prompt uses (padding) leave the tokenizer.model bundle as it was"""
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as w:
+            tok = llama_tokenizer(d, added=("<pad1>", "<pad2>"), template=CHATML.replace("<|im_start|>", "[")
+                                  .replace("<|im_end|>", "]"))
+            self.assertEqual(len(cv.sp_missing_added(tok)), 2)
+            self.assertEqual(cv.sp_missing_used(tok), [])
+            out = self.export(tok, w)
+            self.assertTrue(out.tokenizer_model_path.endswith("tokenizer.model"), out.tokenizer_model_path)
+            self.assertNotIn("tokenizer_bundle", self.report["decisions"])
 
     def test_complete_tokenizer_model_packs_as_is(self):
         with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as w:

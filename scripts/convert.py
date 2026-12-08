@@ -1455,27 +1455,41 @@ def sp_missing_added(tok):
     return sorted((int(i), t.content) for i, t in getattr(tok, "added_tokens_decoder", {}).items() if int(i) >= count)
 
 
+def sp_missing_used(tok):
+    """The tokens of sp_missing_added that a prompt or a reply uses: they appear in the chat template (its default
+    one) or are the eos / bos token. A tokenizer.model that lacks only padding tokens packs as it did."""
+    missing = sp_missing_added(tok)
+    if not missing:
+        return []
+    template = single_template(getattr(tok, "chat_template", None))[0] or ""
+    special = {getattr(tok, "eos_token", None), getattr(tok, "bos_token", None)} - {None}
+    return [(i, t) for i, t in missing if t in template or t in special]
+
+
 def install_tokenizer_json_for_added(report):
-    """When tokenizer.model lacks tokens that tokenizer.json adds (sp_missing_added), the export packs the HF
-    tokenizer.json instead: export_tokenizer goes its save_pretrained way when vocab_file is unset for the call."""
+    """When tokenizer.model lacks tokens that tokenizer.json adds and the prompts use (sp_missing_used), the export
+    packs the HF tokenizer.json instead: export_tokenizer goes its save_pretrained way when vocab_file is unset for
+    the call. The decision names the file the export wrote."""
     from litert_torch.generative.export_hf.core import export_lib
     export_tokenizer = export_lib.export_tokenizer
 
     def guarded(source_model_artifacts, *a, **k):
         tok = source_model_artifacts.tokenizer
-        missing = sp_missing_added(tok)
-        if not missing:
+        used = sp_missing_used(tok)
+        if not used:
             return export_tokenizer(source_model_artifacts, *a, **k)
-        report["decisions"]["tokenizer_bundle"] = {"file": "tokenizer.json", "sp_lacks": len(missing),
-                                                   "first": missing[:3]}
-        print(f"tokenizer: tokenizer.model lacks {len(missing)} added token(s) (first {missing[:3]}); the bundle "
-              "gets the HF tokenizer.json instead")
+        print(f"tokenizer: tokenizer.model lacks {len(used)} added token(s) the prompts use (first {used[:3]}); the "
+              "bundle gets the HF tokenizer.json instead")
         vocab_file = tok.vocab_file
         tok.vocab_file = None
         try:
-            return export_tokenizer(source_model_artifacts, *a, **k)
+            out = export_tokenizer(source_model_artifacts, *a, **k)
         finally:
             tok.vocab_file = vocab_file
+        report["decisions"]["tokenizer_bundle"] = {
+            "file": Path(str(getattr(out, "tokenizer_model_path", "") or "")).name or None,
+            "sp_lacks_used": len(used), "first": used[:3]}
+        return out
     export_lib.export_tokenizer = guarded
 
 
@@ -1503,6 +1517,20 @@ def install_tokenizer_null_guard(report):
                 print("tokenizer: litert-torch's Metaspace patch skipped (tokenizer.json pre_tokenizer is "
                       f"{type(data.get('pre_tokenizer')).__name__}); the HF tokenizer.json goes in as saved")
                 return None
+            # The patch turns a Metaspace pre-tokenizer into ByteLevel as soon as one vocab piece holds 'Ġ' or 'Ċ',
+            # which is meant for a byte-level vocab mislabeled as Metaspace. A SentencePiece-style vocab (Llama 2,
+            # Mistral) has a few such pieces among thousands that start with '▁' (TinyDolphin-2.8-1.1b: 1 against
+            # 16,409, measured 2026-12-09), and the rewrite would break it: such a vocab keeps its Metaspace.
+            vocab = (data.get("model") or {}).get("vocab") if isinstance(data, dict) else None
+            if isinstance(vocab, dict) and (data.get("pre_tokenizer") or {}).get("type") == "Metaspace":
+                byte_level = sum(1 for k in vocab if "Ġ" in k or "Ċ" in k)
+                word_start = sum(1 for k in vocab if k.startswith("▁"))
+                if byte_level and word_start > byte_level:
+                    report["decisions"]["tokenizer_patch"] = (f"skipped (SentencePiece-style vocab: {word_start} "
+                                                              f"pieces start with '▁', {byte_level} hold 'Ġ'/'Ċ')")
+                    print(f"tokenizer: litert-torch's ByteLevel patch skipped ({word_start} '▁' pieces against "
+                          f"{byte_level} 'Ġ'/'Ċ'); the Metaspace tokenizer.json goes in as saved")
+                    return None
         return patch(tokenizer_path)
     export_lib._maybe_patch_tokenizer = guarded
 
@@ -2840,7 +2868,7 @@ def prepare_template(report, export_src, out_dir):
              else proof["reason"], stage="template")
     # export_tokenizer copies tokenizer.model into the bundle when the tokenizer's vocab_file is one
     # (unless it lacks added tokens: then the bundle gets tokenizer.json, install_tokenizer_json_for_added)
-    sp_bundle = str(getattr(tok, "vocab_file", "") or "").endswith("tokenizer.model") and not sp_missing_added(tok)
+    sp_bundle = str(getattr(tok, "vocab_file", "") or "").endswith("tokenizer.model") and not sp_missing_used(tok)
     final, n_eos = inline_eos_token(final, tmpl, tok.eos_token, proof["basis"], sp_bundle)
     if n_eos:
         record["edits"] = {**(record["edits"] or {}), "eos_literal": n_eos}
