@@ -2723,6 +2723,29 @@ def inline_eos_token(final, original, eos, basis, sp_bundle=False):
         if not (got_p["ok"] and got_p["text"] == want[n][basis.get(n, "string")]
                 and got_s["ok"] and got_s["text"] == want[n]["string"]):
             return final, 0
+    # LiteRT-LM's multi-turn rule (tools/chat_template_prefix/README.md): before each message the render of the
+    # history without a generation prompt must be the start of the render with the new user message and one. The
+    # cases above render with a generation prompt only, so a template that also writes eos_token in its
+    # no-generation branch would pass them and then fail message 2 on the device. Wherever the unedited template keeps
+    # the rule, the edited one must too
+    from chat_template_dual import render_native
+
+    def keeps_rule(text, turns, extra):
+        old = render_native(text, messages(turns[:-1], "parts"), False, extra)
+        return render_native(text, messages(turns, "parts"), True, extra).startswith(old)
+    for n, t, x in all_cases:
+        if len(t) < 2:
+            continue
+        try:
+            before = keeps_rule(final, t, x)
+        except Exception:  # noqa: BLE001 - the history alone does not render: the runtime meets that without the edit too
+            continue
+        try:
+            after = keeps_rule(edited, t, x)
+        except Exception:  # noqa: BLE001
+            after = False
+        if before and not after:
+            return final, 0
     return edited, count
 
 
@@ -2844,7 +2867,13 @@ def check_runtime_template(report, bundle, export_src, record):
         # the eos string is now text in the prompt: the runtime's tokenizer must read it as the token transformers
         # reads (the eos id), not as its pieces, or the same text is a different prompt
         ids = got.get("_ids") or {}
-        for name in result:
+        names = list(result)
+        # the check means something only when a compared prompt carries the eos string (a runtime that returned only
+        # the increment after the history would leave every eos out of the compared text)
+        if not any(tok.eos_token and tok.eos_token in got[name] for name in names):
+            fail(f"eos literal: no runtime prompt of {', '.join(names)} carries {tok.eos_token!r}, so its token "
+                 "was not checked", stage="template")
+        for name in names:
             want = tok(got[name], add_special_tokens=False)["input_ids"]
             if ids.get(name) != want:
                 fail(f"eos literal: the runtime tokenizes the {name} prompt to other ids than transformers "

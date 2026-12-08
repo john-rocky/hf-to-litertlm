@@ -101,6 +101,23 @@ class Inline(unittest.TestCase):
         with mock.patch.object(chat_template_dual, "runtime_render", lambda *a, **k: {"ok": True, "text": "x"}):
             self.assertEqual(cv.inline_eos_token(final, OLMOE, "|||IP_ADDRESS|||", proof["basis"]), (final, 0))
 
+    def test_edit_dropped_when_it_breaks_the_multi_turn_rule(self):
+        """eos_token in the turns and in the no-generation branch: the cases (generation prompt on) pass, but the history
+        render would end with an eos the next render lacks, which fails message 2 on the device"""
+        both = ("{% for message in messages %}{{ '<|' + message['role'] + '|>\n' + message['content'] + eos_token + "
+                "'\n' }}{% endfor %}{% if add_generation_prompt %}{{ '<|assistant|>\n' }}{% else %}{{ eos_token }}"
+                "{% endif %}")
+        final, (edited, n) = self.run_case(both, "</s>")
+        self.assertEqual((edited, n), (final, 0))
+
+    def test_olmoe_edit_keeps_the_multi_turn_rule(self):
+        from chat_template_dual import cases, messages, render_native
+        _, (edited, n) = self.run_case(OLMOE, "|||IP_ADDRESS|||")
+        c3 = next(t for name, t, _ in cases(OLMOE) if name == "c3")
+        old = render_native(edited, messages(c3[:-1], "parts"), False)
+        self.assertTrue(render_native(edited, messages(c3, "parts"), True).startswith(old))
+        self.assertTrue(old.endswith("|||IP_ADDRESS|||"))
+
     def test_phi_left_alone(self):
         final, (edited, n) = self.run_case(PHI, "<|endoftext|>")
         self.assertEqual((edited, n), (final, 0))
