@@ -78,6 +78,9 @@ def dummy_clips(cache, n, parquet=None):
         yield r["id"], x, sr, r["text"]
 
 
+STEP = ["args"]  # the step the FAIL line names: preflight, clips, engine, transcribe
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("bundle", nargs="?")
@@ -95,11 +98,13 @@ def main():
     ap.add_argument("--json")
     a = ap.parse_args()
     if a.preflight:
+        STEP[0] = "preflight"
         from mediapipe.tasks.python.core import mediapipe_c_bindings
         mediapipe_c_bindings.load_raw_library()
         print("preflight: MediaPipe's native library loads", flush=True)
         return 0
     if a.save_clip:
+        STEP[0] = "clips"
         import numpy as np
         cid, x, sr, ref = next(dummy_clips(a.cache, 1, a.parquet))
         np.save(a.save_clip, (x.mean(axis=1) if x.ndim > 1 else x).astype(np.float32))
@@ -115,6 +120,7 @@ def main():
     from mediapipe.tasks.python.core import base_options
     import importlib.metadata as md
 
+    STEP[0] = "clips"
     if a.wav:
         x, sr = sf.read(a.wav, dtype="float32")
         clips = [(os.path.basename(a.wav), x, sr, a.ref or "")]
@@ -132,7 +138,9 @@ def main():
                                                   delegate=base_options.BaseOptions.Delegate.CPU),
             sample_rate_hz=int(sr))
         t0 = time.time()
+        STEP[0] = "engine"
         with audio_transcriber.AudioTranscriber.create_from_options(opts) as tr:
+            STEP[0] = "transcribe"
             t1 = time.time()
             res = tr.transcribe(np.ascontiguousarray(x, dtype=np.float32), end_of_stream=True)
             t2 = time.time()
@@ -161,5 +169,6 @@ if __name__ == "__main__":
     try:
         sys.exit(main())
     except Exception as e:  # noqa: BLE001 — one FAIL line, like scripts/convert.py
-        print(f"FAIL smoke: {type(e).__name__}: {str(e).splitlines()[0] if str(e) else ''}", file=sys.stderr)
+        print(f"FAIL smoke: [{STEP[0]}] {type(e).__name__}: {str(e).splitlines()[0] if str(e) else ''}",
+              file=sys.stderr)
         sys.exit(3)

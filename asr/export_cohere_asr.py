@@ -191,7 +191,13 @@ class Decoder(nn.Module):
 
 
 def prompt_ids(snapshot, language):
-    """CohereAsrProcessor.get_decoder_prompt_ids(language) of transformers 5.14.1, from tokenizer.json."""
+    """CohereAsrProcessor.get_decoder_prompt_ids(language) of transformers 5.14.1, from tokenizer.json. A language
+    outside config.json's supported_languages (when the checkpoint lists them) is refused: the tokenizer can hold a
+    language token the checkpoint was not trained to follow (the Arabic checkpoint lists en and ar, its tokenizer
+    also has <|fr|>)."""
+    supported = json.load(open(os.path.join(snapshot, "config.json"))).get("supported_languages")
+    if supported and language not in supported:
+        raise ValueError(f"--language {language!r} is not in config.json's supported_languages {supported}")
     from tokenizers import Tokenizer
     tok = Tokenizer.from_file(os.path.join(snapshot, "tokenizer.json"))
     names = ["▁", "<|startofcontext|>", "<|startoftranscript|>", "<|emo:undefined|>", f"<|{language}|>",
@@ -291,7 +297,16 @@ def main():
         print("UNSUPPORTED: " + "; ".join(why), file=sys.stderr)
         return finish(2)
     dc = model.model.decoder.config
-    eos = model.config.eos_token_id
+    # the id generate() stops on: generation_config.json's, else the model config's
+    gp = os.path.join(a.snapshot, "generation_config.json")
+    eos = json.load(open(gp)).get("eos_token_id") if os.path.exists(gp) else None
+    eos = model.config.eos_token_id if eos is None else eos
+    if isinstance(eos, list):
+        if len(eos) != 1:
+            rec["unsupported"] = [f"several end-of-text ids {eos}: the runtime's decode_stop_token_id is one id"]
+            print("UNSUPPORTED: " + rec["unsupported"][0], file=sys.stderr)
+            return finish(2)
+        eos = eos[0]
     n_frames = round(a.input_sec * MEL_FRAMES_PER_SECOND)
     N = a.decode_tokens
     rec["front_end"] = fe
@@ -314,7 +329,7 @@ def main():
     cm = causal_mask(N)
     with torch.no_grad():
         # against the transformers model on the same features: the encoder (with the feature mask) and the logits
-        valid = int((feats[0].abs().amax(dim=0) > 0).sum())
+        valid = int(clip_frames(feats.transpose(1, 2)).item())  # as the graph counts: up to the last non-zero frame
         hf_feats = feats[:, :, :valid].transpose(1, 2)
         hf_mask = torch.ones(1, valid, dtype=torch.long)
         hf_enc = model.model.encoder(hf_feats, attention_mask=hf_mask).last_hidden_state

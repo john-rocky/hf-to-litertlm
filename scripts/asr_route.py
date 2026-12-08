@@ -28,6 +28,7 @@ reads both routes the same way; the first clip is the check. Exit codes as conve
 """
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -80,9 +81,17 @@ def nemo_file(files):
     return nemo[0] if len(nemo) == 1 and "config.json" not in files else None
 
 
-def wants_asr(args, cfg, files=()):
+def asr_tagged(info):
+    """The repo says it is speech recognition (its pipeline tag or a tag): the one sign of an ASR .nemo before
+    its archive is downloaded (asr/nemo_to_hf.py reads what model it holds, and refuses a non-TDT one, after)."""
+    tags = set(getattr(info, "tags", None) or []) | {getattr(info, "pipeline_tag", None)}
+    return "automatic-speech-recognition" in tags
+
+
+def wants_asr(args, cfg, files=(), info=None):
+    """--task asr, a standalone ASR model_type, or a single .nemo in a repo tagged automatic-speech-recognition."""
     return args.task == "asr" or (args.task is None and ((cfg or {}).get("model_type") in STANDALONE_ASR
-                                                         or nemo_file(files) is not None))
+                                                         or (nemo_file(files) is not None and asr_tagged(info))))
 
 
 def clip_file():
@@ -118,7 +127,8 @@ def run(cv, args, report, info, api, out_dir):
         # NeMo's own format: asr/nemo_to_hf.py writes the ParakeetForTDT layout from the archive (TDT checkpoints;
         # it refuses the rest with its reason after the download)
         mt = "parakeet_tdt"
-        report["decisions"].update(model_type=mt, source_format="nemo", nemo_file=nemo)
+        report["decisions"].update(model_type=mt, source_format="nemo", nemo_file=nemo,
+                                   nemo_contents="read after the download (asr/nemo_to_hf.py)")
     else:
         cfg_text = cv.hub_text(args.model, "config.json", sha)
         if not cfg_text:
@@ -156,7 +166,9 @@ def run(cv, args, report, info, api, out_dir):
         if "tokenizer.json" not in files:
             cv.refuse(report, "asr_no_tokenizer", "no tokenizer.json (the bundle carries the repo's own file)",
                       "point at a repo that ships tokenizer.json")
-        names = sorted(set(weights) | {f for f in picked if f in SOURCE_FILES})
+        # a sharded checkpoint's index names its shards (the exporters and from_pretrained open it)
+        names = sorted(set(weights) | {f for f in picked if f in SOURCE_FILES
+                                       or f.endswith(".safetensors.index.json")})
     report["decisions"]["source_files"] = names
     report["decisions"]["params"] = getattr(getattr(info, "safetensors", None), "total", None)
     report["decisions"]["window"] = dict(WINDOWS[mt])
@@ -191,6 +203,8 @@ def run(cv, args, report, info, api, out_dir):
     work = out_dir / "asr_work"
     export_snap, tokenizer = snap, snap / "tokenizer.json"
     if nemo:
+        if not NEMO_TO_HF.exists():
+            cv.fail(f"{NEMO_TO_HF.relative_to(REPO_ROOT)} is missing from this copy of the converter", stage="convert")
         hf_dir = work / "hf"
         shutil.rmtree(hf_dir, ignore_errors=True)
         rc = subprocess.call([sys.executable, str(NEMO_TO_HF), str(snap / nemo), str(hf_dir)])
@@ -342,8 +356,10 @@ def run(cv, args, report, info, api, out_dir):
             report["failure"] = cv.failure("gate", f"WER {gate['wer']} > {gate['bar']} on {gate['clips']} clip(s)",
                                            hint="read asr_gate.json: each clip's text against its transcript",
                                            **cv.failure_fields())
-        else:
-            report["failure"] = cv.failure("engine-load", f"asr/smoke.py exit {gate['exit']}: no transcript",
+        else:  # asr/smoke.py stopped before a verdict: its FAIL line names the step ([clips], [engine], ...)
+            step = re.match(r"FAIL smoke: \[(\w+)\]", smoke_fail)
+            report["failure"] = cv.failure("fetch" if step and step.group(1) == "clips" else "engine-load",
+                                           f"asr/smoke.py exit {gate['exit']}: no transcript",
                                            context=smoke_fail, hint="the FAIL smoke line above names the error",
                                            **cv.failure_fields())
         cv.write_report(report)

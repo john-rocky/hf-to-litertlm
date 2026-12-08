@@ -53,32 +53,47 @@ ENCODER_IGNORED = {"att_context_size", "causal_downsampling", "stochastic_depth_
                    "ff_expansion_factor", "untie_biases", "att_context_style", "self_attention_model",
                    "conv_norm_type", "subsampling", "stochastic_depth_mode", "conv_context_size",
                    "dropout_pre_encoder", "reduction", "reduction_factor", "reduction_position"}
-# encoder settings the transformers ParakeetEncoder computes one way only: anything else is refused
-ENCODER_REQUIRED = {"self_attention_model": "rel_pos", "subsampling": "dw_striding", "conv_norm_type": "batch_norm",
-                    "untie_biases": True, "causal_downsampling": False, "reduction": None, "conv_context_size": None,
-                    "att_context_size": [-1, -1]}
+# encoder settings the transformers ParakeetEncoder computes one way only: anything else is refused (None and the
+# listed values are NeMo's spellings of the same computation)
+ENCODER_REQUIRED = {"self_attention_model": ("rel_pos",), "subsampling": ("dw_striding",),
+                    "conv_norm_type": ("batch_norm",), "untie_biases": (True,), "causal_downsampling": (False,),
+                    "reduction": (None,), "att_context_size": (None, [-1, -1])}
 CTC_PREFIXES = ("ctc_decoder.", "aux_ctc.")  # a hybrid TDT-CTC checkpoint's CTC head (not converted)
 
 
 def extract(nemo, out):
-    """The archive's config, weights and SentencePiece model (members by name, extracted with the 'data' filter)."""
-    found = {}
+    """The archive's config, weights and SentencePiece model, each read from its member and written under a fixed
+    name in `out` (model_config.yaml, model_weights.ckpt, tokenizer.model), so no member name decides a path. The
+    tokenizer is the member the config's tokenizer.model_path names, else the archive's only .model file."""
+    import yaml
+    os.makedirs(out, exist_ok=True)
     with tarfile.open(nemo, "r") as tar:
         members = [m for m in tar.getmembers() if m.isfile()]
+        by_base = {}
         for m in members:
-            base = os.path.basename(m.name)
-            if base == "model_config.yaml":
-                found["config"] = m
-            elif base == "model_weights.ckpt":
-                found["weights"] = m
-            elif base.endswith(".model") and "tokenizer" in base.lower():
-                found["tokenizer"] = m
-        if "tokenizer" not in found:  # a SentencePiece model under another name
+            by_base.setdefault(os.path.basename(m.name), []).append(m)
+        picked, files = {}, {}
+        for key, base in (("config", "model_config.yaml"), ("weights", "model_weights.ckpt")):
+            if len(by_base.get(base, [])) == 1:
+                picked[key] = by_base[base][0]
+        if "config" in picked:
+            cfg = yaml.safe_load(tar.extractfile(picked["config"]))
+            want = str(((cfg or {}).get("tokenizer") or {}).get("model_path") or "")
+            want = os.path.basename(want.split("nemo:", 1)[-1]) if want else ""
+            if want and len(by_base.get(want, [])) == 1:
+                picked["tokenizer"] = by_base[want][0]
+        if "tokenizer" not in picked:
             cand = [m for m in members if m.name.endswith(".model")]
             if len(cand) == 1:
-                found["tokenizer"] = cand[0]
-        tar.extractall(out, members=list(found.values()), filter="data")
-    return {k: os.path.join(out, m.name) for k, m in found.items()}, [m.name for m in members]
+                picked["tokenizer"] = cand[0]
+        for key, name in (("config", "model_config.yaml"), ("weights", "model_weights.ckpt"),
+                          ("tokenizer", "tokenizer.model")):
+            if key in picked:
+                dst = os.path.join(out, name)
+                with tar.extractfile(picked[key]) as src, open(dst, "wb") as f:
+                    shutil.copyfileobj(src, f, 1 << 24)
+                files[key] = dst
+    return files, [m.name for m in members], {k: m.name for k, m in picked.items()}
 
 
 def main():
@@ -99,8 +114,9 @@ def main():
             h.update(c)
     rec["nemo_sha256"] = h.hexdigest()
     raw = os.path.join(a.out_dir, "nemo_extract")
-    files, members = extract(a.nemo, raw)
+    files, members, picked = extract(a.nemo, raw)
     rec["members"] = members
+    rec["picked"] = picked
     for k in ("config", "weights", "tokenizer"):
         if k not in files:
             rec["unsupported"].append(f"the archive has no {k} file (members: {members[:12]})")
@@ -119,15 +135,35 @@ def main():
         rec["unsupported"].append(f"no TDT durations in the config (target {target or '?'}): not a TDT model")
     if not labels:
         rec["unsupported"].append("no labels / decoder vocabulary in the config")
-    for k, want in ENCODER_REQUIRED.items():
-        if k in enc and enc[k] != want:
-            rec["unsupported"].append(f"encoder.{k} = {enc[k]!r} (transformers' ParakeetEncoder computes {want!r})")
+    for k, allowed in ENCODER_REQUIRED.items():
+        if k in enc and enc[k] not in allowed:
+            rec["unsupported"].append(f"encoder.{k} = {enc[k]!r} (transformers' ParakeetEncoder computes "
+                                      f"{allowed[-1]!r})")
+    ks = enc.get("conv_kernel_size", 9)
+    if enc.get("conv_context_size") not in (None, [(ks - 1) // 2, (ks - 1) // 2]):
+        rec["unsupported"].append(f"encoder.conv_context_size = {enc.get('conv_context_size')!r} (transformers' "
+                                  "ParakeetEncoder convolves symmetrically)")
     unknown = sorted(k for k in enc if k not in ENCODER_KEYS and k not in ENCODER_IGNORED)
     if unknown:
         rec["unsupported"].append(f"encoder keys transformers' converter does not map: {unknown}")
+    act = (((cfg.get("joint") or {}).get("jointnet") or {}).get("activation") or "relu").lower()
+    if act != "relu":
+        rec["unsupported"].append(f"joint.jointnet.activation = {act!r} (transformers' ParakeetForTDT joint is ReLU)")
+    sr = pre.get("sample_rate", 16000)
     if pre.get("normalize", "per_feature") != "per_feature" or pre.get("log", True) is not True or \
-            pre.get("window", "hann") != "hann" or pre.get("mag_power", 2.0) != 2.0:
-        rec["unsupported"].append(f"preprocessor {pre}: the runtime's front end is per-feature log power mel, Hann")
+            pre.get("window", "hann") != "hann" or pre.get("mag_power", 2.0) != 2.0 or \
+            pre.get("lowfreq") not in (None, 0) or pre.get("highfreq") not in (None, sr / 2, sr // 2):
+        rec["unsupported"].append(f"preprocessor {pre}: the runtime's front end is per-feature log power mel over "
+                                  "0 Hz to half the sample rate, Hann")
+    if labels and not rec["unsupported"]:
+        # the bundle carries the SentencePiece model: its pieces must be the decoder labels, in id order
+        import sentencepiece as spm
+        sp = spm.SentencePieceProcessor(model_file=files["tokenizer"])
+        pieces = [sp.id_to_piece(i) for i in range(sp.get_piece_size())]
+        if pieces != list(labels):
+            diff = next((i for i, (x, y) in enumerate(zip(pieces, labels)) if x != y), min(len(pieces), len(labels)))
+            rec["unsupported"].append(f"the SentencePiece model's {len(pieces)} pieces are not the {len(labels)} "
+                                      f"decoder labels in order (first difference at id {diff})")
     if rec["unsupported"]:
         return finish(2)
 
@@ -162,17 +198,22 @@ def main():
         converted[nk] = v
     with torch.device("meta"):
         model = ParakeetForTDT(config)
-    missing, unexpected = model.load_state_dict(converted, strict=False, assign=True)
+    try:
+        missing, unexpected = model.load_state_dict(converted, strict=False, assign=True)
+    except RuntimeError as e:  # a tensor of another shape: the config read here does not describe the archive
+        rec["unsupported"].append(f"weights do not fit ParakeetForTDT: {str(e).splitlines()[0][:300]}")
+        return finish(2)
     rec.update({"skipped": skipped[:20], "skipped_count": len(skipped), "missing": list(missing),
                 "unexpected": list(unexpected)})
     if missing or unexpected:
         rec["unsupported"].append(f"weights do not map onto ParakeetForTDT: missing {list(missing)[:6]}, "
                                   f"left over {list(unexpected)[:6]}")
         return finish(2)
+    # as transformers' converter writes them: start on the blank, never emit a duration class as a token
     model.generation_config.decoder_start_token_id = blank
+    model.generation_config.suppress_tokens = list(range(config.vocab_size, config.vocab_size + len(durations)))
     model.save_pretrained(a.out_dir)
     shutil.copyfile(files["tokenizer"], os.path.join(a.out_dir, "tokenizer.model"))
-    sr = pre.get("sample_rate", 16000)
     fe = {"feature_size": pre.get("features", enc.get("feat_in")), "sampling_rate": sr,
           "hop_length": round(pre.get("window_stride", 0.01) * sr), "win_length": round(pre.get("window_size", 0.025) * sr),
           "n_fft": pre.get("n_fft", 512), "preemphasis": pre.get("preemph", pre.get("preemphasis", 0.97))}

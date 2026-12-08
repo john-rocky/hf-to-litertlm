@@ -174,26 +174,36 @@ architecture with no `processor_config.json`, so the runtime's default front end
 luvette/parakeet-tdt-0.6b-v3-ca at `0f676795f29671bebba3cf4571cd8f902e54a9a1` (a Catalan finetune of the
 same architecture), on an x86-64 Ubuntu 24.04.5 server, CPU only (2026-12-08): the 73-clip gate WER
 0.0878. Against the author's model (transformers' `ParakeetForTDT.generate` on the whole clip) on the first
-8 clips: 3 texts the same after the gate's normalization, 16 word edits of 198. Several differences sit where the runtime's 5 s windows meet ("roast beef looming" became
-"Blooming before"); a 4.8 s clip, inside one window, gained a trailing "The."; no word-to-window alignment was
-recorded.
+8 clips: 3 texts the same after the gate's normalization, 16 word edits of 198. No word-to-window alignment
+was recorded, so how many of the edits come from the runtime's 5 s windows is not known; a 4.8 s clip, inside one
+window, gained a trailing "The.".
 
 ## NeMo `.nemo` repos
 
-A repo with no `config.json` and one top-level `.nemo` file takes the speech recognition route by itself.
-`asr/nemo_to_hf.py` opens the archive (`model_config.yaml`, `model_weights.ckpt` and the SentencePiece model),
-writes the transformers `ParakeetForTDT` layout from it and hands that to `asr/export_parakeet_tdt.py`; the
+A repo with no `config.json`, one top-level `.nemo` file and the Hub tag `automatic-speech-recognition` (its
+pipeline tag or a tag) takes the speech recognition route by itself; `--task asr` sends an untagged one. Which model
+the archive holds is read only after the download: `--check` accepts such a repo on the tag, and a non-TDT archive
+(a Canary, a CTC-only model) is refused after it is fetched. A repo with both `config.json` and a `.nemo` file takes
+the `config.json` path; the archive is not read as a fallback for missing weights.
+`asr/nemo_to_hf.py` reads three members of the archive into fixed file names (`model_config.yaml`,
+`model_weights.ckpt`, and the SentencePiece model that the config's `tokenizer.model_path` names, else the
+archive's only `.model` file), writes the transformers `ParakeetForTDT` layout from them and hands that to `asr/export_parakeet_tdt.py`; the
 bundle carries the archive's SentencePiece model as its tokenizer. The config fields and the tensor names follow
 transformers' own converter (`models/parakeet/convert_nemo_to_hf.py` on its main branch, 2026-12-07, the TDT
 part), here on transformers 5.14.1, with one addition: the encoder's feed-forward width comes from the NeMo config
-(`d_model × ff_expansion_factor`) instead of transformers' default of 4096.
+(`d_model × ff_expansion_factor`) instead of transformers' default of 4096. Unlike that converter it requires the
+durations in the config (it does not default them to 0..4) and takes the blank as the padding id when the labels
+have no `<pad>`; like it, it writes the duration classes into `generation_config.suppress_tokens`.
 
 It converts FastConformer + TDT checkpoints whose encoder transformers' `ParakeetEncoder` computes (relative-
 position attention with per-layer biases, depthwise-striding subsampling, batch norm, full attention context, no
-causal or reduced convolutions) and whose front end is the per-feature log power mel; a hybrid TDT-CTC checkpoint
-converts its TDT branch. Anything else is refused with its reason. The Parakeet runtime's own limits still apply
-(an encoder width of 1024, durations 0..4), so a 512-wide encoder such as nvidia/parakeet-tdt_ctc-110m converts
-and is then refused by the export.
+causal or reduced convolutions, a centred convolution), whose joint is ReLU, whose front end is the per-feature
+log power mel from 0 Hz to half the sample rate, and whose SentencePiece pieces are the decoder labels in id
+order; a hybrid TDT-CTC checkpoint converts its TDT branch. Anything else, and a tensor of another shape, is
+refused with its reason (exit 2, `nemo.json`). The Parakeet runtime's own limits still apply
+(an encoder width of 1024, durations 0..4), so a 512-wide encoder converts and is then refused by the export:
+nvidia/parakeet-tdt_ctc-110m at `431a349f3051ab85c22b9b7a2741b5fe77065665` converted to a 17 × 512 encoder and
+convert.py exited 2 with `asr_unsupported` (encoder hidden_size 512 != 1024; 2026-12-08).
 
 Measured (2026-12-08, the same server): nvidia/parakeet-tdt-0.6b-v2 at `c00e38779b028d48624b08ab3d9909952db43901`
 (`parakeet-tdt-0.6b-v2.nemo`, sha256 `d99e39955c9d3d0350d8fb7c75e40c64a2b2eaeb003883d7c941fd2e8747b28c`): the archive
@@ -206,7 +216,7 @@ resident set 16.16 GB (15,779,492 KiB), 3:46 for the whole run.
 
 ## Cohere Transcribe 2 (`cohere_asr_v2`): the Whisper type
 
-Cohere Transcribe 2 (CohereLabs/cohere-transcribe-2.0 and -nano, 2026-12-04) is an attention
+Cohere Transcribe 2 (CohereLabs/cohere-transcribe-2.0 and -nano) is an attention
 encoder-decoder: a Conformer encoder (rotary positions, per-head QK RMSNorm, SwiGLU, 8x subsampling)
 and a Transformer decoder (grouped-query self-attention, cross-attention, RoPE) that writes the transcript
 after a 6-token prompt. LiteRT-LM has no type of its own for it; its Whisper type carries everything the
@@ -238,8 +248,9 @@ model needs, because the Speech2TextMetadata states the front end, the prompt an
   v0.19.0 and MediaPipe 1.2.0 read the prompt from the file only.
 
 MediaPipe 1.2.0's `AudioTranscriber` picks the Whisper session from the file's content:
-litert-community/whisper-tiny's `whisper_tiny_30s_i8.litertlm`, copied to `model.litertlm`, transcribed the
-same two clips as under its own name (Linux, 2026-12-08).
+litert-community/whisper-tiny's `whisper_tiny_30s_i8.litertlm`, copied to `model.litertlm`, gave the same
+WER on two clips (0.037) and the same text on the second clip as under its own name (Linux, 2026-12-08; the first
+clip's line was not kept).
 
 The `.tflite` (`asr/export_cohere_asr_v2.py`; shapes for -nano, whose decoder has 4 layers of 8 heads × 128):
 
@@ -304,12 +315,17 @@ gated):
   2.10e-5 in the decoder logits, the same argmax at every position; the PyTorch arithmetic and the float32 and int8
   `.tflite` decode the same 22 tokens.
 - export 837 s, peak resident set 54.65 GB (53,371,532 KiB); int8 `.tflite` 2,054,280,752 B. One graph serves every language: the
-  English and the Arabic files differ only in the metadata's prompt (2,054,723,120 B each).
-- the English file: the 73-clip gate WER 0.0183; against the author's model (transformers,
-  `processor(audio, language="en")`, greedy, 448 new tokens) on the first 8 clips, 7 texts the same, 1 word edit
-  of 199.
+  English and the Arabic files carry the same graph and tokenizer and differ in 3 bytes, the header's uuid and the
+  prompt's two language ids (2,054,723,120 B each).
+- the English file: the 73-clip gate WER 0.0183; against the author's model (transformers 5.28.0.dev0,
+  `processor(audio, language="en")`, greedy, at most 448 new tokens; 16 to 117 were used) on the first 8 clips,
+  7 texts the same after the gate's normalization (none letter for letter), 1 word edit of 199.
 - the Arabic file on the repo's two Arabic examples (`examples/sample1.wav`, `sample2.wav`): the same text as the
-  author's model with `language="ar"` on both.
+  author's model with `language="ar"` on both, once the leading space of the author's text is stripped.
+- the one-command route writes the English prompt and checks on English LibriSpeech. A finetune for another
+  language converts and passes that check with the English prompt (efwkjn/cohere-asr-ja-v0.1: WER 0.0209), which
+  says nothing about its own language; `asr/export_cohere_asr.py --language` writes another prompt, refusing a
+  language outside the checkpoint's `supported_languages`.
 
 ## Not done yet
 
