@@ -33,6 +33,7 @@ PAYLOAD = [
     "lfm_work/add_executor_metadata.py", "granite_work/drop_start_token.py",
     # the speech recognition route (convert.py imports asr_route; asr/ is its second uv project)
     "scripts/asr_route.py", "asr/export_parakeet_tdt.py", "asr/export_cohere_asr_v2.py", "asr/nemo_to_hf.py",
+    "asr/export_cohere_asr.py",
     "asr/pack_speech2text.py", "asr/smoke.py",
     "asr/pyproject.toml", "asr/uv.lock",
     "scripts/gemma4_v2.py", "recipes/gemma4_v2/pyproject.toml", "recipes/gemma4_v2/uv.lock",

@@ -5,9 +5,10 @@
 Taken with --task asr, or without it when config.json's model_type is a standalone speech recognition type. Today
 it converts transformers' ParakeetForTDT checkpoints (model_type parakeet_tdt: nvidia/parakeet-tdt-0.6b-v3 and its
 finetunes saved by transformers), NeMo .nemo-only repos of the same FastConformer + TDT family (asr/nemo_to_hf.py
-writes the transformers layout first: nvidia/parakeet-tdt-0.6b-v2) and Cohere Transcribe 2 (model_type
-cohere_asr_v2: CohereLabs/cohere-transcribe-2.0 and -nano); every other speech recognition type is refused with its
-reason. Design, the field by field match with
+writes the transformers layout first: nvidia/parakeet-tdt-0.6b-v2), Cohere Transcribe 2 (model_type cohere_asr_v2:
+CohereLabs/cohere-transcribe-2.0 and -nano) and Cohere Transcribe 03-2026 and its finetunes (model_type cohere_asr;
+the gated Cohere repos stop at convert.py's gated check before this route); every other speech recognition type is
+refused with its reason. Design, the field by field match with
 litert-torch PR #1426 and the measurements: docs/asr-route.md.
 
   1. entry gate   config.json and the repo's files (convert.py's gated check has already run)
@@ -38,20 +39,22 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 ASR_ENV = REPO_ROOT / "asr"
 NEMO_TO_HF = ASR_ENV / "nemo_to_hf.py"  # a .nemo-only repo -> the ParakeetForTDT layout the Parakeet export reads
 EXPORTERS = {"parakeet_tdt": ASR_ENV / "export_parakeet_tdt.py",
-             "cohere_asr_v2": ASR_ENV / "export_cohere_asr_v2.py"}
+             "cohere_asr_v2": ASR_ENV / "export_cohere_asr_v2.py",
+             "cohere_asr": ASR_ENV / "export_cohere_asr.py"}
 # Each exporter's window: the export arguments the lock records. Parakeet = litert-community/parakeet-tdt-0.6b-v3's
-# 5 s stateful export; Cohere Transcribe 2 = the Whisper runtime's 30 s window with 192 token slots (the decoder
-# prompt's 6 included; transformers wrote 126 for the longest LibriSpeech dummy clip, 29.4 s).
+# 5 s stateful export; Cohere Transcribe (both types) = the Whisper runtime's 30 s window with 192 token slots (the
+# decoder prompt included: 6 tokens for cohere_asr_v2, 10 for cohere_asr; transformers wrote 126 for the longest
+# LibriSpeech dummy clip, 29.4 s, with cohere_asr_v2's nano).
 WINDOWS = {"parakeet_tdt": {"input_sec": 5.0, "stateful_after": 4},
-           "cohere_asr_v2": {"input_sec": 30.0, "decode_tokens": 192}}
+           "cohere_asr_v2": {"input_sec": 30.0, "decode_tokens": 192},
+           "cohere_asr": {"input_sec": 30.0, "decode_tokens": 192}}
 # Standalone speech recognition model types this route answers for (with a refusal when unsupported).
 # LLM-based speech recognition (qwen3_asr, granite_speech, voxtral, ...) is not here: those are audio-in
 # LLM bundles (LlmMetadata + an audio encoder), REPRODUCE.md "Qwen3-ASR-1.7B" and the other audio-in entries.
 STANDALONE_ASR = {
     "parakeet_tdt": None,
     "cohere_asr_v2": None,
-    "cohere_asr": "Cohere Transcribe (03-2026: a FastConformer with relative-position attention and a Transformer "
-                  "decoder) is not exported by this route yet; it exports cohere_asr_v2 (Cohere Transcribe 2)",
+    "cohere_asr": None,
     "parakeet_ctc": "an encoder-only CTC graph (Speech2TextMetadata TF_LITE_AUDIO_ENCODER); this route exports "
                     "TDT only so far",
     "parakeet_rnnt": "RNN-T without durations: LiteRT-LM v0.19.0's Parakeet runtime decodes TDT logits",
@@ -135,8 +138,8 @@ def run(cv, args, report, info, api, out_dir):
                                         "route knows"
         cv.refuse(report, "asr_unsupported", f"{mt}: {why}",
                   "supported: model_type parakeet_tdt (transformers ParakeetForTDT, e.g. "
-                  "nvidia/parakeet-tdt-0.6b-v3) and cohere_asr_v2 (CohereLabs/cohere-transcribe-2.0, -nano); "
-                  "docs/asr-route.md lists the rest")
+                  "nvidia/parakeet-tdt-0.6b-v3), cohere_asr_v2 (CohereLabs/cohere-transcribe-2.0, -nano) and "
+                  "cohere_asr (Cohere Transcribe 03-2026 and its finetunes); docs/asr-route.md lists the rest")
     if args.recipe != "int8":
         cv.refuse(report, "asr_recipe", f"--recipe {args.recipe}: the ASR route writes int8 weights only "
                   "(dynamic_wi8_afp32, the form of litert-community/parakeet-tdt-0.6b-v3's i8 file)",
@@ -207,7 +210,7 @@ def run(cv, args, report, info, api, out_dir):
         export_args += ["--" + k.replace("_", "-"), str(v)]
     export_args += ["--recipe", "int8"]
     check_args = []  # not in the lock: they choose the export's own checks, not the bytes
-    if mt == "cohere_asr_v2":
+    if mt in ("cohere_asr_v2", "cohere_asr"):
         # the Cohere export checks its graphs on the gate's first clip (random features give no transcript),
         # written as .npy in the asr/ environment (the converter's environment has no parquet reader)
         work.mkdir(parents=True, exist_ok=True)

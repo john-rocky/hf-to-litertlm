@@ -52,7 +52,7 @@ transformers 5.14.1).
 |---|---|---|
 | `parakeet_tdt` (transformers `ParakeetForTDT`) | converted | nvidia/parakeet-tdt-0.6b-v3 and finetunes saved with transformers |
 | `cohere_asr_v2` (Cohere Transcribe 2) | converted, as the Whisper type | CohereLabs/cohere-transcribe-2.0-nano (run); -2.0 has the same model_type (not run); the section [Cohere Transcribe 2](#cohere-transcribe-2-cohere_asr_v2-the-whisper-type) |
-| `cohere_asr` (Cohere Transcribe 03-2026) | refused | its FastConformer with relative-position attention and its decoder are not exported yet |
+| `cohere_asr` (Cohere Transcribe 03-2026 and its finetunes) | converted, as the Whisper type | `asr/export_cohere_asr.py` over transformers 5.14.1's own `CohereAsrForConditionalGeneration`; the gated Cohere repos (03-2026, arabic-07-2026) stop at convert.py's gated check; the section [Cohere Transcribe 03-2026](#cohere-transcribe-03-2026-cohere_asr) |
 | `parakeet_ctc` | refused | an encoder-only CTC graph (`TF_LITE_AUDIO_ENCODER`); this route exports TDT only so far |
 | `parakeet_rnnt` | refused | RNN-T without durations; the v0.19.0 Parakeet runtime decodes TDT logits |
 | `whisper`, `moonshine` | refused | their encoder-decoder graphs are not exported by this route; litert-torch's own `Whisper` and `Moonshine` wrappers (transformers models, no NeMo) get their Speech2TextMetadata in PR #1426 |
@@ -202,7 +202,7 @@ featurizer tensors skipped). The bundle (604,336,912 B, sha256
 `32f3c60dd81ccf1f47b7842e3567a5932d0ab42fe6952fed4a9ac19f8f06a765`) passed the 73-clip gate at WER 0.0313. NeMo
 3.0.0's own `transcribe` of the same 73 clips (the whole clip at once, greedy, CPU) gives WER 0.0287; the bundle's
 text is the same as NeMo's on 57 of the 73 clips after the gate's normalization, 20 word edits of 1,147. Peak
-resident set 15.78 GB, 3:46 for the whole run.
+resident set 16.16 GB (15,779,492 KiB), 3:46 for the whole run.
 
 ## Cohere Transcribe 2 (`cohere_asr_v2`): the Whisper type
 
@@ -269,7 +269,7 @@ CohereLabs/cohere-transcribe-2.0-nano at `5c711e69110b7a9759876fe2e1ad4d831ab7bd
   the same 25 tokens on that clip from features computed by the export.
 - export 76 s; int8 `.tflite` 450,837,312 B; the bundle 451,279,680 B, sha256
   `728798b83f9c634cc300f91ba3c105fdf6a3f83e0f0194d4ddfcd7bee1d6d299`. `scripts/verify_lock.py` on its lock
-  rebuilt the same bytes (MATCH, 84 s; the rebuild runs with `--no-gate`). Peak resident set 13.06 GB, 3:20 for the
+  rebuilt the same bytes (MATCH, 84 s; the rebuild runs with `--no-gate`). Peak resident set 13.37 GB (13,060,100 KiB), 3:20 for the
   whole run.
 - the 73-clip gate (MediaPipe 1.2.0, CPU): WER 0.0278.
 - against the author's model (transformers main, `apply_transcription_request(language="en")`, greedy) on
@@ -279,6 +279,37 @@ CohereLabs/cohere-transcribe-2.0-nano at `5c711e69110b7a9759876fe2e1ad4d831ab7bd
   each, so the runtime splits each into 2 or 3 windows: 4/151, 4/152 and 1/145 word edits (WER 0.0201).
 - the same export with `--language auto` (before the review changes of the exporter): the 73-clip gate WER 0.0287;
   against the author's model with `language=None` on the first 8 clips, 7 texts the same, 5 word edits of 198.
+
+## Cohere Transcribe 03-2026 (`cohere_asr`)
+
+The first Cohere Transcribe (CohereLabs/cohere-transcribe-03-2026 and its finetunes, such as
+CohereLabs/cohere-transcribe-arabic-07-2026) is another attention encoder-decoder: a FastConformer encoder
+(48 × 1280, relative-position attention, LayerNorm, batch norm) and an 8-layer Transformer decoder (LayerNorm, ReLU
+feed-forward, a stored position table, an output projection with bias). transformers 5.14.1 reads it itself, the
+original NeMo-style `config.json` and tensor names included, so `asr/export_cohere_asr.py` loads it with
+`CohereAsrForConditionalGeneration` and writes the same Whisper-type file as the Cohere Transcribe 2 export (the
+same signatures, the encoder's own padding mask, the stateless decoder), with the arithmetic written out so that
+the padding is masked with a finite key bias. The decoder prompt is transformers' `CohereAsrProcessor` prompt,
+10 tokens: `▁ <|startofcontext|> <|startoftranscript|> <|emo:undefined|> <|en|> <|en|> <|pnc|> <|noitn|>
+<|notimestamp|> <|nodiarize|>` for English (`--language` picks another of the model's languages).
+
+The two Cohere repos of this type are gated (sign-in, approved automatically), and convert.py refuses gated repos
+before this route; an ungated finetune takes it by itself.
+
+Measured (2026-12-08, the same server), CohereLabs/cohere-transcribe-arabic-07-2026 at
+`b4ed00974b7adaf3089eb34eaecb9c7f955b49e7`, through the export, the pack and the 73-clip check as separate steps (the repo is
+gated):
+
+- against transformers 5.14.1 on the first LibriSpeech clip: largest differences 7.15e-7 in the encoder output and
+  2.10e-5 in the decoder logits, the same argmax at every position; the PyTorch arithmetic and the float32 and int8
+  `.tflite` decode the same 22 tokens.
+- export 837 s, peak resident set 54.65 GB (53,371,532 KiB); int8 `.tflite` 2,054,280,752 B. One graph serves every language: the
+  English and the Arabic files differ only in the metadata's prompt (2,054,723,120 B each).
+- the English file: the 73-clip gate WER 0.0183; against the author's model (transformers,
+  `processor(audio, language="en")`, greedy, 448 new tokens) on the first 8 clips, 7 texts the same, 1 word edit
+  of 199.
+- the Arabic file on the repo's two Arabic examples (`examples/sample1.wav`, `sample2.wav`): the same text as the
+  author's model with `language="ar"` on both.
 
 ## Not done yet
 

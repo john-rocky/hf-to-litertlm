@@ -6488,3 +6488,16 @@ A repo with no `config.json` and one `.nemo` file takes the speech recognition r
 
 - The file: 604,336,912 B, sha256 `32f3c60dd81ccf1f47b7842e3567a5932d0ab42fe6952fed4a9ac19f8f06a765` (x86-64 Ubuntu 24.04.5, `PYTHONHASHSEED=0`), from `parakeet-tdt-0.6b-v2.nemo` sha256 `d99e39955c9d3d0350d8fb7c75e40c64a2b2eaeb003883d7c941fd2e8747b28c`.
 - The checks: the 73-clip gate through MediaPipe 1.2.0 on the CPU: WER 0.0313. NeMo 3.0.0's own transcripts of the same clips: WER 0.0287; the bundle gives NeMo's text on 57 of the 73 clips (20 word edits of 1,147).
+
+## Cohere Transcribe Arabic (`cohere_asr`, a gated repo) — the export, the pack and the check as separate steps (2026-12-08)
+
+An ungated `cohere_asr` repo takes the speech recognition route by itself (`uv run python scripts/convert.py <org>/<cohere_asr finetune>`). CohereLabs/cohere-transcribe-arabic-07-2026 is gated, which convert.py refuses, so its file was made by the route's own steps on a local copy of the repo at `b4ed00974b7adaf3089eb34eaecb9c7f955b49e7`:
+
+```bash
+uv run python asr/smoke.py --parquet <the gate's LibriSpeech parquet> --save-clip check_clip.npy   # in the asr/ environment
+uv run python asr/export_cohere_asr.py <snapshot> work --language en --clip-npy check_clip.npy        # -> work/asr_model_int8.tflite
+uv run python asr/pack_speech2text.py work/asr_model_int8.tflite <snapshot>/tokenizer.json \
+  work/speech2text_metadata.json cohere-transcribe-arabic-07-2026_en_int8.litertlm                  # in the asr/ environment
+```
+
+The Arabic file is the same graph with the Arabic prompt in its metadata (`decode_start_token_ids` 13764, 7, 4, 16, 28, 28, 5, 9, 11, 13; the English prompt has 62 for both language tokens). [`docs/asr-route.md`](docs/asr-route.md), section "Cohere Transcribe 03-2026", has the measurements: transformers 5.14.1 against the export's arithmetic (encoder within 7.2e-7, logits within 2.1e-5, the same argmax), the English file's 73-clip WER 0.0183 and 7 of 8 clips the same text as the author's model, the Arabic file the same text as the author's model on the repo's two Arabic examples.
