@@ -96,6 +96,17 @@ class FailureLine(unittest.TestCase):
                                "degenerate")
         self.assertIn("the source model itself loops or gives no answer", failure("generate", what)["hint"])
 
+    def test_reference_comparison_hints(self):  # --reference: only the comparison tells shared from new loops
+        shared = {"outcome": "source_failure_reproduced", "lost_correct": [], "newly_degenerate": [],
+                  "also_degenerate_in_source": [DEC]}
+        what = cv.gate_failure_what(dict(gate(0, True), source_comparison=shared), 6)
+        self.assertTrue(what.endswith("; all degenerate replies also fail in float32"))
+        self.assertIn("retains its correct answers", failure("generate", what)["hint"])
+        new = dict(shared, outcome="bundle_regression", newly_degenerate=["capital=Tokyo"])
+        what = cv.gate_failure_what(dict(gate(0, True), source_comparison=new), 6)
+        self.assertTrue(what.endswith("; 1 newly degenerate"))
+        self.assertIn("next-token logits", failure("generate", what)["hint"])
+
     def test_source_answers_more(self):
         what = cv.gate_failure_what(gate(4), 6, src(5))
         self.assertEqual(what, "8-question check 4/8 (bar 6/8); the source model in float32: 5/8")
@@ -176,6 +187,18 @@ class Applies(unittest.TestCase):
                                                                   "--content", "parts"])
         self.assertNotEqual(own, (cv.source_reference(self.args, self.report(), self.out, 512, True) or {})
                             .get("file"))  # each run its own file
+
+    def test_source_run_explains_shared_degeneration(self):
+        g = gate(1, True, [ADD])
+        for q in g["questions"]:
+            q["degenerate"] = q["label"] == DEC
+        s = cv.source_reference(self.args, self.report(), self.out, 512, True, gate=g)
+        self.assertEqual(s["comparison"], {"outcome": "source_failure_reproduced",
+                                           "lost_correct": [], "newly_degenerate": [],
+                                           "also_degenerate_in_source": [DEC]})
+        what = cv.gate_failure_what(g, 6, s)
+        self.assertIn("all degenerate replies also fail in float32", what)
+        self.assertIn("the source model itself loops or gives no answer", failure("generate", what)["hint"])
 
     def test_another_repos_file_is_not_read(self):
         self.written["model"] = "other/model-that-is-not-a-local-dir"

@@ -171,9 +171,8 @@ class ReferenceFileError(ValueError):
     pass
 
 
-def reference_score(path):
-    """(score, {label: ok}) of the source model's own answers to the 8 questions, read from a float32 reference
-    run (see the module doc) and judged by answer_ok on strip_think(decoded_text). Each question must appear
+def reference_answers(path):
+    """Final float32 answers by gate label, with thoughts stripped. Each question must appear
     exactly once, as messages equal to one user message whose content is the question and SUFFIX. Raises ReferenceFileError otherwise."""
     try:
         data = json.loads(Path(path).read_text())
@@ -184,8 +183,8 @@ def reference_score(path):
     prompts = data.get("prompts")
     if not isinstance(prompts, list):
         raise ReferenceFileError(f"reference {path} has no prompts list")
-    oks = {}
-    for label, q, pat in QUESTIONS:
+    answers = {}
+    for label, q, _ in QUESTIONS:
         want = [{"role": "user", "content": q + SUFFIX}]
         hits = [p for p in prompts if isinstance(p, dict) and p.get("messages") == want]
         if len(hits) != 1:
@@ -193,8 +192,31 @@ def reference_score(path):
         text = hits[0].get("decoded_text")
         if not isinstance(text, str):
             raise ReferenceFileError(f"reference {path}: question {label!r} has no decoded_text")
-        oks[label] = answer_ok(pat, strip_think(text))
+        answers[label] = strip_think(text)
+    return answers
+
+
+def score_answers(answers):
+    """Return the total and per-question correctness of stripped final answers."""
+    oks = {label: answer_ok(pat, answers[label]) for label, _, pat in QUESTIONS}
     return sum(oks.values()), oks
+
+
+def reference_score(path):
+    return score_answers(reference_answers(path))
+
+
+def compare_failures(answers, correct, questions):
+    """Compare each gate check on the same question. An answer can be both correct and repetitive."""
+    source_degenerate = {label for label, text in answers.items() if not text.strip() or degenerate(text)}
+    lost = [q["label"] for q in questions if correct[q["label"]] and not q["ok"]]
+    new = [q["label"] for q in questions if q["degenerate"] and q["label"] not in source_degenerate]
+    return {
+        "outcome": "bundle_regression" if lost or new else "source_failure_reproduced",
+        "lost_correct": lost,
+        "newly_degenerate": new,
+        "also_degenerate_in_source": [q["label"] for q in questions if q["degenerate"] and q["label"] in source_degenerate],
+    }
 
 
 class VerifierStartupError(RuntimeError):
@@ -280,7 +302,8 @@ def main():
     bar, ref = args.min_correct, None
     if args.reference:
         try:
-            ref_score, ref_oks = reference_score(args.reference)
+            answers = reference_answers(args.reference)
+            ref_score, ref_oks = score_answers(answers)
         except ReferenceFileError as e:
             print(f"ERROR: {e}", file=sys.stderr)
             return 2
@@ -347,6 +370,7 @@ def main():
             "median_decode_tok_s": median_tok,
             "min_correct": bar, "passed": passed,
             **({"min_correct_asked": args.min_correct, "reference": ref} if ref else {}),
+            **({"source_comparison": compare_failures(answers, ref_oks, results)} if ref and any_degen else {}),
             "questions": [{k: r[k] for k in ("label", "ok", "retried", "degenerate", "answer")}
                           for r in results],
         }

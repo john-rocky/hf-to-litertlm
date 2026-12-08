@@ -2366,11 +2366,12 @@ def source_screen(args, report, out_dir, max_tokens, plain):
     return screen
 
 
-def source_reference(args, report, out_dir, max_tokens, plain):
+def source_reference(args, report, out_dir, max_tokens, plain, gate=None):
     """The source model's own answers to the 8 questions (scripts/source_reference.py: transformers in float32 on
     CPU, greedy, the repo's chat template in the content form the bundle's template was proven in), for a stock bundle
     below the bar. Recorded as report["source_reference"] and returned ({score, degenerate, empty, right, file,
-    seconds}); None when it does not apply (a local model, an adapter merge or an edited source, no chat template,
+    seconds}, with a per-question comparison for a degenerate gate); None when it does not apply (a local model,
+    an adapter merge or an edited source, no chat template,
     more than SOURCE_REFERENCE_MAX_PARAMS parameters) or its run fails (the report then records the run's last error
     line). The file is this run's own (named by the revision and a random token) and must name this repo and
     revision; the score, the questions answered right and the looping are read again from its answers (verify_quality's
@@ -2389,7 +2390,7 @@ def source_reference(args, report, out_dir, max_tokens, plain):
     sys.stdout.write(proc.stdout)
     sys.stderr.write(proc.stderr)
     report["stage"] = stage
-    from verify_quality import QUESTIONS, SUFFIX, ReferenceFileError, degenerate, reference_score, strip_think
+    from verify_quality import ReferenceFileError, compare_failures, degenerate, reference_answers, score_answers
     err = data = None
     try:
         data = json.loads(path.read_text()) if proc.returncode == 0 else None
@@ -2400,10 +2401,9 @@ def source_reference(args, report, out_dir, max_tokens, plain):
         elif data and not str(data.get("source", "")).endswith(SOURCE_RUN):
             err = f"{path.name} does not say {SOURCE_RUN} wrote it"
         elif data:
-            score, oks = reference_score(path)  # each question exactly once, as one user message
-            answers = [strip_think(next(p for p in data["prompts"] if isinstance(p, dict) and p.get("messages") ==
-                                        [{"role": "user", "content": q + SUFFIX}])["decoded_text"])
-                       for _, q, _ in QUESTIONS]
+            by_label = reference_answers(path)
+            answers = by_label.values()
+            score, oks = score_answers(by_label)
     except (OSError, ValueError, ReferenceFileError, KeyError, TypeError, AttributeError, StopIteration) as e:
         err = first_line(f"{path.name}: {type(e).__name__}: {e}")
     if not data or err:
@@ -2416,6 +2416,8 @@ def source_reference(args, report, out_dir, max_tokens, plain):
               "thinking_template": data.get("thinking_template"),
               "turn_end": data.get("turn_end"), "marked": int(data.get("marked") or 0), "file": str(path),
               "seconds": round(time.time() - t0)}
+    if gate and gate["degenerate"]:
+        source["comparison"] = compare_failures(by_label, oks, gate["questions"])
     report["source_reference"] = source
     return source
 
@@ -2465,7 +2467,7 @@ def gate_summary(gate, recipe, gate_backend):
     if not gate:
         return None
     g = {k: gate[k] for k in ("score", "of", "degenerate", "passed")}
-    g.update({k: gate[k] for k in ("min_correct", "reference", "lost") if k in gate})
+    g.update({k: gate[k] for k in ("min_correct", "reference", "lost", "source_comparison") if k in gate})
     if not recipe:
         g.update(engine="litert-lm CLI (scripts/litert_lm_cli_verifier.py)", backend=gate_backend or "cpu")
     return g
@@ -2489,7 +2491,14 @@ def gate_failure_what(g, min_correct, source=None, template_absent=False, harnes
         what += f"; the source model in float32: {g['reference']['score']}/8"
     elif template_absent:
         what += "; the repo has no chat template"
-    lost = g.get("lost") or (source or {}).get("lost")
+    comparison = g.get("source_comparison") or (source or {}).get("comparison", {})
+    if comparison:
+        new = comparison["newly_degenerate"]
+        if new:
+            what += f"; {len(new)} newly degenerate"
+        else:
+            what += "; all degenerate replies also fail in float32"
+    lost = g.get("lost") or (source or {}).get("lost") or comparison.get("lost_correct")
     if lost:  # last, and short: the failure line keeps 200 characters
         what += ("; wrong on " + (", ".join(lost) if len(lost) <= 2 else f"{len(lost)} questions")
                  + " the source model answers right")
@@ -2565,7 +2574,7 @@ def finish_conversion(args, report, out_dir, bundle, lock, lock_path, *, recipe=
             # below the bar: the source model's own answers tell a conversion that lost answers from a source
             # model that does not reach the bar (or loops) itself
             source = source_reference(args, report, out_dir, max_tokens,
-                                      plain=merged_dir is None and normalized_dir is None)
+                                      plain=merged_dir is None and normalized_dir is None, gate=gate)
             if source:
                 source["lost"] = lost_answers(source["right"], gate)
         report["gate"] = gate_summary(gate, recipe, gate_backend)

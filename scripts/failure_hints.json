@@ -103,6 +103,20 @@
       "source": "KorshLAB/KorshZero-0.33B and stanfordasl/diet-traj-olmo2-medium-dolma-dense-seed4 (2026-12-08)"
     },
     {
+      "id": "degenerate_gate_regression",
+      "stages": ["generate"],
+      "match": "\\d newly degenerate|all degenerate replies also fail in float32; wrong on",
+      "hint": "compare the prompt IDs and next-token logits on the questions listed under lost_correct or newly_degenerate in the conversion report",
+      "source": "Grand011/Voidling-67M-Instruct int8 on Linux CPU: both score 1/8, but the bundle alone loops after answering Tokyo (2026-12-08)"
+    },
+    {
+      "id": "shared_degeneracy",
+      "stages": ["generate"],
+      "match": "all degenerate replies also fail in float32$",
+      "hint": "the float32 reference already fails these checks and the bundle retains its correct answers; keep the failed quality verdict",
+      "source": "nanopidor/nodream-1-lite int8 on Linux CPU: 0/8 and the same seven degenerate questions as float32 (2026-12-08)"
+    },
+    {
       "id": "quality_gate",
       "stages": [
         "generate"

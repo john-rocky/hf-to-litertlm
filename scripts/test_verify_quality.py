@@ -213,6 +213,17 @@ class ReferenceBar(unittest.TestCase):
         self.assertEqual((rc, report["score"], report["min_correct"], report["degenerate"], report["passed"]),
                          (1, 5, 4, True, False))
 
+    def test_compare_degenerate_replies_by_question(self):
+        # Both runs loop on French. Only the bundle loses Tokyo and ends inside a thought.
+        reference = dict(RIGHT8, **{"thanks(fr)=merci": "merci " * 12})
+        bundle = dict(reference, **{"capital=Tokyo": "<think>Tokyo"})
+        rc, report = self.gate(bundle, "--reference", str(self.reference(reference)))
+        self.assertEqual((rc, report["passed"]), (1, False))
+        self.assertEqual(report["source_comparison"], {
+            "outcome": "bundle_regression", "lost_correct": ["capital=Tokyo"], "newly_degenerate": ["capital=Tokyo"],
+            "also_degenerate_in_source": ["thanks(fr)=merci"],
+        })
+
     def test_reference_reasoning_not_scored(self):
         """The reference's answer is read after its reasoning, as the candidate's is."""
         think = dict(ALDER_FLOAT32, **{"rhyme=blue": "<think>violets are blue</think>violet",
