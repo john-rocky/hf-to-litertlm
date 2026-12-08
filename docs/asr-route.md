@@ -67,8 +67,9 @@ blank that is not the last token, or framing other than the runtime's Parakeet d
 hop, n_fft 512, pre-emphasis 0.97). The mel bin count is
 not compared with the runtime's default of 128: the bundle's metadata names it (`log_mel_spectrogram_config.n_mels`)
 when it is not 128, and the v0.19.0 runtime reads it (`omni/speech2text/asr_session.cc`: `if (l.has_n_mels())
-cfg.n_mels = l.n_mels();`; MediaPipe 1.2.0's `AudioTranscriber` read it too, section [NeMo `.nemo`
-repos](#nemo-nemo-repos)). The feature extractor's `feature_size` must equal the encoder's `num_mel_bins`.
+cfg.n_mels = l.n_mels();`; MediaPipe 1.2.0's `AudioTranscriber` runs such a bundle, section [NeMo `.nemo`
+repos](#nemo-nemo-repos)). The feature extractor's `feature_size` must equal the encoder's `num_mel_bins` (a processor
+config without `feature_size` stands for transformers' default of 80).
 A repo without `processor_config.json` (moondream/parakeet-ultra ships `config.json`, the weights and
 `tokenizer.json` only) is taken with the default framing and the encoder's `num_mel_bins` as the mel bin count,
 and the report says so.
@@ -220,19 +221,20 @@ text is the same as NeMo's on 57 of the 73 clips after the gate's normalization,
 resident set 16.16 GB (15,779,492 KiB), 3:46 for the whole run.
 
 nvidia/parakeet-tdt-1.1b at `53276c6469d1f17a1352e30c4d11be3d0d7e9575` (`parakeet-tdt-1.1b.nemo`, sha256
-`9c563d52bdffeacbac0c5b894fdea9be82fea3a6bd8bb8018ff57888e2b5d988`; 2026-12-08, a 16-core rented Linux host with
-another job beside it): 80 mel bins, vocabulary 1,025 (blank 1024), a 42 × 1024 encoder, durations 0..4. The bundle
-(1,047,690,480 B, sha256 `05dc2b82b5cee3e79ceabb2f9ef748a0824badd9c438d06dd5551f2c001a3cc5`) carries `n_mels: 80` in
-its metadata, and its `encode` input is [1, 80, 500]; MediaPipe 1.2.0 read the 80 and the bundle passed the 73-clip
-gate at WER 0.0348. NeMo 3.0.0's own `transcribe` of the same clips gives WER 0.0191; the bundle's text is the same as
-NeMo's on 52 of the 73 clips, 25 word edits of 1,147. The gap is not the int8 weights: the same export's float32 graph,
-packed the same way and run through the same gate, gives WER 0.0330 and NeMo's text on the same 52 clips (25 word
-edits of 1,147 again), and the int8 and float32 bundles give the same text on 70 of the 73 clips (3 word edits). Of
-the 21 clips whose text differs from NeMo's, 20 differ by one or two words and one by three; the bundle's extra words
-include a word or syllable written twice ("quilter ter", "importance importance") and a short word at a clip's end
-("i", "he"). NeMo reads each clip whole, the runtime in 5 s windows; whether the windows, the runtime's 80-bin front end or the
-exported encoder makes the difference was not separated. Peak resident set 29.01 GB (28,327,848 KiB), 6:43
-for the whole run with the archive already cached (converter 45cf0d0).
+`9c563d52bdffeacbac0c5b894fdea9be82fea3a6bd8bb8018ff57888e2b5d988`; 2026-12-08, a 16-core rented Linux host): 80 mel
+bins, vocabulary 1,025 (blank 1024), a 42 × 1024 encoder, durations 0..4. The bundle (1,047,690,480 B, sha256
+`05dc2b82b5cee3e79ceabb2f9ef748a0824badd9c438d06dd5551f2c001a3cc5`) carries `n_mels: 80` in its metadata and its
+`encode` input is [1, 80, 500]; it passed the 73-clip gate through MediaPipe 1.2.0 at WER 0.0348. NeMo 3.0.0's own
+`transcribe` of the same clips gives WER 0.0191 (22 word errors against the bundle's 40); the bundle's text is the same
+as NeMo's on 52 of the 73 clips, 25 word edits of 1,147. Most of that gap is not the int8 weights: the float32 graph of
+the same export (an earlier run with the same change, whose int8 file is the same bytes), packed the same way and run
+through the same gate, gives WER 0.0330 (16 of the 18 extra word errors remain) and NeMo's text on the same 52 clips;
+the int8 and float32 bundles give the same text on 70 of the 73 clips (3 word edits). Of the 21 clips whose text
+differs from NeMo's, 20 differ by one or two words and one by three; the bundle's extra words include a word or
+syllable written twice ("quilter ter", "importance importance") and a short word at a clip's end ("i", "he"). NeMo
+reads each clip whole, the runtime in 5 s windows; whether the windows, the runtime's 80-bin front end or the exported
+encoder makes the difference was not separated. Peak resident set 29.01 GB (28,327,848 KiB), 6:43 for the whole run
+with the archive already cached (converter 45cf0d0).
 
 ## Cohere Transcribe 2 (`cohere_asr_v2`): the Whisper type
 

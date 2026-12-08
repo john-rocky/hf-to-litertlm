@@ -126,10 +126,16 @@ def check_config(cfg, fe):
         why.append(f"blank_token_id {cfg.blank_token_id} is not the last of vocab_size {cfg.vocab_size}")
     # the mel bin count is not compared with the runtime's default: the bundle's metadata names it (n_mels) when it
     # is not 128, and the runtime reads it (v0.19.0 omni/speech2text/asr_session.cc: `if (l.has_n_mels())
-    # cfg.n_mels = l.n_mels();`). The feature extractor must make what the encoder reads.
-    if fe and "feature_size" in fe and int(fe["feature_size"]) != enc.num_mel_bins:
-        why.append(f"feature extractor feature_size={fe['feature_size']!r}, the encoder reads num_mel_bins "
-                   f"{enc.num_mel_bins}")
+    # cfg.n_mels = l.n_mels();`). The feature extractor must make what the encoder reads: a processor config without
+    # feature_size makes transformers' default (TRANSFORMERS_FEATURE_SIZE), and the runtime refuses n_mels <= 0.
+    if not (isinstance(enc.num_mel_bins, int) and enc.num_mel_bins > 0):
+        why.append(f"encoder num_mel_bins {enc.num_mel_bins!r} is not a positive whole number")
+    if fe is not None:
+        fs = fe.get("feature_size", TRANSFORMERS_FEATURE_SIZE)
+        if not (isinstance(fs, (int, float)) and float(fs) == enc.num_mel_bins):
+            why.append(f"feature extractor feature_size={fs!r}"
+                       f"{'' if 'feature_size' in fe else ' (transformers default)'}, the encoder reads num_mel_bins "
+                       f"{enc.num_mel_bins}")
     for k, v in (fe or {}).items():
         if k != "feature_size" and k in RUNTIME_FRONT_END and abs(float(v) - RUNTIME_FRONT_END[k]) > 1e-6:
             why.append(f"feature extractor {k}={v!r}, the runtime's Parakeet front end is {RUNTIME_FRONT_END[k]}")
@@ -140,6 +146,7 @@ def check_config(cfg, fe):
 # mel bin count (feature_size) is the one default the bundle's metadata overrides (log_mel_spectrogram_config.n_mels)
 RUNTIME_FRONT_END = {"feature_size": 128, "sampling_rate": 16000, "hop_length": 160, "win_length": 400,
                      "n_fft": 512, "preemphasis": 0.97}
+TRANSFORMERS_FEATURE_SIZE = 80  # ParakeetFeatureExtractor's default feature_size (transformers 5.14.1)
 
 
 def feature_extractor_config(snapshot):
@@ -213,7 +220,8 @@ def main():
     u_slots = a.stateful_after if a.stateful_after > 0 else math.ceil(a.input_sec * 8 / 32) * 32
     L, H = cfg.num_decoder_layers, cfg.decoder_hidden_size
     n_dur = len(cfg.durations)
-    rec["front_end"] = {"processor_config": fe, "assumed": RUNTIME_FRONT_END if fe is None else None}
+    rec["front_end"] = {"processor_config": fe, "assumed": None if fe is not None else
+                        dict(RUNTIME_FRONT_END, feature_size=cfg.encoder_config.num_mel_bins)}
     rec["shapes"] = {"n_mels": cfg.encoder_config.num_mel_bins, "mel_frames": n_frames, "u_slots": u_slots, "lstm": [L, 1, H],
                      "logits_last": cfg.vocab_size + n_dur, "blank": cfg.blank_token_id, "durations": n_dur}
 
