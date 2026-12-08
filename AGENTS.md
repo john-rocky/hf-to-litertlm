@@ -6,8 +6,8 @@ files". This file routes; the README has the commands.
 
 **What this is.** A converter from open-weight Hugging Face LLMs and VLMs to `.litertlm` files
 for Google's [LiteRT-LM](https://github.com/google-ai-edge/LiteRT-LM) runtime, plus the recipe
-and the measurement record for 120 published conversions (112 in
-[litert-community](https://huggingface.co/litert-community) on Hugging Face, 8 under
+and the measurement record for 121 published conversions (112 in
+[litert-community](https://huggingface.co/litert-community) on Hugging Face, 9 under
 [mlboydaisuke](https://huggingface.co/mlboydaisuke)). Independent converter, not affiliated
 with Google.
 
