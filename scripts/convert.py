@@ -1425,6 +1425,33 @@ def install_moe_sequential(report, cfg):
     print("moe: litert_moe_sequential (each expert with the model's own activation; litert_moe is Gemma's GELU op)")
 
 
+def install_tokenizer_null_guard(report):
+    """litert-torch 0.9.4's export_tokenizer saves the HF tokenizer.json and then runs _maybe_patch_tokenizer, which
+    reads data.get('pre_tokenizer', {}).get('type'). A tokenizer.json that holds "pre_tokenizer": null (a Llama-style
+    BPE whose word marker comes from the normalizer, e.g. microsoft/Phi-tiny-MoE-instruct) raises AttributeError there;
+    export_tokenizer's broad except then converts the tokenizer to sentencepiece instead, and that file carries an
+    empty piece, so LiteRT-LM refuses the bundle at engine creation ("piece must not be empty", measured 2026-12-09).
+    The patch only rewrites a Metaspace pre-tokenizer, so a file whose pre_tokenizer or model is not an object needs
+    none: it is skipped and the saved tokenizer.json goes into the bundle as it is."""
+    from litert_torch.generative.export_hf.core import export_lib
+    patch = export_lib._maybe_patch_tokenizer
+
+    def guarded(tokenizer_path):
+        if str(tokenizer_path).endswith(".json"):
+            try:
+                data = json.loads(Path(tokenizer_path).read_text())
+            except (OSError, ValueError):
+                return patch(tokenizer_path)
+            if isinstance(data, dict) and not (isinstance(data.get("pre_tokenizer"), dict)
+                                               and isinstance(data.get("model"), dict)):
+                report["decisions"]["tokenizer_patch"] = "skipped (pre_tokenizer or model is not an object)"
+                print("tokenizer: litert-torch's Metaspace patch skipped (tokenizer.json pre_tokenizer is "
+                      f"{type(data.get('pre_tokenizer')).__name__}); the HF tokenizer.json goes in as saved")
+                return None
+        return patch(tokenizer_path)
+    export_lib._maybe_patch_tokenizer = guarded
+
+
 def install_int4_scale_floor(report):
     """int4 only: floor every blockwise 4-bit symmetric scale at 2^-14 before the weights are
     quantized with it. ai-edge-quantizer can return a zero or subnormal fp16 block scale for a
@@ -2190,6 +2217,7 @@ def main():
         StageTracker(report).install()
         install_static_longrope(report, src_cfg, export_kwargs.get("cache_length", EXPORT_DEFAULTS["cache_length"]))
         install_moe_sequential(report, src_cfg)
+        install_tokenizer_null_guard(report)
         if args.int4:
             install_int4_scale_floor(report)
         report["stage"] = "load"
@@ -2677,6 +2705,22 @@ def prepare_template(report, export_src, out_dir):
     return record, path
 
 
+def runtime_error_line(err, code):
+    """The line that says why the runtime process failed. The last stderr line is often a LiteRT INFO line printed
+    while the engine is torn down (Phi-tiny-MoE 2026-12-09: "INFO: [accelerator_registry.cc:43] DestroyAccelerator"
+    after "engine.cc:854] Failed to create engine: INTERNAL: piece must not be empty."). An absl error line
+    (E<digits> ... ]) wins, then the last line that names an error, then the last line."""
+    for line in reversed(err):
+        m = re.match(r"E\d{4} [\d:.]+\s+\d+ \S+\] (.+)", line.strip())
+        if m:
+            return m.group(1)
+    for line in reversed(err):
+        s = line.strip()
+        if not s.startswith(("INFO", "WARNING", "I0000", "W0000")) and re.search(r"Error|Failed|INTERNAL", s):
+            return s
+    return err[-1] if err else f"exit {code}"
+
+
 def read_runtime_renders(bundle, vlm_image=None):
     """Load the packed bundle in a separate CPU process and return its engine renders."""
     cmd = [sys.executable, str(REPO_ROOT / "scripts/chat_template_dual.py"), "--runtime-render", str(bundle)]
@@ -2685,7 +2729,7 @@ def read_runtime_renders(bundle, vlm_image=None):
     proc = subprocess.run(cmd, capture_output=True, text=True)
     if proc.returncode != 0:
         err = (proc.stderr or proc.stdout).strip().splitlines()
-        fail("runtime render failed: " + (err[-1] if err else f"exit {proc.returncode}"),
+        fail("runtime render failed: " + runtime_error_line(err, proc.returncode),
              stage="engine-load", context=proc.stderr[-4000:])
     return json.loads(proc.stdout.strip().splitlines()[-1])
 
