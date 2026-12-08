@@ -320,4 +320,8 @@ gated):
   --revision 541d1f99… --smoke` to the same bundle bytes (`06547994…`, 0 word errors) and `hf-to-litertlm
   verify` on its lock to MATCH. Its first run installs two environments: the converter's (`uv.lock`) and
   `asr/` (25 packages: mediapipe 1.2.0 brings jax, jaxlib, opencv-contrib-python and matplotlib).
-- The phone runs (MediaPipe on Android / iOS, `omni_runner` on Android).
+- Phones: MediaPipe on Android and iOS is not run here. `omni_runner` on Android ran one file: the
+  CohereLabs/cohere-transcribe-2.0-nano file (sha256 `728798b8…`) on a Pixel 11 Pro (Android 17, CPU) through
+  LiteRT-LM v0.19.0's `omni_runner` (arm64, built from the v0.19.0 tag with the Linux NDK), `--model_name=whisper`:
+  the first three gate clips came out with the reference words (2026-12-08). The Parakeet files are not run on a
+  phone here.
