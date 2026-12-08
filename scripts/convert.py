@@ -750,7 +750,7 @@ def ensure_no_spurious_start_token(bundle, tokenizer_src, report, in_process=Fal
         return
     bos = tok.bos_token
     msgs = [{"role": "user", "content": "x"}]
-    source = getattr(tok, "chat_template", None)
+    source = single_template(getattr(tok, "chat_template", None))[0]
     try:
         reference = _render_template(source, bos, msgs) if source else None
         runtime = _render_template(source, "", msgs) if source else None
@@ -917,18 +917,33 @@ def hub_text(model_id, filename, revision):
         return None
 
 
+def single_template(tmpl):
+    """(template string or None, names or None) of a chat_template value. tokenizer_config.json may hold a list of
+    named templates ([{"name": "default", "template": ...}, {"name": "tool_use", ...}], NousResearch/Hermes-2-Pro-
+    Mistral-7B), which transformers loads as a dict; litert-torch's builder then takes the set for its tuple form and
+    stops at packaging, an hour into the run ("not enough values to unpack (expected 3, got 2)", host-queue #182,
+    2026-12-09). The export embeds one template: the "default" one, transformers' own pick when no tools are passed.
+    names is None for a single string (or no template)."""
+    if isinstance(tmpl, list):
+        tmpl = {t.get("name"): t.get("template") for t in tmpl if isinstance(t, dict)}
+    if isinstance(tmpl, dict):
+        default = tmpl.get("default")
+        return (default if isinstance(default, str) and default.strip() else None), sorted(str(k) for k in tmpl)
+    return (tmpl if isinstance(tmpl, str) and tmpl.strip() else None), None
+
+
 def get_chat_template(src, revision=None):
-    """The template stock export will embed: tokenizer_config's chat_template,
-    else chat_template.jinja (both observed in the wild). `src` is the local
-    dir the export reads, or a Hub id read at `revision`."""
+    """The template stock export will embed: tokenizer_config's chat_template (its "default" one when it is a set of
+    named templates), else chat_template.jinja (both observed in the wild). `src` is the local dir the export reads,
+    or a Hub id read at `revision`."""
     local = Path(src).is_dir()
     read = ((lambda name: (Path(src) / name).read_text() if (Path(src) / name).exists() else None)
             if local else (lambda name: hub_text(src, name, revision)))
     tc = read("tokenizer_config.json")
     if tc:
         try:
-            t = json.loads(tc).get("chat_template")
-            if isinstance(t, str) and t.strip():
+            t, _ = single_template(json.loads(tc).get("chat_template"))
+            if t:
                 return t
         except json.JSONDecodeError:
             pass
@@ -2752,19 +2767,27 @@ def inline_eos_token(final, original, eos, basis, sp_bundle=False):
 
 
 def prepare_template(report, export_src, out_dir):
-    """Prove the template the export would embed (the tokenizer's chat_template)
-    renders on the runtime as transformers renders it (scripts/chat_template_dual.py),
-    with the edits that needs (.get -> indexing, the dual form), and write the
-    edited template for the export's jinja_chat_template_override. Returns (lock
-    record, path or None); a template that cannot be proven stops the run before
-    the export (no bundle)."""
+    """Prove the template the export would embed (the tokenizer's chat_template, its
+    "default" one for a set of named templates) renders on the runtime as transformers
+    renders it (scripts/chat_template_dual.py), with the edits that needs (.get ->
+    indexing, the dual form), and write the edited template for the export's
+    jinja_chat_template_override (always for a named set, which the export would
+    otherwise read whole). Returns (lock record, path or None); a template that cannot
+    be proven, or a named set with no default, stops the run before the export (no
+    bundle)."""
     from transformers import AutoTokenizer
     from chat_template_dual import prove, sha
     tok = AutoTokenizer.from_pretrained(str(export_src))
-    tmpl = tok.chat_template
-    if not isinstance(tmpl, str) or not tmpl.strip():
-        # absent = no template at all (a base model); named templates (a dict) are not absent
-        absent = tmpl is None or (isinstance(tmpl, str) and not tmpl.strip())
+    tmpl, named = single_template(tok.chat_template)
+    if named is not None and tmpl is None:
+        # a set of named templates without a "default" one: the builder would stop at packaging, an hour in
+        report["decisions"]["template"] = {"form": "named", "names": named}
+        fail(f"the tokenizer holds named chat templates {named} and no 'default' one; the export embeds a single "
+             "template (litert-torch's builder stops at packaging on the set)", stage="template")
+    if tmpl is None:
+        # absent = no template at all (a base model)
+        raw = tok.chat_template
+        absent = raw is None or (isinstance(raw, str) and not raw.strip())
         report["decisions"]["template"] = {"form": "none", **({"absent": True} if absent else {})}
         return {"form": "none", "reason": "the tokenizer has no single string chat template"}, None
     report["stage"] = "template"
@@ -2785,7 +2808,12 @@ def prepare_template(report, export_src, out_dir):
         report["decisions"]["template"] = {k: record[k] for k in ("form", "edits", "classes", "basis")}
         print(f"chat template: eos_token inside the turns -> the literal {tok.eos_token!r} ({n_eos} place(s); "
               "the runtime renders the variable as \"\", transformers as the token)")
-    if final == tmpl:
+    if named is not None:
+        # the export reads tokenizer.chat_template (the whole set) unless it gets the override: always write it
+        record["named"] = {"names": named, "embedded": "default"}
+        report["decisions"]["template"]["named"] = record["named"]
+        print(f"chat template: named templates {named}; the 'default' one goes into the bundle")
+    if final == tmpl and named is None:
         print(f"chat template: unchanged (the runtime renders it as transformers does; basis "
               f"{proof['basis']})")
         return record, None
