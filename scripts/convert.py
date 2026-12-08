@@ -1440,6 +1440,45 @@ def install_moe_sequential(report, cfg):
     print("moe: litert_moe_sequential (each expert with the model's own activation; litert_moe is Gemma's GELU op)")
 
 
+def sp_missing_added(tok):
+    """The added tokens (id, text) a SentencePiece tokenizer.model does not hold, or [] when the tokenizer is not one.
+    litert-torch's export_tokenizer copies tokenizer.model into the bundle whenever the tokenizer's vocab_file is one,
+    and that file knows only its own pieces: a Mistral or Llama fine-tune whose chat tokens were added in
+    tokenizer.json (NousResearch/Hermes-2-Pro-Mistral-7B: <|im_end|> 32000 and <|im_start|> 32001 over 32,000 pieces)
+    gets a bundle that reads "<|im_start|>" as seven text pieces where transformers reads one id (measured
+    2026-12-09)."""
+    vocab_file = str(getattr(tok, "vocab_file", "") or "")
+    if not vocab_file.endswith("tokenizer.model") or not Path(vocab_file).exists():
+        return []
+    import sentencepiece as spm
+    count = spm.SentencePieceProcessor(model_file=vocab_file).get_piece_size()
+    return sorted((int(i), t.content) for i, t in getattr(tok, "added_tokens_decoder", {}).items() if int(i) >= count)
+
+
+def install_tokenizer_json_for_added(report):
+    """When tokenizer.model lacks tokens that tokenizer.json adds (sp_missing_added), the export packs the HF
+    tokenizer.json instead: export_tokenizer goes its save_pretrained way when vocab_file is unset for the call."""
+    from litert_torch.generative.export_hf.core import export_lib
+    export_tokenizer = export_lib.export_tokenizer
+
+    def guarded(source_model_artifacts, *a, **k):
+        tok = source_model_artifacts.tokenizer
+        missing = sp_missing_added(tok)
+        if not missing:
+            return export_tokenizer(source_model_artifacts, *a, **k)
+        report["decisions"]["tokenizer_bundle"] = {"file": "tokenizer.json", "sp_lacks": len(missing),
+                                                   "first": missing[:3]}
+        print(f"tokenizer: tokenizer.model lacks {len(missing)} added token(s) (first {missing[:3]}); the bundle "
+              "gets the HF tokenizer.json instead")
+        vocab_file = tok.vocab_file
+        tok.vocab_file = None
+        try:
+            return export_tokenizer(source_model_artifacts, *a, **k)
+        finally:
+            tok.vocab_file = vocab_file
+    export_lib.export_tokenizer = guarded
+
+
 def install_tokenizer_null_guard(report):
     """litert-torch 0.9.4's export_tokenizer saves the HF tokenizer.json and then runs _maybe_patch_tokenizer, which
     reads data.get('pre_tokenizer', {}).get('type'). A tokenizer.json that holds "pre_tokenizer": null (a Llama-style
@@ -2234,6 +2273,7 @@ def main():
         install_static_longrope(report, src_cfg, export_kwargs.get("cache_length", EXPORT_DEFAULTS["cache_length"]))
         install_moe_sequential(report, src_cfg)
         install_tokenizer_null_guard(report)
+        install_tokenizer_json_for_added(report)
         if args.int4:
             install_int4_scale_floor(report)
         report["stage"] = "load"
@@ -2799,7 +2839,8 @@ def prepare_template(report, export_src, out_dir):
         fail(f"content read left unwrapped: {proof['unwrapped']}" if proof.get("unwrapped")
              else proof["reason"], stage="template")
     # export_tokenizer copies tokenizer.model into the bundle when the tokenizer's vocab_file is one
-    sp_bundle = str(getattr(tok, "vocab_file", "") or "").endswith("tokenizer.model")
+    # (unless it lacks added tokens: then the bundle gets tokenizer.json, install_tokenizer_json_for_added)
+    sp_bundle = str(getattr(tok, "vocab_file", "") or "").endswith("tokenizer.model") and not sp_missing_added(tok)
     final, n_eos = inline_eos_token(final, tmpl, tok.eos_token, proof["basis"], sp_bundle)
     if n_eos:
         record["edits"] = {**(record["edits"] or {}), "eos_literal": n_eos}
@@ -2893,22 +2934,26 @@ def check_runtime_template(report, bundle, export_src, record):
         else:
             fail(f"the runtime's prompt for {name} is not what transformers renders ({form} "
                  f"basis): {got[name][:120]!r}", stage="template")
-    if (record.get("edits") or {}).get("eos_literal"):
-        # the eos string is now text in the prompt: the runtime's tokenizer must read it as the token transformers
-        # reads (the eos id), not as its pieces, or the same text is a different prompt
+    eos_edit = bool((record.get("edits") or {}).get("eos_literal"))
+    json_switch = bool(report["decisions"].get("tokenizer_bundle"))
+    if eos_edit or json_switch:
+        # the eos string is now text in the prompt, or the bundle carries tokenizer.json in place of tokenizer.model:
+        # the runtime's tokenizer must read each prompt as transformers does (the eos and chat tokens as their ids,
+        # not as pieces), or the same text is a different prompt
+        what = "eos literal" if eos_edit else "tokenizer.json bundle"
         ids = got.get("_ids") or {}
         names = list(result)
-        # the check means something only when a compared prompt carries the eos string (a runtime that returned only
-        # the increment after the history would leave every eos out of the compared text)
-        if not any(tok.eos_token and tok.eos_token in got[name] for name in names):
+        # the eos check means something only when a compared prompt carries the eos string (a runtime that returned
+        # only the increment after the history would leave every eos out of the compared text)
+        if eos_edit and not any(tok.eos_token and tok.eos_token in got[name] for name in names):
             fail(f"eos literal: no runtime prompt of {', '.join(names)} carries {tok.eos_token!r}, so its token "
                  "was not checked", stage="template")
         for name in names:
             want = tok(got[name], add_special_tokens=False)["input_ids"]
             if ids.get(name) != want:
-                fail(f"eos literal: the runtime tokenizes the {name} prompt to other ids than transformers "
+                fail(f"{what}: the runtime tokenizes the {name} prompt to other ids than transformers "
                      f"(runtime {str(ids.get(name))[:80]}, transformers {str(want)[:80]})", stage="template")
-        result["eos_literal_ids"] = "equal"
+        result["eos_literal_ids" if eos_edit else "prompt_ids"] = "equal"
     report["decisions"]["template_runtime"] = result
     print(f"chat template: the runtime's prompt equals transformers' render ({result})")
     return result
