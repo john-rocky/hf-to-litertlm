@@ -2697,7 +2697,7 @@ def inline_eos_token(final, original, eos, basis, sp_bundle=False):
     SentencePiece tokenizer.model (sp_bundle): SentencePiece does not read a control symbol such as </s> from text, so
     the literal would not become the eos id there (the verifier's point, 2026-12-09); check_runtime_template also
     compares the runtime's token ids of each prompt with transformers' when this edit is in."""
-    from chat_template_dual import cases, messages, runtime_render
+    from chat_template_dual import RUNTIME_CASES, cases, messages, runtime_render
     from transformers.utils.chat_template_utils import render_jinja_template
     if sp_bundle or not isinstance(eos, str) or not EOS_LITERAL_SAFE.fullmatch(eos) \
             or not re.search(r"\beos_token\b", final):
@@ -2710,7 +2710,9 @@ def inline_eos_token(final, original, eos, basis, sp_bundle=False):
         return (out[0] if isinstance(out, tuple) else out)[0]
     try:
         want = {n: {f: ref(t, f, x, eos) for f in ("string", basis.get(n, "string"))} for n, t, x in all_cases}
-        if all(want[n]["string"] == ref(t, "string", x, "") for n, t, x in all_cases):
+        # decided on the cases check_runtime_template renders on the runtime (c1-c3): an eos that matters only in c4
+        # (enable_thinking) would be edited in and then never appear in a prompt the runtime check reads
+        if all(want[n]["string"] == ref(t, "string", x, "") for n, t, x in all_cases if n in RUNTIME_CASES):
             return final, 0  # the real eos_token changes no case the runtime renders
     except Exception:  # noqa: BLE001 - a case transformers cannot render: leave the template to the checks
         return final, 0

@@ -118,6 +118,16 @@ class Inline(unittest.TestCase):
         self.assertTrue(render_native(edited, messages(c3, "parts"), True).startswith(old))
         self.assertTrue(old.endswith("|||IP_ADDRESS|||"))
 
+    def test_eos_only_under_enable_thinking_left_alone(self):
+        """an eos that matters only in c4 (enable_thinking) is not edited: the runtime check reads c1-c3 only"""
+        think = ("{% for message in messages %}{{ '<|' + message['role'] + '|>\n' + message['content'] + '\n' }}"
+                 "{% endfor %}{% if add_generation_prompt %}{{ '<|assistant|>\n' }}"
+                 "{% if enable_thinking is defined and not enable_thinking %}{{ eos_token }}{% endif %}{% endif %}")
+        from chat_template_dual import cases
+        self.assertIn("c4_false", [name for name, _, _ in cases(think)])
+        final, (edited, n) = self.run_case(think, "</s>")
+        self.assertEqual((edited, n), (final, 0))
+
     def test_phi_left_alone(self):
         final, (edited, n) = self.run_case(PHI, "<|endoftext|>")
         self.assertEqual((edited, n), (final, 0))
