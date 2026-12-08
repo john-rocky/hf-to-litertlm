@@ -79,7 +79,7 @@ adaptation for the runtime). It adds only:
      field litert-lm-builder 0.18.0 dropped; the one assignment is skipped
      when both are installed, as litert-torch main does (builder_compat).
   8. remote-code families with a static writer in this repo (scripts/remote_code.py
-     RECIPES; klm -> klm_work/convert_klm.py): the recipe reads the repo's config,
+     RECIPES; klm -> klm_work/, raon1_nano -> raon_work/): the recipe reads the repo's config,
      tokenizer and safetensors, never its Python, and the bundle gates on CPU. Each
      recipe is pinned to the git blob ids of the repo code it was written from and
      checked against (8 of 8 questions with identical greedy ids); a repo whose code
@@ -618,6 +618,11 @@ def convert_via_remote_recipe(report, rc, model_id, revision, out_dir, name):
     if not bundle.exists():
         fail(f"recipe converter finished without producing {bundle.name}", stage="bundle")
     report["decisions"]["recipe"] = rc.script
+    # the writer builds its own graph: record the signatures it built
+    build = out_dir / "build.json"
+    if build.exists():
+        prefill = json.loads(build.read_text()).get("prefill") or []
+        report["decisions"]["signatures"] = [f"prefill_{t}" for t in prefill] + ["decode"]
     return bundle
 
 
@@ -1805,7 +1810,8 @@ def main():
     params = getattr(getattr(base_info or info, "safetensors", None), "total", None)
     externalize = bool(params and params >= 3e9)
     report["decisions"]["params"] = params
-    report["decisions"]["externalize_embedder"] = externalize
+    # a remote-code family's writer builds its own graph (its signatures are recorded after the build)
+    report["decisions"]["externalize_embedder"] = "not_on_recipe_path" if remote else externalize
     if params is None:
         print("NOTE: param count unavailable from the Hub; not externalizing the embedder")
 
@@ -1826,7 +1832,8 @@ def main():
     # correctness cost: the runtime plans coarser prefill chunks.
     if externalize:
         export_kwargs["prefill_lengths"] = [1024, 256, 64, 16, 4, 1]
-        report["decisions"]["prefill_ladder"] = "reduced_7sig_3b"
+        if not remote:
+            report["decisions"]["prefill_ladder"] = "reduced_7sig_3b"
 
     recipe = HYBRID_RECIPE.get(report["decisions"].get("model_type"))
     if recipe and PACKAGE:

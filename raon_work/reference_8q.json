@@ -1,0 +1,81 @@
+{
+ "model": "KRAFTON/Raon-1-nano",
+ "revision": "b2ad9e4ba2e3462e903b9b60cb2068c5ecd63bbb",
+ "dtype": "float32",
+ "source": "author code (trust_remote_code), greedy without the presence penalty, raon_work/raon_reference.py",
+ "max_new_tokens": 1536,
+ "prompts": [
+  {
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is 17 + 25? Answer briefly."
+    }
+   ],
+   "decoded_text": "We need brief.\n</think>\n\n42"
+  },
+  {
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is the capital of Japan? Answer briefly."
+    }
+   ],
+   "decoded_text": "We need respond.\n</think>\n\nThe capital of Japan is Tokyo."
+  },
+  {
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is the opposite of \"hot\"? Answer briefly."
+    }
+   ],
+   "decoded_text": "We need brief.\n</think>\n\nCold"
+  },
+  {
+   "messages": [
+    {
+     "role": "user",
+     "content": "How many days are in a week? Answer briefly."
+    }
+   ],
+   "decoded_text": "We need respond.\n</think>\n\nA week has 7 days."
+  },
+  {
+   "messages": [
+    {
+     "role": "user",
+     "content": "How do you say \"thank you\" in French? Answer briefly."
+    }
+   ],
+   "decoded_text": "We need respond.\n</think>\n\nMerci!"
+  },
+  {
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is 8 times 7? Answer briefly."
+    }
+   ],
+   "decoded_text": "We need brief.\n</think>\n\n56"
+  },
+  {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Which is larger: 0.9 or 0.11? Answer briefly."
+    }
+   ],
+   "decoded_text": "We need briefly.\n</think>\n\n0.9 is larger."
+  },
+  {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Complete the rhyme: \"Roses are red, violets are ___\" Answer briefly."
+    }
+   ],
+   "decoded_text": "We need complete rhyme: Roses are red, violets are ___. Likely \"blue\". Brief.\n</think>\n\nblue"
+  }
+ ]
+}

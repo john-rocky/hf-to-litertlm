@@ -43,7 +43,7 @@ uv run litert-lm run out/<model>/*.litertlm --prompt "Hello"
 
 `verify_lock.py` rebuilds the `.litertlm` file from its lock file and prints MATCH when the bytes are the same.
 
-`convert.py` handles finetunes of Qwen3.5, LFM2.5, MiniCPM5, granite-4.0-h, Falcon-H1 and Nemotron-H, and every dense architecture the stock exporter handles. LoRA and PEFT repos merge automatically. It refuses gated, remote-code and pre-quantized repos and says why; for KLM, a remote-code architecture, it carries its own writer of the model and converts it without running the repo's code. It then asks the converted model 8 test questions and reports a failure if fewer than 6 are right (or fewer than the source model's own score, when a measured run of it gives a lower one). [All the flags and steps](docs/convert.md) are in the docs.
+`convert.py` handles finetunes of Qwen3.5, LFM2.5, MiniCPM5, granite-4.0-h, Falcon-H1 and Nemotron-H, and every dense architecture the stock exporter handles. LoRA and PEFT repos merge automatically. It refuses gated, remote-code and pre-quantized repos and says why; for KLM and Raon-1-nano, remote-code architectures, it carries its own writer of each model and converts them without running the repo's code. It then asks the converted model 8 test questions and reports a failure if fewer than 6 are right (or fewer than the source model's own score, when a measured run of it gives a lower one). [All the flags and steps](docs/convert.md) are in the docs.
 
 A Gemma 4 E2B finetune saved in a local folder (merged weights or a LoRA adapter) converts on Linux x86-64: `uvx hf-to-litertlm <folder>` ([details](pypi/README.md)). It needs at least 22 GiB of available memory, and a container with a 24 GiB limit worked.
 

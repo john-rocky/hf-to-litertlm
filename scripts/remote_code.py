@@ -54,6 +54,30 @@ RECIPES = {
                                "AutoModelForCausalLM": "modeling_klm.KLMForCausalLM"},
                   "architectures": ["KLMForCausalLM"], "attention_every": 4, "tie_word_embeddings": True},
     ),
+    "raon1_nano": Recipe(
+        script="raon_work/convert_raon.py",
+        code_blobs={"modeling_raon1_nano.py": "510e238d13328673d90910120983aa848327256b",
+                    "configuration_raon1_nano.py": "4285cbbfef4489e521d4de72e6324d51a89c563e"},
+        measured="KRAFTON/Raon-1-nano@b2ad9e4ba2e3462e903b9b60cb2068c5ecd63bbb: raon_work/raon_parity.py, "
+                 "8 of 8 questions with identical greedy ids (REPRODUCE.md)",
+        leaves_out="the presence penalty of generation_config.json (LlmMetadata has no field for it)",
+        template_sha256="fea045381c5719db567f34771a4e7d1daefc33571b18898e6ff22be14522ddc8",
+        pipeline_tag="text-generation",
+        reference={"KRAFTON/Raon-1-nano@b2ad9e4ba2e3462e903b9b60cb2068c5ecd63bbb": "raon_work/reference_8q.json"},
+        requires={"auto_map": {"AutoConfig": "configuration_raon1_nano.Raon1NanoConfig",
+                               "AutoModel": "modeling_raon1_nano.Raon1NanoModel",
+                               "AutoModelForCausalLM": "modeling_raon1_nano.Raon1NanoForCausalLM"},
+                  "architectures": ["Raon1NanoForCausalLM"], "raon_mhc_streams": 4, "tie_word_embeddings": True,
+                  # what raon_ext.py takes as given rather than reading: NoPE latent attention with an output
+                  # gate, SiLU MLPs, per-layer embedding layout 2, the RDA block as released (4-tap convs,
+                  # full-rank write gate, the layer split)
+                  "mla_use_nope": True, "mla_use_output_gate": True, "hidden_act": "silu",
+                  "per_layer_embedding_layout_version": 2,
+                  "rda_config": {"num_heads": 16, "head_dim": 128, "conv_kernel_size": 4, "full_rank_gate": True,
+                                 "gate_lower_bound": -5.0, "mla_layers": [4, 8, 12, 16, 20, 24],
+                                 "rda_layers": [1, 2, 3, 5, 6, 7, 9, 10, 11, 13, 14, 15, 17, 18, 19, 21, 22,
+                                                23]}},
+    ),
 }
 
 
