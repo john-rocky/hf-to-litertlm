@@ -157,15 +157,22 @@ def main():
         if not (isinstance(ctx, list) and len(ctx) == 2 and all(isinstance(c, int) and c > 0 for c in ctx)):
             rec["unsupported"].append(f"encoder.att_context_size = {ctx!r} with rel_pos_local_attn (a band of two "
                                       "positive widths is read)")
+        elif ctx[0] != ctx[1]:
+            # NeMo 3.0.0 adds the position terms to the band's columns as if both sides were max(left, right) wide
+            # (multi_head_attention.py, RelPositionMultiHeadAttentionLongformer.forward): only an equal band is the
+            # rel_pos computation inside it
+            rec["unsupported"].append(f"encoder.att_context_size = {ctx!r} with rel_pos_local_attn (a band of the "
+                                      "same width on each side is read)")
         elif enc.get("att_context_style", "regular") != "regular":
             rec["unsupported"].append(f"encoder.att_context_style = {enc.get('att_context_style')!r} with "
                                       "rel_pos_local_attn ('regular' is read)")
-        elif enc.get("global_attn_separate", False) or sp != 1 or g not in (0, 1):
+        elif g not in (0, 1) or (g == 1 and enc.get("global_attn_separate", False)):
             # NeMo 3.0.0's _compute_out_global_to_all reshapes [batch, g, heads, d] after transpose(0, 1), which
-            # mixes global tokens and heads when g > 1; asr/check_nemo_local_attention.py matches NeMo for g 0 and 1
+            # mixes global tokens and heads when g > 1; asr/check_nemo_local_attention.py matches NeMo for g 0 and 1.
+            # The spacing places tokens after the first one only, so it does not matter for g 0 or 1.
             rec["unsupported"].append(f"encoder global attention: global_tokens {g}, spacing {sp}, separate "
-                                      f"{enc.get('global_attn_separate')!r} (read: 0 or 1 global token, spacing 1, "
-                                      "separate false)")
+                                      f"{enc.get('global_attn_separate')!r} (read: 0 or 1 global token, separate "
+                                      "false)")
         else:
             local = {"context": [int(ctx[0]), int(ctx[1])], "global_tokens": g}
     rec["local_attention"] = local

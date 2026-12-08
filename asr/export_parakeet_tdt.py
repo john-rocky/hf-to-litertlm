@@ -62,13 +62,15 @@ class Encode(nn.Module):
 
 def nemo_local_forward(self, hidden_states, position_embeddings, attention_mask=None, **kwargs):
     """ParakeetEncoderAttention.forward for a NeMo encoder with rel_pos_local_attn (RelPositionMultiHeadAttentionLongformer,
-    global_attn_separate false, 0 or 1 global token at spacing 1), on a window that fits the band (every key within the band of
+    global_attn_separate false, 0 or 1 global token, the same band width on each side), on a window that fits the band (every key within the band of
     every query, checked by the caller), with no padding mask (the export's windows are full):
     - every query scores every key as rel_pos does (content + bias_u, position + bias_v), and in addition each of the
       first G (global) keys by content alone (q / sqrt(d) . k_g, no bias, no position), as one more column of the same
       softmax: NeMo concatenates the global-key scores to the band's and does not take the global keys out of the band;
     - the output of a global query is replaced by its content-only attention over all keys (NeMo's
       _compute_out_global_to_all)."""
+    if attention_mask is not None:  # the export's windows are full; a padding mask is not part of this computation
+        raise ValueError("nemo_local_forward takes no attention mask")
     g = self.config.nemo_local_attention["global_tokens"]
     b, t = hidden_states.shape[:2]
     shape = (b, t, -1, self.head_dim)
@@ -103,7 +105,9 @@ def local_attention_window(cfg, t_enc):
     left, right = la["context"]
     if la.get("global_tokens", 0) not in (0, 1):  # asr/check_nemo_local_attention.py matches NeMo for 0 and 1 only
         return f"NeMo local attention with {la['global_tokens']} global tokens (0 or 1 is written)"
-    if t_enc - 1 > min(left, right):
+    if left != right:  # NeMo adds the position terms as if both sides were max(left, right) wide: equal bands only
+        return f"NeMo local attention with an unequal band [{left}, {right}] (a band of one width on each side is written)"
+    if t_enc - 1 > left:
         return (f"NeMo local attention with a band of [{left}, {right}] frames: a window of {t_enc} encoder frames does "
                 "not fit it (lower --input-sec)")
     return None

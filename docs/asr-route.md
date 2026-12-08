@@ -217,17 +217,22 @@ nvidia/parakeet-tdt_ctc-110m at `431a349f3051ab85c22b9b7a2741b5fe77065665` conve
 convert.py exited 2 with `asr_unsupported` (encoder hidden_size 512 != 1024; 2026-12-08).
 
 NeMo's local attention (`self_attention_model: rel_pos_local_attn`, NeMo's `RelPositionMultiHeadAttentionLongformer`)
-is read too, with 0 or 1 global token (`global_attn_separate` false, spacing 1). `asr/nemo_to_hf.py` writes the band
+is read too, with a band of the same width on each side and 0 or 1 global token (`global_attn_separate` false; the
+spacing places only the tokens after the first, so it does not matter here). `asr/nemo_to_hf.py` writes the band
 and the global token count into the encoder config as `nemo_local_attention`, and `asr/export_parakeet_tdt.py`
 computes NeMo's attention in place of transformers' plain one: every query scores the keys inside its band as
 `rel_pos` does and the global key once more by content alone, in one softmax (NeMo does not take the global key out
 of the band), and the global token's own output is its content-only attention over all keys. The export writes a
 window only when it fits the band (63 encoder frames for the 5 s window, against a band of 128 on each side for
 nvidia/parakeet-tdt_ctc-1.1b). With 2 or more global tokens NeMo 3.0.0's `_compute_out_global_to_all` reshapes
-`[batch, g, heads, d]` after `transpose(0, 1)`, which mixes tokens and heads; such checkpoints are refused.
+`[batch, g, heads, d]` after `transpose(0, 1)`, which mixes tokens and heads; with a band wider on one side, NeMo adds
+the position terms as if both sides were as wide as the wider one, which is not `rel_pos` inside the band; both kinds
+of checkpoint are refused. A plain `rel_pos` encoder whose config carries `global_tokens: 0` (NeMo's
+`RelPositionMultiHeadAttention` takes no global arguments) converts as one without those keys.
 `asr/check_nemo_local_attention.py` compares one layer with NeMo's own class on random weights (NeMo 3.0.0,
-transformers 5.27.0, 2026-12-08: largest difference 3.8e-5 over windows of 5, 12 and 17 frames in a band of 16, with 0
-and 1 global token). On nvidia/parakeet-tdt_ctc-1.1b (42 × 1024, band [128, 128], 1 global token), the export's
+transformers 5.27.0, 2026-12-08: largest difference 2.5e-5 over windows of 5 and 17 frames in a band of 16 on each
+side, with 0 and 1 global token, and spacing 1 and 4; `--show-refused` prints the refused forms, which differ by 20
+to 35 against outputs up to 39). On nvidia/parakeet-tdt_ctc-1.1b (42 × 1024, band [128, 128], 1 global token), the export's
 encoder against NeMo's on the same 5 s of mel features: largest difference 5.6e-6 on a LibriSpeech crop and 2.7e-5 on
 random features, where transformers' plain full attention differs by 3.2 and 1.0. Through convert.py (2026-12-08,
 the same server, at `675e78684c83ae21e2a8fb042726b66d91b9ba3d`): converted_pass, the 73-clip gate WER 0.0513; NeMo
