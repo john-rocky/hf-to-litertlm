@@ -573,12 +573,14 @@ def detect_kind(root):
 
 @dataclass
 class Case:
+    item: int
     text: str
     ids: list
     truncated: list
     ref: np.ndarray
     role: str
     prefix: str
+    unfolded: np.ndarray | None = None
 
 
 def prepare_texts(spec, rows):
@@ -598,7 +600,11 @@ def prepare_texts(spec, rows):
     return texts
 
 
-def reference_cases(root, spec, texts):
+# Match splitlines() boundaries, treating CRLF as one line break.
+LINE_BREAK = re.compile(r"\r\n|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]")
+
+
+def reference_cases(root, spec, texts, phone_skipped=None):
     from tokenizers import Tokenizer
     from transformers import AutoModel, AutoTokenizer
 
@@ -619,26 +625,45 @@ def reference_cases(root, spec, texts):
     else:
         model = AutoModel.from_pretrained(str(root), trust_remote_code=True, dtype=torch.float32).cpu().eval()
         tokenizer = AutoTokenizer.from_pretrained(str(root))
+        if phone_skipped is not None:
+            # Keep encode's pooled vector, then apply the author's fold for the parity check.
+            model.config.vocab_fold = None
 
     cases = []
-    for role, text, prepared, prefix in texts:
+    for item, (role, text, prepared, prefix) in enumerate(texts, 1):
+        if phone_skipped is not None:
+            # The author and the bundle must both see the line that the phone will read.
+            prefix = LINE_BREAK.sub(" ", prefix)
+            prepared = LINE_BREAK.sub(" ", prepared)
+            text = prepared[len(prefix):]
         limit = spec.get("query_max_length", spec["max_length"]) if role == "query" else spec["max_length"]
         if kind == "static":
             ids = raw.encode(prepared, add_special_tokens=False).ids
-            ref = model.encode([prepared])[0]
         elif kind == "dense":
             ids = model.tokenizer.encode(prepared)
-            ref = model.encode([text], prompt=prefix)[0]
         else:
             require(role in ("query", "document"), f"invalid sparse input role {role}")
             ids = tokenizer.encode(prepared)
+        if phone_skipped is not None and len(ids) > max(spec["lengths"]):
+            phone_skipped.append(dict(item=item, tokens=len(ids), reason="exceeds largest exported signature"))
+            continue
+        unfolded = None
+        if kind == "static":
+            ref = model.encode([prepared])[0]
+        elif kind == "dense":
+            ref = model.encode([text], prompt=prefix)[0]
+        else:
             author_ids, _, _, _ = model._tokenize([text], prefix, limit)
             require(ids == author_ids[0].tolist(), "host and author prefix or length handling disagree")
-            ref = model.encode([text], kind=role)[0].numpy()
+            encoded = model.encode([text], kind=role)
+            if phone_skipped is not None:
+                unfolded = encoded[0].numpy()
+                encoded, _ = model._fold(encoded)
+            ref = encoded[0].numpy()
         require(len(ids) <= min(limit, max(spec["lengths"])), "gate text exceeds exported context")
         require(ref.shape == (spec["dimension"],), "unexpected author output dimension")
         truncated = bos + packed.encode(prepared, add_special_tokens=False).ids + eos
-        cases.append(Case(prepared, ids, truncated, ref.astype(np.float64), role, prefix))
+        cases.append(Case(item, prepared, ids, truncated, ref.astype(np.float64), role, prefix, unfolded))
     return cases, raw
 
 
@@ -734,14 +759,14 @@ def check_form(out, spec, form, cases, raw, probe_path):
         kwargs = dict(backend=Backend.CPU(thread_count=1), cache_dir=cache)
         with EmbeddingEngine(str(out / f"{form}.litertlm"), **kwargs) as engine, EmbeddingEngine(
                 str(probe_path), **kwargs) as probe:
-            for n, case in enumerate(cases):
+            for case in cases:
                 require_prefix(case.text, case.prefix)
                 size = next(s for s in spec["lengths"] if s >= len(case.ids))
-                context = dict(item=n+1, text=case.text, role=case.role, length=size)
+                context = dict(item=case.item, text=case.text, role=case.role, length=size)
                 one = dict(check_engine(engine, probe, opts, case, case.text, fold, form),
                            runtime="engine-one", **context)
                 rows.append(one)
-                print(f"{form} text {n+1} one string: {'PASS' if one['passed'] else 'FAIL'} "
+                print(f"{form} text {case.item} one string: {'PASS' if one['passed'] else 'FAIL'} "
                       f"ids={one['token_ids_equal']} cosine={one.get('cosine')} {one.get('error', '')}", flush=True)
                 tokens = np.zeros((1, size), dtype=np.int32)
                 tokens[0, :len(case.ids)] = case.ids
@@ -749,7 +774,7 @@ def check_form(out, spec, form, cases, raw, probe_path):
                 mask[0, :len(case.ids)] = 1
                 output = interpreter.get_signature_runner(f"embed_{size}")(input_ids=tokens, attention_mask=mask)
                 plain = parity(next(iter(output.values()))[0], case.ref, fold, form)
-                rows.append(dict(plain, runtime="tflite", item=n+1, length=size))
+                rows.append(dict(plain, runtime="tflite", item=case.item, length=size))
                 chosen = one
                 limit = spec["tokenizer_segment_limit"]
                 if (not one["token_ids_equal"] and limit and limit < spec["max_length"]
@@ -988,10 +1013,32 @@ def gate_summary(out, form):
     return summary
 
 
+def file_record(out, path):
+    return dict(path=str(path.relative_to(out)), bytes=path.stat().st_size, sha256=file_hash(path))
+
+
+def write_phone_refs(out, spec, cases, skipped, form):
+    split = {r["item"] for r in read(out, f"check-{form}.json") if r["runtime"] == "engine-split"}
+    vectors = []
+    texts = out / "phone-texts.txt"
+    reference = out / "phone-reference.npy"
+    with texts.open("w", encoding="utf-8", newline="\n") as stream:
+        for case in cases:
+            if case.item in split:
+                skipped.append(dict(item=case.item, reason="requires host split"))
+                continue
+            stream.write(case.text + "\n")
+            vectors.append(case.ref if case.unfolded is None else case.unfolded)
+    np.save(reference, np.asarray(vectors, dtype=np.float32).reshape(-1, spec["dimension"]))
+    write_json(out / "phone-texts.skipped.json",
+               dict(count=len(skipped), items=sorted(skipped, key=lambda r: r["item"])))
+    return dict(files=[file_record(out, path) for path in (texts, reference)])
+
+
 def inventory(out):
-    return [dict(path=str(p.relative_to(out)), bytes=p.stat().st_size, sha256=file_hash(p))
+    return [file_record(out, p)
             for p in sorted(out.rglob("*")) if p.suffix in (".tflite", ".litertlm", ".npy")
-            or p.name in ("tokenizer.json", "engine-tokenizer.json")]
+            or p.name in ("tokenizer.json", "engine-tokenizer.json", "phone-texts.txt", "phone-texts.skipped.json")]
 
 
 def main():
@@ -1003,6 +1050,7 @@ def main():
     p.add_argument("--revision")
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--texts", type=Path, help="embedding TSV (role,text) or selector JSONL")
+    p.add_argument("--phone-refs", action="store_true", help="save single-string check texts and source vectors")
     args = p.parse_args()
     out = args.out.resolve()
     out.mkdir(exist_ok=True, parents=True)
@@ -1027,6 +1075,8 @@ def main():
         report["licence"] = ModelCard.load(root / "README.md").data.license
         kind = detect_kind(root)
         report["kind"] = kind
+        if args.phone_refs and kind == "select":
+            report["phone_refs"] = dict(ignored="selectors do not produce embeddings")
         require(not args.kind or args.kind == kind, f"declared contract is {kind}, override disagrees")
         spec = read_contract(root, kind)
         if kind != "select":
@@ -1054,7 +1104,8 @@ def main():
                                 for r in csv.DictReader(stream, delimiter="\t")]
                 else:
                     rows = default_texts(spec, tokenizer)
-                cases, raw = reference_cases(root, spec, prepare_texts(spec, rows))
+                phone_skipped = [] if args.phone_refs else None
+                cases, raw = reference_cases(root, spec, prepare_texts(spec, rows), phone_skipped)
                 report["stage"] = "token probe"
                 make_probe(root, scratch, spec)
             for form in ("fp32", "int8"):
@@ -1083,6 +1134,9 @@ def main():
                                                 segment_limit=spec["tokenizer_segment_limit"])
                 report["forms"][form] = dict(verdict=result, gate=gate_summary(out, form))
                 require(result != "FAIL", f"{form} parity failed; see check-{form}.json")
+                if args.phone_refs and result.startswith("PASS") and "phone_refs" not in report:
+                    report["stage"] = "phone references"
+                    report["phone_refs"] = write_phone_refs(out, spec, cases, phone_skipped, form)
         report["verdict"] = ("PASS-with-host-split" if any(f["verdict"] == "PASS-with-host-split"
                              for f in report["forms"].values()) else "PASS")
         report["stage"] = "complete"
