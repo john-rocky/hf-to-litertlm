@@ -44,6 +44,8 @@ import sys
 import traceback
 
 import litert_torch  # noqa: F401  import before transformers submodules
+from vision_ops import op_hist
+
 import numpy as np
 import torch
 from PIL import Image
@@ -72,21 +74,9 @@ BARRIER = os.environ.get("BARRIER", "1") == "1"
 FP16SAFE = os.environ.get("FP16SAFE", "1") == "1"
 LN_S = {}  # per-LN pre-scale for the fp16-safe LayerNorm (filled by calibration)
 NBLOCKS = int(os.environ["NBLOCKS"]) if "NBLOCKS" in os.environ else None
-FIXTURES = os.path.join(ROOT, "northmv_work", "fixtures")
+FIXTURES = os.environ.get("FIXTURES", os.path.join(ROOT, "northmv_work", "fixtures"))
 CALIB_FILES = [f for f in os.environ.get("CALIB_FILES", "").split(",") if f]
 LN_SCALES = os.environ.get("LN_SCALES", "")
-
-
-def op_hist(p):
-  from ai_edge_litert.interpreter import Interpreter
-  it = Interpreter(model_path=p)
-  it.allocate_tensors()
-  h = {}
-  for d in it._get_ops_details():
-    h[d["op_name"]] = h.get(d["op_name"], 0) + 1
-  return {"n": len(h), "flex": sorted(k for k in h if k.upper().startswith("FLEX")),
-          "custom": sorted(k for k in h if "CUSTOM" in k.upper()),
-          "gather": sorted(k for k in h if "GATHER" in k.upper())}
 
 
 def tfl_run(p, x):

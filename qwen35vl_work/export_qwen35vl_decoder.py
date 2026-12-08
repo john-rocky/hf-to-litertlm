@@ -86,7 +86,6 @@ if os.environ.get("SKIP_EXPORT") != "1":
       bundle_litert_lm=False,        # raw tflites; hand-assembled FastVlm bundle
       keep_temporary_files=True,
       use_jinja_template=False,
-      trust_remote_code=True,
   )
   print("DECODER_EXPORT_DONE")
 

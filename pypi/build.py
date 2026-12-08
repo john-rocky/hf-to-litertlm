@@ -31,6 +31,10 @@ PAYLOAD = [
     "scripts/remote_code.py",  # convert.py imports it (the remote-code family recipes need a clone)
     "recipes/qwen3_int4_block32_octav.json", "recipes/curated_index.json",
     "lfm_work/add_executor_metadata.py", "granite_work/drop_start_token.py",
+    "scripts/vlm_route.py", "scripts/add_executor_metadata.py", "qwen35_work/qwen35_hybrid_litert_torch.patch",
+    "qwen35vl_work/build_qwen35vl_bundle.py", "qwen35vl_work/convert_qwen35_vision.py",
+    "qwen35vl_work/export_qwen35vl_decoder.py", "qwen35vl_work/fixtures.py", "qwen35vl_work/hf_oracle_gen.py",
+    "qwen35vl_work/suite_gate_vl.py", "qwen35vl_work/vision_quant_ab.py", "qwen35vl_work/vision_ops.py", "minicpm5_work/quantize_minicpm5.py",
     # the speech recognition route (convert.py imports asr_route; asr/ is its second uv project)
     "scripts/asr_route.py", "asr/export_parakeet_tdt.py", "asr/export_cohere_asr_v2.py", "asr/nemo_to_hf.py",
     "asr/export_cohere_asr.py",

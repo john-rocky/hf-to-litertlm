@@ -33,21 +33,7 @@ declares prefer_activation_type on the VISION_ENCODER section, e.g. fp16.
 import json
 import os
 
-import litert_lm_builder as litertlm_builder
-from litert_lm_builder.runtime.proto import llm_metadata_pb2
-from litert_lm_builder.runtime.proto import llm_model_type_pb2
-
-DEC = os.environ.get("DEC", "out/qwen35vl-decoder")
-VIS = os.environ.get("VIS", "out/qwen35vl-vision")
-OUT = os.environ.get("OUT_DIR", "out/qwen35vl-bundle")
-os.makedirs(OUT, exist_ok=True)
-
-IMAGE_SIZE = int(os.environ.get("IMAGE_SIZE", "512"))
-IMAGE_H = int(os.environ.get("IMAGE_H", IMAGE_SIZE))
-IMAGE_W = int(os.environ.get("IMAGE_W", IMAGE_SIZE))
-MAX_TOKENS = int(os.environ.get("CACHE", "4096"))
-IMG_RENDER = os.environ.get(
-    "IMG_RENDER", "<|vision_start|><image_soft_token><|vision_end|>")
+IMG_RENDER = "<|vision_start|><image_soft_token><|vision_end|>"
 
 THINK = "<think>\n\n</think>\n\n"
 U_PRE, U_SUF = "<|im_start|>user\n", "<|im_end|>\n"
@@ -82,6 +68,28 @@ JINJA = (
 )
 
 
+def compare_templates(snapshot):
+  from pathlib import Path
+  import sys
+  from transformers import AutoProcessor
+
+  sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools/chat_template_prefix"))
+  from desk_render import Renderer
+
+  source = AutoProcessor.from_pretrained(snapshot, local_files_only=True)
+  runtime = Renderer(JINJA, engine="minijinja")
+  text = {"type": "text", "text": "What do you see?"}
+  cases = {}
+  for name, content in (("text", [text]), ("image_text", [{"type": "image"}, text])):
+    messages = [{"role": "user", "content": content}]
+    expected = source.apply_chat_template(messages, tokenize=False, enable_thinking=False,
+                                          add_generation_prompt=True)
+    actual = runtime.render(messages, True, extra_context={"enable_thinking": False})
+    cases[name] = {"source": expected, "bundle": actual,
+                   "equal": actual.replace("<image_soft_token>", "<|image_pad|>") == expected}
+  return cases
+
+
 def find_tflite(d, *keywords):
   cands = [f for f in os.listdir(d) if f.endswith(".tflite")]
   for kw in keywords:
@@ -92,6 +100,20 @@ def find_tflite(d, *keywords):
 
 
 def main():
+  import litert_lm_builder as litertlm_builder
+  from litert_lm_builder.runtime.proto import llm_metadata_pb2
+  from litert_lm_builder.runtime.proto import llm_model_type_pb2
+
+  DEC = os.environ.get("DEC", "out/qwen35vl-decoder")
+  VIS = os.environ.get("VIS", "out/qwen35vl-vision")
+  OUT = os.environ.get("OUT_DIR", "out/qwen35vl-bundle")
+
+  IMAGE_SIZE = int(os.environ.get("IMAGE_SIZE", "512"))
+  IMAGE_H = int(os.environ.get("IMAGE_H", IMAGE_SIZE))
+  IMAGE_W = int(os.environ.get("IMAGE_W", IMAGE_SIZE))
+  MAX_TOKENS = int(os.environ.get("CACHE", "4096"))
+
+  os.makedirs(OUT, exist_ok=True)
   embedder = find_tflite(DEC, os.environ.get("EMB", "embedder_wi8"))
   prefill_decode = find_tflite(DEC, os.environ.get("DECODE", "prefill_decode_wi8"))
   vision_encoder = os.path.join(VIS, os.environ.get("VENC", "vision_encoder_int8.tflite"))
@@ -124,7 +146,7 @@ def main():
   md.prompt_templates.model.suffix = M_SUF
   md.prompt_templates.system.prefix = S_PRE
   md.prompt_templates.system.suffix = S_SUF
-  md.jinja_prompt_template = JINJA
+  md.jinja_prompt_template = JINJA.replace(IMG_RENDER, os.environ.get("IMG_RENDER", IMG_RENDER))
   md.llm_model_type.CopyFrom(
       llm_model_type_pb2.LlmModelType(fast_vlm=llm_model_type_pb2.FastVlm()))
   md.llm_model_type.fast_vlm.image_tensor_height = IMAGE_H

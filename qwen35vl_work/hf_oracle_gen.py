@@ -1,4 +1,4 @@
-"""HF fp32 oracle generations for the Qwen3.5-2B fast_vlm gate.
+"""Float32 reference answers for a Qwen3.5 fast_vlm conversion.
 
 Runs the full HF path (M-RoPE, dynamic-res processor pinned to 512x512 inputs)
 greedily on 3 fixtures x 3 prompts, with the SAME think contract as the bundle
@@ -8,7 +8,7 @@ runtime contract can express (northmv's fold1d analog; no deepstack here, and
 the raster/merge rewrite is numerically exact, so 1-D positions are the ONLY
 contract cost).
 
-    .venv-vl093/bin/python qwen35vl_work/hf_oracle_gen.py [out.json]
+    MODEL=<snapshot> FIXTURES=<directory> python qwen35vl_work/hf_oracle_gen.py [out.json]
 """
 import json
 import os
@@ -16,6 +16,7 @@ import sys
 
 import torch
 from PIL import Image
+from fixtures import IMAGES, PROMPTS
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -25,13 +26,9 @@ POS1D = os.environ.get("POS1D") == "1"
 N_NEW = int(os.environ.get("N_NEW", "64"))
 FIXTURES = os.environ.get("FIXTURES", os.path.join(ROOT, "northmv_work", "fixtures"))
 IMGS = os.environ.get(
-    "FIXTURE_FILES", "cats_512.png,kitchen1_512.png,kitchen2_512.png").split(",")
+    "FIXTURE_FILES", ",".join(IMAGES)).split(",")
 if os.environ.get("PROMPTS_FILE"):
   PROMPTS = json.load(open(os.environ["PROMPTS_FILE"]))
-else:
-  PROMPTS = ["What is in this image?",
-             "Describe the main colors in this image.",
-             "Where is this scene?"]
 
 from transformers import AutoModelForImageTextToText, AutoProcessor  # noqa: E402
 
@@ -41,6 +38,23 @@ model = AutoModelForImageTextToText.from_pretrained(
     MODEL, dtype=torch.float32, low_cpu_mem_usage=True,
     attn_implementation="eager").eval().to(DEVICE)
 processor = AutoProcessor.from_pretrained(MODEL)
+GREEDY = dict(do_sample=False, num_beams=1, repetition_penalty=1.0, top_k=0, top_p=1.0, temperature=1.0)
+
+if os.environ.get("TEXT_REFERENCE"):
+  sys.path.insert(0, os.path.join(ROOT, "scripts"))
+  from verify_quality import QUESTIONS, SUFFIX
+  rows = []
+  for _, question, _ in QUESTIONS:
+    messages = [{"role": "user", "content": question + SUFFIX}]
+    inputs = processor.tokenizer.apply_chat_template(
+        messages, add_generation_prompt=True, tokenize=True, enable_thinking=False,
+        return_dict=True, return_tensors="pt").to(DEVICE)
+    with torch.no_grad():
+      out = model.generate(**inputs, max_new_tokens=512, **GREEDY)
+    answer = processor.decode(out[0][inputs["input_ids"].shape[1]:], skip_special_tokens=True)
+    rows.append({"messages": messages, "decoded_text": answer})
+  with open(os.environ["TEXT_REFERENCE"], "w") as f:
+    json.dump({"model": MODEL, "dtype": "float32", "generation": GREEDY, "prompts": rows}, f, indent=2)
 
 if POS1D:
   # All M-RoPE channels = sequential text positions (the fast_vlm contract).
@@ -54,7 +68,7 @@ if POS1D:
 
   model.model.get_rope_index = seq_rope_index
 
-res = {"model": MODEL, "pos1d": POS1D, "n_new": N_NEW, "cases": []}
+res = {"model": MODEL, "pos1d": POS1D, "n_new": N_NEW, "generation": GREEDY, "cases": []}
 for img_name in IMGS:
   im = Image.open(os.path.join(FIXTURES, img_name)).convert("RGB")
   assert im.size == (512, 512), im.size
@@ -66,7 +80,7 @@ for img_name in IMGS:
         messages, add_generation_prompt=True, tokenize=True,
         return_dict=True, return_tensors="pt", enable_thinking=False).to(DEVICE)
     with torch.no_grad():
-      out = model.generate(**inputs, max_new_tokens=N_NEW, do_sample=False)
+      out = model.generate(**inputs, max_new_tokens=N_NEW, **GREEDY)
     text = processor.decode(out[0][inputs["input_ids"].shape[1]:],
                             skip_special_tokens=True)
     res["cases"].append({"image": img_name, "prompt": prompt, "text": text})

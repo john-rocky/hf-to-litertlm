@@ -3,10 +3,11 @@
 
     uv sync
     uv run python scripts/convert.py <hf_model_id> [--revision SHA] [--recipe int8|int4]
-                                     [--out DIR] [--min-correct N] [--smoke] [--check] [--task asr]
+                                     [--out DIR] [--min-correct N] [--smoke] [--check] [--task text|asr|vlm]
 
 -> out/<name>/<name>_<recipe>.litertlm, <name>.lock.json, convert_report.json.
 
+--task vlm builds a Qwen3.5 fast_vlm image bundle and runs the CPU text and image checks.
 --task asr (or a standalone speech recognition model_type in config.json) takes scripts/asr_route.py
 instead: a transformers ParakeetForTDT checkpoint -> one .litertlm with Speech2TextMetadata, the form of
 litert-torch PR #1426, gated through MediaPipe's AudioTranscriber (docs/asr-route.md).
@@ -106,6 +107,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from failure_line import failure, first_line  # noqa: E402
 import asr_route  # noqa: E402
+import vlm_route  # noqa: E402
 import gemma4_v2  # noqa: E402
 import remote_code  # noqa: E402
 
@@ -1472,7 +1474,7 @@ def run_gemma4(args, report, out_dir, name):
     source = Path(args.model).resolve()
     if not source.is_dir():
         fail("the Gemma 4 V2 recipe requires a local model folder", stage="route", code=2)
-    if args.recipe != "int4" or args.task == "asr" or args.curated:
+    if args.recipe != "int4" or args.task in ("asr", "vlm") or args.curated:
         fail("a local Gemma 4 E2B folder converts with one fixed int4 recipe, text only",
              stage="gate", code=2)
     if not args.check:
@@ -1644,12 +1646,15 @@ def main():
     ap.add_argument("--no-gate", action="store_true",
                     help="build and lock only, no exit gate and no check "
                          "(scripts/verify_lock.py rebuilds this way)")
-    ap.add_argument("--task", choices=("text", "asr"),
-                    help="text = an LLM or VLM bundle (the default); asr = a standalone speech "
+    ap.add_argument("--task", choices=("text", "asr", "vlm"),
+                    help="vlm = a Qwen3.5 fast_vlm image bundle; text = an LLM or VLM bundle (the default);"
+                         "asr = a standalone speech "
                          "recognition model -> a Speech2TextMetadata bundle (scripts/asr_route.py, "
                          "docs/asr-route.md). Without it, a standalone speech recognition model_type "
                          "takes the asr route")
     args = ap.parse_args()
+    if args.task == "vlm" and (args.curated or args.gate_script):
+        ap.error("--task vlm uses its own image recipe and checks")
     if args.reference:  # checked before anything downloads
         other = [f for f, on in (("--gate-script", args.gate_script), ("--smoke", args.smoke),
                                  ("--no-gate", args.no_gate), ("--check", args.check),
@@ -1745,6 +1750,10 @@ def main():
             cfg_peek = json.loads(hub_text(args.model, "config.json", sha) or "{}")
         except json.JSONDecodeError:
             cfg_peek = {}
+    if vlm_route.wants_vlm(args):
+        sys.exit(vlm_route.run(sys.modules[__name__], args, report, info, api, out_dir))
+    if args.task is None and vlm_route.supports(cfg_peek):
+        report["decisions"]["image_route"] = "Use --task vlm to include the Qwen3.5 vision tower"
     if asr_route.wants_asr(args, cfg_peek, {s.rfilename for s in (info.siblings or [])}, info):
         sys.exit(asr_route.run(sys.modules[__name__], args, report, info, api, out_dir))
 
@@ -2106,13 +2115,14 @@ def finish_conversion(args, report, out_dir, bundle, lock, lock_path, *, recipe=
 
     if args.smoke:
         report["status"] = "smoke_pass" if passed else "smoke_failed"
-    elif not passed:
+    elif not passed or not report.get("image_gate", {}).get("passed", True):
         report["status"] = "converted_gate_failed"
     elif not checked["pass"]:
         report["status"] = "converted_check_failed"
     else:
         report["status"] = "converted_pass"
     report["stage"] = None
+    image_failed = report.get("image_gate", {}).get("passed") is False
     if startup_failed:
         report["failure"] = failure(
             "generate", "the 8-question check could not start its verifier or the litert-lm command (exit 127)",
@@ -2127,6 +2137,15 @@ def finish_conversion(args, report, out_dir, bundle, lock, lock_path, *, recipe=
                 if "score" in g else f"gate {args.gate_script or 'harness'} failed (exit "
                 f"{proc.returncode if proc else '?'})")
         report["failure"] = failure("generate", what, **failure_fields())
+    if image_failed:
+        prior = report.get("failure")
+        hint = "see image_gate in convert_report.json"
+        if prior:  # keep the earlier failure's stage and hint, name both checks
+            report["failure"] = failure(prior["stage"], f"{prior['what']}, image check failed",
+                                        hint=f"{prior['hint']}; {hint}" if prior.get("hint") else hint,
+                                        **failure_fields())
+        else:
+            report["failure"] = failure("generate", "image check failed", hint=hint, **failure_fields())
     if merged_dir and not args.keep_merged:
         shutil.rmtree(merged_dir, ignore_errors=True)
         print(f"removed temporary merged dir {merged_dir} (--keep-merged retains it)")

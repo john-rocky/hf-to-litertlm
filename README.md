@@ -185,6 +185,17 @@ The list runs from LFM2.5-230M to Qwen3.5-122B-A10B: chat, reasoning, vision, OC
 
 Conversions without a manifest and the non-chat ones (encoders, embeddings, text to speech, image generation) are in [REPRODUCE.md](REPRODUCE.md).
 
+## Qwen3.5 image bundles
+
+```sh
+uv sync --frozen
+uv run python scripts/convert.py qvac/VisionPsy2-850M --revision b7281d837ca9cc9e76c956cdb37ee050ad0fffe8 --task vlm
+```
+
+For a native `qwen3_5` image-text checkpoint whose chat template renders the same prompt as the bundle's, `--task vlm` builds a 512 × 512 fast_vlm bundle with the source tokenizer, fp16 vision encoder, int8 vision adapter and int8 decoder. The two templates are compared on a text turn and an image+text turn before the weights download, and a mismatch stops the run with both renders in the report. Add `--check` to inspect the recipe before downloading weights. The decoder exporter is fetched from GitHub at the revision in the report and patched from this checkout.
+
+The CPU check scores each of eight text answers with its question's expected-answer rule: a regex, or for 0.9 against 0.11, that the answer says 0.9 is larger. The passing score is the lower of `--min-correct` (default 6) and the source model's float32 score. For images, the check compares three prompts on each of three COCO val2017 photos with greedy float32 answers generated using sequential positions. All nine CLI answers must succeed and contain text. At most one may differ at the first token. The median matching prefix must reach three tokens and exceed both the median against the other two photos' answers for the same prompt and the median for the same prompts on a black image. An exact match earns the full 48-token window. The report records each comparison. The image route does not write a reproducibility lock.
+
 ## Speech recognition models
 
 The same command converts transformers' `ParakeetForTDT` checkpoints: nvidia/parakeet-tdt-0.6b-v3 and finetunes saved with transformers. MediaPipe's `AudioTranscriber` runs the file ([example](docs/convert.md#speech-recognition-models)).

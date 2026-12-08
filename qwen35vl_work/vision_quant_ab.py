@@ -110,12 +110,15 @@ def main():
     if not (os.path.exists(ep) and os.path.exists(ap_)):
       continue
     corrs = {}
+    maxdiff = {}
     for name, im in imgs.items():
       x = np.asarray(im, dtype=np.float32)[None] / 255.0
       feats = tfl_run(ep, x)
       out = tfl_run(ap_, feats).reshape(-1).astype("float64")
       rf = refs[name].reshape(-1).astype("float64")
-      corrs[name] = round(float(np.corrcoef(out, rf)[0, 1]), 6)
+      corrs[name] = float(np.corrcoef(out, rf)[0, 1])
+      maxdiff[name] = float(np.max(np.abs(out - rf)))
+    res.setdefault("max_abs_diff", {})[combo] = maxdiff
     res[combo] = corrs
     print(combo, corrs, flush=True)
 
