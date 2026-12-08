@@ -53,6 +53,13 @@ class Replace(unittest.TestCase):
         for text in ("{% set eos_token = '</s>' %}{{ eos_token }}", "{% for eos_token in x %}{{ eos_token }}{% endfor %}"):
             self.assertEqual(cv.replace_eos_variable(text, "</s>"), (text, 0))
 
+    def test_attribute_comment_and_braces_in_strings(self):
+        self.assertEqual(cv.replace_eos_variable("{{ tokenizer.eos_token }}", "</s>"), ("{{ tokenizer.eos_token }}", 0))
+        self.assertEqual(cv.replace_eos_variable("{# eos_token #}{{ eos_token }}", "</s>"),
+                         ("{# eos_token #}{{ '</s>' }}", 1))
+        self.assertEqual(cv.replace_eos_variable("{{ 'a }} eos_token' + eos_token }}", "</s>"),
+                         ("{{ 'a }} eos_token' + '</s>' }}", 1))
+
 
 class Inline(unittest.TestCase):
     def run_case(self, template, eos):
@@ -72,9 +79,27 @@ class Inline(unittest.TestCase):
         self.assertNotEqual(runtime_render(final, c3, "parts", {})["text"], want)   # the stop it removes
 
     def test_tinyllama_gets_the_literal(self):
+        from chat_template_dual import cases, runtime_render
         _, (edited, n) = self.run_case(TINY, "</s>")
         self.assertEqual(n, 3)
-        self.assertIn("'</s>'", edited)
+        for name, t, x in cases(TINY):
+            if x:
+                continue
+            self.assertEqual(runtime_render(edited, t, "parts", x)["text"], transformers_render(TINY, t, "</s>"), name)
+
+    def test_sentencepiece_bundle_left_alone(self):
+        from chat_template_dual import prove
+        proof, final = prove(TINY)
+        self.assertEqual(cv.inline_eos_token(final, TINY, "</s>", proof["basis"], sp_bundle=True), (final, 0))
+
+    def test_edit_dropped_when_the_runtime_render_differs(self):
+        """the keep-only-when-equal check: a runtime render that does not equal transformers' drops the edit"""
+        from unittest import mock
+        import chat_template_dual
+        from chat_template_dual import prove
+        proof, final = prove(OLMOE)
+        with mock.patch.object(chat_template_dual, "runtime_render", lambda *a, **k: {"ok": True, "text": "x"}):
+            self.assertEqual(cv.inline_eos_token(final, OLMOE, "|||IP_ADDRESS|||", proof["basis"]), (final, 0))
 
     def test_phi_left_alone(self):
         final, (edited, n) = self.run_case(PHI, "<|endoftext|>")

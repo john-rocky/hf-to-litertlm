@@ -2670,33 +2670,21 @@ def finish_conversion(args, report, out_dir, bundle, lock, lock_path, *, recipe=
     sys.exit(0 if report["status"] in ("converted_pass", "smoke_pass") else 1)
 
 
-EOS_LITERAL_SAFE = re.compile(r"[^'\\\r\n{}%]+")
-JINJA_BLOCK = re.compile(r"\{\{.*?\}\}|\{%.*?%\}", re.S)
-JINJA_QUOTED = re.compile(r"'(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\"", re.S)
+EOS_LITERAL_SAFE = re.compile(r"[^'\\\r\n{}%#]+")
 
 
 def replace_eos_variable(text, eos):
-    """(text with every eos_token variable inside {{ }} / {% %} replaced by the literal 'eos', count). Quoted strings
-    are left as they are; a template that assigns or loops over eos_token is not edited (count 0)."""
-    if re.search(r"\{%-?\s*(?:set|for)\b[^%]*\beos_token\b", text):
+    """(text with every eos_token variable inside {{ }} / {% %} replaced by the literal 'eos', count), through
+    chat_template_dual.edit_expressions (string literals, comments and the text between tags are left alone; an
+    attribute such as x.eos_token is not the variable). A template that assigns or loops over eos_token is not edited
+    (count 0)."""
+    from chat_template_dual import edit_expressions
+    if re.search(r"\{%[-+]?\s*(?:set|for)\b[^%]*\beos_token\b", text):
         return text, 0
-    count = 0
-
-    def in_block(m):
-        nonlocal count
-        block, out, pos = m.group(0), [], 0
-        for q in JINJA_QUOTED.finditer(block):
-            part, k = re.subn(r"\beos_token\b", f"'{eos}'", block[pos:q.start()])
-            out += [part, q.group(0)]
-            count += k
-            pos = q.end()
-        part, k = re.subn(r"\beos_token\b", f"'{eos}'", block[pos:])
-        count += k
-        return "".join(out) + part
-    return JINJA_BLOCK.sub(in_block, text), count
+    return edit_expressions(text, r"(?<![\w.])eos_token\b", lambda m: f"'{eos}'")
 
 
-def inline_eos_token(final, original, eos, basis):
+def inline_eos_token(final, original, eos, basis, sp_bundle=False):
     """(template, count). The runtime renders eos_token as "" (scripts/chat_template_dual.py binds it so for the
     same reason), while transformers renders the tokenizer's eos_token. A template that writes it inside the turns
     the runtime renders (OLMoE / Tulu after each assistant turn, Zephyr and TinyLlama-Chat after every message) gives
@@ -2705,10 +2693,14 @@ def inline_eos_token(final, original, eos, basis):
     of any case changes with the real eos_token (bos "" on both sides, as the proof has it), the variable becomes the
     eos string as a literal, and the edit is kept only when the runtime's render of the edited template equals
     transformers' render with the real eos_token in every case, the way prove() compares; otherwise the template is
-    returned unchanged (the runtime check then decides as before)."""
+    returned unchanged (the runtime check then decides as before). Not for a bundle whose tokenizer is the
+    SentencePiece tokenizer.model (sp_bundle): SentencePiece does not read a control symbol such as </s> from text, so
+    the literal would not become the eos id there (the verifier's point, 2026-12-09); check_runtime_template also
+    compares the runtime's token ids of each prompt with transformers' when this edit is in."""
     from chat_template_dual import cases, messages, runtime_render
     from transformers.utils.chat_template_utils import render_jinja_template
-    if not isinstance(eos, str) or not EOS_LITERAL_SAFE.fullmatch(eos) or not re.search(r"\beos_token\b", final):
+    if sp_bundle or not isinstance(eos, str) or not EOS_LITERAL_SAFE.fullmatch(eos) \
+            or not re.search(r"\beos_token\b", final):
         return final, 0
     all_cases = cases(original)
 
@@ -2758,7 +2750,9 @@ def prepare_template(report, export_src, out_dir):
     if not proof["pass"]:
         fail(f"content read left unwrapped: {proof['unwrapped']}" if proof.get("unwrapped")
              else proof["reason"], stage="template")
-    final, n_eos = inline_eos_token(final, tmpl, tok.eos_token, proof["basis"])
+    # export_tokenizer copies tokenizer.model into the bundle when the tokenizer's vocab_file is one
+    sp_bundle = str(getattr(tok, "vocab_file", "") or "").endswith("tokenizer.model")
+    final, n_eos = inline_eos_token(final, tmpl, tok.eos_token, proof["basis"], sp_bundle)
     if n_eos:
         record["edits"] = {**(record["edits"] or {}), "eos_literal": n_eos}
         record["form"] = "eos" if record["form"] == "unchanged" else record["form"] + "+eos"
@@ -2846,6 +2840,16 @@ def check_runtime_template(report, bundle, export_src, record):
         else:
             fail(f"the runtime's prompt for {name} is not what transformers renders ({form} "
                  f"basis): {got[name][:120]!r}", stage="template")
+    if (record.get("edits") or {}).get("eos_literal"):
+        # the eos string is now text in the prompt: the runtime's tokenizer must read it as the token transformers
+        # reads (the eos id), not as its pieces, or the same text is a different prompt
+        ids = got.get("_ids") or {}
+        for name in result:
+            want = tok(got[name], add_special_tokens=False)["input_ids"]
+            if ids.get(name) != want:
+                fail(f"eos literal: the runtime tokenizes the {name} prompt to other ids than transformers "
+                     f"(runtime {str(ids.get(name))[:80]}, transformers {str(want)[:80]})", stage="template")
+        result["eos_literal_ids"] = "equal"
     report["decisions"]["template_runtime"] = result
     print(f"chat template: the runtime's prompt equals transformers' render ({result})")
     return result

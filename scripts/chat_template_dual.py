@@ -343,9 +343,10 @@ RUNTIME_CASES = ("c1", "c2", "c3")
 def runtime_renders(bundle):
     """{case: the runtime's render} for c1-c3: the history goes in as the conversation's preface,
     the last user message through Conversation.render_message_to_string (litert-lm, CPU). The
-    compile cache goes to a temporary dir, never next to the bundle."""
+    compile cache goes to a temporary dir, never next to the bundle. Key "_ids": {case: the
+    engine's own token ids of that render} (Engine.tokenize), for a token-level check."""
     import litert_lm
-    out = {}
+    out, ids = {}, {}
     with tempfile.TemporaryDirectory() as cache:
         engine = litert_lm.Engine(str(bundle), backend=litert_lm.Backend.CPU(), cache_dir=cache)
         for name, turns, _ in cases(""):
@@ -354,8 +355,12 @@ def runtime_renders(bundle):
             history = [{"role": r, "content": t} for r, t in turns[:-1]]
             conv = engine.create_conversation(messages=history or None)
             out[name] = conv.render_message_to_string({"role": "user", "content": turns[-1][1]})
+            try:
+                ids[name] = engine.tokenize(out[name]) if out[name] else []
+            except RuntimeError:
+                ids[name] = None
         del engine
-    return out
+    return {**out, "_ids": ids}
 
 
 def main():
