@@ -141,8 +141,9 @@ LOCK_VERSION = 1
 # (a dynamic int8 graph moved such a winner by 0.25 logits; the weight-only graph kept it).
 # It is slower on the CPU than int8.
 RECIPES = {"int8": "dynamic_wi8_afp32", "int8-wo": "weight_only_wi8_afp32",
-           "int4": str(INT4_RECIPE)}
-QUANT_NAMES = {"int8": "default_int8", "int8-wo": "weight_only_int8", "int4": "int4_block32_octav"}
+           "int4": str(INT4_RECIPE), "gpu": str(REPO_ROOT / "recipes" / "fp16_gpu.json")}
+QUANT_NAMES = {"int8": "default_int8", "int8-wo": "weight_only_int8", "int4": "int4_block32_octav",
+               "gpu": "fp16_gpu"}
 # The export's defaults (litert-torch 0.9.4 ExportableModuleConfig), passed explicitly so the
 # lock pins them even if a later release moves a default.
 EXPORT_DEFAULTS = {"prefill_lengths": [128], "cache_length": 4096}
@@ -391,6 +392,15 @@ def extract_qwen3vl_text(report, model_id, cfg, out_dir, revision=None):
 # 0.9.4 emits ExecutorMetadata natively (measured 2026-08-25); the retrofit
 # then detects the existing section and no-ops.
 HYBRID_EXEC_RETROFIT = {"lfm2"}
+
+
+def check_gpu_family(report, cfg):
+    family = cfg.get("model_type")
+    report["decisions"]["model_type"] = family
+    if family not in {"qwen3", "gemma3_text", "llama"}:
+        refuse(report, "gpu_composites_unsupported",
+               f"no stock GPU composite recipe for model_type {family!r}",
+               "use the int8 recipe for this source")
 
 
 def hybrid_gate_backend(report, cfg):
@@ -1619,7 +1629,8 @@ def main():
     ap.add_argument("--recipe", choices=sorted(RECIPES),
                     help="int8 = the export's dynamic_wi8_afp32 (default); int8-wo = int8 weights "
                          "with float32 compute (weight_only_wi8_afp32); int4 = the proven "
-                         "blockwise-32 OCTAV recipe with an int8 embedding")
+                         "blockwise-32 OCTAV recipe with an int8 embedding; gpu = FLOAT16 weights "
+                         "with GPU cache and attention composites")
     ap.add_argument("--int4", action="store_true", help="alias of --recipe int4")
     ap.add_argument("--out", help="output dir (default: out/<name>)")
     ap.add_argument("--min-correct", type=int, default=6, help="exit-gate bar (of 8)")
@@ -1678,6 +1689,8 @@ def main():
             reference_score(args.reference)
         except ReferenceFileError as e:
             ap.error(str(e))
+    if args.int4 and args.recipe == "gpu":
+        ap.error("--int4 and --recipe gpu select different recipes")
     if args.int4:
         args.recipe = "int4"
     args.recipe_given = args.recipe is not None  # the tts route has its own default (scripts/tts_route.py)
@@ -1705,6 +1718,11 @@ def main():
     write_report(report)
     # hf_xet stalls on multi-GB downloads on this host; plain HTTP is set before the import
     os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
+    gpu = args.recipe == "gpu"
+    if gpu and (gemma4 or args.curated):
+        refuse(report, "gpu_composites_unsupported",
+               "the GPU recipe requires the stock text decoder export",
+               "run the selected route with its own recipe")
     if gemma4:
         return run_gemma4(args, report, out_dir, name)
 
@@ -1779,6 +1797,8 @@ def main():
     if is_adapter:
         base_id, base_info, base_cfg, gate_backend = vet_adapter_base(
             report, args.model, files, api, sha)
+        if gpu:
+            check_gpu_family(report, base_cfg)
         if not args.check:
             merged_dir = download_and_merge_adapter(report, args.model, base_id, out_dir,
                                                     sha, base_info.sha)
@@ -1814,6 +1834,8 @@ def main():
             refuse(report, "pre_quantized",
                    f"weights are already quantized ({cfg['quantization_config'].get('quant_method', '?')})",
                    "convert from the full-precision source repo instead")
+        if gpu:
+            check_gpu_family(report, cfg)
         gate_backend = hybrid_gate_backend(report, cfg)
         if cfg.get("model_type") == "zamba2":
             zamba2_preport_guard(report, cfg)
@@ -1858,6 +1880,12 @@ def main():
         export_kwargs["prefill_lengths"] = [1024, 256, 64, 16, 4, 1]
         if not remote:
             report["decisions"]["prefill_ladder"] = "reduced_7sig_3b"
+
+    if gpu:
+        export_kwargs["apply_gpu_composites"] = True
+        if 1024 not in export_kwargs["prefill_lengths"]:
+            export_kwargs["prefill_lengths"] = [1024, *export_kwargs["prefill_lengths"]]
+        report["decisions"]["apply_gpu_composites"] = True
 
     recipe = HYBRID_RECIPE.get(report["decisions"].get("model_type"))
     if recipe and PACKAGE:
@@ -1981,7 +2009,11 @@ def main():
         from litert_torch.generative.export_hf.export import export
         t0 = time.time()
         try:
-            export(model=str(export_src), output_dir=str(out_dir), **export_kwargs)
+            if gpu:
+                from gpu_recipe import export_checked
+                export_checked(export, export_src, out_dir, export_kwargs, report, refuse)
+            else:
+                export(model=str(export_src), output_dir=str(out_dir), **export_kwargs)
         except Exception as e:  # noqa: BLE001 — every failure becomes one FAIL line
             import traceback
             tb = traceback.format_exc()
