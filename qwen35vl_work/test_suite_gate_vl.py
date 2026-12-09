@@ -33,6 +33,20 @@ class PrefixTests(unittest.TestCase):
     rows[1]["pos1d"] = score([0], [1], 48)
     self.assertFalse(image_result(rows)["passed"])
 
+  def test_empty_blank_reply_is_a_valid_control(self):
+    rows = []
+    for photo in IMAGES:
+      for prompt in PROMPTS:
+        rows.append({"image": photo, "prompt": prompt, "rc": 0, "text": "answer",
+                     "pos1d": score([1], [1], 48),
+                     "other_photos": {other: score([1], [2], 48) for other in IMAGES if other != photo},
+                     "blank": {"rc": 0, "text": "", **score([], [1], 48)}})
+    result = image_result(rows)
+    self.assertEqual(result["blank_control"]["valid"], len(rows))
+    self.assertTrue(result["passed"])
+    rows[0]["text"] = ""
+    self.assertFalse(image_result(rows)["passed"])
+
 
 if __name__ == "__main__":
   unittest.main()

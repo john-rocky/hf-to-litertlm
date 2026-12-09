@@ -38,6 +38,9 @@ model = AutoModelForImageTextToText.from_pretrained(
     MODEL, dtype=torch.float32, low_cpu_mem_usage=True,
     attn_implementation="eager").eval().to(DEVICE)
 processor = AutoProcessor.from_pretrained(MODEL)
+if processor.chat_template is None:
+  # Same fallback as scripts/vlm_route.py: the template may live only in tokenizer_config.json.
+  processor.chat_template = processor.tokenizer.chat_template
 GREEDY = dict(do_sample=False, num_beams=1, repetition_penalty=1.0, top_k=0, top_p=1.0, temperature=1.0)
 
 if os.environ.get("TEXT_REFERENCE"):

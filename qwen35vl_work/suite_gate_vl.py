@@ -30,8 +30,9 @@ def score(got, want, n_tok):
   return {"exact": g == w, "first_div": prefix, "n_ref": len(w)}
 
 
-def summary(rows, prefixes):
-  valid = sum(r["rc"] == 0 and "error" not in r and bool(r["text"].strip()) for r in rows)
+def summary(rows, prefixes, allow_empty=False):
+  # An empty reply to a black image is a valid control answer (an OCR model may have nothing to read).
+  valid = sum(r["rc"] == 0 and "error" not in r and (allow_empty or bool(r["text"].strip())) for r in rows)
   mid = median(prefixes)
   zeros = prefixes.count(0)
   return {"valid": valid, "median_first_div": mid, "first_token_flips": zeros,
@@ -45,7 +46,7 @@ def image_result(rows):
   result["passed"] &= result["median_first_div"] > median(other)
   if "blank" in rows[0]:
     blanks = [r["blank"] for r in rows]
-    control = summary(blanks, [b["first_div"] for b in blanks])
+    control = summary(blanks, [b["first_div"] for b in blanks], allow_empty=True)
     result["blank_control"] = {**control, "exact": sum(b["exact"] for b in blanks)}
     result["passed"] &= control["valid"] == len(rows) and result["median_first_div"] > control["median_first_div"]
   return result
@@ -87,8 +88,10 @@ def main() -> int:
     ap.error("--blank-control requires a sequential-position float32 reference")
 
   def compare(answer, reference):
-    return score(tok.encode(answer, add_special_tokens=False), tok.encode(reference, add_special_tokens=False),
-                 args.n_tok)
+    # The CLI's output is stripped, so strip the reference the same way (a trailing newline before
+    # the end token would otherwise count as a divergence).
+    return score(tok.encode(answer, add_special_tokens=False),
+                 tok.encode(reference.strip(), add_special_tokens=False), args.n_tok)
 
   def generate(path, prompt):
     cmd = [args.litert_lm, "run", args.bundle, "--prompt", prompt,

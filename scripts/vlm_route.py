@@ -129,11 +129,14 @@ def prepare_vlm_template(snapshot):
     from transformers import AutoProcessor
 
     processor = AutoProcessor.from_pretrained(snapshot, local_files_only=True)
+    if processor.chat_template is None:
+        # Some checkpoints (for example Qwen/Qwen3.5-0.8B-Base) ship the template only in tokenizer_config.json.
+        processor.chat_template = processor.tokenizer.chat_template
     source = processor.chat_template
     if isinstance(source, dict):
         source = source.get("default")
     if not isinstance(source, str) or not source.strip():
-        raise ValueError("the image processor has no default chat template")
+        raise ValueError("neither the image processor nor the tokenizer has a default chat template")
     if processor.tokenizer.get_chat_template() != source:
         raise ValueError("the tokenizer and processor have different default chat templates")
     proof, template = prove(source)
