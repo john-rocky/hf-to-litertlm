@@ -17,7 +17,7 @@ questions, the bar taken from the author's own float32 answers (`reference_8q.js
 | file | what it does |
 |---|---|
 | `klm_ext.py` | the static writer: signatures `prefill_128` and `decode`, the state buffers, the weight loader |
-| `convert_klm.py` | export (fp32) → int8 weights (`dynamic_wi8_afp32`) → `.litertlm` (metadata, state buffers, tokenizer) |
+| `convert_klm.py` | export (fp32) → int8 weights (`dynamic_wi8_afp32`), or with `--recipe int4` int4 weights on the SwiGLU projections (`recipes/klm_int4_ffn_block32_octav.json`) → `.litertlm` (metadata, state buffers, tokenizer) |
 | `chat_template.lite.jinja` | the author's template with LiteRT-LM's `format_content` on each content read, its `split` written for the runtime's minijinja, and the think block dropped from every assistant turn that carries one (the author drops it only once a newer user turn follows; LiteRT-LM needs each turn to render the same wherever it sits) |
 | `check_template.py` | the runtime's render of the lite template against transformers' render of the author's, byte for byte |
 | `klm_parity.py` | the writer against the author's model (loads the repo's code: run it only where that is meant to run) |
@@ -39,6 +39,16 @@ Checks (2026-12-08, transformers 5.14.1, torch of this repo's `uv.lock`, CPU, fl
 - The 8 questions on litert-lm 0.18.0 (CLI, CPU, greedy): the int8 file 6 of 8 (the author's float32 model 5 of
   8), 4 final answers equal to the author's; the same graph with float32 weights (`--recipe fp32`) gives the
   author's final answer on all 8.
+- `--recipe int4` (2026-12-09, the same runtime and questions): int4 blockwise-32 weights on the SwiGLU gate, up
+  and down projections (52 M of the 99 M parameters) and int8 channelwise weights elsewhere, as in the int8 file,
+  86,565,664 B against the int8 file's 111,127,616 B: 7 of 8, not degenerate (the French answer, `"Je suis plus
+  grand merci" or "Je t'aime"`, counts by its keyword), the int8 file built from the same commit on the same
+  machine 6 of 8; each gives the author's final answer on 4 questions. With the stock `--recipe int4` recipe
+  (int4 on every fully connected weight, embedding rows int8) the quantizer stops on the prefill's 16 x 16 chunk
+  constant, whose input dimension of 16 blocks of 32 cannot cut; with every weight under 1,024 values left in
+  float32 (that constant and the 1 x 512 queries of the block-residual mixes) the file scores 3 of 8. int4 on the
+  gate and up projections only (7 of 8) and on the SwiGLU and the q / k / v / o projections (6 of 8) each had one
+  answer the check counts as degenerate (a five-word phrase three times or more), which fails it.
 - The int8 file through litert-lm 0.18.0's `Conversation` on CPU with its own sampler (top-k 50, top-p 0.9,
   temperature 0.7): three turns with thinking on and three with it off, no error. Without a top-k the runtime's
   top-p sampler refuses every message (`k must be positive`); the author's `generation_config.json` has none,

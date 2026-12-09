@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""convert_klm.py SNAPSHOT OUT_DIR [--prefill 128] [--cache 4096] [--recipe int8|fp32]
+"""convert_klm.py SNAPSHOT OUT_DIR [--prefill 128] [--cache 4096] [--recipe int8|int4|fp32]
 
 Converts a KLM checkpoint (MinimaLabs/KLM-1.6-Chat: model_type `klm`, remote code) into one .litertlm with
 klm_ext.py, the static writer: never imports the repo's Python, reads config.json, generation_config.json,
@@ -8,6 +8,11 @@ tokenizer files and model.safetensors.
   1. the writer, filled from model.safetensors (klm_ext.load; every tensor used);
   2. signatures prefill_<T> and decode (litert-torch's Converter, export_hf's post pass), fp32 weights;
   3. int8: export_hf's quantizer with `dynamic_wi8_afp32` (int8 weights, fp32 activations), as scripts/convert.py;
+     int4: the same quantizer with recipes/klm_int4_ffn_block32_octav.json: int8 channelwise weights as above,
+     and int4 blockwise-32 OCTAV weights on the SwiGLU gate, up and down projections (52 M of the 99 M
+     parameters). The stock int4 recipe (int4 on every fully connected weight) stops on the prefill's 16 x 16 constant
+     (an input dimension blocks of 32 cannot cut); with every weight under 1,024 values left in float32 it
+     builds and scores 3 of 8 (klm_work/README.md);
   4. the bundle: LlmMetadata (stop ids from generation_config.json: <|im_end|> and <eos>; pad <pad> = 0, the id the
      prefill graph masks; no start token: add_bos_token false and the template writes none; generic_model;
      the sampler the author's generate() uses: generation_config.json (top-p 0.9, temperature 0.7) and
@@ -33,6 +38,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 _spec = importlib.util.spec_from_file_location("klm_ext", os.path.join(HERE, "klm_ext.py"))
 ke = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(ke)
+INT4_RECIPE = os.path.join(os.path.dirname(HERE), "recipes", "klm_int4_ffn_block32_octav.json")
 AUTHOR_TEMPLATE_SHA256 = "548f6325967910da34f6df2bbd2d421eb7b9318e97646bb9764ab06c337d82e3"  # KLM-1.6-Chat @8fb7672a
 
 
@@ -160,7 +166,7 @@ def main():
   ap.add_argument("out")
   ap.add_argument("--prefill", default="128")
   ap.add_argument("--cache", type=int, default=4096)
-  ap.add_argument("--recipe", default="int8", choices=["int8", "fp32"])
+  ap.add_argument("--recipe", default="int8", choices=["int8", "int4", "fp32"])
   ap.add_argument("--template", help="a jinja file for the bundle (default: chat_template.lite.jinja, used only "
                                      "when the author's template is the one it was proven against)")
   ap.add_argument("--name", default="KLM-1.6-Chat")
@@ -173,9 +179,18 @@ def main():
   export_tflite(model, prefill, a.cache, fp32)
   t_export = round(time.time() - t0)
   tfl = fp32
-  if a.recipe == "int8":
+  floor = None
+  if a.recipe == "int4":
+    # scripts/convert.py's guard on its own int4 path: a zero or subnormal block scale stops XNNPACK
+    spec = importlib.util.spec_from_file_location(
+        "convert", os.path.join(os.path.dirname(HERE), "scripts", "convert.py"))
+    cv = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cv)
+    floor = {"decisions": {}}
+    cv.install_int4_scale_floor(floor)
+  if a.recipe != "fp32":
     from litert_torch.generative.export_hf.core import export_lib
-    tfl = export_lib.quantize_model(fp32, "dynamic_wi8_afp32")
+    tfl = export_lib.quantize_model(fp32, INT4_RECIPE if a.recipe == "int4" else "dynamic_wi8_afp32")
   # The bundle's template: chat_template.lite.jinja, proven against the author's template of this sha256
   # (check_template.py); another author template stops here.
   author = author_template(a.snap)
@@ -190,7 +205,10 @@ def main():
          "bundle_sha256": sha256(out), "tflite": tfl, "tflite_sha256": sha256(tfl), "recipe": a.recipe,
          "prefill": prefill, "cache": a.cache, "chunk": ke.CHUNK, "template_sha256":
          hashlib.sha256(template.encode()).hexdigest(), "export_seconds": t_export,
-         "wall_seconds": round(time.time() - t0), "torch": torch.__version__, **info}
+         "wall_seconds": round(time.time() - t0), "torch": torch.__version__,
+         "int4_scale_floor": floor and floor["decisions"]["int4_scale_floor"],
+         # convert.py's report takes this over its own name for --recipe int4 (the stock recipe's)
+         "quantization": os.path.basename(INT4_RECIPE)[:-len(".json")] if a.recipe == "int4" else None, **info}
   json.dump(rec, open(os.path.join(a.out, "build.json"), "w"), indent=1)
   print("KLM_BUNDLE_DONE", out, rec["bytes"], "B", rec["bundle_sha256"][:16])
   return 0

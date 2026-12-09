@@ -36,6 +36,7 @@ class Recipe:
     reference: dict = field(default_factory=dict)  # "repo@revision" -> reference JSON, relative to the repo root
     requires: dict = field(default_factory=dict)   # config.json key -> required value (auto_map included: the
                                                    # classes the pinned files must be the ones loaded)
+    recipes: tuple = ("int8",)                     # the --recipe values whose bundle passed convert.py's check
 
 
 RECIPES = {
@@ -53,6 +54,7 @@ RECIPES = {
         requires={"auto_map": {"AutoConfig": "configuration_klm.KLMConfig",
                                "AutoModelForCausalLM": "modeling_klm.KLMForCausalLM"},
                   "architectures": ["KLMForCausalLM"], "attention_every": 4, "tie_word_embeddings": True},
+        recipes=("int8", "int4"),
     ),
     "raon1_nano": Recipe(
         script="raon_work/convert_raon.py",

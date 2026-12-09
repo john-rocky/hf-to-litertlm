@@ -626,7 +626,7 @@ def vet_remote_recipe(report, api, model_id, revision, cfg, pipeline_tag):
     return rc, template
 
 
-def convert_via_remote_recipe(report, rc, model_id, revision, out_dir, name):
+def convert_via_remote_recipe(report, rc, model_id, revision, out_dir, name, quant="int8"):
     """Download the repo without its .py files and run the family's static writer on it."""
     import os
     from huggingface_hub import snapshot_download
@@ -651,21 +651,24 @@ def convert_via_remote_recipe(report, rc, model_id, revision, out_dir, name):
     print(f"recipe export ({rc.script}): {snap} -> {out_dir}")
     t0 = time.time()
     proc = subprocess.run([sys.executable, str(REPO_ROOT / rc.script), str(snap), str(out_dir),
-                           "--recipe", "int8", "--name", name], env=env, text=True)
+                           "--recipe", quant, "--name", name], env=env, text=True)
     if proc.returncode:
         report["status"] = "export_failed"
         write_report(report)
         fail(f"recipe converter failed (exit {proc.returncode})", stage="convert")
     report["export_seconds"] = round(time.time() - t0)
-    bundle = out_dir / f"{name}_int8.litertlm"
+    bundle = out_dir / f"{name}_{quant}.litertlm"
     if not bundle.exists():
         fail(f"recipe converter finished without producing {bundle.name}", stage="bundle")
     report["decisions"]["recipe"] = rc.script
     # the writer builds its own graph: record the signatures it built
     build = out_dir / "build.json"
     if build.exists():
-        prefill = json.loads(build.read_text()).get("prefill") or []
+        built = json.loads(build.read_text())
+        prefill = built.get("prefill") or []
         report["decisions"]["signatures"] = [f"prefill_{t}" for t in prefill] + ["decode"]
+        if built.get("quantization"):  # a family recipe that quantizes with its own recipe file names it
+            report["decisions"]["quantization"] = built["quantization"]
     return bundle
 
 
@@ -2188,10 +2191,10 @@ def main():
                    f"model_type {cfg['model_type']} converts only through its family recipe "
                    f"{remote.script}, which the package does not carry",
                    f"in a clone of {REPO_URL}: uv run python scripts/convert.py {args.model}")
-        if args.recipe != "int8":
+        if args.recipe not in remote.recipes:
             refuse(report, "recipe_no_int4",
-                   f"the {cfg['model_type']} recipe was checked with int8 weights only",
-                   f"rerun without --recipe {args.recipe}")
+                   f"the {cfg['model_type']} recipe was checked with {' and '.join(remote.recipes)} weights only",
+                   f"rerun with --recipe {remote.recipes[0]}")
         measured_ref = remote.reference.get(f"{args.model}@{sha}")
         if measured_ref and not args.reference:
             args.reference = str(REPO_ROOT / measured_ref)
@@ -2286,7 +2289,7 @@ def main():
     if remote:
         gate_backend = "cpu"
         report["decisions"]["gate_backend"] = "cpu"
-        bundle = convert_via_remote_recipe(report, remote, args.model, sha, out_dir, name)
+        bundle = convert_via_remote_recipe(report, remote, args.model, sha, out_dir, name, args.recipe)
         report["bundle_bytes"] = bundle.stat().st_size
     elif recipe:
         gate_backend = "cpu"
