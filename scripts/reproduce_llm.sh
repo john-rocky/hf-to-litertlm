@@ -21,10 +21,38 @@ set -euo pipefail
 export PYTHONHASHSEED=0
 cd "$(dirname "$0")/.."
 PY="${PY:-$HOME/venvs/ltconv040dev/bin/python}"
+source_id=
+if [[ "${1:-}" == --snapshot ]]; then
+  # convert.py supplies the indexed key, its Hub id, the pinned snapshot and a
+  # fresh workspace. Keep out/ and any model preparation local to this run.
+  root=$PWD
+  key=$2; source_id=$3; snapshot=$4
+  mkdir "$5"
+  cd "$5"
+  for dir in scripts templates tools spark_work; do ln -s "$root/$dir" "$dir"; done
+  mkdir src_models
+  interpreter=$PY
+  snapshot_python() {
+    local arg
+    local -a args=()
+    for arg in "$@"; do
+      if [[ "$arg" == "$source_id" ]]; then arg=$snapshot; fi
+      args+=("$arg")
+    done
+    "$interpreter" "${args[@]}"
+  }
+  PY=snapshot_python
+  set -- "$key"
+fi
 EXPORT="$PY scripts/export_simple_template.py"
 SM=src_models
 
 dl() { # dl <hf_id> <local_dir>  — download once if missing
+  if [[ "$1" == "$source_id" ]]; then
+    # The preparation may edit its copy (Phi edits config.json).
+    cp -RL "$snapshot" "$2"
+    return
+  fi
   [ -d "$2" ] || $PY -c "from huggingface_hub import snapshot_download; snapshot_download('$1', local_dir='$2')"
 }
 

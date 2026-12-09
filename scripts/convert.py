@@ -111,6 +111,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 from pathlib import Path
@@ -1623,6 +1624,51 @@ def curated_key(model_id):
         return None
 
 
+def run_curated_fallback(args, report, key, info, cfg, files, out_dir):
+    """Run the indexed int4 recipe on the revision admitted by the entry gate."""
+    model_type = cfg.get("model_type")
+    reason = f"remote_code: model_type {model_type!r} requires repo code"
+    print(f"curated recipe {key} -> {out_dir} ({reason})")
+    report["recipe"] = "int4"
+    report["decisions"].update(recipe=key, recipe_reason=reason, model_type=model_type,
+                               params=getattr(getattr(info, "safetensors", None), "total", None),
+                               gate_backend="cpu", lock=False)
+    if args.check:
+        report["status"] = "accepted"
+        write_report(report)
+        print(json.dumps(report, indent=2))
+        return
+
+    report["stage"] = "fetch"
+    write_report(report)
+    names = sorted(set(pick_source_files(files)) | {f for f in files if f.endswith(".py")})
+    snap, _ = download_source(report, args.model, info.sha, names)
+    template = get_chat_template(snap) or ""
+    is_think = "<think>" in template or "enable_thinking" in template
+    report["stage"] = "convert"
+    toolchain = toolchain_info()
+    report["toolchain"] = {k: toolchain[k] for k in ("id", "python", "pinned_env", "uv_lock_sha256")}
+    write_report(report)
+    bundle = out_dir / f"{args.model.split('/')[-1]}_int4.litertlm"
+    # A failed or concurrent run must never supply this run's model.litertlm.
+    with tempfile.TemporaryDirectory(dir=out_dir) as tmp:
+        work = Path(tmp).resolve() / "recipe"
+        proc = subprocess.run(["bash", str(REPO_ROOT / "scripts/reproduce_llm.sh"), "--snapshot",
+                               key, args.model, str(snap.resolve()), str(work)],
+                              env=dict(os.environ, PY=sys.executable))
+        if proc.returncode:
+            fail(f"curated recipe {key} failed (exit {proc.returncode})", stage="convert")
+        exported = work / "out" / key / "model.litertlm"
+        with_thought = exported.with_name("model_thought.litertlm")
+        if with_thought.is_file():
+            exported = with_thought
+        if not exported.is_file():
+            fail(f"curated recipe {key} produced no {exported.name}", stage="bundle")
+        exported.replace(bundle)
+    report.update(bundle=str(bundle), bundle_bytes=bundle.stat().st_size)
+    finish_conversion(args, report, out_dir, bundle, None, None, gate_backend="cpu", is_think=is_think)
+
+
 def vet_adapter_base(report, model_id, files, api, revision):
     """Vetting half of the adapter path: resolve the base from
     adapter_config.json and refuse what stock export could not convert
@@ -2100,6 +2146,7 @@ def main():
             fail("could not fetch config.json", stage="fetch", code=2)
         cfg = json.loads(cfg_text)
         remote_template = None
+        use_curated = False
         if (cfg.get("model_type") in remote_code.RECIPES
                 and not native_model_type(cfg.get("model_type"))):
             # with or without auto_map: vet() refuses a repo whose auto_map is not the measured one
@@ -2111,6 +2158,8 @@ def main():
                 print(f"NOTE: config declares auto_map but model_type "
                       f"{cfg.get('model_type')!r} is native in transformers — the repo "
                       "code is a back-compat shim and is never loaded")
+            elif key and not PACKAGE and (args.int4 or not args.recipe_given):
+                use_curated = True
             else:
                 refuse(report, "remote_code",
                        f"config.json declares auto_map ({list(cfg['auto_map'])}) and model_type "
@@ -2121,6 +2170,8 @@ def main():
             refuse(report, "pre_quantized",
                    f"weights are already quantized ({cfg['quantization_config'].get('quant_method', '?')})",
                    "convert from the full-precision source repo instead")
+        if use_curated:
+            return run_curated_fallback(args, report, key, info, cfg, files, out_dir)
         if gpu:
             check_gpu_family(report, cfg)
         gate_backend = hybrid_gate_backend(report, cfg)
