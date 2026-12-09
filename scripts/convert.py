@@ -58,8 +58,8 @@ adaptation for the runtime). It adds only:
      its score and the questions the bundle gets wrong that it answers right (their count when
      more than two); the run never lowers the bar; with --source-check the source model is
      screened before the export, its replies cut short unless one starts to loop, and for a
-     template that ends a turn with one special token and has no thought tags, one whose whole
-     answer loops is refused unconverted), with a
+     template that ends a turn with one special token, a source whose whole final answer
+     loops is refused unconverted), with a
      3200-token budget for <think> models so a long thought is not scored as
      degeneracy; plus a template lint that WARNS (does not block) when the
      embedded Jinja needs Python-style methods — current runtimes render
@@ -2306,7 +2306,7 @@ def main():
             print("NOTE: --source-check does not apply here (a local model, an adapter merge or an edited source, no "
                   "chat template, more than 4B parameters, or its run failed); the export goes on")
         elif not screen["applies"]:
-            print("source check: does not apply (no special turn end, or a thinking template); the export goes on")
+            print("source check: does not apply (no special turn end); the export goes on")
         elif screen["loops"]:
             refuse(report, "source_degenerate",
                    f"the source model in float32 loops on {screen['stopped_at']} ({screen['asked']} of 8 asked; "
@@ -2504,9 +2504,8 @@ def source_screen(args, report, out_dir, max_tokens, plain):
             err = f"{path.name} ran with --max-tokens {data.get('max_tokens')}"
         elif data:
             rows, stop = data["screen_rows"], set(data["stop_ids"])
-            applies = data.get("applies") is True
-            # it applies only where a reply's end is read as the runtime reads it: a turn end, no thinking template
-            if applies != (data.get("turn_end") is not None and data.get("thinking_template") is False):
+            applies = data.get("applies")
+            if applies is not (data.get("turn_end") is not None) or not isinstance(data.get("thinking_template"), bool):
                 err = f"{path.name}: applies {data.get('applies')} with turn end {data.get('turn_end')} and " \
                       f"thinking template {data.get('thinking_template')}"
             elif rows and not applies:

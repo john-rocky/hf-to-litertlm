@@ -307,6 +307,14 @@ class Screen(unittest.TestCase):
         self.assertNotIn("source_reference", r)  # the gate's source run is another record
         self.assertEqual(r["stage"], "template")
 
+    def test_reads_thinking_screen(self):
+        for text, code in (("<think>" + LOOP + "</think>42", 0), ("<think>42</think>" + LOOP, 4)):
+            with self.subTest(code=code):
+                self.screened({ADD: (text, "end")}, code, thinking_template=True)
+                result, report = self.screen()
+                self.assertIsNotNone(result, report["source_check"])
+                self.assertEqual(result["loops"], code == 4)
+
     def test_only_a_whole_reply_loops(self):  # a cut reply is not judged; one that filled the budget is whole
         self.screened({ADD: (LOOP, "cut")}, 0)
         self.assertFalse(self.screen()[0]["loops"])
@@ -355,7 +363,7 @@ class Screen(unittest.TestCase):
         self.screened({}, 0, applies=False, turn_end=None)
         s, _ = self.screen()
         self.assertEqual((s["applies"], s["loops"], s["asked"]), (False, False, 0))
-        self.screened({}, 0, applies=False, thinking_template=True)
+        self.screened({}, 0, applies=False, turn_end=None, thinking_template=True)
         self.assertFalse(self.screen()[0]["applies"])
         calls = len(self.calls)
         for r, plain in ((self.report(form="none"), True), (self.report(params=8_000_000_000), True),
@@ -370,7 +378,6 @@ class Screen(unittest.TestCase):
     def test_malformed_files_are_no_result(self):  # recorded, never a crash and never a refusal
         cases = (({"applies": None, "screen_rows": []}, 0, "applies None"),  # no "applies" in the file
                  ({"turn_end": None}, 4, "applies True with turn end None"),  # applies where it cannot
-                 ({"thinking_template": True}, 4, "thinking template True"),
                  ({"thinking_template": None}, 4, "thinking template None"))
         for fields, code, said in cases:
             self.screened({ADD: (LOOP, "end")}, code, **fields)
@@ -767,6 +774,75 @@ class Script(unittest.TestCase):
             self.assertEqual((row["screened_tokens"], len(row["reply_ids"]), row["run_whole"], row["whole"],
                               row["loops"]), (sr.SCREEN_TOKENS, sr.SCREEN_TOKENS, False, False, False))
             self.assertTrue(row["decoded_text"].startswith("weekweek"))
+
+    def test_screen_reads_the_answer_after_a_long_thought(self):
+        from unittest.mock import patch
+        from transformers import AutoTokenizer
+        import torch
+
+        answers = ["42", "tokyo", "cold", "7", "merci", "56", "0.9", "blue"]
+        self.WORDS = self.WORDS + [word for word in answers if word not in self.WORDS]
+        template = self.CHATML.replace("assistant : {% endif %}", "assistant : <think> {% endif %}")
+        d = self.model_dir(template, special=("<|im_end|>", "<think>", "</think>"))
+        tok = AutoTokenizer.from_pretrained(d)
+        out = d / "result.json"
+
+        class Model:
+            def __init__(self, replies):
+                self.replies = iter(replies)
+
+            def generate(self, x, attention_mask, max_new_tokens, stopping_criteria=()):
+                tokens = tok.convert_tokens_to_ids(next(self.replies))[:max_new_tokens]
+                seq = torch.tensor([x[0].tolist() + tokens])
+                for n in range(sr.LOOK_EVERY, len(tokens) + 1, sr.LOOK_EVERY):
+                    prefix = seq[:, :x.shape[1] + n]
+                    if any(stop(prefix, None).item() for stop in stopping_criteria):
+                        return prefix
+                return seq
+
+        def run(replies, *flags):
+            with patch.object(sr, "load_model", return_value=Model(replies)), patch.object(
+                    sys, "argv", ["source_reference.py", str(d), str(out), "--max-tokens", "800", *flags]):
+                code = sr.main()
+            return code, json.loads(out.read_text())
+
+        thought = ["week"] * (sr.SCREEN_TOKENS + 16)
+        clean = [thought + ["</think>", ans, "<|im_end|>"] for ans in answers]
+        _, reference = run(clean)
+        self.assertEqual((reference["score"], reference["degenerate"]), (8, False))
+        code, data = run(clean, "--stop-on-degenerate")
+        self.assertEqual((code, data["applies"], data["asked"]), (0, True, 8))
+        self.assertEqual(data["screen_tokens"], sr.THINKING_SCREEN_TOKENS)
+        for row, ans in zip(data["screen_rows"], answers):
+            self.assertTrue(row["whole"])
+            self.assertEqual(sr.strip_think(row["decoded_text"]), ans)
+            self.assertFalse(row["run_whole"])
+
+        # A loop after the same thought is confirmed on the whole reply.
+        loop = thought + ["</think>"] + ["week"] * 40 + ["<|im_end|>"]
+        code, data = run([loop, loop], "--stop-on-degenerate")
+        self.assertEqual((code, data["asked"], data["stopped_at"]), (4, 1, ADD))
+        row = data["screen_rows"][0]
+        self.assertTrue(row["run_whole"] and row["loops"])
+
+        # A later closing tag can discard even a loop visible during the probe.
+        corrected = loop[:-1] + ["</think>", "42", "<|im_end|>"]
+        code, data = run([corrected, corrected, *clean[1:]], "--stop-on-degenerate")
+        self.assertEqual((code, data["asked"]), (0, 8))
+        row = data["screen_rows"][0]
+        self.assertTrue(row["run_whole"])
+        self.assertEqual(sr.strip_think(row["decoded_text"]), "42")
+
+        # A thought still open at the probe limit has no final answer to judge.
+        late = [["week"] * data["screen_tokens"] + ["</think>", ans, "<|im_end|>"] for ans in answers]
+        _, reference = run(late)
+        self.assertEqual((reference["score"], reference["degenerate"]), (8, False))
+        code, data = run(late, "--stop-on-degenerate")
+        self.assertEqual((code, data["asked"]), (0, 8))
+        for row in data["screen_rows"]:
+            self.assertEqual(row["screened_tokens"], data["screen_tokens"])
+            self.assertFalse(row["whole"])
+            self.assertEqual(sr.strip_think(row["decoded_text"]), "")
 
     def test_screen_does_not_apply_without_a_turn_end(self):  # no weights loaded, nothing asked, exit 0
         proc, data, _ = self.screen(self.one_word_model(self.STRING))

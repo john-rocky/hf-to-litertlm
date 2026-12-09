@@ -25,13 +25,13 @@ a thought tag, opening or closing, in its text or in any render of the 8 prompts
 the report). Only the top-level files a transformers load reads are fetched (model.safetensors, else the shards the
 index names); a directory with a config.json is a local model.
 
---stop-on-degenerate screens the source model instead (convert.py --source-check, before an export): each reply gets at
-most SCREEN_TOKENS new tokens within --max-tokens and stops once its final answer loops for good (loops_for_good, read
-every LOOK_EVERY new tokens). A reply cut there whose answer loops for good is run again whole (the normal run's
-budget, no stop of its own), and only a whole reply is judged: its answer loops when the reply has no marked token
-inside and degenerate judges the answer, not empty, a loop (answer_loops: the exit gate's test). The run stops
-at the first answer that loops and exits 4; otherwise it exits 0. The screen applies only where the end of a reply is
-read here as the runtime reads it (a turn end, no thinking template); elsewhere it loads no weights and its file says
+--stop-on-degenerate screens the source model instead (convert.py --source-check, before an export): each reply gets
+an initial 128 new tokens, or 512 for a thinking template to reach its final answer, within --max-tokens. The probe
+stops once its final answer loops for good (loops_for_good, read every LOOK_EVERY new tokens). A suspected loop in
+a cut reply gets one more generation with the normal run's context budget. Only a whole reply is judged: its answer
+loops when the reply has no marked token inside and degenerate judges the nonempty answer a loop. The run stops
+at the first answer that loops and exits 4; otherwise it exits 0. An unclosed thought leaves no final answer to
+judge. The screen requires a common special turn end across all eight prompts; elsewhere it loads no weights and says
 applies: false. The file keeps the replies under screen_rows, never prompts, so it is never read as a --reference
 (most of its replies are cut).
 
@@ -212,7 +212,8 @@ def fetch(model, revision):
     return get(top_level(names, index))
 
 
-SCREEN_TOKENS = 128  # --stop-on-degenerate: the most new tokens a screened reply gets
+SCREEN_TOKENS = 128  # maximum new tokens in the initial probe
+THINKING_SCREEN_TOKENS = 512  # allow more room for a thought to close
 LOOK_EVERY = 16  # --stop-on-degenerate reads a reply's answer so far every this many new tokens
 SCREEN_SOURCE = "transformers float32 CPU, greedy, scripts/source_reference.py --stop-on-degenerate"
 
@@ -241,9 +242,9 @@ def answer_loops(answer, inside, is_whole):
     return bool(is_whole and not inside and answer.strip() and degenerate(answer))
 
 
-def screen_budget(max_tokens, prompt_len):
-    """The context budget of a screened reply: at most SCREEN_TOKENS new tokens, within max_tokens."""
-    return min(max_tokens, prompt_len + SCREEN_TOKENS)
+def screen_budget(max_tokens, prompt_len, screen_tokens=SCREEN_TOKENS):
+    """The context budget of the initial probe, including its prompt."""
+    return min(max_tokens, prompt_len + screen_tokens)
 
 
 def loop_stop(tok, start, stop, opened):
@@ -309,10 +310,11 @@ def screen(a, snap, tok, form, stop, pad, turn_end):
     """--stop-on-degenerate (see the module doc): writes a.out and returns the exit status, 4 when an answer loops."""
     import torch
     thinking = thinking_template(tok, [form(q + SUFFIX) for _, q, _ in QUESTIONS])
-    applies = turn_end is not None and not thinking
+    screen_tokens = THINKING_SCREEN_TOKENS if thinking else SCREEN_TOKENS
+    applies = turn_end is not None
     rows, stopped_at, load_s = [], None, None
     if not applies:
-        print(f"NOTE: the screen does not apply ({'a thinking template' if thinking else 'no turn end'}): the end of a "
+        print("NOTE: the screen does not apply (no turn end): the end of a "
               "reply is not read here as the runtime reads it; no weights loaded", flush=True)
     else:
         t0 = time.time()
@@ -324,7 +326,8 @@ def screen(a, snap, tok, form, stop, pad, turn_end):
             ids = prompt_ids(tok, shown)
             opened = opened_tag(generation_prompt(tok, shown))
             t0 = time.time()
-            new, text, ans = reply(model, tok, ids, screen_budget(a.max_tokens, len(ids)), stop, opened, watch=True)
+            budget = screen_budget(a.max_tokens, len(ids), screen_tokens)
+            new, text, ans = reply(model, tok, ids, budget, stop, opened, watch=True)
             screened = len(new)
             again = (not whole(new, len(ids), stop, a.max_tokens) and loops_for_good(ans)
                      and not marked_inside(new, marked, stop))
@@ -343,11 +346,12 @@ def screen(a, snap, tok, form, stop, pad, turn_end):
                 stopped_at = label
                 break
     Path(a.out).parent.mkdir(parents=True, exist_ok=True)
-    json.dump({"model": a.model, "revision": a.revision, "dtype": "float32", "source": SCREEN_SOURCE,
-               "max_tokens": a.max_tokens, "screen_tokens": SCREEN_TOKENS, "content_form": a.content,
-               "stop_ids": stop, "load_seconds": load_s, "torch": torch.__version__, "applies": applies,
-               "thinking_template": thinking, "turn_end": turn_end, "asked": len(rows), "stopped_at": stopped_at,
-               "screen_rows": rows}, open(a.out, "w"), indent=1, ensure_ascii=False)
+    report = {"model": a.model, "revision": a.revision, "dtype": "float32", "source": SCREEN_SOURCE,
+              "max_tokens": a.max_tokens, "screen_tokens": screen_tokens, "content_form": a.content,
+              "stop_ids": stop, "load_seconds": load_s, "torch": torch.__version__, "applies": applies,
+              "thinking_template": thinking, "turn_end": turn_end, "asked": len(rows), "stopped_at": stopped_at,
+              "screen_rows": rows}
+    Path(a.out).write_text(json.dumps(report, indent=1, ensure_ascii=False))
     said = (f"loops on {stopped_at} (after {len(rows)} of 8)" if stopped_at
             else f"no loop in {len(rows)} of 8" if applies else "does not apply")
     print(f"SOURCE_SCREEN {a.model}: {said} -> {a.out}")
@@ -365,7 +369,7 @@ def main():
     mode.add_argument("--with-echo", type=int, metavar="CONTEXT", help="also record the bundle check's echo")
     mode.add_argument("--echo-only", type=int, metavar="CONTEXT", help="record only the bundle check's echo")
     mode.add_argument("--stop-on-degenerate", action="store_true",
-                      help="screen instead: replies cut at SCREEN_TOKENS, stop at the first that loops, exit 4 (module doc)")
+                      help="probe up to 128 new tokens (512 for thinking templates), confirm a loop and exit 4")
     a = ap.parse_args()
 
     import torch
