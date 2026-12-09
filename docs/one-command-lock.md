@@ -27,9 +27,9 @@ the same `uv.lock` and Python patch version (`verify_lock.py` compares both; the
 `--smoke` (one-prompt check instead of the default exit gate, `--max-minutes` cap, structured failure line), and the lock.
 The source is downloaded at the pinned commit, top-level files only (config, tokenizer, template, the weights:
 `model*.safetensors`), and every file's size and hash is checked against the Hub's tree before the export reads it
-from that local snapshot. With a chat template the exit gate is `scripts/verify_quality.py` (8 questions, 6/8) on the pinned litert-lm
+from that local snapshot. For chat models with a template the exit gate is `scripts/verify_quality.py` (8 questions, 6/8) on the pinned litert-lm
 CLI, CPU, greedy (`scripts/litert_lm_cli_verifier.py` wraps the CLI for it: one engine per call, greedy).
-With no chat template, `scripts/verify_continuation.py` compares raw-text continuations on CPU with the
+For base checkpoints and models with no chat template, `scripts/verify_continuation.py` compares raw-text continuations on CPU with the
 source model in float32. Its prompt ids, prefill counts and reply prefixes are in `gate.json`. This run
 provides the lock’s engine check as well.
 

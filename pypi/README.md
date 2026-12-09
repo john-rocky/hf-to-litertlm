@@ -39,7 +39,7 @@ gemma-4-E2B-it took 7 minutes and 64 GB
   differs, `verify` stops with `FAIL toolchain` and lists the differences.
 - **Checked before it is called done.** The chat gate asks eight short questions with known answers (17 + 25, the
   capital of Japan, …) on the pinned litert-lm CLI, CPU, greedy, scored for the answer and for degenerate
-  output; pass = 6 of 8. With no chat template the gate compares eight raw-text continuations with the
+  output; pass = 6 of 8. For base checkpoints and models with no chat template the gate compares eight raw-text continuations with the
   source model in float32 on CPU. Refused with a JSON reason, among others: repos gated behind an access request,
   architectures that need the repo's own Python code, pre-quantized weights, repos without full weights.
   A LoRA / PEFT adapter repo is merged into its base and then exported (that route writes no lock yet).

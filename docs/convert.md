@@ -71,9 +71,11 @@ One run does five things:
   dropped when the tokenizer says `add_bos_token: False` (or bos == eos) and the template
   never renders a leading BOS; the ExecutorMetadata section is retrofitted where the
   exporter omits it.
-- **Exit check.** With a chat template, `verify_quality.py` asks 8 questions (bar 6/8, think-aware budget).
-  With no chat template, `verify_continuation.py` compares 8 plain-text continuations with the source in float32
-  on CPU. The prompt ids and prefill counts must match, and at least 6 openings must pass.
+- **Exit check.** Chat models with a template take the 8-question `verify_quality.py` check (bar 6/8, think-aware budget).
+  Base checkpoints and models with no chat template take the `verify_continuation.py` check.
+  A repo name ending in `-Base` (case-insensitive) identifies a base checkpoint. Use `--base` or `--no-base`
+  to override that decision. The check bypasses any bundled template and compares 8 plain-text continuations
+  with the source in float32 on CPU. The prompt ids and prefill counts must match, and at least 6 openings must pass.
   The automatic check requires a known count of at most 4B parameters (16 GB of float32 weights at the limit).
   Otherwise the converter keeps the bundle and exits 1. Run `scripts/verify_continuation.py` with the bundle
   and pinned source on a host with enough memory. Use

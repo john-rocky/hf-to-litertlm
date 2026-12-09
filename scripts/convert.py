@@ -49,8 +49,8 @@ adaptation for the runtime). It adds only:
   2. two opt-ins — EXTERNALIZE_EMBEDDER when the model is >=3B params (keeps
      the main weights section under the iOS ~2GiB mmap limit), and the proven
      int4 recipe (blockwise-32 OCTAV + int8 embedding) behind --int4;
-  3. an exit gate — with no chat template, compare eight raw-text continuations
-     with the source model in float32 on CPU. With a chat template, run scripts/verify_quality.py
+  3. an exit gate — for a base checkpoint or a model with no chat template, compare eight raw-text
+     continuations with the source model in float32 on CPU. Otherwise run scripts/verify_quality.py
      (8 questions, bar 6/8, or the source
      model's own score when --reference gives its float32 answers and it is lower; a stock
      bundle that fails it (with a known parameter count) runs the source model itself,
@@ -1899,6 +1899,19 @@ def run_gemma4(args, report, out_dir, name):
     finish_conversion(args, report, out_dir, bundle, None, None, gate_backend="cpu")
 
 
+def base_model_decision(model_id, override=None):
+    """A tokenizer template describes formatting. Base and chat checkpoints can share one."""
+    if override is not None:
+        return {"detected": override, "by": "--base" if override else "--no-base"}
+    name = model_id.rsplit("/", 1)[-1]
+    return {"detected": name.lower().endswith("-base"), "by": "name"}
+
+
+def uses_continuation_gate(decisions):
+    template = decisions.get("template") or {}
+    return decisions["base_model"]["detected"] or template.get("absent", False)
+
+
 def main():
     global _REPORT
     sys.stdout.reconfigure(line_buffering=True)  # keep stdout in step with the exporter's stderr in a log
@@ -1915,6 +1928,9 @@ def main():
     ap.add_argument("--int4", action="store_true", help="alias of --recipe int4")
     ap.add_argument("--out", help="output dir (default: out/<name>)")
     ap.add_argument("--min-correct", type=int, default=6, help="chat question bar (of 8)")
+    ap.add_argument("--base", action=argparse.BooleanOptionalAction,
+                    help="override pretrained base detection for the exit check (default: name ends in -Base, "
+                         "case-insensitive). Models without a chat template always use the continuation gate")
     ap.add_argument("--reference",
                     help="float32 run of the source model (JSON: dtype, prompts[].messages, .decoded_text) "
                          "for the 8-question check: the bar becomes the source model's own score, never above --min-correct")
@@ -2084,6 +2100,7 @@ def main():
         sys.exit(asr_route.run(sys.modules[__name__], args, report, info, api, out_dir))
 
     report["stage"] = "gate"
+    report["decisions"]["base_model"] = base_model_decision(args.model, args.base)
     files = {s.rfilename for s in (info.siblings or [])}
     merged_dir = base_info = gate_backend = normalized_dir = remote = None
     is_adapter = "adapter_config.json" in files
@@ -2267,7 +2284,7 @@ def main():
             report["decisions"]["template"] = {"form": "none", "absent": True}
 
     continuation_source = None
-    if (report["decisions"].get("template") or {}).get("absent"):
+    if uses_continuation_gate(report["decisions"]):
         # Read the original checkpoint even if the exporter needed a normalized config.
         continuation_source = args.model if normalized_dir else export_src
         if args.reference:
@@ -2281,7 +2298,7 @@ def main():
     # gate judges it) and runs only where a reply's end is read as the runtime reads it; a loop it does not see is
     # still named by the gate's source run.
     if args.source_check and continuation_source is not None:
-        print("source check: no chat template; raw-text continuations are checked at the exit gate up to 4B parameters")
+        print("source check: skipping chat questions for the raw-text continuation gate (up to 4B parameters)")
     elif args.source_check and not recipe and not remote:
         screen = source_screen(args, report, out_dir, 3200 if is_think else 512,
                                plain=merged_dir is None and normalized_dir is None)
@@ -2969,7 +2986,7 @@ def prepare_template(report, export_src, out_dir):
         fail(f"the tokenizer holds named chat templates {named} and no 'default' one; the export embeds a single "
              "template (litert-torch's builder stops at packaging on the set)", stage="template")
     if tmpl is None:
-        # absent = no template at all (a base model)
+        # Only a missing or blank template counts as absent.
         raw = tok.chat_template
         absent = raw is None or (isinstance(raw, str) and not raw.strip())
         report["decisions"]["template"] = {"form": "none", **({"absent": True} if absent else {})}

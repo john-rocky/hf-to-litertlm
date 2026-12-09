@@ -81,7 +81,7 @@
         "generate"
       ],
       "match": "the source model in float32: \\d/8, degenerate",
-      "hint": "the source model itself loops or gives no answer on the 8 questions in float32 (source_reference.*.json in the output dir), so it fails the check before any conversion and a file of it is not published",
+      "hint": "the source model itself loops or gives no answer on the 8 questions in float32 (source_reference.*.json in the output dir). For a pretrained base checkpoint, rerun with --base to compare raw-text continuations",
       "source": "scripts/source_reference.py on Grand011/Voidling-67M-Instruct (1/8, degenerate, as its int8 bundle; 2026-12-08)"
     },
     {
