@@ -3,7 +3,7 @@
 Status: implemented 2026-10-19 in `scripts/convert.py`, `scripts/verify_lock.py`, `scripts/check_bundle.py`,
 `scripts/chat_template_dual.py`, `scripts/failure_line.py` + `scripts/failure_hints.json`, `scripts/verify_refs.sh`,
 `pyproject.toml` + `uv.lock`, `locks/refs/`. Three things the first draft of this page did not have: the export runs under a fixed
-`PYTHONHASHSEED`, a template the 0.18 runtime cannot render the way transformers does is edited (`.get` → indexing, the dual form) under a byte-for-byte proof, and the 8-question gate runs on
+`PYTHONHASHSEED`, a template the 0.18 runtime cannot render the way transformers does is edited (`.get` → indexing, the dual form) under a byte-for-byte proof, and the 8-question chat check runs on
 the pinned litert-lm CLI (sections below).
 
 ## The command
@@ -24,11 +24,14 @@ the same `uv.lock` and Python patch version (`verify_lock.py` compares both; the
 
 `convert.py` keeps its shape (entry gate → stock `litert_torch` export → exit gate). New: `--revision <sha>`
 (default: `main` resolved to its commit sha and recorded), `--recipe int8|int4` (`--int4` stays as the alias),
-`--smoke` (one-prompt check instead of the 8-question gate, `--max-minutes` cap, structured failure line), and the lock.
+`--smoke` (one-prompt check instead of the default exit gate, `--max-minutes` cap, structured failure line), and the lock.
 The source is downloaded at the pinned commit, top-level files only (config, tokenizer, template, the weights:
 `model*.safetensors`), and every file's size and hash is checked against the Hub's tree before the export reads it
-from that local snapshot. The exit gate is `scripts/verify_quality.py` (8 questions, 6/8) on the pinned litert-lm
+from that local snapshot. With a chat template the exit gate is `scripts/verify_quality.py` (8 questions, 6/8) on the pinned litert-lm
 CLI, CPU, greedy (`scripts/litert_lm_cli_verifier.py` wraps the CLI for it: one engine per call, greedy).
+With no chat template, `scripts/verify_continuation.py` compares raw-text continuations on CPU with the
+source model in float32. Its prompt ids, prefill counts and reply prefixes are in `gate.json`. This run
+provides the lock’s engine check as well.
 
 ## The lock (`<model>.lock.json`)
 
@@ -42,7 +45,7 @@ CLI, CPU, greedy (`scripts/litert_lm_cli_verifier.py` wraps the CLI for it: one 
 | `bundle.system_metadata.uuid`, `.creation_timestamp` | the two header fields the builder would otherwise randomize | derived, see below |
 | `process.PYTHONHASHSEED` | the hash seed of the export process | `convert.py` (`0` unless `HF_TO_LITERTLM_HASH_SEED` is set) |
 | `template` | `form` (unchanged / get / dual / get+dual), `edits`, `original_sha256`, `final_sha256`, the per-case `classes`, `basis` and render hashes, the runtime check | `chat_template_dual.py`, see below |
-| `check` | engine version, backend, the echo prompt, answer head, PASS/FAIL; `arithmetic` (17 + 25: expected 42, the answer) as information | `check_bundle.py` |
+| `check` | engine version, backend, the echo prompt, answer head, PASS/FAIL; `arithmetic` (17 + 25: expected 42, the answer) as information. For a base model, the continuation verdict, backend and elapsed seconds | `check_bundle.py` or `verify_continuation.py` |
 | `command` | the command with the resolved revision and recipe (`uv run python scripts/convert.py <org>/<model> --revision <sha> --recipe int8\|int4`, or `hf-to-litertlm …` from the package) | `convert.py` |
 | `converter`, `built_at`, `host` | informational only — `convert.py`'s sha256 and the repo commit (`verify_lock.py` warns when it differs), date, platform; in a lock the package wrote, `repo_commit` is null and `package` = `hf-to-litertlm <version>` | `sha256`, `git` or the package version, `platform` |
 

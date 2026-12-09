@@ -94,13 +94,25 @@
       "source": "Peterdgd/Triangulum int8: 17 + 25 = 32 where the source model answers 42 (2026-12-08)"
     },
     {
-      "id": "no_chat_template",
-      "stages": [
-        "generate"
-      ],
-      "match": "the repo has no chat template",
-      "hint": "the repo has no chat template (a base model): the 8-question check asks chat questions, so it does not apply, and a file of it is not published as a chat model",
-      "source": "KorshLAB/KorshZero-0.33B and stanfordasl/diet-traj-olmo2-medium-dolma-dense-seed4 (2026-12-08)"
+      "id": "continuation_source_size_limit",
+      "stages": ["generate"],
+      "match": "^continuation source size limit",
+      "hint": "run scripts/verify_continuation.py BUNDLE SOURCE --revision SHA --json gate.json on a host with enough RAM for the float32 source",
+      "source": "scripts/convert.py"
+    },
+    {
+      "id": "continuation_check",
+      "stages": ["generate"],
+      "match": "^continuation check",
+      "hint": "compare the prompt ids, prefill counts and first differing reply tokens in gate.json against the float32 source",
+      "source": "scripts/verify_continuation.py"
+    },
+    {
+      "id": "continuation_verifier",
+      "stages": ["generate"],
+      "match": "^continuation verifier",
+      "hint": "read the verifier error above and rerun scripts/verify_continuation.py with the bundle and pinned source",
+      "source": "scripts/verify_continuation.py"
     },
     {
       "id": "degenerate_gate_regression",

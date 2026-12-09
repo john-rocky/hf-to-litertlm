@@ -1,0 +1,150 @@
+#!/usr/bin/env python3
+"""Check a base model's raw-text continuations against its float32 source on CPU."""
+import argparse
+import json
+from pathlib import Path
+
+from source_reference import fetch, load_model, reply, stop_ids
+
+OPENINGS = (
+    "Photosynthesis is the process by which",
+    "When the train pulled into the station,",
+    "The largest planet in our solar system is",
+    "A simple recipe for tomato soup begins with",
+    "def fibonacci(n):\n    if n <= 1:",
+    "The opposite sides of a rectangle are",
+    "To convert a temperature from Celsius to Fahrenheit,",
+    "At the edge of the forest stood",
+)
+NEW_TOKENS = 12
+# Restart after four and eight source tokens so a near tie early in a reply doesn't decide it.
+OFFSETS = (0, 4, 8)
+PREFIX_CAP = 2
+MIN_CREDIT = 2
+# InstructLM-1.3B at d3d1e0b0: two credits on 8/8 openings at int8, 7/8 at int4,
+# 0/8 after rotating the int8 output projection by one vocabulary row. Six allows one
+# more opening to diverge than the measured int4 run. One opening gets only one vote.
+MIN_PROMPTS = 6
+
+
+def common_prefix(left, right):
+    for i, (a, b) in enumerate(zip(left, right)):
+        if a != b:
+            return i
+    return min(len(left), len(right))
+
+
+def reply_tokens(tok, text):
+    # The Session API returns text. Compare both decoded replies in the same canonical tokenization.
+    # SentencePiece can encode a leading newline as an empty dummy prefix followed by the newline.
+    ids = tok.encode(text, add_special_tokens=False) if text else []
+    if ids and not tok.decode(ids[:1]):
+        ids = ids[1:]
+    return ids
+
+
+def references(snap, tok, start):
+    cfg = json.loads((snap / "config.json").read_text())
+    path = snap / "generation_config.json"
+    gen = json.loads(path.read_text()) if path.is_file() else {}
+    stop = stop_ids(gen, cfg, tok.eos_token_id)
+    model = load_model(snap, stop, gen.get("pad_token_id", tok.pad_token_id))
+    rows = []
+    for prompt in OPENINGS:
+        ids = start + tok.encode(prompt, add_special_tokens=False)
+        new, text, _ = reply(model, tok, ids, len(ids) + NEW_TOKENS, stop, "")
+        rows.append(dict(prompt=prompt, source_prompt_ids=ids, source_generated_ids=new,
+                         source_text=text))
+    return rows, stop
+
+
+def generate(engine, text, budget):
+    from litert_lm import SamplerConfig
+    # Session adds the file's start token on the first prefill even with the template off.
+    # engine.tokenize encodes only the text. Check the tokenizer and the actual prefill count.
+    bos = engine.bos_token_id
+    bundle_ids = ([] if bos is None else [bos]) + engine.tokenize(text)
+    with engine.create_session(apply_prompt_template=False, sampler_config=SamplerConfig(top_k=1),
+                               max_output_tokens=budget) as session:
+        session.run_prefill([text])
+        actual, = session.run_decode().texts
+        count = session.get_benchmark_info().last_prefill_token_count
+    return dict(text=text, bundle_prompt_ids=bundle_ids, prefilled=count, bundle_text=actual)
+
+
+def compare(result, tok, ids, expected):
+    source_tokens = reply_tokens(tok, expected)
+    bundle_tokens = reply_tokens(tok, result["bundle_text"])
+    return dict(**result, source_prompt_ids=ids, source_text=expected, source_reply_ids=source_tokens,
+                bundle_reply_ids=bundle_tokens, common_prefix=common_prefix(source_tokens, bundle_tokens),
+                input_match=ids == result["bundle_prompt_ids"] and len(ids) == result["prefilled"])
+
+
+def check_prompt(engine, tok, row, stop, start, raw):
+    prompt, ids = row["prompt"], row["source_prompt_ids"]
+    new = row["source_generated_ids"]
+    first = compare(raw, tok, ids, row["source_text"])
+    print(f"{prompt!r}: source ids {ids}, bundle ids {first['bundle_prompt_ids']}, "
+          f"prefilled {first['prefilled']}", flush=True)
+    checks = [dict(offset=0, **first)]
+    body = tok.encode(prompt, add_special_tokens=False)
+    for offset in OFFSETS[1:]:
+        if offset >= len(new):
+            break
+        # Only restart on a prefix that the text-only Session API can reproduce exactly.
+        context = ids + new[:offset]
+        text = tok.decode(body + new[:offset], skip_special_tokens=False, clean_up_tokenization_spaces=False)
+        if start + tok.encode(text, add_special_tokens=False) != context:
+            checks.append(dict(offset=offset, skipped="source prefix does not round-trip"))
+            continue
+        expected = tok.decode([t for t in new[offset:offset + 4] if t not in stop])
+        result = compare(generate(engine, text, 4), tok, context, expected)
+        checks.append(dict(offset=offset, **result))
+    prefixes = [r["common_prefix"] for r in checks if "common_prefix" in r]
+    credit = sum(min(n, PREFIX_CAP) for n in prefixes)
+    row.update(checks=checks, credit=credit, matched=bool(first["bundle_reply_ids"]) and credit >= MIN_CREDIT,
+               input_match=all(r["input_match"] for r in checks if "input_match" in r))
+    print(f"   common prefixes {prefixes}, credit {credit}", flush=True)
+
+
+def check(bundle, snap):
+    from litert_lm import Backend, Engine
+    from transformers import AutoTokenizer
+    tok = AutoTokenizer.from_pretrained(snap, trust_remote_code=False)
+    options = dict(backend=Backend.CPU(), enable_benchmark=True, cache_dir=":nocache")
+    with Engine(str(bundle), **options) as engine:
+        raw = [generate(engine, prompt, NEW_TOKENS) for prompt in OPENINGS]
+        # Match the Session's start-token policy. The source tokenizer supplies its own id.
+        start = [tok.bos_token_id] if engine.bos_token_id is not None and tok.bos_token_id is not None else []
+    rows, stop = references(snap, tok, start)  # CPU models are loaded one at a time
+    with Engine(str(bundle), **options) as engine:
+        for row, actual in zip(rows, raw, strict=True):
+            check_prompt(engine, tok, row, stop, start, actual)
+    inputs_match = all(row["input_match"] for row in rows)
+    score = sum(row["matched"] for row in rows)
+    passed = inputs_match and score >= MIN_PROMPTS
+    print(f"continuation check {score}/{len(rows)} (bar {MIN_PROMPTS}/{len(rows)}, "
+          f"prompt ids {'match' if inputs_match else 'differ'}): {'PASS' if passed else 'FAIL'}", flush=True)
+    return dict(kind="continuation", engine="LiteRT-LM Session", backend="cpu", source=str(snap),
+                new_tokens=NEW_TOKENS, offsets=OFFSETS, prefix_cap=PREFIX_CAP, min_credit=MIN_CREDIT,
+                min_prompts=MIN_PROMPTS, score=score, of=len(rows), inputs_match=inputs_match, passed=passed,
+                prompts=rows)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("bundle", type=Path)
+    ap.add_argument("source")
+    ap.add_argument("--revision")
+    ap.add_argument("--json", type=Path, required=True)
+    args = ap.parse_args()
+    snap = Path(args.source)
+    if not (snap / "config.json").is_file():
+        snap = fetch(args.source, args.revision)
+    result = check(args.bundle, snap)
+    args.json.write_text(json.dumps(result, indent=2) + "\n")
+    return 0 if result["passed"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

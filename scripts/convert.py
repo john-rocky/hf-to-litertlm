@@ -49,7 +49,9 @@ adaptation for the runtime). It adds only:
   2. two opt-ins — EXTERNALIZE_EMBEDDER when the model is >=3B params (keeps
      the main weights section under the iOS ~2GiB mmap limit), and the proven
      int4 recipe (blockwise-32 OCTAV + int8 embedding) behind --int4;
-  3. an exit gate — scripts/verify_quality.py (8 questions, bar 6/8, or the source
+  3. an exit gate — with no chat template, compare eight raw-text continuations
+     with the source model in float32 on CPU. With a chat template, run scripts/verify_quality.py
+     (8 questions, bar 6/8, or the source
      model's own score when --reference gives its float32 answers and it is lower; a stock
      bundle that fails it (with a known parameter count) runs the source model itself,
      scripts/source_reference.py, up to 4B parameters: the report and the failure line carry
@@ -1912,7 +1914,7 @@ def main():
                          "with GPU cache and attention composites")
     ap.add_argument("--int4", action="store_true", help="alias of --recipe int4")
     ap.add_argument("--out", help="output dir (default: out/<name>)")
-    ap.add_argument("--min-correct", type=int, default=6, help="exit-gate bar (of 8)")
+    ap.add_argument("--min-correct", type=int, default=6, help="chat question bar (of 8)")
     ap.add_argument("--reference",
                     help="float32 run of the source model (JSON: dtype, prompts[].messages, .decoded_text) "
                          "for the 8-question check: the bar becomes the source model's own score, never above --min-correct")
@@ -1925,7 +1927,7 @@ def main():
     ap.add_argument("--gate-script",
                     help="task-model gate: run this script (args: bundle --backend B "
                          "--litert-lm CLI --out JSON; exit 0 = pass) instead of the "
-                         "generic 8-question gate — for finetunes that transform their "
+                         "default exit gate — for finetunes that transform their "
                          "input rather than answer questions (s1-mini/Tashkeel), where "
                          "the generic gate certifies nothing")
     ap.add_argument("--check", action="store_true",
@@ -1934,7 +1936,7 @@ def main():
                          "route, adapter base, params), print it, exit 0; refusals still "
                          "exit 2. No weights are downloaded")
     ap.add_argument("--smoke", action="store_true",
-                    help="scripts/check_bundle.py's one-prompt check instead of the 8-question "
+                    help="scripts/check_bundle.py's one-prompt check instead of the default "
                          "gate, the run capped at --max-minutes (45 unless given), the failure "
                          "in convert_report.json — for converting a batch of models")
     ap.add_argument("--max-minutes", type=float,
@@ -2257,6 +2259,19 @@ def main():
         template_record, template_path = prepare_template(report, export_src, out_dir)
         if template_path:
             export_kwargs["jinja_chat_template_override"] = str(template_path)
+    elif recipe and not (template or "").strip():
+        # Family recipes skip prepare_template. Check the tokenizer itself: it can hold named templates.
+        from transformers import AutoTokenizer
+        raw = AutoTokenizer.from_pretrained(export_src, revision=sha, trust_remote_code=False).chat_template
+        if raw is None or (isinstance(raw, str) and not raw.strip()):
+            report["decisions"]["template"] = {"form": "none", "absent": True}
+
+    continuation_source = None
+    if (report["decisions"].get("template") or {}).get("absent"):
+        # Read the original checkpoint even if the exporter needed a normalized config.
+        continuation_source = args.model if normalized_dir else export_src
+        if args.reference:
+            print("NOTE: --reference applies to chat questions; comparing continuations with the pinned source")
 
     # ---------------- the source model before the export (--source-check) ----------------
     # A source model whose own answer loops in float32 makes a bundle that fails the exit gate's degenerate test
@@ -2265,7 +2280,9 @@ def main():
     # its minutes. The screen cuts each reply short unless it starts to loop (that one runs whole and is judged as the
     # gate judges it) and runs only where a reply's end is read as the runtime reads it; a loop it does not see is
     # still named by the gate's source run.
-    if args.source_check and not recipe and not remote:
+    if args.source_check and continuation_source is not None:
+        print("source check: no chat template; raw-text continuations are checked at the exit gate up to 4B parameters")
+    elif args.source_check and not recipe and not remote:
         screen = source_screen(args, report, out_dir, 3200 if is_think else 512,
                                plain=merged_dir is None and normalized_dir is None)
         if screen is None:
@@ -2403,7 +2420,7 @@ def main():
     report["bundle"] = str(bundle)
     finish_conversion(args, report, out_dir, bundle, lock, lock_path, recipe=recipe,
                       gate_backend=gate_backend, is_think=is_think, merged_dir=merged_dir,
-                      normalized_dir=normalized_dir)
+                      normalized_dir=normalized_dir, continuation_source=continuation_source)
 
 
 SOURCE_REFERENCE_MAX_PARAMS = 4_000_000_000  # the source model in float32 on CPU: 16 GB of weights
@@ -2607,10 +2624,18 @@ def gate_summary(gate, use_mac_verifier, gate_backend):
     return g
 
 
-def gate_failure_what(g, min_correct, source=None, template_absent=False, harness_exit="?", gate_script=None):
-    """The `what` of a failed 8-question check: score, bar and degeneracy; the questions the bundle gets wrong of
+def gate_failure_what(g, min_correct, source=None, harness_exit="?", gate_script=None):
+    """A failed continuation check or 8-question check: score, bar and degeneracy; the questions the bundle gets wrong of
     those a source_reference.py run answers right; the source model's own score when it was measured (or why its run
-    gave none, or from the reference file the check used); or that the repo has no chat template at all."""
+    gave none, or from the reference file the check used)."""
+    if g.get("kind") == "continuation":
+        if "skipped" in g:
+            return g["skipped"]
+        if "score" not in g:
+            return f"continuation verifier did not finish (exit {harness_exit})"
+        if not g["inputs_match"]:
+            return "continuation check: source and bundle prompt ids or prefill counts differ"
+        return f"continuation check {g['score']}/{g['of']} (bar {g['min_prompts']}/{g['of']})"
     if "score" not in g:
         return f"gate {gate_script or 'harness'} failed (exit {harness_exit})"
     what = (f"8-question check {g['score']}/8 (bar {g.get('min_correct', min_correct)}/8"
@@ -2623,8 +2648,6 @@ def gate_failure_what(g, min_correct, source=None, template_absent=False, harnes
             what += f", {source['marked']} replies with special or added tokens inside"
     elif source_run_reference(g):
         what += f"; the source model in float32: {g['reference']['score']}/8"
-    elif template_absent:
-        what += "; the repo has no chat template"
     comparison = g.get("source_comparison") or (source or {}).get("comparison", {})
     if comparison:
         new = comparison["newly_degenerate"]
@@ -2640,7 +2663,7 @@ def gate_failure_what(g, min_correct, source=None, template_absent=False, harnes
 
 
 def finish_conversion(args, report, out_dir, bundle, lock, lock_path, *, recipe=None,
-                      gate_backend=None, is_think=False, merged_dir=None, normalized_dir=None):
+                      gate_backend=None, is_think=False, merged_dir=None, normalized_dir=None, continuation_source=None):
     if args.no_gate:
         report["status"] = "built"
         report["stage"] = None
@@ -2655,6 +2678,8 @@ def finish_conversion(args, report, out_dir, bundle, lock, lock_path, *, recipe=
     gate_json.unlink(missing_ok=True)  # a gate that ends without writing it must not be read as an earlier run's
     t0 = time.time()
     proc = gate_seconds = None
+    continuation = continuation_source is not None and not (args.smoke or args.gate_script)
+    params = (report.get("decisions") or {}).get("params")
     if args.smoke:
         report["stage"] = "engine-load"
         result = check_bundle(bundle)
@@ -2673,6 +2698,25 @@ def finish_conversion(args, report, out_dir, bundle, lock, lock_path, *, recipe=
         if gate:
             report["gate"].update({k: gate[k] for k in ("match_hf", "n") if k in gate})
         passed = proc.returncode == 0
+    elif continuation and not 0 < (params or 0) <= SOURCE_REFERENCE_MAX_PARAMS:
+        size = f"{params:,} parameters" if params and params > 0 else "parameter count unavailable"
+        reason = f"continuation source size limit: {size} (automatic maximum {SOURCE_REFERENCE_MAX_PARAMS:,})"
+        passed = False
+        report["gate"] = {"kind": "continuation", "passed": False, "skipped": reason}
+    elif continuation:
+        report["stage"] = "generate"
+        write_report(report)
+        own_gate = out_dir / f".gate.{uuid.uuid4().hex[:12]}.json"
+        cmd = [sys.executable, str(REPO_ROOT / "scripts" / "verify_continuation.py"), str(bundle),
+               str(continuation_source), "--revision", report["revision"], "--json", str(own_gate)]
+        print("exit gate: raw-text continuations against the float32 source (CPU, greedy)", flush=True)
+        proc = subprocess.run(cmd)
+        gate = json.loads(own_gate.read_text()) if own_gate.is_file() else {}
+        passed = proc.returncode == 0 and gate.get("passed") is True
+        report["gate"] = {k: v for k, v in gate.items() if k != "prompts"}
+        report["gate"].update(kind="continuation", passed=passed)
+        if own_gate.is_file():
+            own_gate.replace(gate_json)
     else:
         max_tokens = 3200 if is_think else 512
         # the verifier writes this run's own file, read before it becomes gate.json: another run with the same
@@ -2717,9 +2761,17 @@ def finish_conversion(args, report, out_dir, bundle, lock, lock_path, *, recipe=
     report["gate_seconds"] = gate_seconds if gate_seconds is not None else round(time.time() - t0)
 
     # ---------------- check (the pinned CLI loads it and the user's text reaches the model) ----------------
-    startup_failed = proc is not None and proc.returncode == 127
-    if startup_failed:
+    startup_failed = not continuation and proc is not None and proc.returncode == 127
+    if startup_failed or (continuation and proc is None):
         report["check"] = None
+    elif continuation:
+        # The same eight prefills prove the engine loads and sees the input. An echo instruction
+        # would make instruction following a second exit gate on a pretrained checkpoint.
+        checked = {"kind": "continuation", "backend": "cpu", "seconds": report["gate_seconds"], "pass": passed}
+        report["check"] = checked
+        if lock is not None:
+            lock["check"] = checked
+            write_lock(lock_path, lock)
     else:
         checked = report["gate"]["smoke"] if args.smoke else check_bundle(bundle)
         report["check"] = {k: checked[k] for k in ("engine", "backend", "seconds", "answer_head", "pass",
@@ -2749,7 +2801,6 @@ def finish_conversion(args, report, out_dir, bundle, lock, lock_path, *, recipe=
     elif not passed:
         g = report["gate"] or {}
         what = gate_failure_what(g, args.min_correct, report.get("source_reference"),
-                                 bool((report["decisions"].get("template") or {}).get("absent")),
                                  proc.returncode if proc else "?", args.gate_script)
         report["failure"] = failure("generate", what, **failure_fields())
     if image_failed:

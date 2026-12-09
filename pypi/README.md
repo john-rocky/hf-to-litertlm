@@ -37,9 +37,10 @@ gemma-4-E2B-it took 7 minutes and 64 GB
   ([google-ai-edge/litert-torch#1346](https://github.com/google-ai-edge/litert-torch/issues/1346)).
   A lock verifies only on the toolchain that wrote it: when the Python version or a package version
   differs, `verify` stops with `FAIL toolchain` and lists the differences.
-- **Checked before it is called done.** The gate: eight short questions with known answers (17 + 25, the
+- **Checked before it is called done.** The chat gate asks eight short questions with known answers (17 + 25, the
   capital of Japan, …) on the pinned litert-lm CLI, CPU, greedy, scored for the answer and for degenerate
-  output; pass = 6 of 8. Refused with a JSON reason, among others: repos gated behind an access request,
+  output; pass = 6 of 8. With no chat template the gate compares eight raw-text continuations with the
+  source model in float32 on CPU. Refused with a JSON reason, among others: repos gated behind an access request,
   architectures that need the repo's own Python code, pre-quantized weights, repos without full weights.
   A LoRA / PEFT adapter repo is merged into its base and then exported (that route writes no lock yet).
 - **A chat template litert-lm 0.18 can render.** litert-lm 0.18 renders chat templates on native values:

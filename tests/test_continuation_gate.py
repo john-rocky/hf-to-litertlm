@@ -1,0 +1,81 @@
+"""The base gate checks raw inputs and takes the place of both chat checks."""
+import json
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import check_bundle
+import convert
+import verify_continuation as vc
+
+
+class ContinuationGate(unittest.TestCase):
+    def test_reply_agreement_cannot_hide_a_different_input(self):
+        tok = SimpleNamespace(encode=lambda text, **kwargs: list(text.encode()), decode=bytes)
+        actual = dict(bundle_prompt_ids=[1, 12], prefilled=2, bundle_text="abc")
+        for ids, count, same in (([1, 12], 2, True), ([1, 13], 2, False), ([1, 12], 3, False)):
+            with self.subTest(ids=ids, count=count):
+                result = vc.compare(dict(actual, prefilled=count), tok, ids, "abd")
+                self.assertEqual(result["common_prefix"], 2)
+                self.assertEqual(result["input_match"], same)
+
+    def test_exit_uses_the_continuations_and_requires_a_fresh_verdict(self):
+        args = SimpleNamespace(no_gate=False, smoke=False, gate_script=None, min_correct=6)
+        for writes_result in (True, False):
+            with self.subTest(writes_result=writes_result), TemporaryDirectory() as temp:
+                out = Path(temp)
+                bundle, source = out / "model.litertlm", out / "snapshot"
+                report = dict(output_dir=temp, revision="pinned", bundle_bytes=0,
+                              decisions={"params": convert.SOURCE_REFERENCE_MAX_PARAMS})
+                gate_json = out / "gate.json"
+                gate_json.write_text('{"passed": true}')
+
+                def run(cmd):
+                    self.assertEqual(Path(cmd[1]).name, "verify_continuation.py")
+                    self.assertEqual(cmd[2:-1], [str(bundle), str(source), "--revision", "pinned", "--json"])
+                    if writes_result:
+                        Path(cmd[-1]).write_text(json.dumps(dict(kind="continuation", passed=True, prompts=[])))
+                    return subprocess.CompletedProcess(cmd, 0)
+
+                lock = {}
+                with patch.object(subprocess, "run", side_effect=run), patch.object(check_bundle, "check") as echo:
+                    with self.assertRaises(SystemExit) as stopped:
+                        convert.finish_conversion(args, report, out, bundle, lock, out / "lock.json",
+                                                  continuation_source=source)
+                echo.assert_not_called()
+                self.assertEqual(stopped.exception.code, 0 if writes_result else 1)
+                self.assertEqual(report["check"]["pass"], writes_result)
+                self.assertEqual(lock["check"], report["check"])
+                self.assertEqual(gate_json.exists(), writes_result)
+
+    def test_source_size_limit_stops_before_launching_the_verifier(self):
+        args = SimpleNamespace(no_gate=False, smoke=False, gate_script=None, min_correct=6)
+        for params, why in ((4_000_000_001, "4,000,000,001 parameters"), (None, "parameter count unavailable")):
+            with self.subTest(params=params), TemporaryDirectory() as temp:
+                out = Path(temp)
+                report = dict(output_dir=temp, revision="pinned", bundle_bytes=0, decisions={"params": params})
+                lock = {"check": None}
+                (out / "gate.json").write_text('{"passed": true}')
+                with patch.object(subprocess, "run") as run, patch.object(check_bundle, "check") as echo:
+                    with self.assertRaises(SystemExit) as stopped:
+                        convert.finish_conversion(args, report, out, out / "model.litertlm", lock, out / "lock.json",
+                                                  continuation_source=out / "snapshot")
+                run.assert_not_called()
+                echo.assert_not_called()
+                self.assertEqual(stopped.exception.code, 1)
+                saved = json.loads((out / "convert_report.json").read_text())
+                self.assertEqual(saved["status"], "converted_gate_failed")
+                self.assertFalse(saved["gate"]["passed"])
+                self.assertIsNone(saved["check"])
+                self.assertIsNone(lock["check"])
+                self.assertFalse((out / "gate.json").exists())
+                line = saved["failure"]["line"]
+                self.assertIn(f"FAIL generate: continuation source size limit: {why}", line)
+                self.assertIn("4,000,000,000", line)
+                self.assertIn("scripts/verify_continuation.py", line)
+                self.assertIn("enough RAM", line)

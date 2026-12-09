@@ -14,6 +14,25 @@ from `cards/*.md` + conversion reports that are not in this repository (a few en
 best-inference, flagged below). The tables here are the dense/reasoning LLMs; the **Vision-language
 models** section at the bottom covers the VLMs (`scripts/reproduce_vlm.sh`).
 
+## Checking a model with no chat template
+
+```bash
+uv run --frozen python scripts/convert.py instruction-pretrain/InstructLM-1.3B \
+  --revision d3d1e0b03df583f450d500ae649deaa3064bbbcc --recipe int8 --source-check
+```
+
+The exit gate continues eight plain-text openings greedily on CPU, with 12 new tokens or an earlier end token.
+Transformers runs the pinned source in float32. LiteRT-LM runs the bundle with the prompt template off.
+Both tokenize the text independently, with a leading BOS when the Session adds one. Every input id and the
+runtime's prefill count must agree. The Session returns text, so both replies are re-encoded for comparison.
+
+An early difference can change the rest of a greedy reply. The gate also compares four-token continuations after
+feeding back the first four and eight source tokens, when the source prefix can be reproduced as text with the same
+ids. Each of the three comparisons counts up to two common leading tokens. A nonempty raw reply and at least two
+matching tokens in total pass an opening. Six of eight openings must pass. The prompt ids, decoded replies and
+prefix lengths are in `gate.json`. For this revision the int8 bundle passed on eight openings and int4 on seven.
+A copy of the int8 file with the output projection shifted by one vocabulary row passed on zero.
+
 ## Qwen3.5-9B with GPU composites (2026-11-14)
 
 `Qwen3.5-9B_mixed_int4_gpu_composite_v0190.litertlm` (6,024,806,400 B, sha256 `3a2d4029…`) and `Qwen3.5-9B_int8_gpu_composite_v0190.litertlm` (9,168,551,936 B, sha256 `d3c27243…`) on [litert-community/Qwen3.5-9B](https://huggingface.co/litert-community/Qwen3.5-9B) are that model's files for the GPU on LiteRT-LM 0.19.x. They are made the way the [Qwen3.5-4B files below](#qwen35-4b-with-gpu-composites-2026-11-14) are, from `Qwen/Qwen3.5-9B` at `c2022362`. One float export gives both.

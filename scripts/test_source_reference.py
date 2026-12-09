@@ -134,14 +134,17 @@ class FailureLine(unittest.TestCase):
         what = cv.gate_failure_what(gate(3), 6, {"error": "ValueError: unknown model_type", "exit": 1})
         self.assertTrue(what.endswith("; the source model's own run gave no answers: ValueError: unknown model_type"))
 
-    def test_no_chat_template(self):
-        what = cv.gate_failure_what(gate(1, True), 6, None, template_absent=True)
-        self.assertTrue(what.endswith("; the repo has no chat template"))
-        self.assertIn("a base model", failure("generate", what)["hint"])
+    def test_continuation_failure(self):
+        result = dict(kind="continuation", score=0, of=8, min_prompts=6, inputs_match=True)
+        what = cv.gate_failure_what(result, 6)
+        self.assertEqual(what, "continuation check 0/8 (bar 6/8)")
+        self.assertIn("gate.json", failure("generate", what)["hint"])
+        self.assertIn("prefill counts differ", cv.gate_failure_what(dict(result, inputs_match=False), 6))
+        self.assertIn("did not finish (exit 2)", cv.gate_failure_what({"kind": "continuation"}, 6, harness_exit=2))
 
     def test_unchanged_without_source(self):  # named templates are not "no chat template"
         self.assertEqual(cv.gate_failure_what(gate(3), 6), "8-question check 3/8 (bar 6/8)")
-        self.assertEqual(cv.gate_failure_what({}, 6, None, False, 1, "g.py"), "gate g.py failed (exit 1)")
+        self.assertEqual(cv.gate_failure_what({}, 6, None, 1, "g.py"), "gate g.py failed (exit 1)")
 
 
 class Applies(unittest.TestCase):
