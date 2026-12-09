@@ -117,6 +117,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from failure_line import failure, first_line  # noqa: E402
+from verify_quality import DEFAULT_VERIFIER  # noqa: E402
 import asr_route  # noqa: E402
 import vlm_route  # noqa: E402
 import tts_route  # noqa: E402
@@ -2592,13 +2593,13 @@ def hold_to_source_answers(gate_json, gate):
     return lost
 
 
-def gate_summary(gate, recipe, gate_backend):
+def gate_summary(gate, use_mac_verifier, gate_backend):
     """report["gate"] from gate.json."""
     if not gate:
         return None
     g = {k: gate[k] for k in ("score", "of", "degenerate", "passed")}
     g.update({k: gate[k] for k in ("min_correct", "reference", "lost", "source_comparison") if k in gate})
-    if not recipe:
+    if not use_mac_verifier:
         g.update(engine="litert-lm CLI (scripts/litert_lm_cli_verifier.py)", backend=gate_backend or "cpu")
     return g
 
@@ -2680,12 +2681,12 @@ def finish_conversion(args, report, out_dir, bundle, lock, lock_path, *, recipe=
         if args.reference:
             gate_cmd += ["--reference", str(Path(args.reference).resolve())]
         env = None
-        if recipe:
+        use_mac_verifier = (bool(recipe) and sys.platform == "darwin"
+                            and DEFAULT_VERIFIER.is_file() and os.access(DEFAULT_VERIFIER, os.X_OK))
+        if use_mac_verifier:
             if gate_backend:
                 gate_cmd += ["--backend", gate_backend]
         else:
-            # the stock path gates on the CLI of this environment (CPU, greedy):
-            # litert-mac-verify's --backend contract through scripts/litert_lm_cli_verifier.py
             gate_cmd += ["--verifier", str(CLI_VERIFIER), "--backend", gate_backend or "cpu"]
             env = dict(os.environ, LITERT_LM_CLI=cli or "")
         print("exit gate: " + " ".join(gate_cmd[1:]))
@@ -2699,7 +2700,7 @@ def finish_conversion(args, report, out_dir, bundle, lock, lock_path, *, recipe=
                   f"the source model answers right: FAIL")
         if own_gate.exists():
             own_gate.replace(gate_json)
-        report["gate"], report["gate_seconds"] = gate_summary(gate, recipe, gate_backend), gate_seconds
+        report["gate"], report["gate_seconds"] = gate_summary(gate, use_mac_verifier, gate_backend), gate_seconds
         if not passed and proc.returncode != 127 and gate and not recipe and not args.reference:
             # below the bar: the source model's own answers tell a conversion that lost answers from a source
             # model that does not reach the bar (or loops) itself
@@ -2707,7 +2708,7 @@ def finish_conversion(args, report, out_dir, bundle, lock, lock_path, *, recipe=
                                       plain=merged_dir is None and normalized_dir is None, gate=gate)
             if source:
                 source["lost"] = lost_answers(source["right"], gate)
-        report["gate"] = gate_summary(gate, recipe, gate_backend)
+        report["gate"] = gate_summary(gate, use_mac_verifier, gate_backend)
         report["stage"], report["gate_seconds"] = "generate", gate_seconds  # the source run has its own seconds
         write_report(report)  # a --max-minutes kill in the one-prompt check keeps this gate's result and stage
     report["gate_seconds"] = gate_seconds if gate_seconds is not None else round(time.time() - t0)
