@@ -63,8 +63,12 @@ in iteration order, which Python's per-process string-hash randomization changes
 itself under `PYTHONHASHSEED=0` before anything else: seed 0 twice gave the same file, seed 1 changed LlmMetadata alone.
 
 **The check.** `check_bundle.py` passes a bundle when the pinned CLI loads it and the answer to "Repeat this word
-exactly and say nothing else: pineapple" (the thought removed) is non-empty, not degenerate and carries the word
-("Reply with exactly one word: pineapple" reads two ways: gemma-4-E2B-it answered "Fruit"). Arithmetic measures the
+exactly and say nothing else: pineapple" (the thought removed) is non-empty and carries the word.
+A looping answer passes only when the float32 source also loops on this prompt. For a stock conversion,
+`convert.py` reads the echo from a matching `--reference` or runs the eligible source on CPU with the
+bundle's context length. The eight-question score alone cannot establish a shared echo loop.
+For a standalone check, pass the source run with `check_bundle.py --reference FILE`.
+The earlier prompt "Reply with exactly one word: pineapple" reads two ways (gemma-4-E2B-it answered "Fruit"). Arithmetic measures the
 model rather than the conversion (SmolLM2-1.7B-Instruct answers 32 to "What is 17 + 25? Answer with the number only."
 in transformers fp32 too), so its answer is recorded and never decides; the echo catches the bundle whose template
 drops the user's text on litert-lm 0.18, which answers fluently about an empty message.

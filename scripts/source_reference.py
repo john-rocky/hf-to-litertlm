@@ -34,9 +34,13 @@ at the first answer that loops and exits 4; otherwise it exits 0. The screen app
 read here as the runtime reads it (a turn end, no thinking template); elsewhere it loads no weights and its file says
 applies: false. The file keeps the replies under screen_rows, never prompts, so it is never read as a --reference
 (most of its replies are cut).
+
+--with-echo CONTEXT also records check_bundle.py's echo in prompts, outside the eight-question score.
+--echo-only CONTEXT records just that prompt. CONTEXT is the bundle's context length, including the prompt.
 """
 import argparse
 from collections import Counter
+from collections.abc import Mapping
 import fnmatch
 import json
 import re
@@ -46,6 +50,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+from check_bundle import PROMPT as ECHO_PROMPT  # noqa: E402
 from verify_quality import QUESTIONS, SUFFIX, THOUGHT_TAGS, answer_ok, degenerate, strip_think  # noqa: E402
 
 RETRY_TOKENS = 1200  # verify_quality.py: an empty final answer is asked again with this many more tokens
@@ -277,6 +282,11 @@ def reply(model, tok, ids, budget, stop, opened, watch=False):
     return new, text, strip_think(text)
 
 
+def prompt_ids(tok, shown):
+    ids = tok.apply_chat_template(shown, add_generation_prompt=True, tokenize=True, return_dict=False)
+    return list(ids["input_ids"] if isinstance(ids, Mapping) else ids)
+
+
 def native_model_type(model_type):
     """True when the installed transformers registers this model_type (convert.py native_model_type): an auto_map next
     to it is a back-compat shim, and without trust_remote_code the library class loads."""
@@ -311,8 +321,7 @@ def screen(a, snap, tok, form, stop, pad, turn_end):
         marked = marked_token_ids(tok)
         for label, q, _ in QUESTIONS:
             shown = form(q + SUFFIX)
-            ids = tok.apply_chat_template(shown, add_generation_prompt=True, tokenize=True, return_dict=False)
-            ids = list(ids["input_ids"]) if isinstance(ids, dict) else list(ids)
+            ids = prompt_ids(tok, shown)
             opened = opened_tag(generation_prompt(tok, shown))
             t0 = time.time()
             new, text, ans = reply(model, tok, ids, screen_budget(a.max_tokens, len(ids)), stop, opened, watch=True)
@@ -352,8 +361,11 @@ def main():
     ap.add_argument("--revision")
     ap.add_argument("--max-tokens", type=int, default=512)
     ap.add_argument("--content", choices=("string", "parts"), default="string")
-    ap.add_argument("--stop-on-degenerate", action="store_true",
-                    help="screen instead: replies cut at SCREEN_TOKENS, stop at the first that loops, exit 4 (module doc)")
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--with-echo", type=int, metavar="CONTEXT", help="also record the bundle check's echo")
+    mode.add_argument("--echo-only", type=int, metavar="CONTEXT", help="record only the bundle check's echo")
+    mode.add_argument("--stop-on-degenerate", action="store_true",
+                      help="screen instead: replies cut at SCREEN_TOKENS, stop at the first that loops, exit 4 (module doc)")
     a = ap.parse_args()
 
     import torch
@@ -373,7 +385,9 @@ def main():
     def form(text):
         return [{"role": "user", "content": text if a.content == "string" else [{"type": "text", "text": text}]}]
 
-    turn_end = turn_end_all(tok, [form(q + SUFFIX) for _, q, _ in QUESTIONS])
+    questions = [] if a.echo_only is not None else QUESTIONS
+    shown_all = [form(q + SUFFIX) for _, q, _ in questions] or [form(ECHO_PROMPT)]
+    turn_end = turn_end_all(tok, shown_all)
     stop = stop_ids(gen, cfg, tok.eos_token_id, turn_end)
     pad = gen.get("pad_token_id", tok.pad_token_id)
     if a.stop_on_degenerate:
@@ -382,13 +396,12 @@ def main():
     model = load_model(snap, stop, pad)
     load_s = round(time.time() - t0, 1)
     marked = marked_token_ids(tok)
-    thinking = thinking_template(tok, [form(q + SUFFIX) for _, q, _ in QUESTIONS])
+    thinking = thinking_template(tok, shown_all)
     rows = []
-    for label, q, pat in QUESTIONS:
+    for label, q, pat in questions:
         msgs = [{"role": "user", "content": q + SUFFIX}]
         shown = form(q + SUFFIX)
-        ids = tok.apply_chat_template(shown, add_generation_prompt=True, tokenize=True, return_dict=False)
-        ids = list(ids["input_ids"]) if isinstance(ids, dict) else list(ids)
+        ids = prompt_ids(tok, shown)
         opened = opened_tag(generation_prompt(tok, shown))
         t0 = time.time()
         retried = False
@@ -411,15 +424,29 @@ def main():
               f"{'↻ ' if retried else ''}-> {' '.join(ans.split())[:90]!r}", flush=True)
     score = sum(r["ok"] for r in rows)
     any_degen = any(r["degenerate"] for r in rows)
+    data = {"model": a.model, "revision": a.revision, "dtype": "float32",
+            "source": "transformers float32 CPU, greedy, scripts/source_reference.py",
+            "content_form": a.content, "stop_ids": stop, "load_seconds": load_s, "torch": torch.__version__,
+            "thinking_template": thinking, "turn_end": turn_end, "prompts": rows}
+    if questions:
+        data.update(max_tokens=a.max_tokens, score=score, degenerate=any_degen, empty=sum(r["empty"] for r in rows),
+                    marked=sum(bool(r["marked_tokens_inside"]) for r in rows))
+    echo_context = a.with_echo if a.with_echo is not None else a.echo_only
+    if echo_context is not None:
+        shown = form(ECHO_PROMPT)
+        ids = prompt_ids(tok, shown)
+        echo_stop = stop_ids(gen, cfg, tok.eos_token_id, turn_end_id(tok, shown))
+        model.generation_config.eos_token_id = echo_stop or None
+        new, raw, ans = reply(model, tok, ids, echo_context, echo_stop, opened_tag(generation_prompt(tok, shown)))
+        inside = marked_inside(new, marked, echo_stop)
+        rows.append({"messages": [{"role": "user", "content": ECHO_PROMPT}], "content_form": a.content,
+                     "max_tokens": echo_context, "prompt_ids": ids, "reply_ids": new, "stop_ids": echo_stop,
+                     "raw_text": raw, "marked_tokens_inside": inside, "decoded_text": "" if inside else raw})
+        print(f"SOURCE_ECHO {a.model}: {ans[:80]!r}, degenerate {not inside and degenerate(ans)}")
     Path(a.out).parent.mkdir(parents=True, exist_ok=True)
-    json.dump({"model": a.model, "revision": a.revision, "dtype": "float32",
-               "source": "transformers float32 CPU, greedy, scripts/source_reference.py",
-               "max_tokens": a.max_tokens, "content_form": a.content, "stop_ids": stop, "load_seconds": load_s,
-               "torch": torch.__version__, "score": score, "degenerate": any_degen,
-               "empty": sum(r["empty"] for r in rows), "thinking_template": thinking, "turn_end": turn_end,
-               "marked": sum(bool(r["marked_tokens_inside"]) for r in rows), "prompts": rows},
-              open(a.out, "w"), indent=1, ensure_ascii=False)
-    print(f"SOURCE_REFERENCE {a.model}: {score}/8, degenerate {'yes' if any_degen else 'no'} -> {a.out}")
+    Path(a.out).write_text(json.dumps(data, indent=1, ensure_ascii=False))
+    if questions:
+        print(f"SOURCE_REFERENCE {a.model}: {score}/8, degenerate {'yes' if any_degen else 'no'} -> {a.out}")
     return 0
 
 

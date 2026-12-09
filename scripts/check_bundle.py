@@ -2,14 +2,15 @@
 """Load a .litertlm on the pinned litert-lm CLI (CPU) and check that the user's text reaches the model.
 
     uv run python scripts/check_bundle.py out/<model>/<model>_int8.litertlm
-                                          [--prompt P] [--expect REGEX] [--json OUT]
+                                          [--prompt P] [--expect REGEX] [--reference FILE] [--json OUT]
 
 Runs `litert-lm run <file> --prompt P --backend cpu --top-k 1 --cache no` (greedy; `--cache no`
 writes nothing next to the bundle) twice:
   * the pass/fail prompt, an echo of a word that is only in the prompt (default "Repeat this word
     exactly and say nothing else: pineapple"). PASS = the CLI loads the bundle and exits 0, and the
     answer — the CLI's channel blocks (a thinking model's thought) and a closed <think> block
-    removed — is non-empty, not degenerate and contains the word, case-insensitive;
+    removed — is non-empty and contains the word, case-insensitive. A degenerate answer needs a
+    float32 reference that also loops on this prompt;
   * 17 + 25, reported as information (`arithmetic`: expected 42, the answer) and never part of the
     verdict. Arithmetic measures the model, not the conversion (SmolLM2-1.7B-Instruct answers 32 to it
     in transformers fp32 too); the echo catches a bundle whose template drops the user's text on
@@ -35,7 +36,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from failure_line import failure  # noqa: E402
-from verify_quality import degenerate  # noqa: E402
+from verify_quality import degenerate, strip_think as reference_answer  # noqa: E402
 
 PROMPT = "Repeat this word exactly and say nothing else: pineapple"
 EXPECT = r"pineapple"
@@ -83,7 +84,30 @@ def head(text):
     return " ".join(text.split())[:80]
 
 
-def check(bundle, prompt=PROMPT, expect=EXPECT, timeout=900):
+def read_source_echo(path, prompt, *, model=None, revision=None, context=None, content_form=None):
+    """Final answer from the unique matching float32 row, or None for an unusable reference."""
+    try:
+        data = json.loads(Path(path).read_text())
+        if (data.get("dtype") != "float32" or (model is not None and model != data.get("model"))
+                or (revision is not None and revision != data.get("revision"))):
+            return None
+        messages = [{"role": "user", "content": prompt}]
+        rows = [r for r in data["prompts"] if isinstance(r, dict) and r.get("messages") == messages]
+        if len(rows) != 1:
+            return None
+        row = rows[0]
+        if context is not None and row.get("max_tokens", data.get("max_tokens")) != context:
+            return None
+        if content_form is not None and row.get("content_form", data.get("content_form", "string")) != content_form:
+            return None
+        if isinstance(row.get("decoded_text"), str):
+            return reference_answer(row["decoded_text"])
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        pass
+    return None
+
+
+def check(bundle, prompt=PROMPT, expect=EXPECT, timeout=900, *, source_echo=None):
     cli = resolve_cli()
     result = {"file": str(bundle), "prompt": prompt, "expect": expect, "backend": "cpu",
               "engine": None, "cli": cli, "seconds": None, "exit": None,
@@ -113,7 +137,12 @@ def check(bundle, prompt=PROMPT, expect=EXPECT, timeout=900):
                                     + (" (unclosed <think>)" if "<think>" in proc.stdout else "")
                                     + (" (the output was all channel text)" if CHANNEL.search(proc.stdout) else ""))
     elif degenerate(answer):
-        result["failure"] = failure("generate", f"degenerate answer: {result['answer_head']!r}")
+        source = source_echo(prompt) if source_echo and re.search(expect, answer, re.IGNORECASE) else None
+        if source is not None:
+            result["pass"] = degenerate(source)
+            result["source_echo"] = {"answer_head": head(source), "degenerate": result["pass"]}
+        if not result["pass"]:
+            result["failure"] = failure("generate", f"degenerate answer: {result['answer_head']!r}")
     elif not re.search(expect, answer, flags=re.IGNORECASE):
         result["failure"] = failure("generate", f"the answer does not carry {expect!r} from the prompt: "
                                                 f"{result['answer_head']!r}")
@@ -133,11 +162,13 @@ def main():
     ap.add_argument("--prompt", default=PROMPT)
     ap.add_argument("--expect", default=EXPECT, help="regex the answer must contain (case-insensitive)")
     ap.add_argument("--json", help="also write the result here")
+    ap.add_argument("--reference", help="float32 reference JSON containing a reply to the same echo prompt")
     args = ap.parse_args()
     if not Path(args.bundle).is_file():
         print(f"ERROR: not a file: {args.bundle}", file=sys.stderr)
         return 2
-    result = check(args.bundle, args.prompt, args.expect)
+    result = check(args.bundle, args.prompt, args.expect,
+                   source_echo=(lambda prompt: read_source_echo(args.reference, prompt)) if args.reference else None)
     text = json.dumps(result, indent=2, ensure_ascii=False)
     print(text)
     if args.json:

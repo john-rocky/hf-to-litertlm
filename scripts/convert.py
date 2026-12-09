@@ -2517,7 +2517,22 @@ def source_screen(args, report, out_dir, max_tokens, plain):
     return screen
 
 
-def source_reference(args, report, out_dir, max_tokens, plain, gate=None):
+def run_reference(args, report, out_dir, stem, options, description):
+    path = out_dir / f"{stem}.{report['revision'][:12]}.{uuid.uuid4().hex[:12]}.json"
+    form = (report["decisions"]["template"].get("basis") or {}).get("c1") or "string"
+    cmd = [sys.executable, str(REPO_ROOT / "scripts" / "source_reference.py"), args.model, str(path),
+           "--revision", report["revision"], *options, "--content", form]
+    print(f"the source model on {description}: " + " ".join(cmd[2:]))
+    stage, report["stage"] = report.get("stage"), "generate"
+    write_report(report)
+    proc = subprocess.run(cmd, text=True, capture_output=True)
+    sys.stdout.write(proc.stdout)
+    sys.stderr.write(proc.stderr)
+    report["stage"] = stage
+    return path, proc
+
+
+def source_reference(args, report, out_dir, max_tokens, plain, gate=None, echo_context=None):
     """The source model's own answers to the 8 questions (scripts/source_reference.py: transformers in float32 on
     CPU, greedy, the repo's chat template in the content form the bundle's template was proven in), for a stock bundle
     below the bar. Recorded as report["source_reference"] and returned ({score, degenerate, empty, right, file,
@@ -2529,18 +2544,11 @@ def source_reference(args, report, out_dir, max_tokens, plain, gate=None):
     reference_score, strip_think and degenerate), not from the numbers stored with them."""
     if not source_run_applies(args, report, plain):
         return None
-    path = out_dir / f"source_reference.{report['revision'][:12]}.{uuid.uuid4().hex[:12]}.json"
-    form = (report["decisions"]["template"].get("basis") or {}).get("c1") or "string"
-    cmd = [sys.executable, str(REPO_ROOT / "scripts" / "source_reference.py"), args.model, str(path),
-           "--revision", report["revision"], "--max-tokens", str(max_tokens), "--content", form]
-    print("the source model on the 8 questions: " + " ".join(cmd[2:]))
-    stage, report["stage"] = report.get("stage"), "generate"
-    write_report(report)  # a --max-minutes kill names this stage and keeps the first gate's result
+    options = ["--max-tokens", str(max_tokens)]
+    if echo_context:
+        options += ["--with-echo", str(echo_context)]
     t0 = time.time()
-    proc = subprocess.run(cmd, text=True, capture_output=True)
-    sys.stdout.write(proc.stdout)
-    sys.stderr.write(proc.stderr)
-    report["stage"] = stage
+    path, proc = run_reference(args, report, out_dir, "source_reference", options, "the 8 questions")
     from verify_quality import ReferenceFileError, compare_failures, degenerate, reference_answers, score_answers
     err = data = None
     try:
@@ -2672,7 +2680,40 @@ def finish_conversion(args, report, out_dir, bundle, lock, lock_path, *, recipe=
         sys.exit(0)
 
     # ---------------- exit gate ----------------
-    from check_bundle import check as check_bundle
+    from check_bundle import check as check_bundle, read_source_echo
+    # The CLI uses the bundle's context. Only a stock lock records the cache length used by the export.
+    echo_context = (lock or {}).get("recipe", {}).get("export_kwargs", {}).get("cache_length")
+    needs_gate_reference = False
+
+    def measure_gate_reference(with_echo=None):
+        nonlocal needs_gate_reference
+        needs_gate_reference = False
+        source = source_reference(args, report, out_dir, max_tokens,
+                                  plain=merged_dir is None and normalized_dir is None, gate=gate,
+                                  echo_context=with_echo)
+        if source:
+            source["lost"] = lost_answers(source["right"], gate)
+        return source
+
+    def source_echo(prompt):
+        if not echo_context:
+            return None
+        form = (report["decisions"]["template"].get("basis") or {}).get("c1") or "string"
+        match = dict(model=args.model, revision=report["revision"], context=echo_context, content_form=form)
+        if needs_gate_reference:
+            source = measure_gate_reference(with_echo=echo_context)
+            return read_source_echo(source["file"], prompt, **match) if source else None
+        if args.reference:
+            answer = read_source_echo(args.reference, prompt, **match)
+            if answer is not None:
+                return answer
+        if not source_run_applies(args, report, plain=True):
+            return None
+        path, proc = run_reference(args, report, out_dir, "source_echo", ["--echo-only", str(echo_context)],
+                                   "the echo prompt")
+        report["source_echo"] = {"file": str(path), "exit": proc.returncode}
+        return read_source_echo(path, prompt, **match) if proc.returncode == 0 else None
+
     cli = resolve_litert_lm_cli()
     gate_json = out_dir / "gate.json"
     gate_json.unlink(missing_ok=True)  # a gate that ends without writing it must not be read as an earlier run's
@@ -2682,7 +2723,7 @@ def finish_conversion(args, report, out_dir, bundle, lock, lock_path, *, recipe=
     params = (report.get("decisions") or {}).get("params")
     if args.smoke:
         report["stage"] = "engine-load"
-        result = check_bundle(bundle)
+        result = check_bundle(bundle, source_echo=source_echo)
         report["gate"] = {"smoke": result}
         passed = result["pass"]
     elif args.gate_script:
@@ -2747,14 +2788,8 @@ def finish_conversion(args, report, out_dir, bundle, lock, lock_path, *, recipe=
                   f"the source model answers right: FAIL")
         if own_gate.exists():
             own_gate.replace(gate_json)
-        report["gate"], report["gate_seconds"] = gate_summary(gate, use_mac_verifier, gate_backend), gate_seconds
-        if not passed and proc.returncode != 127 and gate and not recipe and not args.reference:
-            # below the bar: the source model's own answers tell a conversion that lost answers from a source
-            # model that does not reach the bar (or loops) itself
-            source = source_reference(args, report, out_dir, max_tokens,
-                                      plain=merged_dir is None and normalized_dir is None, gate=gate)
-            if source:
-                source["lost"] = lost_answers(source["right"], gate)
+        # If the echo also needs a comparison, ask it during the same float32 load.
+        needs_gate_reference = not passed and proc.returncode != 127 and gate and not recipe and not args.reference
         report["gate"] = gate_summary(gate, use_mac_verifier, gate_backend)
         report["stage"], report["gate_seconds"] = "generate", gate_seconds  # the source run has its own seconds
         write_report(report)  # a --max-minutes kill in the one-prompt check keeps this gate's result and stage
@@ -2773,13 +2808,20 @@ def finish_conversion(args, report, out_dir, bundle, lock, lock_path, *, recipe=
             lock["check"] = checked
             write_lock(lock_path, lock)
     else:
-        checked = report["gate"]["smoke"] if args.smoke else check_bundle(bundle)
+        checked = report["gate"]["smoke"] if args.smoke else check_bundle(bundle, source_echo=source_echo)
         report["check"] = {k: checked[k] for k in ("engine", "backend", "seconds", "answer_head", "pass",
                                                    "arithmetic")}
+        if "source_echo" in checked:
+            report["check"]["source_echo"] = checked["source_echo"]
         if lock is not None:
             lock["check"] = {k: checked[k] for k in ("engine", "backend", "prompt", "answer_head",
                                                      "pass", "seconds", "arithmetic")}
+            if "source_echo" in checked:
+                lock["check"]["source_echo"] = checked["source_echo"]
             write_lock(lock_path, lock)
+
+    if needs_gate_reference:
+        measure_gate_reference()
 
     if args.smoke:
         report["status"] = "smoke_pass" if passed else "smoke_failed"
