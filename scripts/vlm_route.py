@@ -152,6 +152,17 @@ def prepare_vlm_template(snapshot):
     return template, cases
 
 
+def bundle_tokenizer(snapshot, work):
+    # tokenizer_config.json can add tokens (including <think>) to the raw BPE.
+    # Pack the complete encoding and decoding pipeline used by hf_oracle_gen.py.
+    from transformers import AutoProcessor
+
+    tokenizer = AutoProcessor.from_pretrained(snapshot, local_files_only=True).tokenizer
+    path = work / "tokenizer.json"
+    tokenizer.backend_tokenizer.save(str(path))
+    return path
+
+
 def packed_renders(bundle, image):
     import litert_lm
 
@@ -317,7 +328,7 @@ def run(cv, args, report, info, api, out_dir):
         template_path.write_text(template)
         command([sys.executable, SCRIPTS / "build_qwen35vl_bundle.py", "--chat-template", template_path],
                 DEC=str(dec), VIS=str(vis),
-                TOK=str(snap / "tokenizer.json"), VENC=ENCODER, VADP=ADAPTER, DEC_ACT="fp32",
+                TOK=str(bundle_tokenizer(snap, work)), VENC=ENCODER, VADP=ADAPTER, DEC_ACT="fp32",
                 CACHE="4096", OUT_DIR=temp, OUT_NAME="raw.litertlm")
         # The raw float decoder alone can take several GB. Packing executor metadata
         # needs only the raw bundle, and temporarily unpacks its sections again.
