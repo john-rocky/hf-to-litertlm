@@ -518,13 +518,31 @@ def ensure_executor_metadata(bundle, report):
     else:
         fail("add_executor_metadata failed: " + (proc.stdout + proc.stderr)[-500:], stage="bundle")
 
+def recipe_checkout(recipe):
+    """The family's pinned patched litert-torch checkout. A run from a git
+    worktree (one per conversion) finds it in its own tree first, then in the
+    repository's main working tree, so one setup per machine serves every
+    worktree. The checkout is untracked and never copied into a worktree."""
+    own = REPO_ROOT / recipe["checkout"]
+    if (own / "litert_torch").exists():
+        return own
+    try:
+        common = subprocess.run(
+            ["git", "-C", str(REPO_ROOT), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+            capture_output=True, text=True, check=True).stdout.strip()
+    except (OSError, subprocess.CalledProcessError):
+        return own
+    main = Path(common).parent / recipe["checkout"]
+    return main if (main / "litert_torch").exists() else own
+
+
 def convert_via_recipe(report, recipe, export_src, out_dir, args):
     """HYBRID_RECIPE path: run the family recipe converter as a subprocess with
     the pinned patched litert-torch checkout on PYTHONPATH, then the family's
     post-steps (start_token drop). Returns the bundle path; these families gate
     on CPU (the Mamba2 5-D SSM ops exceed the GPU delegate's rank limit)."""
     import os
-    checkout = REPO_ROOT / recipe["checkout"]
+    checkout = recipe_checkout(recipe)
     script = REPO_ROOT / recipe["script"]
     if args.recipe != "int8":
         refuse(report, "recipe_no_int4",

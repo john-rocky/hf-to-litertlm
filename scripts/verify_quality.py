@@ -31,6 +31,7 @@ Exit 0 = PASS (safe to publish), 1 = FAIL (do not publish), 2 = harness error.
 """
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
@@ -223,6 +224,18 @@ class VerifierStartupError(RuntimeError):
     pass
 
 
+def verifier_timeout(max_tokens):
+    """Seconds one verifier call may take: 600, or 120 s of load plus 3 tokens a
+    second when the budget is longer. A thinking model's 3,200-token budget on a
+    4B int8 bundle on a shared x86 CPU passed 600 s on one question while the
+    other six answered correctly (openbmb/AgentCPM-Explore, 2026-12-09), and the
+    gate then stopped as a harness error. VERIFY_TIMEOUT_S overrides it."""
+    env = os.environ.get("VERIFY_TIMEOUT_S")
+    if env:
+        return int(env)
+    return max(600, 120 + max_tokens // 3)
+
+
 def run_verifier(verifier, model, prompt, max_tokens, backend=None):
     """Run litert-mac-verify; return (output_text, decode_tok_s). Raises on failure."""
     cmd = [str(verifier), str(model), prompt, "--max-tokens", str(max_tokens)]
@@ -231,7 +244,7 @@ def run_verifier(verifier, model, prompt, max_tokens, backend=None):
     if backend:
         cmd += ["--backend", backend]
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=verifier_timeout(max_tokens))
     except OSError as e:
         raise VerifierStartupError(f"could not start verifier: {e}") from e
     combined = proc.stdout + "\n" + proc.stderr
