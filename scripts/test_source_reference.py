@@ -561,6 +561,28 @@ class Script(unittest.TestCase):
         self.assertEqual(len(oks), 8)
         self.assertIn("SOURCE_REFERENCE", proc.stdout)
 
+    def test_added_thought_tags_and_role_marker(self):
+        from unittest.mock import patch
+        from transformers import AutoTokenizer
+
+        self.WORDS = self.WORDS + ["\n\n", "56"]
+        template = self.STRING.replace("assistant : {% endif %}", "assistant : <think>{% endif %}")
+        d = self.model_dir(template, added=("<think>", "</think>", "<|user|>"), fuse=True)
+        tok = AutoTokenizer.from_pretrained(d)
+        out = d / "ref.json"
+        for marker in ([], ["<|user|>"]):
+            tokens = ["42", "</think>", "\n\n", *marker, "56", "<eos>"]
+            model = Reply.Model(tok.convert_tokens_to_ids(tokens))
+            with self.subTest(marker=marker), patch.object(sr, "load_model", return_value=model), \
+                    patch.object(sys, "argv", ["source_reference.py", str(d), str(out)]):
+                sr.main()
+                rows = json.loads(out.read_text())["prompts"]
+                row = next(r for r in rows if r["label"] == "8*7=56")
+                self.assertEqual(row["raw_text"], "<think>42</think>\n\n" + "".join(marker) + "56")
+                self.assertEqual(row["marked_tokens_inside"], tok.convert_tokens_to_ids(marker))
+                self.assertEqual(row["decoded_text"], "" if marker else row["raw_text"])
+                self.assertEqual((row["ok"], row["empty"]), (not marker, bool(marker)))
+
     def test_parts_content(self):  # a template that reads only text parts gets the question as a part
         _, string_data, _ = self.run_script(self.model_dir(self.STRING))
         _, parts_data, _ = self.run_script(self.model_dir(self.PARTS), "--content", "parts")

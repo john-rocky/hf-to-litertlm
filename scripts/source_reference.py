@@ -17,8 +17,8 @@ turn end the export puts among the bundle's stops). --max-tokens is the context 
 (prompt and reply together, the CLI's --max-num-tokens): 512, or 3200 for a model whose template thinks. A reply with
 no final answer is run once more with 1,200 more tokens, as the gate retries it. When the template's generation prompt
 opens a thought (<think>, [thought], [reasoning]: the tags the gate strips), the reply is read with that tag in front,
-so a thought that does not close leaves no answer. A reply with a special or added token inside it (a turn end the
-stops missed, a role marker) gives no answer either: its text is kept as raw_text and its decoded_text is empty.
+so a thought that does not close leaves no answer. Thought tags may themselves be special or added tokens. Any other
+such token inside a reply (a turn end the stops missed, a role marker) leaves raw_text intact and decoded_text empty.
 turn_end records the one registered special token the template writes after every reply, the same on all 8 prompts
 (None otherwise: a reply could run into a turn of its own unseen), thinking_template whether it has enable_thinking or
 a thought tag, opening or closing, in its text or in any render of the 8 prompts (both recorded for the reader of
@@ -28,8 +28,8 @@ index names); a directory with a config.json is a local model.
 --stop-on-degenerate screens the source model instead (convert.py --source-check, before an export): each reply gets at
 most SCREEN_TOKENS new tokens within --max-tokens and stops once its final answer loops for good (loops_for_good, read
 every LOOK_EVERY new tokens). A reply cut there whose answer loops for good is run again whole (the normal run's
-budget, no stop of its own), and only a whole reply is judged: its answer loops when the reply has no special or added
-token inside and degenerate judges the answer, not empty, a loop (answer_loops: the exit gate's test). The run stops
+budget, no stop of its own), and only a whole reply is judged: its answer loops when the reply has no marked token
+inside and degenerate judges the answer, not empty, a loop (answer_loops: the exit gate's test). The run stops
 at the first answer that loops and exits 4; otherwise it exits 0. The screen applies only where the end of a reply is
 read here as the runtime reads it (a turn end, no thinking template); elsewhere it loads no weights and its file says
 applies: false. The file keeps the replies under screen_rows, never prompts, so it is never read as a --reference
@@ -50,6 +50,7 @@ from verify_quality import QUESTIONS, SUFFIX, THOUGHT_TAGS, answer_ok, degenerat
 
 RETRY_TOKENS = 1200  # verify_quality.py: an empty final answer is asked again with this many more tokens
 PATTERNS = ["*.safetensors", "*.json", "*.jinja", "*.txt", "*.model", "*.tiktoken"]
+THOUGHT_TAG_TEXTS = {tag for pair in THOUGHT_TAGS for tag in pair}
 
 
 MARK = "ANSWER_MARK_7731"  # an assistant turn's text, to find what the template writes after a reply
@@ -129,8 +130,7 @@ def thinking_template(tok, shown_all):
     """True when the template has enable_thinking or a thought tag (opening or closing) in its text, or renders one in
     any of the prompts `shown_all` (one conversation per question), in a reply turn after one, or in a user turn after
     that (the renders turn_end_id reads; the rendered text, so a tag the template assembles from pieces counts)."""
-    tags = [tag for pair in THOUGHT_TAGS for tag in pair]
-    if "enable_thinking" in tok.chat_template or any(tag in tok.chat_template for tag in tags):
+    if "enable_thinking" in tok.chat_template or any(tag in tok.chat_template for tag in THOUGHT_TAG_TEXTS):
         return True
     for shown in shown_all:
         replied = shown + turn(shown, "assistant", MARK)
@@ -139,7 +139,7 @@ def thinking_template(tok, shown_all):
                 text = tok.apply_chat_template(conv, add_generation_prompt=gen, tokenize=False)
             except Exception:  # noqa: BLE001 — a render the template refuses shows no tag
                 continue
-            if any(tag in text for tag in tags):
+            if any(tag in text for tag in THOUGHT_TAG_TEXTS):
                 return True
     return False
 
@@ -154,8 +154,14 @@ def stop_ids(gen, cfg, tok_eos, turn_end=None):
     return sorted({int(e) for e in ids if e is not None})
 
 
+def marked_token_ids(tok):
+    """Special and added tokens that invalidate a reply. The gate handles exact thought tags in the decoded text."""
+    marked = set(tok.all_special_ids) | set(tok.added_tokens_decoder)
+    return {i for i in marked if tok.convert_ids_to_tokens(i) not in THOUGHT_TAG_TEXTS}
+
+
 def marked_inside(new, marked, stop):
-    """The special or added token ids in a reply other than its end ids (a reply that holds one gives no answer)."""
+    """The marked token ids in a reply other than its end ids (a reply that holds one gives no answer)."""
     return sorted({t for t in new if t in marked and t not in stop})
 
 
@@ -302,7 +308,7 @@ def screen(a, snap, tok, form, stop, pad, turn_end):
         t0 = time.time()
         model = load_model(snap, stop, pad)
         load_s = round(time.time() - t0, 1)
-        marked = set(tok.all_special_ids) | set(tok.added_tokens_decoder)
+        marked = marked_token_ids(tok)
         for label, q, _ in QUESTIONS:
             shown = form(q + SUFFIX)
             ids = tok.apply_chat_template(shown, add_generation_prompt=True, tokenize=True, return_dict=False)
@@ -375,9 +381,7 @@ def main():
     t0 = time.time()
     model = load_model(snap, stop, pad)
     load_s = round(time.time() - t0, 1)
-    # a reply with a special or added token inside (a turn end the stops missed, a role marker, a tool tag) may run
-    # into a turn of its own: no answer is read from it
-    marked = set(tok.all_special_ids) | set(tok.added_tokens_decoder)
+    marked = marked_token_ids(tok)
     thinking = thinking_template(tok, [form(q + SUFFIX) for _, q, _ in QUESTIONS])
     rows = []
     for label, q, pat in QUESTIONS:
