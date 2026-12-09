@@ -25,7 +25,9 @@ c2 system + user, c3 user / assistant / user, c4 user with enable_thinking true 
 template reads it). A template that renders parts itself (its parts render keeps every text) is
 compared parts with parts; a template that needs the dual form is compared with the string render.
 form = unchanged / generation / get / dual and their joins (generation+get+dual); pass = every case
-byte-identical. Exit 0 = pass, 1 = not.
+byte-identical. Exit 0 = pass, 1 = not. A template whose transformers render raises on a key the chat does not
+carry (fields: {"title": ""}) is compared with transformers' render with that key "" on every message, the way
+the runtime, which does not send it, renders it (empty_fields).
 
     uv run python scripts/chat_template_dual.py --runtime-render <bundle.litertlm>
 
@@ -191,8 +193,9 @@ def cases(source):
     return c
 
 
-def messages(turns, form):
-    return [{"role": r, "content": t if form == "string" else [{"type": "text", "text": t}]}
+def messages(turns, form, fields=None):
+    """The chat of a case; `fields` = extra keys on every message (the reference's empty message fields, below)."""
+    return [{"role": r, "content": t if form == "string" else [{"type": "text", "text": t}], **(fields or {})}
             for r, t in turns]
 
 
@@ -233,12 +236,12 @@ def runtime_render(source, turns, form, extra):
     return _result(lambda: render_native(source, messages(turns, form), True, extra))
 
 
-def reference_render(source, turns, form, extra):
+def reference_render(source, turns, form, extra, fields=None):
     """transformers' own render of the template (jinja2, Python methods), bos / eos bound to ""."""
     from transformers.utils.chat_template_utils import render_jinja_template
 
     def go():
-        out = render_jinja_template(conversations=[messages(turns, form)], chat_template=source,
+        out = render_jinja_template(conversations=[messages(turns, form, fields)], chat_template=source,
                                     add_generation_prompt=True, bos_token="", eos_token="", **extra)
         rendered = out[0] if isinstance(out, tuple) else out
         return rendered[0]
@@ -263,6 +266,35 @@ def classify(turns, ref, got):
     return "differs"
 
 
+# transformers' error for a message key the template reads with a method or `+` and the chat does not carry
+MISSING_FIELD = re.compile(r"'dict object' has no attribute '([A-Za-z_]\w*)'")
+
+
+def empty_fields(source, all_cases):
+    """{key: ""} for the keys transformers names in a "'dict object' has no attribute" error on the cases' chat
+    (NousResearch/Genstruct-7B reads message['title'].strip() on every message, 2026-12-09): transformers raises on
+    a chat of role / content only, so no runtime form could match it. The runtime does not send such a key and
+    renders it as undefined, which renders as "" wherever the original renders without an error, so the reference
+    becomes transformers' render with each such key set to "" on every message. Only while the original renders on
+    the runtime in every case. The key is put on the messages whatever object the error was about: what the proof
+    then guarantees is only that the runtime's bytes equal that reference; prove() still requires them
+    byte-identical."""
+    if not all(runtime_render(source, t, "parts", x)["ok"] for _, t, x in all_cases):
+        return {}
+    fields = {}
+    for _ in range(4):
+        names = set()
+        for _, t, x in all_cases:
+            r = reference_render(source, t, "string", x, fields)
+            m = None if r["ok"] else MISSING_FIELD.search(r["error"])
+            if m and m.group(1) not in ("role", "content"):
+                names.add(m.group(1))
+        if not names - fields.keys():
+            break
+        fields.update({k: "" for k in names})
+    return fields
+
+
 def retains(turns, r):
     return r["ok"] and not LEAK.search(r["text"]) and all(t in r["text"] for _, t in turns)
 
@@ -274,9 +306,11 @@ def prove(source):
                         "literal messages) against transformers render_jinja_template",
               "macro": MACRO_SOURCE, "macro_sha256": sha(FORMAT_CONTENT),
               "classes": {}, "basis": {}, "cases": {}, "pass": False, "reason": None,
-              "unwrapped": None}
+              "unwrapped": None, "fields": {}}
     all_cases = cases(source)
-    ref = {n: {f: reference_render(source, t, f, x) for f in ("string", "parts")} for n, t, x in all_cases}
+    fields = empty_fields(source, all_cases)
+    record["fields"] = fields
+    ref = {n: {f: reference_render(source, t, f, x, fields) for f in ("string", "parts")} for n, t, x in all_cases}
     record["classes"] = {n: classify(t, ref[n]["string"], runtime_render(source, t, "parts", x))
                          for n, t, x in all_cases}
     # each case is compared with transformers' string render, or with its parts render when the

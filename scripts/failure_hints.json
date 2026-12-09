@@ -63,8 +63,8 @@
         "template"
       ],
       "match": "content read left unwrapped|differs from transformers|not what transformers renders",
-      "hint": "the template reads content or calls a method the 0.18 runtime cannot render, in a form the two edits (.get -> indexing, format_content on message.content / message['content'] / messages[0].content) do not reach: write its runtime form by hand (tools/chat_template_parts/), check it with scripts/chat_template_dual.py, then convert with it",
-      "source": "scripts/chat_template_dual.py (Qwen3-1.7B dual 7, SmolLM2-1.7B-Instruct dual 1, gemma-4-E2B-it get 25; 2026-10-19)"
+      "hint": "the template reads content or calls a method the 0.18 runtime cannot render, in a form the edits (generation markers, .get -> indexing, format_content on message.content / message['content'] / messages[0].content, an empty message key transformers needs) do not reach: first re-run on today's main when the run's checkout is older than those edits (generation markers: LFM2.5-2.6B/230M-Base 2026-12-08; a message key: Genstruct-7B 2026-12-09; tools/chat_template_parts/README.md); else write its runtime form by hand (tools/chat_template_parts/), check it with scripts/chat_template_dual.py, then convert with it",
+      "source": "scripts/chat_template_dual.py (Qwen3-1.7B dual 7, SmolLM2-1.7B-Instruct dual 1, gemma-4-E2B-it get 25; 2026-10-19; LFM2.5-2.6B-Base and LFM2.5-230M-Base generation, 2026-12-08; NousResearch/Genstruct-7B title, 2026-12-09)"
     },
     {
       "id": "echo_missing",

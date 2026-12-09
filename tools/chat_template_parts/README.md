@@ -43,6 +43,13 @@ The bundle uuid and creation timestamp change with every pack; the weights do no
 
 Four templates keep a pre-existing role limitation on purpose: S1-mini and Shieldstral-vision drop a system message, CodeGemma raises on one, Falcon3 reads `eos_token` (the runtime binds it). The swap changes the content form only.
 
+Two more forms that `FAIL template: the runtime's render differs from transformers' in c1, c2, c3` came from, both now handled by `scripts/chat_template_dual.py` (a run whose checkout predates the fix fails the same way: re-run it on main):
+
+| symptom in prove() | cause | handled by |
+|---|---|---|
+| `syntax error: unknown statement generation` in every case (LiquidAI LFM2.5-2.6B-Base, LFM2.5-230M-Base, 2026-12-08) | transformers' assistant-mask markers `{%- generation %}` / `{%- endgeneration %}`; the runtime's rewrite removes only the exact `{% generation %}` form | `neutralize_generation` (on main from 2026-12-08): each marker becomes `if true` / `endif` with the same whitespace control |
+| transformers raises `'dict object' has no attribute 'title'`, the runtime renders the key empty (NousResearch/Genstruct-7B, 2026-12-09) | the template reads a message key besides role and content on every message (`message['title'].strip()`), which the runtime does not send | `empty_fields`: the reference is transformers' render with each such key `""` on every message (`fields` in the proof and in the convert report); renders still have to be byte-identical |
+
 The other template rule is about the history rather than the message, and litert-lm 0.17 and 0.18 both enforce it: every assistant turn must render the same way wherever it sits in the conversation, or the second message (or the third, after a reply that carried a thought) fails — see [../chat_template_prefix/](../chat_template_prefix/).
 
 ## A second turn: where the newline after `<|im_end|>` goes

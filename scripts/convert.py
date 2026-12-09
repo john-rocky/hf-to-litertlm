@@ -2785,7 +2785,7 @@ def replace_eos_variable(text, eos):
     return edit_expressions(text, r"(?<![\w.])eos_token\b", lambda m: f"'{eos}'")
 
 
-def inline_eos_token(final, original, eos, basis, sp_bundle=False):
+def inline_eos_token(final, original, eos, basis, sp_bundle=False, fields=None):
     """(template, count). The runtime renders eos_token as "" (scripts/chat_template_dual.py binds it so for the
     same reason), while transformers renders the tokenizer's eos_token. A template that writes it inside the turns
     the runtime renders (OLMoE / Tulu after each assistant turn, Zephyr and TinyLlama-Chat after every message) gives
@@ -2806,7 +2806,8 @@ def inline_eos_token(final, original, eos, basis, sp_bundle=False):
     all_cases = cases(original)
 
     def ref(turns, form, extra, e):
-        out = render_jinja_template(conversations=[messages(turns, form)], chat_template=original,
+        # the message keys the proof set to "" (prove()'s fields), as the reference renders them
+        out = render_jinja_template(conversations=[messages(turns, form, fields)], chat_template=original,
                                     add_generation_prompt=True, bos_token="", eos_token=e, **extra)
         return (out[0] if isinstance(out, tuple) else out)[0]
     try:
@@ -2879,15 +2880,19 @@ def prepare_template(report, export_src, out_dir):
     report["stage"] = "template"
     proof, final = prove(tmpl)
     record = {k: proof.get(k) for k in ("form", "edits", "original_sha256", "final_sha256", "classes",
-                                        "basis", "cases", "oracle", "macro", "macro_sha256")}
+                                        "basis", "cases", "oracle", "macro", "macro_sha256", "fields")}
     report["decisions"]["template"] = {k: record[k] for k in ("form", "edits", "classes", "basis")}
+    if proof.get("fields"):
+        report["decisions"]["template"]["fields"] = proof["fields"]
+        print(f"chat template: transformers' render needs {sorted(proof['fields'])}, which the runtime does not "
+              "send and renders empty; compared with transformers' render with each set to \"\" on every message")
     if not proof["pass"]:
         fail(f"content read left unwrapped: {proof['unwrapped']}" if proof.get("unwrapped")
              else proof["reason"], stage="template")
     # export_tokenizer copies tokenizer.model into the bundle when the tokenizer's vocab_file is one
     # (unless it lacks added tokens: then the bundle gets tokenizer.json, install_tokenizer_json_for_added)
     sp_bundle = str(getattr(tok, "vocab_file", "") or "").endswith("tokenizer.model") and not sp_missing_used(tok)
-    final, n_eos = inline_eos_token(final, tmpl, tok.eos_token, proof["basis"], sp_bundle)
+    final, n_eos = inline_eos_token(final, tmpl, tok.eos_token, proof["basis"], sp_bundle, proof.get("fields"))
     if n_eos:
         record["edits"] = {**(record["edits"] or {}), "eos_literal": n_eos}
         record["form"] = "eos" if record["form"] == "unchanged" else record["form"] + "+eos"
@@ -2961,8 +2966,9 @@ def check_runtime_template(report, bundle, export_src, record):
         if name not in RUNTIME_CASES:
             continue
         form = record["basis"].get(name, "string")
-        msgs = [{"role": r, "content": t if form == "string" else [{"type": "text", "text": t}]}
-                for r, t in turns]
+        # the message keys the proof set to "" (record["fields"]): the runtime renders them empty
+        msgs = [{"role": r, "content": t if form == "string" else [{"type": "text", "text": t}],
+                 **(record.get("fields") or {})} for r, t in turns]
         full = tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
         if got[name] and start + got[name] == full:
             result[name] = form
