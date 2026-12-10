@@ -107,6 +107,7 @@ Every run writes <out>/convert_report.json with the decisions taken.
 import argparse
 import datetime
 import hashlib
+import io
 import json
 import os
 import re
@@ -162,7 +163,7 @@ EXPORT_DEFAULTS = {"prefill_lengths": [128], "cache_length": 4096}
 # Top-level files the stock export reads besides the weights (configs, tokenizer, template).
 SOURCE_SUFFIXES = (".json", ".txt", ".model", ".jinja", ".tiktoken")
 # The decisions of the post-export guards; they change bytes, so the lock carries them.
-POST_EXPORT_KEYS = ("stop_tokens_added", "start_token", "start_token_bos", "executor_metadata")
+POST_EXPORT_KEYS = ("stop_tokens_added", "start_token", "start_token_bos", "executor_metadata", "thought_channel")
 
 _REPORT = None  # the run's report, so fail() can record the failure in it
 _T0 = time.time()
@@ -436,6 +437,73 @@ def hybrid_gate_backend(report, cfg):
                "litert-torch.git' (measured 2026-08-24 @ 8379afb)")
     report["decisions"]["gate_backend"] = "cpu"
     return "cpu"
+
+
+def packed_llm_metadata(bundle):
+    """Read only the metadata section, even for a multi-GB bundle."""
+    from litert_lm_builder.litertlm_header_schema_py_generated import AnySectionDataType
+    from litert_lm_builder.litertlm_peek import read_litertlm_header
+    from litert_lm_builder.runtime.proto.llm_metadata_pb2 import LlmMetadata
+
+    sections = read_litertlm_header(str(bundle), io.StringIO()).SectionMetadata()
+    for i in range(sections.ObjectsLength()):
+        section = sections.Objects(i)
+        if section.DataType() == AnySectionDataType.LlmMetadataProto:
+            with bundle.open("rb") as f:
+                f.seek(section.BeginOffset())
+                return LlmMetadata.FromString(f.read(section.EndOffset() - section.BeginOffset()))
+    return None
+
+
+def ensure_thought_channel(bundle, report):
+    """Declare the reasoning the packaged template has already opened for the model."""
+    import tempfile
+    from google.protobuf import text_format
+    from litert_lm_builder import pack_litertlm_file, unpack_litertlm_file
+
+    from chat_template_dual import messages, render_native
+    from check_bundle import THINKING_MARKERS
+
+    meta = packed_llm_metadata(bundle)
+    if meta is None or meta.channels:
+        return
+    # With only role affixes, the runtime chooses a fallback template by model type.
+    # Some fallbacks ignore those affixes. Check the actual prompt before declaring a channel.
+    has_jinja = meta.HasField("jinja_prompt_template")
+    template = meta.jinja_prompt_template if has_jinja else str(meta.prompt_templates)
+    candidates = [(start, end) for start, end in THINKING_MARKERS if end in template]
+    if not candidates:
+        return
+    turns = [("user", "Hello")]
+    try:
+        if has_jinja:
+            prompt = render_native(template, messages(turns, "parts"), add_generation_prompt=True)
+        else:
+            import litert_lm
+            with litert_lm.Engine(str(bundle), backend=litert_lm.Backend.CPU(), cache_dir=":nocache") as engine:
+                with engine.create_conversation() as chat:
+                    prompt = chat.render_message_to_string(messages(turns, "string")[0])
+    except Exception as e:  # A failed probe provides no evidence for a new declaration.
+        report["decisions"]["thought_channel_probe_error"] = f"{type(e).__name__}: {e}"
+        return
+    prompt = prompt.rstrip()
+    for start, end in candidates:
+        if prompt.endswith(start):
+            break
+    else:
+        return
+
+    channel = dict(channel_name="thought", start=start, end=end, is_reasoning_channel=True)
+    meta.channels.add(**channel)
+    with tempfile.TemporaryDirectory(dir=bundle.parent) as td:
+        toml = unpack_litertlm_file(str(bundle), td)
+        (Path(td) / "LlmMetadataProto.pbtext").write_text(text_format.MessageToString(meta))
+        fixed = Path(td) / "fixed.litertlm"
+        pack_litertlm_file(toml, str(fixed))
+        fixed.replace(bundle)
+    reason = f"generation prompt ends in {start} and the packaged template contains {end}"
+    report["decisions"]["thought_channel"] = {**channel, "reason": reason}
+    print(f"declared thought channel: {reason}")
 
 
 def ensure_turn_end_stop(bundle, tokenizer_src, report):
@@ -1913,6 +1981,7 @@ def run_gemma4(args, report, out_dir, name):
         rewritten.replace(bundle)
         report["decisions"]["bf16to32"] = {"report": str(fix_report), "checked_input": True}
 
+    ensure_thought_channel(bundle, report)
     report.update(bundle=str(bundle), bundle_bytes=bundle.stat().st_size,
                   bundle_export_name="model.litertlm")
     # Both existing gate adapters call this recipe's runtime, even if the caller has set a CLI.
@@ -2354,12 +2423,12 @@ def main():
         gate_backend = "cpu"
         report["decisions"]["gate_backend"] = "cpu"
         bundle = convert_via_remote_recipe(report, remote, args.model, sha, out_dir, name, args.recipe)
+        ensure_thought_channel(bundle, report)
         report["bundle_bytes"] = bundle.stat().st_size
     elif recipe:
         gate_backend = "cpu"
         report["decisions"]["gate_backend"] = "cpu"
         bundle = convert_via_recipe(report, recipe, str(export_src), out_dir, args)
-        report["bundle_bytes"] = bundle.stat().st_size
         ensure_turn_end_stop(bundle, export_src, report)
         # The same generic guard the stock path runs. Its condition reproduces
         # every hand-made per-family choice here (measured 2026-08-25: fires on
@@ -2372,6 +2441,8 @@ def main():
         # HF greedy identical on 2 of 3 probes — but the mismatch is real and
         # granite-350m showed it bites at small scale.
         ensure_no_spurious_start_token(bundle, export_src, report)
+        ensure_thought_channel(bundle, report)
+        report["bundle_bytes"] = bundle.stat().st_size
     else:
         src_cfg = base_cfg if is_adapter else cfg
         install_uniform_sliding(report, export_src, export_kwargs)  # before the options print and the lock record
@@ -2413,6 +2484,7 @@ def main():
         if not exported.exists():
             report["status"] = "export_failed"
             fail("export finished without producing model.litertlm", stage="bundle")
+        ensure_thought_channel(exported, report)
         ensure_turn_end_stop(exported, export_src, report)
         ensure_no_spurious_start_token(exported, export_src, report, in_process=True)
         if report["decisions"].get("model_type") in HYBRID_EXEC_RETROFIT:

@@ -8,9 +8,9 @@ Runs `litert-lm run <file> --prompt P --backend cpu --top-k 1 --cache no` (greed
 writes nothing next to the bundle) twice:
   * the pass/fail prompt, an echo of a word that is only in the prompt (default "Repeat this word
     exactly and say nothing else: pineapple"). PASS = the CLI loads the bundle and exits 0, and the
-    answer — the CLI's channel blocks (a thinking model's thought) and a closed <think> block
-    removed — is non-empty and contains the word, case-insensitive. After a passing eight-question
-    gate, a missing word is also acceptable if the float32 source gives a nonempty answer that
+    answer — the CLI's channel blocks (a thinking model's thought) and closed thinking blocks
+    removed — has no stray thinking closer, is non-empty and contains the word, case-insensitive. After a passing
+    eight-question check, a missing word is also acceptable if the float32 source gives a nonempty answer that
     misses it too. A degenerate answer always needs a float32 reference that also loops;
   * 17 + 25, reported as information (`arithmetic`: expected 42, the answer) and never part of the
     verdict. Arithmetic measures the model, not the conversion (SmolLM2-1.7B-Instruct answers 32 to it
@@ -20,7 +20,7 @@ writes nothing next to the bundle) twice:
     gemma-4-E2B-it answered it with one word about pineapple ("Fruit").
 Prints one JSON object (engine version, backend, seconds, answer heads, pass) and, on a failure, the
 FAIL line of docs/one-command-lock.md on stderr (stage engine-load: the CLI failed before any output;
-generate: the answer is empty, degenerate or does not carry the word).
+generate: the answer is empty, degenerate, contains a stray thinking closer or does not carry the word).
 
 The CLI is $LITERT_LM_CLI, else the litert-lm next to this interpreter (the pinned environment under
 `uv run`), else litert-lm on PATH. Exit 0 = PASS, 1 = FAIL, 2 = harness error (no file, no CLI).
@@ -37,7 +37,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from failure_line import failure  # noqa: E402
-from verify_quality import degenerate, strip_think as reference_answer  # noqa: E402
+from verify_quality import THOUGHT_TAGS, degenerate, strip_think as reference_answer  # noqa: E402
 
 PROMPT = "Repeat this word exactly and say nothing else: pineapple"
 EXPECT = r"pineapple"
@@ -54,7 +54,21 @@ def resolve_cli():
 # The CLI prints a channel's text between "[<name>] " and " [/<name>]" (litert_lm_cli
 # commands/run.py, 0.18.0: _execute_prompt and SessionState.close_channel); the answer is the rest,
 # as the runtime's own response object keeps channels apart from the text.
-CHANNEL = re.compile(r"\[([A-Za-z0-9_-]+)\] (.*?) \[/\1\]\n?", flags=re.DOTALL)
+CHANNEL = re.compile(r"\[([^\[\]\r\n]+)\] (.*?) \[/\1\]\n?", flags=re.DOTALL)
+
+
+# dol-p/dol-p-128m-thinking uses the pipe-delimited pair in tokenizer_config.json
+# at b2f50fe72af1096bca38245dcfb6abc17f264c87.
+THINKING_MARKERS = THOUGHT_TAGS + (
+    ("<analysis>", "</analysis>"),
+    ("<thought>", "</thought>"),
+    ("<reasoning>", "</reasoning>"),
+    ("[THINK]", "[/THINK]"),
+    ("<|thinking|>", "<|/thinking|>"),
+)
+THINKING_BLOCK = re.compile("|".join(re.escape(start) + ".*?" + re.escape(end)
+                                    for start, end in THINKING_MARKERS), re.DOTALL)
+THINKING_END = re.compile("|".join(re.escape(end) for _, end in THINKING_MARKERS))
 
 
 def strip_channels(text):
@@ -63,10 +77,11 @@ def strip_channels(text):
 
 
 def strip_think(text):
-    """Drop a closed <think>...</think> block; an unclosed one leaves no answer."""
-    if "<think>" in text and "</think>" not in text:
+    """Remove closed blocks. Preserve stray closers for the gate, even in a truncated reply."""
+    answer = THINKING_BLOCK.sub("", text).strip()
+    if any(start in answer for start, _ in THINKING_MARKERS) and not THINKING_END.search(answer):
         return ""
-    return re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
+    return answer
 
 
 def run_prompt(cli, bundle, prompt, timeout):
@@ -134,9 +149,13 @@ def check(bundle, prompt=PROMPT, expect=EXPECT, timeout=900, *, source_echo=None
                                     what, context=proc.stderr[-4000:])
         return result
     if not answer:
+        unclosed = next((start for start, end in THINKING_MARKERS
+                         if start in proc.stdout and end not in proc.stdout), None)
         result["failure"] = failure("generate", "empty answer"
-                                    + (" (unclosed <think>)" if "<think>" in proc.stdout else "")
+                                    + (f" (unclosed {unclosed})" if unclosed else "")
                                     + (" (the output was all channel text)" if CHANNEL.search(proc.stdout) else ""))
+    elif closer := THINKING_END.search(answer):
+        result["failure"] = failure("generate", f"reasoning reached the answer (bare {closer.group()})")
     else:
         loops = degenerate(answer)
         carries_word = bool(re.search(expect, answer, re.IGNORECASE))

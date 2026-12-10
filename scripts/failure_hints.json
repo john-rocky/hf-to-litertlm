@@ -76,6 +76,13 @@
       "source": "scripts/stock_convert_qwen3_b32.py on a one-layer Qwen3 with one all-zero 32-weight block, then scripts/check_bundle.py: the CPU runtime reported unsupported scale value (0.000000) for an INT4 tensor on stderr, but returned 'An error occurred' as the answer with exit 0. The same checkpoint generated text with scripts/convert.py --recipe int8 (2026-12-10)"
     },
     {
+      "id": "reasoning_in_answer",
+      "stages": ["generate"],
+      "match": "^reasoning reached the answer",
+      "hint": "check the bundle's channel declaration first: a reasoning model needs a channel whose start and end are the template's thinking markers. Declare it with the bare markers (python tools/add_thought_channel.py <in.litertlm> <out.litertlm> --start '<opening marker>' --end '<closing marker>'; --force replaces an existing channel), then run scripts/check_bundle.py on the new file",
+      "source": "Julz1918/qwen3.5-0.8b-reasoning @09c57607e1af6ac7d24491423a50a53c978cf2bf, int8 on litert-lm 0.18.0 CPU: with no channels, the echo returned **Pineapple**</analysis><MESSAGE>Pineapple</MESSAGE>. Declaring thought with the analysis markers separated the answer (2026-12-10). REPRODUCE.md block F: tools/add_thought_channel.py with the bare <think> and </think> markers returned the reasoning on the thought channel on litert-lm 0.18.0."
+    },
+    {
       "id": "echo_missing",
       "stages": [
         "generate"
