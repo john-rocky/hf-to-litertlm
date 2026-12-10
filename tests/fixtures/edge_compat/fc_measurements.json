@@ -1,0 +1,101 @@
+[
+  {
+    "backend": "gpu_mldrift",
+    "entries": [
+      {
+        "conditions": "DRQ int8 channelwise weights + fp32 activations: an FC on a rank-3 [1,T,C] input whose OUTPUT feeds an ADD (residual or two-input) aborts delegate kernel creation — ml_drift delegate_opencl 'Unable to parse bc coord for BATCH axis. Layout is bhwc' — and the whole CompiledModel GPU compile fails (no CPU fallback). Isolated rank-3 DRQ FC compiles; rank-2 FC+ADD compiles; the identical graph in f32 compiles. Kills every DRQ transformer/conformer block with residual FCs. Minimal repro: 1.0 MB x+Linear(x) tflite (bisect_resadd1_i8.tflite). Upstream answer (LiteRT #9277, 2026-10-01T03:50:26Z, https://github.com/google-ai-edge/LiteRT/issues/9277#issuecomment-5924359159): the error \"is caused by MLDrift's batch broadcast coordinate parser failing when a rank-3 tensor is mapped to 4D `BHWC` during fused kernel codegen. Currently, using rank-2 or explicitly reshaping to a 4D tensor before the operation is the only workaround\". Closed as a duplicate of the tracking issue LiteRT #10445 (opened 2026-10-01: standard shape broadcasting, or automatic 4D RESHAPE insertion for lower- and mixed-rank inputs, in the MLDrift GPU delegate).",
+        "dtypes": [
+          "float32",
+          "int8"
+        ],
+        "evidence": {
+          "date": "2026-08-13",
+          "litert_version": "2.1.5",
+          "source_model": "parakeet-tdt_ctc-0.6b-ja i8 DRQ + minimal probe bisect_resadd1_i8"
+        },
+        "op": "FULLY_CONNECTED",
+        "provenance": "measured",
+        "rewrite_hints": [
+          {
+            "expected_effect": "whole-model GPU compile succeeds (f32: parakeet-ja 1862/1862+2083/2083 delegated)",
+            "rewrite": "run the i8 file on CPU or ship f32 weights for GPU (both verified)",
+            "symptom": "GPU compile fails instantly on any DRQ transformer block (residual FC)"
+          },
+          {
+            "symptom": "GPU compile fails with 'Unable to parse bc coord for BATCH axis' on a DRQ int8 FC whose output feeds an ADD",
+            "rewrite": "reshape the rank-3 activation to a rank-4 tensor before the FC + ADD, or keep it rank 2 (the two workarounds named on LiteRT #9277)",
+            "expected_effect": "not measured here. Rank-2 FC + ADD compiles in this probe set, but the same message also comes from a rank-2 input on Metal 2.2.0 (gpu_metal_mac__2.2.0 FULLY_CONNECTED entry) and from int8-FC GLiNER2.5-Small graphs on a Galaxy S26 with LiteRT 2.2.0 (2026-09-19, failing op not localized), so verify on the target before relying on either form"
+          }
+        ],
+        "status": "crash"
+      }
+    ],
+    "generated_at": "2026-08-26",
+    "litert_version": "2.1.3",
+    "schema_version": "1.0"
+  },
+  {
+    "backend": "npu_qnn_htp_android",
+    "entries": [
+      {
+        "conditions": "dynamic-range int8: float32 activations in and out (no quantization) with per-channel int8 weights (QNN_DATATYPE_SFIXED_POINT_8), the export's dynamic_wi8_afp32 recipe; every FULLY_CONNECTED of the graph (442 per prefill signature, 449 in decode). Galaxy S26 (SM-S942Q, SM8850 Hexagon), Android 16 (build BP4A.251205.006), the Qualcomm compiler plugin of LiteRT 2.2.0's litert_npu_runtime_libraries_jit.zip (libLiteRtCompilerPlugin_Qualcomm.so sha256 425e5caf007f834748c6bf67aff265d7e21512a01910f219fab6b7749ef57732, 'Applying plugin with SDK version: v2.47.0.260601114230', QAIRT 2.47) compiling on the phone (JIT), loaded by a self-built LiteRT-LM main litert_lm_advanced_main (shallow clone 2026-08-21, at or before b12c62c7; sha256 5445b28ca2a5c86d…) with --backend=npu: 'QNN op validation failed: 'FullyConnected_19' (type=FullyConnected)' with inputs QNN_DATATYPE_FLOAT_32 [1,128,2560] (no quantization) and QNN_DATATYPE_SFIXED_POINT_8 [4096,2560] per-channel-quant and output QNN_DATATYPE_FLOAT_32 [128,4096], 'QNN error=3110', 'LiteRT Op #19 'FullyConnected' (code=9) is not supported in Qualcomm Compiler.' (1,333 such lines = every FULLY_CONNECTED of the three decoder signatures); QnnDsp: 'Unsupported input/output datatypes requested for the HTP Op 'FullyConnected' in the node 'FullyConnected_19'. There is a mismatch for the combination of inputs and outputs.' and 'QnnBackend_validateOpConfig failed 3110'; the plugin left them out: 'Partitioned subgraph<0>, selected 5623 ops, from a total of 6177 ops. resulted in 444 partitions.' (subgraph<1> the same, subgraph<2> 5087 of 5536 in 394; the same probe also left out 224 DynamicUpdateSlice ops, code=151, the KV-cache writes); the on-phone compile had not finished after 300 s (timeout, EXIT=124) and no DispatchDelegate line was printed",
+        "constraints": {
+          "weight_dtype": "int8 (per-channel, dynamic-range)"
+        },
+        "dtypes": [
+          "float32",
+          "int8"
+        ],
+        "evidence": {
+          "date": "2026-10-20",
+          "litert_version": "2.2.0",
+          "source_model": "nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16 rev b366b87f, the unpublished dynamic-range int8 build (4,029,994,608 B, sha256 230c553b931493455b32e4dbec9800804fa30b457770dd6d8dc612818c6b8750; deleted afterwards); the published int8 file of litert-community/NVIDIA-Nemotron-Labs-Dory1.0-4B (25632f91…) uses the same dynamic_wi8_afp32 recipe and was not run on the NPU"
+        },
+        "op": "FULLY_CONNECTED",
+        "provenance": "measured",
+        "rewrite_hints": [
+          {
+            "expected_effect": "measured on an 8-block sibling of the same model (static-range, 1,049,127,458 B, sha256 7083ec20…): 'Partitioned subgraph<0>, selected 637 ops, from a total of 637 ops. resulted in 1 partitions.' (subgraph<1> 649 of 649), '1 compiler plugins were applied successfully: Qualcomm compiler plugin (ver 0.1.0)', 'Replacing 1 out of 1 node(s) with delegate (DispatchDelegate)' for prefill_64 and decode; the full 4B static-range graph was also taken whole (6,493 and 5,855 ops, 1 partition each) but its on-phone compile then ran the phone's free memory down from 6.93 to 0.92 GB in 9 s (the harness's 1,000,000 kB guard), so the published files carry no NPU form",
+            "rewrite": "a static-range quantized (SRQ) graph: int16 activations and int8 weights, so every FULLY_CONNECTED reads and writes quantized tensors (litert-torch export_hf's npu_export stages 1-3)",
+            "symptom": "a dynamic-range int8 LLM bundle (float activations, int8 weights) splits into hundreds of NPU partitions per signature (444 / 444 / 394) and its on-phone JIT compile does not finish in 300 s; the run never reaches generation"
+          }
+        ],
+        "status": "fallback"
+      },
+      {
+        "conditions": "Ahead-of-time compile for SM8850 on a Mac: docker image npu-aot-qc:2.2.0-full (ai-edge-litert 2.2.0 + ai-edge-litert-sdk-qualcomm 2.2.0, QAIRT 2.47.0.260601114230), --qualcomm_optimization_level=O3 --qualcomm_log_level=verbose: \"Unsupported input/output datatypes requested for the HTP Op 'FullyConnected' in the node 'FullyConnected_9'. There is a mismatch for the combination of inputs and outputs.\" with \"Requested I/O datatype set: in[0]:QNN_DATATYPE_SFIXED_POINT_16 in[1]:QNN_DATATYPE_SFIXED_POINT_16 out[0]:QNN_DATATYPE_SFIXED_POINT_16\"; the HTP's FullyConnected lists 16-bit weights only as UFIXED_POINT_16 x UFIXED_POINT_16 with an SFIXED_POINT_32 bias (INT16 set 6), \"QnnBackend_validateOpConfig failed 3110\", \"LiteRT Op #9 'FullyConnected' (code=9) is not supported in Qualcomm Compiler.\" (69 such lines); the plugin left every such FC on the CPU: 'Partitioned subgraph<0>, selected 260 ops, from a total of 292 ops. resulted in 33 partitions.' and 'subgraph<1>, selected 178 ops, from a total of 215 ops. resulted in 37 partitions.' The plugin's use_qint16_as_quint16 option is a deprecated no-op (LiteRT 233d09a89 litert/c/options/litert_qualcomm_options.h L114-115). The int16-weight graph came from the quantizer with the policy static_wi16_ai16 added in-process (ai-edge-quantizer-nightly 0.10.0.dev20261023): the stock policy stops at static_wi8_ai16 and silently keeps 8-bit weights for weight_num_bits=16.",
+        "constraints": {
+          "activation": "int16_static_range",
+          "weight": "int16_static_per_channel",
+          "weight_qnn_type": "SFIXED_POINT_16"
+        },
+        "dtypes": [
+          "int16",
+          "int32"
+        ],
+        "evidence": {
+          "date": "2026-10-29",
+          "litert_version": "2.2.0",
+          "source_model": "LiquidAI/LFM3-VL-2B @f83d2b0a: the unpublished probe = a tiny LFM3 decoder with every FULLY_CONNECTED at int16 weights (54,554,374 B bundle, deleted later; the published file has no NPU graph)"
+        },
+        "op": "FULLY_CONNECTED",
+        "provenance": "measured",
+        "rewrite_hints": [
+          {
+            "expected_effect": "measured: the same tiny graph with every FC as an fp16-weight island compiles whole (377 / 377 and 314 / 314 ops, 1 partition each), the 2B forms too (1 partition per signature); the HTP runs the islands at FP16 under relaxed precision, so a host interpreter (fp32) is no proxy for the phone's answers",
+            "rewrite": "keep the FC weights int8 (a16w8) or cast the chosen FCs to fp16-weight float islands (float_casting: fp16 constants + DEQUANTIZE, the FC in float between DEQUANTIZE / QUANTIZE)",
+            "symptom": "a static-range LLM graph whose FULLY_CONNECTED weights are int16 splits into dozens of partitions with those FCs on the CPU"
+          }
+        ],
+        "status": "fallback"
+      }
+    ],
+    "generated_at": "2026-10-29",
+    "litert_version": "2.2.0",
+    "schema_version": "1.0",
+    "target": {
+      "device": "Galaxy S26",
+      "soc": "SM8850 (Hexagon v81)"
+    }
+  }
+]

@@ -1,0 +1,149 @@
+[
+  {
+    "backend": "gpu_metal_mac",
+    "entries": [
+      {
+        "conditions": "delegate error: Tensor dimensions must be less than 5. \u2014 observed on Mamba-layer tensors in a granitemoehybrid prefill graph",
+        "constraints": {
+          "min_rank": 5
+        },
+        "evidence": {
+          "date": "2026-08-04",
+          "litert_version": "0.15.0",
+          "source_model": "granite-4.0-h-350m_int8"
+        },
+        "op": "ADD",
+        "provenance": "measured",
+        "status": "fallback"
+      },
+      {
+        "conditions": "check-failure (SIGABRT): EMBEDDING_LOOKUP: Unsupported external weights type: 1 in ml_drift BuildModel \u2014 process aborts rather than falling back",
+        "dtypes": [
+          "float32"
+        ],
+        "evidence": {
+          "date": "2026-08-12",
+          "litert_version": "0.15.0",
+          "source_model": "Qwen3.5-0.8B_fp"
+        },
+        "op": "EMBEDDING_LOOKUP",
+        "provenance": "measured",
+        "rewrite_hints": [
+          {
+            "expected_effect": "engine creation proceeds (verified: wi8fc delegates)",
+            "rewrite": "quantize the embedding (int8) before GPU targeting",
+            "symptom": "GPU delegate check-fails on fp32 external embedding weights"
+          }
+        ],
+        "status": "crash"
+      }
+    ],
+    "generated_at": "2026-08-19",
+    "litert_version": "0.15.0",
+    "schema_version": "1.0"
+  },
+  {
+    "schema_version": "1.2",
+    "litert_version": "2.2.0",
+    "backend": "gpu_metal_mac",
+    "generated_at": "2026-09-10",
+    "entries": [
+      {
+        "op": "ADD",
+        "dtypes": [
+          "float32"
+        ],
+        "constraints": {
+          "rank": 3,
+          "operand_a": "activation",
+          "operand_a_rank": 2,
+          "operand_b": "constant",
+          "operand_b_rank": 3
+        },
+        "status": "incorrect",
+        "provenance": "measured",
+        "evidence": {
+          "source_model": "LiteRT #10231 repro graphs add_rank2_input_const_rank3.tflite (ADD runtime [85,16] + constant [1,85,16], sha256 c64a285a\u2026) and fc_add_const_rank3.tflite (FULLY_CONNECTED then ADD runtime [1024,768] + constant [1,1024,768], sha256 ac940c58\u2026), with their RESHAPE-fronted (add_reshape3_const_rank3, prefix2-reshape3) and rank-3-input (add_rank3_input_const_rank3) controls \u2014 edge-llm-bench releases add-rank-repro-shapes-2026-09-29 and metal-add-repro-2026-09-24; tools/rank3_prelint_measure_metal_add.py, deterministic input pattern, CPU accelerator as the reference; tools/rank3_prelint_measure_metal_add_20261001.log",
+          "litert_version": "ai-edge-litert 2.2.0 CompiledModel Metal (macOS 27.0, Apple M4 Max)",
+          "date": "2026-10-01"
+        },
+        "conditions": "silently miscomputed at the default precision with CompiledModel.is_fully_accelerated() true: ADD(runtime [85,16], constant [1,85,16]) returns max abs diff 2.0 / mean abs 0.73 / cosine 0.742 vs the CPU accelerator (inputs in [-1, 1], table in [-1.8, 1.8]), and ADD(runtime [1024,768] from a FULLY_CONNECTED, constant [1,1024,768]) max abs 3.81 / cosine 0.583. The same graphs with the runtime operand reshaped to [1,85,16] / [1,1024,768] in front of the ADD, and the rank-3-input forms, are fp16-rounding exact (max abs 0.0016 at [85,16], 0.022 at [1024,768]; cosine 1.000000 / 0.999996; the rank-3 ADD row). Identical numbers on 2.1.6 (gpu_metal_mac__2.1.6 row of the same date). Upstream answer (LiteRT #10231, 2026-10-01T03:49:56Z, https://github.com/google-ai-edge/LiteRT/issues/10231#issuecomment-5924354052): \"a known limitation in the MLDrift GPU backend regarding shape broadcasting for mixed/lower-rank tensors (especially when constant tensors are involved, which currently bypass automatic 4D broadcast reshape insertion)\"; \"inserting an explicit `RESHAPE` or `EXPAND_DIMS` before the `ADD` is the recommended workaround\" - the rewrite below. Closed as a duplicate of the tracking issue LiteRT #10445.",
+        "rewrite_hints": [
+          {
+            "symptom": "a [N,C] activation plus a [1,N,C] constant table (a position embedding, a broadcast bias) is wrong from that add on; the graph reports full residency",
+            "rewrite": "RESHAPE the runtime operand to the constant's rank ([N,C] -> [1,N,C]) in front of the ADD; the output is already rank 3, nothing is reshaped back",
+            "expected_effect": "measured on 2.2.0 and 2.1.6: max abs diff 2.0 -> 0.0016 at [85,16] and 3.81 -> 0.022 at [1024,768] (fp16 rounding), cosine 0.742 -> 1.000000",
+            "transform_id": "mixed-rank-elementwise-const-to-rank3"
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "backend": "gpu_mldrift_android",
+    "entries": [
+      {
+        "conditions": "accepted and silently miscomputed: a RANK-0 tensor entering broadcast arithmetic. Measured with a CPU-vs-GPU tensor diff on identical inputs \u2014 a bare `arange` matches CPU exactly and `100.0 + arange` matches exactly, but `rank0_scalar + arange` does not (CPU [12,13,14,15], GPU max 12). Any selector built from that index comes back all-zero, so the mamba pad guard stored an all-zero conv state in every layer and generation collapsed. No rejection is logged \u2014 the graph reports full delegation",
+        "constraints": {
+          "min_operand_rank": 0
+        },
+        "dtypes": [
+          "float32"
+        ],
+        "evidence": {
+          "date": "2026-08-13",
+          "litert_version": "litert-lm 0.16.0",
+          "source_model": "granite-4.0-h-1b int8 (Mamba2)"
+        },
+        "op": "ADD",
+        "provenance": "measured",
+        "rewrite_hints": [
+          {
+            "expected_effect": "measured: index, selector and gather all match CPU exactly afterwards; granite-4.0-h-1b then answers correctly on device (8-question check 8/8 on Mac GPU)",
+            "rewrite": "keep the batch dimension when reducing: `sum(-1, keepdim=True)` -> (B,1), then broadcast at rank >= 1",
+            "symptom": "full delegation, coherent-looking graph, but every stored conv state is exactly 0.0 and the model emits token 0 forever"
+          }
+        ],
+        "status": "incorrect"
+      },
+      {
+        "conditions": "delegate error: \"Tensor type(INT64) is not supported\". Seen both in the LFM2.5 short-conv valid-length sum and in the Mamba2 scan Also reproduced on Adreno (Galaxy S26 / SM8850, litert-lm 0.16.0, 2026-08-23): the same op is named in that run's delegate rejection list, so the reject is not Mali-specific.",
+        "dtypes": [
+          "int64"
+        ],
+        "evidence": {
+          "date": "2026-08-12",
+          "litert_version": "litert-lm 0.16.0",
+          "source_model": "LFM2.5-1.2B-Instruct int4 (published 0.9.1-lineage); granite-4.0-h-350m int8 [Mali 2026-08-12; Adreno SM8850 2026-08-23]"
+        },
+        "op": "ADD",
+        "provenance": "measured",
+        "rewrite_hints": [
+          {
+            "expected_effect": "measured on the LFM2.5 re-export: no INT64 ops remain and the graph delegates fully",
+            "rewrite": "keep index/length arithmetic in int32, or derive it without a mask sum",
+            "symptom": "int64 ADD rejected"
+          }
+        ],
+        "status": "fallback"
+      },
+      {
+        "conditions": "verbatim: 'Permutation for transpose is invalid.' -- the log does not name a rank or a permutation, so no machine-readable constraint is recorded. One op, in the same granite-4.0-h-350m mamba scan; official granite-4.0-350m control passes",
+        "dtypes": [
+          "float32"
+        ],
+        "evidence": {
+          "date": "2026-08-24",
+          "litert_version": "litert-lm 0.16.0",
+          "source_model": "granite-4.0-h-350m int8 and fp16, Galaxy S26"
+        },
+        "op": "TRANSPOSE",
+        "provenance": "measured",
+        "status": "fallback"
+      }
+    ],
+    "generated_at": "2026-08-25",
+    "litert_version": "0.16.0",
+    "schema_version": "1.0"
+  }
+]

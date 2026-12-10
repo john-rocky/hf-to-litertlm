@@ -21,3 +21,9 @@ dependencies = [
 
 [tool.uv]
 package = false
+
+[dependency-groups]
+compat = [
+    "edge-compat==0.1.0",
+    "packaging",
+]

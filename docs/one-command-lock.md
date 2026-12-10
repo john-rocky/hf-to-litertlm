@@ -75,6 +75,31 @@ model rather than the conversion (SmolLM2-1.7B-Instruct answers 32 to "What is 1
 in transformers fp32 too), so its answer is recorded and never decides; the echo catches the bundle whose template
 drops the user's text on litert-lm 0.18, which answers fluently about an empty message.
 
+## Advisory backend compatibility check
+
+From the checkout, run `uv run --frozen --group compat python scripts/compat_check.py model.litertlm --out compat.json`.
+The check reads the operators in every TFLite model section and compares them with the public edge-compat tables.
+It downloads a pinned snapshot on first use and reuses it offline. To use a local copy, pass
+`--tables /path/to/edge-compat/data`. The check runs separately from conversion and opens the bundle read-only.
+
+Each line counts bundle nodes whose shape matches a fallback, crash or incorrect-result row.
+It names the source model or probe that exhibited the behavior and the runtime used in that measurement.
+The checker does not execute the bundle. Within each backend, `findings` holds matches measured in
+LiteRT-LM. `other_runtime_matches` holds matches from other runtimes, including standalone LiteRT and
+browser probes, or evidence that does not establish a LiteRT-LM measurement. Both lists retain the
+original evidence and snapshot version. A measurement copied between snapshots counts once per node
+in its summary. For example, the Metal mixed-rank ADD row requires a
+runtime float32 `[N,C]` operand and a float32 constant `[1,N,C]`. A probe row uses its named fixture's operand
+shapes, types and constant roles. The JSON quotes the evidence and the actual input and output tensors for
+each finding. Rows that require runtime facts or lack a reproducible shape appear under
+`measured on another shape: not checked`. A zero-match summary can include unknown nodes.
+
+The backend counts cover both lists and count each node once. Multiple matching failure rows retain their individual evidence.
+Disagreeing failure statuses count as unknown. For other nodes, delegated, partial and unknown use the newest
+row per signature, with numbered versions taking precedence over unnumbered builds. Transform IDs identify
+published rewrites for the matched op. A device run is needed to confirm whole-bundle behavior.
+The command exits zero and reports a `skipped` reason if the linter, bundle or tables cannot be read.
+
 ## Generic path and curated recipes
 
 The default is the stock exporter with no per-architecture layer (measured on untouched finetunes across the
