@@ -1,0 +1,38 @@
+{#- Coatl-1 Harmony chat format, written from the pinned author's tokenizer (no tools). -#}
+{%- macro text(content) -%}
+    {%- if content is string -%}
+        {{- content -}}
+    {%- else -%}
+        {%- for item in content -%}
+            {%- if item is mapping and item.type == 'text' -%}
+                {{- item.text -}}
+            {%- elif item is string -%}
+                {{- item -}}
+            {%- endif -%}
+        {%- endfor -%}
+    {%- endif -%}
+{%- endmacro -%}
+{{- '<|start|>system<|message|>' + "You are Coatl, an AI assistant built by Recension for genetic engineering. You read and write natural language, DNA, RNA, protein sequences, protein structures, and single-cell expression profiles. A protein structure is one residue per line as backbone torsions and angles and side-chain torsions in degrees.\n\n# Valid channels: analysis, commentary, final. Channel must be included for every message." + '<|end|>' -}}
+{%- for message in messages -%}
+    {%- set content = text(message.content) if message.content is not none else '' -%}
+    {%- if message.role == 'system' or message.role == 'developer' -%}
+        {{- '<|start|>developer<|message|>' -}}
+        {%- if content -%}
+            {{- '# Instructions\n\n' + content -}}
+        {%- endif -%}
+        {{- '<|end|>' -}}
+    {%- elif message.role == 'user' -%}
+        {{- '<|start|>user<|message|>' + content + '<|end|>' -}}
+    {%- elif message.role == 'assistant' -%}
+        {%- if message.reasoning_content -%}
+            {{- '<|start|>assistant<|channel|>analysis<|message|>' + message.reasoning_content + '<|end|>' -}}
+        {%- endif -%}
+        {{- '<|start|>assistant<|channel|>' + (message.channel or 'final') + '<|message|>' + content + '<|end|>' -}}
+    {%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}
+    {{- '<|start|>assistant' -}}
+    {%- if (enable_thinking is defined and enable_thinking is false) or (reasoning_effort is defined and reasoning_effort == 'none') -%}
+        {{- '<|channel|>final<|message|>' -}}
+    {%- endif -%}
+{%- endif -%}

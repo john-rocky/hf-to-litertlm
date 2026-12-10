@@ -32,12 +32,18 @@ class Recipe:
     code_blobs: dict[str, str | tuple[str, ...]]  # repo code file -> reviewed git blob id(s)
     measured: str            # where the writer was checked against the author's code
     leaves_out: str          # what the bundle does not carry of the author's model, one line
-    template_sha256: str | None  # checked author template hash, or None for a raw-text continuation check
+    template_sha256: str | None  # sha256 of the author's chat template the recipe's own template was proven
+                                 # against (None: the repo has no chat template file)
     pipeline_tag: str        # the Hub pipeline_tag the recipe converts for (its graph is text in, text out)
     reference: dict = field(default_factory=dict)  # "repo@revision" -> reference JSON, relative to the repo root
     requires: dict = field(default_factory=dict)   # config.json key -> required value (auto_map included: the
                                                    # classes the pinned files must be the ones loaded)
     recipes: tuple = ("int8",)                     # the --recipe values whose bundle passed convert.py's check
+    thinking: bool = False                         # replies open with reasoning: the exit gate gives the room a
+                                                   # thinking template gets (when no template text shows it)
+    chat_in_code: bool = False                     # no template file, but the author's code renders a chat: the
+                                                   # recipe packs a template proven against that code, and the
+                                                   # exit gate asks chat questions, not raw-text continuations
 
 
 KLM_BASE = "MinimaLabs/KLM-1.6@9290c15c1bcff3f72c23ed63d2d1305b6f1c46a6"
@@ -155,6 +161,29 @@ RECIPES = {
                                  "gate_lower_bound": -5.0, "mla_layers": [4, 8, 12, 16, 20, 24],
                                  "rda_layers": [1, 2, 3, 5, 6, 7, 9, 10, 11, 13, 14, 15, 17, 18, 19, 21, 22,
                                                 23]}},
+    ),
+    "coatl": Recipe(
+        script="coatl_work/convert_coatl.py",
+        # the chat format and the tokenizer live in tokenization_coatl.py: the recipe's template and
+        # tokenizer.json were checked against that file, so it is pinned with the model code
+        code_blobs={"modeling_coatl.py": "6b3b5b4de658b947a9ff83e3bc7ac23a8ac7869c",
+                    "configuration_coatl.py": "7a7952b1f7cdffb295e7dde83eef3f076d9f006e",
+                    "tokenization_coatl.py": "01aff621fffb4f302916f48042cfa7654b60fbc6"},
+        measured="Recension/Coatl-1@f479fd5eee0bde941bcf6ba5b76d3cc308556dd4: coatl_work/coatl_parity.py "
+                 "(REPRODUCE.md)",
+        leaves_out="tool calls, positions beyond the exported 4096-token cache, the capitals of a run of four or "
+                   "more capitals in the reply (decoded in small letters), and capitals after the 24th letter of a "
+                   "longer mixed-case run (encoded as small letters)",
+        template_sha256=None,  # the repo has no template file: the author renders the chat in code
+        pipeline_tag="text-generation",
+        reference={"Recension/Coatl-1@f479fd5eee0bde941bcf6ba5b76d3cc308556dd4": "coatl_work/reference_8q.json"},
+        requires={"auto_map": {"AutoConfig": "configuration_coatl.CoatlConfig",
+                               "AutoModel": "modeling_coatl.CoatlModel",
+                               "AutoModelForCausalLM": "modeling_coatl.CoatlForCausalLM"},
+                  "architectures": ["CoatlForCausalLM"], "tie_word_embeddings": False, "block_size": 64,
+                  "vocab_size": 16384},
+        thinking=True,
+        chat_in_code=True,
     ),
 }
 

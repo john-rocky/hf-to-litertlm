@@ -93,7 +93,7 @@ adaptation for the runtime). It adds only:
      field litert-lm-builder 0.18.0 dropped; the one assignment is skipped
      when both are installed, as litert-torch main does (builder_compat).
   8. remote-code families with a static writer in this repo (scripts/remote_code.py
-     RECIPES; klm -> klm_work/, raon1_nano -> raon_work/): the recipe reads the repo's config,
+     RECIPES; klm -> klm_work/, raon1_nano -> raon_work/, coatl -> coatl_work/): the recipe reads the repo's config,
      tokenizer and safetensors, never its Python, and the bundle gates on CPU. Each
      recipe is pinned to the git blob ids of the repo code it was written from and
      checked against (8 of 8 questions with identical greedy ids); a repo whose code
@@ -2306,7 +2306,7 @@ def main():
                    f"the {cfg['model_type']} recipe was checked with {' and '.join(remote.recipes)} weights only",
                    f"rerun with --recipe {remote.recipes[0]}")
         measured_ref = remote.reference.get(f"{args.model}@{sha}")
-        if remote.template_sha256 is None and not measured_ref:
+        if remote.template_sha256 is None and not remote.chat_in_code and not measured_ref:
             # the continuation check cannot load the repo's code: it compares with continuations measured from it
             refuse(report, "remote_recipe_reference",
                    f"the {cfg['model_type']} recipe has measured float32 continuations only for "
@@ -2351,7 +2351,8 @@ def main():
         template = get_chat_template(report["decisions"]["adapter_base"], base_info.sha)
     methods = sorted(set(PY_METHOD_RE.findall(template))) if template else []
     uses_strftime = bool(template and "strftime_now" in template)
-    is_think = bool(template and ("<think>" in template or "enable_thinking" in template))
+    is_think = bool(template and ("<think>" in template or "enable_thinking" in template)) or bool(
+        remote and remote.thinking)
     report["decisions"]["template_lint"] = {
         "python_methods": methods, "strftime_now": uses_strftime, "think_model": is_think,
     }
@@ -2379,7 +2380,7 @@ def main():
         raw = AutoTokenizer.from_pretrained(export_src, revision=sha, trust_remote_code=False).chat_template
         if raw is None or (isinstance(raw, str) and not raw.strip()):
             report["decisions"]["template"] = {"form": "none", "absent": True}
-    elif remote and remote.template_sha256 is None:
+    elif remote and remote.template_sha256 is None and not remote.chat_in_code:
         # vet() matched the repo's absent template: the recipe's measured continuations are the bar
         report["decisions"]["template"] = {"form": "none", "absent": True}
 
