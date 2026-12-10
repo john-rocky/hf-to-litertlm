@@ -1434,6 +1434,29 @@ class StageTracker:
         wrap(hf_bundle, "package_model", "bundle")
 
 
+@contextmanager
+def phi3_longrope_source(source, cfg):
+    """Expose the canonical Phi-3 config to every loader while retaining the verified source files."""
+    rope = cfg.get("rope_scaling")
+    if (cfg.get("model_type") != "phi3" or not isinstance(rope, dict)
+            or rope.get("rope_type", rope.get("type")) != "su" or "original_max_position_embeddings" not in cfg):
+        yield source, cfg
+        return
+
+    # Phi3Config renames su after standardizing RoPE, too late to copy the original context length.
+    from tempfile import TemporaryDirectory
+    params = {k: v for k, v in rope.items() if k != "type"}
+    params.update(rope_type="longrope", original_max_position_embeddings=cfg["original_max_position_embeddings"])
+    canonical = dict(cfg, rope_scaling=params)
+    with TemporaryDirectory(prefix="phi3-longrope-") as tmp:
+        root = Path(tmp)
+        for path in Path(source).iterdir():
+            if path.name != "config.json":
+                (root / path.name).symlink_to(path.resolve())
+        (root / "config.json").write_text(json.dumps(canonical))
+        yield root, canonical
+
+
 def longrope_rope(cfg):
     """(rope parameters, original_max_position_embeddings) of a longrope model, else (None, None)."""
     rope = cfg.get("rope_scaling") or cfg.get("rope_parameters") or {}
@@ -2137,6 +2160,11 @@ def uses_continuation_gate(decisions):
 
 
 def main():
+    with ExitStack() as sources:
+        return convert_model(sources)
+
+
+def convert_model(sources):
     global _REPORT
     sys.stdout.reconfigure(line_buffering=True)  # keep stdout in step with the exporter's stderr in a log
     ap = argparse.ArgumentParser()
@@ -2475,7 +2503,9 @@ def main():
         print(f"source: {d['verified']} files verified against the Hub tree "
               f"({d['bytes_fetched']:,} B fetched, {d['files_already_cached']} already cached, "
               f"{d['seconds']} s)")
-        export_src = snap
+        export_src, cfg = sources.enter_context(phi3_longrope_source(snap, cfg))
+        if export_src != snap:
+            report["decisions"].setdefault("compat", []).append("phi3 su -> longrope")
     else:
         export_src = merged_dir or normalized_dir or args.model
     # every config load below (template, export, runtime check) goes through it

@@ -378,12 +378,19 @@ def main():
                       help="probe up to 128 new tokens (512 for thinking templates), confirm a loop and exit 4")
     a = ap.parse_args()
 
-    import torch
-    from transformers import AutoTokenizer
+    from convert import phi3_longrope_source
 
     # a local model has a config.json; a folder without one (a Hub id's output folder) is not
     snap = Path(a.model) if (Path(a.model) / "config.json").is_file() else fetch(a.model, a.revision)
     cfg = json.loads((snap / "config.json").read_text())
+    with phi3_longrope_source(snap, cfg) as (snap, cfg):
+        return run_reference(a, snap, cfg)
+
+
+def run_reference(a, snap, cfg):
+    import torch
+    from transformers import AutoTokenizer
+
     if cfg.get("auto_map") and not native_model_type(cfg.get("model_type")):
         sys.exit(f"{a.model}: config.json declares auto_map for model_type {cfg.get('model_type')!r}, which transformers "
                  "does not register: the architecture is repo code, not run here")
