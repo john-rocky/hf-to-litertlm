@@ -439,43 +439,52 @@ def hybrid_gate_backend(report, cfg):
 
 
 def ensure_turn_end_stop(bundle, tokenizer_src, report):
-    """Post-export guard: the tokenizer's eos_token_id must be in the bundle's
-    stop_tokens. Qwen3.5 checkpoints declare only <|endoftext|> (measured
-    2026-08-24: text_config.eos_token_id=248044, no generation_config.json,
-    and the stock template's probe render raise_exceptions so the exporter's
-    template-derived stop never fires) while the tokenizer's eos is
-    <|im_end|>=248046 — the bundle then never stops at the turn end, and a
-    thinking derivative burns the whole budget (measured gate 0/8, fixed
-    bundle answers and stops). No-op when the stop list is already right."""
-    from transformers import AutoTokenizer
-
-    eos_id = AutoTokenizer.from_pretrained(tokenizer_src).eos_token_id
-    if eos_id is None:
-        return
-    import re as _re
+    """Keep the bundle's existing stop sequences and add any single-token stops the source uses."""
     import tempfile
+    from google.protobuf import text_format
     from litert_lm_builder import pack_litertlm_file, unpack_litertlm_file
+    from litert_lm_builder.runtime.proto.llm_metadata_pb2 import LlmMetadata
+    from transformers import AutoTokenizer
+    from transformers.utils import cached_file
+
+    from chat_template_dual import messages
+    from source_reference import stop_ids, turn_end_all
+    from verify_quality import QUESTIONS, SUFFIX
+
+    revision = report.get("revision")
+    tok = AutoTokenizer.from_pretrained(tokenizer_src, revision=revision)
+    cfg_path = cached_file(tokenizer_src, "config.json", revision=revision)
+    gen_path = cached_file(tokenizer_src, "generation_config.json", revision=revision,
+                           _raise_exceptions_for_missing_entries=False)
+    cfg = json.loads(Path(cfg_path).read_text())
+    gen = json.loads(Path(gen_path).read_text()) if gen_path else {}
+    # Use the same content form and conservative turn-end probe as the float32 source run.
+    template = report["decisions"].get("template") or {}
+    form = (template.get("basis") or {}).get("c1", "string")
+    turn_end = None
+    if tok.chat_template:
+        turn_end = turn_end_all(tok, (messages([("user", q + SUFFIX)], form) for _, q, _ in QUESTIONS))
+    required = stop_ids(gen, cfg, tok.eos_token_id, turn_end)
+    if not required:
+        return
 
     with tempfile.TemporaryDirectory(dir=bundle.parent) as td:
-        unpack_litertlm_file(str(bundle), td)
+        toml = unpack_litertlm_file(str(bundle), td)
         pb = Path(td) / "LlmMetadataProto.pbtext"
-        text = pb.read_text()
-        declared = {int(m) for m in _re.findall(r"ids:\s*(\d+)", text)}
-        if eos_id in declared:
+        meta = text_format.Parse(pb.read_text(), LlmMetadata())
+        declared = {s.token_ids.ids[0] for s in meta.stop_tokens if len(s.token_ids.ids) == 1}
+        strings = {s.token_str for s in meta.stop_tokens if s.HasField("token_str")}
+        missing = [i for i in required if i not in declared and tok.convert_ids_to_tokens(i) not in strings]
+        if not missing:
             return
-        m = _re.search(r"stop_tokens \{.*?\n\}", text, flags=_re.DOTALL)
-        if not m:
-            print(f"WARNING: no stop_tokens block found; not adding eos {eos_id}")
-            return
-        block = m.group(0)
-        text = text.replace(
-            block, block + "\nstop_tokens {\n  token_ids {\n    ids: %d\n  }\n}" % eos_id, 1)
-        pb.write_text(text)
-        fixed = bundle.parent / (bundle.name + ".stopfix")
-        pack_litertlm_file(str(Path(td) / "model.toml"), str(fixed))
+        for token_id in missing:
+            meta.stop_tokens.add().token_ids.ids.append(token_id)
+        pb.write_text(text_format.MessageToString(meta))
+        fixed = Path(td) / "fixed.litertlm"
+        pack_litertlm_file(toml, str(fixed))
         fixed.replace(bundle)
-    report["decisions"]["stop_tokens_added"] = [eos_id]
-    print(f"stop-token guard: added tokenizer eos {eos_id} to the bundle's stop_tokens")
+    report["decisions"]["stop_tokens_added"] = missing
+    print(f"stop-token guard: added source stop ids {missing} to the bundle's stop_tokens")
 
 
 def in_pinned_env():
