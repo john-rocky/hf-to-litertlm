@@ -67,6 +67,15 @@
       "source": "scripts/chat_template_dual.py (Qwen3-1.7B dual 7, SmolLM2-1.7B-Instruct dual 1, gemma-4-E2B-it get 25; 2026-10-19; LFM2.5-2.6B-Base and LFM2.5-230M-Base generation, 2026-12-08; NousResearch/Genstruct-7B title, 2026-12-09)"
     },
     {
+      "id": "runtime_error_as_answer",
+      "stages": [
+        "generate"
+      ],
+      "match": "^the answer does not carry .+ from the prompt: 'An error occurred'$",
+      "hint": "the runtime printed its error as the answer: run the bundle with the pinned CLI (litert-lm run <file.litertlm> --prompt <the same prompt> --backend cpu --top-k 1 --cache no) and read the error on stderr. If it says unsupported scale value (0.000000) for an INT4 tensor, convert the model again with scripts/convert.py --recipe int8",
+      "source": "scripts/stock_convert_qwen3_b32.py on a one-layer Qwen3 with one all-zero 32-weight block, then scripts/check_bundle.py: the CPU runtime reported unsupported scale value (0.000000) for an INT4 tensor on stderr, but returned 'An error occurred' as the answer with exit 0. The same checkpoint generated text with scripts/convert.py --recipe int8 (2026-12-10)"
+    },
+    {
       "id": "echo_missing",
       "stages": [
         "generate"
@@ -145,6 +154,15 @@
       "match": "lib(EGL|GLESv2|GL|GLX|X11)\\.so",
       "hint": "install the system GL libraries that MediaPipe's Linux library links and the OpenCV it imports (Debian/Ubuntu: sudo apt-get install -y libegl1 libgles2 libgl1), then rerun",
       "source": "luvette/parakeet-tdt-0.6b-v3-ca on Ubuntu 24.04 (EC2, no GPU): asr/smoke.py OSError libEGL.so.1; after apt-get install libegl1 libgles2 the same bundle transcribed the smoke clip with 0 word errors (2026-12-08); babybirdprd/Underdog-Bark-3.0-Pro on a host with libegl1 and libgles2 but no libgl1: ImportError libGL.so.1 (2026-12-08)"
+    },
+    {
+      "id": "remote_code_architecture",
+      "stages": [
+        "gate"
+      ],
+      "match": "^remote_code: config\\.json declares auto_map\\b",
+      "hint": "convert.py converts a remote-code family only through a recipe written for it (scripts/remote_code.py lists them): for this model, open a model request with this line (https://github.com/john-rocky/hf-to-litertlm/issues/new?template=model-request.yml); else pick a checkpoint whose model_type transformers loads natively",
+      "source": "scripts/convert.py hf-internal-testing/test_dynamic_model --check at c8ae8a2e: refused at the gate before downloading weights (2026-12-10)"
     },
     {
       "id": "time_cap",
