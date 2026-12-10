@@ -1,0 +1,250 @@
+{
+ "kind": "continuation_reference",
+ "dtype": "float32",
+ "device": "cpu",
+ "source": "the author's model.py and decode.py, greedy (philolm_work/philolm_parity.py)",
+ "new_tokens": 12,
+ "stop": [
+  0
+ ],
+ "prompts": [
+  {
+   "prompt": "Photosynthesis is the process by which",
+   "source_prompt_ids": [
+    0,
+    29367,
+    14483,
+    307,
+    264,
+    868,
+    388,
+    419
+   ],
+   "source_generated_ids": [
+    1668,
+    307,
+    10770,
+    707,
+    4395,
+    2268,
+    15,
+    693,
+    307,
+    259,
+    868,
+    317
+   ],
+   "source_text": " light is converted into chemical energy. It is a process that"
+  },
+  {
+   "prompt": "When the train pulled into the station,",
+   "source_prompt_ids": [
+    0,
+    3072,
+    264,
+    7773,
+    18348,
+    707,
+    264,
+    9382,
+    13
+   ],
+   "source_generated_ids": [
+    264,
+    7773,
+    451,
+    385,
+    280,
+    264,
+    9382,
+    15,
+    378,
+    7773,
+    451,
+    385
+   ],
+   "source_text": " the train was not in the station. The train was not"
+  },
+  {
+   "prompt": "The largest planet in our solar system is",
+   "source_prompt_ids": [
+    0,
+    554,
+    6793,
+    4265,
+    280,
+    647,
+    5039,
+    899,
+    307
+   ],
+   "source_generated_ids": [
+    264,
+    5449,
+    15,
+    693,
+    307,
+    264,
+    685,
+    1496,
+    4265,
+    280,
+    264,
+    5039
+   ],
+   "source_text": " the Sun. It is the only known planet in the solar"
+  },
+  {
+   "prompt": "A simple recipe for tomato soup begins with",
+   "source_prompt_ids": [
+    0,
+    34,
+    2273,
+    26457,
+    334,
+    28748,
+    80,
+    32499,
+    4281,
+    357
+   ],
+   "source_generated_ids": [
+    259,
+    1632,
+    13,
+    9107,
+    13,
+    16393,
+    13,
+    353,
+    6470,
+    13,
+    289,
+    264
+   ],
+   "source_text": " a small, yellow, orange, oranges, and the"
+  },
+  {
+   "prompt": "def fibonacci(n):\n    if n <= 1:",
+   "source_prompt_ids": [
+    0,
+    6284,
+    8467,
+    262,
+    429,
+    352,
+    9,
+    79,
+    2009,
+    1719,
+    696,
+    304,
+    4105,
+    30,
+    389,
+    27
+   ],
+   "source_generated_ids": [
+    200,
+    200,
+    9,
+    18,
+    10,
+    200,
+    200,
+    9,
+    19,
+    10,
+    200,
+    200
+   ],
+   "source_text": "\n\n(1)\n\n(2)\n\n"
+  },
+  {
+   "prompt": "The opposite sides of a rectangle are",
+   "source_prompt_ids": [
+    0,
+    554,
+    4129,
+    5567,
+    276,
+    259,
+    21169,
+    362
+   ],
+   "source_generated_ids": [
+    264,
+    8534,
+    683,
+    611,
+    5567,
+    15,
+    378,
+    8534,
+    683,
+    264,
+    5567,
+    276
+   ],
+   "source_text": " the angles between its sides. The angles between the sides of"
+  },
+  {
+   "prompt": "To convert a temperature from Celsius to Fahrenheit,",
+   "source_prompt_ids": [
+    0,
+    2956,
+    10519,
+    259,
+    3725,
+    428,
+    19815,
+    291,
+    23444,
+    13
+   ],
+   "source_generated_ids": [
+    449,
+    873,
+    291,
+    644,
+    264,
+    3725,
+    276,
+    264,
+    4673,
+    15,
+    378,
+    4673
+   ],
+   "source_text": " we need to know the temperature of the atmosphere. The atmosphere"
+  },
+  {
+   "prompt": "At the edge of the forest stood",
+   "source_prompt_ids": [
+    0,
+    4601,
+    264,
+    9822,
+    276,
+    264,
+    8158,
+    11544
+   ],
+   "source_generated_ids": [
+    259,
+    5975,
+    13,
+    419,
+    451,
+    259,
+    2024,
+    5018,
+    276,
+    259,
+    5975,
+    15
+   ],
+   "source_text": " a tree, which was a little bit of a tree."
+  }
+ ]
+}

@@ -107,7 +107,20 @@ def check_prompt(engine, tok, row, stop, start, raw):
     print(f"   common prefixes {prefixes}, credit {credit}", flush=True)
 
 
-def check(bundle, snap):
+def measured(path, tok, start):
+    """The source rows from a file measured with the author's code (a remote-code family, whose Python is not loaded
+    here). Its openings, budget and prompt ids must be the ones this check builds now."""
+    ref = json.loads(Path(path).read_text())
+    rows = ref["prompts"]
+    if ref.get("new_tokens") != NEW_TOKENS or [r["prompt"] for r in rows] != list(OPENINGS):
+        raise SystemExit(f"{path}: measured for other openings or another token budget")
+    for r in rows:
+        if r["source_prompt_ids"] != start + tok.encode(r["prompt"], add_special_tokens=False):
+            raise SystemExit(f"{path}: prompt ids of {r['prompt']!r} differ from this tokenizer's")
+    return rows, ref["stop"]
+
+
+def check(bundle, snap, reference=None):
     from litert_lm import Backend, Engine
     from transformers import AutoTokenizer
     tok = AutoTokenizer.from_pretrained(snap, trust_remote_code=False)
@@ -116,7 +129,10 @@ def check(bundle, snap):
         raw = [generate(engine, prompt, NEW_TOKENS) for prompt in OPENINGS]
         # Match the Session's start-token policy. The source tokenizer supplies its own id.
         start = [tok.bos_token_id] if engine.bos_token_id is not None and tok.bos_token_id is not None else []
-    rows, stop = references(snap, tok, start)  # CPU models are loaded one at a time
+    if reference:
+        rows, stop = measured(reference, tok, start)
+    else:
+        rows, stop = references(snap, tok, start)  # CPU models are loaded one at a time
     with Engine(str(bundle), **options) as engine:
         for row, actual in zip(rows, raw, strict=True):
             check_prompt(engine, tok, row, stop, start, actual)
@@ -125,10 +141,13 @@ def check(bundle, snap):
     passed = inputs_match and score >= MIN_PROMPTS
     print(f"continuation check {score}/{len(rows)} (bar {MIN_PROMPTS}/{len(rows)}, "
           f"prompt ids {'match' if inputs_match else 'differ'}): {'PASS' if passed else 'FAIL'}", flush=True)
-    return dict(kind="continuation", engine="LiteRT-LM Session", backend="cpu", source=str(snap),
-                new_tokens=NEW_TOKENS, offsets=OFFSETS, prefix_cap=PREFIX_CAP, min_credit=MIN_CREDIT,
-                min_prompts=MIN_PROMPTS, score=score, of=len(rows), inputs_match=inputs_match, passed=passed,
-                prompts=rows)
+    result = dict(kind="continuation", engine="LiteRT-LM Session", backend="cpu", source=str(snap),
+                  new_tokens=NEW_TOKENS, offsets=OFFSETS, prefix_cap=PREFIX_CAP, min_credit=MIN_CREDIT,
+                  min_prompts=MIN_PROMPTS, score=score, of=len(rows), inputs_match=inputs_match, passed=passed,
+                  prompts=rows)
+    if reference:
+        result["measured_reference"] = str(reference)
+    return result
 
 
 def main():
@@ -137,11 +156,13 @@ def main():
     ap.add_argument("source")
     ap.add_argument("--revision")
     ap.add_argument("--json", type=Path, required=True)
+    ap.add_argument("--reference", type=Path, help="source rows measured with the author's code (a remote-code "
+                                                    "family): used instead of loading the source model")
     args = ap.parse_args()
     snap = Path(args.source)
     if not (snap / "config.json").is_file():
         snap = fetch(args.source, args.revision)
-    result = check(args.bundle, snap)
+    result = check(args.bundle, snap, args.reference)
     args.json.write_text(json.dumps(result, indent=2) + "\n")
     return 0 if result["passed"] else 1
 

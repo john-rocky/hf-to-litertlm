@@ -9,8 +9,9 @@ files and the safetensors; the repo's .py files are never downloaded.
 
 Each entry is pinned to the git blob ids of the repo code it was written from. A repo whose code differs (a new
 revision, a finetune with edited code) is refused until the writer is checked against the new code again.
-`reference` names a measured float32 run of the author's model (verify_quality.py --reference format) for one
-exact repo@revision; the exit gate uses it only for that revision.
+`reference` names a measured float32 run of the author's model (verify_quality.py --reference format, or for a
+family without a chat template the rows verify_continuation.py --reference reads) for one exact repo@revision; the
+exit gate uses it only for that revision.
 
     from remote_code import RECIPES, vet
 """
@@ -32,6 +33,7 @@ class Recipe:
     measured: str            # where the writer was checked against the author's code
     leaves_out: str          # what the bundle does not carry of the author's model, one line
     template_sha256: str     # sha256 of the author's chat template the recipe's own template was proven against
+                             # (None: the repo has no chat template; convert.py gates raw-text continuations)
     pipeline_tag: str        # the Hub pipeline_tag the recipe converts for (its graph is text in, text out)
     reference: dict = field(default_factory=dict)  # "repo@revision" -> reference JSON, relative to the repo root
     requires: dict = field(default_factory=dict)   # config.json key -> required value (auto_map included: the
@@ -57,6 +59,32 @@ RECIPES = {
                   "architectures": ["NanbeigeForCausalLM"], "loop_loss_weights": [], "num_loops": 2,
                   "skip_loop_final_norm": False, "hidden_act": "silu", "attention_bias": False,
                   "pretraining_tp": 1, "rope_scaling": None, "tie_word_embeddings": False},
+    ),
+    "philolm": Recipe(
+        script="philolm_work/convert_philolm.py",
+        code_blobs={"modeling_philolm.py": "d00386526a40f2c72228ea03971b16bcfccc74e7",
+                    "configuration_philolm.py": "904e321ff7601f7a3c4a6bb4b441ba57696ad1d0",
+                    "model.py": "7e9eafc59d7ea065d83eabcf0ea19952b456e4ea",
+                    "decode.py": "cdaf982e0c925507f7dd6580d964d2a21dd91e6e"},
+        measured="gustavecortal/PhiloLM@0fa265bce2b06f898ff86df36c28c0205d448345: philolm_work/philolm_parity.py "
+                 "(REPRODUCE.md)",
+        leaves_out="the attention reset at a document start (token 0) inside one sequence, and the presence "
+                   "penalty of generation_config.json (LlmMetadata has no field for it)",
+        template_sha256=None,  # a base checkpoint without a chat template: convert.py's continuation gate
+        pipeline_tag="text-generation",
+        reference={"gustavecortal/PhiloLM@0fa265bce2b06f898ff86df36c28c0205d448345":
+                   "philolm_work/reference_continuation.json"},
+        requires={"auto_map": {"AutoConfig": "configuration_philolm.PhiloLMConfig",
+                               "AutoModelForCausalLM": "modeling_philolm.PhiloLMForCausalLM"},
+                  "architectures": ["PhiloLMForCausalLM"], "vocab_size": 32768, "eos_id": 0,
+                  "model": {"blocks": 16, "width": 576, "query_heads": 9, "kv_heads": 9, "global_kv_heads": 3,
+                            "head_dim": 64, "ffn_intermediate": 1512, "rmsnorm_epsilon": 1e-06, "rope_base": 10000,
+                            "rope_dimensions": 32, "context_tokens": 4096, "tie_embeddings": True,
+                            "linear_bias": False, "initialization_std": 0.02,
+                            "residual_projection_initialization_scale": "1/sqrt(2*blocks)", "qk_norm": True,
+                            "attention_gate": True, "local_window": 256, "global_every": 4, "ngram": True,
+                            "ngram_orders": [2], "ngram_rows": 245760, "ngram_dim": 128, "ngram_heads": None,
+                            "ngram_layers": None, "key_offset": True, "document_mask": True}},
     ),
     "klm": Recipe(
         script="klm_work/convert_klm.py",

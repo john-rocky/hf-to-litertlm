@@ -2236,6 +2236,12 @@ def main():
                    f"the {cfg['model_type']} recipe was checked with {' and '.join(remote.recipes)} weights only",
                    f"rerun with --recipe {remote.recipes[0]}")
         measured_ref = remote.reference.get(f"{args.model}@{sha}")
+        if remote.template_sha256 is None and not measured_ref:
+            # the continuation check cannot load the repo's code: it compares with continuations measured from it
+            refuse(report, "remote_recipe_reference",
+                   f"the {cfg['model_type']} recipe has measured float32 continuations only for "
+                   f"{', '.join(sorted(remote.reference))}",
+                   "not converted: measure the author's continuations for this revision first")
         if measured_ref and not args.reference:
             args.reference = str(REPO_ROOT / measured_ref)
             report["decisions"]["reference"] = measured_ref
@@ -2303,6 +2309,9 @@ def main():
         raw = AutoTokenizer.from_pretrained(export_src, revision=sha, trust_remote_code=False).chat_template
         if raw is None or (isinstance(raw, str) and not raw.strip()):
             report["decisions"]["template"] = {"form": "none", "absent": True}
+    elif remote and remote.template_sha256 is None:
+        # vet() matched the repo's absent template: the recipe's measured continuations are the bar
+        report["decisions"]["template"] = {"form": "none", "absent": True}
 
     continuation_source = None
     if uses_continuation_gate(report["decisions"]):
@@ -2788,6 +2797,9 @@ def finish_conversion(args, report, out_dir, bundle, lock, lock_path, *, recipe=
         own_gate = out_dir / f".gate.{uuid.uuid4().hex[:12]}.json"
         cmd = [sys.executable, str(REPO_ROOT / "scripts" / "verify_continuation.py"), str(bundle),
                str(continuation_source), "--revision", report["revision"], "--json", str(own_gate)]
+        if report["decisions"].get("remote_recipe") and args.reference:
+            # remote code is not loaded here: the recipe's continuations measured from the author's code
+            cmd += ["--reference", str(Path(args.reference).resolve())]
         print("exit gate: raw-text continuations against the float32 source (CPU, greedy)", flush=True)
         proc = subprocess.run(cmd)
         gate = json.loads(own_gate.read_text()) if own_gate.is_file() else {}

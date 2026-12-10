@@ -6640,3 +6640,17 @@ The remote-code route checks the author's modeling and configuration blobs (`b17
 The int8 file answered 8/8 correctly on the Linux CPU exit gate, with zero degenerate replies. It is 4,199,815,744 bytes (SHA-256 `2498635d7ff3f992dc7e9ef46ed0a5649be06f3fb5a9085299eb65c70a6f77cf` for this one build; the header's uuid and creation time change at every build). The unpacked tokenizer section and the pinned Hub `tokenizer.json` both hash to `1d858a0fc007f22af6ae18bfa1ae52d30e398aa9cd1ea06e7777176869346a3f`.
 
 The command exited 0 with `converted_pass`. The separate echo check returned exactly `pineapple` and the arithmetic probe returned `42`. The bundle declares the author’s thinking delimiters as a reasoning channel. Nine packed CPU renders and their token IDs matched transformers, including multi-turn histories and both thinking settings.
+
+## PhiloLM (2026-12-10)
+
+PhiloLM is a 112M-parameter base model with its architecture in repo code. Twelve of its 16 blocks attend to the last 256 positions, and every fourth block attends to every earlier position of the current document with 3 key-value heads. A hashed bigram embedding feeds every block, and the global blocks shift part of each key from the previous token. The family writer carries the previous token and that key slice as state. The export uses a 4,096-token cache and 128-token prefill. [Recipe and measurement commands](philolm_work/README.md)
+
+```bash
+uv sync --frozen
+uv run --frozen python scripts/convert.py gustavecortal/PhiloLM \
+  --revision 0fa265bce2b06f898ff86df36c28c0205d448345 --recipe int8 --source-check --out out/philolm
+```
+
+The remote-code route checks the author's four Python blobs (`d0038652`, `904e321f`, `7e9eafc5` and `cdaf982e`) and that the repo has no chat template. With no template, the exit gate compares eight raw-text continuations with the author's float32 model. That model needs the repo's Python, which the gate does not load, so it reads the author's greedy continuations measured for this revision. [Float32 continuations](philolm_work/reference_continuation.json)
+
+On Linux CPU in float32, the writer's greedy ids equal the author's on the eight openings and on two long texts of 421 and 859 tokens. The prompt argmax was the same at every position, with maximum absolute logit difference 0.0000706. The command exited 0 with `converted_pass`, and the int8 file scored 8/8 on the continuation check. It is 123,003,120 bytes (SHA-256 `b95edf2d4b6cc8bdb15075f6b56b93c77590270ec2f0988a163542cbba2ffe6b` for this one build).
