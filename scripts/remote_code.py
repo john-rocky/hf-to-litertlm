@@ -40,6 +40,24 @@ class Recipe:
 
 
 RECIPES = {
+    "nanbeige": Recipe(
+        script="nanbeige_work/convert_nanbeige.py",
+        code_blobs={"modeling_nanbeige.py": "b172b000f6edb119a8b748266148a7a042e0b3e3",
+                    "configuration_nanbeige.py": "9441aed20bb07cd29125840a5f246f1a800b70d9"},
+        measured="Nanbeige/Nanbeige4.3-3B@963be8dceaa1c122bf76d50bbc56c5eaff3c0e23: "
+                 "nanbeige_work/nanbeige_parity.py (REPRODUCE.md)",
+        leaves_out="positions beyond the exported 4096-token cache (source limit 524288)",
+        template_sha256="f2b1e2a1be25d277e8c903a2aa4d69ca5fd8a0fcb37d4792088e72426df5b91c",
+        pipeline_tag="text-generation",
+        reference={"Nanbeige/Nanbeige4.3-3B@963be8dceaa1c122bf76d50bbc56c5eaff3c0e23":
+                   "nanbeige_work/reference_8q.json"},
+        requires={"auto_map": {"AutoConfig": "configuration_nanbeige.NanbeigeConfig",
+                               "AutoModel": "modeling_nanbeige.NanbeigeModel",
+                               "AutoModelForCausalLM": "modeling_nanbeige.NanbeigeForCausalLM"},
+                  "architectures": ["NanbeigeForCausalLM"], "loop_loss_weights": [], "num_loops": 2,
+                  "skip_loop_final_norm": False, "hidden_act": "silu", "attention_bias": False,
+                  "pretraining_tp": 1, "rope_scaling": None, "tie_word_embeddings": False},
+    ),
     "klm": Recipe(
         script="klm_work/convert_klm.py",
         code_blobs={"modeling_klm.py": "914453dc777a93b89701deb4c6056da2f2d81fe6",

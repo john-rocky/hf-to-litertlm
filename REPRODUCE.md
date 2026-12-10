@@ -6624,3 +6624,19 @@ The rebuilt file has no vision or audio encoder. In the five global attention la
 On success, the last line ends with the decoder section's SHA-256. If that SHA-256 differs from the one below, the script exits with an error. The file's metadata holds a `creation_timestamp` and a `uuid`, so compare the decoder section, from byte offset 5,603,328 to the end of the file. In the published `gemma-4-26B-A4B-it-text.litertlm`, the decoder section's SHA-256 is `f5b95f5ff2b7def17fe0ac70833a4b942d3f06c85e6a2f6be7c66740a4a953e4`.
 
 On 2026-12-10, a byte-identical copy of the script ran from an empty work directory on an AWS r7i.4xlarge host, and the decoder section's SHA-256 matched the one above.
+
+## Nanbeige4.3-3B (2026-12-10)
+
+The pinned Nanbeige decoder has 22 physical layers and runs them twice per token. Each pass ends in the same RMSNorm. The family writer keeps a distinct key and value cache for each of the 44 logical layers, uses the source head dimension of 128 and reads the RoPE base of 120,000,000 from the configuration. The export uses a 4,096-token cache and 128-token prefill. The source model's configured limit is 524,288 positions. [Recipe and measurement commands](nanbeige_work/README.md)
+
+```bash
+uv sync --frozen
+uv run --frozen python scripts/convert.py Nanbeige/Nanbeige4.3-3B \
+  --revision 963be8dceaa1c122bf76d50bbc56c5eaff3c0e23 --recipe int8 --source-check --out out/nanbeige4.3-3b
+```
+
+The remote-code route checks the author's modeling and configuration blobs (`b172b000` and `9441aed2`) and chat template before calling the static writer. The reference used the author's Python with transformers 4.51.1, CPU float32 and a 3,200-token budget. All eight replies reached EOS in 26–128 tokens and scored correct. The static writer independently returned the same 447 greedy IDs. Prompt argmax agreed at 354/354 positions, with maximum absolute logit difference 0.0000758171. [Float32 reference](nanbeige_work/reference_8q.json)
+
+The int8 file answered 8/8 correctly on the Linux CPU exit gate, with zero degenerate replies. It is 4,199,815,744 bytes (SHA-256 `2498635d7ff3f992dc7e9ef46ed0a5649be06f3fb5a9085299eb65c70a6f77cf` for this one build; the header's uuid and creation time change at every build). The unpacked tokenizer section and the pinned Hub `tokenizer.json` both hash to `1d858a0fc007f22af6ae18bfa1ae52d30e398aa9cd1ea06e7777176869346a3f`.
+
+The command exited 0 with `converted_pass`. The separate echo check returned exactly `pineapple` and the arithmetic probe returned `42`. The bundle declares the author’s thinking delimiters as a reasoning channel. Nine packed CPU renders and their token IDs matched transformers, including multi-turn histories and both thinking settings.
