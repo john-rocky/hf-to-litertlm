@@ -45,6 +45,16 @@ class Recipe:
                                                    # exit gate asks chat questions, not raw-text continuations
 
 
+OLALA_BASE = "OVHaiLLM/Olala-v1.0-mini-7A1B-base@7b631f39cd160dfe396c68a8564fef178e215c86"
+OLALA_BASE_TEMPLATE = "87a2728cb8dc9fe424d624542f6060ec05a1d285ebbec578bb078900e33396b5"
+
+OLALA_SUMMARISE = "OVHaiLLM/Olala-v1.0-summarise@a79a38a895fbbdf853535ad08cb516b174ebb48a"
+OLALA_TRANSLATE = "OVHaiLLM/Olala-v1.0-translate@78c5e866588ecfc0a37cb8837550c11caf458ea1"
+OLALA_TRANSLATION_FILE = "additional_chat_templates/translation.jinja"
+OLALA_TRANSLATION_SHA256 = "77a5dcb6fdc1d124933285b223adaa552c465d87e9d0d8cd28c61824430a1a37"
+OLALA_SPECIALIST_TEMPLATE = "6c51ff5a4b38aac80d1bad398a4b02854d5577ccf46b1417d8f9b7f85b481023"
+OLALA_SPECIALIST_CONFIG = "6f356e43f29c7fb3bb237bb03e707d3e78d1fe21"
+
 KLM_BASE = "MinimaLabs/KLM-1.6@9290c15c1bcff3f72c23ed63d2d1305b6f1c46a6"
 KLM_PLAIN_ROPE_BLOB = "6e6a29ad232bc8fa9b23766a2d918653b14ce98b"
 
@@ -238,25 +248,48 @@ RECIPES = {
 RECIPES["aurora2.5"] = RECIPES["aurora2_5"]
 
 
-def author_template(names, read):
+def olala_recipe(source):
+    rc = RECIPES["olala"]
+    if source == OLALA_BASE:
+        return replace(rc, template_sha256=OLALA_BASE_TEMPLATE,
+                       measured=f"{source}: olala_work/olala_parity.py",
+                       reference={source: "olala_work/reference_base_continuations.json"})
+    if source in (OLALA_SUMMARISE, OLALA_TRANSLATE):
+        omitted = rc.leaves_out
+        if source == OLALA_TRANSLATE:
+            omitted += ", named translation request formatting (the bundle embeds the default chat template)"
+        return replace(rc, template_sha256=OLALA_SPECIALIST_TEMPLATE, leaves_out=omitted,
+                       code_blobs={**rc.code_blobs, "configuration_olala.py": OLALA_SPECIALIST_CONFIG},
+                       measured=f"{source}: olala_work/olala_parity.py")
+    return rc
+
+
+def author_template(names, read, source=None):
     """The chat template transformers 5.14.1 loads: chat_template.jinja when the repo has one, else
     tokenizer_config.json's chat_template. `names` = the repo's file paths; `read(name)` its text. A repo with
     named templates (a *.jinja directly in additional_chat_templates/, which transformers loads, or a dict in
-    tokenizer_config.json) or a listed file that cannot be read is refused: only a single template read in full
-    is compared."""
+    tokenizer_config.json) is refused unless its complete file set has been reviewed for the pinned revision.
+    The translate checkpoint packages its default. Listed templates must be readable."""
     import json
-    if any(n.startswith("additional_chat_templates/") and n.endswith(".jinja") and n.count("/") == 1
-           for n in names):
-        raise Refused("remote_recipe_template",
-                      "the repo carries named chat templates (additional_chat_templates/*.jinja)",
-                      "not converted: only a single chat template was proven for the recipe")
-
     def need(name):
         text = read(name)
         if text is None:
             raise Refused("remote_recipe_template", f"{name} is listed in the repo but could not be read",
                           "retry; the template must be read before the repo is accepted")
         return text
+
+    named = {n for n in names if n.startswith("additional_chat_templates/")
+             and n.endswith(".jinja") and n.count("/") == 1}
+    if source == OLALA_TRANSLATE:
+        import hashlib
+        if (named != {OLALA_TRANSLATION_FILE} or "chat_template.jinja" not in names
+                or hashlib.sha256(need(OLALA_TRANSLATION_FILE).encode()).hexdigest() != OLALA_TRANSLATION_SHA256):
+            raise Refused("remote_recipe_template", "the translate checkpoint's template set has changed",
+                          "use the reviewed default and named translation templates from the pinned revision")
+    elif named:
+        raise Refused("remote_recipe_template",
+                      "the repo carries named chat templates (additional_chat_templates/*.jinja)",
+                      "not converted: only a single chat template was proven for the recipe")
 
     if "chat_template.jinja" in names:
         return need("chat_template.jinja")
@@ -273,7 +306,7 @@ def vet(model_type: str, cfg: dict, code_blobs: dict, pipeline_tag, template, so
     """The recipe for this repo, or Refused. `code_blobs` = repo .py file -> git blob id; `pipeline_tag`
     the Hub's; `template` the author's chat template text (author_template); `source` the resolved repo@revision."""
     import hashlib
-    rc = RECIPES[model_type]
+    rc = olala_recipe(source) if model_type == "olala" else RECIPES[model_type]
     if pipeline_tag != rc.pipeline_tag:
         raise Refused("remote_recipe_modality",
                       f"the Hub pipeline_tag is {pipeline_tag!r}; the {model_type} recipe writes a "

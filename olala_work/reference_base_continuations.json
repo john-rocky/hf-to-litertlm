@@ -1,0 +1,238 @@
+{
+  "source": "OVHaiLLM/Olala-v1.0-mini-7A1B-base@7b631f39cd160dfe396c68a8564fef178e215c86",
+  "kind": "continuation_reference",
+  "dtype": "float32",
+  "device": "cpu",
+  "new_tokens": 12,
+  "stop": [
+    2,
+    151643
+  ],
+  "prompts": [
+    {
+      "prompt": "Photosynthesis is the process by which",
+      "source_prompt_ids": [
+        31772,
+        73667,
+        374,
+        279,
+        1882,
+        553,
+        892
+      ],
+      "source_generated_ids": [
+        10779,
+        5508,
+        3100,
+        4802,
+        1119,
+        11483,
+        4802,
+        11,
+        17387,
+        33223,
+        323,
+        23552
+      ],
+      "source_text": " plants convert light energy into chemical energy, producing glucose and oxygen"
+    },
+    {
+      "prompt": "When the train pulled into the station,",
+      "source_prompt_ids": [
+        4498,
+        279,
+        5426,
+        13238,
+        1119,
+        279,
+        8056,
+        11
+      ],
+      "source_generated_ids": [
+        279,
+        60756,
+        7228,
+        11,
+        330,
+        1654,
+        2299,
+        2087,
+        311,
+        614,
+        311,
+        1281
+      ],
+      "source_text": " the conductor announced, \"We're going to have to make"
+    },
+    {
+      "prompt": "The largest planet in our solar system is",
+      "source_prompt_ids": [
+        785,
+        7772,
+        11580,
+        304,
+        1039,
+        12941,
+        1849,
+        374
+      ],
+      "source_generated_ids": [
+        49689,
+        11,
+        892,
+        374,
+        264,
+        6819,
+        14538,
+        13,
+        1084,
+        702,
+        264,
+        3072
+      ],
+      "source_text": " Jupiter, which is a gas giant. It has a mass"
+    },
+    {
+      "prompt": "A simple recipe for tomato soup begins with",
+      "source_prompt_ids": [
+        32,
+        4285,
+        11116,
+        369,
+        41020,
+        19174,
+        12033,
+        448
+      ],
+      "source_generated_ids": [
+        49837,
+        40513,
+        11,
+        892,
+        525,
+        1221,
+        54545,
+        1119,
+        264,
+        10876,
+        10526,
+        68
+      ],
+      "source_text": " boiling tomatoes, which are then blended into a smooth puree"
+    },
+    {
+      "prompt": "def fibonacci(n):\n    if n <= 1:",
+      "source_prompt_ids": [
+        750,
+        75698,
+        1445,
+        982,
+        262,
+        421,
+        308,
+        2651,
+        220,
+        16,
+        25
+      ],
+      "source_generated_ids": [
+        470,
+        308,
+        198,
+        262,
+        770,
+        25,
+        470,
+        955,
+        579,
+        39345,
+        1445,
+        12
+      ],
+      "source_text": " return n\n    else: return(fibonacci(n-"
+    },
+    {
+      "prompt": "The opposite sides of a rectangle are",
+      "source_prompt_ids": [
+        785,
+        14002,
+        11067,
+        315,
+        264,
+        22756,
+        525
+      ],
+      "source_generated_ids": [
+        6144,
+        304,
+        3084,
+        13,
+        1096,
+        3363,
+        429,
+        421,
+        825,
+        3108,
+        374,
+        220
+      ],
+      "source_text": " equal in length. This means that if one side is "
+    },
+    {
+      "prompt": "To convert a temperature from Celsius to Fahrenheit,",
+      "source_prompt_ids": [
+        1249,
+        5508,
+        264,
+        9315,
+        504,
+        61347,
+        311,
+        68723,
+        11
+      ],
+      "source_generated_ids": [
+        990,
+        279,
+        14806,
+        25,
+        434,
+        284,
+        320,
+        34,
+        24768,
+        220,
+        24,
+        14
+      ],
+      "source_text": " use the formula: F = (C × 9/"
+    },
+    {
+      "prompt": "At the edge of the forest stood",
+      "source_prompt_ids": [
+        1655,
+        279,
+        6821,
+        315,
+        279,
+        13638,
+        14638
+      ],
+      "source_generated_ids": [
+        264,
+        3460,
+        11,
+        13833,
+        37871,
+        4916,
+        11,
+        1181,
+        23091,
+        41849,
+        700,
+        1075
+      ],
+      "source_text": " a large, ancient oak tree, its branches stretching out like"
+    }
+  ]
+}

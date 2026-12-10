@@ -708,9 +708,10 @@ def vet_remote_recipe(report, api, model_id, revision, cfg, pipeline_tag):
     tree = list(api.list_repo_tree(model_id, revision=revision, recursive=True))
     blobs = {f.path: getattr(f, "blob_id", None) for f in tree if f.path.endswith(".py")}
     names = {f.path for f in tree}
+    source = f"{model_id}@{revision}"
     try:
-        template = remote_code.author_template(names, lambda n: hub_text(model_id, n, revision))
-        rc = remote_code.vet(cfg["model_type"], cfg, blobs, pipeline_tag, template, f"{model_id}@{revision}")
+        template = remote_code.author_template(names, lambda n: hub_text(model_id, n, revision), source)
+        rc = remote_code.vet(cfg["model_type"], cfg, blobs, pipeline_tag, template, source)
     except remote_code.Refused as e:
         refuse(report, e.reason, e.detail, e.action)
     report["decisions"]["remote_template_sha256"] = rc.template_sha256
@@ -733,7 +734,7 @@ def convert_via_remote_recipe(report, rc, model_id, revision, out_dir, name, qua
                                                   "*.model", "*.tiktoken"]))
     names = {str(p.relative_to(snap)) for p in snap.rglob("*") if p.is_file()}
     try:
-        template = remote_code.author_template(names, lambda n: (snap / n).read_text())
+        template = remote_code.author_template(names, lambda n: (snap / n).read_text(), f"{model_id}@{revision}")
     except remote_code.Refused as e:
         refuse(report, e.reason, e.detail, e.action)
     got = hashlib.sha256(template.encode()).hexdigest() if isinstance(template, str) else None
@@ -747,8 +748,10 @@ def convert_via_remote_recipe(report, rc, model_id, revision, out_dir, name, qua
     env["PATH"] = os.pathsep.join([str(Path(sys.executable).parent), env.get("PATH", "")])
     print(f"recipe export ({rc.script}): {snap} -> {out_dir}")
     t0 = time.time()
-    proc = subprocess.run([sys.executable, str(REPO_ROOT / rc.script), str(snap), str(out_dir),
-                           "--recipe", quant, "--name", name], env=env, text=True)
+    cmd = [sys.executable, str(REPO_ROOT / rc.script), str(snap), str(out_dir), "--recipe", quant, "--name", name]
+    if rc.script == remote_code.RECIPES["olala"].script:
+        cmd += ["--source-id", f"{model_id}@{revision}"]
+    proc = subprocess.run(cmd, env=env, text=True)
     if proc.returncode:
         report["status"] = "export_failed"
         write_report(report)
@@ -2854,7 +2857,10 @@ def finish_conversion(args, report, out_dir, bundle, lock, lock_path, *, recipe=
     t0 = time.time()
     proc = gate_seconds = None
     continuation = continuation_source is not None and not (args.smoke or args.gate_script)
-    params = (report.get("decisions") or {}).get("params")
+    decisions = report.get("decisions") or {}
+    params = decisions.get("params")
+    # A recipe-selected continuation reference supplies the rows without loading the source model.
+    measured_reference = decisions.get("reference")
     if args.smoke:
         report["stage"] = "engine-load"
         result = check_bundle(bundle, source_echo=source_echo)
@@ -2873,7 +2879,7 @@ def finish_conversion(args, report, out_dir, bundle, lock, lock_path, *, recipe=
         if gate:
             report["gate"].update({k: gate[k] for k in ("match_hf", "n") if k in gate})
         passed = proc.returncode == 0
-    elif continuation and not 0 < (params or 0) <= SOURCE_REFERENCE_MAX_PARAMS:
+    elif continuation and not measured_reference and not 0 < (params or 0) <= SOURCE_REFERENCE_MAX_PARAMS:
         size = f"{params:,} parameters" if params and params > 0 else "parameter count unavailable"
         reason = f"continuation source size limit: {size} (automatic maximum {SOURCE_REFERENCE_MAX_PARAMS:,})"
         passed = False

@@ -10,8 +10,26 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
-from chat_template_dual import prove
-from remote_code import RECIPES, author_template
+from chat_template_dual import cases, prove, reference_render, sha
+from remote_code import OLALA_BASE, OLALA_TRANSLATE, author_template, olala_recipe
+
+
+def prove_translate_template(author, tokenizer):
+    # Translation training closes the analysis channel in the prompt. Keep explicit effort overrides.
+    configured = "{%- set reasoning_effort = reasoning_effort | default('disabled') -%}" + author
+    proof, template = prove(configured, tokenizer=tokenizer)
+    proof["configured_sha256"] = proof["original_sha256"]
+    proof["original_sha256"] = sha(author)
+    proof["default_arguments"] = {"reasoning_effort": "disabled"}
+    # Bind the byte comparisons to the unmodified author template rendered with the documented option.
+    for name, turns, extra in cases(author):
+        options = {**extra, **proof["default_arguments"]}
+        reference = reference_render(author, turns, "string", options, tokenizer=tokenizer)
+        if not reference["ok"] or proof["cases"][name]["reference"].get("sha256") != sha(reference["text"]):
+            proof["pass"] = False
+            proof["reason"] = f"{name}: prompt differs from the source tokenizer with reasoning disabled"
+            break
+    return proof, template
 
 
 def graph(model, prefill, cache, output):
@@ -38,7 +56,7 @@ def export_int8_experts(snapshot, prefill, cache, output):
     return model.state_shapes(cache)
 
 
-def pack(snapshot, graph_path, shapes, cache, template, tmp, output):
+def pack(snapshot, graph_path, shapes, cache, template, tmp, output, *, olala_chat, tokenizer_eos, turn_end_ids=()):
     from litert_lm_builder import LitertLmFileBuilder, TfLiteModelType
     from litert_lm_builder.runtime.proto import executor_metadata_pb2 as em, llm_metadata_pb2
 
@@ -47,15 +65,22 @@ def pack(snapshot, graph_path, shapes, cache, template, tmp, output):
     md.llm_model_type.generic_model.SetInParent()
     md.pad_token.token_ids.ids.append(gen["pad_token_id"])
     eos = gen["eos_token_id"]
-    for token in eos if isinstance(eos, list) else [eos]:
+    stop_ids = list(eos) if isinstance(eos, list) else [eos]
+    if tokenizer_eos is not None and tokenizer_eos not in stop_ids:
+        stop_ids.append(tokenizer_eos)
+    for token in stop_ids:
         md.stop_tokens.add().token_ids.ids.append(token)
-    md.channels.add(channel_name="thought", start="<|channel_start|>analysis<|content|>",
-                    end="<|channel_end|>", is_reasoning_channel=True)
-    md.channels.add(channel_name="final_header", start="<|channel_start|>final", end="<|content|>")
-    # The final channel ends just before EOS. Consume its trailing delimiter
-    # after the visible answer, as the thought channel consumes its own.
-    md.channels.add(channel_name="turn_end", start="<|channel_end|>", end="<|im_end|>")
-    md.supports_thinking = True
+    if olala_chat:
+        md.channels.add(channel_name="thought", start="<|channel_start|>analysis<|content|>",
+                        end="<|channel_end|>", is_reasoning_channel=True)
+        md.channels.add(channel_name="final_header", start="<|channel_start|>final", end="<|content|>")
+        if turn_end_ids:
+            # A disabled-reasoning prompt ends with channel_end. Opening a hidden channel
+            # there would capture the entire final answer. Stop on the complete turn ending.
+            md.stop_tokens.add().token_ids.ids.extend(turn_end_ids)
+        else:
+            md.channels.add(channel_name="turn_end", start="<|channel_end|>", end="<|im_end|>")
+        md.supports_thinking = True
     ex = em.ExecutorMetadata()
     for name in shapes:
         kind = name.rsplit("_", 1)[0]
@@ -87,8 +112,9 @@ def main():
     p.add_argument("--recipe", choices=["int8"], default="int8")
     p.add_argument("--cache", type=int, default=2048)
     p.add_argument("--prefill", type=int, default=4)
+    p.add_argument("--source-id", help="repo@revision for a revision-specific recipe")
     a = p.parse_args()
-    rc = RECIPES["olala"]
+    rc = olala_recipe(a.source_id)
     cfg = json.loads((a.snapshot / "config.json").read_text())
     for key, want in rc.requires.items():
         if cfg.get(key) != want:
@@ -96,10 +122,17 @@ def main():
     if not 1 <= a.prefill <= a.cache <= min(cfg["max_position_embeddings"], cfg["slw_wsize"]):
         p.error("prefill and cache must fit the source attention window")
     names = {p.relative_to(a.snapshot).as_posix() for p in a.snapshot.rglob("*") if p.is_file()}
-    author = author_template(names, lambda name: (a.snapshot / name).read_text())
-    if not author or hashlib.sha256(author.encode()).hexdigest() != rc.template_sha256:
+    author = author_template(names, lambda name: (a.snapshot / name).read_text(), a.source_id)
+    digest = hashlib.sha256(author.encode()).hexdigest() if author else None
+    if digest != rc.template_sha256:
         p.error("unsupported source chat template")
-    proof, template = prove(author, tokenizer=AutoTokenizer.from_pretrained(a.snapshot, trust_remote_code=False))
+    tokenizer = AutoTokenizer.from_pretrained(a.snapshot, trust_remote_code=False)
+    turn_end_ids = ()
+    if a.source_id == OLALA_TRANSLATE:
+        proof, template = prove_translate_template(author, tokenizer)
+        turn_end_ids = tokenizer.encode("<|channel_end|><|im_end|>", add_special_tokens=False)
+    else:
+        proof, template = prove(author, tokenizer=tokenizer)
     if not proof["pass"]:
         p.error(f"template render differs from the source: {proof}")
     a.out.mkdir(parents=True, exist_ok=True)
@@ -115,7 +148,8 @@ def main():
         qt.quantize(serialize_to_path=str(tmp / "int8.tflite"))
         del qt
         (tmp / "model.tflite").unlink()
-        pack(a.snapshot, tmp / "int8.tflite", shapes, a.cache, template, tmp, tmp / bundle.name)
+        pack(a.snapshot, tmp / "int8.tflite", shapes, a.cache, template, tmp, tmp / bundle.name,
+             olala_chat=a.source_id != OLALA_BASE, tokenizer_eos=tokenizer.eos_token_id, turn_end_ids=turn_end_ids)
         (tmp / "int8.tflite").unlink()
         (tmp / bundle.name).replace(bundle)
     build = dict(prefill=[a.prefill], cache=a.cache, quantization="int8 per-row experts + dynamic_wi8_afp32",

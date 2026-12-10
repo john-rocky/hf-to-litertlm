@@ -53,6 +53,28 @@ class ContinuationGate(unittest.TestCase):
                 self.assertEqual(lock["check"], report["check"])
                 self.assertEqual(gate_json.exists(), writes_result)
 
+    def test_large_remote_checkpoint_uses_its_measured_reference(self):
+        with TemporaryDirectory() as temp:
+            out = Path(temp)
+            reference = "olala_work/reference_base_continuations.json"
+            args = SimpleNamespace(no_gate=False, smoke=False, gate_script=None, min_correct=6,
+                                   reference=str(convert.REPO_ROOT / reference))
+            report = dict(output_dir=temp, revision="pinned", bundle_bytes=0,
+                          decisions=dict(params=6_773_124_144, remote_recipe={"model_type": "olala"},
+                                         reference=reference))
+
+            def run(cmd):
+                self.assertEqual(Path(cmd[1]).name, "verify_continuation.py")
+                self.assertEqual(cmd[-2:], ["--reference", str(convert.REPO_ROOT / reference)])
+                Path(cmd[cmd.index("--json") + 1]).write_text('{"passed": true}')
+                return subprocess.CompletedProcess(cmd, 0)
+
+            with patch.object(subprocess, "run", side_effect=run) as verifier, self.assertRaises(SystemExit) as stopped:
+                convert.finish_conversion(args, report, out, out / "model.litertlm", None, None,
+                                          continuation_source=out / "snapshot")
+            verifier.assert_called_once()
+            self.assertEqual(stopped.exception.code, 0)
+
     def test_source_size_limit_stops_before_launching_the_verifier(self):
         args = SimpleNamespace(no_gate=False, smoke=False, gate_script=None, min_correct=6)
         for params, why in ((4_000_000_001, "4,000,000,001 parameters"), (None, "parameter count unavailable")):

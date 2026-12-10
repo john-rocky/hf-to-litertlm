@@ -1,0 +1,28 @@
+{#- Olala-MT translation template (olala-mt/chat_templates/make_translation_template.py).
+    The client sends the text to translate as the last user message and the fields as chat-template kwargs:
+    source_language, target_language (required), domain (default "General"), terminology_mapping
+    (default [], a list of {source_term, target_term}), source_text (default: the last user message).
+    Renders the trained prompt: the translation system message, then the JSON request, reasoning disabled. -#}
+{%- if source_language is not defined or not source_language or target_language is not defined or not target_language -%}
+    {{- raise_exception("translation template: source_language and target_language are required (chat_template_kwargs)") -}}
+{%- endif -%}
+{%- if source_text is not defined or source_text is none -%}
+    {%- set _users = messages | selectattr("role", "equalto", "user") | list -%}
+    {%- if not _users -%}
+        {{- raise_exception("translation template: no user message and no source_text kwarg") -}}
+    {%- endif -%}
+    {%- set source_text = _users[-1].content -%}
+{%- endif -%}
+{#- namespace(): a plain `set` inside a for loop does not change the variable outside it -#}
+{%- set _ns = namespace(terms=[]) -%}
+{%- if terminology_mapping is defined and terminology_mapping -%}
+    {%- for _t in terminology_mapping -%}
+        {%- set _ns.terms = _ns.terms + [{"source_term": _t.source_term, "target_term": _t.target_term}] -%}
+    {%- endfor -%}
+{%- endif -%}
+{%- set _request = {"source_language": source_language, "target_language": target_language,
+                    "source_text": source_text, "terminology_mapping": _ns.terms,
+                    "domain": domain if domain is defined and domain else "General"} -%}
+{%- set messages = [{"role": "system", "content": "You are a professional translation assistant. Your task is to translate text carefully, pay attention to the following:\n1. Preserve the casing of words.\n2. Maintain the inline tags as-is in the translated text.\n3. Follow the terminology mappings provided by the user.\n4. The domain of the text.\nReturn only the translation, without any additional explanation."},
+                    {"role": "user", "content": _request | tojson(indent=2)}] -%}
+{%- set reasoning_effort = "disabled" -%}

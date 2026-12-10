@@ -19,15 +19,16 @@ from remote_code import RECIPES, author_template, vet
 PROMPTS = ("The capital of France is", "How much is 17 plus 25?", "Bonjour, je m'appelle")
 
 
-def source(snapshot, output):
+def source(snapshot, output, source_id=None, continuations=None):
     from transformers import AutoModelForCausalLM, AutoTokenizer
     blobs = {}
     for name in RECIPES["olala"].code_blobs:
         data = (snapshot / name).read_bytes()
         blobs[name] = hashlib.sha1(f"blob {len(data)}\0".encode() + data).hexdigest()
     names = {p.relative_to(snapshot).as_posix() for p in snapshot.rglob("*") if p.is_file()}
-    template = author_template(names, lambda name: (snapshot / name).read_text())
-    vet("olala", json.loads((snapshot / "config.json").read_text()), blobs, "text-generation", template)
+    template = author_template(names, lambda name: (snapshot / name).read_text(), source_id)
+    cfg = json.loads((snapshot / "config.json").read_text())
+    vet("olala", cfg, blobs, "text-generation", template, source_id)
     os.environ.update(OLALA_TORCH_MAMBA3="1", OLALA_TORCH_MOE="1", OLALA_ATTN_IMPL="eager")
     tokenizer = AutoTokenizer.from_pretrained(snapshot, trust_remote_code=False)
     model = AutoModelForCausalLM.from_pretrained(snapshot, dtype=torch.float32, trust_remote_code=True).eval()
@@ -38,6 +39,25 @@ def source(snapshot, output):
         rows.append((ids, y.contiguous()))
         print(f"{prompt!r} {len(ids)} positions, final argmax {int(y[-1].argmax())}", flush=True)
     torch.save(rows, output)
+    if continuations:
+        from source_reference import stop_ids
+        from verify_continuation import NEW_TOKENS, OPENINGS
+
+        gen = json.loads((snapshot / "generation_config.json").read_text())
+        stop = stop_ids(gen, cfg, tokenizer.eos_token_id)
+        prompts = []
+        for prompt in OPENINGS:
+            ids = tokenizer.encode(prompt, add_special_tokens=False)
+            result = model.generate(torch.tensor([ids]), do_sample=False, use_cache=True,
+                                    eos_token_id=stop, pad_token_id=gen["pad_token_id"],
+                                    max_new_tokens=NEW_TOKENS)
+            new = result[0, len(ids):].tolist()
+            text = tokenizer.decode([token for token in new if token not in stop])
+            prompts.append(dict(prompt=prompt, source_prompt_ids=ids, source_generated_ids=new, source_text=text))
+            print(f"{prompt!r} -> {text!r}", flush=True)
+        reference = dict(source=source_id, kind="continuation_reference", dtype="float32", device="cpu",
+                         new_tokens=NEW_TOKENS, stop=stop, prompts=prompts)
+        continuations.write_text(json.dumps(reference, indent=2, ensure_ascii=False) + "\n")
 
 
 def writer(snapshot, rows):
@@ -86,9 +106,11 @@ def main():
     p.add_argument("mode", choices=["source", "writer", "float-graph", "tflite"])
     p.add_argument("model", type=Path, help="local snapshot or decode .tflite")
     p.add_argument("reference", type=Path, help="logits file written by source, or the output TFLite file for float-graph")
+    p.add_argument("--source-id", help="repo@revision for a revision-specific recipe")
+    p.add_argument("--continuations", type=Path, help="also measure raw-text reference rows in source mode")
     a = p.parse_args()
     if a.mode == "source":
-        source(a.model, a.reference)
+        source(a.model, a.reference, a.source_id, a.continuations)
         return
     if a.mode == "float-graph":
         from convert_olala import graph
