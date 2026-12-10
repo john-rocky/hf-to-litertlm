@@ -12,7 +12,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(ROOT / "nanbeige_work"))
 from convert_nanbeige import export_graph, verify_tokenizer
 from chat_template_dual import prove
-from remote_code import RECIPES, author_template
+from remote_code import author_template, quark_recipe
 from quark_model import load
 
 
@@ -79,8 +79,8 @@ def main():
     p.add_argument("--prefill", type=int, default=16)
     p.add_argument("--cache", type=int, default=1024)
     a = p.parse_args()
-    entry = RECIPES["quark"]
     cfg = json.loads((a.snapshot / "config.json").read_text())
+    entry = quark_recipe(cfg)
     for k, want in entry.requires.items():
         if cfg.get(k) != want:
             p.error(f"unsupported config value for {k}: {cfg.get(k)!r}")

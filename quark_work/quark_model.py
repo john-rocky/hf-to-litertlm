@@ -15,8 +15,8 @@ def rotary_table(cfg, local, cache):
     theta = cfg["rope_theta_local" if local else "rope_theta_global"]
     inv = 1 / theta ** (torch.arange(0, dim, 2, dtype=torch.float64) / dim)
     amplitude = 1.0
-    if not local:
-        yarn = cfg["rope_parameters"]
+    yarn = cfg.get("rope_parameters")
+    if not local and yarn is not None:
         rotations = yarn["original_max_position_embeddings"] * inv / (2 * math.pi)
         gamma = ((rotations - yarn["beta_slow"]) / (yarn["beta_fast"] - yarn["beta_slow"])).clamp(0, 1)
         inv = (1 - gamma) * (inv / yarn["factor"]) + gamma * inv

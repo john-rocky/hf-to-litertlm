@@ -2441,15 +2441,17 @@ def main():
                        f"the {cfg['model_type']} recipe has measured float32 continuations only for "
                        f"{', '.join(sorted(remote.reference))}",
                        "not converted: measure the author's continuations for this revision first")
-        if measured_ref and not args.reference:
-            # A base checkpoint can have a chat template. Its measured continuations
-            # apply to the default gate, while --no-base asks the chat questions.
+        if measured_ref:
             path = REPO_ROOT / measured_ref
             raw_rows = json.loads(path.read_text()).get("kind") == "continuation_reference"
-            if raw_rows == uses_continuation_gate(report["decisions"]):
+            # Pretrained releases such as Quark Raw need the raw-text check even
+            # when the family supplies a template and the name lacks "-Base".
+            if raw_rows and args.base is None and not uses_continuation_gate(report["decisions"]):
+                report["decisions"]["base_model"] = {"detected": True, "by": "measured continuations"}
+            if not args.reference and raw_rows == uses_continuation_gate(report["decisions"]):
                 args.reference = str(path)
                 report["decisions"]["reference"] = measured_ref
-                print(f"NOTE: exit gate uses the author's measured float32 run ({measured_ref})")
+                print(f"NOTE: the check uses the author's measured float32 run ({measured_ref})")
     # The lock covers the generic stock path from a plain repo; an adapter merge,
     # a rope-normalized source and a family recipe carry none yet.
     lockable = not (is_adapter or normalized_dir or recipe or remote or report["decisions"].get(

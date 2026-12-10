@@ -1,0 +1,366 @@
+{
+ "model": "empero-ai/Quark-150M-128K-Zero",
+ "revision": "eafc2089d4634b3d7adc37e5b5e7dd7f7c745aeb",
+ "dtype": "float32",
+ "device": "cpu",
+ "source": "Author QuarkForCausalLM, eager greedy decoding checked with cache-free forwards",
+ "max_num_tokens": 3200,
+ "prompts": [
+  {
+   "label": "17+25=42",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is 17 + 25? Answer briefly."
+    }
+   ],
+   "prompt_ids": [
+    0,
+    4,
+    208,
+    2161,
+    314,
+    1752,
+    382,
+    1613,
+    40,
+    4983,
+    19396,
+    23,
+    208,
+    5,
+    208,
+    8,
+    208
+   ],
+   "reply_ids": [
+    1352,
+    382,
+    1613,
+    326,
+    5377,
+    23,
+    208,
+    9
+   ],
+   "decoded_text": "17 + 25 = 42.\n"
+  },
+  {
+   "label": "capital=Tokyo",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is the capital of Japan? Answer briefly."
+    }
+   ],
+   "prompt_ids": [
+    0,
+    4,
+    208,
+    2161,
+    314,
+    275,
+    4551,
+    302,
+    6366,
+    40,
+    4983,
+    19396,
+    23,
+    208,
+    5,
+    208,
+    8,
+    208
+   ],
+   "reply_ids": [
+    522,
+    1113,
+    314,
+    31915,
+    23,
+    208,
+    9
+   ],
+   "decoded_text": "The answer is Tokyo.\n"
+  },
+  {
+   "label": "opp(hot)=cold",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is the opposite of \"hot\"? Answer briefly."
+    }
+   ],
+   "prompt_ids": [
+    0,
+    4,
+    208,
+    2161,
+    314,
+    275,
+    4279,
+    302,
+    477,
+    9769,
+    21005,
+    4983,
+    19396,
+    23,
+    208,
+    5,
+    208,
+    8,
+    208
+   ],
+   "reply_ids": [
+    522,
+    1113,
+    314,
+    5476,
+    23,
+    208,
+    9
+   ],
+   "decoded_text": "The answer is cold.\n"
+  },
+  {
+   "label": "days/week=7",
+   "messages": [
+    {
+     "role": "user",
+     "content": "How many days are in a week? Answer briefly."
+    }
+   ],
+   "prompt_ids": [
+    0,
+    4,
+    208,
+    2435,
+    1048,
+    2403,
+    380,
+    297,
+    267,
+    3529,
+    40,
+    4983,
+    19396,
+    23,
+    208,
+    5,
+    208,
+    8,
+    208
+   ],
+   "reply_ids": [
+    3039,
+    380,
+    7246,
+    2403,
+    297,
+    267,
+    3529,
+    23,
+    208,
+    9
+   ],
+   "decoded_text": "There are seven days in a week.\n"
+  },
+  {
+   "label": "thanks(fr)=merci",
+   "messages": [
+    {
+     "role": "user",
+     "content": "How do you say \"thank you\" in French? Answer briefly."
+    }
+   ],
+   "prompt_ids": [
+    0,
+    4,
+    208,
+    2435,
+    515,
+    396,
+    1943,
+    477,
+    425,
+    1667,
+    396,
+    11,
+    297,
+    7421,
+    40,
+    4983,
+    19396,
+    23,
+    208,
+    5,
+    208,
+    8,
+    208
+   ],
+   "reply_ids": [
+    11,
+    1038,
+    1667,
+    396,
+    11,
+    314,
+    2772,
+    391,
+    477,
+    279,
+    1759,
+    208,
+    9
+   ],
+   "decoded_text": "\"Thank you\" is done with \"es.\"\n"
+  },
+  {
+   "label": "8*7=56",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is 8 times 7? Answer briefly."
+    }
+   ],
+   "prompt_ids": [
+    0,
+    4,
+    208,
+    2161,
+    314,
+    710,
+    1675,
+    702,
+    40,
+    4983,
+    19396,
+    23,
+    208,
+    5,
+    208,
+    8,
+    208
+   ],
+   "reply_ids": [
+    33,
+    518,
+    702,
+    326,
+    6754,
+    23,
+    208,
+    9
+   ],
+   "decoded_text": "8 x 7 = 56.\n"
+  },
+  {
+   "label": "0.9>0.11",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Which is larger: 0.9 or 0.11? Answer briefly."
+    }
+   ],
+   "prompt_ids": [
+    0,
+    4,
+    208,
+    6061,
+    314,
+    3035,
+    35,
+    408,
+    23,
+    34,
+    390,
+    408,
+    23,
+    932,
+    40,
+    4983,
+    19396,
+    23,
+    208,
+    5,
+    208,
+    8,
+    208
+   ],
+   "reply_ids": [
+    25,
+    23,
+    34,
+    314,
+    3165,
+    741,
+    408,
+    23,
+    932,
+    23,
+    208,
+    9
+   ],
+   "decoded_text": "0.9 is smaller than 0.11.\n"
+  },
+  {
+   "label": "rhyme=blue",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Complete the rhyme: \"Roses are red, violets are ___\" Answer briefly."
+    }
+   ],
+   "prompt_ids": [
+    0,
+    4,
+    208,
+    24082,
+    275,
+    6249,
+    22209,
+    35,
+    477,
+    59,
+    8214,
+    380,
+    2344,
+    21,
+    345,
+    753,
+    9921,
+    380,
+    4154,
+    31069,
+    4983,
+    19396,
+    23,
+    208,
+    5,
+    208,
+    8,
+    208
+   ],
+   "reply_ids": [
+    59,
+    8214,
+    380,
+    2344,
+    23,
+    208,
+    63,
+    753,
+    9921,
+    380,
+    345,
+    15718,
+    23,
+    208,
+    9
+   ],
+   "decoded_text": "Roses are red.\nViolets are violet.\n"
+  }
+ ]
+}

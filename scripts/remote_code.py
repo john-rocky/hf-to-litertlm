@@ -92,9 +92,17 @@ RECIPES = {
         leaves_out="positions beyond the exported 1024-token cache and native parsing of tool calls",
         template_sha256="68133a236843875dba48156dad9ff9835ed93d3eb8bc1f68a5eb66a648e38f5a",
         pipeline_tag="text-generation",
-        # Base shares the chat template, but its name selects the continuation gate.
+        # The pretrained checkpoints share the chat template and use raw continuations.
         reference={"empero-ai/Quark-150M-1M-Base@b6326f39ef238a82dcb43455cb30097f0b70de3d":
-                   "quark_work/reference_continuations_base.json"},
+                   "quark_work/reference_continuations_base.json",
+                   "empero-ai/Quark-150M-128K-Zero@eafc2089d4634b3d7adc37e5b5e7dd7f7c745aeb":
+                   "quark_work/reference_8q_128k_zero.json",
+                   "empero-ai/Quark-150M-128K-Base@37a275318ffd2deb30e1969a6b30286da591ff0b":
+                   "quark_work/reference_continuations_128k_base.json",
+                   "empero-ai/Quark-150M-32K-Base@3e65e88a27e2aa5203b4fc0e602e7cb17a151a61":
+                   "quark_work/reference_continuations_32k_base.json",
+                   "empero-ai/Quark-150M-32K-Raw@6e321f1e73a4f5dec08fba3a0fd54ff87a4e96de":
+                   "quark_work/reference_continuations_32k_raw.json"},
         requires={"auto_map": {"AutoConfig": "configuration_quark.QuarkConfig",
                                "AutoModelForCausalLM": "modeling_quark.QuarkForCausalLM"},
                   "architectures": ["QuarkForCausalLM"], "tie_word_embeddings": True,
@@ -287,6 +295,21 @@ def aurora2_recipe(source):
     return rc
 
 
+def quark_recipe(cfg):
+    """Select the reviewed rotary configuration, including QuarkConfig's defaults."""
+    rc = RECIPES["quark"]
+    plain_theta = {4096: 500000, 32768: 500000, 131072: 4000000}
+    context = cfg.get("max_position_embeddings")
+    if "rope_parameters" in cfg or not isinstance(context, int) or context not in plain_theta:
+        return rc
+    requires = dict(rc.requires, rope_parameters=None, rope_theta_global=plain_theta[context])
+    # A missing factor defaults to 1.0. An explicit value must still match.
+    for key in ("partial_rotary_factor", "partial_rotary_factor_local"):
+        if key not in cfg:
+            del requires[key]
+    return replace(rc, requires=requires)
+
+
 def olala_recipe(source):
     rc = RECIPES["olala"]
     if source == OLALA_BASE:
@@ -349,6 +372,8 @@ def vet(model_type: str, cfg: dict, code_blobs: dict, pipeline_tag, template, so
         rc = aurora2_recipe(source)
     elif model_type == "olala":
         rc = olala_recipe(source)
+    elif model_type == "quark":
+        rc = quark_recipe(cfg)
     else:
         rc = RECIPES[model_type]
     if pipeline_tag != rc.pipeline_tag:

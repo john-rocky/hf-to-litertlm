@@ -1,0 +1,250 @@
+{
+ "model": "empero-ai/Quark-150M-32K-Raw",
+ "revision": "6e321f1e73a4f5dec08fba3a0fd54ff87a4e96de",
+ "dtype": "float32",
+ "device": "cpu",
+ "source": "Author QuarkForCausalLM, eager greedy decoding checked with cache-free forwards",
+ "kind": "continuation_reference",
+ "new_tokens": 12,
+ "stop": [
+  0,
+  9
+ ],
+ "prompts": [
+  {
+   "prompt": "Photosynthesis is the process by which",
+   "source_prompt_ids": [
+    0,
+    4923,
+    23116,
+    21629,
+    314,
+    275,
+    1074,
+    438,
+    535
+   ],
+   "source_generated_ids": [
+    3823,
+    3247,
+    4187,
+    10827,
+    776,
+    6275,
+    23,
+    24052,
+    743,
+    13860,
+    303,
+    994
+   ],
+   "source_text": " plants convert carbon dioxide into sugar. Plants use sunlight to make"
+  },
+  {
+   "prompt": "When the train pulled into the station,",
+   "source_prompt_ids": [
+    0,
+    3216,
+    275,
+    5135,
+    16064,
+    776,
+    275,
+    7391,
+    21
+   ],
+   "source_generated_ids": [
+    275,
+    5135,
+    556,
+    14988,
+    449,
+    267,
+    2308,
+    302,
+    2211,
+    4645,
+    499,
+    4175
+   ],
+   "source_text": " the train was traveling at a speed of 60 miles per hour"
+  },
+  {
+   "prompt": "The largest planet in our solar system is",
+   "source_prompt_ids": [
+    0,
+    522,
+    4207,
+    5974,
+    297,
+    996,
+    6324,
+    929,
+    314
+   ],
+   "source_generated_ids": [
+    21886,
+    23,
+    803,
+    314,
+    275,
+    4207,
+    5974,
+    297,
+    275,
+    15501,
+    3159,
+    23
+   ],
+   "source_text": " Jupiter. It is the largest planet in the Solar System."
+  },
+  {
+   "prompt": "A simple recipe for tomato soup begins with",
+   "source_prompt_ids": [
+    0,
+    42,
+    2262,
+    16964,
+    352,
+    17051,
+    18691,
+    8232,
+    391
+   ],
+   "source_generated_ids": [
+    267,
+    17051,
+    25089,
+    23,
+    384,
+    17051,
+    25089,
+    314,
+    1654,
+    438,
+    9875,
+    17051
+   ],
+   "source_text": " a tomato sauce. The tomato sauce is made by combining tomato"
+  },
+  {
+   "prompt": "def fibonacci(n):\n    if n <= 1:",
+   "source_prompt_ids": [
+    0,
+    1487,
+    6020,
+    12366,
+    17,
+    87,
+    864,
+    452,
+    508,
+    309,
+    3360,
+    330,
+    35
+   ],
+   "source_generated_ids": [
+    479,
+    877,
+    309,
+    452,
+    1609,
+    35,
+    479,
+    877,
+    6020,
+    12366,
+    17,
+    87
+   ],
+   "source_text": "\n        return n\n    else:\n        return fibonacci(n"
+  },
+  {
+   "prompt": "The opposite sides of a rectangle are",
+   "source_prompt_ids": [
+    0,
+    522,
+    4279,
+    1830,
+    302,
+    267,
+    5147,
+    380
+   ],
+   "source_generated_ids": [
+    3911,
+    23,
+    208,
+    208,
+    522,
+    4279,
+    1830,
+    302,
+    267,
+    5147,
+    380,
+    3911
+   ],
+   "source_text": " parallel.\n\nThe opposite sides of a rectangle are parallel"
+  },
+  {
+   "prompt": "To convert a temperature from Celsius to Fahrenheit,",
+   "source_prompt_ids": [
+    0,
+    1723,
+    3247,
+    267,
+    2738,
+    475,
+    17436,
+    303,
+    19099,
+    21
+   ],
+   "source_generated_ids": [
+    396,
+    681,
+    303,
+    743,
+    275,
+    1716,
+    35,
+    208,
+    47,
+    17868,
+    326,
+    331
+   ],
+   "source_text": " you need to use the formula:\nFahrenheit = ("
+  },
+  {
+   "prompt": "At the edge of the forest stood",
+   "source_prompt_ids": [
+    0,
+    3707,
+    275,
+    3877,
+    302,
+    275,
+    5548,
+    23154
+   ],
+   "source_generated_ids": [
+    267,
+    1239,
+    3202,
+    21,
+    267,
+    1239,
+    3202,
+    21,
+    267,
+    1239,
+    3202,
+    21
+   ],
+   "source_text": " a small tree, a small tree, a small tree,"
+  }
+ ]
+}

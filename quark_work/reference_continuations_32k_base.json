@@ -1,0 +1,250 @@
+{
+ "model": "empero-ai/Quark-150M-32K-Base",
+ "revision": "3e65e88a27e2aa5203b4fc0e602e7cb17a151a61",
+ "dtype": "float32",
+ "device": "cpu",
+ "source": "Author QuarkForCausalLM, eager greedy decoding checked with cache-free forwards",
+ "kind": "continuation_reference",
+ "new_tokens": 12,
+ "stop": [
+  0,
+  9
+ ],
+ "prompts": [
+  {
+   "prompt": "Photosynthesis is the process by which",
+   "source_prompt_ids": [
+    0,
+    4923,
+    23116,
+    21629,
+    314,
+    275,
+    1074,
+    438,
+    535
+   ],
+   "source_generated_ids": [
+    3823,
+    3247,
+    13860,
+    776,
+    3914,
+    1829,
+    23,
+    24052,
+    743,
+    267,
+    4488,
+    302
+   ],
+   "source_text": " plants convert sunlight into chemical energy. Plants use a variety of"
+  },
+  {
+   "prompt": "When the train pulled into the station,",
+   "source_prompt_ids": [
+    0,
+    3216,
+    275,
+    5135,
+    16064,
+    776,
+    275,
+    7391,
+    21
+   ],
+   "source_generated_ids": [
+    275,
+    10418,
+    8379,
+    303,
+    275,
+    24618,
+    23,
+    208,
+    11,
+    2621,
+    3036,
+    478
+   ],
+   "source_text": " the driver turned to the passenger.\n\"You're not"
+  },
+  {
+   "prompt": "The largest planet in our solar system is",
+   "source_prompt_ids": [
+    0,
+    522,
+    4207,
+    5974,
+    297,
+    996,
+    6324,
+    929,
+    314
+   ],
+   "source_generated_ids": [
+    21886,
+    21,
+    535,
+    314,
+    778,
+    5636,
+    379,
+    1907,
+    379,
+    3827,
+    23,
+    21886
+   ],
+   "source_text": " Jupiter, which is about twice as large as Earth. Jupiter"
+  },
+  {
+   "prompt": "A simple recipe for tomato soup begins with",
+   "source_prompt_ids": [
+    0,
+    42,
+    2262,
+    16964,
+    352,
+    17051,
+    18691,
+    8232,
+    391
+   ],
+   "source_generated_ids": [
+    267,
+    2262,
+    17310,
+    35,
+    17051,
+    23,
+    384,
+    17051,
+    314,
+    267,
+    25286,
+    17310
+   ],
+   "source_text": " a simple ingredient: tomato. The tomato is a versatile ingredient"
+  },
+  {
+   "prompt": "def fibonacci(n):\n    if n <= 1:",
+   "source_prompt_ids": [
+    0,
+    1487,
+    6020,
+    12366,
+    17,
+    87,
+    864,
+    452,
+    508,
+    309,
+    3360,
+    330,
+    35
+   ],
+   "source_generated_ids": [
+    479,
+    877,
+    330,
+    452,
+    1609,
+    35,
+    479,
+    877,
+    309,
+    382,
+    6020,
+    12366
+   ],
+   "source_text": "\n        return 1\n    else:\n        return n + fibonacci"
+  },
+  {
+   "prompt": "The opposite sides of a rectangle are",
+   "source_prompt_ids": [
+    0,
+    522,
+    4279,
+    1830,
+    302,
+    267,
+    5147,
+    380
+   ],
+   "source_generated_ids": [
+    1412,
+    297,
+    1520,
+    23,
+    384,
+    4279,
+    1830,
+    302,
+    267,
+    5147,
+    380,
+    1412
+   ],
+   "source_text": " equal in length. The opposite sides of a rectangle are equal"
+  },
+  {
+   "prompt": "To convert a temperature from Celsius to Fahrenheit,",
+   "source_prompt_ids": [
+    0,
+    1723,
+    3247,
+    267,
+    2738,
+    475,
+    17436,
+    303,
+    19099,
+    21
+   ],
+   "source_generated_ids": [
+    3191,
+    275,
+    661,
+    438,
+    732,
+    24,
+    30,
+    23,
+    384,
+    17436,
+    303,
+    19099
+   ],
+   "source_text": " multiply the number by 9/5. The Celsius to Fahrenheit"
+  },
+  {
+   "prompt": "At the edge of the forest stood",
+   "source_prompt_ids": [
+    0,
+    3707,
+    275,
+    3877,
+    302,
+    275,
+    5548,
+    23154
+   ],
+   "source_generated_ids": [
+    267,
+    1907,
+    21,
+    25318,
+    7131,
+    3202,
+    23,
+    803,
+    556,
+    267,
+    4931,
+    302
+   ],
+   "source_text": " a large, majestic tree. It was a symbol of"
+  }
+ ]
+}
