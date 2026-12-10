@@ -16,7 +16,11 @@ def pack(snapshot, graph, shapes, cache, gen, template, tmp, output, add_start):
     from litert_lm_builder import LitertLmFileBuilder, TfLiteModelType
     from litert_lm_builder.runtime.proto import executor_metadata_pb2 as em, llm_metadata_pb2
 
-    md = llm_metadata_pb2.LlmMetadata(max_num_tokens=cache, jinja_prompt_template=template)
+    md = llm_metadata_pb2.LlmMetadata(max_num_tokens=cache)
+    # The generic conversation template passes text through when this field is
+    # absent. An explicitly empty Jinja template discards every message.
+    if template:
+        md.jinja_prompt_template = template
     md.llm_model_type.generic_model.SetInParent()
     if add_start:
         md.start_token.token_ids.ids.append(gen["bos_token_id"])
