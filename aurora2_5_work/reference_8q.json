@@ -1,0 +1,366 @@
+{
+  "model": "AuroraAI-Research/Aurora2.5-400M-A20M-SFT",
+  "revision": "7d5200fd4b2af88b117dd16fd77d8b71c09f815f",
+  "dtype": "float32",
+  "source": "Upstream Aurora25ForCausalLM, greedy generation on CPU",
+  "max_context_tokens": 512,
+  "prompts": [
+    {
+      "messages": [
+        {
+          "role": "user",
+          "content": "What is 17 + 25? Answer briefly."
+        }
+      ],
+      "prompt_ids": [
+        0,
+        3744,
+        28,
+        512,
+        304,
+        223,
+        19,
+        25,
+        518,
+        223,
+        20,
+        23,
+        33,
+        383,
+        15713,
+        16,
+        201,
+        3894,
+        28
+      ],
+      "generated_ids": [
+        223,
+        19,
+        25,
+        518,
+        223,
+        20,
+        23,
+        304,
+        223,
+        22,
+        20,
+        16,
+        1
+      ],
+      "decoded_text": " 17 + 25 is 42."
+    },
+    {
+      "messages": [
+        {
+          "role": "user",
+          "content": "What is the capital of Japan? Answer briefly."
+        }
+      ],
+      "prompt_ids": [
+        0,
+        3744,
+        28,
+        512,
+        304,
+        265,
+        4501,
+        285,
+        3835,
+        33,
+        383,
+        15713,
+        16,
+        201,
+        3894,
+        28
+      ],
+      "generated_ids": [
+        357,
+        4501,
+        285,
+        3835,
+        304,
+        834,
+        15436,
+        16,
+        1
+      ],
+      "decoded_text": " The capital of Japan is Tokyo."
+    },
+    {
+      "messages": [
+        {
+          "role": "user",
+          "content": "What is the opposite of \"hot\"? Answer briefly."
+        }
+      ],
+      "prompt_ids": [
+        0,
+        3744,
+        28,
+        512,
+        304,
+        265,
+        5029,
+        285,
+        554,
+        12104,
+        4767,
+        383,
+        15713,
+        16,
+        201,
+        3894,
+        28
+      ],
+      "generated_ids": [
+        357,
+        5029,
+        285,
+        554,
+        12104,
+        4,
+        304,
+        554,
+        69,
+        1032,
+        1342,
+        1
+      ],
+      "decoded_text": " The opposite of \"hot\" is \"cold.\""
+    },
+    {
+      "messages": [
+        {
+          "role": "user",
+          "content": "How many days are in a week? Answer briefly."
+        }
+      ],
+      "prompt_ids": [
+        0,
+        3744,
+        28,
+        694,
+        840,
+        1898,
+        350,
+        287,
+        260,
+        2326,
+        33,
+        383,
+        15713,
+        16,
+        201,
+        3894,
+        28
+      ],
+      "generated_ids": [
+        1311,
+        350,
+        223,
+        25,
+        1898,
+        287,
+        260,
+        2326,
+        16,
+        1
+      ],
+      "decoded_text": " There are 7 days in a week."
+    },
+    {
+      "messages": [
+        {
+          "role": "user",
+          "content": "How do you say \"thank you\" in French? Answer briefly."
+        }
+      ],
+      "prompt_ids": [
+        0,
+        3744,
+        28,
+        694,
+        472,
+        340,
+        1795,
+        554,
+        396,
+        1458,
+        340,
+        4,
+        287,
+        4307,
+        33,
+        383,
+        15713,
+        16,
+        201,
+        3894,
+        28
+      ],
+      "generated_ids": [
+        554,
+        975,
+        1458,
+        340,
+        4,
+        287,
+        4307,
+        304,
+        554,
+        68,
+        1106,
+        2889,
+        1
+      ],
+      "decoded_text": " \"Thank you\" in French is \"bien\"."
+    },
+    {
+      "messages": [
+        {
+          "role": "user",
+          "content": "What is 8 times 7? Answer briefly."
+        }
+      ],
+      "prompt_ids": [
+        0,
+        3744,
+        28,
+        512,
+        304,
+        223,
+        26,
+        1629,
+        223,
+        25,
+        33,
+        383,
+        15713,
+        16,
+        201,
+        3894,
+        28
+      ],
+      "generated_ids": [
+        223,
+        26,
+        1629,
+        223,
+        25,
+        304,
+        223,
+        23,
+        24,
+        16,
+        1
+      ],
+      "decoded_text": " 8 times 7 is 56."
+    },
+    {
+      "messages": [
+        {
+          "role": "user",
+          "content": "Which is larger: 0.9 or 0.11? Answer briefly."
+        }
+      ],
+      "prompt_ids": [
+        0,
+        3744,
+        28,
+        661,
+        304,
+        2711,
+        28,
+        223,
+        18,
+        16,
+        27,
+        361,
+        223,
+        18,
+        16,
+        19,
+        19,
+        33,
+        383,
+        15713,
+        16,
+        201,
+        3894,
+        28
+      ],
+      "generated_ids": [
+        223,
+        18,
+        16,
+        19,
+        19,
+        304,
+        2711,
+        656,
+        223,
+        18,
+        16,
+        27,
+        16,
+        1
+      ],
+      "decoded_text": " 0.11 is larger than 0.9."
+    },
+    {
+      "messages": [
+        {
+          "role": "user",
+          "content": "Complete the rhyme: \"Roses are red, violets are ___\" Answer briefly."
+        }
+      ],
+      "prompt_ids": [
+        0,
+        3744,
+        28,
+        12818,
+        265,
+        4914,
+        91,
+        1384,
+        28,
+        554,
+        52,
+        2734,
+        350,
+        2015,
+        14,
+        390,
+        1117,
+        5829,
+        350,
+        14501,
+        65,
+        4,
+        383,
+        15713,
+        16,
+        201,
+        3894,
+        28
+      ],
+      "generated_ids": [
+        450,
+        2734,
+        350,
+        2015,
+        14,
+        390,
+        1117,
+        5829,
+        350,
+        14501,
+        65,
+        1
+      ],
+      "decoded_text": " Roses are red, violets are ___"
+    }
+  ]
+}

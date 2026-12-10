@@ -74,6 +74,28 @@ RECIPES = {
                                       "original_max_position_embeddings": 131072, "partial_rotary_factor": 1.0,
                                       "rope_theta": 10000.0, "rope_type": "yarn", "type": "yarn"}},
     ),
+    # The pinned SFT and the int8 bundle give the same eight replies (5/8).
+    "aurora2_5": Recipe(
+        script="aurora2_5_work/convert_aurora.py",
+        code_blobs={"configuration_aurora2_5.py": "c0b707c63976f57120e7e7fdde80a4ad013e60c6",
+                    "modeling_aurora2_5.py": "5df4cf0bd246f508a180724d30c41c4047b87322"},
+        measured="AuroraAI-Research/Aurora2.5-400M-A20M-SFT@7d5200fd4b2af88b117dd16fd77d8b71c09f815f: "
+                 "aurora2_5_work/aurora_parity.py",
+        leaves_out="training and batched sessions",
+        template_sha256="8bb756320cff4d863e599a971eac00f507fc37a8fe5481d4eb9b09652160dd2d",
+        pipeline_tag="text-generation",
+        reference={"AuroraAI-Research/Aurora2.5-400M-A20M-SFT@7d5200fd4b2af88b117dd16fd77d8b71c09f815f":
+                   "aurora2_5_work/reference_8q.json"},
+        requires={"model_type": "aurora2.5", "architectures": ["Aurora25ForCausalLM"],
+                  "auto_map": {"AutoConfig": "configuration_aurora2_5.Aurora25Config",
+                               "AutoModelForCausalLM": "modeling_aurora2_5.Aurora25ForCausalLM"},
+                  "num_experts_per_tok": 2, "num_experts": 64, "num_attention_heads": 4,
+                  "num_key_value_heads": 1, "num_hidden_layers": 16, "hidden_size": 192,
+                  "head_dim": 64, "gate_dim": 12, "logit_softcap": 30.0,
+                  "expert_intermediate_size": 664, "shared_intermediate_size": 256,
+                  "vocab_size": 16384, "max_position_embeddings": 2048, "rope_base": 10000.0,
+                  "rms_norm_eps": 1e-6, "tie_word_embeddings": False},
+    ),
     "olala": Recipe(
         script="olala_work/convert_olala.py",
         code_blobs={"configuration_olala.py": "72d459b83032b576ce92af0f861b758aaf3fea13",
@@ -209,6 +231,9 @@ RECIPES = {
         chat_in_code=True,
     ),
 }
+
+# The upstream config spells the family with a period.
+RECIPES["aurora2.5"] = RECIPES["aurora2_5"]
 
 
 def author_template(names, read):
