@@ -127,8 +127,11 @@ def check(bundle, snap, reference=None):
     options = dict(backend=Backend.CPU(), enable_benchmark=True, cache_dir=":nocache")
     with Engine(str(bundle), **options) as engine:
         raw = [generate(engine, prompt, NEW_TOKENS) for prompt in OPENINGS]
-        # Match the Session's start-token policy. The source tokenizer supplies its own id.
-        start = [tok.bos_token_id] if engine.bos_token_id is not None and tok.bos_token_id is not None else []
+        # measured() checks the bundle's start ID against the author's recorded
+        # prompt IDs. A custom generate() can prepend EOS instead of tokenizer BOS.
+        bundle_start = engine.bos_token_id
+        token = bundle_start if reference else tok.bos_token_id
+        start = [token] if bundle_start is not None and token is not None else []
     if reference:
         rows, stop = measured(reference, tok, start)
     else:

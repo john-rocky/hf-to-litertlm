@@ -91,7 +91,7 @@ def export_tflite(model, prefill, cache, out_path):
   return out_path
 
 
-def bundle(snap, cfg, model, tflite, cache, template, out_path, act="fp32"):
+def bundle(snap, cfg, model, tflite, cache, template, out_path, act="fp32", *, start_token=None):
   import litert_lm_builder as lb
   from google.protobuf import text_format
   from litert_lm_builder.runtime.proto import executor_metadata_pb2 as em
@@ -99,9 +99,11 @@ def bundle(snap, cfg, model, tflite, cache, template, out_path, act="fp32"):
   from litert_lm_builder.runtime.proto import sampler_params_pb2
 
   gen = json.load(open(os.path.join(snap, "generation_config.json")))
-  eos = gen.get("eos_token_id", cfg["eos_token_id"])
+  eos = gen["eos_token_id"] if "eos_token_id" in gen else cfg["eos_token_id"]
   eos = eos if isinstance(eos, list) else [eos]
   md = llm_metadata_pb2.LlmMetadata()
+  if start_token is not None:
+    md.start_token.token_ids.ids.append(start_token)
   for e in eos:
     md.stop_tokens.add().token_ids.ids.append(int(e))
   md.pad_token.token_ids.ids.append(ke.PAD_ID)

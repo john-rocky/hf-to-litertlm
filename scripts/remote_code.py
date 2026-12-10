@@ -55,6 +55,9 @@ OLALA_TRANSLATION_SHA256 = "77a5dcb6fdc1d124933285b223adaa552c465d87e9d0d8cd28c6
 OLALA_SPECIALIST_TEMPLATE = "6c51ff5a4b38aac80d1bad398a4b02854d5577ccf46b1417d8f9b7f85b481023"
 OLALA_SPECIALIST_CONFIG = "6f356e43f29c7fb3bb237bb03e707d3e78d1fe21"
 
+MINSPARK_17 = "MinimaLabs/min-spark-1.7@6164d39ccb2b0070d140cceb0ab66486ef1dbfbe"
+MINSPARK_16 = "MinimaLabs/min-spark-1.6@0c3ba1aaf90da7df0ae25e52a97f0fd81e18417f"
+
 KLM_BASE = "MinimaLabs/KLM-1.6@9290c15c1bcff3f72c23ed63d2d1305b6f1c46a6"
 KLM_PLAIN_ROPE_BLOB = "6e6a29ad232bc8fa9b23766a2d918653b14ce98b"
 KLM_15 = "MinimaLabs/KLM-1.5@2abc9157ca3ac36177ff76bbfcfe82d8a569b0d5"
@@ -211,6 +214,28 @@ RECIPES = {
                             "ngram_orders": [2], "ngram_rows": 245760, "ngram_dim": 128, "ngram_heads": None,
                             "ngram_layers": None, "key_offset": True, "document_mask": True}},
     ),
+    "minspark": Recipe(
+        script="minspark_work/convert_minspark.py",
+        code_blobs={"configuration_minspark.py": "630631fb13d6081105d92627020caa37b63d76bf",
+                    "generate.py": "90b0a9c0b751063fff36458667ec714dc9063ef3",
+                    "meiosis.py": "1a82d3a0d89fd2e9faedbe74f2d85ba6b1eccd48",
+                    "modeling_minspark.py": "ca25c32af168dde499f7085eb1669c757fa2e36c",
+                    "run_lmeval.py": "62ba32bcd7c13312ae90a65085d0f3430fd847bf"},
+        measured=f"{MINSPARK_17}: minspark_work/minspark_parity.py",
+        leaves_out="runtime effort selection and sliding-window recomputation past 512 tokens",
+        template_sha256=None,
+        pipeline_tag="text-generation",
+        reference={MINSPARK_17: "minspark_work/reference_1_7_continuations.json"},
+        requires={"architectures": ["MinSparkForCausalLM"],
+                  "auto_map": {"AutoConfig": "configuration_minspark.MinSparkConfig",
+                               "AutoModelForCausalLM": "modeling_minspark.MinSparkForCausalLM"},
+                  "vocab_size": 4160, "dim": 288, "n_heads": 6, "n_kv_heads": 2, "ffn_hidden": 832,
+                  "prelude_layers": 1, "body_blocks": 5, "coda_layers": 1, "train_loops": 3, "max_loops": 3,
+                  "lora_rank": 33, "lora_targets": ["qkv", "attn_out", "ffn_in", "ffn_out"],
+                  "lora_input": "normed", "qk_norm": False, "rope_base": 10000, "max_seq_len": 512,
+                  "max_position_embeddings": 512, "ddl_k_eps": 0.01, "ddl_v_sigmoid_scale": 4.0,
+                  "effort": "medium", "doc_mask_eos": 2, "tie_word_embeddings": True},
+    ),
     "klm": Recipe(
         script="klm_work/convert_klm.py",
         code_blobs={"modeling_klm.py": ("914453dc777a93b89701deb4c6056da2f2d81fe6", KLM_PLAIN_ROPE_BLOB),
@@ -312,6 +337,23 @@ def quark_recipe(cfg):
     return replace(rc, requires=requires)
 
 
+def minspark_recipe(source):
+    rc = RECIPES["minspark"]
+    if source == MINSPARK_17:
+        return rc
+    if source == MINSPARK_16:
+        return replace(rc, code_blobs={"configuration_minspark.py": "86a7a5a53c0f3374aadc7f563be677186da13dd7",
+                                      "generate.py": "43174863d73b00a8bdb3992b20b55d46f21b1fea",
+                                      "meiosis.py": "df145f67c569304782bd84cad054fa4d1905da9c",
+                                      "modeling_minspark.py": "29286152fec99dbd28a0757c450119e9264160e8",
+                                      "run_lmeval.py": "e2caa4d58d316546410f248299511f1c063df253"},
+                       requires=dict(rc.requires, vocab_size=4096),
+                       reference={source: "minspark_work/reference_1_6_continuations.json"},
+                       measured=f"{source}: minspark_work/minspark_parity.py")
+    raise Refused("remote_recipe_reference", f"no measured min-spark continuations for {source}",
+                  "use a reviewed revision or measure its float32 continuations first")
+
+
 def klm_recipe(source):
     rc = RECIPES["klm"]
     if source == KLM_15:
@@ -384,6 +426,8 @@ def vet(model_type: str, cfg: dict, code_blobs: dict, pipeline_tag, template, so
     import hashlib
     if model_type == "aurora2":
         rc = aurora2_recipe(source)
+    elif model_type == "minspark":
+        rc = minspark_recipe(source)
     elif model_type == "klm":
         rc = klm_recipe(source)
     elif model_type == "olala":
