@@ -17,8 +17,8 @@ turn end the export puts among the bundle's stops). --max-tokens is the context 
 (prompt and reply together, the CLI's --max-num-tokens): 512, or 3200 for a model whose template thinks. A reply with
 no final answer is run once more with 1,200 more tokens, as the gate retries it. When the template's generation prompt
 opens a thought (<think>, [thought], [reasoning]: the tags the gate strips), the reply is read with that tag in front,
-so a thought that does not close leaves no answer. Thought tags may themselves be special or added tokens. Any other
-such token inside a reply (a turn end the stops missed, a role marker) leaves raw_text intact and decoded_text empty.
+so a thought that does not close leaves no answer. A control token inside a reply (a turn end the stops missed,
+a role marker) leaves raw_text intact and decoded_text empty. Exact thought tags are handled in the decoded text.
 turn_end records the one registered special token the template writes after every reply, the same on all 8 prompts
 (None otherwise: a reply could run into a turn of its own unseen), thinking_template whether it has enable_thinking or
 a thought tag, opening or closing, in its text or in any render of the 8 prompts (both recorded for the reader of
@@ -160,8 +160,14 @@ def stop_ids(gen, cfg, tok_eos, turn_end=None):
 
 
 def marked_token_ids(tok):
-    """Special and added tokens that invalidate a reply. The gate handles exact thought tags in the decoded text."""
-    marked = set(tok.all_special_ids) | set(tok.added_tokens_decoder)
+    """Control tokens that invalidate a reply. The gate handles exact thought tags in the decoded text."""
+    added = tok.added_tokens_decoder
+    # Some SentencePiece tokenizers list ordinary added pieces in all_special_ids (Yi lists digits and whitespace).
+    # For those entries use the decoder's special flag, keeping named controls and added <|role|>-style markers.
+    named = {value for value in tok.special_tokens_map.values() if isinstance(value, str)}
+    marked = set(tok.all_special_ids).difference(added)
+    marked.update(i for i, token in added.items()
+                  if token.special or token.content in named or re.fullmatch(r"<\|[\w.-]+\|>", token.content))
     return {i for i in marked if tok.convert_ids_to_tokens(i) not in THOUGHT_TAG_TEXTS}
 
 
@@ -237,7 +243,7 @@ def whole(reply_ids, prompt_len, stop, max_tokens):
 
 
 def answer_loops(answer, inside, is_whole):
-    """True when a reply's final answer loops as the exit gate judges it: the reply is whole, has no special or added
+    """True when a reply's final answer loops as the exit gate judges it: the reply is whole, has no control
     token inside (`inside` = those ids), and degenerate judges its answer, not empty, a loop."""
     return bool(is_whole and not inside and answer.strip() and degenerate(answer))
 

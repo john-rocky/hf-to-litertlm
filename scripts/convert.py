@@ -2690,7 +2690,7 @@ def gate_failure_what(g, min_correct, source=None, harness_exit="?", gate_script
     elif source:
         what += f"; the source model in float32: {source['score']}/8" + (", degenerate" if source["degenerate"] else "")
         if source.get("marked"):  # no answer read from a reply with a special token inside: not a loop
-            what += f", {source['marked']} replies with special or added tokens inside"
+            what += f", {source['marked']} replies with control tokens inside"
     elif source_run_reference(g):
         what += f"; the source model in float32: {g['reference']['score']}/8"
     comparison = g.get("source_comparison") or (source or {}).get("comparison", {})

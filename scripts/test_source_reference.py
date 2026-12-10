@@ -128,7 +128,7 @@ class FailureLine(unittest.TestCase):
     def test_source_notes(self):  # answers left unread because of a special token: not a loop
         what = cv.gate_failure_what(gate(5), 6, dict(src(5), marked=2))
         self.assertEqual(what, "8-question check 5/8 (bar 6/8); the source model in float32: 5/8, 2 replies with "
-                               "special or added tokens inside")
+                               "control tokens inside")
 
     def test_source_run_failed(self):
         what = cv.gate_failure_what(gate(3), 6, {"error": "ValueError: unknown model_type", "exit": 1})
@@ -518,6 +518,16 @@ class Reply(unittest.TestCase):
         self.assertEqual(sr.marked_inside([7, 9, 8, 1], marked={9, 1}, stop=[1]), [9])
         self.assertEqual(sr.marked_inside([7, 8, 1], marked={9, 1}, stop=[1]), [])
 
+    def test_added_text_listed_in_all_special_ids(self):
+        from tokenizers import AddedToken
+
+        pieces = ["<unk>", "4", ".", "\n", "<p>", "<|user|>", "<turn>", "</think>", "<pad>"]
+        tok = SimpleNamespace(all_special_ids=[0, 1, 2, 3, 4, 8], special_tokens_map={"pad_token": "<pad>"},
+                              added_tokens_decoder={i: AddedToken(pieces[i], special=i in (6, 7))
+                                                    for i in range(1, len(pieces))},
+                              convert_ids_to_tokens=pieces.__getitem__)
+        self.assertEqual(sr.marked_token_ids(tok), {0, 5, 6, 8})
+
     def test_literal_patterns(self):
         import fnmatch
         p = sr.literal("extra*.safetensors")
@@ -575,9 +585,8 @@ class Script(unittest.TestCase):
         from unittest.mock import patch
         from transformers import AutoTokenizer
 
-        self.WORDS = self.WORDS + ["\n\n", "56"]
         template = self.STRING.replace("assistant : {% endif %}", "assistant : <think>{% endif %}")
-        d = self.model_dir(template, added=("<think>", "</think>", "<|user|>"), fuse=True)
+        d = self.model_dir(template, added=("<think>", "</think>", "<|user|>", "\n\n", "56"), fuse=True)
         tok = AutoTokenizer.from_pretrained(d)
         out = d / "ref.json"
         for marker in ([], ["<|user|>"]):
