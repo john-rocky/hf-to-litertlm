@@ -17,7 +17,7 @@ exit gate uses it only for that revision.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 
 class Refused(Exception):
@@ -29,16 +29,19 @@ class Refused(Exception):
 @dataclass
 class Recipe:
     script: str              # the family recipe, relative to the repo root: SNAPSHOT OUT_DIR [--recipe] [--name]
-    code_blobs: dict         # repo code file -> git blob id it was written from and checked against
+    code_blobs: dict[str, str | tuple[str, ...]]  # repo code file -> reviewed git blob id(s)
     measured: str            # where the writer was checked against the author's code
     leaves_out: str          # what the bundle does not carry of the author's model, one line
-    template_sha256: str     # sha256 of the author's chat template the recipe's own template was proven against
-                             # (None: the repo has no chat template; convert.py gates raw-text continuations)
+    template_sha256: str | None  # checked author template hash, or None for a raw-text continuation check
     pipeline_tag: str        # the Hub pipeline_tag the recipe converts for (its graph is text in, text out)
     reference: dict = field(default_factory=dict)  # "repo@revision" -> reference JSON, relative to the repo root
     requires: dict = field(default_factory=dict)   # config.json key -> required value (auto_map included: the
                                                    # classes the pinned files must be the ones loaded)
     recipes: tuple = ("int8",)                     # the --recipe values whose bundle passed convert.py's check
+
+
+KLM_BASE = "MinimaLabs/KLM-1.6@9290c15c1bcff3f72c23ed63d2d1305b6f1c46a6"
+KLM_PLAIN_ROPE_BLOB = "6e6a29ad232bc8fa9b23766a2d918653b14ce98b"
 
 
 RECIPES = {
@@ -114,15 +117,16 @@ RECIPES = {
     ),
     "klm": Recipe(
         script="klm_work/convert_klm.py",
-        code_blobs={"modeling_klm.py": "914453dc777a93b89701deb4c6056da2f2d81fe6",
-                    "configuration_klm.py": "b529cad4fcfbdda633eb4a4d786fc9b6f4aa6948"},
-        measured="MinimaLabs/KLM-1.6-Chat@8fb7672abf4334913d92627c1bd2b568e0c7e5c1: klm_work/klm_parity.py, "
-                 "8 of 8 questions with identical greedy ids (REPRODUCE.md)",
-        leaves_out="document resets after <eos> inside one sequence (a chat holds no <eos> in its context)",
+        code_blobs={"modeling_klm.py": ("914453dc777a93b89701deb4c6056da2f2d81fe6", KLM_PLAIN_ROPE_BLOB),
+                    "configuration_klm.py": ("b529cad4fcfbdda633eb4a4d786fc9b6f4aa6948",
+                                             "fb0058e2ae8f59b6d1bc928b4d4cfc08f5ad8653")},
+        measured="klm_work/klm_parity.py on MinimaLabs/KLM-1.6-Chat@8fb7672a and MinimaLabs/KLM-1.6@9290c15c",
+        leaves_out="document resets after <eos> inside one sequence; use one document per session",
         template_sha256="548f6325967910da34f6df2bbd2d421eb7b9318e97646bb9764ab06c337d82e3",
         pipeline_tag="text-generation",
         reference={"MinimaLabs/KLM-1.6-Chat@8fb7672abf4334913d92627c1bd2b568e0c7e5c1":
-                   "klm_work/reference_8q.json"},
+                   "klm_work/reference_8q.json",
+                   KLM_BASE: "klm_work/reference_continuations.json"},
         requires={"auto_map": {"AutoConfig": "configuration_klm.KLMConfig",
                                "AutoModelForCausalLM": "modeling_klm.KLMForCausalLM"},
                   "architectures": ["KLMForCausalLM"], "attention_every": 4, "tie_word_embeddings": True},
@@ -186,9 +190,9 @@ def author_template(names, read):
     return tc
 
 
-def vet(model_type: str, cfg: dict, code_blobs: dict, pipeline_tag, template) -> Recipe:
+def vet(model_type: str, cfg: dict, code_blobs: dict, pipeline_tag, template, source=None) -> Recipe:
     """The recipe for this repo, or Refused. `code_blobs` = repo .py file -> git blob id; `pipeline_tag`
-    the Hub's; `template` the author's chat template text (author_template)."""
+    the Hub's; `template` the author's chat template text (author_template); `source` the resolved repo@revision."""
     import hashlib
     rc = RECIPES[model_type]
     if pipeline_tag != rc.pipeline_tag:
@@ -202,13 +206,23 @@ def vet(model_type: str, cfg: dict, code_blobs: dict, pipeline_tag, template) ->
                           f"{key} = {cfg.get(key)!r}, the {model_type} recipe was checked with {want!r}",
                           "not converted: the recipe covers only the configuration it was checked on")
     for name, blob in rc.code_blobs.items():
-        if code_blobs.get(name) != blob:
+        checked = (blob,) if isinstance(blob, str) else blob
+        if code_blobs.get(name) not in checked:
             raise Refused(
                 "remote_recipe_code_changed",
-                f"{name} is blob {code_blobs.get(name)}, the {model_type} recipe was written from {blob} "
+                f"{name} is blob {code_blobs.get(name)}, the {model_type} recipe was written from {', '.join(checked)} "
                 f"({rc.measured})",
                 "not converted: the repo code differs from the code the recipe was written from; read the new "
                 "code and re-check the recipe against it before adding its blob")
+    if model_type == "klm":
+        if code_blobs["modeling_klm.py"] == KLM_PLAIN_ROPE_BLOB and cfg.get("yarn_factor", 1.0) != 1.0:
+            raise Refused("remote_recipe_config", "the base KLM attention ignores yarn_factor",
+                          "the writer requires plain RoPE for this modeling file")
+        if source == KLM_BASE:
+            if template is not None:
+                raise Refused("remote_recipe_template", "the measured base KLM checkpoint has no chat template",
+                              "use the pinned raw-text checkpoint for the continuation check")
+            rc = replace(rc, template_sha256=None, recipes=("int8",))
     got = hashlib.sha256(template.encode()).hexdigest() if isinstance(template, str) else None
     if got != rc.template_sha256:
         raise Refused("remote_recipe_template",

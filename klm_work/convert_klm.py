@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""convert_klm.py SNAPSHOT OUT_DIR [--prefill 128] [--cache 4096] [--recipe int8|int4|fp32]
+"""convert_klm.py SNAPSHOT OUT_DIR [--prefill 128] [--cache N] [--recipe int8|int4|fp32]
 
 Converts a KLM checkpoint (MinimaLabs/KLM-1.6-Chat: model_type `klm`, remote code) into one .litertlm with
 klm_ext.py, the static writer: never imports the repo's Python, reads config.json, generation_config.json,
@@ -20,6 +20,7 @@ tokenizer files and model.safetensors.
      chat_template.lite.jinja: the author's with LiteRT-LM's format_content on each
      content read and its split written for the runtime's minijinja, proven byte for byte by check_template.py),
      ExecutorMetadata (the state buffers klm_ext writes), the repo's tokenizer.json byte for byte, the graph.
+     KLM-1.6 base has a 2048-position limit, one stop ID (<eos>) and no chat template.
 
 Writes OUT_DIR/<name>_<recipe>.litertlm and OUT_DIR/build.json (inputs, sha256, the metadata as text).
 """
@@ -120,7 +121,8 @@ def bundle(snap, cfg, model, tflite, cache, template, out_path, act="fp32"):
     sp.type = sampler_params_pb2.SamplerParameters.TOP_P
   for s in gen.get("suppress_tokens") or []:
     md.suppress_tokens.ids.append(int(s))
-  md.jinja_prompt_template = template
+  if template is not None:
+    md.jinja_prompt_template = template
   base = os.path.splitext(out_path)[0]
   md_path = base + ".llm_metadata.pb"
   open(md_path, "wb").write(md.SerializeToString())
@@ -165,7 +167,7 @@ def main():
   ap.add_argument("snap")
   ap.add_argument("out")
   ap.add_argument("--prefill", default="128")
-  ap.add_argument("--cache", type=int, default=4096)
+  ap.add_argument("--cache", type=int, help="default: the checkpoint's position limit, up to 4096")
   ap.add_argument("--recipe", default="int8", choices=["int8", "int4", "fp32"])
   ap.add_argument("--template", help="a jinja file for the bundle (default: chat_template.lite.jinja, used only "
                                      "when the author's template is the one it was proven against)")
@@ -174,7 +176,18 @@ def main():
   prefill = [int(x) for x in a.prefill.split(",")]
   os.makedirs(a.out, exist_ok=True)
   t0 = time.time()
+  author = author_template(a.snap)
+  template_path = a.template
+  if not template_path and author is not None:
+    got = hashlib.sha256(author.encode()).hexdigest()
+    if got != AUTHOR_TEMPLATE_SHA256:
+      raise SystemExit(f"the author's chat template is sha256 {got}, chat_template.lite.jinja was proven against "
+                       f"{AUTHOR_TEMPLATE_SHA256}: run check_template.py on it first (or pass --template)")
+    template_path = os.path.join(HERE, "chat_template.lite.jinja")
+  template = open(template_path).read() if template_path else None
   cfg, model = build_model(a.snap, prefill)
+  if a.cache is None:
+    a.cache = min(4096, cfg.get("max_position_embeddings", 2048))
   fp32 = os.path.join(a.out, "klm_fp32.tflite")
   export_tflite(model, prefill, a.cache, fp32)
   t_export = round(time.time() - t0)
@@ -191,20 +204,12 @@ def main():
   if a.recipe != "fp32":
     from litert_torch.generative.export_hf.core import export_lib
     tfl = export_lib.quantize_model(fp32, INT4_RECIPE if a.recipe == "int4" else "dynamic_wi8_afp32")
-  # The bundle's template: chat_template.lite.jinja, proven against the author's template of this sha256
-  # (check_template.py); another author template stops here.
-  author = author_template(a.snap)
-  got = hashlib.sha256(author.encode()).hexdigest() if isinstance(author, str) else None
-  if not a.template and got != AUTHOR_TEMPLATE_SHA256:
-    raise SystemExit(f"the author's chat template is sha256 {got}, chat_template.lite.jinja was proven against "
-                     f"{AUTHOR_TEMPLATE_SHA256}: run check_template.py on it first (or pass --template)")
-  template = open(a.template or os.path.join(HERE, "chat_template.lite.jinja")).read()
   out = os.path.join(a.out, f"{a.name}_{a.recipe}.litertlm")
   info = bundle(a.snap, cfg, model, tfl, a.cache, template, out)
   rec = {"snapshot": os.path.abspath(a.snap), "bundle": out, "bytes": os.path.getsize(out),
          "bundle_sha256": sha256(out), "tflite": tfl, "tflite_sha256": sha256(tfl), "recipe": a.recipe,
          "prefill": prefill, "cache": a.cache, "chunk": ke.CHUNK, "template_sha256":
-         hashlib.sha256(template.encode()).hexdigest(), "export_seconds": t_export,
+         hashlib.sha256(template.encode()).hexdigest() if template is not None else None, "export_seconds": t_export,
          "wall_seconds": round(time.time() - t0), "torch": torch.__version__,
          "int4_scale_floor": floor and floor["decisions"]["int4_scale_floor"],
          # convert.py's report takes this over its own name for --recipe int4 (the stock recipe's)

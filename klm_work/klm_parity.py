@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
-"""klm_parity.py SNAPSHOT OUT_DIR [--max-new-tokens 1024] [--cache 2048]
+"""klm_parity.py SNAPSHOT OUT_DIR [--max-new-tokens N] [--cache 2048]
 
 THIS RUNS THE REPO'S PYTHON (trust_remote_code=True) to load the author's KLM: read modeling_klm.py and
 configuration_klm.py first and run it only on a machine meant for that. convert_klm.py never does this.
 
 Checks klm_ext.py (the static writer, in PyTorch, fp32, before any conversion) against the author's model on the
-chat-rendered 8 questions of scripts/verify_quality.py:
+eight chat questions of verify_quality.py or the eight raw-text openings of verify_continuation.py:
   - teacher-forced logits on every prompt position (one prefill window): max |author - writer|, argmax agreement;
   - greedy decoding the way LiteRT-LM drives the graph (prefill windows of T over the prompt but its last token,
     then decode steps from the last token on), with generation_config.json's suppress_tokens applied to both,
     against the author's generate(do_sample=False): the token ids must be identical.
-Writes OUT_DIR/parity.json and OUT_DIR/reference.json (the author's answers, the float32 reference format of
-verify_quality.py --reference). Exit 0 = identical greedy ids on every question, 1 = not.
+Writes OUT_DIR/parity.json and OUT_DIR/reference.json (the author's chat answers or raw continuation IDs).
+Exit 0 requires identical greedy IDs on every prompt.
 """
 import argparse
 import importlib.util
@@ -25,6 +25,7 @@ import torch
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "scripts"))
 from verify_quality import QUESTIONS, SUFFIX  # noqa: E402
+from verify_continuation import OPENINGS, NEW_TOKENS  # noqa: E402
 
 _spec = importlib.util.spec_from_file_location("klm_ext", os.path.join(HERE, "klm_ext.py"))
 ke = importlib.util.module_from_spec(_spec)
@@ -52,8 +53,7 @@ def window(ids, start):
   return tok, pos
 
 
-def writer_greedy(model, prompt, eos, suppress, max_new, cache):
-  state = zero_state(model, cache)
+def writer_greedy(model, prompt, eos, suppress, max_new, cache, state):
   body, last = prompt[:-1], prompt[-1]
   with torch.no_grad():
     for s in range(0, len(body), T):
@@ -71,14 +71,14 @@ def writer_greedy(model, prompt, eos, suppress, max_new, cache):
       p += 1
       if cur in eos:
         break
-  return new
+  return new, state
 
 
 def main():
   ap = argparse.ArgumentParser()
   ap.add_argument("snap")
   ap.add_argument("out")
-  ap.add_argument("--max-new-tokens", type=int, default=1024)
+  ap.add_argument("--max-new-tokens", type=int, help="default: 1024 for chat, 12 for raw text")
   ap.add_argument("--cache", type=int, default=2048)
   a = ap.parse_args()
   from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -89,12 +89,17 @@ def main():
   eos = gen.get("eos_token_id", cfg["eos_token_id"])
   eos = set(eos if isinstance(eos, list) else [eos])
   suppress = list(gen.get("suppress_tokens") or [])
-  tok = AutoTokenizer.from_pretrained(a.snap)
-  messages = [[{"role": "user", "content": q + SUFFIX}] for _, q, _ in QUESTIONS]
-  prompts = []
-  for m in messages:
-    p = tok.apply_chat_template(m, add_generation_prompt=True, tokenize=True, return_dict=False)
-    prompts.append(list(p["input_ids"]) if isinstance(p, dict) else list(p))
+  tok = AutoTokenizer.from_pretrained(a.snap, trust_remote_code=False)
+  if tok.chat_template is None:
+    labels = OPENINGS
+    prompts = [tok.encode(text, add_special_tokens=False) for text in OPENINGS]
+  else:
+    labels = [label for label, _, _ in QUESTIONS]
+    messages = [[{"role": "user", "content": q + SUFFIX}] for _, q, _ in QUESTIONS]
+    prompts = [tok.apply_chat_template(m, add_generation_prompt=True, tokenize=True, return_dict=False)
+               for m in messages]
+  if a.max_new_tokens is None:
+    a.max_new_tokens = NEW_TOKENS if tok.chat_template is None else 1024
   assert max(len(p) for p in prompts) <= T
 
   author = AutoModelForCausalLM.from_pretrained(a.snap, trust_remote_code=True, dtype=torch.float32).eval()
@@ -102,11 +107,14 @@ def main():
   ke.load(writer, a.snap)
 
   rows = []
-  for (label, _, _), m, ids in zip(QUESTIONS, messages, prompts):
+  raw_reference = []
+  # Start each prompt at position zero on the previous prompt's buffers, as when an Engine is reused.
+  state = zero_state(writer, a.cache)
+  for label, ids in zip(labels, prompts, strict=True):
     with torch.no_grad():
       ref = author(input_ids=torch.tensor([ids]), use_cache=False).logits[0].float()
       tok_w, pos_w = window(ids, 0)
-      got = writer.forward_logits(tok_w, pos_w, causal_mask(pos_w, a.cache), zero_state(writer, a.cache))[0, :len(ids)]
+      got = writer.forward_logits(tok_w, pos_w, causal_mask(pos_w, a.cache), state)[0, :len(ids)]
     diff = (ref - got).abs().max().item()
     agree = (ref.argmax(-1) == got.argmax(-1)).float().mean().item()
     t0 = time.time()
@@ -116,7 +124,7 @@ def main():
     a_new = g[0, len(ids):].tolist()
     t_a = time.time() - t0
     t0 = time.time()
-    w_new = writer_greedy(writer, ids, eos, suppress, a.max_new_tokens, a.cache)
+    w_new, state = writer_greedy(writer, ids, eos, suppress, a.max_new_tokens, a.cache, state)
     t_w = time.time() - t0
     rows.append({"label": label, "prompt_tokens": len(ids), "max_abs_logit_diff": diff, "argmax_agreement": agree,
                  "greedy_identical": a_new == w_new, "author_tokens": len(a_new), "writer_tokens": len(w_new),
@@ -125,6 +133,9 @@ def main():
                  "writer_text": tok.decode([x for x in w_new if x not in eos]),
                  "author_seconds": round(t_a, 1), "writer_seconds": round(t_w, 1)})
     r = rows[-1]
+    if tok.chat_template is None:
+      raw_reference.append(dict(prompt=label, source_prompt_ids=ids, source_generated_ids=a_new,
+                                source_text=r["author_text"]))
     print(f"{label:18s} diff {diff:.3g} argmax {agree:.3f} greedy {'==' if r['greedy_identical'] else '!='} "
           f"({r['author_tokens']} / {r['writer_tokens']} tok, first diff {r['first_divergence']}) "
           f"| {r['author_text'][-80:]!r}", flush=True)
@@ -134,10 +145,16 @@ def main():
          "max_abs_logit_diff": max(r["max_abs_logit_diff"] for r in rows), "greedy_identical_all": ok,
          "prompts": rows}
   json.dump(res, open(os.path.join(a.out, "parity.json"), "w"), indent=1, ensure_ascii=False)
-  json.dump({"dtype": "float32", "source": "author code (trust_remote_code), greedy, klm_work/klm_parity.py",
-             "max_new_tokens": a.max_new_tokens,
-             "prompts": [{"messages": m, "decoded_text": r["author_text"]} for m, r in zip(messages, rows)]},
-            open(os.path.join(a.out, "reference.json"), "w"), indent=1, ensure_ascii=False)
+  ref = {"dtype": "float32", "source": "author code (trust_remote_code), greedy, klm_work/klm_parity.py"}
+  if tok.chat_template is None:
+    ref.update(kind="continuation_reference", device="cpu", new_tokens=a.max_new_tokens,
+               stop=sorted(eos), prompts=raw_reference)
+  else:
+    ref["max_new_tokens"] = a.max_new_tokens
+    ref["prompts"] = [{"messages": m, "decoded_text": r["author_text"]} for m, r in zip(messages, rows)]
+  with open(os.path.join(a.out, "reference.json"), "w") as f:
+    json.dump(ref, f, indent=1, ensure_ascii=False)
+    f.write("\n")
   print(("IDENTICAL" if ok else "NOT IDENTICAL") + f": max |logit diff| {res['max_abs_logit_diff']:.3g}")
   return 0 if ok else 1
 

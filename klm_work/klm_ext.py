@@ -381,6 +381,15 @@ def prefill_valid(tokens, input_pos, consts):
   return ok, ok.sum(0, keepdim=True)
 
 
+def session_state(kv_cache, input_pos):
+  # The executor can reuse state buffers across Sessions on one Engine. At position zero,
+  # attention overwrites its visible keys/values, but the recurrent and token histories
+  # would otherwise read the previous session. A one-token prompt can start in decode.
+  first = input_pos[0] == 0
+  return {name: buf if name.startswith(("k_", "v_")) else torch.where(first, 0.0, buf)
+          for name, buf in kv_cache.items()}
+
+
 class KLMStatic(nn.Module):
 
   def __init__(self, cfg, prefill_lens):
@@ -425,6 +434,7 @@ class KLMStatic(nn.Module):
 
   def run(self, tokens, input_pos, mask, kv_cache, decode):
     t = tokens.shape[1]
+    kv_cache = session_state(kv_cache, input_pos)
     valid = n_valid = None
     hist = kv_cache["h"].reshape(1, 2)
     hist_i = hist.to(torch.int32)
@@ -463,6 +473,7 @@ class KLMStatic(nn.Module):
   def forward_logits(self, tokens, input_pos, mask, kv_cache):
     """All-position logits for a check against the author's model (not exported)."""
     t = tokens.shape[1]
+    kv_cache = session_state(kv_cache, input_pos)
     hist_i = kv_cache["h"].reshape(1, 2).to(torch.int32)
     full = torch.cat([hist_i, tokens], dim=1)
     x0 = self.embed(tokens)

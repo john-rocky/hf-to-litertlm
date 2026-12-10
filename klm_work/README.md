@@ -11,8 +11,21 @@ uv run python scripts/convert.py MinimaLabs/KLM-1.6-Chat --revision 8fb7672abf43
 ```
 
 `scripts/convert.py` routes `klm` here (`scripts/remote_code.py`) when the repo's `modeling_klm.py` and
-`configuration_klm.py` are the blobs the writer was written from; it then gates the bundle on CPU with the 8
+`configuration_klm.py` match reviewed blobs. For Chat it gates the bundle on CPU with the 8
 questions, the bar taken from the author's own float32 answers (`reference_8q.json`).
+
+The int8 recipe also converts MinimaLabs/KLM-1.6 at
+`9290c15c1bcff3f72c23ed63d2d1305b6f1c46a6`. Its attention uses plain RoPE, its cache holds 2,048 tokens
+and its tokenizer has no chat template. The CPU check compares eight raw-text continuations with the author's
+float32 greedy token IDs in `reference_continuations.json`. To reproduce those IDs, run
+`klm_parity.py SNAPSHOT OUT_DIR` on the pinned base snapshot. It writes them to `OUT_DIR/reference.json`.
+
+On LiteRT-LM 0.18.0, successive sessions on one CPU engine can reuse the previous session's state buffers.
+At position zero the writer clears the n-gram history, convolution windows and recurrent state in both
+prefill and decode. The base int8 bundle then matched 8 of 8 continuations on the shared engine, up from 5 of 8.
+With state buffers reused between prompts, float32 parity gave identical greedy IDs on all eight prompts
+for each checkpoint (96 base tokens and 1,496 Chat tokens). The largest absolute logit differences were
+5.53e-05 for base and 7.15e-05 for Chat. Every prompt position had the same argmax.
 
 | file | what it does |
 |---|---|

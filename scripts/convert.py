@@ -695,12 +695,13 @@ def vet_remote_recipe(report, api, model_id, revision, cfg, pipeline_tag):
     names = {f.path for f in tree}
     try:
         template = remote_code.author_template(names, lambda n: hub_text(model_id, n, revision))
-        rc = remote_code.vet(cfg["model_type"], cfg, blobs, pipeline_tag, template)
+        rc = remote_code.vet(cfg["model_type"], cfg, blobs, pipeline_tag, template, f"{model_id}@{revision}")
     except remote_code.Refused as e:
         refuse(report, e.reason, e.detail, e.action)
     report["decisions"]["remote_template_sha256"] = rc.template_sha256
     report["decisions"]["remote_recipe"] = {"model_type": cfg["model_type"], "script": rc.script,
-                                            "code_blobs": dict(rc.code_blobs), "measured": rc.measured,
+                                            "code_blobs": {name: blobs[name] for name in rc.code_blobs},
+                                            "measured": rc.measured,
                                             "leaves_out": rc.leaves_out}
     print(f"NOTE: config declares auto_map for {cfg['model_type']!r} (not in transformers); this repo "
           f"carries a static writer of it ({rc.script}) — the repo code is never downloaded")
