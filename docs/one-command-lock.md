@@ -64,7 +64,9 @@ itself under `PYTHONHASHSEED=0` before anything else: seed 0 twice gave the same
 
 **The check.** `check_bundle.py` passes a bundle when the pinned CLI loads it and the answer to "Repeat this word
 exactly and say nothing else: pineapple" (the thought removed) is non-empty and carries the word.
-A looping answer passes only when the float32 source also loops on this prompt. For a stock conversion,
+After the bundle passes the 8-question check, an answer that omits the word can also pass if
+the float32 source gives a non-empty answer that omits it too. The conversion report records both
+replies when a comparison is made. A looping answer passes only when the source also loops. For a stock conversion,
 `convert.py` reads the echo from a matching `--reference` or runs the eligible source on CPU with the
 bundle's context length. The eight-question score alone cannot establish a shared echo loop.
 For a standalone check, pass the source run with `check_bundle.py --reference FILE`.

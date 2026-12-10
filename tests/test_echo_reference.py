@@ -91,6 +91,32 @@ class EchoReference(unittest.TestCase):
             self.assertEqual(code, 1)
             self.assertIn("does not carry", report["failure"]["what"])
 
+    def test_missing_word_compares_both_replies(self):
+        for bundle, source in (("Blank JSON schema. " * 12, "Empty object. " * 12),
+                               ("Repeat piñata.", "Say piñata.")):
+            with self.subTest(bundle=bundle):
+                code, report = self.verdict(bundle, source, automatic=True)
+                self.assertEqual(code, 0)
+                cmd, = self.source_runs
+                self.assertIn("--echo-only", cmd)
+                self.assertEqual(report["check"]["echo_replies"], {"bundle": bundle.strip(), "source": source.strip()})
+
+    def test_missing_word_cannot_hide_a_regression(self):
+        for bundle, source in (("Repeat piñata.", "Repeat PINEAPPLE."), ("Repeat piñata.", LOOP),
+                               ("Empty object. " * 12, "A single object."), ("Repeat piñata.", "")):
+            with self.subTest(bundle=bundle, source=source):
+                code, report = self.verdict(bundle, source)
+                self.assertEqual(code, 1)
+                self.assertFalse(report["check"]["pass"])
+                self.assertEqual(report["check"]["echo_replies"]["source"], source.strip())
+
+    def test_missing_word_requires_a_passing_eight_question_gate(self):
+        code, report = self.verdict("Repeat piñata.", "Say piñata.", gate_passes=False, automatic=True)
+        self.assertEqual(code, 1)
+        self.assertFalse(report["check"]["pass"])
+        self.assertNotIn("source_echo", report["check"])
+        self.assertFalse(any("--with-echo" in cmd or "--echo-only" in cmd for cmd in self.source_runs))
+
     def test_empty_and_load_errors(self):
         for answer, rc, stage, what in (("<think>pineapple", 0, "generate", "empty answer"),
                                         ("", 1, "engine-load", "error loading")):

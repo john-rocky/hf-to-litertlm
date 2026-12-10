@@ -2721,6 +2721,7 @@ def finish_conversion(args, report, out_dir, bundle, lock, lock_path, *, recipe=
     # The CLI uses the bundle's context. Only a stock lock records the cache length used by the export.
     echo_context = (lock or {}).get("recipe", {}).get("export_kwargs", {}).get("cache_length")
     needs_gate_reference = False
+    eight_questions_passed = False
 
     def measure_gate_reference(with_echo=None):
         nonlocal needs_gate_reference
@@ -2828,6 +2829,8 @@ def finish_conversion(args, report, out_dir, bundle, lock, lock_path, *, recipe=
         # If the echo also needs a comparison, ask it during the same float32 load.
         needs_gate_reference = not passed and proc.returncode != 127 and gate and not recipe and not args.reference
         report["gate"] = gate_summary(gate, use_mac_verifier, gate_backend)
+        eight_questions_passed = bool(passed and gate and gate["of"] == 8
+                                      and gate["passed"] and not gate["degenerate"])
         report["stage"], report["gate_seconds"] = "generate", gate_seconds  # the source run has its own seconds
         write_report(report)  # a --max-minutes kill in the one-prompt check keeps this gate's result and stage
     report["gate_seconds"] = gate_seconds if gate_seconds is not None else round(time.time() - t0)
@@ -2845,11 +2848,13 @@ def finish_conversion(args, report, out_dir, bundle, lock, lock_path, *, recipe=
             lock["check"] = checked
             write_lock(lock_path, lock)
     else:
-        checked = report["gate"]["smoke"] if args.smoke else check_bundle(bundle, source_echo=source_echo)
+        checked = report["gate"]["smoke"] if args.smoke else check_bundle(
+            bundle, source_echo=source_echo, gate_passed=eight_questions_passed)
         report["check"] = {k: checked[k] for k in ("engine", "backend", "seconds", "answer_head", "pass",
                                                    "arithmetic")}
         if "source_echo" in checked:
             report["check"]["source_echo"] = checked["source_echo"]
+            report["check"]["echo_replies"] = checked["echo_replies"]
         if lock is not None:
             lock["check"] = {k: checked[k] for k in ("engine", "backend", "prompt", "answer_head",
                                                      "pass", "seconds", "arithmetic")}

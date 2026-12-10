@@ -9,8 +9,9 @@ writes nothing next to the bundle) twice:
   * the pass/fail prompt, an echo of a word that is only in the prompt (default "Repeat this word
     exactly and say nothing else: pineapple"). PASS = the CLI loads the bundle and exits 0, and the
     answer — the CLI's channel blocks (a thinking model's thought) and a closed <think> block
-    removed — is non-empty and contains the word, case-insensitive. A degenerate answer needs a
-    float32 reference that also loops on this prompt;
+    removed — is non-empty and contains the word, case-insensitive. After a passing eight-question
+    gate, a missing word is also acceptable if the float32 source gives a nonempty answer that
+    misses it too. A degenerate answer always needs a float32 reference that also loops;
   * 17 + 25, reported as information (`arithmetic`: expected 42, the answer) and never part of the
     verdict. Arithmetic measures the model, not the conversion (SmolLM2-1.7B-Instruct answers 32 to it
     in transformers fp32 too); the echo catches a bundle whose template drops the user's text on
@@ -107,7 +108,7 @@ def read_source_echo(path, prompt, *, model=None, revision=None, context=None, c
     return None
 
 
-def check(bundle, prompt=PROMPT, expect=EXPECT, timeout=900, *, source_echo=None):
+def check(bundle, prompt=PROMPT, expect=EXPECT, timeout=900, *, source_echo=None, gate_passed=False):
     cli = resolve_cli()
     result = {"file": str(bundle), "prompt": prompt, "expect": expect, "backend": "cpu",
               "engine": None, "cli": cli, "seconds": None, "exit": None,
@@ -136,18 +137,24 @@ def check(bundle, prompt=PROMPT, expect=EXPECT, timeout=900, *, source_echo=None
         result["failure"] = failure("generate", "empty answer"
                                     + (" (unclosed <think>)" if "<think>" in proc.stdout else "")
                                     + (" (the output was all channel text)" if CHANNEL.search(proc.stdout) else ""))
-    elif degenerate(answer):
-        source = source_echo(prompt) if source_echo and re.search(expect, answer, re.IGNORECASE) else None
-        if source is not None:
-            result["pass"] = degenerate(source)
-            result["source_echo"] = {"answer_head": head(source), "degenerate": result["pass"]}
-        if not result["pass"]:
-            result["failure"] = failure("generate", f"degenerate answer: {result['answer_head']!r}")
-    elif not re.search(expect, answer, flags=re.IGNORECASE):
-        result["failure"] = failure("generate", f"the answer does not carry {expect!r} from the prompt: "
-                                                f"{result['answer_head']!r}")
     else:
-        result["pass"] = True
+        loops = degenerate(answer)
+        carries_word = bool(re.search(expect, answer, re.IGNORECASE))
+        result["pass"] = carries_word and not loops
+        # Without the 8-question check, the word is our evidence that user text reached the model.
+        if not result["pass"] and source_echo and (carries_word or gate_passed):
+            source = source_echo(prompt)
+            if source is not None:
+                source_loops = degenerate(source)
+                source_carries_word = bool(re.search(expect, source, re.IGNORECASE))
+                result["source_echo"] = {"answer_head": head(source), "degenerate": source_loops,
+                                         "carries_word": source_carries_word}
+                result["echo_replies"] = {"bundle": answer, "source": source}
+                result["pass"] = (bool(source.strip()) and (not loops or source_loops)
+                                  and (carries_word or not source_carries_word))
+        if not result["pass"]:
+            reason = "degenerate answer" if loops else f"the answer does not carry {expect!r} from the prompt"
+            result["failure"] = failure("generate", f"{reason}: {result['answer_head']!r}")
     q, want = ARITHMETIC
     aproc, aanswer, aseconds = run_prompt(cli, bundle, q, timeout)
     result["arithmetic"] = {"prompt": q, "expected": want, "answer_head": head(aanswer),
