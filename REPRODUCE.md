@@ -6606,3 +6606,21 @@ The same route as parakeet-tdt-0.6b-v2 above. Its encoder reads 80 mel bins wher
 - The checks: the 73-clip gate through MediaPipe 1.2.0 on the CPU: WER 0.0348. NeMo 3.0.0's own transcripts of the same clips: WER 0.0191 (22 word errors against the bundle's 40); the bundle gives NeMo's text on 52 of the 73 clips after the gate's normalization (25 word edits of 1,147). The float32 graph of the earlier run's export through the same gate: WER 0.0330 (16 of the 18 extra word errors remain), NeMo's text on the same 52 clips, and the int8 and float32 bundles agree on 70 of the 73 clips: most of the gap to NeMo is not the int8 weights. Of the 21 clips that differ from NeMo, 20 differ by one or two words (among them a word or syllable written twice, or a short word added at a clip's end) and one by three; NeMo reads each clip whole and the runtime in 5 s windows, and which part of the runtime path makes the difference was not separated. On this runtime the 0.6b-v2 file above scores better (WER 0.0313) at 58 % of the size.
 - Run on an x86-64 Linux host with 16 vCPUs: 6 min 43 s for the whole run with the archive already in the Hugging Face cache, peak resident set 29.01 GB.
 - On a Pixel 11 Pro (Android 17; `omni_runner` built from LiteRT-LM main at 583d8bae, `--model_name=parakeet-tdt --backend=cpu`, one clip per process, 2026-12-08): WER 0.0357 on the 73 clips, the gate's text on 72 of them, three runs of each of the first three clips identical; the runner's own time 82.39 s for the 481.0 s of audio.
+
+## Gemma 4 26B-A4B-it (text only)
+
+This recipe builds `out/model.litertlm` in the work directory and checks that its decoder section matches that of `gemma-4-26B-A4B-it-text.litertlm` in [mlboydaisuke/gemma-4-26B-A4B-it-text-litert-lm](https://huggingface.co/mlboydaisuke/gemma-4-26B-A4B-it-text-litert-lm).
+
+Run it from the root of this repository on an x86_64 Linux host with glibc and network access, with an empty work directory on a filesystem that supports sparse files and hard links and allows running programs. The script stops unless the work directory has 420 GiB free. It needs Bash, Git, curl, tar with gzip, GNU coreutils, find, awk, grep and diff, and it installs uv and a Python 3.12 environment in the work directory. Requantization waits up to eight hours for 58 GiB of available memory. The steps that make the sparse F32 checkpoint, export the model, requantize it and pack the file stop if a check, made about every 5 seconds, finds available memory below 8 GiB or the anonymous memory of the step's processes together above 46 GiB (16 GiB for packing).
+
+```bash
+bash gemma4_26b_work/build_text_model.sh ./gemma4-text-build
+```
+
+The input is [google/gemma-4-26B-A4B-it-qat-q4_0-unquantized at f1e06dc](https://huggingface.co/google/gemma-4-26B-A4B-it-qat-q4_0-unquantized/tree/f1e06dc520982d9b9edd76859fdb7ab209449949).
+
+The rebuilt file has no vision or audio encoder. In the five global attention layers, the export copies the key projection as the value projection, and all 30 attention layers of the decode graph use the fused `odml.qkv_norm_rope` composite. The 30 router projections use channelwise INT8. The weights of the routed experts in the 30 MoE layers use blockwise INT4 with blocks of 32, FLOAT16 scales and a scale floor of 2^-14, and so do all fully connected weights except the router projections.
+
+On success, the last line ends with the decoder section's SHA-256. If that SHA-256 differs from the one below, the script exits with an error. The file's metadata holds a `creation_timestamp` and a `uuid`, so compare the decoder section, from byte offset 5,603,328 to the end of the file. In the published `gemma-4-26B-A4B-it-text.litertlm`, the decoder section's SHA-256 is `f5b95f5ff2b7def17fe0ac70833a4b942d3f06c85e6a2f6be7c66740a4a953e4`.
+
+On 2026-12-10, a byte-identical copy of the script ran from an empty work directory on an AWS r7i.4xlarge host, and the decoder section's SHA-256 matched the one above.
