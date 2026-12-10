@@ -5,7 +5,7 @@ From litert-lm 0.18.0 the runtime renders the template with minijinja on native 
 message `content` is a list of text parts, never a string (tools/chat_template_parts/README.md), and
 a map has no Python methods. A template written for transformers then drops the message (`content =
 ''` when not a string), raises (`'...' + content`, `message.get('k')`: "map has no method named get")
-or prints the list. Three edits, each applied only when the template cannot render without it:
+or prints the list. The converter tries these edits when a render differs:
   0. transformers' assistant-mask markers `{% generation %}` / `{% endgeneration %}` render nothing, but the
      runtime's rewrite removes only that exact form and minijinja has no such statement (`{%- generation %}` stops
      the render): each marker becomes an `if true` / `endif` with the same whitespace control;
@@ -13,18 +13,21 @@ or prints the list. Three edits, each applied only when the template cannot rend
      the None that .get returns); `(X['k'] if X['k'] is defined else none)` where the result meets
      an `is none` test. An explicit empty string or empty list default becomes a `default` filter;
   2. the dual form: LiteRT-LM's `format_content` macro prepended and every direct content read
-     (`message.content`, `message['content']`, `messages[0].content`) routed through it.
+     (`message.content`, `message['content']`, `messages[0].content`) routed through it;
+  3. a template that emits the tokenizer's EOS in its turns gets that literal in the bundle.
 
     uv run python scripts/chat_template_dual.py <template.jinja> [--out final.jinja] [--json proof.json]
 
 The candidate is rendered the runtime's way (tools/chat_template_prefix/desk_render.py: minijinja
 2.14.0, the runtime's rewrites of Python idioms, `none` = undefined, bos_token = eos_token = "", and
 the messages given as minijinja literals so no Python method leaks in); the reference is
-transformers' own render of the original (render_jinja_template, the same bos / eos), on c1 user,
+transformers' own render of the original (the converter uses tokenizer.apply_chat_template with the
+source's special tokens and accounts for a kept metadata BOS on the runtime side; the standalone
+template-file check has no tokenizer and uses empty BOS and EOS), on c1 user,
 c2 system + user, c3 user / assistant / user, c4 user with enable_thinking true and false (when the
 template reads it). A template that renders parts itself (its parts render keeps every text) is
 compared parts with parts; a template that needs the dual form is compared with the string render.
-form = unchanged / generation / get / dual and their joins (generation+get+dual); pass = every case
+form = unchanged / generation / get / dual / eos and their joins; pass = every case
 byte-identical. Exit 0 = pass, 1 = not. A template whose transformers render raises on a key the chat does not
 carry (fields: {"title": ""}) is compared with transformers' render with that key "" on every message, the way
 the runtime, which does not send it, renders it (empty_fields).
@@ -45,7 +48,6 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools" / "chat_template_prefix"))
-import desk_render  # noqa: E402
 
 # LiteRT-LM a8178d7d, models/qwen3/chat_template.jinja (Apache-2.0): the macro, byte for byte.
 FORMAT_CONTENT = """{%- macro format_content(content) -%}
@@ -225,6 +227,7 @@ def _result(fn):
 
 def render_native(source, chat, add_generation_prompt, extra=None):
     """Render native MiniJinja maps and sequences, including multimodal content parts."""
+    import desk_render
     body = desk_render.none_test_to_undefined(desk_render.edit_for_minijinja(source))
     env = desk_render.make_minijinja_env()
     env.add_template("t", "{% set messages = " + literal(chat) + " %}" + body)
@@ -236,13 +239,17 @@ def runtime_render(source, turns, form, extra):
     return _result(lambda: render_native(source, messages(turns, form), True, extra))
 
 
-def reference_render(source, turns, form, extra, fields=None):
-    """transformers' own render of the template (jinja2, Python methods), bos / eos bound to ""."""
+def reference_render(source, turns, form, extra, fields=None, tokenizer=None, *, eos_token=""):
+    """Use the same tokenizer and template as the post-export reference when one is available."""
     from transformers.utils.chat_template_utils import render_jinja_template
 
     def go():
-        out = render_jinja_template(conversations=[messages(turns, form, fields)], chat_template=source,
-                                    add_generation_prompt=True, bos_token="", eos_token="", **extra)
+        chat = messages(turns, form, fields)
+        if tokenizer is not None:
+            return tokenizer.apply_chat_template(chat, chat_template=source, tokenize=False,
+                                                 add_generation_prompt=True, **extra)
+        out = render_jinja_template(conversations=[chat], chat_template=source,
+                                    add_generation_prompt=True, bos_token="", eos_token=eos_token, **extra)
         rendered = out[0] if isinstance(out, tuple) else out
         return rendered[0]
     return _result(go)
@@ -251,6 +258,11 @@ def reference_render(source, turns, form, extra, fields=None):
 def same(a, b):
     return (a["ok"] and b["ok"] and a["text"] == b["text"]) or (
         not a["ok"] and not b["ok"] and a["error"] == b["error"])
+
+
+def prompt_matches(reference, runtime, start_token):
+    return (reference["ok"] and runtime["ok"] and bool(runtime["text"])
+            and start_token + runtime["text"] == reference["text"])
 
 
 def classify(turns, ref, got):
@@ -270,7 +282,7 @@ def classify(turns, ref, got):
 MISSING_FIELD = re.compile(r"'dict object' has no attribute '([A-Za-z_]\w*)'")
 
 
-def empty_fields(source, all_cases):
+def empty_fields(source, all_cases, tokenizer=None):
     """{key: ""} for the keys transformers names in a "'dict object' has no attribute" error on the cases' chat
     (NousResearch/Genstruct-7B reads message['title'].strip() on every message, 2026-12-09): transformers raises on
     a chat of role / content only, so no runtime form could match it. The runtime does not send such a key and
@@ -285,7 +297,7 @@ def empty_fields(source, all_cases):
     for _ in range(4):
         names = set()
         for _, t, x in all_cases:
-            r = reference_render(source, t, "string", x, fields)
+            r = reference_render(source, t, "string", x, fields, tokenizer)
             m = None if r["ok"] else MISSING_FIELD.search(r["error"])
             if m and m.group(1) not in ("role", "content"):
                 names.add(m.group(1))
@@ -299,18 +311,90 @@ def retains(turns, r):
     return r["ok"] and not LEAK.search(r["text"]) and all(t in r["text"] for _, t in turns)
 
 
-def prove(source):
+EOS_LITERAL_SAFE = re.compile(r"[^'\\\r\n{}%#]+")
+
+
+def replace_eos_variable(text, eos):
+    """(text with every eos_token variable inside {{ }} / {% %} replaced by the literal 'eos', count), through
+    chat_template_dual.edit_expressions (string literals, comments and the text between tags are left alone; an
+    attribute such as x.eos_token is not the variable). A template that assigns or loops over eos_token is not edited
+    (count 0)."""
+    import jinja2
+    if "eos_token" not in text:
+        return text, 0
+    try:
+        tree = jinja2.Environment(extensions=["jinja2.ext.loopcontrols"]).parse(text)
+    except jinja2.TemplateError:
+        return text, 0
+    # Allow reads in assignments, such as `set end_of_turn = eos_token`.
+    names = [n for n in tree.find_all(jinja2.nodes.Name) if n.name == "eos_token"]
+    if not names or any(n.ctx != "load" for n in names):
+        return text, 0
+    return edit_expressions(text, r"(?<![\w.])eos_token\b", lambda m: f"'{eos}'")
+
+
+def inline_eos_token(final, original, eos, basis, sp_bundle=False, fields=None, *, tokenizer=None, start_token=""):
+    """Keep a literal EOS only if a runtime case needs it, all renders match, and history still extends.
+    A raw SentencePiece tokenizer may split the literal control symbol. The converter uses the HF
+    tokenizer for this edit and verifies its prompt IDs on the bundled engine.
+    """
+    if sp_bundle or not isinstance(eos, str) or not EOS_LITERAL_SAFE.fullmatch(eos):
+        return final, 0
+    edited, count = replace_eos_variable(final, eos)
+    if not count:
+        return final, 0
+    all_cases = cases(original)
+    needed = False
+    for n, t, x in all_cases:
+        form = basis[n]
+        want = reference_render(original, t, form, x, fields, tokenizer, eos_token=eos)
+        if not prompt_matches(want, runtime_render(edited, t, "parts", x), start_token):
+            return final, 0
+        if form == "string" and not prompt_matches(want, runtime_render(edited, t, "string", x), start_token):
+            return final, 0
+        if n in RUNTIME_CASES and not prompt_matches(want, runtime_render(final, t, "parts", x), start_token):
+            needed = True
+    if not needed:
+        return final, 0
+    # LiteRT-LM's multi-turn rule (tools/chat_template_prefix/README.md): before each message the render of the
+    # history without a generation prompt must be the start of the render with the new user message and one. The
+    # cases above render with a generation prompt only, so a template that also writes eos_token in its
+    # no-generation branch would pass them and then fail message 2 on the device. Wherever the unedited template keeps
+    # the rule, the edited one must too
+
+    def keeps_rule(text, turns, extra):
+        old = render_native(text, messages(turns[:-1], "parts"), False, extra)
+        return render_native(text, messages(turns, "parts"), True, extra).startswith(old)
+    for n, t, x in all_cases:
+        if len(t) < 2:
+            continue
+        try:
+            before = keeps_rule(final, t, x)
+        except Exception:  # noqa: BLE001 - the history alone does not render: the runtime meets that without the edit too
+            continue
+        try:
+            after = keeps_rule(edited, t, x)
+        except Exception:  # noqa: BLE001
+            after = False
+        if before and not after:
+            return final, 0
+    return edited, count
+
+
+def prove(source, *, tokenizer=None, start_token=""):
     """(record, final template). record: form, edits, per-case classes, basis and hashes, pass."""
+    oracle = "tokenizer.apply_chat_template" if tokenizer is not None else "render_jinja_template"
     record = {"original_sha256": sha(source), "form": None, "edits": {}, "final_sha256": None,
               "oracle": f"minijinja {importlib.metadata.version('minijinja')} (runtime settings, "
-                        "literal messages) against transformers render_jinja_template",
+                        f"literal messages, start_token={start_token!r}) against transformers {oracle}",
               "macro": MACRO_SOURCE, "macro_sha256": sha(FORMAT_CONTENT),
               "classes": {}, "basis": {}, "cases": {}, "pass": False, "reason": None,
               "unwrapped": None, "fields": {}}
     all_cases = cases(source)
-    fields = empty_fields(source, all_cases)
+    fields = empty_fields(source, all_cases, tokenizer)
     record["fields"] = fields
-    ref = {n: {f: reference_render(source, t, f, x, fields) for f in ("string", "parts")} for n, t, x in all_cases}
+    ref = {n: {f: reference_render(source, t, f, x, fields, tokenizer) for f in ("string", "parts")}
+           for n, t, x in all_cases}
     record["classes"] = {n: classify(t, ref[n]["string"], runtime_render(source, t, "parts", x))
                          for n, t, x in all_cases}
     # each case is compared with transformers' string render, or with its parts render when the
@@ -324,8 +408,14 @@ def prove(source):
             got_p = runtime_render(text, t, "parts", x)
             want = ref[n][basis[n]]
             out[n] = {"basis": basis[n], "reference": _h(want), "runtime_parts": _h(got_p),
-                      "equal": same(want, got_p) and want["ok"]}
+                      "equal": prompt_matches(want, got_p, start_token)}
         return out
+
+    def try_eos(text):
+        if tokenizer is None:
+            return text, 0
+        return inline_eos_token(text, source, tokenizer.eos_token, basis, fields=fields,
+                                tokenizer=tokenizer, start_token=start_token)
 
     form, final = [], source
     checked = matches(final)
@@ -341,17 +431,26 @@ def prove(source):
             record["edits"].update(counts)
             form.append("get")
             checked = matches(final)
+    n_eos = 0
     if not all(c["equal"] for c in checked.values()):
-        final, n = wrap_content_reads(final)
+        final, n_eos = try_eos(final)
+        if n_eos:
+            checked = matches(final)
+    if not all(c["equal"] for c in checked.values()):
+        wrapped, n = wrap_content_reads(final)
         if n:
             record["edits"]["format_content"] = n
             form.append("dual")
             basis = {k: "string" for k in basis}  # the dual form gives the string prompt
+            final, n_eos = try_eos(wrapped)
             checked = matches(final)
             for name, t, x in all_cases:  # and the string form still renders the same
                 got_s = runtime_render(final, t, "string", x)
                 checked[name]["runtime_string"] = _h(got_s)
-                checked[name]["equal"] = checked[name]["equal"] and same(ref[name]["string"], got_s)
+                checked[name]["equal"] &= prompt_matches(ref[name]["string"], got_s, start_token)
+    if n_eos:
+        record["edits"]["eos_literal"] = n_eos
+        form.append("eos")
     record["form"] = "+".join(form) or "unchanged"
     record["basis"] = {n: c["basis"] for n, c in checked.items()}
     record["cases"] = checked

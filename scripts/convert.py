@@ -125,6 +125,8 @@ import vlm_route  # noqa: E402
 import tts_route  # noqa: E402
 import gemma4_v2  # noqa: E402
 import remote_code  # noqa: E402
+# Keep the EOS helpers available to callers of the converter.
+from chat_template_dual import inline_eos_token, prove, replace_eos_variable  # noqa: E402, F401
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 INT4_RECIPE = REPO_ROOT / "recipes" / "qwen3_int4_block32_octav.json"
@@ -700,6 +702,16 @@ def _leading(text, token):
     return n
 
 
+def start_token_counts(source, bos):
+    """Leading BOS counts in the reference and in the bundle with its metadata start token."""
+    if not source:
+        return None
+    msgs = [{"role": "user", "content": "x"}]
+    reference = _render_template(source, bos, msgs)
+    runtime = _render_template(source, "", msgs)
+    return _leading(reference, bos), _leading(runtime, bos) + 1
+
+
 def drop_start_token_in_process(bundle):
     """granite_work/drop_start_token.py's edit (remove the leading start_token
     block of LlmMetadata) through litert_lm_builder's unpack/pack in this
@@ -773,21 +785,16 @@ def ensure_no_spurious_start_token(bundle, tokenizer_src, report, in_process=Fal
     if tok.bos_token is None:
         return
     bos = tok.bos_token
-    msgs = [{"role": "user", "content": "x"}]
     source = single_template(getattr(tok, "chat_template", None))[0]
     try:
-        reference = _render_template(source, bos, msgs) if source else None
-        runtime = _render_template(source, "", msgs) if source else None
+        counts = start_token_counts(source, bos)
     except Exception as e:
-        reference = runtime = None
+        counts = None
         report["decisions"]["start_token_guard"] = f"unverified ({type(e).__name__})"
-    if reference is None or runtime is None:
+    if counts is None:
         print("start-token guard: template did not render — left alone")
         return
-
-    want = _leading(reference, bos)          # what the model was served
-    from_template = _leading(runtime, bos)   # what the engine's render supplies
-    have = from_template + 1                 # + the metadata start_token (R1)
+    want, have = counts
     report["decisions"]["start_token_bos"] = {"reference": want, "bundle": have}
     if have == want:
         report["decisions"].setdefault("start_token", "kept_matches_reference")
@@ -1491,19 +1498,24 @@ def sp_missing_used(tok):
 
 
 def install_tokenizer_json_for_added(report):
-    """When tokenizer.model lacks tokens that tokenizer.json adds and the prompts use (sp_missing_used), the export
-    packs the HF tokenizer.json instead: export_tokenizer goes its save_pretrained way when vocab_file is unset for
-    the call. The decision names the file the export wrote."""
+    """Pack the HF tokenizer for missing added tokens and proven EOS edits.
+
+    SentencePiece can hold EOS as a control ID while splitting its spelling in prompt text.
+    Unsetting vocab_file for the export selects the tokenizer used by apply_chat_template.
+    """
     from litert_torch.generative.export_hf.core import export_lib
     export_tokenizer = export_lib.export_tokenizer
 
     def guarded(source_model_artifacts, *a, **k):
         tok = source_model_artifacts.tokenizer
         used = sp_missing_used(tok)
-        if not used:
+        template = report["decisions"].get("template") or {}
+        eos_literal = (template.get("edits") or {}).get("eos_literal")
+        sp_eos = eos_literal and str(getattr(tok, "vocab_file", "")).endswith("tokenizer.model")
+        if not (used or sp_eos):
             return export_tokenizer(source_model_artifacts, *a, **k)
-        print(f"tokenizer: tokenizer.model lacks {len(used)} added token(s) the prompts use (first {used[:3]}); the "
-              "bundle gets the HF tokenizer.json instead")
+        reason = "the chat template writes a literal EOS" if sp_eos else f"missing added tokens {used[:3]}"
+        print(f"tokenizer: packing the HF tokenizer.json ({reason})")
         vocab_file = tok.vocab_file
         tok.vocab_file = None
         try:
@@ -2884,88 +2896,6 @@ def finish_conversion(args, report, out_dir, bundle, lock, lock_path, *, recipe=
     sys.exit(0 if report["status"] in ("converted_pass", "smoke_pass") else 1)
 
 
-EOS_LITERAL_SAFE = re.compile(r"[^'\\\r\n{}%#]+")
-
-
-def replace_eos_variable(text, eos):
-    """(text with every eos_token variable inside {{ }} / {% %} replaced by the literal 'eos', count), through
-    chat_template_dual.edit_expressions (string literals, comments and the text between tags are left alone; an
-    attribute such as x.eos_token is not the variable). A template that assigns or loops over eos_token is not edited
-    (count 0)."""
-    from chat_template_dual import edit_expressions
-    if re.search(r"\{%[-+]?\s*(?:set|for)\b[^%]*\beos_token\b", text):
-        return text, 0
-    return edit_expressions(text, r"(?<![\w.])eos_token\b", lambda m: f"'{eos}'")
-
-
-def inline_eos_token(final, original, eos, basis, sp_bundle=False, fields=None):
-    """(template, count). The runtime renders eos_token as "" (scripts/chat_template_dual.py binds it so for the
-    same reason), while transformers renders the tokenizer's eos_token. A template that writes it inside the turns
-    the runtime renders (OLMoE / Tulu after each assistant turn, Zephyr and TinyLlama-Chat after every message) gives
-    the runtime a prompt without the end-of-turn token, and check_runtime_template stops it (allenai/OLMoE-1B-7B-0125-
-    Instruct, 2026-12-09: "the runtime's prompt for c3 is not what transformers renders"). When transformers' render
-    of any case changes with the real eos_token (bos "" on both sides, as the proof has it), the variable becomes the
-    eos string as a literal, and the edit is kept only when the runtime's render of the edited template equals
-    transformers' render with the real eos_token in every case, the way prove() compares; otherwise the template is
-    returned unchanged (the runtime check then decides as before). Not for a bundle whose tokenizer is the
-    SentencePiece tokenizer.model (sp_bundle): SentencePiece does not read a control symbol such as </s> from text, so
-    the literal would not become the eos id there (the verifier's point, 2026-12-09); check_runtime_template also
-    compares the runtime's token ids of each prompt with transformers' when this edit is in."""
-    from chat_template_dual import RUNTIME_CASES, cases, messages, runtime_render
-    from transformers.utils.chat_template_utils import render_jinja_template
-    if sp_bundle or not isinstance(eos, str) or not EOS_LITERAL_SAFE.fullmatch(eos) \
-            or not re.search(r"\beos_token\b", final):
-        return final, 0
-    all_cases = cases(original)
-
-    def ref(turns, form, extra, e):
-        # the message keys the proof set to "" (prove()'s fields), as the reference renders them
-        out = render_jinja_template(conversations=[messages(turns, form, fields)], chat_template=original,
-                                    add_generation_prompt=True, bos_token="", eos_token=e, **extra)
-        return (out[0] if isinstance(out, tuple) else out)[0]
-    try:
-        want = {n: {f: ref(t, f, x, eos) for f in ("string", basis.get(n, "string"))} for n, t, x in all_cases}
-        # decided on the cases check_runtime_template renders on the runtime (c1-c3): an eos that matters only in c4
-        # (enable_thinking) would be edited in and then never appear in a prompt the runtime check reads
-        if all(want[n]["string"] == ref(t, "string", x, "") for n, t, x in all_cases if n in RUNTIME_CASES):
-            return final, 0  # the real eos_token changes no case the runtime renders
-    except Exception:  # noqa: BLE001 - a case transformers cannot render: leave the template to the checks
-        return final, 0
-    edited, count = replace_eos_variable(final, eos)
-    if not count:
-        return final, 0
-    for n, t, x in all_cases:
-        got_p = runtime_render(edited, t, "parts", x)
-        got_s = runtime_render(edited, t, "string", x)
-        if not (got_p["ok"] and got_p["text"] == want[n][basis.get(n, "string")]
-                and got_s["ok"] and got_s["text"] == want[n]["string"]):
-            return final, 0
-    # LiteRT-LM's multi-turn rule (tools/chat_template_prefix/README.md): before each message the render of the
-    # history without a generation prompt must be the start of the render with the new user message and one. The
-    # cases above render with a generation prompt only, so a template that also writes eos_token in its
-    # no-generation branch would pass them and then fail message 2 on the device. Wherever the unedited template keeps
-    # the rule, the edited one must too
-    from chat_template_dual import render_native
-
-    def keeps_rule(text, turns, extra):
-        old = render_native(text, messages(turns[:-1], "parts"), False, extra)
-        return render_native(text, messages(turns, "parts"), True, extra).startswith(old)
-    for n, t, x in all_cases:
-        if len(t) < 2:
-            continue
-        try:
-            before = keeps_rule(final, t, x)
-        except Exception:  # noqa: BLE001 - the history alone does not render: the runtime meets that without the edit too
-            continue
-        try:
-            after = keeps_rule(edited, t, x)
-        except Exception:  # noqa: BLE001
-            after = False
-        if before and not after:
-            return final, 0
-    return edited, count
-
-
 def prepare_template(report, export_src, out_dir):
     """Prove the template the export would embed (the tokenizer's chat_template, its
     "default" one for a set of named templates) renders on the runtime as transformers
@@ -2976,7 +2906,6 @@ def prepare_template(report, export_src, out_dir):
     be proven, or a named set with no default, stops the run before the export (no
     bundle)."""
     from transformers import AutoTokenizer
-    from chat_template_dual import prove, sha
     tok = AutoTokenizer.from_pretrained(str(export_src))
     tmpl, named = single_template(tok.chat_template)
     if named is not None and tmpl is None:
@@ -2991,7 +2920,16 @@ def prepare_template(report, export_src, out_dir):
         report["decisions"]["template"] = {"form": "none", **({"absent": True} if absent else {})}
         return {"form": "none", "reason": "the tokenizer has no single string chat template"}, None
     report["stage"] = "template"
-    proof, final = prove(tmpl)
+    # The engine supplies a kept metadata BOS outside the Jinja render.
+    start_token = ""
+    if tok.bos_token:
+        try:
+            counts = start_token_counts(tmpl, tok.bos_token)
+            if counts and counts[0] == counts[1]:
+                start_token = tok.bos_token
+        except Exception:  # the post-export guard also leaves an unrenderable probe unverified
+            pass
+    proof, final = prove(tmpl, tokenizer=tok, start_token=start_token)
     record = {k: proof.get(k) for k in ("form", "edits", "original_sha256", "final_sha256", "classes",
                                         "basis", "cases", "oracle", "macro", "macro_sha256", "fields")}
     report["decisions"]["template"] = {k: record[k] for k in ("form", "edits", "classes", "basis")}
@@ -3002,17 +2940,6 @@ def prepare_template(report, export_src, out_dir):
     if not proof["pass"]:
         fail(f"content read left unwrapped: {proof['unwrapped']}" if proof.get("unwrapped")
              else proof["reason"], stage="template")
-    # export_tokenizer copies tokenizer.model into the bundle when the tokenizer's vocab_file is one
-    # (unless it lacks added tokens: then the bundle gets tokenizer.json, install_tokenizer_json_for_added)
-    sp_bundle = str(getattr(tok, "vocab_file", "") or "").endswith("tokenizer.model") and not sp_missing_used(tok)
-    final, n_eos = inline_eos_token(final, tmpl, tok.eos_token, proof["basis"], sp_bundle, proof.get("fields"))
-    if n_eos:
-        record["edits"] = {**(record["edits"] or {}), "eos_literal": n_eos}
-        record["form"] = "eos" if record["form"] == "unchanged" else record["form"] + "+eos"
-        record["final_sha256"] = sha(final)
-        report["decisions"]["template"] = {k: record[k] for k in ("form", "edits", "classes", "basis")}
-        print(f"chat template: eos_token inside the turns -> the literal {tok.eos_token!r} ({n_eos} place(s); "
-              "the runtime renders the variable as \"\", transformers as the token)")
     if named is not None:
         # the export reads tokenizer.chat_template (the whole set) unless it gets the override: always write it
         record["named"] = {"names": named, "embedded": "default"}

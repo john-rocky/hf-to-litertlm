@@ -87,6 +87,14 @@ class Inline(unittest.TestCase):
                 continue
             self.assertEqual(runtime_render(edited, t, "parts", x)["text"], transformers_render(TINY, t, "</s>"), name)
 
+    def test_eos_alias_in_a_parts_template(self):
+        from chat_template_dual import Q, runtime_render
+        template = ("{% set end = eos_token %}{% for m in messages %}"
+                    "{% for p in m.content %}{{ p.text }}{% endfor %}{{ end }}{% endfor %}")
+        _, (edited, n) = self.run_case(template, "<end>")
+        self.assertEqual(n, 1)
+        self.assertEqual(runtime_render(edited, [("user", Q)], "parts", {})["text"], Q + "<end>")
+
     def test_sentencepiece_bundle_left_alone(self):
         from chat_template_dual import prove
         proof, final = prove(TINY)

@@ -124,6 +124,38 @@ class Export(unittest.TestCase):
             self.assertTrue(out.tokenizer_model_path.endswith("tokenizer.model"), out.tokenizer_model_path)
             self.assertNotIn("tokenizer_bundle", self.report["decisions"])
 
+    def test_eos_in_the_prompt_uses_the_hf_tokenizer_and_proves_the_final_bytes(self):
+        from chat_template_dual import cases, messages, render_native, sha
+        from tokenizers import Tokenizer
+        template = ("{{ bos_token }}{% for m in messages %}"
+                    "{{ m.role + ':' + m.content + eos_token }}{% endfor %}")
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as w:
+            tok = llama_tokenizer(d, template=template)
+            tok.save_pretrained(d)
+            record, override = cv.prepare_template(self.report, Path(d), Path(w))
+            out = self.export(tok, w)
+            self.assertEqual(Path(out.tokenizer_model_path).name, "tokenizer.json")
+            packed = Tokenizer.from_file(out.tokenizer_model_path)
+            for name, turns, extra in cases(template):
+                want = tok.apply_chat_template(messages(turns, "string"), tokenize=False,
+                                               add_generation_prompt=True)
+                got = render_native(override.read_text(), messages(turns, "parts"), True, extra)
+                self.assertEqual(tok.bos_token + got, want, name)
+                self.assertEqual(record["cases"][name]["reference"]["sha256"], sha(want))
+                self.assertEqual(packed.encode(got, add_special_tokens=False).ids,
+                                 tok.encode(got, add_special_tokens=False))
+
+    def test_unrepaired_token_variable_mismatch_stops_before_export(self):
+        template = ("{% for m in messages %}{{ m.role + ':' + m.content }}{{ unk_token }}"
+                    "{% endfor %}")
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as w:
+            tok = llama_tokenizer(d, template=template)
+            tok.save_pretrained(d)
+            with self.assertRaises(SystemExit) as stop:
+                cv.prepare_template(self.report, Path(d), Path(w))
+            self.assertEqual(stop.exception.code, 3)
+            self.assertFalse((Path(w) / "chat_template.bundle.jinja").exists())
+
 
 if __name__ == "__main__":
     unittest.main()
