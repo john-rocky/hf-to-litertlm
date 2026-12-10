@@ -9,9 +9,8 @@ files and the safetensors; the repo's .py files are never downloaded.
 
 Each entry is pinned to the git blob ids of the repo code it was written from. A repo whose code differs (a new
 revision, a finetune with edited code) is refused until the writer is checked against the new code again.
-`reference` names a measured float32 run of the author's model (verify_quality.py --reference format, or for a
-family without a chat template the rows verify_continuation.py --reference reads) for one exact repo@revision; the
-exit gate uses it only for that revision.
+`reference` maps an exact repo@revision to the author's measured float32 chat answers (verify_quality.py)
+or raw-text continuations (verify_continuation.py). The exit gate selects the matching kind of reference.
 
     from remote_code import RECIPES, vet
 """
@@ -60,6 +59,9 @@ RECIPES = {
         leaves_out="positions beyond the exported 1024-token cache and native parsing of tool calls",
         template_sha256="68133a236843875dba48156dad9ff9835ed93d3eb8bc1f68a5eb66a648e38f5a",
         pipeline_tag="text-generation",
+        # Base shares the chat template, but its name selects the continuation gate.
+        reference={"empero-ai/Quark-150M-1M-Base@b6326f39ef238a82dcb43455cb30097f0b70de3d":
+                   "quark_work/reference_continuations_base.json"},
         requires={"auto_map": {"AutoConfig": "configuration_quark.QuarkConfig",
                                "AutoModelForCausalLM": "modeling_quark.QuarkForCausalLM"},
                   "architectures": ["QuarkForCausalLM"], "tie_word_embeddings": True,

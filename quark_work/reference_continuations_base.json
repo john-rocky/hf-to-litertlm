@@ -1,0 +1,251 @@
+{
+ "kind": "continuation_reference",
+ "model": "empero-ai/Quark-150M-1M-Base",
+ "revision": "b6326f39ef238a82dcb43455cb30097f0b70de3d",
+ "dtype": "float32",
+ "device": "cpu",
+ "source": "Author QuarkForCausalLM, eager CPU greedy decoding with use_cache=False",
+ "new_tokens": 12,
+ "stop": [
+  0,
+  9,
+  32769
+ ],
+ "prompts": [
+  {
+   "prompt": "Photosynthesis is the process by which",
+   "source_prompt_ids": [
+    0,
+    4923,
+    23116,
+    21629,
+    314,
+    275,
+    1074,
+    438,
+    535
+   ],
+   "source_generated_ids": [
+    3823,
+    3247,
+    13860,
+    776,
+    1829,
+    23,
+    803,
+    314,
+    275,
+    1074,
+    438,
+    535
+   ],
+   "source_text": " plants convert sunlight into energy. It is the process by which"
+  },
+  {
+   "prompt": "When the train pulled into the station,",
+   "source_prompt_ids": [
+    0,
+    3216,
+    275,
+    5135,
+    16064,
+    776,
+    275,
+    7391,
+    21
+   ],
+   "source_generated_ids": [
+    275,
+    10418,
+    1521,
+    21,
+    802,
+    50,
+    468,
+    86,
+    8712,
+    21,
+    578,
+    353
+   ],
+   "source_text": " the driver said, “I’m sorry, but I"
+  },
+  {
+   "prompt": "The largest planet in our solar system is",
+   "source_prompt_ids": [
+    0,
+    522,
+    4207,
+    5974,
+    297,
+    996,
+    6324,
+    929,
+    314
+   ],
+   "source_generated_ids": [
+    275,
+    3827,
+    23,
+    803,
+    314,
+    275,
+    891,
+    5974,
+    297,
+    996,
+    6324,
+    929
+   ],
+   "source_text": " the Earth. It is the only planet in our solar system"
+  },
+  {
+   "prompt": "A simple recipe for tomato soup begins with",
+   "source_prompt_ids": [
+    0,
+    42,
+    2262,
+    16964,
+    352,
+    17051,
+    18691,
+    8232,
+    391
+   ],
+   "source_generated_ids": [
+    267,
+    2262,
+    16964,
+    352,
+    17051,
+    18691,
+    23,
+    208,
+    22,
+    330,
+    5426,
+    17051
+   ],
+   "source_text": " a simple recipe for tomato soup.\n- 1 cup tomato"
+  },
+  {
+   "prompt": "def fibonacci(n):\n    if n <= 1:",
+   "source_prompt_ids": [
+    0,
+    1487,
+    6020,
+    12366,
+    17,
+    87,
+    864,
+    452,
+    508,
+    309,
+    3360,
+    330,
+    35
+   ],
+   "source_generated_ids": [
+    479,
+    877,
+    309,
+    452,
+    877,
+    6020,
+    12366,
+    17,
+    87,
+    22,
+    26,
+    18
+   ],
+   "source_text": "\n        return n\n    return fibonacci(n-1)"
+  },
+  {
+   "prompt": "The opposite sides of a rectangle are",
+   "source_prompt_ids": [
+    0,
+    522,
+    4279,
+    1830,
+    302,
+    267,
+    5147,
+    380
+   ],
+   "source_generated_ids": [
+    1412,
+    297,
+    1397,
+    23,
+    208,
+    208,
+    26,
+    23,
+    5352,
+    1588,
+    21,
+    5411
+   ],
+   "source_text": " equal in area.\n\n1. Nov 11, 2015"
+  },
+  {
+   "prompt": "To convert a temperature from Celsius to Fahrenheit,",
+   "source_prompt_ids": [
+    0,
+    1723,
+    3247,
+    267,
+    2738,
+    475,
+    17436,
+    303,
+    19099,
+    21
+   ],
+   "source_generated_ids": [
+    396,
+    681,
+    303,
+    3191,
+    275,
+    2738,
+    297,
+    17436,
+    438,
+    732,
+    24,
+    30
+   ],
+   "source_text": " you need to multiply the temperature in Celsius by 9/5"
+  },
+  {
+   "prompt": "At the edge of the forest stood",
+   "source_prompt_ids": [
+    0,
+    3707,
+    275,
+    3877,
+    302,
+    275,
+    5548,
+    23154
+   ],
+   "source_generated_ids": [
+    267,
+    1239,
+    21,
+    5523,
+    22,
+    4042,
+    24765,
+    4430,
+    23,
+    803,
+    556,
+    267
+   ],
+   "source_text": " a small, dark-skinned animal. It was a"
+  }
+ ]
+}

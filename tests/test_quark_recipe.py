@@ -1,4 +1,5 @@
 """Quark's static writer is restricted to the reviewed code and attention layout."""
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -27,3 +28,15 @@ class QuarkRecipe(unittest.TestCase):
             with self.subTest(reason=reason), self.assertRaises(Refused) as caught:
                 vet("quark", cfg, blobs, "text-generation", "changed template")
             self.assertEqual(caught.exception.reason, reason)
+
+    def test_base_reference_is_pinned_to_its_measured_revision(self):
+        from verify_continuation import NEW_TOKENS, OPENINGS
+        references = RECIPES["quark"].reference
+        base = "empero-ai/Quark-150M-1M-Base@b6326f39ef238a82dcb43455cb30097f0b70de3d"
+        measurement = json.loads((ROOT / references[base]).read_text())
+        self.assertEqual(base, f"{measurement['model']}@{measurement['revision']}")
+        self.assertEqual(measurement["kind"], "continuation_reference")
+        self.assertEqual(measurement["dtype"], "float32")
+        self.assertEqual(measurement["new_tokens"], NEW_TOKENS)
+        self.assertEqual(measurement["stop"], [0, 9, 32769])
+        self.assertEqual([row["prompt"] for row in measurement["prompts"]], list(OPENINGS))

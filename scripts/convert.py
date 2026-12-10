@@ -2315,16 +2315,23 @@ def main():
                    f"the {cfg['model_type']} recipe was checked with {' and '.join(remote.recipes)} weights only",
                    f"rerun with --recipe {remote.recipes[0]}")
         measured_ref = remote.reference.get(f"{args.model}@{sha}")
-        if remote.template_sha256 is None and not remote.chat_in_code and not measured_ref:
-            # the continuation check cannot load the repo's code: it compares with continuations measured from it
-            refuse(report, "remote_recipe_reference",
-                   f"the {cfg['model_type']} recipe has measured float32 continuations only for "
-                   f"{', '.join(sorted(remote.reference))}",
-                   "not converted: measure the author's continuations for this revision first")
+        if remote.template_sha256 is None and not remote.chat_in_code:
+            report["decisions"]["template"] = {"form": "none", "absent": True}
+            if not measured_ref:
+                # the continuation check cannot load the repo's code: it compares with continuations measured from it
+                refuse(report, "remote_recipe_reference",
+                       f"the {cfg['model_type']} recipe has measured float32 continuations only for "
+                       f"{', '.join(sorted(remote.reference))}",
+                       "not converted: measure the author's continuations for this revision first")
         if measured_ref and not args.reference:
-            args.reference = str(REPO_ROOT / measured_ref)
-            report["decisions"]["reference"] = measured_ref
-            print(f"NOTE: exit gate bar from the author's measured float32 run ({measured_ref})")
+            # A base checkpoint can have a chat template. Its measured continuations
+            # apply to the default gate, while --no-base asks the chat questions.
+            path = REPO_ROOT / measured_ref
+            raw_rows = json.loads(path.read_text()).get("kind") == "continuation_reference"
+            if raw_rows == uses_continuation_gate(report["decisions"]):
+                args.reference = str(path)
+                report["decisions"]["reference"] = measured_ref
+                print(f"NOTE: exit gate uses the author's measured float32 run ({measured_ref})")
     # The lock covers the generic stock path from a plain repo; an adapter merge,
     # a rope-normalized source and a family recipe carry none yet.
     lockable = not (is_adapter or normalized_dir or recipe or remote or report["decisions"].get(
@@ -2389,15 +2396,12 @@ def main():
         raw = AutoTokenizer.from_pretrained(export_src, revision=sha, trust_remote_code=False).chat_template
         if raw is None or (isinstance(raw, str) and not raw.strip()):
             report["decisions"]["template"] = {"form": "none", "absent": True}
-    elif remote and remote.template_sha256 is None and not remote.chat_in_code:
-        # vet() matched the repo's absent template: the recipe's measured continuations are the bar
-        report["decisions"]["template"] = {"form": "none", "absent": True}
 
     continuation_source = None
     if uses_continuation_gate(report["decisions"]):
         # Read the original checkpoint even if the exporter needed a normalized config.
         continuation_source = args.model if normalized_dir else export_src
-        if args.reference:
+        if args.reference and not remote:
             print("NOTE: --reference applies to chat questions; comparing continuations with the pinned source")
 
     # ---------------- the source model before the export (--source-check) ----------------
