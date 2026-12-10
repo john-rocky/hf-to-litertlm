@@ -74,7 +74,7 @@ adaptation for the runtime). It adds only:
      numind/NuExtract3 (4.5B finetune) 8/8 with template byte-equal and
      greedy A/B/C proven.
 
-  5. one source normalization — hunyuan_v1_dense's `rope_scaling` (dynamic +
+  5. one source normalization — hunyuan_v1_dense's `rope_scaling` or `rope_parameters` (dynamic +
      alpha) resolves to a STATIC rope in transformers, but the leftover
      data-dependent growth branch kills torch.export; the baked-theta
      snapshot it exports instead is bitwise-equal to the HF reference
@@ -289,8 +289,8 @@ def zamba2_preport_guard(report, cfg):
                "ask the model author to re-serialize: load with transformers <=4.48 "
                "and save_pretrained with >=4.49, then convert the re-serialized repo")
 
-def normalize_static_alpha_rope(report, model_id, cfg, out_dir, revision=None):
-    """hunyuan_v1_dense ships `rope_scaling: {type: dynamic, alpha: ...}`, but
+def normalize_static_alpha_rope(report, model_id, cfg, out_dir, revision=None, *, check=False):
+    """hunyuan_v1_dense ships dynamic alpha in rope_scaling or rope_parameters, but
     transformers 5.14.1 resolves it STATICALLY at init —
     modeling_hunyuan_v1_dense ("DynamicNTKAlphaRotary - unique to this model")
     computes base = rope_theta * alpha**(head_dim/(head_dim-2)) once. The
@@ -298,13 +298,27 @@ def normalize_static_alpha_rope(report, model_id, cfg, out_dir, revision=None):
     its data-dependent `seq_len > max_seq_len_cached` guard is what kills
     torch.export (GuardOnDataDependentSymNode on Eq(u0, 1), measured
     2026-08-27 on tencent/Hy-MT2-1.8B). Baking the resolved base into
-    rope_theta and dropping rope_scaling is bitwise-identical to the HF
+    rope_theta and dropping rope_scaling / rope_parameters is bitwise-identical to the HF
     reference (inv_freq and teacher-forced logits, measured) for all
     seq_len <= max_position_embeddings — the dropped branch only fires past
     that, far beyond any bundle context. Returns a local hub-format dir whose
     config carries the baked value; everything else symlinks into the HF
     cache."""
+    if cfg.get("model_type") != "hunyuan_v1_dense" or not cfg.get("head_dim"):
+        return None
+    rope = cfg.get("rope_scaling")
+    # Resaved configs keep theta inside rope_parameters. The initial alpha frequencies
+    # cover the whole export when its cache cannot reach the growth branch.
+    if not rope and EXPORT_DEFAULTS["cache_length"] <= (cfg.get("max_position_embeddings") or 0):
+        rope = cfg.get("rope_parameters")
+    if not rope or rope.get("rope_type", rope.get("type")) != "dynamic" or not rope.get("alpha"):
+        return None
+    if check:
+        report["decisions"]["rope_normalization"] = "would_apply_static_alpha_bake"
+        return None
+
     from huggingface_hub import snapshot_download
+    from transformers.models.hunyuan_v1_dense.configuration_hunyuan_v1_dense import HunYuanDenseV1Config
     snap = Path(snapshot_download(model_id, revision=revision,
                                   ignore_patterns=["*.png", "*.jpg", "train/*"]))
     norm = out_dir / "rope_normalized_src"
@@ -316,16 +330,17 @@ def normalize_static_alpha_rope(report, model_id, cfg, out_dir, revision=None):
         if not dst.exists():
             dst.symlink_to(f.resolve())
     dim = cfg["head_dim"]
-    baked = cfg["rope_theta"] * cfg["rope_scaling"]["alpha"] ** (dim / (dim - 2))
-    norm_cfg = {k: v for k, v in cfg.items() if k != "rope_scaling"}
+    theta = rope.get("rope_theta", cfg.get("rope_theta", HunYuanDenseV1Config.default_theta))
+    baked = theta * rope["alpha"] ** (dim / (dim - 2))
+    norm_cfg = {k: v for k, v in cfg.items() if k not in ("rope_scaling", "rope_parameters")}
     norm_cfg["rope_theta"] = baked
     (norm / "config.json").write_text(json.dumps(norm_cfg, indent=1))
     report["decisions"]["rope_normalization"] = {
-        "from": dict(cfg["rope_scaling"]),
+        "from": dict(rope),
         "baked_rope_theta": baked,
         "faithful_up_to": cfg.get("max_position_embeddings"),
     }
-    print(f"NOTE: rope_scaling type=dynamic alpha={cfg['rope_scaling']['alpha']} "
+    print(f"NOTE: dynamic RoPE alpha={rope['alpha']} "
           f"resolves statically in transformers — baked rope_theta={baked:.6g} and "
           "dropped the untraceable growth branch (bitwise-equal below "
           f"{cfg.get('max_position_embeddings')} positions)")
@@ -2240,13 +2255,7 @@ def main():
         gate_backend = hybrid_gate_backend(report, cfg)
         if cfg.get("model_type") == "zamba2":
             zamba2_preport_guard(report, cfg)
-        rope = cfg.get("rope_scaling") or {}
-        if (cfg.get("model_type") == "hunyuan_v1_dense" and cfg.get("head_dim")
-                and rope.get("type") == "dynamic" and rope.get("alpha")):
-            if args.check:
-                report["decisions"]["rope_normalization"] = "would_apply_static_alpha_bake"
-            else:
-                normalized_dir = normalize_static_alpha_rope(report, args.model, cfg, out_dir, sha)
+        normalized_dir = normalize_static_alpha_rope(report, args.model, cfg, out_dir, sha, check=args.check)
         if cfg.get("model_type") == "qwen3_vl":
             if args.check:
                 report["decisions"]["vlm_text_extraction"] = "would_extract_qwen3_text"

@@ -54,7 +54,7 @@
         "trace"
       ],
       "match": "GuardOnDataDependentSymNode|data-dependent",
-      "hint": "a data-dependent branch in the model's forward stops torch.export; open a model request with the guard expression (scripts/convert.py normalize_static_alpha_rope removes one such branch by baking the config)",
+      "hint": "the converter already bakes Hunyuan dynamic-alpha RoPE into a static rope; for any other guard, open a model request (https://github.com/john-rocky/hf-to-litertlm/issues/new?template=model-request.yml) with the model ID, revision, guard expression and the traceback lines in the model's code",
       "source": "tencent/Hy-MT2-1.8B: GuardOnDataDependentSymNode on Eq(u0, 1) in the dynamic rope growth branch (2026-08-27)"
     },
     {
