@@ -51,6 +51,29 @@ KLM_PLAIN_ROPE_BLOB = "6e6a29ad232bc8fa9b23766a2d918653b14ce98b"
 
 
 RECIPES = {
+    "quark": Recipe(
+        script="quark_work/convert_quark.py",
+        code_blobs={"configuration_quark.py": "ec0d38ba8aea811ee72213792881f65f8f965158",
+                    "modeling_quark.py": "bfaf316e7609d01b75f5d9a9dff59f19696051b0"},
+        measured="empero-ai/Quark-150M-1M-RL@09fc28cd695b1e56a02e63266dff774d84ba6c31: "
+                 "quark_work/quark_parity.py",
+        leaves_out="positions beyond the exported 1024-token cache and native parsing of tool calls",
+        template_sha256="68133a236843875dba48156dad9ff9835ed93d3eb8bc1f68a5eb66a648e38f5a",
+        pipeline_tag="text-generation",
+        requires={"auto_map": {"AutoConfig": "configuration_quark.QuarkConfig",
+                               "AutoModelForCausalLM": "modeling_quark.QuarkForCausalLM"},
+                  "architectures": ["QuarkForCausalLM"], "tie_word_embeddings": True,
+                  "num_hidden_layers": 16, "global_every": 4,
+                  "layer_types": (["hybrid_sliding"] * 3 + ["full_attention"]) * 4,
+                  "hidden_size": 768, "head_dim": 64, "num_attention_heads": 12,
+                  "num_local_key_value_heads": 12, "num_key_value_heads": 4,
+                  "sliding_window": 256, "conv_kernel_size": 4,
+                  "partial_rotary_factor": 1.0, "partial_rotary_factor_local": 1.0,
+                  "rope_theta_global": 4000000, "rope_theta_local": 10000.0, "rope_scaling": None,
+                  "rope_parameters": {"beta_fast": 32.0, "beta_slow": 1.0, "factor": 8.0, "mscale": 1.0,
+                                      "original_max_position_embeddings": 131072, "partial_rotary_factor": 1.0,
+                                      "rope_theta": 10000.0, "rope_type": "yarn", "type": "yarn"}},
+    ),
     "olala": Recipe(
         script="olala_work/convert_olala.py",
         code_blobs={"configuration_olala.py": "72d459b83032b576ce92af0f861b758aaf3fea13",

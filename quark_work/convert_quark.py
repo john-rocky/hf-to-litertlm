@@ -1,0 +1,117 @@
+"""Convert a vetted Quark snapshot into NAME_int8.litertlm."""
+import argparse
+import hashlib
+import json
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+# Quark implements the same tokens, input_pos, mask, kv_cache signature.
+sys.path.insert(0, str(ROOT / "nanbeige_work"))
+from convert_nanbeige import export_graph, verify_tokenizer
+from chat_template_dual import prove
+from remote_code import RECIPES, author_template
+from quark_model import load
+
+
+QUANTIZATION = "channelwise int8 projection weights, float32 arithmetic and tied embedding/output"
+
+
+def quantize(graph, output):
+    from ai_edge_quantizer import quantizer, recipe_manager
+    from ai_edge_quantizer.qtyping import TFLOperationName
+
+    # Preserve the shared embedding and output head as in the source's Q8_0
+    # release. Explicit dequantization keeps the projection activations float32.
+    recipes = recipe_manager.RecipeManager()
+    recipes.add_weight_only_config(r"quark_model\.(Attention|MLP|ShortConv)",
+                                   TFLOperationName.FULLY_CONNECTED, num_bits=8)
+    qt = quantizer.Quantizer(graph, recipes.get_quantization_recipe())
+    qt.quantize(serialize_to_path=str(output))
+
+
+def pack(snapshot, graph, shapes, cache, template, tmp, bundle):
+    import litert_lm_builder as lb
+    from litert_lm_builder.runtime.proto import executor_metadata_pb2 as em, llm_metadata_pb2
+
+    cfg = json.loads((snapshot / "config.json").read_text())
+    gen = json.loads((snapshot / "generation_config.json").read_text())
+    md = llm_metadata_pb2.LlmMetadata(max_num_tokens=cache, jinja_prompt_template=template)
+    md.start_token.token_ids.ids.append(gen.get("bos_token_id", cfg["bos_token_id"]))
+    md.pad_token.token_ids.ids.append(gen.get("pad_token_id", cfg["pad_token_id"]))
+    stops = gen.get("eos_token_id", cfg["eos_token_id"])
+    for token in stops if isinstance(stops, list) else [stops]:
+        md.stop_tokens.add().token_ids.ids.append(token)
+    md.llm_model_type.generic_model.SetInParent()
+    md.channels.add(channel_name="thought", start="[MONOLOGUE]", end="[/MONOLOGUE]", is_reasoning_channel=True)
+    ex = em.ExecutorMetadata()
+    for name in shapes:
+        state = ex.llm_executor_metadata.state_buffers.add()
+        io = f"kv_cache_{name}"
+        state.prefill_input_name = state.prefill_output_name = state.decode_input_name = state.decode_output_name = io
+        state.policy = em.StateBuffer.POLICY_DEFAULT
+        kind = name.split("_")[0]
+        if kind == "conv":
+            state.type = em.StateBuffer.TYPE_LINEAR_ATTENTION
+        else:
+            state.type = em.StateBuffer.TYPE_GLOBAL_KEY_CACHE if kind == "k" else em.StateBuffer.TYPE_GLOBAL_VALUE_CACHE
+            state.sequence_axis, state.maximum_sequence_length = 2, cache
+    (tmp / "llm.pb").write_bytes(md.SerializeToString())
+    (tmp / "executor.pb").write_bytes(ex.SerializeToString())
+    builder = lb.LitertLmFileBuilder()
+    builder.add_llm_metadata(str(tmp / "llm.pb"))
+    builder.add_executor_metadata(str(tmp / "executor.pb"))
+    builder.add_hf_tokenizer(str(snapshot / "tokenizer.json"))
+    builder.add_tflite_model(str(graph), lb.TfLiteModelType.PREFILL_DECODE, prefer_activation_type="fp32")
+    with bundle.open("wb") as f:
+        builder.build(f)
+
+
+def main():
+    from transformers import AutoTokenizer
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("snapshot", type=Path)
+    p.add_argument("out", type=Path)
+    p.add_argument("--recipe", choices=["int8"], default="int8")
+    p.add_argument("--name", default="Quark-150M-1M-RL")
+    p.add_argument("--prefill", type=int, default=16)
+    p.add_argument("--cache", type=int, default=1024)
+    a = p.parse_args()
+    entry = RECIPES["quark"]
+    cfg = json.loads((a.snapshot / "config.json").read_text())
+    for k, want in entry.requires.items():
+        if cfg.get(k) != want:
+            p.error(f"unsupported config value for {k}: {cfg.get(k)!r}")
+    if not 1 <= a.prefill <= a.cache <= cfg["max_position_embeddings"]:
+        p.error("require 1 <= prefill <= cache <= max_position_embeddings")
+    names = {f.relative_to(a.snapshot).as_posix() for f in a.snapshot.rglob("*") if f.is_file()}
+    author = author_template(names, lambda n: (a.snapshot / n).read_text())
+    if author is None or hashlib.sha256(author.encode()).hexdigest() != entry.template_sha256:
+        p.error("unsupported source chat template")
+    tokenizer = AutoTokenizer.from_pretrained(a.snapshot, trust_remote_code=False)
+    proof, template = prove(author, tokenizer=tokenizer, start_token=tokenizer.bos_token)
+    if not proof["pass"]:
+        p.error(proof["reason"])
+    a.out.mkdir(parents=True, exist_ok=True)
+    bundle = a.out / f"{a.name}_{a.recipe}.litertlm"
+    with tempfile.TemporaryDirectory(dir=a.out) as work:
+        tmp = Path(work)
+        model = load(a.snapshot, a.cache)
+        shapes = model.state_shapes(a.cache)
+        export_graph(model, a.prefill, a.cache, tmp / "float.tflite")
+        del model
+        quantize(tmp / "float.tflite", tmp / "int8.tflite")
+        (tmp / "float.tflite").unlink()
+        pack(a.snapshot, tmp / "int8.tflite", shapes, a.cache, template, tmp, tmp / bundle.name)
+        digest = verify_tokenizer(tmp / bundle.name, a.snapshot / "tokenizer.json")
+        (tmp / bundle.name).replace(bundle)
+    build = dict(cache=a.cache, prefill=[a.prefill], quantization=QUANTIZATION,
+                 template=proof, tokenizer_sha256=digest)
+    (a.out / "build.json").write_text(json.dumps(build, indent=2) + "\n")
+    print(f"{bundle.name} {bundle.stat().st_size} bytes", flush=True)
+
+
+if __name__ == "__main__":
+    main()
