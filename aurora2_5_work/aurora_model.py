@@ -1,17 +1,17 @@
-"""Aurora2.5 batch-one decoder with fixed-shape external KV caches."""
+"""Aurora batch-one decoder with fixed-shape external KV caches."""
 import json
 import math
 import sys
 from pathlib import Path
 
 import torch
-from litert_torch.generative.custom_ops.dynamic_update_slice import dynamic_update_slice
 from safetensors import safe_open
 from torch import nn
 from torch.nn import functional as F
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from olala_work.olala_model import ExpertBank
+from quark_work.quark_model import write_cache
 
 
 def parameter(*shape):
@@ -32,37 +32,45 @@ class Block(nn.Module):
         super().__init__()
         h, self.d = cfg["hidden_size"], cfg["head_dim"]
         self.heads, self.gate_dim = cfg["num_attention_heads"], cfg["gate_dim"]
+        self.kv_heads = cfg["num_key_value_heads"]
+        self.top_k = 1 if cfg["model_type"] == "aurora2" else 2
         self.eps = cfg["rms_norm_eps"]
         experts, ff, shared = cfg["num_experts"], cfg["expert_intermediate_size"], cfg["shared_intermediate_size"]
         self.ln1, self.ln2 = parameter(h), parameter(h)
-        self.wq, self.wk, self.wv = parameter(self.heads * self.d, h), parameter(self.d, h), parameter(self.d, h)
+        self.wq = parameter(self.heads * self.d, h)
+        self.wk = parameter(self.kv_heads * self.d, h)
+        self.wv = parameter(self.kv_heads * self.d, h)
         self.wo = parameter(h, self.heads * self.d)
-        self.q_norm, self.k_norm = parameter(self.heads, self.d), parameter(1, self.d)
+        self.q_norm, self.k_norm = parameter(self.heads, self.d), parameter(self.kv_heads, self.d)
         self.lam = parameter(2)
         self.vl = parameter(2) if index else None
         self.attention_gate = nn.Linear(self.gate_dim, self.heads, bias=False)
         self.router = nn.Linear(h, experts)
-        self.register_buffer("router_bias", torch.empty(experts))
+        self.register_buffer("router_bias", torch.empty(experts) if self.top_k == 2 else None)
         self.w13 = ExpertBank(experts, 2 * ff, h, quantized)
         self.w2 = ExpertBank(experts, h, ff, quantized)
         self.s13, self.s2 = parameter(2 * shared, h), parameter(h, shared)
 
     def experts(self, x):
         scores = self.router(x)
-        ids = (scores + self.router_bias).topk(2, dim=-1).indices
-        weights = scores.softmax(-1).gather(-1, ids)
-        weights = weights / weights.sum(-1, keepdim=True).clamp_min(1e-20)
+        probs = scores.softmax(-1)
+        if self.top_k == 1:
+            weights, ids = probs.max(dim=-1, keepdim=True)
+        else:
+            ids = (scores + self.router_bias).topk(self.top_k, dim=-1).indices
+            weights = probs.gather(-1, ids)
+            weights = weights / weights.sum(-1, keepdim=True).clamp_min(1e-20)
         flat = ids.flatten()
-        inputs = x[:, None, :, None].expand(-1, 2, -1, -1).reshape(-1, x.shape[-1], 1)
+        inputs = x[:, None, :, None].expand(-1, self.top_k, -1, -1).reshape(-1, x.shape[-1], 1)
         gate, up = self.w13(inputs, flat).chunk(2, dim=1)
-        values = self.w2(F.silu(gate) * up, flat).reshape(x.shape[0], 2, -1)
+        values = self.w2(F.silu(gate) * up, flat).reshape(x.shape[0], self.top_k, -1)
         return (values * weights.unsqueeze(-1)).sum(1)
 
     def forward(self, x, embedding, first_values, cos, sin, start, mask, keys, values):
         x = self.lam[0] * x + self.lam[1] * embedding
         a = rms(x, self.ln1, self.eps)
         q = F.linear(a, self.wq).reshape(-1, self.heads, self.d)
-        k = F.linear(a, self.wk).reshape(-1, 1, self.d)
+        k = F.linear(a, self.wk).reshape(-1, self.kv_heads, self.d)
         v = F.linear(a, self.wv)
         if self.vl is None:
             first_values = v
@@ -70,11 +78,13 @@ class Block(nn.Module):
             v = self.vl[0] * v + self.vl[1] * first_values
         q = rotate(rms(q, self.q_norm, self.eps), cos, sin).transpose(0, 1)
         k = rotate(rms(k, self.k_norm, self.eps), cos, sin).transpose(0, 1)
-        keys = dynamic_update_slice(keys, k[None], start)
-        values = dynamic_update_slice(values, v[None, None], start)
-        # All four query heads read the same KV head.
-        scores = q @ keys[0, 0].T / math.sqrt(self.d)
-        heads = ((scores + mask[0]).softmax(-1) @ values[0, 0]).transpose(0, 1)
+        keys = write_cache(keys, k[None], start)
+        values = write_cache(values, v.reshape(-1, self.kv_heads, self.d).transpose(0, 1)[None], start)
+        length = x.shape[0]
+        q = q.reshape(self.kv_heads, -1, self.d)
+        scores = (q @ keys[0].transpose(1, 2)).reshape(self.heads, length, -1) / math.sqrt(self.d)
+        probs = (scores + mask[0]).softmax(-1).reshape(self.kv_heads, q.shape[1], -1)
+        heads = (probs @ values[0]).reshape(self.heads, length, self.d).transpose(0, 1)
         gate = 2 * self.attention_gate(a[:, :self.gate_dim]).sigmoid()
         x = x + F.linear((heads * gate.unsqueeze(-1)).reshape(x.shape[0], -1), self.wo)
         m = rms(x, self.ln2, self.eps)
@@ -92,8 +102,11 @@ class Aurora(nn.Module):
         self.blocks = nn.ModuleList(Block(cfg, i, quantized) for i in range(cfg["num_hidden_layers"]))
 
     def state_shapes(self, cache):
-        return {f"{kind}_{i}": (1, 1, cache, self.cfg["head_dim"])
+        return {f"{kind}_{i}": (1, self.cfg["num_key_value_heads"], cache, self.cfg["head_dim"])
                 for i in range(len(self.blocks)) for kind in ("k", "v")}
+
+    def embedding(self, tokens, input_pos, kv_cache, state):
+        return self.tok_emb(tokens)[0]
 
     def run(self, tokens, input_pos, mask, kv_cache, logits):
         d = self.cfg["head_dim"]
@@ -102,9 +115,9 @@ class Aurora(nn.Module):
         cos, sin = phase.cos(), phase.sin()
         zero = torch.zeros_like(input_pos[0])
         start = [zero, zero, input_pos[0], zero]
-        embedding = self.tok_emb(tokens)[0]
-        x, first_values = embedding, None
         state = {}
+        embedding = self.embedding(tokens, input_pos, kv_cache, state)
+        x, first_values = embedding, None
         for i, block in enumerate(self.blocks):
             k, v = f"k_{i}", f"v_{i}"
             x, first_values, state[k], state[v] = block(
@@ -119,14 +132,23 @@ class Aurora(nn.Module):
 
 def load(snapshot, quantized):
     cfg = json.loads((snapshot / "config.json").read_text())
+    model_class = Aurora
+    if cfg["model_type"] == "aurora2":
+        from aurora2_work.aurora2_model import Aurora2, littlebit_weights
+        model_class = Aurora2
     with torch.device("meta"):
-        model = Aurora(cfg, quantized)
+        model = model_class(cfg, quantized)
     weights = {}
     rename = {"router_w": "router.weight", "router_b": "router.bias", "ag_w": "attention_gate.weight"}
     for shard in sorted(snapshot.glob("*.safetensors")):
         with safe_open(shard, framework="pt") as f:
-            for name in f.keys():
-                value = f.get_tensor(name).float()
+            if cfg["architectures"] == ["Aurora2LittleBitForCausalLM"]:
+                tensors = littlebit_weights(f)
+            else:
+                tensors = ((key, f.get_tensor(key).float()) for key in f.keys())
+            for name, value in tensors:
+                if cfg["model_type"] == "aurora2":
+                    name = name.removeprefix("model.")
                 if name.endswith((".w13", ".w2")):
                     if quantized:
                         scale = (value.abs().amax(-1, keepdim=True) / 127).clamp_min(1e-30)

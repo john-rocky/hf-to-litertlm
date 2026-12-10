@@ -1,0 +1,252 @@
+{
+  "model": "AuroraAI-Research/Aurora2-400M-A20M-QAT",
+  "revision": "5d93093f2a7bb849ea566d38eaf2e491144bfdf4",
+  "dtype": "float32",
+  "source": "Upstream Aurora2, greedy CPU generation",
+  "kind": "continuation_reference",
+  "new_tokens": 12,
+  "stop": [
+    1,
+    0
+  ],
+  "prompts": [
+    {
+      "prompt": "Photosynthesis is the process by which",
+      "source_prompt_ids": [
+        0,
+        14474,
+        390,
+        8909,
+        304,
+        265,
+        893,
+        422,
+        524
+      ],
+      "source_generated_ids": [
+        265,
+        830,
+        304,
+        5007,
+        16,
+        201,
+        201,
+        201,
+        201,
+        201,
+        201,
+        201
+      ],
+      "source_text": " the plant is grown.\n\n\n\n\n\n\n"
+    },
+    {
+      "prompt": "When the train pulled into the station,",
+      "source_prompt_ids": [
+        0,
+        1824,
+        265,
+        4128,
+        10758,
+        626,
+        265,
+        4924,
+        14
+      ],
+      "source_generated_ids": [
+        265,
+        4128,
+        10758,
+        551,
+        286,
+        265,
+        4924,
+        16,
+        201,
+        201,
+        201,
+        201
+      ],
+      "source_text": " the train pulled out of the station.\n\n\n\n"
+    },
+    {
+      "prompt": "The largest planet in our solar system is",
+      "source_prompt_ids": [
+        0,
+        459,
+        3324,
+        4169,
+        290,
+        721,
+        3160,
+        790,
+        304
+      ],
+      "source_generated_ids": [
+        265,
+        2911,
+        16,
+        201,
+        201,
+        201,
+        201,
+        201,
+        201,
+        201,
+        201,
+        201
+      ],
+      "source_text": " the Earth.\n\n\n\n\n\n\n\n\n"
+    },
+    {
+      "prompt": "A simple recipe for tomato soup begins with",
+      "source_prompt_ids": [
+        0,
+        35,
+        1935,
+        6147,
+        328,
+        10166,
+        10749,
+        5645,
+        351
+      ],
+      "source_generated_ids": [
+        260,
+        1935,
+        6147,
+        334,
+        389,
+        1960,
+        288,
+        952,
+        291,
+        1960,
+        288,
+        952
+      ],
+      "source_text": " a simple recipe that's easy to follow and easy to follow"
+    },
+    {
+      "prompt": "def fibonacci(n):\n    if n <= 1:",
+      "source_prompt_ids": [
+        0,
+        4799,
+        3175,
+        264,
+        5354,
+        75,
+        10,
+        80,
+        2601,
+        1687,
+        602,
+        309,
+        14650,
+        223,
+        19,
+        28
+      ],
+      "source_generated_ids": [
+        1687,
+        602,
+        309,
+        14650,
+        223,
+        19,
+        28,
+        1687,
+        602,
+        309,
+        14650,
+        223
+      ],
+      "source_text": "\n    if n <= 1:\n    if n <= "
+    },
+    {
+      "prompt": "The opposite sides of a rectangle are",
+      "source_prompt_ids": [
+        0,
+        459,
+        4827,
+        2676,
+        286,
+        260,
+        7198,
+        341
+      ],
+      "source_generated_ids": [
+        265,
+        989,
+        353,
+        265,
+        989,
+        353,
+        265,
+        989,
+        16,
+        201,
+        201,
+        201
+      ],
+      "source_text": " the same as the same as the same.\n\n\n"
+    },
+    {
+      "prompt": "To convert a temperature from Celsius to Fahrenheit,",
+      "source_prompt_ids": [
+        0,
+        1723,
+        5143,
+        260,
+        1337,
+        424,
+        12872,
+        288,
+        11977,
+        14
+      ],
+      "source_generated_ids": [
+        322,
+        613,
+        288,
+        5143,
+        265,
+        1337,
+        424,
+        12872,
+        288,
+        11977,
+        288,
+        11977
+      ],
+      "source_text": " you need to convert the temperature from Celsius to Fahrenheit to Fahrenheit"
+    },
+    {
+      "prompt": "At the edge of the forest stood",
+      "source_prompt_ids": [
+        0,
+        3419,
+        265,
+        4129,
+        286,
+        265,
+        3176,
+        15567
+      ],
+      "source_generated_ids": [
+        265,
+        774,
+        286,
+        265,
+        223,
+        19,
+        27,
+        385,
+        3752,
+        16,
+        201,
+        201
+      ],
+      "source_text": " the first of the 19th century.\n\n"
+    }
+  ]
+}

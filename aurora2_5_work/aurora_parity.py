@@ -1,7 +1,8 @@
 """Compare all logits at each prompt position against the pinned upstream float32 model.
 
 Run source SNAPSHOT logits.pt, export SNAPSHOT float.tflite, then
-compare float.tflite logits.pt. Only source needs the two vetted upstream Python files.
+compare float.tflite logits.pt. Only source needs the vetted upstream Python files.
+For Aurora2, give source the pinned --source-id ORG/MODEL@REVISION.
 """
 import argparse
 import hashlib
@@ -12,25 +13,32 @@ from pathlib import Path
 import torch
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(ROOT / "scripts"), str(ROOT / "nanbeige_work")]
-from remote_code import RECIPES, author_template, vet
+sys.path[:0] = [str(ROOT), str(ROOT / "scripts"), str(ROOT / "nanbeige_work")]
+from remote_code import RECIPES, aurora2_recipe, author_template, vet
 
 PROMPTS = ("The capital of France is", "How much is 17 plus 25?", "Bonjour, je m'appelle")
 
 
-def save_reference(snapshot, path):
-    from transformers import AutoModelForCausalLM, AutoTokenizer
+def load_source(snapshot, source_id):
+    from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 
+    cfg = json.loads((snapshot / "config.json").read_text())
+    rc = aurora2_recipe(source_id) if cfg["model_type"] == "aurora2" else RECIPES["aurora2_5"]
     blobs = {}
-    for name in RECIPES["aurora2_5"].code_blobs:
+    for name in rc.code_blobs:
         data = (snapshot / name).read_bytes()
         blobs[name] = hashlib.sha1(f"blob {len(data)}\0".encode() + data).hexdigest()
     names = {p.relative_to(snapshot).as_posix() for p in snapshot.rglob("*") if p.is_file()}
     template = author_template(names, lambda n: (snapshot / n).read_text())
-    cfg = json.loads((snapshot / "config.json").read_text())
-    vet(cfg["model_type"], cfg, blobs, "text-generation", template)
+    vet(cfg["model_type"], cfg, blobs, "text-generation", template, source_id)
     tokenizer = AutoTokenizer.from_pretrained(snapshot, trust_remote_code=False)
-    model = AutoModelForCausalLM.from_pretrained(snapshot, dtype=torch.float32, trust_remote_code=True).eval()
+    config = AutoConfig.from_pretrained(snapshot, trust_remote_code=True)
+    model = AutoModelForCausalLM.from_pretrained(snapshot, config=config, dtype=torch.float32, trust_remote_code=True)
+    return tokenizer, model.eval()
+
+
+def save_reference(snapshot, path, source_id=None):
+    tokenizer, model = load_source(snapshot, source_id)
     rows = []
     for prompt in PROMPTS:
         ids = tokenizer.encode(prompt, add_special_tokens=False)
@@ -41,13 +49,13 @@ def save_reference(snapshot, path):
 
 
 def export_float(snapshot, output):
-    from aurora_model import load
+    from aurora2_5_work.aurora_model import load
     from convert_nanbeige import export_graph
 
     export_graph(load(snapshot, quantized=False), 4, 64, output)
 
 
-def run_prompt(decode, prefill, ids):
+def run_prompt(decode, prefill, ids, partial=False):
     import numpy as np
 
     state = {k: np.zeros(d["shape"], dtype=d["dtype"])
@@ -56,19 +64,26 @@ def run_prompt(decode, prefill, ids):
     bucket = prefill.get_input_details()["tokens"]["shape"][1] if prefill else 1
     # Leave at least one token for decode, the only signature that returns logits.
     start_decode = (len(ids) - 1) // bucket * bucket if prefill else 0
+    if partial:
+        # End on a partial prefill so padded token IDs cannot enter the n-gram history.
+        start_decode = max(1, start_decode - 1)
     outputs = []
     pos = 0
     while pos < len(ids):
         use_prefill = pos < start_decode
         length = bucket if use_prefill else 1
-        positions = np.arange(pos, pos + length, dtype=np.int32)
+        count = min(start_decode - pos, length) if use_prefill else 1
+        positions = np.zeros(length, dtype=np.int32)
+        positions[:count] = np.arange(pos, pos + count)
+        tokens = np.full((1, length), 2, dtype=np.int32)
+        tokens[0, :count] = ids[pos:pos + count]
         mask = np.where(np.arange(cache) > positions[:, None], -1e30, 0).astype(np.float32)
         state = (prefill if use_prefill else decode)(
-            tokens=np.array([ids[pos:pos + length]], dtype=np.int32), input_pos=positions, mask=mask[None, None],
+            tokens=tokens, input_pos=positions, mask=mask[None, None],
             **state)
         if not use_prefill:
             outputs.append(torch.from_numpy(state.pop("logits")[0, 0]))
-        pos += length
+        pos += count
     return torch.stack(outputs), start_decode
 
 
@@ -80,9 +95,12 @@ def compare(graph, path):
     prefill = runtime.get_signature_runner("prefill_4")
     rows = torch.load(path, weights_only=True)
     passed = True
+    modes = [("decode", None, False), ("prefill+decode", prefill, False)]
+    if "kv_cache_history" in decode.get_input_details():
+        modes.append(("padded-prefill+decode", prefill, True))
     for prompt, (ids, reference) in zip(PROMPTS, rows, strict=True):
-        for mode, runner in (("decode", None), ("prefill+decode", prefill)):
-            actual, first = run_prompt(decode, runner, ids)
+        for mode, runner, partial in modes:
+            actual, first = run_prompt(decode, runner, ids, partial)
             ref = reference[first:]
             delta = (actual - ref).abs()
             matches = int((actual.argmax(-1) == ref.argmax(-1)).sum())
@@ -99,9 +117,10 @@ def main():
     parser.add_argument("mode", choices=("source", "export", "compare"))
     parser.add_argument("model", type=Path, help="local snapshot, or .tflite for compare")
     parser.add_argument("file", type=Path, help="reference logits, or output .tflite for export")
+    parser.add_argument("--source-id", help="pinned repo@revision used by source")
     args = parser.parse_args()
     if args.mode == "source":
-        save_reference(args.model, args.file)
+        save_reference(args.model, args.file, args.source_id)
     elif args.mode == "export":
         export_float(args.model, args.file)
     else:

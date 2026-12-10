@@ -1,0 +1,252 @@
+{
+  "model": "AuroraAI-Research/Aurora2-400M-A20M",
+  "revision": "f2e561d38b0c0c35e910c8a519f553b2831ffad4",
+  "dtype": "float32",
+  "source": "Upstream Aurora2, greedy CPU generation",
+  "kind": "continuation_reference",
+  "new_tokens": 12,
+  "stop": [
+    1,
+    0
+  ],
+  "prompts": [
+    {
+      "prompt": "Photosynthesis is the process by which",
+      "source_prompt_ids": [
+        0,
+        14474,
+        390,
+        8909,
+        304,
+        265,
+        893,
+        422,
+        524
+      ],
+      "source_generated_ids": [
+        1334,
+        291,
+        568,
+        5160,
+        5143,
+        1022,
+        1130,
+        626,
+        2267,
+        1130,
+        16,
+        603
+      ],
+      "source_text": " plants and other organisms convert light energy into chemical energy. It"
+    },
+    {
+      "prompt": "When the train pulled into the station,",
+      "source_prompt_ids": [
+        0,
+        1824,
+        265,
+        4128,
+        10758,
+        626,
+        265,
+        4924,
+        14
+      ],
+      "source_generated_ids": [
+        265,
+        6400,
+        472,
+        1549,
+        288,
+        920,
+        265,
+        4128,
+        389,
+        1943,
+        6820,
+        16
+      ],
+      "source_text": " the driver was able to see the train's speedometer."
+    },
+    {
+      "prompt": "The largest planet in our solar system is",
+      "source_prompt_ids": [
+        0,
+        459,
+        3324,
+        4169,
+        290,
+        721,
+        3160,
+        790,
+        304
+      ],
+      "source_generated_ids": [
+        265,
+        15399,
+        4169,
+        579,
+        5777,
+        310,
+        16,
+        603,
+        304,
+        599,
+        223,
+        19
+      ],
+      "source_text": " the dwarf planet Uranus. It is about 1"
+    },
+    {
+      "prompt": "A simple recipe for tomato soup begins with",
+      "source_prompt_ids": [
+        0,
+        35,
+        1935,
+        6147,
+        328,
+        10166,
+        10749,
+        5645,
+        351
+      ],
+      "source_generated_ids": [
+        260,
+        1935,
+        6147,
+        16,
+        368,
+        6147,
+        304,
+        1935,
+        14,
+        525,
+        345,
+        304
+      ],
+      "source_text": " a simple recipe. The recipe is simple, but it is"
+    },
+    {
+      "prompt": "def fibonacci(n):\n    if n <= 1:",
+      "source_prompt_ids": [
+        0,
+        4799,
+        3175,
+        264,
+        5354,
+        75,
+        10,
+        80,
+        2601,
+        1687,
+        602,
+        309,
+        14650,
+        223,
+        19,
+        28
+      ],
+      "source_generated_ids": [
+        3513,
+        2616,
+        223,
+        18,
+        1687,
+        1557,
+        348,
+        309,
+        8362,
+        223,
+        20,
+        28
+      ],
+      "source_text": "\n        return 0\n    elif n == 2:"
+    },
+    {
+      "prompt": "The opposite sides of a rectangle are",
+      "source_prompt_ids": [
+        0,
+        459,
+        4827,
+        2676,
+        286,
+        260,
+        7198,
+        341
+      ],
+      "source_generated_ids": [
+        2172,
+        291,
+        4827,
+        288,
+        821,
+        568,
+        16,
+        368,
+        13894,
+        286,
+        260,
+        7198
+      ],
+      "source_text": " equal and opposite to each other. The diagonals of a rectangle"
+    },
+    {
+      "prompt": "To convert a temperature from Celsius to Fahrenheit,",
+      "source_prompt_ids": [
+        0,
+        1723,
+        5143,
+        260,
+        1337,
+        424,
+        12872,
+        288,
+        11977,
+        14
+      ],
+      "source_generated_ids": [
+        322,
+        365,
+        635,
+        265,
+        1323,
+        2776,
+        28,
+        201,
+        2663,
+        40,
+        427,
+        371
+      ],
+      "source_text": " you can use the following formula:\n\u00b0F = ("
+    },
+    {
+      "prompt": "At the edge of the forest stood",
+      "source_prompt_ids": [
+        0,
+        3419,
+        265,
+        4129,
+        286,
+        265,
+        3176,
+        15567
+      ],
+      "source_generated_ids": [
+        260,
+        1309,
+        14,
+        4855,
+        2282,
+        16,
+        603,
+        472,
+        5164,
+        291,
+        1953,
+        14
+      ],
+      "source_text": " a large, ancient tree. It was tall and strong,"
+    }
+  ]
+}

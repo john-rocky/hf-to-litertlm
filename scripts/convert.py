@@ -730,7 +730,10 @@ def convert_via_remote_recipe(report, rc, model_id, revision, out_dir, name, qua
     import os
     from huggingface_hub import snapshot_download
     report["stage"] = "fetch"
-    snap = Path(snapshot_download(model_id, revision=revision,
+    # Aurora2's bf16/ and fp16/ directories are alternate copies of the root weights.
+    family = report["decisions"]["remote_recipe"]["model_type"]
+    skip = ["bf16/*", "fp16/*"] if family == "aurora2" else None
+    snap = Path(snapshot_download(model_id, revision=revision, ignore_patterns=skip,
                                   allow_patterns=["*.safetensors", "*.json", "*.jinja", "*.txt",
                                                   "*.model", "*.tiktoken"]))
     names = {str(p.relative_to(snap)) for p in snap.rglob("*") if p.is_file()}
@@ -750,7 +753,7 @@ def convert_via_remote_recipe(report, rc, model_id, revision, out_dir, name, qua
     print(f"recipe export ({rc.script}): {snap} -> {out_dir}")
     t0 = time.time()
     cmd = [sys.executable, str(REPO_ROOT / rc.script), str(snap), str(out_dir), "--recipe", quant, "--name", name]
-    if rc.script == remote_code.RECIPES["olala"].script:
+    if family in ("olala", "aurora2"):
         cmd += ["--source-id", f"{model_id}@{revision}"]
     proc = subprocess.run(cmd, env=env, text=True)
     if proc.returncode:

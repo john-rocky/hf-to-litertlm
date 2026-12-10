@@ -59,7 +59,30 @@ KLM_BASE = "MinimaLabs/KLM-1.6@9290c15c1bcff3f72c23ed63d2d1305b6f1c46a6"
 KLM_PLAIN_ROPE_BLOB = "6e6a29ad232bc8fa9b23766a2d918653b14ce98b"
 
 
+AURORA2_BASE = "AuroraAI-Research/Aurora2-400M-A20M@f2e561d38b0c0c35e910c8a519f553b2831ffad4"
+AURORA2_SFT = "AuroraAI-Research/Aurora2-400M-A20M-SFT@80cffeaca6cf10e26ddd252bc14ddbae67c6aa20"
+AURORA2_QAT = "AuroraAI-Research/Aurora2-400M-A20M-QAT@5d93093f2a7bb849ea566d38eaf2e491144bfdf4"
+
+
 RECIPES = {
+    "aurora2": Recipe(
+        script="aurora2_5_work/convert_aurora.py",
+        code_blobs={"configuration_aurora2.py": "a5c50e826aeabb93d6bd0e60331f75886132a301",
+                    "modeling_aurora2.py": "235017c0ea70912ef494922eea56c4c8b9e7df39"},
+        measured=f"{AURORA2_SFT}: aurora2_5_work/aurora_parity.py",
+        leaves_out="training and batched sessions",
+        template_sha256="4207bec01c1a1bbba43fb309715274fb05582fc220210a2bc92bf79c93f17af8",
+        pipeline_tag="text-generation",
+        reference={AURORA2_SFT: "aurora2_work/reference_sft.json"},
+        requires={"model_type": "aurora2", "architectures": ["Aurora2ForCausalLM"],
+                  "auto_map": {"AutoConfig": "configuration_aurora2.Aurora2Config",
+                               "AutoModelForCausalLM": "modeling_aurora2.Aurora2ForCausalLM"},
+                  "vocab_size": 16384, "d_model": 192, "n_layers": 12, "n_heads": 6, "n_kv_heads": 2,
+                  "head_dim": 32, "num_experts": 32, "ffn_dim": 1776, "ffn_shared_dim": 256,
+                  "ngram_buckets": 16384, "ngram_dim": 12, "ngram_sizes": [2, 3, 4], "ngram_seed": 1337,
+                  "rope_theta": 10000.0, "rms_norm_eps": 1e-6, "max_position_embeddings": 2048,
+                  "gate_dim": 12, "logit_softcap": 30.0, "tie_word_embeddings": False},
+    ),
     "quark": Recipe(
         script="quark_work/convert_quark.py",
         code_blobs={"configuration_quark.py": "ec0d38ba8aea811ee72213792881f65f8f965158",
@@ -248,6 +271,22 @@ RECIPES = {
 RECIPES["aurora2.5"] = RECIPES["aurora2_5"]
 
 
+def aurora2_recipe(source):
+    rc = RECIPES["aurora2"]
+    if source not in (AURORA2_BASE, AURORA2_QAT):
+        return rc
+    variant = "qat" if source == AURORA2_QAT else "base"
+    rc = replace(rc, template_sha256=None, measured=f"{source}: aurora2_5_work/aurora_parity.py",
+                 reference={source: f"aurora2_work/reference_{variant}.json"})
+    if source == AURORA2_QAT:
+        name = "modeling_aurora2_littlebit"
+        cls = "Aurora2LittleBitForCausalLM"
+        rc = replace(rc, code_blobs={**rc.code_blobs, name + ".py": "db8abe95b2a854a765518ea4247724a7bf77c429"},
+                     requires={**rc.requires, "architectures": [cls],
+                               "auto_map": {**rc.requires["auto_map"], "AutoModelForCausalLM": f"{name}.{cls}"}})
+    return rc
+
+
 def olala_recipe(source):
     rc = RECIPES["olala"]
     if source == OLALA_BASE:
@@ -306,7 +345,12 @@ def vet(model_type: str, cfg: dict, code_blobs: dict, pipeline_tag, template, so
     """The recipe for this repo, or Refused. `code_blobs` = repo .py file -> git blob id; `pipeline_tag`
     the Hub's; `template` the author's chat template text (author_template); `source` the resolved repo@revision."""
     import hashlib
-    rc = olala_recipe(source) if model_type == "olala" else RECIPES[model_type]
+    if model_type == "aurora2":
+        rc = aurora2_recipe(source)
+    elif model_type == "olala":
+        rc = olala_recipe(source)
+    else:
+        rc = RECIPES[model_type]
     if pipeline_tag != rc.pipeline_tag:
         raise Refused("remote_recipe_modality",
                       f"the Hub pipeline_tag is {pipeline_tag!r}; the {model_type} recipe writes a "
