@@ -42,6 +42,32 @@ class Recipe:
 
 
 RECIPES = {
+    "olala": Recipe(
+        script="olala_work/convert_olala.py",
+        code_blobs={"configuration_olala.py": "72d459b83032b576ce92af0f861b758aaf3fea13",
+                    "modeling_olala.py": "32ec457d67dcb35a5445117d766edd6e7d07a0cc"},
+        measured="OVHaiLLM/Olala-v1.0-mini-7A1B@8528ab5107fb64fd5f8e74d57cfa9d8dfa81d1d7: "
+                 "olala_work/olala_parity.py",
+        leaves_out="positions beyond the exported cache, packed-document resets and native parsing of XML tool calls",
+        template_sha256="99a24952c060e95950aca0776f83e9d41638cc6d03f32a6a5ad3e00f692b8ef7",
+        pipeline_tag="text-generation",
+        requires={"auto_map": {"AutoConfig": "configuration_olala.OlalaConfig",
+                               "AutoModel": "modeling_olala.OlalaModel",
+                               "AutoModelForCausalLM": "modeling_olala.OlalaForCausalLM"},
+                  "architectures": ["OlalaForCausalLM"], "layers_config": "MMMMV" * 7 + "M",
+                  "layers_mlp_config": "", "moe": True, "moe_num_active_experts": 6,
+                  "moe_num_routed_experts": 256, "moe_shared_expert_gate": False,
+                  "normalization_type": "rmsnorm", "zero_centered_gamma": True, "qk_norm": True,
+                  "geodesic_update": True, "final_norm": False, "normalize_embeddings_ngpt": True,
+                  "normalize_embeddings": False, "normalize_lm_head": False, "tie_lm_head": False,
+                  "logits_scaling_ngpt": False, "layer_norm_scaling": False, "use_completed_p": True,
+                  "gate_attn": True, "gate_type": "elementwise", "gate_act": "silu", "zero_centered_gate": True,
+                  "scalable_softmax": True, "token_shift_attn": True, "rope_theta": 0.0,
+                  "xsa": False, "cosnet": False, "mixer_gn": False, "mamba_ngroups": 1,
+                  "use_value_embedding": False, "mamba3_postgate_norm": False, "complete_slw": False,
+                  "intra_doc_masking": False, "patch_level_training": False,
+                  "layer_idx_map": None, "skip_mixer_layers": None, "skip_moe_layers": None},
+    ),
     "nanbeige": Recipe(
         script="nanbeige_work/convert_nanbeige.py",
         code_blobs={"modeling_nanbeige.py": "b172b000f6edb119a8b748266148a7a042e0b3e3",
