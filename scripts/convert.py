@@ -105,6 +105,7 @@ Exit codes: 0 = converted and gate passed, 1 = converted but gate (or check) fai
 Every run writes <out>/convert_report.json with the decisions taken.
 """
 import argparse
+from contextlib import ExitStack, contextmanager
 import datetime
 import hashlib
 import io
@@ -1545,6 +1546,117 @@ def install_uniform_sliding(report, source, export_kwargs):
           "causal mask is the model's own (sliding_window None on the loaded model)")
 
 
+def deepseek_v2_real_rope(stack):
+    """The V2 complex multiply in real arithmetic (aten.polar has no LiteRT lowering)."""
+    from unittest.mock import patch
+
+    import torch
+    from transformers.models.deepseek_v2 import modeling_deepseek_v2 as v2
+    from transformers.models.deepseek_v3 import modeling_deepseek_v3 as v3
+
+    def frequencies(self, x, position_ids):
+        # Use V2's own inverse frequencies and scaling, retaining its float32 math.
+        cos, sin = v3.DeepseekV3RotaryEmbedding.forward(self, x.float(), position_ids)
+        # V3 repeats each table twice. Pack one copy of each in a tensor so
+        # V2 attention can move both to the query device with its normal .to().
+        half = cos.shape[-1] // 2
+        return torch.stack((cos[..., :half], sin[..., :half]), dim=-1)
+
+    def apply_rotary(q, k, frequencies):
+        cos, sin = frequencies.unsqueeze(1).unbind(-1)
+
+        def rotate(x):
+            real, imag = x.float().unflatten(-1, (-1, 2)).unbind(-1)
+            return torch.stack((real * cos - imag * sin, real * sin + imag * cos), -1).flatten(-2).type_as(x)
+
+        return rotate(q), rotate(k)
+
+    stack.enter_context(patch.object(v2.DeepseekV2RotaryEmbedding, "forward", frequencies))
+    stack.enter_context(patch.object(v2, "apply_rotary_emb", apply_rotary))
+
+
+@contextmanager
+def stock_mla_cache(config):
+    """Adapt the Granite patch's materialized MLA layout to the released cache API."""
+    cfg = config.get("text_config") or config
+    fields = ("kv_lora_rank", "qk_rope_head_dim", "qk_nope_head_dim", "v_head_dim")
+    if any(cfg.get(field) is None for field in fields):
+        yield
+        return
+
+    from litert_torch.generative.export_hf.core import attention, cache
+    from transformers import AttentionInterface
+    from unittest.mock import patch
+
+    key_width = cfg["qk_nope_head_dim"] + cfg["qk_rope_head_dim"]
+    value_width = cfg["v_head_dim"]
+
+    layer = cache.LiteRTLMCacheLayer
+    stock_shape = layer._infer_cache_shape_from_config
+    stock_update = layer.update
+
+    def mla_shape(cls, model_config, layer_index, export_config):
+        layer_types = getattr(model_config, "layer_types", None)
+        if layer_types and layer_types[layer_index] != "full_attention":
+            return stock_shape(model_config, layer_index, export_config)
+        # MLA decompresses one key and value per query head before updating the cache.
+        heads = export_config.batch_size * model_config.num_attention_heads
+        length = export_config.cache_length
+
+        def shape(width, time_axis):
+            return (1, heads, length, width) if time_axis == 2 else (1, heads, width, length)
+
+        return shape(key_width, export_config.k_ts_idx), shape(value_width, export_config.v_ts_idx), "full_attention"
+
+    def mla_update(self, key_states, value_states, *args, **kwargs):
+        if self.is_sliding:
+            return stock_update(self, key_states, value_states, *args, **kwargs)
+        runtime = {**kwargs, **self.get_cache_runtime_args()}
+        positions = runtime.pop("cache_position")
+        self.cumulative_length += positions.numel()
+
+        def arrange(states, time_axis, dtype):
+            states = states.to(dtype)
+            if runtime.get("kv_slice_preprocessed", False):
+                return states
+            # Fold batch and heads together, preserving this tensor's own head width.
+            return states.flatten(0, 1).unsqueeze(0).transpose(2, time_axis)
+
+        self.keys, self.values = cache._update_kv_impl(
+            self.keys, self.values, arrange(key_states, self.k_ts_idx, self.keys.dtype),
+            arrange(value_states, self.v_ts_idx, self.values.dtype), positions,
+            self.k_ts_idx, self.v_ts_idx, **runtime)
+        return self.keys, self.values
+
+    def mla_attention(module, query, key, value, attention_mask, scaling=None, softcap=None, **kwargs):
+        # The stock dot products accept independent widths. Its final reshape uses
+        # the query width again, mixing up heads and tokens when the widths differ.
+        batch, heads, length, width = query.shape
+        sdpa = attention.scaled_dot_product_attention_transposed
+        options = {}
+        if kwargs.get("apply_gpu_composites") or kwargs.get("sdpa_use_composite"):
+            sdpa = attention.gpu_sdpa.scaled_dot_product_attention_transposed
+            options = dict(param_tensor=kwargs.get("param_tensor"),
+                           is_global=kwargs.get("is_global", not getattr(module, "is_sliding", False)),
+                           sdpa_use_composite=kwargs.get("sdpa_use_composite", False))
+        encoded = sdpa(query.reshape(1, batch * heads, length, width), key, value, head_size=width,
+                       k_ts_idx=kwargs["k_ts_idx"], v_ts_idx=kwargs["v_ts_idx"], mask=attention_mask,
+                       scale=scaling, softcap=softcap, **options)
+        return encoded.reshape(batch, heads, length, value_width).transpose(1, 2), None
+
+    # The registered cache pytree rebuilds the stock layer during tracing. Adapt
+    # that class for this export so flatten/unflatten and k_/v_ names stay native.
+    with ExitStack() as stack:
+        if cfg.get("model_type") == "deepseek_v2":
+            deepseek_v2_real_rope(stack)
+        stack.enter_context(patch.object(layer, "_infer_cache_shape_from_config", classmethod(mla_shape)))
+        if key_width != value_width:
+            stack.enter_context(patch.object(layer, "update", mla_update))
+            stack.enter_context(patch.dict(AttentionInterface._global_mapping,
+                                           lrt_transposed_attention=mla_attention))
+        yield
+
+
 def install_moe_sequential(report, cfg):
     """A mixture-of-experts model other than Gemma: litert-torch 0.9.4's default experts implementation, litert_moe,
     is a custom op whose reference computes GELU-tanh (layers/moe.py _moe_experts_reference, the Gemma 4 FFN) and reads
@@ -2483,11 +2595,12 @@ def main():
         from litert_torch.generative.export_hf.export import export
         t0 = time.time()
         try:
-            if gpu:
-                from gpu_recipe import export_checked
-                export_checked(export, export_src, out_dir, export_kwargs, report, refuse)
-            else:
-                export(model=str(export_src), output_dir=str(out_dir), **export_kwargs)
+            with stock_mla_cache(src_cfg):
+                if gpu:
+                    from gpu_recipe import export_checked
+                    export_checked(export, export_src, out_dir, export_kwargs, report, refuse)
+                else:
+                    export(model=str(export_src), output_dir=str(out_dir), **export_kwargs)
         except Exception as e:  # noqa: BLE001 — every failure becomes one FAIL line
             import traceback
             tb = traceback.format_exc()
