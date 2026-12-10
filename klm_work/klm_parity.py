@@ -12,6 +12,7 @@ eight chat questions of verify_quality.py or the eight raw-text openings of veri
     against the author's generate(do_sample=False): the token ids must be identical.
 Writes OUT_DIR/parity.json and OUT_DIR/reference.json (the author's chat answers or raw continuation IDs).
 Exit 0 requires identical greedy IDs on every prompt.
+With --graph, also compare the float32 LiteRT decode logits after padded prefill against the author's forward.
 """
 import argparse
 import importlib.util
@@ -74,12 +75,46 @@ def writer_greedy(model, prompt, eos, suppress, max_new, cache, state):
   return new, state
 
 
+@torch.inference_mode()
+def check_graph(path, author, prompts, replies, suppress):
+  import numpy as np
+  from ai_edge_litert.interpreter import Interpreter
+  it = Interpreter(model_path=path, num_threads=torch.get_num_threads())
+  prefill = it.get_signature_runner(f"prefill_{T}")
+  decode = it.get_signature_runner("decode")
+  details = decode.get_input_details()
+  cache = int(details["mask"]["shape"][-1])
+  state = {n: np.zeros(d["shape"], d["dtype"]) for n, d in details.items() if n.startswith("kv_cache_")}
+  rows = []
+  for ids, reply in zip(prompts, replies, strict=True):
+    # Teacher-force the author's reply and compare every logit used to select a token.
+    sequence = ids + reply[:-1]
+    ref = author(input_ids=torch.tensor([sequence]), use_cache=False).logits[0, len(ids) - 1:]
+    if len(ids) > 1:
+      tok, pos = window(ids[:-1], 0)
+      state = prefill(tokens=tok.numpy(), input_pos=pos.numpy(), mask=causal_mask(pos, cache).numpy(), **state)
+    logits = []
+    for i in range(len(ids) - 1, len(sequence)):
+      pos = torch.tensor([i], dtype=torch.int32)
+      state = decode(tokens=np.array([[sequence[i]]], np.int32), input_pos=pos.numpy(),
+                     mask=causal_mask(pos, cache).numpy(), **state)
+      logits.append(torch.from_numpy(state.pop("logits")[0, 0]))
+    got = torch.stack(logits)
+    diff = (got - ref).abs().max().item()
+    got[:, suppress] = -torch.inf
+    matched = got.argmax(-1).tolist() == reply
+    print(f"exported decode: {len(reply)} positions, max |logit diff| {diff:.3g}, greedy IDs match {matched}")
+    rows.append(dict(positions=len(reply), max_abs_logit_diff=diff, greedy_identical=matched))
+  return rows
+
+
 def main():
   ap = argparse.ArgumentParser()
   ap.add_argument("snap")
   ap.add_argument("out")
   ap.add_argument("--max-new-tokens", type=int, help="default: 1024 for chat, 12 for raw text")
   ap.add_argument("--cache", type=int, default=2048)
+  ap.add_argument("--graph", help="also check this exported float32 prefill_128/decode .tflite")
   a = ap.parse_args()
   from transformers import AutoModelForCausalLM, AutoTokenizer
   os.makedirs(a.out, exist_ok=True)
@@ -107,6 +142,7 @@ def main():
   ke.load(writer, a.snap)
 
   rows = []
+  replies = []
   raw_reference = []
   # Start each prompt at position zero on the previous prompt's buffers, as when an Engine is reused.
   state = zero_state(writer, a.cache)
@@ -122,6 +158,7 @@ def main():
       g = author.generate(torch.tensor([ids]), do_sample=False, max_new_tokens=a.max_new_tokens,
                           suppress_tokens=suppress or None, eos_token_id=sorted(eos), pad_token_id=ke.PAD_ID)
     a_new = g[0, len(ids):].tolist()
+    replies.append(a_new)
     t_a = time.time() - t0
     t0 = time.time()
     w_new, state = writer_greedy(writer, ids, eos, suppress, a.max_new_tokens, a.cache, state)
@@ -144,6 +181,9 @@ def main():
          "prefill_window": T, "cache": a.cache, "max_new_tokens": a.max_new_tokens,
          "max_abs_logit_diff": max(r["max_abs_logit_diff"] for r in rows), "greedy_identical_all": ok,
          "prompts": rows}
+  if a.graph:
+    res["exported_decode"] = check_graph(a.graph, author, prompts, replies, suppress)
+    ok &= all(r["greedy_identical"] and r["max_abs_logit_diff"] < 0.005 for r in res["exported_decode"])
   json.dump(res, open(os.path.join(a.out, "parity.json"), "w"), indent=1, ensure_ascii=False)
   ref = {"dtype": "float32", "source": "author code (trust_remote_code), greedy, klm_work/klm_parity.py"}
   if tok.chat_template is None:

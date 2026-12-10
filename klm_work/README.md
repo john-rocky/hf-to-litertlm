@@ -11,8 +11,8 @@ uv run python scripts/convert.py MinimaLabs/KLM-1.6-Chat --revision 8fb7672abf43
 ```
 
 `scripts/convert.py` routes `klm` here (`scripts/remote_code.py`) when the repo's `modeling_klm.py` and
-`configuration_klm.py` match reviewed blobs. For Chat it gates the bundle on CPU with the 8
-questions, the bar taken from the author's own float32 answers (`reference_8q.json`).
+`configuration_klm.py` match reviewed blobs. For Chat the CPU check uses eight questions and takes
+its passing score from the author's float32 answers (`reference_8q.json`).
 
 The int8 recipe also converts MinimaLabs/KLM-1.6 at
 `9290c15c1bcff3f72c23ed63d2d1305b6f1c46a6`. Its attention uses plain RoPE, its cache holds 2,048 tokens
@@ -66,3 +66,24 @@ Checks (2026-12-08, transformers 5.14.1, torch of this repo's `uv.lock`, CPU, fl
   temperature 0.7): three turns with thinking on and three with it off, no error. Without a top-k the runtime's
   top-p sampler refuses every message (`k must be positive`); the author's `generation_config.json` has none,
   so the file carries transformers' default, 50, which the author's `generate()` uses.
+
+## KLM-1.5
+
+```bash
+uv run --frozen python scripts/convert.py MinimaLabs/KLM-1.5 --revision 2abc9157ca3ac36177ff76bbfcfe82d8a569b0d5 --recipe int8 --source-check
+```
+
+KLM-1.5 uses the same forward pass, plain RoPE and 2,048-token context as KLM-1.6 base.
+The 1.6 base modeling file adds an optional GPU generation method. The configuration classes differ
+only in their module docstrings. Both tokenizers take raw text. The KLM-1.5 int8 bundle passed the
+continuation check on all eight openings against the author's greedy IDs in `reference_1_5_continuations.json`.
+
+On CPU, the float32 LiteRT `decode` signature matched all 94 greedy IDs across the eight openings.
+After padded prefill, the largest absolute difference from the author's float32 logits was 0.000112
+(2026-12-10). To reproduce this measurement, use a local snapshot containing the reviewed
+`modeling_klm.py` and `configuration_klm.py` as well as the checkpoint and tokenizer.
+
+```bash
+uv run --frozen python klm_work/convert_klm.py "$SNAPSHOT" "$OUT" --name KLM-1.5 --recipe fp32
+uv run --frozen python klm_work/klm_parity.py "$SNAPSHOT" "$OUT" --graph "$OUT/klm_fp32.tflite"
+```

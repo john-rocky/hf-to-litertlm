@@ -1,0 +1,275 @@
+{
+ "dtype": "float32",
+ "source": "author code (trust_remote_code), greedy, klm_work/klm_parity.py",
+ "kind": "continuation_reference",
+ "device": "cpu",
+ "new_tokens": 12,
+ "stop": [
+  2
+ ],
+ "prompts": [
+  {
+   "prompt": "Photosynthesis is the process by which",
+   "source_prompt_ids": [
+    50,
+    74,
+    326,
+    400,
+    91,
+    413,
+    840,
+    274,
+    311,
+    264,
+    985,
+    404,
+    491
+   ],
+   "source_generated_ids": [
+    1988,
+    353,
+    2883,
+    1379,
+    1290,
+    647,
+    2585,
+    1290,
+    16,
+    2
+   ],
+   "source_text": " plants convert light energy into chemical energy."
+  },
+  {
+   "prompt": "When the train pulled into the station,",
+   "source_prompt_ids": [
+    57,
+    790,
+    264,
+    657,
+    262,
+    278,
+    343,
+    1008,
+    647,
+    264,
+    339,
+    319,
+    14
+   ],
+   "source_generated_ids": [
+    264,
+    294,
+    437,
+    340,
+    436,
+    292,
+    284,
+    336,
+    264,
+    657,
+    3930,
+    552
+   ],
+   "source_text": " the driver noticed that the tracks were"
+  },
+  {
+   "prompt": "The largest planet in our solar system is",
+   "source_prompt_ids": [
+    1105,
+    3238,
+    3922,
+    286,
+    695,
+    3158,
+    789,
+    311
+   ],
+   "source_generated_ids": [
+    223,
+    201,
+    35,
+    16,
+    2446,
+    201,
+    36,
+    16,
+    357,
+    1144,
+    201,
+    37
+   ],
+   "source_text": " \nA. Earth\nB. Mars\nC"
+  },
+  {
+   "prompt": "A simple recipe for tomato soup begins with",
+   "source_prompt_ids": [
+    35,
+    2099,
+    641,
+    511,
+    71,
+    331,
+    291,
+    3577,
+    81,
+    3136,
+    82,
+    3822,
+    919,
+    359
+   ],
+   "source_generated_ids": [
+    223,
+    19,
+    20,
+    18,
+    18,
+    899,
+    648,
+    282,
+    291,
+    3577,
+    3318,
+    16
+   ],
+   "source_text": " 1200 grams of tomatoes."
+  },
+  {
+   "prompt": "def fibonacci(n):\n    if n <= 1:",
+   "source_prompt_ids": [
+    70,
+    900,
+    280,
+    506,
+    265,
+    2035,
+    75,
+    10,
+    80,
+    2161,
+    201,
+    811,
+    223,
+    664,
+    308,
+    2624,
+    31,
+    223,
+    19,
+    28
+   ],
+   "source_generated_ids": [
+    201,
+    1505,
+    811,
+    223,
+    2034,
+    223,
+    18,
+    201,
+    811,
+    223,
+    2034,
+    280
+   ],
+   "source_text": "\n        return 0\n    return f"
+  },
+  {
+   "prompt": "The opposite sides of a rectangle are",
+   "source_prompt_ids": [
+    1105,
+    1438,
+    4094,
+    3748,
+    282,
+    260,
+    305,
+    301,
+    2826,
+    350
+   ],
+   "source_generated_ids": [
+    684,
+    19,
+    18,
+    6,
+    290,
+    684,
+    20,
+    18,
+    6,
+    16,
+    341,
+    305
+   ],
+   "source_text": " $10$ and $20$. The re"
+  },
+  {
+   "prompt": "To convert a temperature from Celsius to Fahrenheit,",
+   "source_prompt_ids": [
+    54,
+    81,
+    353,
+    2883,
+    260,
+    2441,
+    421,
+    335,
+    1296,
+    2574,
+    291,
+    399,
+    1221,
+    671,
+    261,
+    276,
+    14
+   ],
+   "source_generated_ids": [
+    264,
+    3437,
+    311,
+    28,
+    201,
+    62,
+    61,
+    399,
+    573,
+    766,
+    1494,
+    93
+   ],
+   "source_text": " the formula is:\n\\[ F = \\frac{"
+  },
+  {
+   "prompt": "At the edge of the forest stood",
+   "source_prompt_ids": [
+    35,
+    86,
+    264,
+    942,
+    368,
+    282,
+    264,
+    2908,
+    339,
+    514
+   ],
+   "source_generated_ids": [
+    260,
+    1081,
+    393,
+    381,
+    482,
+    826,
+    3762,
+    479,
+    2474,
+    885,
+    539,
+    16
+   ],
+   "source_text": " a small village where everyone knew each other."
+  }
+ ]
+}

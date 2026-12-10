@@ -57,6 +57,8 @@ OLALA_SPECIALIST_CONFIG = "6f356e43f29c7fb3bb237bb03e707d3e78d1fe21"
 
 KLM_BASE = "MinimaLabs/KLM-1.6@9290c15c1bcff3f72c23ed63d2d1305b6f1c46a6"
 KLM_PLAIN_ROPE_BLOB = "6e6a29ad232bc8fa9b23766a2d918653b14ce98b"
+KLM_15 = "MinimaLabs/KLM-1.5@2abc9157ca3ac36177ff76bbfcfe82d8a569b0d5"
+KLM_15_MODEL = "e9f5a7abea076e445d82bd518fe20f84576627de"
 
 
 AURORA2_BASE = "AuroraAI-Research/Aurora2-400M-A20M@f2e561d38b0c0c35e910c8a519f553b2831ffad4"
@@ -310,6 +312,18 @@ def quark_recipe(cfg):
     return replace(rc, requires=requires)
 
 
+def klm_recipe(source):
+    rc = RECIPES["klm"]
+    if source == KLM_15:
+        rc = replace(rc, code_blobs={"modeling_klm.py": KLM_15_MODEL,
+                                     "configuration_klm.py": "2d9b469add6a442755450e9adcbcbcf5cacec776"},
+                     reference={source: "klm_work/reference_1_5_continuations.json"},
+                     measured=f"{source}: klm_work/klm_parity.py --graph")
+    if source in (KLM_BASE, KLM_15):
+        return replace(rc, template_sha256=None, recipes=("int8",))
+    return rc
+
+
 def olala_recipe(source):
     rc = RECIPES["olala"]
     if source == OLALA_BASE:
@@ -370,6 +384,8 @@ def vet(model_type: str, cfg: dict, code_blobs: dict, pipeline_tag, template, so
     import hashlib
     if model_type == "aurora2":
         rc = aurora2_recipe(source)
+    elif model_type == "klm":
+        rc = klm_recipe(source)
     elif model_type == "olala":
         rc = olala_recipe(source)
     elif model_type == "quark":
@@ -396,14 +412,12 @@ def vet(model_type: str, cfg: dict, code_blobs: dict, pipeline_tag, template, so
                 "not converted: the repo code differs from the code the recipe was written from; read the new "
                 "code and re-check the recipe against it before adding its blob")
     if model_type == "klm":
-        if code_blobs["modeling_klm.py"] == KLM_PLAIN_ROPE_BLOB and cfg.get("yarn_factor", 1.0) != 1.0:
+        if code_blobs["modeling_klm.py"] in (KLM_PLAIN_ROPE_BLOB, KLM_15_MODEL) and cfg.get("yarn_factor", 1.0) != 1.0:
             raise Refused("remote_recipe_config", "the base KLM attention ignores yarn_factor",
                           "the writer requires plain RoPE for this modeling file")
-        if source == KLM_BASE:
-            if template is not None:
-                raise Refused("remote_recipe_template", "the measured base KLM checkpoint has no chat template",
-                              "use the pinned raw-text checkpoint for the continuation check")
-            rc = replace(rc, template_sha256=None, recipes=("int8",))
+        if rc.template_sha256 is None and template is not None:
+            raise Refused("remote_recipe_template", "the measured base KLM checkpoint has no chat template",
+                          "use the pinned raw-text checkpoint for the continuation check")
     got = hashlib.sha256(template.encode()).hexdigest() if isinstance(template, str) else None
     if got != rc.template_sha256:
         raise Refused("remote_recipe_template",

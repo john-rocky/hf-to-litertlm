@@ -1,5 +1,6 @@
 """Only reviewed model code and revision-specific raw-text references reach the writer."""
 import hashlib
+import json
 from dataclasses import replace
 from pathlib import Path
 import sys
@@ -47,3 +48,29 @@ class RemoteCode(unittest.TestCase):
         with self.assertRaises(Refused) as exc:
             vet("klm", dict(rc.requires, yarn_factor=16), blobs, rc.pipeline_tag, None, source)
         self.assertEqual(exc.exception.reason, "remote_recipe_config")
+
+    def test_klm_15_uses_its_own_code_and_continuations(self):
+        source = "MinimaLabs/KLM-1.5@2abc9157ca3ac36177ff76bbfcfe82d8a569b0d5"
+        blobs = {"modeling_klm.py": "e9f5a7abea076e445d82bd518fe20f84576627de",
+                 "configuration_klm.py": "2d9b469add6a442755450e9adcbcbcf5cacec776"}
+        cfg = RECIPES["klm"].requires
+        recipe = vet("klm", cfg, blobs, "text-generation", None, source)
+        self.assertEqual(recipe.recipes, ("int8",))
+        self.assertIsNone(recipe.template_sha256)
+        self.assertEqual(recipe.reference, {source: "klm_work/reference_1_5_continuations.json"})
+        from verify_continuation import NEW_TOKENS, OPENINGS
+        ref = json.loads((Path(__file__).resolve().parents[1] / recipe.reference[source]).read_text())
+        self.assertEqual((ref["kind"], ref["new_tokens"], ref["stop"]), ("continuation_reference", NEW_TOKENS, [2]))
+        self.assertEqual([r["prompt"] for r in ref["prompts"]], list(OPENINGS))
+
+        for name, reviewed in RECIPES["klm"].code_blobs.items():
+            with self.subTest(name=name), self.assertRaises(Refused) as exc:
+                vet("klm", cfg, {**blobs, name: reviewed[-1]}, "text-generation", None, source)
+            self.assertEqual(exc.exception.reason, "remote_recipe_code_changed")
+        for revision, config, template, reason in (
+                (source + "0", cfg, None, "remote_recipe_code_changed"),
+                (source, cfg, "edited", "remote_recipe_template"),
+                (source, dict(cfg, yarn_factor=16), None, "remote_recipe_config")):
+            with self.subTest(reason=reason), self.assertRaises(Refused) as exc:
+                vet("klm", config, blobs, "text-generation", template, revision)
+            self.assertEqual(exc.exception.reason, reason)
