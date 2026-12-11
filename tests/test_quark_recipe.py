@@ -15,7 +15,7 @@ class QuarkRecipe(unittest.TestCase):
     def test_pins_and_refusals(self):
         entry = RECIPES["quark"]
         self.assertTrue((ROOT / entry.script).is_file())
-        self.assertEqual(entry.recipes, ("int8",))
+        self.assertEqual(entry.recipes, ("int8", "gpu"))
         self.assertEqual(entry.code_blobs, {
             "configuration_quark.py": "ec0d38ba8aea811ee72213792881f65f8f965158",
             "modeling_quark.py": "bfaf316e7609d01b75f5d9a9dff59f19696051b0",

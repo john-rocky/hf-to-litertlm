@@ -38,6 +38,7 @@ def references(snapshot):
         snapshot, dtype=torch.float32, attn_implementation="eager").eval()
     tok = AutoTokenizer.from_pretrained(snapshot, trust_remote_code=False)
     prompts = {"capital": "What is the capital of Japan?", "arithmetic": "What is 17 plus 25?",
+               "opposite": "What is the opposite of hot?",
                "window": "blue " * cfg["sliding_window"] + "What color was repeated?"}
     prompts["cache_end"] = "blue " * 1024
     rows = {}
@@ -49,7 +50,10 @@ def references(snapshot):
         else:
             # Include teacher-forced reply tokens as well as the generation prefix.
             ids += tok.encode("The answer is", add_special_tokens=False)
-        logits = model(torch.tensor([ids]), use_cache=False, logits_to_keep=6).logits[0].detach()
+        # Decode the three short prompts from position zero. The two long
+        # cases exercise prefill and compare the six following decode steps.
+        keep = 6 if label in ("window", "cache_end") else len(ids)
+        logits = model(torch.tensor([ids]), use_cache=False, logits_to_keep=keep).logits[0].detach()
         rows[label] = ids, logits
     return rows
 

@@ -1,4 +1,4 @@
-"""Convert a vetted Quark snapshot into NAME_int8.litertlm."""
+"""Convert a vetted Quark snapshot into NAME_{int8,gpu}.litertlm."""
 import argparse
 import hashlib
 import json
@@ -17,17 +17,17 @@ from quark_model import load
 
 
 QUANTIZATION = "channelwise int8 projection weights, float32 arithmetic and tied embedding/output"
+GPU_QUANTIZATION = "dynamic-range int8 projection weights, tied float32 embedding/output"
 
 
-def quantize(graph, output):
+def quantize(graph, output, recipe):
     from ai_edge_quantizer import quantizer, recipe_manager
     from ai_edge_quantizer.qtyping import TFLOperationName
 
-    # Preserve the shared embedding and output head as in the source's Q8_0
-    # release. Explicit dequantization keeps the projection activations float32.
+    # Exclude the output head: it shares the token lookup's float32 table.
     recipes = recipe_manager.RecipeManager()
-    recipes.add_weight_only_config(r"quark_model\.(Attention|MLP|ShortConv)",
-                                   TFLOperationName.FULLY_CONNECTED, num_bits=8)
+    configure = recipes.add_dynamic_config if recipe == "gpu" else recipes.add_weight_only_config
+    configure(r"quark_model\.(Attention|MLP|ShortConv)", TFLOperationName.FULLY_CONNECTED, num_bits=8)
     qt = quantizer.Quantizer(graph, recipes.get_quantization_recipe())
     qt.quantize(serialize_to_path=str(output))
 
@@ -74,7 +74,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("snapshot", type=Path)
     p.add_argument("out", type=Path)
-    p.add_argument("--recipe", choices=["int8"], default="int8")
+    p.add_argument("--recipe", choices=["int8", "gpu"], default="int8")
     p.add_argument("--name", default="Quark-150M-1M-RL")
     p.add_argument("--prefill", type=int, default=16)
     p.add_argument("--cache", type=int, default=1024)
@@ -102,12 +102,14 @@ def main():
         shapes = model.state_shapes(a.cache)
         export_graph(model, a.prefill, a.cache, tmp / "float.tflite")
         del model
-        quantize(tmp / "float.tflite", tmp / "int8.tflite")
+        quantized = tmp / "quantized.tflite"
+        quantize(tmp / "float.tflite", quantized, a.recipe)
         (tmp / "float.tflite").unlink()
-        pack(a.snapshot, tmp / "int8.tflite", shapes, a.cache, template, tmp, tmp / bundle.name)
+        pack(a.snapshot, quantized, shapes, a.cache, template, tmp, tmp / bundle.name)
         digest = verify_tokenizer(tmp / bundle.name, a.snapshot / "tokenizer.json")
         (tmp / bundle.name).replace(bundle)
-    build = dict(cache=a.cache, prefill=[a.prefill], quantization=QUANTIZATION,
+    quantization = GPU_QUANTIZATION if a.recipe == "gpu" else QUANTIZATION
+    build = dict(cache=a.cache, prefill=[a.prefill], quantization=quantization,
                  template=proof, tokenizer_sha256=digest)
     (a.out / "build.json").write_text(json.dumps(build, indent=2) + "\n")
     print(f"{bundle.name} {bundle.stat().st_size} bytes", flush=True)

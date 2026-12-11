@@ -3,6 +3,7 @@ import json
 import math
 
 import torch
+from litert_torch.backend.experimental.torch_tfl._ops import tfl_gather
 from litert_torch.generative.custom_ops.dynamic_update_slice import dynamic_update_slice
 from safetensors.torch import load_file
 from torch import nn
@@ -54,6 +55,21 @@ class ValueResidual(nn.Module):
         return scale * v + mix @ anchor
 
 
+def real_token_count(input_pos):
+    # The exporter widens torch.sum(int32) to int64. Pairwise adds keep
+    # the count in int32 at every stage, including non-power-of-two widths.
+    width = input_pos.shape[0]
+    expected = input_pos[0] + torch.arange(width, dtype=torch.int32)
+    counts = (input_pos == expected).int()
+    padded = 1 << (width - 1).bit_length()
+    if padded != width:
+        counts = F.pad(counts, (0, padded - width))
+    while counts.shape[0] > 1:
+        left, right = counts.chunk(2)
+        counts = left + right
+    return counts[0]
+
+
 def write_cache(cache, values, start):
     # A padded final prefill can straddle the end of the cache. Without
     # scratch space DYNAMIC_UPDATE_SLICE clamps its start and overwrites
@@ -83,7 +99,9 @@ class Attention(nn.Module):
     def forward(self, x, rope, anchor, mask, start, keys, values):
         t = x.shape[1]
         q = self.q_proj(x).reshape(1, t, self.heads, self.dim).transpose(1, 2)
-        k, v = self.kv_proj(x).reshape(1, t, 2, self.kv, self.dim).unbind(2)
+        k, v = self.kv_proj(x).chunk(2, dim=-1)
+        k = k.reshape(1, t, self.kv, self.dim)
+        v = v.reshape(1, t, self.kv, self.dim)
         if self.mgvr is None:
             anchor = v
         else:
@@ -97,7 +115,9 @@ class Attention(nn.Module):
         scores = (q @ keys.transpose(2, 3)) * (self.dim ** -0.5)
         scores = scores.reshape(1, self.heads, t, -1) + mask
         if self.sink is not None:
-            sink = self.sink.reshape(1, self.heads, 1, 1).expand(1, self.heads, t, 1)
+            # Replicate the single sink column using INT32 indices. An
+            # expand here lowers to BROADCAST_TO with an INT64 shape.
+            sink = tfl_gather(self.sink.reshape(1, self.heads, 1, 1), torch.zeros(t, dtype=torch.int32), 2)
             probs = torch.cat((sink, scores), dim=-1).softmax(-1)[..., 1:]
         else:
             probs = scores.softmax(-1)
@@ -119,7 +139,7 @@ class ShortConv(nn.Module):
         # Four depthwise taps, including cached inputs across signature calls.
         taps = self.conv.weight[:, 0, :].unbind(1)
         y = sum(z[:, i:i + x.shape[1]] * w for i, w in enumerate(taps))
-        return self.out_proj(c * y), z.index_select(1, tail)
+        return self.out_proj(c * y), tfl_gather(z, tail, 1)
 
 
 class LocalMixer(nn.Module):
@@ -179,8 +199,8 @@ class Quark(nn.Module):
         return shapes
 
     def run(self, tokens, input_pos, mask, kv_cache, logits):
-        local = self.local_rope.index_select(0, input_pos).chunk(2, dim=-1)
-        glob = self.global_rope.index_select(0, input_pos).chunk(2, dim=-1)
+        local = tfl_gather(self.local_rope, input_pos, 0).chunk(2, dim=-1)
+        glob = tfl_gather(self.global_rope, input_pos, 0).chunk(2, dim=-1)
         zero = torch.zeros_like(input_pos[0])
         start = [zero, zero, input_pos[0], zero]
         key_pos = torch.arange(mask.shape[-1], dtype=torch.int32)
@@ -188,7 +208,7 @@ class Quark(nn.Module):
         sliding = torch.where(old, -1.e30, mask)
         # The runtime pads a short prefill with position zero. Advance the
         # convolution state only through the last real position.
-        length = (input_pos == input_pos[0] + torch.arange(tokens.shape[1], dtype=torch.int32)).int().sum(dtype=torch.int32)
+        length = real_token_count(input_pos)
         tail = length + torch.arange(self.cfg["conv_kernel_size"] - 1, dtype=torch.int32)
         x = self.norm_emb(self.embed_tokens(tokens))
         anchor = None

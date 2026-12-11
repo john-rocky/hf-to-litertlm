@@ -2175,7 +2175,7 @@ def convert_model(sources):
     ap.add_argument("--recipe", choices=sorted(RECIPES),
                     help="int8 = the export's dynamic_wi8_afp32 (default); int8-wo = int8 weights "
                          "with float32 compute (weight_only_wi8_afp32); int4 = the proven "
-                         "blockwise-32 OCTAV recipe with an int8 embedding; gpu = FLOAT16 weights "
+                         "blockwise-32 OCTAV recipe with an int8 embedding; gpu = dynamic int8 for Quark, FLOAT16 weights "
                          "with GPU cache and attention composites")
     ap.add_argument("--int4", action="store_true", help="alias of --recipe int4")
     ap.add_argument("--out", help="output dir (default: out/<name>)")
@@ -2396,7 +2396,7 @@ def convert_model(sources):
             refuse(report, "pre_quantized",
                    f"weights are already quantized ({cfg['quantization_config'].get('quant_method', '?')})",
                    "convert from the full-precision source repo instead")
-        if gpu:
+        if gpu and not (remote and args.recipe in remote.recipes):
             check_gpu_family(report, cfg)
         gate_backend = hybrid_gate_backend(report, cfg)
         if cfg.get("model_type") == "zamba2":
@@ -2421,7 +2421,10 @@ def convert_model(sources):
     if externalize:
         export_kwargs["externalize_embedder"] = True
     export_kwargs["quantization_recipe"] = RECIPES[args.recipe]
-    report["decisions"]["quantization"] = QUANT_NAMES[args.recipe]
+    # The family writer reports its weight format after export. On --check,
+    # identify that recipe instead of reporting the stock FLOAT16 format.
+    report["decisions"]["quantization"] = (
+        f"{remote.script} --recipe gpu" if gpu and remote else QUANT_NAMES[args.recipe])
 
     # ≥3B models get the reduced prefill ladder the shipped Qwen3.5-4B and
     # granite-4.1-3b use (6 prefill lengths + decode = 7 signatures instead of
@@ -2437,7 +2440,7 @@ def convert_model(sources):
         if not remote:
             report["decisions"]["prefill_ladder"] = "reduced_7sig_3b"
 
-    if gpu:
+    if gpu and not remote:
         export_kwargs["apply_gpu_composites"] = True
         if 1024 not in export_kwargs["prefill_lengths"]:
             export_kwargs["prefill_lengths"] = [1024, *export_kwargs["prefill_lengths"]]

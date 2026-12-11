@@ -90,6 +90,7 @@ RECIPES = {
     ),
     "quark": Recipe(
         script="quark_work/convert_quark.py",
+        recipes=("int8", "gpu"),
         code_blobs={"configuration_quark.py": "ec0d38ba8aea811ee72213792881f65f8f965158",
                     "modeling_quark.py": "bfaf316e7609d01b75f5d9a9dff59f19696051b0"},
         measured="empero-ai/Quark-150M-1M-RL@09fc28cd695b1e56a02e63266dff774d84ba6c31: "
