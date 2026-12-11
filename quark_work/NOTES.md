@@ -18,3 +18,9 @@ Run the inventory from the converter checkout. The script also accepts a standal
 ```sh
 uv run --frozen python quark_work/check_gpu_graph.py /path/to/Quark-150M-128K-Zero_gpu.litertlm
 ```
+
+## Quark-150M-1M-RL at 09fc28cd
+
+In the eight-question check on the Linux x86-64 LiteRT-LM CPU backend, the author’s float32 model and the weight-only int8 bundle scored 6/8. Both answered “0.11 is larger” and completed the rhyme with “yellow.” The all-dynamic GPU recipe scored 5/8. In the French reply, after “bonjour” it chose the token `sal` where the author chose `mer`. Only the latter continuation contains the scorer’s “merci.”
+
+Keeping `model.layers.7.mixer.mgvr.w_z` in float32 restores all eight greedy texts and all 87 next-token choices on the author’s reply prefixes, including stops. The two signatures share this 52 × 768 value-residual projection. The recipe identifies its folded float32 bytes because the exporter gives the two FC outputs different names. The resulting bundle adds 118,512 bytes and passes the GPU graph check.

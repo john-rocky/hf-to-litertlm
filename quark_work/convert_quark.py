@@ -2,6 +2,8 @@
 import argparse
 import hashlib
 import json
+import mmap
+import re
 import sys
 import tempfile
 from pathlib import Path
@@ -20,6 +22,37 @@ QUANTIZATION = "channelwise int8 projection weights, float32 arithmetic and tied
 GPU_QUANTIZATION = "dynamic-range int8 projection weights, tied float32 embedding/output"
 
 
+# Quark-150M-1M-RL@09fc28cd: layer 7's mixer.mgvr.w_z, after the
+# exporter folds 1/sqrt(hidden_size) into the float32 FC constant.
+RL_VALUE_GATE_SHA256 = "a99f6eb11b1e3d1471b7bf0037793b70a8b18dc8b1aa9d1e7585b208763c02cb"
+
+
+def rl_value_gate_scopes(graph):
+    """Find the FC output names in both signatures by their shared constant."""
+    from ai_edge_litert import schema_py_generated as fb
+
+    scopes = set()
+    with graph.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as data:
+        model = fb.Model.GetRootAsModel(data, 0)
+        weights = set()
+        for i in range(model.BuffersLength()):
+            buf = model.Buffers(i)
+            if buf.DataLength() == 52 * 768 * 4:
+                if hashlib.sha256(buf.DataAsNumpy()).hexdigest() == RL_VALUE_GATE_SHA256:
+                    weights.add(i)
+        if not weights:
+            return scopes
+        for i in range(model.SubgraphsLength()):
+            subgraph = model.Subgraphs(i)
+            for j in range(subgraph.OperatorsLength()):
+                op = subgraph.Operators(j)
+                if model.OperatorCodes(op.OpcodeIndex()).BuiltinCode() != fb.BuiltinOperator.FULLY_CONNECTED:
+                    continue
+                if subgraph.Tensors(op.Inputs(1)).Buffer() in weights:
+                    scopes.add(subgraph.Tensors(op.Outputs(0)).Name().decode())
+    return scopes
+
+
 def quantize(graph, output, recipe):
     from ai_edge_quantizer import quantizer, recipe_manager
     from ai_edge_quantizer.qtyping import TFLOperationName
@@ -28,8 +61,16 @@ def quantize(graph, output, recipe):
     recipes = recipe_manager.RecipeManager()
     configure = recipes.add_dynamic_config if recipe == "gpu" else recipes.add_weight_only_config
     configure(r"quark_model\.(Attention|MLP|ShortConv)", TFLOperationName.FULLY_CONNECTED, num_bits=8)
+    scopes = rl_value_gate_scopes(graph) if recipe == "gpu" else ()
+    for scope in sorted(scopes):
+        # The quantizer terminates its list of output tensor names with a semicolon.
+        recipes.add_quantization_config(f"^{re.escape(scope)};$", TFLOperationName.FULLY_CONNECTED,
+                                        algorithm_key=recipe_manager.AlgorithmName.NO_QUANTIZE)
     qt = quantizer.Quantizer(graph, recipes.get_quantization_recipe())
     qt.quantize(serialize_to_path=str(output))
+    if scopes:
+        return GPU_QUANTIZATION + ", except layer 7 mixer.mgvr.w_z in float32"
+    return GPU_QUANTIZATION if recipe == "gpu" else QUANTIZATION
 
 
 def pack(snapshot, graph, shapes, cache, template, tmp, bundle):
@@ -103,12 +144,11 @@ def main():
         export_graph(model, a.prefill, a.cache, tmp / "float.tflite")
         del model
         quantized = tmp / "quantized.tflite"
-        quantize(tmp / "float.tflite", quantized, a.recipe)
+        quantization = quantize(tmp / "float.tflite", quantized, a.recipe)
         (tmp / "float.tflite").unlink()
         pack(a.snapshot, quantized, shapes, a.cache, template, tmp, tmp / bundle.name)
         digest = verify_tokenizer(tmp / bundle.name, a.snapshot / "tokenizer.json")
         (tmp / bundle.name).replace(bundle)
-    quantization = GPU_QUANTIZATION if a.recipe == "gpu" else QUANTIZATION
     build = dict(cache=a.cache, prefill=[a.prefill], quantization=quantization,
                  template=proof, tokenizer_sha256=digest)
     (a.out / "build.json").write_text(json.dumps(build, indent=2) + "\n")
