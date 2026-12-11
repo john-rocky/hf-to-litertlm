@@ -1882,12 +1882,14 @@ def run_capped(args, out_dir):
         proc.wait()
     path = out_dir / "convert_report.json"
     report = (json.loads(path.read_text()) if path.exists()
-              else {"model": args.model, "output_dir": str(out_dir), "decisions": {}})
+              else {"model": args.model, "decisions": {}})
+    report["output_dir"] = str(out_dir)
     report["status"] = "failed"
     report["failure"] = failure(report.get("stage") or "fetch",
                                 f"timeout after {args.max_minutes:g} min (--max-minutes)",
                                 seconds=round(time.time() - t0),
                                 toolchain=(report.get("toolchain") or {}).get("id"))
+    retire_report_identities(report)
     write_report(report)
     print(report["failure"]["line"], file=sys.stderr)
     return 3
@@ -2304,6 +2306,7 @@ def convert_model(sources):
         "decisions": {},
         "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
     }
+    retire_report_identities(report)
     _REPORT = report
     write_report(report)
     # hf_xet stalls on multi-GB downloads on this host; plain HTTP is set before the import
@@ -3131,7 +3134,6 @@ def finish_conversion(args, report, out_dir, bundle, lock, lock_path, *, recipe=
         report["check"] = checked
         if lock is not None:
             lock["check"] = checked
-            write_lock(lock_path, lock)
     else:
         checked = report["gate"]["smoke"] if args.smoke else check_bundle(
             bundle, source_echo=source_echo, gate_passed=eight_questions_passed)
@@ -3145,7 +3147,11 @@ def finish_conversion(args, report, out_dir, bundle, lock, lock_path, *, recipe=
                                                      "pass", "seconds", "arithmetic")}
             if "source_echo" in checked:
                 lock["check"]["source_echo"] = checked["source_echo"]
-            write_lock(lock_path, lock)
+
+    gate_field = {"gate": {"file": gate_json.name, "sha256": sha256_file(gate_json)}} if gate_json.is_file() else {}
+    if lock is not None and (report["check"] is not None or gate_field):
+        lock.update(gate_field)
+        write_lock(lock_path, lock)
 
     if needs_gate_reference:
         measure_gate_reference()
@@ -3187,11 +3193,41 @@ def finish_conversion(args, report, out_dir, bundle, lock, lock_path, *, recipe=
     if normalized_dir and not args.keep_merged:
         shutil.rmtree(normalized_dir, ignore_errors=True)
         print(f"removed temporary source dir {normalized_dir} (--keep-merged retains it)")
-    write_report(report)
-    print(f"{report['status']}: {bundle} ({report['bundle_bytes']:,} B); "
-          f"report: {out_dir / 'convert_report.json'}")
-    if report.get("failure"):
-        print(report["failure"]["line"], file=sys.stderr)
+    digest = report["bundle_sha256"] = sha256_file(bundle)
+    tmp = None
+    lock_note = ""
+    if lock is None and report["status"] == "converted_pass":
+        if lock_path is None:
+            model = Path(report["model"])
+            name = model.resolve().name if in_gemma4_env() else model.name
+            lock_path = out_dir / f"{name}.lock.json"
+        if os.path.lexists(lock_path):
+            lock_note = f"; existing lock at {lock_path}, no identity written"
+        else:
+            tmp = out_dir / f".{lock_path.name}.{uuid.uuid4().hex}"
+            report["lock"] = str(lock_path)
+    try:
+        write_report(report)
+        print(f"{report['status']}: {bundle} ({report['bundle_bytes']:,} B); "
+              f"report: {out_dir / 'convert_report.json'}{lock_note}", flush=True)
+        if report.get("failure"):
+            print(report["failure"]["line"], file=sys.stderr)
+        if tmp is not None:
+            write_lock(tmp, {
+                "kind": "identity-only",
+                "source": {"repo": report["model"], "revision": report["revision"]},
+                "converter": converter_info(),
+                "bundle": {"file": bundle.name, "size": bundle.stat().st_size, "sha256": digest},
+                **gate_field,
+                "built_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+            })
+            tmp.replace(lock_path)
+    except BaseException:
+        if tmp is not None:
+            lock_path.unlink(missing_ok=True)
+            tmp.unlink(missing_ok=True)
+            report.pop("lock", None)
+        raise
     sys.exit(0 if report["status"] in ("converted_pass", "smoke_pass") else 1)
 
 
@@ -3364,6 +3400,19 @@ def recipe_sha256(recipe):
 def host_info():
     import platform
     return {"platform": platform.platform(), "machine": platform.machine()}
+
+
+def retire_report_identities(report):
+    """A fresh report or a timeout supersedes every identity-only lock in this directory."""
+    for path in Path(report["output_dir"]).glob("*.lock.json"):
+        try:
+            record = json.loads(path.read_text())
+        except (OSError, ValueError):
+            continue
+        if isinstance(record, dict) and record.get("kind") == "identity-only":
+            path.unlink()
+            if report.get("lock") == str(path):
+                del report["lock"]
 
 
 def write_lock(path, lock):

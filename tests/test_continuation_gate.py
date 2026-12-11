@@ -1,4 +1,5 @@
 """The base gate checks raw inputs and takes the place of both chat checks."""
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -32,6 +33,7 @@ class ContinuationGate(unittest.TestCase):
                 bundle, source = out / "model.litertlm", out / "snapshot"
                 report = dict(output_dir=temp, revision="pinned", bundle_bytes=0,
                               decisions={"params": convert.SOURCE_REFERENCE_MAX_PARAMS})
+                bundle.touch()
                 gate_json = out / "gate.json"
                 gate_json.write_text('{"passed": true}')
 
@@ -52,14 +54,20 @@ class ContinuationGate(unittest.TestCase):
                 self.assertEqual(report["check"]["pass"], writes_result)
                 self.assertEqual(lock["check"], report["check"])
                 self.assertEqual(gate_json.exists(), writes_result)
+                saved = json.loads((out / "lock.json").read_text())
+                if writes_result:
+                    self.assertEqual(saved.pop("gate"), {"file": gate_json.name,
+                                                         "sha256": hashlib.sha256(gate_json.read_bytes()).hexdigest()})
+                self.assertEqual(saved, {"check": report["check"]})
 
     def test_large_remote_checkpoint_uses_its_measured_reference(self):
         with TemporaryDirectory() as temp:
             out = Path(temp)
+            (out / "model.litertlm").touch()
             reference = "olala_work/reference_base_continuations.json"
             args = SimpleNamespace(no_gate=False, smoke=False, gate_script=None, min_correct=6,
                                    reference=str(convert.REPO_ROOT / reference))
-            report = dict(output_dir=temp, revision="pinned", bundle_bytes=0,
+            report = dict(output_dir=temp, model="org/model", revision="pinned", bundle_bytes=0,
                           decisions=dict(params=6_773_124_144, remote_recipe={"model_type": "olala"},
                                          reference=reference))
 
@@ -69,9 +77,13 @@ class ContinuationGate(unittest.TestCase):
                 Path(cmd[cmd.index("--json") + 1]).write_text('{"passed": true}')
                 return subprocess.CompletedProcess(cmd, 0)
 
-            with patch.object(subprocess, "run", side_effect=run) as verifier, self.assertRaises(SystemExit) as stopped:
+            with patch.object(convert, "converter_info", return_value={"repo_commit": "commit"}), \
+                    patch.object(subprocess, "run", side_effect=run) as verifier, self.assertRaises(SystemExit) as stopped:
                 convert.finish_conversion(args, report, out, out / "model.litertlm", None, None,
                                           continuation_source=out / "snapshot")
+            saved = json.loads((out / "model.lock.json").read_text())
+            self.assertEqual(saved["gate"], {"file": "gate.json",
+                                             "sha256": hashlib.sha256((out / "gate.json").read_bytes()).hexdigest()})
             verifier.assert_called_once()
             self.assertEqual(stopped.exception.code, 0)
 
@@ -81,6 +93,7 @@ class ContinuationGate(unittest.TestCase):
             with self.subTest(params=params), TemporaryDirectory() as temp:
                 out = Path(temp)
                 report = dict(output_dir=temp, revision="pinned", bundle_bytes=0, decisions={"params": params})
+                (out / "model.litertlm").touch()
                 lock = {"check": None}
                 (out / "gate.json").write_text('{"passed": true}')
                 with patch.object(subprocess, "run") as run, patch.object(check_bundle, "check") as echo:

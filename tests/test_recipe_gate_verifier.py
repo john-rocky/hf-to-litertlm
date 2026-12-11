@@ -24,9 +24,10 @@ class RecipeGateVerifier(unittest.TestCase):
 
     def check_gate(self, platform, recipe, expect_cli):
         bundle = self.out / "model_int8.litertlm"
+        bundle.touch()
         args = SimpleNamespace(no_gate=False, smoke=False, gate_script=None,
                                reference=None, min_correct=6)
-        report = {"output_dir": str(self.out), "bundle_bytes": 0}
+        report = {"output_dir": str(self.out), "bundle_bytes": 0, "model": "org/model", "revision": "pinned"}
         score = {"score": 8, "of": 8, "passed": True, "degenerate": False}
         check = {"engine": "test", "backend": "cpu", "seconds": 0, "answer_head": "pineapple",
                  "pass": True, "arithmetic": {"answer_head": "42"}}
@@ -47,6 +48,7 @@ class RecipeGateVerifier(unittest.TestCase):
         with patch.object(sys, "platform", platform), \
                 patch.object(convert, "DEFAULT_VERIFIER", self.mac_verifier), \
                 patch.object(convert, "resolve_litert_lm_cli", return_value=self.cli), \
+                patch.object(convert, "converter_info", return_value={"repo_commit": "commit"}), \
                 patch.object(subprocess, "run", side_effect=run_gate) as run, \
                 patch.object(check_bundle, "check", return_value=check), \
                 self.assertRaises(SystemExit) as stopped:

@@ -37,6 +37,7 @@ class EchoReference(unittest.TestCase):
                       "decisions": {"params": 400_000_000 if automatic else None,
                                     "template": {"form": "dual", "basis": {"c1": "string"}}}}
             bundle = out / "model.litertlm"
+            bundle.write_bytes(b"x")
             self.source_runs = []
 
             def run(cmd, **kwargs):
