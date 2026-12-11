@@ -462,7 +462,13 @@ def quantize_pair(root, out, spec):
     from ai_edge_quantizer import qtyping
     from embedding_engine_common import quantize
 
-    sparse = spec["kind"] == "splade"
+    if spec["kind"] == "splade":
+        from sparse_int8 import pack_sparse_weights
+        for name in ("plain", "encoder"):
+            pack_sparse_weights(out / f"{name}-fp32.tflite", out / f"{name}-int8.tflite", spec["dimension"])
+        pack(root, out, out / "embedder-fp32.tflite", out / "encoder-int8.tflite", "splade", out / "int8.litertlm")
+        return
+
     # For mean-pooled BERT, store the largest table in int8 and retain the
     # encoder precision. Small errors in every token state enter that mean.
     lookup_only = spec["kind"] == "static" or (spec["kind"] == "dense" and spec["pooling"] == "mean")
@@ -470,52 +476,25 @@ def quantize_pair(root, out, spec):
     def recipe(manager):
         op = qtyping.TFLOperationName
         if not lookup_only:
-            manager.add_weight_only_config(regex=fc_scope, operation_name=op.FULLY_CONNECTED, num_bits=8)
-        if not sparse:
-            manager.add_dynamic_config(regex=".*", operation_name=op.EMBEDDING_LOOKUP, num_bits=8,
-                                       granularity=qtyping.QuantGranularity.CHANNELWISE)
+            manager.add_weight_only_config(regex=".*", operation_name=op.FULLY_CONNECTED, num_bits=8)
+        manager.add_dynamic_config(regex=".*", operation_name=op.EMBEDDING_LOOKUP, num_bits=8,
+                                   granularity=qtyping.QuantGranularity.CHANNELWISE)
 
-    names = ["plain"]
-    if not sparse:
-        names.append("embedder")
+    names = ["plain", "embedder"]
     if not lookup_only:
         names.append("encoder")
     for name in names:
-        fc_scope = sparse_fc_scope(out / f"{name}-fp32.tflite", spec["dimension"]) if sparse else ".*"
         quantize(str(out / f"{name}-fp32.tflite"), str(out / f"{name}-int8.tflite"), recipe)
     encoder = out / ("encoder-fp32.tflite" if lookup_only else "encoder-int8.tflite")
-    pack(root, out, out / ("embedder-fp32.tflite" if sparse else "embedder-int8.tflite"), encoder, spec["kind"], out / "int8.litertlm")
-
-
-
-def sparse_fc_scope(path, vocab):
-    """Select FC outputs by graph shape, including generated or anonymous op names."""
-    import mmap
-    from ai_edge_litert import schema_py_generated as fb
-    names, decoders = set(), set()
-    with path.open("rb") as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as buf:
-        model = fb.Model.GetRootAsModel(buf, 0)
-        for i in range(model.SubgraphsLength()):
-            graph = model.Subgraphs(i)
-            found = False
-            for j in range(graph.OperatorsLength()):
-                op = graph.Operators(j)
-                if model.OperatorCodes(op.OpcodeIndex()).BuiltinCode() != fb.BuiltinOperator.FULLY_CONNECTED:
-                    continue
-                tensor = graph.Tensors(op.Outputs(0))
-                name = tensor.Name().decode()
-                if tensor.Shape(tensor.ShapeLength() - 1) == vocab:
-                    decoders.add(name)
-                    found = True
-                else:
-                    names.add(name)
-            require(found, "cannot identify vocabulary decoder in signature")
-    require(names and names.isdisjoint(decoders), "ambiguous FC scopes")
-    return "^(?:" + "|".join(re.escape(n) for n in sorted(names)) + ");$"
+    pack(root, out, out / "embedder-int8.tflite", encoder, spec["kind"], out / "int8.litertlm")
 
 
 def audit_int8(path, sparse_vocab=None):
     """Inspect stored weights. A float-only rewrite cannot qualify as int8."""
+    if sparse_vocab is not None:
+        from sparse_int8 import audit_sparse_weights
+        return audit_sparse_weights(path, sparse_vocab)
+
     import mmap
     from ai_edge_litert import schema_py_generated as fb
 
@@ -536,17 +515,9 @@ def audit_int8(path, sparse_vocab=None):
                 integer = weight.Type() == fb.TensorType.INT8
                 if code == fb.BuiltinOperator.EMBEDDING_LOOKUP:
                     counts["int8_lookup" if integer else "float_lookup"] += 1
-                    require(not sparse_vocab or weight.Type() == fb.TensorType.FLOAT32,
-                            "sparse token table must remain float")
                 else:
                     counts["int8_fc" if integer else "float_fc"] += 1
-                    output = graph.Tensors(op.Outputs(0))
-                    if output.Shape(output.ShapeLength() - 1) == sparse_vocab:
-                        require(weight.Type() == fb.TensorType.FLOAT32, "sparse decoder must remain float")
-                        counts["float_decoder"] += 1
     require(counts["int8_fc"] + counts["int8_lookup"] > 0, "no int8 weights in candidate")
-    if sparse_vocab:
-        require(counts["float_decoder"] and counts["int8_fc"], "incomplete FC-only recipe")
     return counts
 
 
