@@ -1602,6 +1602,33 @@ def deepseek_v2_real_rope(stack):
 
 
 @contextmanager
+def stock_lfm2_conv(config):
+    """Use the runtime positions to initialize and advance LFM2's short-conv state."""
+    if config.get("model_type") != "lfm2":
+        yield
+        return
+
+    from unittest.mock import patch
+    import torch
+    from litert_torch.generative.export_hf.model_ext.lfm2.short_conv import Lfm2ShortConv
+
+    forward = Lfm2ShortConv.forward
+
+    def conv(self, hidden_states, past_key_values=None, cache_position=None, attention_mask=None, valid_mask=None):
+        if cache_position is not None:
+            layer = past_key_values.layers[self.layer_idx]
+            # LiteRT-LM 0.18 can retain the previous Session's state at step zero.
+            layer.conv_states = torch.where(cache_position[0] == 0, 0.0, layer.conv_states)
+            # The stock forward derives the real prefix from increasing positions
+            # when no mask is supplied. The runtime zero-fills the unused positions.
+            valid_mask = None
+        return forward(self, hidden_states, past_key_values, cache_position, attention_mask, valid_mask)
+
+    with patch.object(Lfm2ShortConv, "forward", conv):
+        yield
+
+
+@contextmanager
 def stock_mla_cache(config):
     """Adapt the Granite patch's materialized MLA layout to the released cache API."""
     cfg = config.get("text_config") or config
@@ -2635,7 +2662,7 @@ def convert_model(sources):
         from litert_torch.generative.export_hf.export import export
         t0 = time.time()
         try:
-            with stock_mla_cache(src_cfg):
+            with stock_mla_cache(src_cfg), stock_lfm2_conv(src_cfg):
                 if gpu:
                     from gpu_recipe import export_checked
                     export_checked(export, export_src, out_dir, export_kwargs, report, refuse)
