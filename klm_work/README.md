@@ -20,6 +20,10 @@ and its tokenizer has no chat template. The CPU check compares eight raw-text co
 float32 greedy token IDs in `reference_continuations.json`. To reproduce those IDs, run
 `klm_parity.py SNAPSHOT OUT_DIR` on the pinned base snapshot. It writes them to `OUT_DIR/reference.json`.
 
+For the pinned KLM-1.6 base, `--recipe gpu` uses dynamic-range int8 weights and checks every subgraph
+before packing `KLM-1.6_gpu.litertlm`. The op mapping and commands for inspecting the bundle and checking
+float32 parity are in [NOTES.md](NOTES.md).
+
 On LiteRT-LM 0.18.0, successive sessions on one CPU engine can reuse the previous session's state buffers.
 At position zero the writer clears the n-gram history, convolution windows and recurrent state in both
 prefill and decode. The base int8 bundle then matched 8 of 8 continuations on the shared engine, up from 5 of 8.

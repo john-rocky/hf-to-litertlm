@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""convert_klm.py SNAPSHOT OUT_DIR [--prefill 128] [--cache N] [--recipe int8|int4|fp32]
+"""convert_klm.py SNAPSHOT OUT_DIR [--prefill 128] [--cache N] [--recipe int8|int4|fp32|gpu]
 
 Converts a KLM checkpoint (MinimaLabs/KLM-1.6-Chat: model_type `klm`, remote code) into one .litertlm with
 klm_ext.py, the static writer: never imports the repo's Python, reads config.json, generation_config.json,
@@ -170,7 +170,7 @@ def main():
   ap.add_argument("out")
   ap.add_argument("--prefill", default="128")
   ap.add_argument("--cache", type=int, help="default: the checkpoint's position limit, up to 4096")
-  ap.add_argument("--recipe", default="int8", choices=["int8", "int4", "fp32"])
+  ap.add_argument("--recipe", default="int8", choices=["int8", "int4", "fp32", "gpu"])
   ap.add_argument("--template", help="a jinja file for the bundle (default: chat_template.lite.jinja, used only "
                                      "when the author's template is the one it was proven against)")
   ap.add_argument("--name", default="KLM-1.6-Chat")
@@ -205,7 +205,13 @@ def main():
     cv.install_int4_scale_floor(floor)
   if a.recipe != "fp32":
     from litert_torch.generative.export_hf.core import export_lib
-    tfl = export_lib.quantize_model(fp32, INT4_RECIPE if a.recipe == "int4" else "dynamic_wi8_afp32")
+    quantization = INT4_RECIPE if a.recipe == "int4" else "dynamic_wi8_afp32"
+    tfl = export_lib.quantize_model(fp32, quantization)
+  if a.recipe == "gpu":
+    from pathlib import Path
+    from check_gpu import check
+    if check(Path(tfl), listing=False):
+      raise ValueError("KLM GPU graph check failed")
   out = os.path.join(a.out, f"{a.name}_{a.recipe}.litertlm")
   info = bundle(a.snap, cfg, model, tfl, a.cache, template, out)
   rec = {"snapshot": os.path.abspath(a.snap), "bundle": out, "bytes": os.path.getsize(out),
@@ -214,8 +220,8 @@ def main():
          hashlib.sha256(template.encode()).hexdigest() if template is not None else None, "export_seconds": t_export,
          "wall_seconds": round(time.time() - t0), "torch": torch.__version__,
          "int4_scale_floor": floor and floor["decisions"]["int4_scale_floor"],
-         # convert.py's report takes this over its own name for --recipe int4 (the stock recipe's)
-         "quantization": os.path.basename(INT4_RECIPE)[:-len(".json")] if a.recipe == "int4" else None, **info}
+         "quantization": {"int4": os.path.basename(INT4_RECIPE).removesuffix(".json"),
+                          "gpu": "dynamic_wi8_afp32"}.get(a.recipe), **info}
   json.dump(rec, open(os.path.join(a.out, "build.json"), "w"), indent=1)
   print("KLM_BUNDLE_DONE", out, rec["bytes"], "B", rec["bundle_sha256"][:16])
   return 0

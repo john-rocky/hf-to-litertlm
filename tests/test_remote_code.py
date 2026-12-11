@@ -40,7 +40,7 @@ class RemoteCode(unittest.TestCase):
         base = vet("klm", rc.requires, blobs, rc.pipeline_tag, None, source)
         self.assertEqual(base.reference[source], "klm_work/reference_continuations.json")
         self.assertIsNone(base.template_sha256)
-        self.assertEqual(base.recipes, ("int8",))
+        self.assertEqual(base.recipes, ("int8", "gpu"))
         for revision, template in ((source, ""), (source, "edited"), (source, {}), (source + "0", None)):
             with self.subTest(revision=revision, template=template), self.assertRaises(Refused) as exc:
                 vet("klm", rc.requires, blobs, rc.pipeline_tag, template, revision)

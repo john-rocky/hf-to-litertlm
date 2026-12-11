@@ -2175,7 +2175,7 @@ def convert_model(sources):
     ap.add_argument("--recipe", choices=sorted(RECIPES),
                     help="int8 = the export's dynamic_wi8_afp32 (default); int8-wo = int8 weights "
                          "with float32 compute (weight_only_wi8_afp32); int4 = the proven "
-                         "blockwise-32 OCTAV recipe with an int8 embedding; gpu = dynamic int8 for Quark, FLOAT16 weights "
+                         "blockwise-32 OCTAV recipe with an int8 embedding; gpu = dynamic int8 for Quark and KLM-1.6, FLOAT16 weights "
                          "with GPU cache and attention composites")
     ap.add_argument("--int4", action="store_true", help="alias of --recipe int4")
     ap.add_argument("--out", help="output dir (default: out/<name>)")
@@ -2565,7 +2565,7 @@ def convert_model(sources):
     # gate judges it) and runs only where a reply's end is read as the runtime reads it; a loop it does not see is
     # still named by the gate's source run.
     if args.source_check and continuation_source is not None:
-        print("source check: skipping chat questions for the raw-text continuation gate (up to 4B parameters)")
+        print("source check: skipping chat questions for the raw-text continuation check (up to 4B parameters)")
     elif args.source_check and not recipe and not remote:
         screen = source_screen(args, report, out_dir, 3200 if is_think else 512,
                                plain=merged_dir is None and normalized_dir is None)

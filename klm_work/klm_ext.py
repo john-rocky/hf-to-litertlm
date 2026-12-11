@@ -23,7 +23,7 @@ end with <|im_end|> and generation stops at <eos>. The n-gram memory's reset aft
 
 Layers (modeling_klm.py names):
   embed + NgramMemory   the token row and the n-gram row (bigram / trigram ids looked up in the sorted key banks
-                        by a fixed-step binary search: GATHER, LESS, SELECT; the trigram keys exceed int32 and are
+                        by a fixed-step search with GATHER, GREATER and SELECT. Trigram keys exceed int32 and are
                         searched as (key // V, key % V) pairs, the same order)
   AttnRes               every mixer and FFN input, and the readout, is a softmax mix over the sources so far
                         (embed, n-gram, each block's mixer + FFN output) weighted by query . rmsnorm(source); the
@@ -41,6 +41,7 @@ Layers (modeling_klm.py names):
 import math
 import os
 
+from litert_torch.backend.experimental.torch_tfl._ops import tfl_gather
 from litert_torch.generative.custom_ops import dynamic_update_slice as tfl_dus
 import torch
 from torch import nn
@@ -106,36 +107,6 @@ def _lin(i, o, bias=False):
 
 
 # ----------------------------------------------------------------------------------------------------- n-gram
-def search_sorted_left(keys, q, steps):
-  """First index p with keys[p] >= q (keys sorted, int32 [N]; q int32 [1, T]) by `steps` halvings."""
-  n = keys.shape[0]
-  lo = torch.zeros_like(q)
-  hi = torch.zeros_like(q) + n
-  for _ in range(steps):
-    mid = torch.div(lo + hi, 2, rounding_mode="floor")
-    k = torch.index_select(keys, 0, torch.clamp(mid, max=n - 1).reshape(-1)).reshape(q.shape)
-    right = torch.logical_and(k < q, lo < hi)  # a converged search stays at N
-    lo = torch.where(right, mid + 1, lo)
-    hi = torch.where(right, hi, mid)
-  return lo
-
-
-def search_sorted_left_pair(hi_keys, lo_keys, qh, ql, steps):
-  """The same over (hi, lo) pairs in lexicographic order."""
-  n = hi_keys.shape[0]
-  lo = torch.zeros_like(qh)
-  hi = torch.zeros_like(qh) + n
-  for _ in range(steps):
-    mid = torch.div(lo + hi, 2, rounding_mode="floor")
-    idx = torch.clamp(mid, max=n - 1).reshape(-1)
-    kh = torch.index_select(hi_keys, 0, idx).reshape(qh.shape)
-    kl = torch.index_select(lo_keys, 0, idx).reshape(qh.shape)
-    right = torch.logical_and(torch.logical_or(kh < qh, torch.logical_and(kh == qh, kl < ql)), lo < hi)
-    lo = torch.where(right, mid + 1, lo)
-    hi = torch.where(right, hi, mid)
-  return lo
-
-
 class NgramMemory(nn.Module):
 
   def __init__(self, cfg):
@@ -151,8 +122,31 @@ class NgramMemory(nn.Module):
     self.bigram.requires_grad_(False)
     self.trigram.requires_grad_(False)
     self.bigram_proj, self.trigram_proj = _lin(d, hs), _lin(d, hs)
-    self.steps_b = math.ceil(math.log2(nb + 1))
-    self.steps_t = math.ceil(math.log2(nt + 1))
+
+  def rows(self, banks, query):
+    """One-based exact-match rows in a sorted scalar or (high, low) key bank; zero on a miss."""
+    n = banks[0].shape[0]
+
+    def read(bank, pos):
+      # index_select lowers through jnp.take to GATHER_ND in the pinned exporter.
+      return tfl_gather(bank, pos.reshape(-1), 0).reshape(pos.shape)
+
+    # Build the lower bound one bit at a time. A candidate row p is reachable
+    # iff key[p-1] < query. Saturate at n-1 since a miss maps to row zero.
+    pos = torch.zeros_like(query[0])
+    for bit in reversed(range((n - 1).bit_length())):
+      candidate = torch.clamp(pos + (1 << bit), max=n - 1)
+      index = candidate - 1
+      key = read(banks[0], index)
+      advance = query[0] > key
+      if len(banks) == 2:
+        advance = advance | ((query[0] == key) & (query[1] > read(banks[1], index)))
+      pos = torch.where(advance, candidate, pos)
+
+    hit = query[0] == read(banks[0], pos)
+    if len(banks) == 2:
+      hit = hit & (query[1] == read(banks[1], pos))
+    return torch.where(hit, pos + 1, torch.zeros_like(pos))
 
   def forward(self, tokens, prev2, prev1):
     """tokens, prev2, prev1 int32 [1, T]: the token, the one before it, the one before that (0 = none)."""
@@ -160,18 +154,8 @@ class NgramMemory(nn.Module):
     zero = torch.zeros_like(prev1)
     p1 = torch.where(reset, zero, prev1)
     p2 = torch.where(torch.logical_or(reset, prev2 == self.eos), zero, prev2)
-    bq = p1 * self.v + tokens
-    nb = self.bigram_keys.shape[0]
-    pb = torch.clamp(search_sorted_left(self.bigram_keys, bq, self.steps_b), max=nb - 1)
-    hit_b = torch.index_select(self.bigram_keys, 0, pb.reshape(-1)).reshape(bq.shape) == bq
-    rb = torch.where(hit_b, pb + 1, zero)
-    th = p2 * self.v + p1
-    nt = self.trigram_hi.shape[0]
-    pt = torch.clamp(search_sorted_left_pair(self.trigram_hi, self.trigram_lo, th, tokens, self.steps_t), max=nt - 1)
-    hit_t = torch.logical_and(
-        torch.index_select(self.trigram_hi, 0, pt.reshape(-1)).reshape(th.shape) == th,
-        torch.index_select(self.trigram_lo, 0, pt.reshape(-1)).reshape(th.shape) == tokens)
-    rt = torch.where(hit_t, pt + 1, zero)
+    rb = self.rows((self.bigram_keys,), (p1 * self.v + tokens,))
+    rt = self.rows((self.trigram_hi, self.trigram_lo), (p2 * self.v + p1, tokens))
     return self.bigram_proj(self.bigram(rb)) + self.trigram_proj(self.trigram(rt))
 
 
@@ -344,7 +328,7 @@ class Attention(nn.Module):
     c = k_cache.shape[2]
     qg = q.reshape(1, self.kvh, self.grp * t, self.hd)  # head h = kv head h // grp (enable_gqa)
     sc = torch.matmul(qg, k_cache.transpose(2, 3)) * (self.hd ** -0.5)  # [1, KVH, G*T, C]
-    sc = sc.reshape(1, self.kvh, self.grp, t, c) + mask.reshape(1, 1, 1, t, c)
+    sc = sc.reshape(1, self.nh, t, c) + mask
     p = torch.softmax(sc.reshape(1, self.kvh, self.grp * t, c), dim=-1)
     out = torch.matmul(p, v_cache).reshape(1, self.nh, t, self.hd).transpose(1, 2).reshape(1, t, self.nh * self.hd)
     return self.o_proj(out * torch.sigmoid(self.gate_proj(x))), v_first, k_cache, v_cache

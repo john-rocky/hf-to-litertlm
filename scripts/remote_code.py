@@ -362,8 +362,9 @@ def klm_recipe(source):
                                      "configuration_klm.py": "2d9b469add6a442755450e9adcbcbcf5cacec776"},
                      reference={source: "klm_work/reference_1_5_continuations.json"},
                      measured=f"{source}: klm_work/klm_parity.py --graph")
-    if source in (KLM_BASE, KLM_15):
         return replace(rc, template_sha256=None, recipes=("int8",))
+    if source == KLM_BASE:
+        return replace(rc, template_sha256=None, recipes=("int8", "gpu"))
     return rc
 
 
