@@ -4,7 +4,7 @@ import math
 from pathlib import Path
 
 import torch
-from litert_torch.backend.experimental.torch_tfl._ops import tfl_gather
+from litert_torch.backend.experimental.torch_tfl._ops import tfl_embedding_lookup, tfl_gather, tfl_topk_v2
 from litert_torch.generative.custom_ops.dynamic_update_slice import dynamic_update_slice
 from safetensors import safe_open
 from torch import nn
@@ -16,13 +16,21 @@ def linear(in_features, out_features):
 
 
 class ExpertBank(nn.Module):
-    def __init__(self, count, outputs, inputs, quantized):
+    def __init__(self, count, outputs, inputs, quantized, gpu=False):
         super().__init__()
-        self.register_buffer("weight", torch.empty(count, outputs, inputs,
-                             dtype=torch.int8 if quantized else torch.float32))
+        self.gpu, self.outputs = gpu, outputs
+        shape = (count * outputs, inputs) if gpu else (count, outputs, inputs)
+        self.register_buffer("weight", torch.empty(shape, dtype=torch.int8 if quantized else torch.float32))
         self.register_buffer("scale", torch.empty(count, outputs, 1) if quantized else None)
 
     def forward(self, x, ids):
+        if self.gpu:
+            # Expert e occupies rows [e * outputs, (e + 1) * outputs) in the table.
+            # EMBEDDING_LOOKUP supports an int8 scale per row and returns float32.
+            row = torch.arange(self.outputs, dtype=torch.int32, device=ids.device)
+            rows = ids[:, None] * self.outputs + row
+            w = tfl_embedding_lookup(rows.flatten(), self.weight)
+            return torch.bmm(w.reshape(-1, self.outputs, self.weight.shape[1]), x)
         w = tfl_gather(self.weight, ids.int(), 0)
         y = torch.bmm(w.float(), x)
         if self.scale is not None:
@@ -31,27 +39,39 @@ class ExpertBank(nn.Module):
 
 
 class MoE(nn.Module):
-    def __init__(self, c, quantized):
+    def __init__(self, c, quantized, gpu):
         super().__init__()
         h, e, d, f = (c[k] for k in ("hidden_size", "moe_num_routed_experts",
                                       "moe_routed_input_dim", "moe_routed_intermediate_size"))
+        self.gpu = gpu
         self.top_k, self.multiplier = c["moe_num_active_experts"], c["moe_routed_scaling_factor"]
         self.moe_gate, self.down_proj, self.up_proj = linear(h, e), linear(h, d), linear(d, h)
         self.register_buffer("expert_bias", torch.empty(e))
         self.experts = nn.Module()
-        self.experts.experts = ExpertBank(e, f, d, quantized)
-        self.experts.output_experts = ExpertBank(e, d, f, quantized)
+        self.experts.experts = ExpertBank(e, f, d, quantized, gpu)
+        self.experts.output_experts = ExpertBank(e, d, f, quantized, gpu)
         self.shared_experts = nn.Module()
         self.shared_experts.fc_1 = linear(h, c["moe_shared_intermediate_size"])
         self.shared_experts.fc_2 = linear(c["moe_shared_intermediate_size"], h)
 
     def forward(self, x):
         scores = self.moe_gate(x).sigmoid()
-        ids = torch.topk(scores + self.expert_bias, self.top_k, dim=-1).indices
-        p = scores.gather(-1, ids)
+        routes = scores + self.expert_bias
+        if self.gpu:
+            _, ids = tfl_topk_v2(routes, self.top_k)
+            rows = torch.arange(x.shape[0], device=x.device, dtype=torch.int32)
+            offsets = ids + (rows * scores.shape[1])[:, None]
+            p = tfl_gather(scores.flatten(), offsets.flatten(), 0).reshape_as(ids)
+        else:
+            ids = torch.topk(routes, self.top_k, dim=-1).indices
+            p = scores.gather(-1, ids)
         p = p / (p.sum(-1, keepdim=True) + 1e-20) * self.multiplier
         z = self.down_proj(x)
-        z = z[:, None, :, None].expand(-1, self.top_k, -1, -1).reshape(-1, z.shape[-1], 1)
+        if self.gpu:
+            # Repeat each token's input once for each selected expert, in token-major order.
+            z = torch.cat([z[:, None, :]] * self.top_k, dim=1).reshape(-1, z.shape[-1], 1)
+        else:
+            z = z[:, None, :, None].expand(-1, self.top_k, -1, -1).reshape(-1, z.shape[-1], 1)
         flat_ids = ids.flatten()
         z = self.experts.experts(z, flat_ids).relu().square()
         z = self.experts.output_experts(z, flat_ids).reshape(x.shape[0], self.top_k, -1)
@@ -71,9 +91,10 @@ class Norm(nn.Module):
 
 
 class Geodesic(nn.Module):
-    def __init__(self, i):
+    def __init__(self, i, gpu):
         super().__init__()
         self.depth = i + 1
+        self.gpu = gpu
         self.scale = nn.Parameter(torch.empty(()))
         self.bias = nn.Parameter(torch.empty(()))
         self.register_buffer("prosres_scalar", torch.empty(()))
@@ -85,6 +106,9 @@ class Geodesic(nn.Module):
         radius = norm_sq.sqrt().clamp_min(1e-6)
         theta = (length / radius).clamp_max(math.pi / 4)
         theta = ((theta * self.scale + self.bias) / self.depth).clamp_max(math.pi / 4)
+        if self.gpu:
+            # Scale before dividing to avoid the converter's L2_NORMALIZATION fusion.
+            return x * theta.cos() + ((tangent * radius) / length) * theta.sin()
         return x * theta.cos() + (tangent / length) * radius * theta.sin()
 
 
@@ -96,9 +120,10 @@ def rotate(x, cos, sin):
 
 
 class Mamba(nn.Module):
-    def __init__(self, c):
+    def __init__(self, c, gpu):
         super().__init__()
         d = c["hidden_size"]
+        self.gpu = gpu
         self.p, self.n, self.r = c["mamba_headdim"], c["mamba_d_state"], c["mamba_mimo_dim"]
         self.h = 2 * d // self.p
         h, p, n, r = self.h, self.p, self.n, self.r
@@ -133,7 +158,8 @@ class Mamba(nn.Module):
             v = x[j, :, None, :]
             xv = v * self.in_proj_mimo_x
             gamma = (trap[j] * dt[j]).unsqueeze(-1)
-            beta = ((1 - trap[j]) * dt[j] * decay[j]).unsqueeze(-1)
+            complement = trap[j].neg() + 1 if self.gpu else 1 - trap[j]
+            beta = (complement * dt[j] * decay[j]).unsqueeze(-1)
             next_ssm = (ssm * decay[j].unsqueeze(-1)
                         + (xv * gamma).transpose(1, 2) @ k
                         + (prev_v * self.in_proj_mimo_x * beta).transpose(1, 2) @ prev_k)
@@ -148,16 +174,26 @@ class Mamba(nn.Module):
                                                          prev_k=prev_k[None], prev_v=prev_v[None])
 
 
-def bf16_round(x):
+def bf16_round(x, gpu):
     # The source explicitly rounds attention Q/K/V and its weighted sum to
     # bfloat16 even in float32 inference. Keep the runtime tensors float32.
-    unit = torch.pow(2.0, torch.floor(torch.log2(x.abs().clamp_min(2.0**-100))) - 7)
+    exponent = torch.floor(torch.log2(x.abs().clamp_min(2.0**-100)))
+    if gpu:
+        # log2(max_float32) can round to 128. All 229 powers are exact in float32.
+        # The old inf / inf produces NaN. Keep nonfinite padded activations
+        # from supplying an out-of-range index to GATHER.
+        powers = torch.tensor([2.0**(e-7) for e in range(-100, 129)] + [math.nan], device=x.device)
+        index = (exponent.clamp_max(129).int() + 100).clamp(0, 229)
+        unit = tfl_gather(powers, index.flatten(), 0).reshape_as(x)
+    else:
+        unit = torch.pow(2.0, exponent - 7)
     return torch.round(x / unit) * unit
 
 
 class Attention(nn.Module):
-    def __init__(self, c):
+    def __init__(self, c, gpu):
         super().__init__()
+        self.gpu = gpu
         width = c["hidden_size"]
         self.h, self.s, self.d, self.r = (c[k] for k in ("num_attention_heads", "num_signal_heads_diff",
                                                          "head_dim", "tpa_rank"))
@@ -182,8 +218,9 @@ class Attention(nn.Module):
         raw = a(x).reshape(t, self.kv, self.r) @ b(x).reshape(t, self.r, self.d) / self.r
         before = torch.cat((prev[0].transpose(0, 1), raw[:-1]), 0)
         alpha = shift(x).sigmoid().unsqueeze(-1) * (pos != 0)[:, None, None]
-        new_prev = raw.index_select(0, last).transpose(0, 1)[None]
-        return alpha * before + (1 - alpha) * raw, new_prev
+        selected = tfl_gather(raw, last, 0) if self.gpu else raw.index_select(0, last)
+        complement = alpha.neg() + 1 if self.gpu else 1 - alpha
+        return alpha * before + complement * raw, selected.transpose(0, 1)[None]
 
     def forward(self, x, state, pos, mask, last):
         t, d = x.shape[0], self.d
@@ -191,40 +228,56 @@ class Attention(nn.Module):
         v, prev_v = self.project(x, self.W_A_v, self.W_B_v, self.shift_proj_v, state["raw_v"], pos, last)
         q = self.q_norm(self.c_q(x).reshape(t, self.h, d))
         scale = (pos.float() + 1).clamp_max(self.window).log()[:, None] * self.softmax_scaler
-        q = bf16_round(q * scale[..., None]).transpose(0, 1)
+        q = bf16_round(q * scale[..., None], self.gpu).transpose(0, 1)
         zero = torch.zeros_like(pos[0])
         start = [zero, zero, pos[0], zero]
-        k = dynamic_update_slice(state["k"], bf16_round(self.k_norm(k)).transpose(0, 1)[None], start)
-        v = dynamic_update_slice(state["v"], bf16_round(v).transpose(0, 1)[None], start)
+        k = dynamic_update_slice(state["k"], bf16_round(self.k_norm(k), self.gpu).transpose(0, 1)[None], start)
+        v = dynamic_update_slice(state["v"], bf16_round(v, self.gpu).transpose(0, 1)[None], start)
         q = q.reshape(self.kv, -1, d)
         scores = (q @ k[0].transpose(1, 2)).reshape(self.h, t, -1) / d
         scores = (scores / self.softcap).tanh() * self.softcap
         prob = (scores + mask[0]).softmax(-1).reshape(self.kv, q.shape[1], -1)
-        heads = bf16_round(prob @ v[0]).reshape(self.h, t, d).transpose(0, 1).reshape(t, self.kv, -1, d)
+        heads = bf16_round(prob @ v[0], self.gpu).reshape(self.h, t, d).transpose(0, 1).reshape(t, self.kv, -1, d)
         diff = heads[:, :, :-1] - self.lambda_proj(x).sigmoid()[:, :, None, None] * heads[:, :, -1:]
         return diff.reshape(t, -1), dict(k=k, v=v, raw_k=prev_k, raw_v=prev_v)
 
 
 class Block(nn.Module):
-    def __init__(self, c, i, kind, quantized):
+    def __init__(self, c, i, kind, quantized, gpu):
         super().__init__()
         d = c["hidden_size"]
         self.attention = kind == "V"
-        self.mixer = Attention(c) if self.attention else Mamba(c)
+        self.mixer = Attention(c, gpu) if self.attention else Mamba(c, gpu)
         width = c["num_signal_heads_diff"] * c["head_dim"] if self.attention else 2*d
         if self.attention:
             self.gate_proj = linear(d, width)
         self.mixer_proj = linear(width, d)
-        self.geodesic_mixer, self.geodesic_mlp = Geodesic(i), Geodesic(i)
-        self.mlp = MoE(c, quantized)
+        self.geodesic_mixer, self.geodesic_mlp = Geodesic(i, gpu), Geodesic(i, gpu)
+        self.mlp = MoE(c, quantized, gpu)
+
+
+def valid_positions(input_pos, gpu):
+    offsets = torch.arange(input_pos.shape[0], device=input_pos.device, dtype=input_pos.dtype if gpu else None)
+    valid = input_pos == input_pos[0] + offsets
+    if gpu:
+        # aten.sum promotes integer operands to INT64 during lowering.
+        last = valid[:1].int() - 1
+        for j in range(1, input_pos.shape[0]):
+            last = last + valid[j:j + 1].int()
+    else:
+        last = valid.int().sum().reshape(1).int() - 1
+    return valid, last
 
 
 class Olala(nn.Module):
-    def __init__(self, cfg, quantized):
+    def __init__(self, cfg, quantized, gpu=False):
         super().__init__()
+        self.gpu = gpu
         self.model = nn.Module()
         self.model.embedding = nn.Embedding(cfg["vocab_size"], cfg["hidden_size"])
-        self.model.layers = nn.ModuleList(Block(cfg, i, k, quantized) for i, k in enumerate(cfg["layers_config"]))
+        self.model.layers = nn.ModuleList(
+            Block(cfg, i, k, quantized, gpu) for i, k in enumerate(cfg["layers_config"])
+        )
         self.lm_head = linear(cfg["hidden_size"], cfg["vocab_size"])
 
     def state_shapes(self, cache):
@@ -233,8 +286,8 @@ class Olala(nn.Module):
 
     def run(self, tokens, input_pos, mask, kv_cache, logits):
         x = F.normalize(self.model.embedding(tokens)[0], dim=-1)
-        valid = input_pos == input_pos[0] + torch.arange(tokens.shape[1], device=tokens.device)
-        last = valid.int().sum().reshape(1).int() - 1
+        valid, last = valid_positions(input_pos, self.gpu)
+
         states = {}
         for i, layer in enumerate(self.model.layers):
             state = {k: kv_cache[f"{k}_{i}"] for k in layer.mixer.shapes(mask.shape[-1])}
@@ -252,19 +305,30 @@ class Olala(nn.Module):
         return result
 
 
-def load(snapshot, quantize_experts):
+def load(snapshot, quantize_experts, gpu=False, layers=None):
     snapshot = Path(snapshot)
     cfg = json.loads((snapshot / "config.json").read_text())
+    if layers is not None:
+        if not 1 <= layers <= len(cfg["layers_config"]):
+            raise ValueError("layers must select a nonempty prefix of layers_config")
+        cfg["layers_config"] = cfg["layers_config"][:layers]
     with torch.device("meta"):
-        model = Olala(cfg, quantize_experts)
+        model = Olala(cfg, quantize_experts, gpu)
     weights = {}
     for shard in sorted(snapshot.glob("*.safetensors")):
         with safe_open(shard, framework="pt", device="cpu") as f:
             for k in f.keys():
+                if layers is not None and k.startswith("model.layers.") and int(k.split(".")[2]) >= layers:
+                    continue
                 if k in weights:
                     raise ValueError(f"duplicate tensor {k}")
                 w = f.get_tensor(k).float()
-                if quantize_experts and k.endswith(("mlp.experts.experts.weight", "mlp.experts.output_experts.weight")):
+                is_bank = k.endswith(("mlp.experts.experts.weight", "mlp.experts.output_experts.weight"))
+                if gpu and is_bank:
+                    # Share one table across signatures. Reshaping a constant in forward
+                    # makes the converter materialize a separate table for each signature.
+                    w = w.flatten(0, 1)
+                elif quantize_experts and is_bank:
                     scale = (w.abs().amax(-1, keepdim=True) / 127).clamp_min(1e-30)
                     w = (w / scale).round().clamp(-127, 127).to(torch.int8)
                     weights[k.removesuffix("weight") + "scale"] = scale

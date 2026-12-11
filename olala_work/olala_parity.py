@@ -19,8 +19,8 @@ from remote_code import RECIPES, author_template, vet
 PROMPTS = ("The capital of France is", "How much is 17 plus 25?", "Bonjour, je m'appelle")
 
 
-def source(snapshot, output, source_id=None, continuations=None):
-    from transformers import AutoModelForCausalLM, AutoTokenizer
+def source(snapshot, output, source_id=None, continuations=None, layers=None):
+    from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
     blobs = {}
     for name in RECIPES["olala"].code_blobs:
         data = (snapshot / name).read_bytes()
@@ -31,7 +31,14 @@ def source(snapshot, output, source_id=None, continuations=None):
     vet("olala", cfg, blobs, "text-generation", template, source_id)
     os.environ.update(OLALA_TORCH_MAMBA3="1", OLALA_TORCH_MOE="1", OLALA_ATTN_IMPL="eager")
     tokenizer = AutoTokenizer.from_pretrained(snapshot, trust_remote_code=False)
-    model = AutoModelForCausalLM.from_pretrained(snapshot, dtype=torch.float32, trust_remote_code=True).eval()
+    config = AutoConfig.from_pretrained(snapshot, trust_remote_code=True)
+    if layers is not None:
+        if not 1 <= layers <= len(config.layers_config):
+            raise ValueError("layers must select a nonempty prefix of layers_config")
+        config.layers_config = config.layers_config[:layers]
+        config.num_hidden_layers = layers
+    model = AutoModelForCausalLM.from_pretrained(snapshot, config=config, dtype=torch.float32,
+                                                trust_remote_code=True).eval()
     rows = []
     for prompt in PROMPTS:
         ids = tokenizer.encode(prompt, add_special_tokens=False)
@@ -60,9 +67,9 @@ def source(snapshot, output, source_id=None, continuations=None):
         continuations.write_text(json.dumps(reference, indent=2, ensure_ascii=False) + "\n")
 
 
-def writer(snapshot, rows):
+def writer(snapshot, rows, *, gpu=False, layers=None):
     from olala_model import Signature, load, inputs
-    model = load(snapshot, quantize_experts=False)
+    model = load(snapshot, quantize_experts=False, gpu=gpu, layers=layers)
     # Check the actual float32 ExportedProgram used for lowering.
     kwargs = inputs(model, 1, 64)
     decode = torch.export.export(Signature(model, True).eval(), (), kwargs=kwargs, strict=False).module()
@@ -108,18 +115,26 @@ def main():
     p.add_argument("reference", type=Path, help="logits file written by source, or the output TFLite file for float-graph")
     p.add_argument("--source-id", help="repo@revision for a revision-specific recipe")
     p.add_argument("--continuations", type=Path, help="also measure raw-text reference rows in source mode")
+    p.add_argument("--gpu", action="store_true", help="use GPU graph forms with float32 weights in writer or float-graph")
+    p.add_argument("--layers", type=int, help="check the first N real layers with the full embedding and output head")
+    p.add_argument("--prefill", type=int, help="also export a prefill signature of this length in float-graph")
     a = p.parse_args()
+    if a.continuations and a.layers is not None:
+        p.error("continuation references require the complete model")
+    if a.prefill is not None and (a.mode != "float-graph" or not 1 <= a.prefill <= 64):
+        p.error("--prefill requires float-graph and a length between 1 and 64")
     if a.mode == "source":
-        source(a.model, a.reference, a.source_id, a.continuations)
+        source(a.model, a.reference, a.source_id, a.continuations, a.layers)
         return
     if a.mode == "float-graph":
         from convert_olala import graph
         from olala_model import load
-        graph(load(a.model, quantize_experts=False), None, 64, a.reference)
+        graph(load(a.model, quantize_experts=False, gpu=a.gpu, layers=a.layers), a.prefill, 64, a.reference)
         return
     rows = torch.load(a.reference, weights_only=True)
     passed = True
-    for prompt, (actual, ref) in zip(PROMPTS, (writer if a.mode == "writer" else tflite)(a.model, rows), strict=True):
+    outputs = writer(a.model, rows, gpu=a.gpu, layers=a.layers) if a.mode == "writer" else tflite(a.model, rows)
+    for prompt, (actual, ref) in zip(PROMPTS, outputs, strict=True):
         delta = (actual - ref).abs()
         equal = (actual.argmax(-1) == ref.argmax(-1)).sum().item()
         cosine = torch.nn.functional.cosine_similarity(actual, ref).min().item()

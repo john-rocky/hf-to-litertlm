@@ -2202,7 +2202,7 @@ def convert_model(sources):
     ap.add_argument("--recipe", choices=sorted(RECIPES),
                     help="int8 = the export's dynamic_wi8_afp32 (default); int8-wo = int8 weights "
                          "with float32 compute (weight_only_wi8_afp32); int4 = the proven "
-                         "blockwise-32 OCTAV recipe with an int8 embedding; gpu = dynamic int8 for Quark and KLM-1.6, "
+                         "blockwise-32 OCTAV recipe with an int8 embedding; gpu = dynamic int8 for Quark, KLM-1.6 and Olala, "
                          "float16 experts and dynamic int8 dense layers for Aurora, "
                          "dynamic int8 with float32 arithmetic and rank-four Wall Attention for Coatl, "
                          "or FLOAT16 weights with GPU cache and attention composites for stock decoders")

@@ -11,6 +11,8 @@ uv run --frozen python scripts/convert.py OVHaiLLM/Olala-v1.0-mini-7A1B \
 
 The 6,847,888,480-byte bundle scored 8/8 on the converter's CPU check with LiteRT-LM 0.18.0 on an Intel Xeon Platinum 8488C on 2026-12-10. All eight answers passed on the first attempt without degeneration.
 
+The GPU recipe uses dynamic int8 projections and per-row int8 expert lookup tables. The graph inventory, source locations and two-layer check are recorded in the [GPU notes](NOTES.md).
+
 ## Float32 parity
 
 Run the following from the repository root. For the reference, install `einops` in the environment and point `SOURCE` at the pinned snapshot including both upstream Python files. `SNAPSHOT` needs only the data files. Each command runs in a separate process so the models can release their memory between runs.

@@ -2,7 +2,11 @@
 import json
 import sys
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import ModuleType, SimpleNamespace
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -10,10 +14,59 @@ import remote_code
 
 
 class OlalaRecipe(unittest.TestCase):
+    def test_gpu_cli_dispatches_to_olala_writer(self):
+        import convert
+
+        model = "OVHaiLLM/Olala-v1.0-mini-7A1B"
+        revision = "8528ab5107fb64fd5f8e74d57cfa9d8dfa81d1d7"
+        entry = remote_code.RECIPES["olala"]
+        fixtures = ROOT / "tests" / "fixtures" / "olala"
+        config = (fixtures / "sft_config.json").read_text()
+        template = (fixtures / "chat_template.jinja").read_text()
+        files = {"config.json": config, "chat_template.jinja": template}
+        info = SimpleNamespace(sha=revision, last_modified=datetime(2026, 12, 10, tzinfo=timezone.utc),
+                               pipeline_tag="text-generation", siblings=[SimpleNamespace(rfilename="model.safetensors")])
+        hub = ModuleType("huggingface_hub")
+        hub.HfApi = Mock()
+        hub.HfApi.return_value.model_info.return_value = info
+        hub.HfApi.return_value.list_repo_tree.return_value = [
+            SimpleNamespace(path=name, blob_id=blob) for name, blob in {**entry.code_blobs, **dict.fromkeys(files)}.items()
+        ]
+        hub_utils = ModuleType("huggingface_hub.utils")
+        for error in ("GatedRepoError", "HfHubHTTPError", "RepositoryNotFoundError", "RevisionNotFoundError"):
+            setattr(hub_utils, error, type(error, (Exception,), {}))
+
+        class WriterCalled(Exception):
+            pass
+
+        with TemporaryDirectory() as directory:
+            snapshot, out = (Path(directory) / name for name in ("snapshot", "out"))
+            snapshot.mkdir()
+            for name, contents in files.items():
+                (snapshot / name).write_text(contents)
+            hub.snapshot_download = Mock(return_value=str(snapshot))
+            argv = ["convert.py", model, "--revision", revision, "--recipe", "gpu", "--out", str(out)]
+            with (
+                patch.dict(sys.modules, {"huggingface_hub": hub, "huggingface_hub.utils": hub_utils}),
+                patch.object(sys, "argv", argv),
+                patch.object(convert, "hub_text", side_effect=lambda _model, name, _rev: files[name]),
+                patch.object(convert, "native_model_type", return_value=False),
+                patch.object(convert, "gemma4_config_compat"),
+                patch.object(convert, "toolchain_info", return_value=dict.fromkeys(
+                    ("id", "python", "pinned_env", "uv_lock_sha256"))),
+                patch.object(convert.subprocess, "run", side_effect=WriterCalled) as run,
+                self.assertRaises(WriterCalled),
+            ):
+                convert.main()
+            cmd = run.call_args.args[0]
+            self.assertEqual(cmd, [sys.executable, str(ROOT / "olala_work" / "convert_olala.py"),
+                                   str(snapshot), str(out), "--recipe", "gpu", "--name", model.split("/")[-1],
+                                   "--source-id", f"{model}@{revision}"])
+
     def test_pin_and_refusals(self):
         entry = remote_code.RECIPES["olala"]
         self.assertTrue((ROOT / entry.script).is_file())
-        self.assertEqual(entry.recipes, ("int8",))
+        self.assertEqual(entry.recipes, ("int8", "gpu"))
         self.assertEqual(entry.code_blobs, {
             "configuration_olala.py": "72d459b83032b576ce92af0f861b758aaf3fea13",
             "modeling_olala.py": "32ec457d67dcb35a5445117d766edd6e7d07a0cc",

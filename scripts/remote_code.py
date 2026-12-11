@@ -149,6 +149,7 @@ RECIPES = {
     ),
     "olala": Recipe(
         script="olala_work/convert_olala.py",
+        recipes=("int8", "gpu"),
         code_blobs={"configuration_olala.py": "72d459b83032b576ce92af0f861b758aaf3fea13",
                     "modeling_olala.py": "32ec457d67dcb35a5445117d766edd6e7d07a0cc"},
         measured="OVHaiLLM/Olala-v1.0-mini-7A1B@8528ab5107fb64fd5f8e74d57cfa9d8dfa81d1d7: "
