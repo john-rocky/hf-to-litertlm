@@ -15,6 +15,7 @@ The first argument is a Hub ID or a local model directory. `--out` must be a new
 | Kind | Accepted when (key condition) |
 | --- | --- |
 | dense | `modules.json` is `Transformer`, `Pooling` (CLS, mean or last token) and an optional `Normalize` |
+| wemm | The custom Python, configuration, tokenizer and single-module stack match the reviewed tencent/WeMM-Embedding-Omni-0.9B snapshot by SHA-256 |
 | static | `config.json` has `model_type` `model2vec` |
 | splade | `modeling_splade.py` and `custom_st.py` match, by SHA-256, the reviewed revisions of Linkup-Platform/linkup-sparseup-embed-v1 or Linkup-Platform/linkup-sparseup-embed-v2 |
 | select | `classifier.pt` and `pooling_head.pt` match, by SHA-256, the reviewed revisions of nlpai-lab/LEAN-base or nlpai-lab/LEAN-large |
@@ -33,13 +34,29 @@ Read `verdict.json` after the process exits. Until the script writes the final v
 
 Use a form only if `forms.<form>.verdict` starts with `PASS`. Its files are listed, with sizes and SHA-256, in `forms.<form>.files`. Load `<form>.litertlm` with LiteRT-LM's `EmbeddingEngine`, or `plain-<form>.tflite` with LiteRT. Selectors have only `plain-<form>.tflite`. The steps below also read `encoder.json` and the top-level `host_split` of `verdict.json`.
 
-With `--phone-refs`, the embedding checks run on each text with every line break replaced by a space, and a text with more tokens (role prompt included) than the largest exported length is left out of the checks rather than failing the run; the other limits still apply. Once fp32 passes, the script writes `phone-texts.txt` (one checked text per line, role prompt included, in check order, without the texts that need a host split) and `phone-reference.npy` (the source model's float32 vector for each line, before folding for sparse models); they apply to every passing form and are not listed in `forms.<form>.files`. `phone-texts.skipped.json` lists every input left out of `phone-texts.txt`, by its 1-based number (`item`) and reason (too long, or needs a host split). `phone_refs` in `verdict.json` gives the two files' sizes and SHA-256, or says that a selector ignored the option.
+With `--phone-refs`, the converter skips texts that exceed the largest exported length, including the role prompt in the token count. The other limits still apply. Dense, static and sparse encoders replace line breaks with spaces for the checks. WeMM checks multiline inputs as supplied and omits them from the phone files. Once fp32 passes, the script writes `phone-texts.txt` (one eligible checked text per line, role prompt included, in check order) and `phone-reference.npy` (the source model's float32 vector for each line, before folding for sparse models). These files apply to every passing form. `phone-texts.skipped.json` lists the count, 1-based input numbers (`item`) and reasons for the skipped texts. `phone_refs` in `verdict.json` gives the two files' sizes and SHA-256, or says that a selector ignored the option.
 
 ## Embedding inputs
 
 Format each text as the role prompt followed by the text. The role prompt is `prompts[role]` in `encoder.json`, else `prompts[default_prompt_name]`. If neither exists, the prompt is empty, unless the model has a non-empty prompt for another role; then the run fails. The table under Sparse models gives the exact form for the two Linkup models. The bundle tokenizes the formatted text itself, as in the example below.
 
 `plain-<form>.tflite` has a signature `embed_<S>` for each S in `lengths` of `encoder.json`. It takes int32 `input_ids` and `attention_mask` of shape `[1,S]`: the IDs from position 0 and zeros after them, with the mask 1 on the IDs and 0 after. Make the IDs from the formatted text with the model's tokenizer, with special tokens (none for static models) and without truncation or padding. Use the smallest S that holds them. Their count must be at most `max_length` in `encoder.json` (`query_max_length` for sparse queries) and at most the largest S. For example, blink-8M declares 8,192 tokens but exports S up to 512.
+
+### WeMM text embeddings
+
+Run from the repository root with uv and the frozen converter environment.
+
+```sh
+OMP_NUM_THREADS=4 uv run --frozen --with sentence-transformers==6.3.0 python scripts/convert_encoder.py \
+  tencent/WeMM-Embedding-Omni-0.9B --revision aa20360939990e711569a70294d68fe2ddef4094 \
+  --out out/wemm --phone-refs
+```
+
+See [the pinned source trace](NOTES.md) for the author’s tokenization and pooling contract. The converter runs the author's CPU float32 reference in a separate uv process with Transformers 5.11.0, as required by the processor. Its static writer reads the text weights from safetensors. It writes the same plain, embedder, encoder and EmbeddingEngine bundle layouts as the dense recipe. The int8 candidate quantizes the embedding lookup per row and uses the fp32 encoder.
+
+For an ordinary single-turn query or document, trim the input text. When supplying an instruction, use the instruction, a newline and the text as the body, then trim the combined body. Pass the body to the bundle with `insert_special_tokens=True` and `normalize=False`. The bundle's metadata adds the user-turn prefix and the two final tokens. For the plain graph, tokenize the body without special tokens, prepend `bos_ids` and append `eos_ids` from `encoder.json`. Choose the signature using the resulting total token count. The four capacities are 64, 128, 256 and 512. The output has 1,024 float32 coordinates and includes the checkpoint's bfloat16 rounding during L2 normalization. For arbitrary single-turn text, including an empty body or literal control tokens, call `wemm_input(text, tokenizer)` from `scripts/convert_encoder.py` with the unpadded, untruncated checkpoint tokenizer from `tokenizers.Tokenizer.from_file`. It returns the engine string, the plain graph IDs and the value of `insert_special_tokens` for that string. The converter checks these IDs against the author. Pass `preformatted=True` when supplying an already framed WeMM user turn. Inputs that need explicit framing remain in the host checks and are listed in `phone-texts.skipped.json`, since the one-line phone runner always adds framing.
+
+Images, audio, video, multimodal conversations and reduced Matryoshka dimensions are out of scope.
 
 ### Sparse models
 
@@ -106,7 +123,7 @@ An embedding form passes only if every check input meets these bounds on both th
 
 | Form | Min cosine | Max absolute difference | Max relative L2 |
 | --- | ---: | ---: | ---: |
-| Dense or static fp32 | 0.9999 | 0.001 | 0.001 |
+| Dense, static or WeMM fp32 | 0.9999 | 0.001 | 0.001 |
 | Sparse fp32 | 0.999 | 0.001 | 0.001 |
 | Int8 | 0.999 | 0.05 | 0.045 |
 

@@ -42,7 +42,7 @@ def check_card(card, spec):
     """Cross-check explicit card declarations; comparisons in benchmark tables have other subjects."""
     intro = re.split(r"(?im)^#{1,3} (?:results|evaluation|benchmarks?)\b", card)[0]
     facts = {}
-    if spec["kind"] in ("dense", "static"):
+    if spec["kind"] in ("dense", "static", "wemm"):
         if re.search(r"\b(?:unnormalized|un-normalized) (?:output )?embeddings\b", intro, re.I):
             require(not spec["normalize"], "card declares unnormalized embeddings")
             facts["normalize"] = False
@@ -106,6 +106,10 @@ def read_contract(root, kind):
         require("staticmodel" in card.lower(), "card does not identify a StaticModel")
         spec.update(pooling="mean", normalize=cfg["normalize"], dimension=cfg["hidden_dim"],
                     max_length=cfg["max_length"])
+    elif kind == "wemm":
+        spec.update(pooling="lasttoken", normalize=True, dimension=cfg["embedding_dimension"],
+                    max_length=cfg["embedding_inference"]["max_tokens"],
+                    bos_ids=WEMM_BOS, eos_ids=WEMM_EOS)
     elif kind == "dense":
         require(all(m["type"] == "sentence_transformers.models." + t
                     and not Path(m["path"]).is_absolute() and ".." not in Path(m["path"]).parts
@@ -193,6 +197,8 @@ class Fused(nn.Module):
 
 
 def special_ids(root, kind):
+    if kind == "wemm":
+        return WEMM_BOS, WEMM_EOS
     from tokenizers import Tokenizer
     tok = Tokenizer.from_file(str(root / "tokenizer.json"))
     tok.no_padding()
@@ -224,11 +230,12 @@ def engine_tokenizer(root, directory):
 def pack(root, out, embedder, encoder, kind, bundle):
     tokenizer = engine_tokenizer(root, out)
     bos, eos = special_ids(root, kind)
-    require(len(bos) <= 1 and len(eos) <= 1, "unsupported multi-token boundary")
+    require(kind == "wemm" or (len(bos) <= 1 and len(eos) <= 1), "unsupported multi-token boundary")
     meta = "embedding_model_type { generic_model {} }\n"
     for key, ids in [("bos", bos), ("eos", eos)]:
         if ids:
-            meta += f"{key}_token {{ token_ids {{ ids: {ids[0]} }} }}\n"
+            fields = " ".join(f"ids: {i}" for i in ids)
+            meta += f"{key}_token {{ token_ids {{ {fields} }} }}\n"
     path = out / "embedding_metadata.textproto"
     path.write_text(meta)
     subprocess.run(["bash", str(ENGINE / "pack_granite_embedding_r2.sh"), str(out),
@@ -283,7 +290,9 @@ def export_pair(root, out, spec, table, enc, lengths):
 
 
 def convert(root, out, spec, lengths):
-    if spec["kind"] == "static":
+    if spec["kind"] == "wemm":
+        export_wemm(root, out, lengths, "fp32")
+    elif spec["kind"] == "static":
         from model2vec import StaticModel
         model = StaticModel.from_pretrained(str(root))
         require(model.dim == spec["dimension"] and model.normalize == spec["normalize"]
@@ -439,7 +448,17 @@ def convert_transformer(root, out, spec, lengths):
     export_pair(root, out, spec, table, encoder, lengths)
 
 
+def export_wemm(root, out, lengths, form):
+    from wemm_writer import write_graphs
+    write_graphs(root, out, lengths, form)
+    pack(root, out, out / f"embedder-{form}.tflite", out / "encoder-fp32.tflite",
+         "wemm", out / f"{form}.litertlm")
+
+
 def quantize_pair(root, out, spec):
+    if spec["kind"] == "wemm":
+        export_wemm(root, out, spec["lengths"], "int8")
+        return
     from ai_edge_quantizer import qtyping
     from embedding_engine_common import quantize
 
@@ -536,9 +555,24 @@ def file_hash(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+# Reviewed single-turn framing at aa20360939990e711569a70294d68fe2ddef4094.
+WEMM_BOS = [248045, 846, 198]  # <|im_start|>user\n
+WEMM_EOS = [248046, 248077]    # <|im_end|><embedding>
+WEMM_FILES = read(ROOT / "encoder_work", "wemm-reviewed.json")
+
+
+def verify_wemm(root):
+    for name, digest in WEMM_FILES.items():
+        require((root / name).is_file() and file_hash(root / name) == digest,
+                f"unreviewed WeMM file: {name}")
+
+
 def detect_kind(root):
     cfg = read(root, "config.json", {})
     modules = [m["type"].split(".")[-1] for m in read(root, "modules.json", [])]
+    if cfg.get("model_type") == "qwen3_5" and "WeMMTransformer" in modules:
+        verify_wemm(root)
+        return "wemm"
     if cfg.get("model_type") == "model2vec":
         return "static"
     if cfg.get("auto_map", {}).get("AutoModel") == "modeling_splade.SpladeModel":
@@ -581,6 +615,7 @@ class Case:
     role: str
     prefix: str
     unfolded: np.ndarray | None = None
+    insert_special_tokens: bool = True
 
 
 def prepare_texts(spec, rows):
@@ -604,6 +639,76 @@ def prepare_texts(spec, rows):
 LINE_BREAK = re.compile(r"\r\n|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]")
 
 
+def wemm_input(text, tokenizer, *, preformatted=False):
+    """Return engine text, plain graph IDs, and whether the engine supplies framing."""
+    prefix, suffix = "<|im_start|>user\n", "<|im_end|>"
+    if preformatted:
+        turn = text.lstrip("\n")
+        require(turn.startswith(prefix), "expected a single WeMM user turn")
+        turn = turn.removeprefix(prefix).removesuffix("<embedding>")
+        require(turn.endswith((suffix, suffix + "\n")), "expected a single WeMM user turn")
+        text = turn.removesuffix("\n").removesuffix(suffix)
+        for expanded, marker in (
+            ("<|vision_start|><|video_pad|><|audio_pad|><|vision_end|>", "<video_audio>"),
+            ("<|vision_start|><|video_pad|><|vision_end|>", "<video>"),
+            ("<|vision_start|><|image_pad|><|vision_end|>", "<image>"),
+            ("<|audio_start|><|audio_pad|><|audio_end|>", "<audio>"),
+        ):
+            text = text.replace(expanded, marker)
+    # With no attached media the processor consumes these placeholders and
+    # trims each remaining text fragment before concatenation.
+    parts = re.split(r"<(?:image|multi_images|audio|video|video_audio)>", text)
+    body = "".join(p.strip() for p in parts)
+    rendered = prefix + body + suffix + "\n"
+    # The author's processor decodes its first pass (including <embedding>),
+    # then encodes it again without the tokenizer postprocessor.
+    serialized = tokenizer.decode(tokenizer.encode(rendered).ids, skip_special_tokens=False)
+    ids = tokenizer.encode(serialized, add_special_tokens=False).ids
+    if WEMM_BOS + tokenizer.encode(body, add_special_tokens=False).ids + WEMM_EOS == ids:
+        return body, ids, True
+    # E.g. an empty user turn: terminal newline normalization removes the
+    # newline after "user". Send the exact serialized turn with framing off.
+    return serialized, ids, False
+
+
+def wemm_cases(root, spec, texts, raw, phone_skipped):
+    # Keep the author in a separate process. Stage only the reviewed loader
+    # inputs and the safetensors checkpoint, including for local directories.
+    todo = []
+    for item, (role, text, _, _) in enumerate(texts, 1):
+        body, ids, insert_specials = wemm_input(text, raw)
+        if phone_skipped is not None and len(ids) > max(spec["lengths"]):
+            phone_skipped.append(dict(item=item, tokens=len(ids), reason="exceeds largest exported signature"))
+            continue
+        require(len(ids) <= max(spec["lengths"]), "gate text exceeds exported context")
+        if phone_skipped is not None and LINE_BREAK.search(text):
+            phone_skipped.append(dict(item=item, reason="contains a line break"))
+        todo.append((item, role, text, body, ids, insert_specials))
+    require(todo, "no WeMM check text fits the exported context")
+    with tempfile.TemporaryDirectory() as tmp:
+        scratch = Path(tmp)
+        source = scratch / "reviewed_wemm"
+        source.mkdir()
+        for name in [*WEMM_FILES, "model.safetensors"]:
+            (source / name).symlink_to(root / name)
+        write_json(scratch / "texts.json", [row[2] for row in todo])
+        subprocess.run(["uv", "run", "--frozen", "--with", "sentence-transformers==6.3.0",
+                        "--with", "transformers==5.11.0", "--with", "qwen-vl-utils==0.0.14",
+                        "--with", "soundfile==0.13.1", "--with", "av==13.1.0", "--with", "torchcodec==0.10.0",
+                        "python", str(ROOT / "scripts/wemm_reference.py"), str(source), str(scratch)],
+                       cwd=ROOT, check=True)
+        vectors = np.load(scratch / "vectors.npy", allow_pickle=False)
+        require(vectors.shape == (len(todo), spec["dimension"]) and vectors.dtype == np.float32,
+                "invalid author WeMM vectors")
+        cases = []
+        for row, author_ids, vec in zip(todo, read(scratch, "ids.json"), vectors, strict=True):
+            item, role, _, body, ids, insert_specials = row
+            require(ids == author_ids, f"WeMM host framing differs from author for item {item}")
+            cases.append(Case(item, body, author_ids, ids, vec.astype(np.float64), role, "",
+                              insert_special_tokens=insert_specials))
+        return cases, raw
+
+
 def reference_cases(root, spec, texts, phone_skipped=None):
     from tokenizers import Tokenizer
     from transformers import AutoModel, AutoTokenizer
@@ -615,6 +720,8 @@ def reference_cases(root, spec, texts, phone_skipped=None):
     raw.no_padding()
     raw.no_truncation()
     kind = spec["kind"]
+    if kind == "wemm":
+        return wemm_cases(root, spec, texts, raw, phone_skipped)
     bos, eos = special_ids(root, kind)
     if kind == "static":
         from model2vec import StaticModel
@@ -763,8 +870,12 @@ def check_form(out, spec, form, cases, raw, probe_path):
                 require_prefix(case.text, case.prefix)
                 size = next(s for s in spec["lengths"] if s >= len(case.ids))
                 context = dict(item=case.item, text=case.text, role=case.role, length=size)
-                one = dict(check_engine(engine, probe, opts, case, case.text, fold, form),
+                options = opts if case.insert_special_tokens else EmbeddingOptions(
+                    normalize=False, insert_special_tokens=False, input_overflow_strategy=InputOverflowStrategy.ERROR)
+                one = dict(check_engine(engine, probe, options, case, case.text, fold, form),
                            runtime="engine-one", **context)
+                if not case.insert_special_tokens:
+                    one["insert_special_tokens"] = False
                 rows.append(one)
                 print(f"{form} text {case.item} one string: {'PASS' if one['passed'] else 'FAIL'} "
                       f"ids={one['token_ids_equal']} cosine={one.get('cosine')} {one.get('error', '')}", flush=True)
@@ -804,8 +915,12 @@ def length_document(spec, tokenizer, target):
     def candidate(count):
         text = " ".join((words * ((count + len(words) - 1) // len(words)))[:count])
         prepared = prepare_texts(spec, [dict(role="document", text=text)])[0][2]
-        ids = tokenizer.encode(prepared, add_special_tokens=spec["kind"] != "static").ids
-        return text, len(ids)
+        if spec["kind"] == "wemm":
+            _, ids, _ = wemm_input(prepared, tokenizer)
+            size = len(ids)
+        else:
+            size = len(tokenizer.encode(prepared, add_special_tokens=spec["kind"] != "static").ids)
+        return text, size
 
     low, high = 1, 2 * target
     while low <= high:
@@ -1019,11 +1134,17 @@ def file_record(out, path):
 
 def write_phone_refs(out, spec, cases, skipped, form):
     split = {r["item"] for r in read(out, f"check-{form}.json") if r["runtime"] == "engine-split"}
+    excluded = {row["item"] for row in skipped}
     vectors = []
     texts = out / "phone-texts.txt"
     reference = out / "phone-reference.npy"
     with texts.open("w", encoding="utf-8", newline="\n") as stream:
         for case in cases:
+            if case.item in excluded:
+                continue
+            if not case.insert_special_tokens:
+                skipped.append(dict(item=case.item, reason="requires preformatted turn with insert_special_tokens=False"))
+                continue
             if case.item in split:
                 skipped.append(dict(item=case.item, reason="requires host split"))
                 continue
@@ -1046,7 +1167,7 @@ def main():
 
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("hf_repo")
-    p.add_argument("--kind", choices=["dense", "static", "splade", "select"])
+    p.add_argument("--kind", choices=["dense", "static", "splade", "select", "wemm"])
     p.add_argument("--revision")
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--texts", type=Path, help="embedding TSV (role,text) or selector JSONL")
@@ -1071,6 +1192,8 @@ def main():
                                         "README.md", "*.txt", "classifier.pt", "pooling_head.pt"],
                         ignore_patterns=["onnx/*", "openvino/*"]))
             report["revision"] = root.name
+            if any(m.get("type") == "modeling_st_wemm.WeMMTransformer" for m in read(root, "modules.json", [])):
+                snapshot_download(args.hf_repo, revision=root.name, allow_patterns=[*WEMM_FILES, "LICENSE"])
         report["stage"] = "contract"
         report["licence"] = ModelCard.load(root / "README.md").data.license
         kind = detect_kind(root)
@@ -1159,6 +1282,8 @@ def main():
         if form_report["verdict"].startswith("PASS"):
             if report["kind"] == "splade":
                 shared.add("fold-index.npy")
+            if report["kind"] == "wemm" and name == "int8":
+                shared.add("encoder-fp32.tflite")
             if form_report["verdict"] == "PASS-with-host-split":
                 shared.add(report["host_split"]["tokenizer"])
         form_report["files"] = [a for a in report["artifacts"] if name in Path(a["path"]).name or a["path"] in shared]
