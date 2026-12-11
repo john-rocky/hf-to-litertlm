@@ -2175,8 +2175,9 @@ def convert_model(sources):
     ap.add_argument("--recipe", choices=sorted(RECIPES),
                     help="int8 = the export's dynamic_wi8_afp32 (default); int8-wo = int8 weights "
                          "with float32 compute (weight_only_wi8_afp32); int4 = the proven "
-                         "blockwise-32 OCTAV recipe with an int8 embedding; gpu = dynamic int8 for Quark and KLM-1.6, FLOAT16 weights "
-                         "with GPU cache and attention composites")
+                         "blockwise-32 OCTAV recipe with an int8 embedding; gpu = dynamic int8 for Quark and KLM-1.6, "
+                         "float16 experts and dynamic int8 dense layers for Aurora, or FLOAT16 weights "
+                         "with GPU cache and attention composites for stock decoders")
     ap.add_argument("--int4", action="store_true", help="alias of --recipe int4")
     ap.add_argument("--out", help="output dir (default: out/<name>)")
     ap.add_argument("--min-correct", type=int, default=6, help="chat question bar (of 8)")

@@ -5,6 +5,7 @@ import sys
 from pathlib import Path
 
 import torch
+from litert_torch.backend.experimental.torch_tfl._ops import tfl_gather, tfl_topk_v2
 from safetensors import safe_open
 from torch import nn
 from torch.nn import functional as F
@@ -28,11 +29,12 @@ def rotate(x, cos, sin):
 
 
 class Block(nn.Module):
-    def __init__(self, cfg, index, quantized):
+    def __init__(self, cfg, index, quantized, gpu=False):
         super().__init__()
         h, self.d = cfg["hidden_size"], cfg["head_dim"]
         self.heads, self.gate_dim = cfg["num_attention_heads"], cfg["gate_dim"]
         self.kv_heads = cfg["num_key_value_heads"]
+        self.gpu = gpu
         self.top_k = 1 if cfg["model_type"] == "aurora2" else 2
         self.eps = cfg["rms_norm_eps"]
         experts, ff, shared = cfg["num_experts"], cfg["expert_intermediate_size"], cfg["shared_intermediate_size"]
@@ -54,14 +56,26 @@ class Block(nn.Module):
     def experts(self, x):
         scores = self.router(x)
         probs = scores.softmax(-1)
-        if self.top_k == 1:
+        if self.gpu:
+            ranked = probs if self.top_k == 1 else scores + self.router_bias
+            weights, ids = tfl_topk_v2(ranked, self.top_k)
+            if self.top_k == 2:
+                offsets = torch.arange(x.shape[0], dtype=torch.int32) * scores.shape[-1]
+                indices = (ids + offsets[:, None]).flatten()
+                weights = tfl_gather(probs.flatten(), indices, 0).reshape_as(ids)
+                weights = weights / weights.sum(-1, keepdim=True).clamp_min(1e-20)
+        elif self.top_k == 1:
             weights, ids = probs.max(dim=-1, keepdim=True)
         else:
             ids = (scores + self.router_bias).topk(self.top_k, dim=-1).indices
             weights = probs.gather(-1, ids)
             weights = weights / weights.sum(-1, keepdim=True).clamp_min(1e-20)
         flat = ids.flatten()
-        inputs = x[:, None, :, None].expand(-1, self.top_k, -1, -1).reshape(-1, x.shape[-1], 1)
+        if self.gpu:
+            repeated = torch.stack((x, x), dim=1) if self.top_k == 2 else x
+            inputs = repeated.reshape(-1, x.shape[-1], 1)
+        else:
+            inputs = x[:, None, :, None].expand(-1, self.top_k, -1, -1).reshape(-1, x.shape[-1], 1)
         gate, up = self.w13(inputs, flat).chunk(2, dim=1)
         values = self.w2(F.silu(gate) * up, flat).reshape(x.shape[0], self.top_k, -1)
         return (values * weights.unsqueeze(-1)).sum(1)
@@ -94,12 +108,13 @@ class Block(nn.Module):
 
 
 class Aurora(nn.Module):
-    def __init__(self, cfg, quantized):
+    def __init__(self, cfg, quantized, gpu=False):
         super().__init__()
         self.cfg = cfg
+        self.gpu = gpu
         self.tok_emb = nn.Embedding(cfg["vocab_size"], cfg["hidden_size"])
         self.final_norm = parameter(cfg["hidden_size"])
-        self.blocks = nn.ModuleList(Block(cfg, i, quantized) for i in range(cfg["num_hidden_layers"]))
+        self.blocks = nn.ModuleList(Block(cfg, i, quantized, gpu) for i in range(cfg["num_hidden_layers"]))
 
     def state_shapes(self, cache):
         return {f"{kind}_{i}": (1, self.cfg["num_key_value_heads"], cache, self.cfg["head_dim"])
@@ -125,19 +140,23 @@ class Aurora(nn.Module):
         out = {"kv_cache": state}
         if logits:
             cap = self.cfg["logit_softcap"]
-            y = F.linear(rms(x, self.final_norm, self.cfg["rms_norm_eps"]), self.tok_emb.weight)
-            out["logits"] = (cap * (y / cap).tanh())[None]
+            normed = rms(x, self.final_norm, self.cfg["rms_norm_eps"])
+            if self.gpu:
+                scaled = F.linear(normed, self.scaled_head)
+            else:
+                scaled = F.linear(normed, self.tok_emb.weight) / cap
+            out["logits"] = (cap * scaled.tanh())[None]
         return out
 
 
-def load(snapshot, quantized):
+def load(snapshot, quantized, *, gpu=False, half_experts=False):
     cfg = json.loads((snapshot / "config.json").read_text())
     model_class = Aurora
     if cfg["model_type"] == "aurora2":
         from aurora2_work.aurora2_model import Aurora2, littlebit_weights
         model_class = Aurora2
     with torch.device("meta"):
-        model = model_class(cfg, quantized)
+        model = model_class(cfg, quantized, gpu)
     weights = {}
     rename = {"router_w": "router.weight", "router_b": "router.bias", "ag_w": "attention_gate.weight"}
     for shard in sorted(snapshot.glob("*.safetensors")):
@@ -154,6 +173,8 @@ def load(snapshot, quantized):
                         scale = (value.abs().amax(-1, keepdim=True) / 127).clamp_min(1e-30)
                         value = (value / scale).round().clamp(-127, 127).to(torch.int8)
                         weights[name + ".scale"] = scale
+                    elif half_experts:
+                        value = value.half()
                     name += ".weight"
                 else:
                     base, _, leaf = name.rpartition(".")
@@ -163,4 +184,10 @@ def load(snapshot, quantized):
                     raise ValueError(f"duplicate checkpoint tensor {name}")
                 weights[name] = value
     model.load_state_dict(weights, strict=True, assign=True)
+    if gpu:
+        # The decoder ties the output projection to the embedding and softcaps
+        # its logits. Materialize the scaled FC weight before quantization.
+        model.register_buffer("scaled_head", model.tok_emb.weight.detach() / cfg["logit_softcap"])
+        if cfg["model_type"] == "aurora2":
+            model.prepare_gpu()
     return model.eval().requires_grad_(False)

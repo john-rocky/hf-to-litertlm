@@ -72,6 +72,7 @@ AURORA2_QAT = "AuroraAI-Research/Aurora2-400M-A20M-QAT@5d93093f2a7bb849ea566d38e
 RECIPES = {
     "aurora2": Recipe(
         script="aurora2_5_work/convert_aurora.py",
+        recipes=("int8", "gpu"),
         code_blobs={"configuration_aurora2.py": "a5c50e826aeabb93d6bd0e60331f75886132a301",
                     "modeling_aurora2.py": "235017c0ea70912ef494922eea56c4c8b9e7df39"},
         measured=f"{AURORA2_SFT}: aurora2_5_work/aurora_parity.py",
@@ -126,6 +127,7 @@ RECIPES = {
     # The pinned SFT and the int8 bundle give the same eight replies (5/8).
     "aurora2_5": Recipe(
         script="aurora2_5_work/convert_aurora.py",
+        recipes=("int8", "gpu"),
         code_blobs={"configuration_aurora2_5.py": "c0b707c63976f57120e7e7fdde80a4ad013e60c6",
                     "modeling_aurora2_5.py": "5df4cf0bd246f508a180724d30c41c4047b87322"},
         measured="AuroraAI-Research/Aurora2.5-400M-A20M-SFT@7d5200fd4b2af88b117dd16fd77d8b71c09f815f: "

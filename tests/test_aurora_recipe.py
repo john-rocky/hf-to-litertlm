@@ -21,7 +21,7 @@ class AuroraRecipe(unittest.TestCase):
         self.assertIs(entry, remote_code.RECIPES["aurora2_5"])
         self.assertEqual(entry.requires["model_type"], "aurora2.5")
         self.assertTrue((ROOT / entry.script).is_file())
-        self.assertEqual(entry.recipes, ("int8",))
+        self.assertEqual(entry.recipes, ("int8", "gpu"))
         self.assertEqual(entry.code_blobs, {
             "configuration_aurora2_5.py": "c0b707c63976f57120e7e7fdde80a4ad013e60c6",
             "modeling_aurora2_5.py": "5df4cf0bd246f508a180724d30c41c4047b87322",

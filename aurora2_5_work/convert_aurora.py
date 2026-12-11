@@ -1,4 +1,4 @@
-"""Convert a vetted Aurora snapshot into an int8 LiteRT-LM bundle."""
+"""Convert a vetted Aurora snapshot into a LiteRT-LM bundle."""
 import argparse
 import hashlib
 import json
@@ -66,7 +66,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("snapshot", type=Path)
     ap.add_argument("out", type=Path)
-    ap.add_argument("--recipe", choices=["int8"], default="int8")
+    ap.add_argument("--recipe", choices=["int8", "gpu"], default="int8")
     ap.add_argument("--name", default="Aurora2.5-400M-A20M-SFT")
     ap.add_argument("--source-id", help="exact repo@revision for an Aurora2 checkpoint")
     args = ap.parse_args()
@@ -100,18 +100,29 @@ def main():
     bundle = args.out / f"{args.name}_{args.recipe}.litertlm"
     with tempfile.TemporaryDirectory(dir=args.out) as work:
         tmp = Path(work)
-        model = load(snapshot, quantized=True)
+        gpu = args.recipe == "gpu"
+        model = load(snapshot, quantized=not gpu, gpu=gpu, half_experts=gpu)
         shapes = model.state_shapes(cache)
         description = "int8 per-row routed experts, float32 shared weights and activations"
-        graph = tmp / "int8.tflite"
-        export_graph(model, prefill, cache, graph)
+        graph = tmp / "export.tflite"
+        if gpu:
+            from gpu_export import export_gpu
+            export_gpu(model, prefill, cache, graph, quantize_dense=True)
+        else:
+            export_graph(model, prefill, cache, graph)
         del model
-        if cfg["model_type"] == "aurora2":
+        if not gpu and cfg["model_type"] == "aurora2":
             from convert_nanbeige import quantize
             quantize(graph, tmp / "dynamic.tflite")
             graph.unlink()
             graph = tmp / "dynamic.tflite"
             description = "int8 per-row routed experts and dynamic int8 dense layers, float32 activations"
+        if gpu:
+            from check_gpu import inspect
+            description = "float16 routed experts, dynamic int8 dense layers, float32 activations"
+            errors = inspect(graph, verbose=False)
+            if errors:
+                raise ValueError(f"GPU graph check failed: {errors[:8]}")
         pack(snapshot, graph, shapes, cache, gen, template, tmp, tmp / bundle.name, add_start)
         graph.unlink()
         digest = verify_tokenizer(tmp / bundle.name, snapshot / "tokenizer.json")

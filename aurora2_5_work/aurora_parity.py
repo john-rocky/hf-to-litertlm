@@ -48,11 +48,16 @@ def save_reference(snapshot, path, source_id=None):
     torch.save(rows, path)
 
 
-def export_float(snapshot, output):
+def export_float(snapshot, output, gpu=False):
     from aurora2_5_work.aurora_model import load
     from convert_nanbeige import export_graph
 
-    export_graph(load(snapshot, quantized=False), 4, 64, output)
+    model = load(snapshot, quantized=False, gpu=gpu)
+    if gpu:
+        from gpu_export import export_gpu
+        export_gpu(model, 4, model.cfg["max_position_embeddings"], output, quantize_dense=False)
+    else:
+        export_graph(model, 4, 64, output)
 
 
 def run_prompt(decode, prefill, ids, partial=False):
@@ -118,11 +123,12 @@ def main():
     parser.add_argument("model", type=Path, help="local snapshot, or .tflite for compare")
     parser.add_argument("file", type=Path, help="reference logits, or output .tflite for export")
     parser.add_argument("--source-id", help="pinned repo@revision used by source")
+    parser.add_argument("--gpu", action="store_true", help="export the GPU graph with float32 weights")
     args = parser.parse_args()
     if args.mode == "source":
         save_reference(args.model, args.file, args.source_id)
     elif args.mode == "export":
-        export_float(args.model, args.file)
+        export_float(args.model, args.file, args.gpu)
     else:
         sys.exit(0 if compare(args.model, args.file) else 1)
 

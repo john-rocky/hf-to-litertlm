@@ -6,25 +6,31 @@ import torch
 from torch.nn import functional as F
 
 from aurora2_5_work.aurora_model import Aurora, parameter
+from litert_torch.backend.experimental.torch_tfl._ops import tfl_gather
 
 
 class Aurora2(Aurora):
-    def __init__(self, cfg, quantized):
+    def __init__(self, cfg, quantized, gpu=False):
         # The upstream config names these shared decoder dimensions differently.
         cfg = dict(cfg, hidden_size=cfg["d_model"], num_hidden_layers=cfg["n_layers"],
                    num_attention_heads=cfg["n_heads"], num_key_value_heads=cfg["n_kv_heads"],
                    expert_intermediate_size=cfg["ffn_dim"], shared_intermediate_size=cfg["ffn_shared_dim"],
                    rope_base=cfg["rope_theta"])
-        super().__init__(cfg, quantized)
+        super().__init__(cfg, quantized, gpu)
         self.orders = cfg["ngram_sizes"]
         self.ng_emb = parameter(len(self.orders), cfg["ngram_buckets"], cfg["ngram_dim"])
         self.ng_proj = parameter(cfg["hidden_size"], len(self.orders) * cfg["ngram_dim"])
         self.ng_gate = parameter(cfg["hidden_size"])
 
     def state_shapes(self, cache):
-        return dict(super().state_shapes(cache), history=(1, max(self.orders) - 1))
+        # The GPU runtime copies recurrent state via texture rows aligned to
+        # 256 bytes. Three token IDs occupy the first three float32 lanes.
+        shape = (1, 1, 16, 4) if self.gpu else (1, max(self.orders) - 1)
+        return dict(super().state_shapes(cache), history=shape)
 
     def embedding(self, tokens, input_pos, kv_cache, state):
+        if self.gpu:
+            return self.gpu_embedding(tokens, input_pos, kv_cache["history"], state)
         history = kv_cache["history"].int()
         joined = torch.cat((history, tokens), dim=-1)
         width, length = history.shape[1], tokens.shape[1]
@@ -48,6 +54,37 @@ class Aurora2(Aurora):
         end = valid.int().sum().int()
         state["history"] = joined.index_select(1, end + torch.arange(width, dtype=input_pos.dtype)).float()
         return (self.tok_emb(tokens) + self.ng_gate * F.linear(torch.cat(features, -1), self.ng_proj))[0]
+
+    def gpu_embedding(self, tokens, input_pos, history, state):
+        from aurora2_work.gpu_hash import hash_rows
+
+        width, length = max(self.orders) - 1, tokens.shape[1]
+        lanes = history.flatten()
+        joined = torch.cat((lanes[:width].int(), tokens.flatten()))
+        features = []
+        for order, table in zip(self.orders, self.ng_tables):
+            rows = hash_rows(joined, width, length, order, self.cfg["ngram_seed"], self.xor_table)
+            features.append(tfl_gather(table, rows, 0))
+        if length == 1:
+            history_out = joined[1:]
+        else:
+            # Position zero is valid in every bucket. Count the rest with
+            # int32 adds (the exporter's SUM decomposition widens to int64).
+            valid = (input_pos[1:] == input_pos[0] + torch.arange(1, length, dtype=torch.int32)).int()
+            end = valid[0] + 1
+            for i in range(1, length - 1):
+                end = end + valid[i]
+            idx = end + torch.arange(width, dtype=torch.int32)
+            history_out = tfl_gather(joined, idx, 0)
+        state["history"] = torch.cat((history_out.float(), lanes[width:])).reshape_as(history)
+        return self.tok_emb(tokens)[0] + F.linear(torch.cat(features, -1), self.ng_proj) * self.ng_gate
+
+    def prepare_gpu(self):
+        # Materialize each table before tracing. Slicing a constant in the
+        # exported graph makes the delegate treat the table as an activation.
+        self.ng_tables = torch.nn.ParameterList(self.ng_emb.unbind())
+        digits = torch.arange(128, dtype=torch.int32)
+        self.register_buffer("xor_table", (digits[:, None] ^ digits).flatten())
 
 
 def littlebit_weights(f):
