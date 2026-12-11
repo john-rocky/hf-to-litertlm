@@ -13,6 +13,7 @@ from pathlib import Path
 
 import torch
 import torch.nn.functional as F
+from litert_torch.backend.experimental.torch_tfl._ops import tfl_gather
 from litert_torch.generative.custom_ops.dynamic_update_slice import dynamic_update_slice
 from safetensors import safe_open
 from torch import nn
@@ -34,6 +35,7 @@ class Attention(nn.Module):
         h = cfg["hidden_size"]
         self.heads, self.kv_heads = cfg["num_attention_heads"], cfg["num_key_value_heads"]
         self.d = cfg["head_dim"]
+        self.gpu = False
         self.block = cfg["block_size"]
         self.clamp = cfg["log_gate_clamp"]
         self.q_proj = nn.Linear(h, self.heads * self.d, bias=False)
@@ -55,21 +57,34 @@ class Attention(nn.Module):
         k = self.k_norm(self.k_proj(x).view(1, t, hk, d)).transpose(1, 2)
         v = self.v_proj(x).view(1, t, hk, d).transpose(1, 2)
         logits = self.forget_gate_proj(x) + self.forget_gate_bias
-        log_gates = -self.clamp * (1 - torch.exp(F.logsigmoid(logits) / self.clamp))
+        exp_gate = torch.exp(F.logsigmoid(logits) / self.clamp)
+        log_gates = (exp_gate - 1) * self.clamp if self.gpu else -self.clamp * (1 - exp_gate)
         log_gates = log_gates.view(1, t, hk, d).transpose(1, 2)
 
         # The running sum continues from the cache row before this step's first position.
         before = torch.clamp(start - 1, min=0).reshape(1)
-        last = torch.index_select(keys[..., d:], 2, before) * (start > 0).to(torch.float32)
+        if self.gpu:
+            last = tfl_gather(keys[..., d:], before, 2)
+        else:
+            last = torch.index_select(keys[..., d:], 2, before)
+        last = last * (start > 0).to(torch.float32)
         sums = last + torch.cumsum(log_gates, dim=2)
         zero = torch.zeros_like(start)
         offsets = [zero, zero, start, zero]
         keys = dynamic_update_slice(keys, torch.cat([k, sums], dim=-1), offsets)
         # Anchor of block b = running sum at the end of block b-1; block 0 has 0.
-        tails = keys[..., d:].reshape(1, hk, nb, block, d)[:, :, :, block - 1, :]
-        anchors = torch.cat([torch.zeros_like(tails[:, :, :1]), tails[:, :, :nb - 1]], dim=2)
         positions = start + torch.arange(t, dtype=start.dtype)
-        own = torch.index_select(anchors, 2, torch.div(positions, block, rounding_mode="floor"))
+        if self.gpu:
+            # Use one-dimensional int32 indices on the cache sequence axis.
+            tails = tfl_gather(keys[..., d:], torch.arange(block - 1, cache, block, dtype=torch.int32), 2)
+            # aten.div(trunc) lowers through float; the cache length and block ids are static.
+            block_ids = torch.tensor([i // block for i in range(cache)], dtype=torch.int32)
+            blocks = tfl_gather(block_ids, positions.reshape(t), 0)
+        else:
+            tails = keys[..., d:].reshape(1, hk, nb, block, d)[:, :, :, block - 1, :]
+            blocks = torch.div(positions, block, rounding_mode="floor")
+        anchors = torch.cat([torch.zeros_like(tails[:, :, :1]), tails[:, :, :nb - 1]], dim=2)
+        own = tfl_gather(anchors, blocks, 2) if self.gpu else torch.index_select(anchors, 2, blocks)
         # Within a block the gates are clamped, so the factor is at most exp(block * clamp); the bound only keeps a
         # stale anchor finite.
         stored = k * torch.exp(torch.clamp(own - sums, max=block * self.clamp))
@@ -77,12 +92,22 @@ class Attention(nn.Module):
         values = dynamic_update_slice(values, v, offsets)
 
         # Query factors per block: <= 1 for the blocks a query can see, clamped for the later (masked) blocks.
-        scale = torch.exp(torch.clamp(sums.unsqueeze(3) - anchors.unsqueeze(2), max=0))  # [1, hk, t, nb, d]
-        q = q.reshape(1, hk, g, t, 1, d) * scale.unsqueeze(2)  # [1, hk, g, t, nb, d]
-        q = q.permute(0, 1, 4, 2, 3, 5).reshape(hk, nb, g * t, d)
+        if self.gpu:
+            scale = torch.exp(torch.clamp(sums.reshape(hk, 1, t, d) - anchors.reshape(hk, nb, 1, d), max=0))
+            # Both operands have matching (time, channel) order. Flatten that pair while
+            # broadcasting query groups over blocks, then recover channels for the dot product.
+            q = q.reshape(hk, 1, g, t * d) * scale.reshape(hk, nb, 1, t * d)
+            q = q.reshape(hk, nb, g * t, d)
+        else:
+            scale = torch.exp(torch.clamp(sums.unsqueeze(3) - anchors.unsqueeze(2), max=0))  # [1, hk, t, nb, d]
+            q = q.reshape(1, hk, g, t, 1, d) * scale.unsqueeze(2)  # [1, hk, g, t, nb, d]
+            q = q.permute(0, 1, 4, 2, 3, 5).reshape(hk, nb, g * t, d)
         k_blocks = keys[..., :d].reshape(hk, nb, block, d)
         scores = torch.matmul(q, k_blocks.transpose(-1, -2)) / math.sqrt(d)  # [hk, nb, g*t, block]
-        scores = scores.reshape(hk, nb, g, t, block).permute(0, 2, 3, 1, 4).reshape(1, self.heads, t, cache)
+        if self.gpu:
+            scores = scores.transpose(1, 2).reshape(1, self.heads, t, cache)
+        else:
+            scores = scores.reshape(hk, nb, g, t, block).permute(0, 2, 3, 1, 4).reshape(1, self.heads, t, cache)
         probs = F.softmax(scores + mask, dim=-1).reshape(1, hk, g * t, cache)
         out = torch.matmul(probs, values).reshape(1, self.heads, t, d).transpose(1, 2)
         out = out * torch.sigmoid(self.output_gate_proj(x)).unsqueeze(-1)
@@ -163,11 +188,13 @@ class Signature(nn.Module):
         return self.model.run(tokens, input_pos, mask, kv_cache, self.logits)
 
 
-def load(snapshot):
+def load(snapshot, *, defer_matrices=False, gpu=False):
     snapshot = Path(snapshot)
     cfg = json.loads((snapshot / "config.json").read_text())
     with torch.device("meta"):
         model = Coatl(cfg)
+    for layer in model.model.layers:
+        layer.self_attn.gpu = gpu
     weights = {}
     shapes = model.state_dict()
     for shard in sorted(snapshot.glob("*.safetensors")):
@@ -175,7 +202,11 @@ def load(snapshot):
             for name in f.keys():
                 if name in weights or name not in shapes:
                     raise ValueError(f"unexpected or duplicate weight {name} in {shard.name}")
-                weights[name] = f.get_tensor(name).float()
+                shape = f.get_slice(name).get_shape()
+                if defer_matrices and len(shape) == 2:
+                    weights[name] = torch.empty(1).expand(shape)
+                else:
+                    weights[name] = f.get_tensor(name).float()
     model.load_state_dict(weights, strict=True, assign=True)
     return model.eval()
 

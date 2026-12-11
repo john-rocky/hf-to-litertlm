@@ -8,7 +8,9 @@ uv run --frozen python scripts/convert.py Recension/Coatl-1 \
   --revision f479fd5eee0bde941bcf6ba5b76d3cc308556dd4 --recipe int8 --source-check --out out/coatl-1
 ```
 
-The converter checks the Hub pipeline tag, architecture, configuration and the blob IDs of the three Python files before calling this recipe. Only the exact measured revision has a bundled float32 reference. The conversion process loads local JSON and safetensors. The separate reference measurement and the tokenizer and template checks are the only steps that import the author's Python.
+Use `--recipe gpu` to write `Coatl-1_gpu.litertlm` with rank-four Wall Attention and int32 gathers. Both recipes use direct int8 projection weights and a quantized embedding table. [Operator trace and checks](NOTES.md)
+
+The converter checks the Hub pipeline tag, architecture, configuration and the blob IDs of the three Python files before calling this recipe. Only the exact measured revision has a bundled float32 reference. The conversion process loads local JSON and safetensors. The reference, parity, tokenizer and template checks can load the author's Python separately.
 
 | File | Purpose |
 |---|---|
@@ -19,5 +21,5 @@ The converter checks the Hub pipeline tag, architecture, configuration and the b
 | `check_tokenizer.py` | Token IDs of the written `tokenizer.json` against the author's tokenizer on the eight test prompts, their chat renders and other text |
 | `check_template.py` | Byte comparison with the author's render for text and content parts. With `--bundle`, also checks the CPU engine's render and token IDs. |
 | `coatl_reference.py` | Author's greedy IDs and prompt logits |
-| `reference_8q.json` | Messages, prompt IDs, complete greedy reply IDs and final answers for the gate |
+| `reference_8q.json` | Messages, prompt IDs, complete greedy reply IDs and final answers for the check |
 | `coatl_parity.py` | Independent greedy decode with the static writer. Checks prompt logits and reply IDs, including the stop. |

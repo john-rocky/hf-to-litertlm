@@ -282,6 +282,7 @@ RECIPES = {
     ),
     "coatl": Recipe(
         script="coatl_work/convert_coatl.py",
+        recipes=("int8", "gpu"),
         # the chat format and the tokenizer live in tokenization_coatl.py: the recipe's template and
         # tokenizer.json were checked against that file, so it is pinned with the model code
         code_blobs={"modeling_coatl.py": "6b3b5b4de658b947a9ff83e3bc7ac23a8ac7869c",

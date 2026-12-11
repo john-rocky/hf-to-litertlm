@@ -1,4 +1,4 @@
-"""Convert a vetted Coatl-1 snapshot to NAME_int8.litertlm using local data files."""
+"""Convert a vetted Coatl-1 snapshot to NAME_{int8,gpu}.litertlm using local data files."""
 import argparse
 import hashlib
 import json
@@ -9,6 +9,7 @@ from pathlib import Path
 
 import torch
 from coatl_ext import Signature, load, sample_inputs
+from coatl_weights import WeightInputs, bind_weights
 from coatl_tokenizer import build as build_tokenizer
 
 HERE = Path(__file__).resolve().parent
@@ -26,16 +27,13 @@ def export_graph(model, prefill, cache, path):
     from litert_torch.generative.export_hf.core.mu import mu_pass_lib
     conv = Converter()
     for name, length, logits in [(f"prefill_{prefill}", prefill, False), ("decode", 1, True)]:
-        conv.add_signature(name, Signature(model, logits=logits).eval(), sample_kwargs=sample_inputs(model, length, cache))
+        sig = Signature(model, logits=logits).eval()
+        inputs = sample_inputs(model, length, cache)
+        inputs["weights"] = {n: p.detach() for n, p in sig.named_parameters() if p.ndim == 2}
+        conv.add_signature(name, WeightInputs(sig).eval(), sample_kwargs=inputs)
     with torch.no_grad():
         graph = conv.convert(strict_export=False, lightweight_conversion=True)
     mu_pass_lib.update_model(graph).export(str(path))
-
-
-def quantize(path, output):
-    from ai_edge_quantizer import quantizer, recipe
-    qt = quantizer.Quantizer(path, recipe.dynamic_wi8_afp32())
-    qt.quantize(serialize_to_path=str(output))
 
 
 def pack(snapshot, shapes, graph, cache, template, tokenizer, tmp, output):
@@ -102,7 +100,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("snapshot", type=Path)
     ap.add_argument("out", type=Path)
-    ap.add_argument("--recipe", choices=["int8"], default="int8")
+    ap.add_argument("--recipe", choices=RECIPES["coatl"].recipes, default="int8")
     ap.add_argument("--name", default="Coatl-1")
     ap.add_argument("--prefill", type=int, default=128)
     ap.add_argument("--cache", type=int, default=4096)
@@ -124,11 +122,11 @@ def main():
         tmp = Path(work)
         tokenizer = tmp / "tokenizer.json"
         tokenizer.write_text(json.dumps(build_tokenizer(a.snapshot / "vocabulary.json"), ensure_ascii=False) + "\n")
-        model = load(a.snapshot)
+        model = load(a.snapshot, defer_matrices=True, gpu=a.recipe == "gpu")
         shapes = model.state_shapes(a.cache)
         export_graph(model, a.prefill, a.cache, tmp / "float.tflite")
         del model
-        quantize(tmp / "float.tflite", tmp / "int8.tflite")
+        bind_weights(a.snapshot, tmp / "float.tflite", tmp / "int8.tflite")
         pack(a.snapshot, shapes, tmp / "int8.tflite", a.cache, lite, tokenizer, tmp, tmp / output.name)
         digest = verify_tokenizer(tmp / output.name, tokenizer)
         (tmp / output.name).replace(output)
