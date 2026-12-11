@@ -22,9 +22,12 @@ def inspect_graph(model):
         graph = model.Subgraphs(i)
         print(f"subgraph {i} {(graph.Name() or b'').decode()}")
         constants = set()
+        scalars = set()
         for j in range(graph.TensorsLength()):
             tensor = graph.Tensors(j)
             shape = [tensor.Shape(k) for k in range(tensor.ShapeLength())]
+            if not shape:
+                scalars.add(j)
             dtype = TYPES[tensor.Type()]
             buf = model.Buffers(tensor.Buffer())
             if buf.DataLength() or buf.Offset() > 1:
@@ -52,6 +55,11 @@ def inspect_graph(model):
             if name == "DEQUANTIZE":
                 dequantized.update(outputs)
             print(f"op {j} {name} v{code.Version()} {inputs} -> {outputs}")
+            for direction, indices in (("input", inputs), ("output", outputs)):
+                for slot, index in enumerate(indices):
+                    if index in scalars:
+                        print(f"ERROR op {j} {name} {direction}[{slot}] tensor {index} has rank 0")
+                        errors += 1
             if name in {"GATHER_ND", "RIGHT_SHIFT", "STABLEHLO_SHIFT_LEFT"} or name.startswith("BITWISE_"):
                 print(f"ERROR op {j} {name}")
                 errors += 1

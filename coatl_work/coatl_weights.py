@@ -26,11 +26,52 @@ def structure(model):
     return builder.Output()
 
 
-def bind_weights(snapshot, graph, output):
+def promote_gpu_scalars(model, graph):
+    """Keep singleton operands after lowering has folded broadcasts and introduced scalar axes."""
+    scalar = {i for i, tensor in enumerate(graph.tensors) if tensor.shape is not None and len(tensor.shape) == 0}
+    if scalar.intersection(graph.inputs) or scalar.intersection(graph.outputs):
+        raise ValueError("unexpected scalar in Coatl signature")
+    builtin = fb.BuiltinOperator
+    codes = {code.builtinCode: i for i, code in enumerate(model.operatorCodes)}
+    elementwise = {builtin.ADD, builtin.SUB, builtin.MUL, builtin.MINIMUM, builtin.MAXIMUM,
+                   builtin.GREATER, builtin.CAST}
+    aliases = {}
+    operators = []
+    for op in graph.operators:
+        code = model.operatorCodes[op.opcodeIndex].builtinCode
+        if code == builtin.RESHAPE and op.outputs[0] in scalar:
+            # input_pos[0] squeezes an already sliced [1] position to []. Keep the slice.
+            index, = op.outputs
+            if list(graph.tensors[op.inputs[0]].shape) != [1]:
+                raise ValueError("unexpected input shape for Coatl scalar reshape")
+            aliases[index] = op.inputs[0]
+            continue
+        if code == builtin.PACK and scalar.intersection(op.inputs):
+            # Stacking scalar cache offsets on axis 0 becomes concatenating [1] offsets.
+            if op.builtinOptions.axis != 0 or not all(i in scalar for i in op.inputs):
+                raise ValueError("unexpected Coatl scalar pack")
+            op.opcodeIndex = codes[builtin.CONCATENATION]
+            op.builtinOptionsType = fb.BuiltinOptions.ConcatenationOptions
+            op.builtinOptions = fb.ConcatenationOptionsT(axis=0)
+        elif scalar.intersection(op.inputs) or scalar.intersection(op.outputs):
+            # CUMSUM reads a one-element axis. RESHAPE preserves the number of elements.
+            if code not in elementwise and code not in (builtin.CUMSUM, builtin.RESHAPE):
+                raise ValueError(f"unexpected scalar on Coatl builtin {code}")
+        if aliases.keys() & set(op.inputs):
+            op.inputs = [aliases.get(i, i) for i in op.inputs]
+        operators.append(op)
+    graph.operators = operators
+    for i in scalar:
+        graph.tensors[i].shape = [1]
+
+
+def bind_weights(snapshot, graph, output, *, gpu=False):
     model = fb.ModelT.InitFromPackedBuf(graph.read_bytes(), 0)
     sites = defaultdict(list)
     for sig in model.signatureDefs:
         sg = model.subgraphs[sig.subgraphIndex]
+        if gpu:
+            promote_gpu_scalars(model, sg)
         weights = {entry.tensorIndex: entry.name.removeprefix(b"weights_model.").decode()
                    for entry in sig.inputs if entry.name.startswith(b"weights_model.")}
         for op in sg.operators:

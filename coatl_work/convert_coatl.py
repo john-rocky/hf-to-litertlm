@@ -126,7 +126,7 @@ def main():
         shapes = model.state_shapes(a.cache)
         export_graph(model, a.prefill, a.cache, tmp / "float.tflite")
         del model
-        bind_weights(a.snapshot, tmp / "float.tflite", tmp / "int8.tflite")
+        bind_weights(a.snapshot, tmp / "float.tflite", tmp / "int8.tflite", gpu=a.recipe == "gpu")
         pack(a.snapshot, shapes, tmp / "int8.tflite", a.cache, lite, tokenizer, tmp, tmp / output.name)
         digest = verify_tokenizer(tmp / output.name, tokenizer)
         (tmp / output.name).replace(output)
