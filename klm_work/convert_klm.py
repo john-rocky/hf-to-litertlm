@@ -40,6 +40,7 @@ _spec = importlib.util.spec_from_file_location("klm_ext", os.path.join(HERE, "kl
 ke = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(ke)
 INT4_RECIPE = os.path.join(os.path.dirname(HERE), "recipes", "klm_int4_ffn_block32_octav.json")
+GPU_RECIPE = os.path.join(os.path.dirname(HERE), "recipes", "klm_gpu.json")
 AUTHOR_TEMPLATE_SHA256 = "548f6325967910da34f6df2bbd2d421eb7b9318e97646bb9764ab06c337d82e3"  # KLM-1.6-Chat @8fb7672a
 
 
@@ -205,12 +206,12 @@ def main():
     cv.install_int4_scale_floor(floor)
   if a.recipe != "fp32":
     from litert_torch.generative.export_hf.core import export_lib
-    quantization = INT4_RECIPE if a.recipe == "int4" else "dynamic_wi8_afp32"
+    quantization = {"int4": INT4_RECIPE, "gpu": GPU_RECIPE}.get(a.recipe, "dynamic_wi8_afp32")
     tfl = export_lib.quantize_model(fp32, quantization)
   if a.recipe == "gpu":
     from pathlib import Path
     from check_gpu import check
-    if check(Path(tfl), listing=False):
+    if check(Path(tfl), listing=False, gpu_weights=True):
       raise ValueError("KLM GPU graph check failed")
   out = os.path.join(a.out, f"{a.name}_{a.recipe}.litertlm")
   info = bundle(a.snap, cfg, model, tfl, a.cache, template, out)
@@ -221,7 +222,7 @@ def main():
          "wall_seconds": round(time.time() - t0), "torch": torch.__version__,
          "int4_scale_floor": floor and floor["decisions"]["int4_scale_floor"],
          "quantization": {"int4": os.path.basename(INT4_RECIPE).removesuffix(".json"),
-                          "gpu": "dynamic_wi8_afp32"}.get(a.recipe), **info}
+                          "gpu": os.path.basename(GPU_RECIPE).removesuffix(".json")}.get(a.recipe), **info}
   json.dump(rec, open(os.path.join(a.out, "build.json"), "w"), indent=1)
   print("KLM_BUNDLE_DONE", out, rec["bytes"], "B", rec["bundle_sha256"][:16])
   return 0

@@ -21,13 +21,23 @@ BINARY = set("""ADD SUB MUL DIV FLOOR_DIV FLOOR_MOD MAXIMUM MINIMUM POW SQUARED_
                 EQUAL NOT_EQUAL LESS LESS_EQUAL GREATER GREATER_EQUAL LOGICAL_AND LOGICAL_OR""".split())
 
 
-def inspect(model, listing):
+def gpu_weight_ok(name, table):
+  rows = table.Shape(0)
+  q = table.Quantization()
+  if name == "EMBEDDING_LOOKUP" or rows < 8:
+    return table.Type() == tfl.TensorType.FLOAT32 and not (q and q.ScaleLength())
+  return (table.Type() == tfl.TensorType.INT8 and q and q.QuantizedDimension() == 0
+          and q.ScaleLength() == rows and q.ZeroPointLength() == rows
+          and not q.ZeroPointAsNumpy().any())
+
+
+def inspect(model, listing, gpu_weights=False):
   failed = False
   for gi in range(model.SubgraphsLength()):
     graph = model.Subgraphs(gi)
     print(f"subgraph {gi} {graph.Name()!r}")
     counts, failures = Counter(), Counter()
-    const, dequantized = set(), set()
+    const, dequantized, quant_const = set(), set(), set()
     for i in range(graph.TensorsLength()):
       tensor = graph.Tensors(i)
       dtype = TYPES[tensor.Type()]
@@ -36,6 +46,9 @@ def inspect(model, listing):
       buf = model.Buffers(tensor.Buffer())
       if buf.DataLength() or buf.Size():
         const.add(i)
+        q = tensor.Quantization()
+        if gpu_weights and q and q.ScaleLength():
+          quant_const.add(i)
       flags = []
       if dtype == "INT64":
         flags.append("INT64")
@@ -58,6 +71,12 @@ def inspect(model, listing):
         flags.append("DEQUANTIZE->" + name)
       if name in BINARY and ins[0] in const and ins[1] not in const:
         flags.append("constant-first-" + name)
+      if gpu_weights:
+        if name in {"FULLY_CONNECTED", "EMBEDDING_LOOKUP"}:
+          if ins[1] not in const or not gpu_weight_ok(name, graph.Tensors(ins[1])):
+            flags.append("gpu-weight-placement")
+        if any(t in quant_const and (name != "FULLY_CONNECTED" or j != 1) for j, t in enumerate(ins)):
+          flags.append("unexpected-quantized-constant")
       if name == "DEQUANTIZE":
         dequantized.update(outs)
       if name == "EMBEDDING_LOOKUP":
@@ -76,7 +95,7 @@ def inspect(model, listing):
   return failed
 
 
-def check(path, listing=True):
+def check(path, listing=True, gpu_weights=False):
   with path.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as data:
     if data[4:8] == b"TFL3":
       offsets = [0]
@@ -90,14 +109,16 @@ def check(path, listing=True):
     failed = False
     for offset in offsets:
       print(f"program {path} offset={offset}")
-      failed |= inspect(tfl.Model.GetRootAs(data, offset), listing)
+      failed |= inspect(tfl.Model.GetRootAs(data, offset), listing, gpu_weights)
     return failed
 
 
 if __name__ == "__main__":
   ap = argparse.ArgumentParser(description=__doc__)
   ap.add_argument("paths", type=Path, nargs="+")
+  ap.add_argument("--gpu-weights", action="store_true", help="check weight placement in a GPU recipe output")
+  args = ap.parse_args()
   failed = False
-  for path in ap.parse_args().paths:
-    failed |= check(path)
+  for path in args.paths:
+    failed |= check(path, gpu_weights=args.gpu_weights)
   sys.exit(int(failed))
