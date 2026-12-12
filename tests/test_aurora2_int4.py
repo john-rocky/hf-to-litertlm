@@ -35,6 +35,29 @@ class Aurora2Int4(unittest.TestCase):
         torch.testing.assert_close(FusedExperts(gu, down)(x, weights, ids),
                                    torch.stack(expected), atol=3e-5, rtol=1e-5)
 
+    def test_exported_expert_mask_has_no_bool_one_hot(self):
+        from ai_edge_litert import schema_py_generated as fb
+        from litert_torch._convert.interface import Converter
+        from aurora2_work.int4 import FusedExperts
+
+        experts = FusedExperts(torch.ones(8, 64, 32), torch.ones(8, 32, 32)).eval()
+        conv = Converter()
+        for name, length in (("decode", 1), ("prefill_4", 4)):
+            inputs = (torch.ones(length, 32), torch.ones(length, 1),
+                      torch.zeros(length, 1, dtype=torch.int32))
+            conv.add_signature(name, experts, inputs)
+        with torch.no_grad():
+            data = conv.convert(strict_export=False, lightweight_conversion=True).model_content()
+        model = fb.Model.GetRootAs(data)
+        for i in range(model.SignatureDefsLength()):
+            sig = model.SignatureDefs(i)
+            graph = model.Subgraphs(sig.SubgraphIndex())
+            with self.subTest(signature=sig.SignatureKey()):
+                for j in range(graph.OperatorsLength()):
+                    op = graph.Operators(j)
+                    if model.OperatorCodes(op.OpcodeIndex()).BuiltinCode() == fb.BuiltinOperator.ONE_HOT:
+                        self.assertNotEqual(graph.Tensors(op.Outputs(0)).Type(), fb.TensorType.BOOL)
+
     def test_hash_history_restarts_only_at_position_zero(self):
         from aurora2_work.aurora2_model import Aurora2
         from aurora2_work.int4 import prepare_int4
