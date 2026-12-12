@@ -131,11 +131,44 @@ class MinimaInt8(unittest.TestCase):
             load.assert_not_called()
             self.assertFalse(out.exists())
 
+    def test_klm_int8_revision_dispatch(self):
+        import convert
+        from remote_code import KLM_15, KLM_BASE, klm_recipe
+
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            report = {"decisions": {"remote_recipe": {"model_type": "klm"}}}
+            with patch("huggingface_hub.snapshot_download", return_value=tmp), \
+                    patch.object(convert.subprocess, "run") as run:
+                run.return_value.returncode = 0
+                for source, recipe, expected in (
+                        (KLM_15, "int8", True), (KLM_BASE, "int8", True),
+                        (KLM_15 + "0", "int8", False), (KLM_15.replace("MinimaLabs/", "other/"), "int8", False),
+                        (KLM_BASE, "gpu", False)):
+                    with self.subTest(source=source, recipe=recipe):
+                        model_id, rev = source.split("@")
+                        (directory / f"model_{recipe}.litertlm").touch()
+                        # Even an eligible family recipe needs the exact source ID.
+                        convert.run_remote_writer(report, klm_recipe(KLM_15), model_id, rev,
+                                                          directory, "model", recipe)
+                        cmd = run.call_args.args[0]
+                        self.assertEqual("--gpu-compatible-int8" in cmd, expected)
+                        if expected:
+                            self.assertEqual(cmd[cmd.index("--source-id") + 1], source)
+
     def test_klm_base_int8_inputs(self):
+        from remote_code import KLM_BASE
+        self.check_klm_int8_inputs(KLM_BASE)
+
+    def test_klm_15_int8_inputs(self):
+        from remote_code import KLM_15
+        self.check_klm_int8_inputs(KLM_15)
+
+    def check_klm_int8_inputs(self, source):
         from subprocess import CompletedProcess
         import convert
         from litert_lm_builder.runtime.proto import llm_metadata_pb2
-        from remote_code import KLM_BASE, klm_recipe
+        from remote_code import klm_recipe
 
         # Exercise the pinned base model dispatch, quantizer and packer with
         # two small blocks (one recurrent and one attention) and no Hub access.
@@ -147,7 +180,7 @@ class MinimaInt8(unittest.TestCase):
         with torch.no_grad():
             model.queries.normal_()
             model.blocks[0].mixer.conv_w.normal_()
-        name, revision = KLM_BASE.split("@")
+        name, revision = source.split("@")
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
             (directory / "tokenizer.json").write_text("{}")
@@ -164,8 +197,8 @@ class MinimaInt8(unittest.TestCase):
                     patch("huggingface_hub.HfApi.list_repo_tree", return_value=pinned_tree(directory)) as tree, \
                     patch.object(convert, "subprocess") as subprocess:
                 subprocess.run.side_effect = run_writer
-                bundle = convert.convert_via_remote_recipe(report, klm_recipe(KLM_BASE), name, revision,
-                                                          directory, "KLM-1.6", "int8")
+                bundle = convert.convert_via_remote_recipe(report, klm_recipe(source), name, revision,
+                                                          directory, name.split("/")[-1], "int8")
             tree.assert_called_once_with(name, revision=revision, recursive=True)
             build = json.loads((directory / "build.json").read_text())
             graph = fb.Model.GetRootAs(Path(build["tflite"]).read_bytes(), 0)

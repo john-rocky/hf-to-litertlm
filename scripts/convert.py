@@ -748,7 +748,9 @@ def vet_remote_recipe(report, api, model_id, revision, cfg, pipeline_tag):
 def convert_via_remote_recipe(report, rc, model_id, revision, out_dir, name, quant="int8"):
     from tempfile import TemporaryDirectory
 
-    if quant != "gpu":
+    source = f"{model_id}@{revision}"
+    klm_int8 = quant == "int8" and source in remote_code.KLM_GPU_INT8
+    if quant != "gpu" and not klm_int8:
         return run_remote_writer(report, rc, model_id, revision, out_dir, name, quant)
 
     from gpu_recipe import check_graph_limits
@@ -803,9 +805,8 @@ def run_remote_writer(report, rc, model_id, revision, out_dir, name, quant):
     print(f"recipe export ({rc.script}): {snap} -> {out_dir}")
     t0 = time.time()
     cmd = [sys.executable, str(REPO_ROOT / rc.script), str(snap), str(out_dir), "--recipe", quant, "--name", name]
-    # Only the vetted KLM-1.6 base revision has a measured GPU int8 form.
-    if family == "klm" and quant == "int8" and "gpu" in rc.recipes:
-        cmd.append("--gpu-compatible-int8")
+    if family == "klm" and quant == "int8" and f"{model_id}@{revision}" in remote_code.KLM_GPU_INT8:
+        cmd += ["--gpu-compatible-int8", "--source-id", f"{model_id}@{revision}"]
     if family in ("olala", "aurora2", "minspark"):
         cmd += ["--source-id", f"{model_id}@{revision}"]
     proc = subprocess.run(cmd, env=env, text=True)
