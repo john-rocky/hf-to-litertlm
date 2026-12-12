@@ -17,7 +17,7 @@ tokenizer files and model.safetensors.
   4. the bundle: LlmMetadata (stop ids from generation_config.json: <|im_end|> and <eos>; pad <pad> = 0, the id the
      prefill graph masks; no start token: add_bos_token false and the template writes none; generic_model;
      the sampler the author's generate() uses: generation_config.json (top-p 0.9, temperature 0.7) and
-     transformers' default top-k 50 where it is silent, and its suppress_tokens (omitted on the GPU-compatible int8 route); the template
+     transformers' default top-k 50 where it is silent, and its suppress_tokens (in the logits on the GPU-compatible int8 route); the template
      chat_template.lite.jinja: the author's with LiteRT-LM's format_content on each
      content read and its split written for the runtime's minijinja, proven byte for byte by check_template.py),
      ExecutorMetadata (the state buffers klm_ext writes), the repo's tokenizer.json byte for byte, the graph.
@@ -33,10 +33,14 @@ import os
 import shutil
 import sys
 import time
+from pathlib import Path
 
 import torch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, str(Path(HERE).parent))
+from scripts.suppress_logits import suppress_logits
+
 _spec = importlib.util.spec_from_file_location("klm_ext", os.path.join(HERE, "klm_ext.py"))
 ke = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(ke)
@@ -124,7 +128,12 @@ def bundle(snap, cfg, model, tflite, cache, template, out_path, act="fp32", *,
     sp.p = float(gen["top_p"] if gen.get("top_p") is not None else dflt["top_p"])
     sp.temperature = float(gen["temperature"] if gen.get("temperature") is not None else dflt["temperature"])
     sp.type = sampler_params_pb2.SamplerParameters.TOP_P
-  if include_suppress_tokens:
+  if not include_suppress_tokens:
+    from klm_work.check_gpu import check
+    tflite = suppress_logits(tflite, Path(out_path).with_suffix(".suppressed.tflite"), gen.get("suppress_tokens"))
+    if check(Path(tflite), listing=False, gpu_weights=True):
+      raise ValueError("KLM GPU graph check failed")
+  else:
     for s in gen.get("suppress_tokens") or []:
       md.suppress_tokens.ids.append(int(s))
   if template is not None:
@@ -163,7 +172,8 @@ def bundle(snap, cfg, model, tflite, cache, template, out_path, act="fp32", *,
   bld.add_tflite_model(tflite, lb.TfLiteModelType.PREFILL_DECODE, prefer_activation_type=act)
   with open(out_path, "wb") as f:
     bld.build(f)
-  return {"llm_metadata_text": text_format.MessageToString(shown),
+  return {"tflite": tflite, "tflite_sha256": sha256(tflite),
+          "llm_metadata_text": text_format.MessageToString(shown),
           "executor_metadata_text": text_format.MessageToString(ex), "state_buffers": layout,
           "tokenizer_sha256": sha256(tok)}
 
@@ -223,17 +233,15 @@ def main():
     recipe_path = {"int4": INT4_RECIPE, "gpu": GPU_RECIPE}[weight_recipe]
     tfl = export_lib.quantize_model(fp32, recipe_path)
     quantization = os.path.basename(recipe_path).removesuffix(".json")
-  if weight_recipe == "gpu":
-    from pathlib import Path
+  if a.recipe == "gpu":
     from check_gpu import check
     if check(Path(tfl), listing=False, gpu_weights=True):
       raise ValueError("KLM GPU graph check failed")
   out = os.path.join(a.out, f"{a.name}_{a.recipe}.litertlm")
-  # Match the working GPU bundle: no sampler constraint for the padded vocab rows.
   info = bundle(a.snap, cfg, model, tfl, a.cache, template, out,
                 include_suppress_tokens=not a.gpu_compatible_int8)
   rec = {"snapshot": os.path.abspath(a.snap), "bundle": out, "bytes": os.path.getsize(out),
-         "bundle_sha256": sha256(out), "tflite": tfl, "tflite_sha256": sha256(tfl), "recipe": a.recipe,
+         "bundle_sha256": sha256(out), "recipe": a.recipe,
          "prefill": prefill, "cache": a.cache, "chunk": ke.CHUNK, "template_sha256":
          hashlib.sha256(template.encode()).hexdigest() if template is not None else None, "export_seconds": t_export,
          "wall_seconds": round(time.time() - t0), "torch": torch.__version__,
