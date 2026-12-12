@@ -1,7 +1,9 @@
 """Exercise both family quantizers on two signatures with scalar and tied multi-row weights."""
+import hashlib
 import sys
 import tempfile
 import unittest
+from types import SimpleNamespace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -13,6 +15,16 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "minspark_work"), str(ROOT / "klm_work")]
 import convert_klm
 import convert_minspark
+
+
+def pinned_tree(directory):
+    entries = []
+    for path in directory.iterdir():
+        data = path.read_bytes()
+        blob_id = hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+        lfs = SimpleNamespace(sha256=hashlib.sha256(data).hexdigest()) if path.suffix == ".safetensors" else None
+        entries.append(SimpleNamespace(path=path.name, size=len(data), blob_id=blob_id, lfs=lfs))
+    return entries
 
 
 class Projections(torch.nn.Module):
@@ -71,6 +83,30 @@ class MinimaInt8(unittest.TestCase):
                                 self.assertFalse(q.ZeroPointAsNumpy().any())
                         self.assertCountEqual(seen, [1, 12, 12])
 
+    def test_standalone_klm_refuses_substituted_weights(self):
+        from contextlib import redirect_stderr
+        from io import StringIO
+        from remote_code import KLM_BASE
+
+        with tempfile.TemporaryDirectory() as tmp:
+            snap = Path(tmp) / KLM_BASE.split("@")[1]
+            snap.mkdir()
+            (snap / "tokenizer_config.json").write_text("{}")
+            weights = snap / "model.safetensors"
+            weights.write_bytes(b"pinned")
+            tree = pinned_tree(snap)
+            weights.write_bytes(b"edited")
+            out = Path(tmp) / "out"
+            args = ["convert_klm.py", str(snap), str(out), "--gpu-compatible-int8"]
+            with patch.object(sys, "argv", args), patch("huggingface_hub.HfApi.list_repo_tree", return_value=tree), \
+                    patch.object(convert_klm, "build_model", side_effect=AssertionError("loaded edited weights")) as load, redirect_stderr(StringIO()) as err:
+                with self.assertRaises(SystemExit):
+                    convert_klm.main()
+            self.assertIn("model.safetensors", err.getvalue())
+            self.assertIn(KLM_BASE, err.getvalue())
+            load.assert_not_called()
+            self.assertFalse(out.exists())
+
     def test_klm_base_int8_inputs(self):
         import json
         from subprocess import CompletedProcess
@@ -102,10 +138,12 @@ class MinimaInt8(unittest.TestCase):
 
             report = {"decisions": {"remote_recipe": {"model_type": "klm"}}}
             with patch("huggingface_hub.snapshot_download", return_value=tmp), \
+                    patch("huggingface_hub.HfApi.list_repo_tree", return_value=pinned_tree(directory)) as tree, \
                     patch.object(convert, "subprocess") as subprocess:
                 subprocess.run.side_effect = run_writer
                 bundle = convert.convert_via_remote_recipe(report, klm_recipe(KLM_BASE), name, revision,
                                                           directory, "KLM-1.6", "int8")
+            tree.assert_called_once_with(name, revision=revision, recursive=True)
             build = json.loads((directory / "build.json").read_text())
             graph = fb.Model.GetRootAs(Path(build["tflite"]).read_bytes(), 0)
             self.assertEqual(graph.SignatureDefsLength(), 2)
