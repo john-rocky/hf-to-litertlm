@@ -14,7 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from gpu_recipe import check_graph_limits, export_checked
 
 
-def model(op, shape, signature, composite=None, expose_body=False, operand_types=None, literal=None):
+def model(op, shape, signature, composite=None, expose_body=False, operand_types=None, literal=None, rowwise=False):
     graph = fb.SubGraphT()
     graph.name = "body"
     tensor = fb.TensorT()
@@ -38,6 +38,8 @@ def model(op, shape, signature, composite=None, expose_body=False, operand_types
             tensor = graph.tensors[index]
             graph.inputs.remove(index)
             tensor.buffer = 1
+            if rowwise:
+                tensor.quantization = fb.QuantizationParametersT(scale=[0.5], zeroPoint=[0], quantizedDimension=0)
             buffer = fb.BufferT()
             if storage == "inline":
                 buffer.data = [0, 0, 0, 0]
@@ -70,7 +72,8 @@ def model(op, shape, signature, composite=None, expose_body=False, operand_types
 
 def bundle(directory, op, shape, signature, *, decoder_op=fb.BuiltinOperator.ADD, decoder_options=None, **kwargs):
     builder = lm.LitertLmFileBuilder()
-    for kind, data in ((lm.TfLiteModelType.PREFILL_DECODE, model(decoder_op, [1], [], **(decoder_options or {}))),
+    decoder = {"shape": [1], "signature": [], **(decoder_options or {})}
+    for kind, data in ((lm.TfLiteModelType.PREFILL_DECODE, model(decoder_op, **decoder)),
                        (lm.TfLiteModelType.EMBEDDER, model(op, shape, signature, **kwargs))):
         path = directory / f"{kind.value}.tflite"
         path.write_bytes(data)
@@ -163,10 +166,31 @@ class GpuRecipeLimits(unittest.TestCase):
     def test_lookup_and_dequantize_in_embedder_or_stock_control(self):
         for op in (fb.BuiltinOperator.EMBEDDING_LOOKUP, fb.BuiltinOperator.DEQUANTIZE):
             with self.subTest(op=op), tempfile.TemporaryDirectory() as tmp:
-                path = bundle(Path(tmp), op, [1], [])
+                options = {}
+                if op == fb.BuiltinOperator.EMBEDDING_LOOKUP:
+                    options = dict(operand_types=(fb.TensorType.INT32, fb.TensorType.INT8, fb.TensorType.FLOAT32),
+                                   literal=(1, "inline"), rowwise=True)
+                path = bundle(Path(tmp), op, [1, 4], [], **options)
                 check_graph_limits(path, model_type="ernie4_5")
                 path = bundle(Path(tmp), op, [1], [], decoder_op=op)
                 check_graph_limits(path, model_type="qwen3")
+
+    def test_ernie_requires_rowwise_weights_in_decoder_and_embedder(self):
+        for op in (fb.BuiltinOperator.FULLY_CONNECTED, fb.BuiltinOperator.EMBEDDING_LOOKUP):
+            with self.subTest(op=op), tempfile.TemporaryDirectory() as tmp:
+                # A direct float weight must fail in either section.
+                input_type = fb.TensorType.INT32 if op == fb.BuiltinOperator.EMBEDDING_LOOKUP else fb.TensorType.FLOAT32
+                operands = dict(operand_types=(input_type, fb.TensorType.FLOAT32, fb.TensorType.FLOAT32),
+                                literal=(1, "inline"))
+                if op == fb.BuiltinOperator.EMBEDDING_LOOKUP:
+                    path = bundle(Path(tmp), op, [1, 1], [], **operands)
+                    section = 1
+                else:
+                    path = bundle(Path(tmp), fb.BuiltinOperator.ADD, [1], [],
+                                  decoder_op=op, decoder_options=dict(shape=[1, 1], **operands))
+                    section = 0
+                with self.assertRaisesRegex(ValueError, rf"section {section} .*direct symmetric rowwise INT8"):
+                    check_graph_limits(path, model_type="ernie4_5")
 
     def test_int64_cast_in_either_direction_is_rejected_only_in_decoder(self):
         op = fb.BuiltinOperator.CAST
