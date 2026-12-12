@@ -6,20 +6,46 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
+import numpy as np
+from ai_edge_litert import schema_py_generated as fb
+from ai_edge_litert.interpreter import Interpreter
+from ai_edge_litert.tools import flatbuffer_utils as flat
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "scripts"), str(ROOT / "coatl_work")]
 from aurora2_5_work.convert_aurora import pack as pack_aurora
 from coatl_work.convert_coatl import pack as pack_coatl
 from convert import packed_llm_metadata
+from gpu_recipe import is_decoder_section, model_sections
 from klm_work.convert_klm import bundle as pack_klm
 
 
+def write_logits_graph(path, dtype=fb.TensorType.FLOAT32, output_name=b"logits"):
+    model = fb.ModelT()
+    model.version = 3
+    model.buffers = [fb.BufferT()]
+    model.subgraphs, model.signatureDefs = [], []
+    for key, positions in [(b"decode", 1), (b"prefill_3", 3)]:
+        graph = fb.SubGraphT()
+        tensor = fb.TensorT()
+        tensor.type, tensor.name, tensor.shape = dtype, b"scores", [1, positions, 12]
+        graph.tensors, graph.inputs, graph.outputs = [tensor], [0], [0]
+        signature = fb.SignatureDefT()
+        signature.signatureKey, signature.subgraphIndex = key, len(model.subgraphs)
+        arg, out = fb.TensorMapT(), fb.TensorMapT()
+        arg.name, out.name = b"scores", output_name
+        signature.inputs, signature.outputs = [arg], [out]
+        model.subgraphs.append(graph)
+        model.signatureDefs.append(signature)
+    path.write_bytes(flat.convert_object_to_bytearray(model))
+
+
 class GpuSuppressTokens(unittest.TestCase):
-    def test_gpu_omits_only_suppression(self):
+    def test_gpu_masks_all_positions_and_omits_only_suppression(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             graph = root / "model.tflite"
-            graph.write_bytes(b"graph")
+            write_logits_graph(graph)
             tokenizer = root / "tokenizer.json"
             tokenizer.write_text("{}")
             config = {"bos_token_id": 1, "eos_token_id": 2, "pad_token_id": 0}
@@ -42,3 +68,50 @@ class GpuSuppressTokens(unittest.TestCase):
                     actual = packed_llm_metadata(out)
                     self.assertFalse(actual.HasField("suppress_tokens"))
                     self.assertEqual(actual, expected)
+                    data = out.read_bytes()
+                    section, = (s for _, s, _ in model_sections(data) if is_decoder_section(s))
+                    runtime = Interpreter(model_content=data[section.BeginOffset():section.EndOffset()])
+                    for key, n in [("decode", 1), ("prefill_3", 3)]:
+                        scores = np.arange(n * 12, dtype=np.float32).reshape(1, n, 12)
+                        got = runtime.get_signature_runner(key)(scores=scores)["logits"]
+                        scores[..., [7, 9]] = -np.inf
+                        np.testing.assert_array_equal(got, scores)
+
+    def test_refuse_unrepresentable_list_or_logits(self):
+        from suppress_logits import suppress_logits
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src, dst = Path(tmp) / "src.tflite", Path(tmp) / "dst.tflite"
+            write_logits_graph(src)
+            for ids in ([12], [-1], [True], [1.5], list(range(12))):
+                with self.subTest(ids=ids), self.assertRaisesRegex(ValueError, "suppress_tokens"):
+                    suppress_logits(src, dst, ids)
+            write_logits_graph(src, fb.TensorType.INT32)
+            with self.assertRaisesRegex(ValueError, "floating-point logits"):
+                suppress_logits(src, dst, [1])
+            self.assertEqual(suppress_logits(src, dst, []), src)
+            self.assertFalse(dst.exists())
+
+    def test_refuse_missing_decode_logits(self):
+        from suppress_logits import suppress_logits
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src, dst = Path(tmp) / "src.tflite", Path(tmp) / "dst.tflite"
+            write_logits_graph(src, output_name=b"state")
+            with self.assertRaisesRegex(ValueError, "suppress_tokens.*logits.*decode"):
+                suppress_logits(src, dst, [1])
+            self.assertFalse(dst.exists())
+
+    def test_fp16_bias_broadcasts_to_each_position(self):
+        from suppress_logits import suppress_logits
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src, dst = Path(tmp) / "src.tflite", Path(tmp) / "dst.tflite"
+            write_logits_graph(src, fb.TensorType.FLOAT16)
+            suppress_logits(src, dst, [1, 1, 11])
+            runtime = Interpreter(model_path=str(dst))
+            scores = np.arange(36, dtype=np.float16).reshape(1, 3, 12)
+            got = runtime.get_signature_runner("prefill_3")(scores=scores)["logits"]
+            self.assertEqual(got.dtype, np.float16)
+            scores[..., [1, 11]] = -np.inf
+            np.testing.assert_array_equal(got, scores)

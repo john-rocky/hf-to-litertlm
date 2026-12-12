@@ -14,6 +14,7 @@ from coatl_tokenizer import build as build_tokenizer
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "scripts"))
+from suppress_logits import suppress_logits
 from remote_code import RECIPES, author_template  # noqa: E402
 
 # The analysis channel opens right after the generation prompt and is followed by the final channel's header,
@@ -56,8 +57,9 @@ def pack(snapshot, shapes, graph, cache, template, tokenizer, tmp, output, *, gp
         sp.k = gen.get("top_k", 50) or cfg["vocab_size"]
         sp.p = gen.get("top_p", 1.0)
         sp.temperature = gen.get("temperature", 1.0)
-    # The phone GPU rejects the input buffer LiteRT-LM adds for the logits mask.
-    if not gpu:
+    if gpu:
+        graph = suppress_logits(graph, tmp / "suppressed.tflite", gen.get("suppress_tokens"))
+    else:
         for token in gen.get("suppress_tokens") or []:
             md.suppress_tokens.ids.append(token)
     md.channels.add(channel_name="thought", start=THOUGHT_START, end=THOUGHT_END, is_reasoning_channel=True)
