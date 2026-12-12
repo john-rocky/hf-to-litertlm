@@ -1,5 +1,6 @@
 """Aurora2 int4 route, expert layout and state on session restart."""
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -18,6 +19,43 @@ class Aurora2Int4(unittest.TestCase):
         for source in (remote_code.AURORA2_SFT, remote_code.AURORA2_QAT + "0"):
             self.assertNotIn("int4", remote_code.aurora2_recipe(source).recipes)
         self.assertNotIn("int4", remote_code.RECIPES["aurora2.5"].recipes)
+
+    def test_littlebit_embedding_keeps_separate_group_scales(self):
+        import numpy as np
+        from ai_edge_litert import schema_py_generated as fb
+        from ai_edge_litert.interpreter import Interpreter
+        from litert_torch._convert.interface import Converter
+        from aurora2_work.int4 import expert_quantizer
+
+        # Each group is exactly representable in four bits. One scale per row
+        # rounds the smaller group to zero, even with eight bits.
+        codes = torch.arange(32) % 15 - 7
+        row = torch.cat((codes.float(), codes / 1024))
+        table = torch.nn.Embedding.from_pretrained(torch.stack((row, -row)))
+        ids = torch.tensor([1, 0], dtype=torch.int32)
+        with tempfile.TemporaryDirectory() as tmp, torch.no_grad():
+            graph = Path(tmp) / "float.tflite"
+            conv = Converter().add_signature("lookup", table, (ids,))
+            conv.convert(strict_export=False, lightweight_conversion=True).export(str(graph))
+            for qat, dtype in ((False, fb.TensorType.INT8), (True, fb.TensorType.INT4)):
+                with self.subTest(qat=qat):
+                    out = Path(tmp) / "lookup.tflite"
+                    expert_quantizer(graph, qat_embedding=qat).quantize(serialize_to_path=str(out))
+                    model = fb.Model.GetRootAs(out.read_bytes())
+                    sub = model.Subgraphs(0)
+                    op = sub.Operators(0)
+                    self.assertEqual(model.OperatorCodes(op.OpcodeIndex()).BuiltinCode(),
+                                     fb.BuiltinOperator.EMBEDDING_LOOKUP)
+                    self.assertEqual(sub.Tensors(op.Inputs(1)).Type(), dtype)
+                    interp = Interpreter(model_path=str(out), num_threads=1)
+                    interp.allocate_tensors()
+                    interp.set_tensor(sub.Inputs(0), ids.numpy())
+                    interp.invoke()
+                    actual = interp.get_tensor(sub.Outputs(0))
+                    if qat:
+                        np.testing.assert_array_equal(actual, table(ids).numpy())
+                    else:
+                        np.testing.assert_array_equal(actual[:, 32:], 0)
 
     def test_fused_experts(self):
         from aurora2_work.int4 import FusedExperts

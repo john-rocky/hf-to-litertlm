@@ -79,15 +79,25 @@ def check_expert_fcs(path, cfg):
                 raise ValueError(f"{name}: unexpected expert FC counts {counts.get(name)}")
 
 
-def quantize_experts(path, output, cfg):
-    from ai_edge_quantizer import quantizer
+def expert_quantizer(path, *, qat_embedding):
+    from ai_edge_quantizer import qtyping, quantizer
+
+    recipe = Path(__file__).resolve().parents[1] / "recipes/aurora2_int4_experts.json"
+    qt = quantizer.Quantizer(path)
+    qt.load_quantization_recipe(str(recipe))
+    if qat_embedding:
+        # LittleBit stores six independently scaled groups in each 192-wide token row.
+        qt.add_dynamic_config(".*", qtyping.TFLOperationName.EMBEDDING_LOOKUP, 4,
+                              qtyping.QuantGranularity.BLOCKWISE_32)
+    return qt
+
+
+def quantize_experts(path, output, cfg, *, qat_embedding=False):
     from convert import install_int4_scale_floor
 
     report = {"decisions": {}}
     install_int4_scale_floor(report)
-    recipe = Path(__file__).resolve().parents[1] / "recipes/aurora2_int4_experts.json"
-    qt = quantizer.Quantizer(path)
-    qt.load_quantization_recipe(str(recipe))
+    qt = expert_quantizer(path, qat_embedding=qat_embedding)
     qt.quantize(serialize_to_path=str(output))
     check_expert_fcs(output, cfg)
     return report["decisions"]["int4_scale_floor"]

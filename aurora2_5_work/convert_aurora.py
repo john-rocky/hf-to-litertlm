@@ -11,7 +11,7 @@ import httpx
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "scripts"), str(ROOT / "nanbeige_work")]
 from chat_template_dual import prove
-from remote_code import RECIPES, aurora2_recipe, author_template, verify_snapshot
+from remote_code import AURORA2_QAT, RECIPES, aurora2_recipe, author_template, verify_snapshot
 
 
 def pack(snapshot, graph, shapes, cache, gen, template, tmp, output, add_start):
@@ -127,10 +127,13 @@ def main():
             export_graph(model, prefill, cache, graph)
         del model
         if int4:
-            floor = quantize_experts(graph, tmp / "dynamic.tflite", cfg)
+            qat_embedding = args.source_id == AURORA2_QAT
+            floor = quantize_experts(graph, tmp / "dynamic.tflite", cfg, qat_embedding=qat_embedding)
             graph.unlink()
             graph = tmp / "dynamic.tflite"
             description = "dynamic blockwise-32 int4 expert FCs, channelwise int8 dense layers, float32 activations"
+            if qat_embedding:
+                description += ", blockwise-32 int4 token embedding (min/max)"
         if args.recipe == "int8" and cfg["model_type"] == "aurora2":
             from convert_nanbeige import quantize
             quantize(graph, tmp / "dynamic.tflite")
