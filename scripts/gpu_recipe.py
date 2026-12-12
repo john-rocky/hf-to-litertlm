@@ -1,12 +1,46 @@
 """Validate the stock text decoder before installing a --recipe gpu bundle."""
 import mmap
 from collections import Counter
+from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from ai_edge_litert import schema_py_generated as tfl
 from litert_lm_builder import litertlm_core
 from litert_lm_builder import litertlm_header_schema_py_generated as header
+
+
+@contextmanager
+def gpu_rotary_embedding(config):
+    if config.get("model_type") != "ernie4_5":
+        yield
+        return
+
+    from unittest.mock import patch
+
+    import torch
+    from transformers.models.ernie4_5 import modeling_ernie4_5
+
+    def apply_rotary_pos_emb(q, k, cos, sin, unsqueeze_dim=1):
+        # ERNIE rotates adjacent channels. Use each angle once per pair instead
+        # of repeating it and stacking rank-four tensors on a fifth axis.
+        half = cos.shape[-1] // 2
+        cos = cos[..., :half].unsqueeze(unsqueeze_dim)
+        sin = sin[..., :half].unsqueeze(unsqueeze_dim)
+
+        def rotate(x):
+            even, odd = x[..., ::2].float(), x[..., 1::2].float()
+            real = even * cos - odd * sin
+            imag = odd * cos + even * sin
+            # Fold batch and heads only, keeping the token and channel axes
+            # separate even in the longest prefill.
+            pairs = torch.stack((real.flatten(0, 1), imag.flatten(0, 1)), dim=-1)
+            return pairs.reshape(x.shape).to(q.dtype)
+
+        return rotate(q), rotate(k)
+
+    with patch.object(modeling_ernie4_5, "apply_rotary_pos_emb", apply_rotary_pos_emb):
+        yield
 
 
 def decode_form(model, signature):
