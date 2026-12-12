@@ -92,6 +92,42 @@ class GpuSuppressTokens(unittest.TestCase):
             self.assertEqual(suppress_logits(src, dst, []), src)
             self.assertFalse(dst.exists())
 
+    def test_granite_alignment_lanes_and_source_vocabulary(self):
+        from unittest.mock import patch
+        from gpu_recipe import export_checked
+        from litert_lm_builder.runtime.proto.llm_metadata_pb2 import LlmMetadata
+        from litert_torch.generative.export_hf.core import litert_lm_builder
+
+        with tempfile.TemporaryDirectory() as tmp:
+            graph = Path(tmp) / "granite.tflite"
+            artifacts = SimpleNamespace(prefill_decode_model_path=graph)
+            for ids in ([], list(range(8)), list(range(9)), [9]):
+                with self.subTest(ids=ids):
+                    write_logits_graph(graph)
+                    metadata = LlmMetadata()
+                    metadata.suppress_tokens.ids.extend(ids)
+                    class Exported(Exception):
+                        pass
+
+                    def export(**kwargs):
+                        litert_lm_builder.build_llm_metadata(None, None, None, artifacts)
+                        raise Exported
+
+                    with patch.object(litert_lm_builder, "build_llm_metadata", return_value=metadata):
+                        cfg = {"model_type": "granitemoe", "vocab_size": 9}
+                        if ids == list(range(9)) or ids == [9]:
+                            with self.assertRaisesRegex(ValueError, "suppress_tokens"):
+                                export_checked(export, tmp, tmp, {}, {}, self.fail, config=cfg)
+                            continue
+                        with self.assertRaises(Exported):
+                            export_checked(export, tmp, tmp, {}, {}, self.fail, config=cfg)
+                    self.assertFalse(metadata.HasField("suppress_tokens"))
+                    scores = np.full((1, 1, 12), -65504, dtype=np.float32)
+                    scores[..., 9:] = -10000
+                    got = Interpreter(model_path=str(graph)).get_signature_runner("decode")(scores=scores)["logits"]
+                    self.assertEqual(int(got.argmax()), len(ids))
+                    self.assertTrue((got[..., 9:] < got[..., len(ids):9].min()).all())
+
     def test_refuse_missing_decode_logits(self):
         from suppress_logits import suppress_logits
 
