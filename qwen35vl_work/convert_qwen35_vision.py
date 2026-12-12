@@ -102,9 +102,13 @@ def main():
   res = {"ok": False, "stage": "load", "img": IMG_H if IMG_H == IMG_W else [IMG_H, IMG_W],
          "grid": GRID_H if GRID_H == GRID_W else [GRID_H, GRID_W], "n_tok": N_TOK}
   try:
-    model = AutoModelForImageTextToText.from_pretrained(
+    model, loading = AutoModelForImageTextToText.from_pretrained(
         MODEL, dtype=torch.float32, low_cpu_mem_usage=True,
-        attn_implementation="eager").eval()
+        attn_implementation="eager", output_loading_info=True)
+    missing_visual = sorted(k for k in loading["missing_keys"] if "visual" in k.split("."))
+    if missing_visual:
+      raise ValueError(f"checkpoint lacks vision tower parameters, including {missing_visual[0]}")
+    model.eval()
     processor = AutoProcessor.from_pretrained(MODEL)
     visual = model.model.visual
     visual.config._attn_implementation = "eager"
