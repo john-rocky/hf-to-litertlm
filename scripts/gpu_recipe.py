@@ -192,17 +192,23 @@ def gpu_subgraphs(model):
                     skippable.add(options.DecompositionSubgraphIndex())
 
 
+def has_constant_data(model, tensor):
+    buffer = model.Buffers(tensor.Buffer())
+    return bool(tensor.ExternalBuffer() or buffer.Size() or buffer.DataLength())
+
+
 def check_graph_limits(path, *, model_type=None):
     """Check operator instances and their concrete input/output ranks for full GPU delegation."""
     forbidden = {tfl.BuiltinOperator.BROADCAST_TO: "BROADCAST_TO",
                  tfl.BuiltinOperator.GATHER_ND: "GATHER_ND"}
-    ernie_forbidden = {tfl.BuiltinOperator.EMBEDDING_LOOKUP: "EMBEDDING_LOOKUP",
-                       tfl.BuiltinOperator.DEQUANTIZE: "DEQUANTIZE"}
+    separate_embedder_forbidden = {
+        tfl.BuiltinOperator.EMBEDDING_LOOKUP: "EMBEDDING_LOOKUP",
+        tfl.BuiltinOperator.DEQUANTIZE: "DEQUANTIZE",
+    }
     with path.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as data:
         for section, metadata, model in model_sections(data):
-            # Other stock GPU decoders use FP16 DEQUANTIZE nodes and can look up
-            # tokens inline. The ERNIE embedder also legitimately uses lookup.
-            ernie_decoder = model_type == "ernie4_5" and is_decoder_section(metadata)
+            decoder = is_decoder_section(metadata)
+            separate_embedder = decoder and model_type in {"ernie4_5", "granitemoe"}
             for i, graph in gpu_subgraphs(model):
                 name = (graph.Name() or b"").decode()
                 where = f"section {section} subgraph {i} ({name})"
@@ -211,8 +217,19 @@ def check_graph_limits(path, *, model_type=None):
                     node = graph.Operators(j)
                     code = model.OperatorCodes(node.OpcodeIndex())
                     op = max(code.DeprecatedBuiltinCode(), code.BuiltinCode())
-                    if ernie_decoder and op in ernie_forbidden:
-                        raise ValueError(f"{where}: op {j} {ernie_forbidden[op]} violates the ERNIE GPU decoder recipe")
+                    if separate_embedder and op in separate_embedder_forbidden:
+                        name = separate_embedder_forbidden[op]
+                        raise ValueError(f"{where}: op {j} {name} violates the {model_type} GPU decoder recipe")
+                    if decoder and op == tfl.BuiltinOperator.CAST:
+                        if any(graph.Tensors(k).Type() == tfl.TensorType.INT64
+                               for k in (node.Inputs(0), node.Outputs(0))):
+                            raise ValueError(f"{where}: op {j} CAST to or from INT64")
+                    # Stock attention in Qwen3 and ERNIE compares its float mask
+                    # with zero. Granite uses a bool mask and arithmetic routing.
+                    if decoder and model_type == "granitemoe" and op == tfl.BuiltinOperator.EQUAL:
+                        if any(has_constant_data(model, graph.Tensors(node.Inputs(k)))
+                               for k in range(node.InputsLength())):
+                            raise ValueError(f"{where}: op {j} EQUAL has a constant input")
                     if op in forbidden:
                         raise ValueError(f"{where}: op {j} {forbidden[op]} is unsupported on GPU")
                     tensors.update(node.Inputs(k) for k in range(node.InputsLength()))
