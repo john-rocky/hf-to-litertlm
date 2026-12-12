@@ -17,7 +17,7 @@ tokenizer files and model.safetensors.
   4. the bundle: LlmMetadata (stop ids from generation_config.json: <|im_end|> and <eos>; pad <pad> = 0, the id the
      prefill graph masks; no start token: add_bos_token false and the template writes none; generic_model;
      the sampler the author's generate() uses: generation_config.json (top-p 0.9, temperature 0.7) and
-     transformers' default top-k 50 where it is silent, and its suppress_tokens (in the logits on GPU); the template
+     transformers' default top-k 50 where it is silent, and its suppress_tokens (in the logits for GPU and GPU-compatible int8); the template
      chat_template.lite.jinja: the author's with LiteRT-LM's format_content on each
      content read and its split written for the runtime's minijinja, proven byte for byte by check_template.py),
      ExecutorMetadata (the state buffers klm_ext writes), the repo's tokenizer.json byte for byte, the graph.
@@ -97,7 +97,7 @@ def export_tflite(model, prefill, cache, out_path):
   return out_path
 
 
-def bundle(snap, cfg, model, tflite, cache, template, out_path, act="fp32", *, start_token=None, gpu=False, include_suppress_tokens=True):
+def bundle(snap, cfg, model, tflite, cache, template, out_path, act="fp32", *, start_token=None, gpu=False):
   import litert_lm_builder as lb
   from google.protobuf import text_format
   from litert_lm_builder.runtime.proto import executor_metadata_pb2 as em
@@ -132,7 +132,7 @@ def bundle(snap, cfg, model, tflite, cache, template, out_path, act="fp32", *, s
     tflite = suppress_logits(tflite, Path(out_path).with_suffix(".suppressed.tflite"), gen.get("suppress_tokens"))
     if check(Path(tflite), listing=False, gpu_weights=True):
       raise ValueError("KLM GPU graph check failed")
-  elif include_suppress_tokens:
+  else:
     for s in gen.get("suppress_tokens") or []:
       md.suppress_tokens.ids.append(int(s))
   if template is not None:
@@ -233,8 +233,7 @@ def main():
     tfl = export_lib.quantize_model(fp32, recipe_path)
     quantization = os.path.basename(recipe_path).removesuffix(".json")
   out = os.path.join(a.out, f"{a.name}_{a.recipe}.litertlm")
-  info = bundle(a.snap, cfg, model, tfl, a.cache, template, out, gpu=a.recipe == "gpu",
-                include_suppress_tokens=not a.gpu_compatible_int8)
+  info = bundle(a.snap, cfg, model, tfl, a.cache, template, out, gpu=weight_recipe == "gpu")
   rec = {"snapshot": os.path.abspath(a.snap), "bundle": out, "bytes": os.path.getsize(out),
          "bundle_sha256": sha256(out), "recipe": a.recipe,
          "prefill": prefill, "cache": a.cache, "chunk": ke.CHUNK, "template_sha256":

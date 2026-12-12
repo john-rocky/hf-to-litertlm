@@ -124,5 +124,13 @@ class MinimaInt8(unittest.TestCase):
                         if graph.OperatorCodes(op.OpcodeIndex()).BuiltinCode() == fb.BuiltinOperator.EMBEDDING_LOOKUP:
                             tables.append(g.Tensors(op.Inputs(1)).Type())
                     self.assertEqual(tables, [fb.TensorType.FLOAT32] * 3)
+                    if sig.SignatureKey() == b"decode":
+                        logits, = (sig.Outputs(j).TensorIndex() for j in range(sig.OutputsLength())
+                                   if sig.Outputs(j).Name() == b"logits")
+                        op = g.Operators(g.OperatorsLength() - 1)
+                        self.assertEqual(op.Outputs(0), logits)
+                        self.assertEqual(graph.OperatorCodes(op.OpcodeIndex()).BuiltinCode(), fb.BuiltinOperator.ADD)
+                        bias = graph.Buffers(g.Tensors(op.Inputs(1)).Buffer()).DataAsNumpy().view("<f4")
+                        self.assertEqual(bias.tolist(), [0.] * 39 + [float("-inf")])
             metadata = llm_metadata_pb2.LlmMetadata.FromString(bundle.with_suffix(".llm_metadata.pb").read_bytes())
             self.assertFalse(metadata.HasField("suppress_tokens"))
