@@ -13,7 +13,7 @@ sys.path.insert(0, str(ROOT / "nanbeige_work"))
 from convert_nanbeige import export_graph, verify_tokenizer
 from klm_work.convert_klm import bundle
 from klm_work.minima_int8 import QUANTIZATION, quantize
-from remote_code import author_template, minspark_recipe
+from remote_code import MINSPARK_17, author_template, minspark_recipe
 
 PREFILL = 16
 
@@ -36,6 +36,7 @@ def main():
     if author_template(names, lambda n: (snap / n).read_text()) is not None:
         parser.error("the measured min-spark checkpoints have no chat template")
 
+    gpu_int8 = args.source_id == MINSPARK_17
     cache = cfg["max_seq_len"]
     args.out.mkdir(parents=True, exist_ok=True)
     output = args.out / f"{args.name}_{args.recipe}.litertlm"
@@ -43,12 +44,13 @@ def main():
         tmp = Path(work)
         model = load(snap)
         export_graph(model, PREFILL, cache, tmp / "float.tflite")
-        quantize(tmp / "float.tflite", tmp / "int8.tflite")
+        quantize(tmp / "float.tflite", tmp / "int8.tflite", float_lookup_tables=gpu_int8)
         info = bundle(snap, cfg, model, str(tmp / "int8.tflite"), cache, None, str(tmp / output.name),
                       start_token=cfg["doc_mask_eos"])
         verify_tokenizer(tmp / output.name, snap / "tokenizer.json")
         (tmp / output.name).replace(output)
-    record = dict(prefill=[PREFILL], cache=cache, quantization=QUANTIZATION, **info)
+    quantization = QUANTIZATION + (" and float32 embedding lookups" if gpu_int8 else "")
+    record = dict(prefill=[PREFILL], cache=cache, quantization=quantization, **info)
     (args.out / "build.json").write_text(json.dumps(record, indent=2) + "\n")
 
 
