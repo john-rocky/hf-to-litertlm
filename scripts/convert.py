@@ -431,7 +431,7 @@ HYBRID_EXEC_RETROFIT = {"lfm2"}
 def check_gpu_family(report, cfg):
     family = cfg.get("model_type")
     report["decisions"]["model_type"] = family
-    if family not in {"qwen3", "gemma3_text", "llama"}:
+    if family not in {"qwen3", "gemma3_text", "llama", "ernie4_5", "phi"}:
         refuse(report, "gpu_composites_unsupported",
                f"no stock GPU composite recipe for model_type {family!r}",
                "use the int8 recipe for this source")
