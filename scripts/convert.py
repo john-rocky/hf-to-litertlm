@@ -1110,6 +1110,7 @@ def qwen35_task(args, report, api, files):
     """Resolve a Qwen3.5 image config against the weights from the same commit."""
     revision = report["revision"]
     index = "model.safetensors.index.json"
+    vision_prefixes = ("model.visual.", "visual.")
     weights = [f for f in pick_source_files(files) if f.endswith(".safetensors")]
     # from_pretrained prefers model.safetensors if both layouts are present.
     if "model.safetensors" in files:
@@ -1117,18 +1118,30 @@ def qwen35_task(args, report, api, files):
     try:
         if index in files and "model.safetensors" not in files:
             data = json.loads(hub_text(args.model, index, revision) or "null")
-            keys = data.get("weight_map") if isinstance(data, dict) else None
-            if not isinstance(keys, dict) or not keys:
+            weight_map = data.get("weight_map") if isinstance(data, dict) else None
+            if not isinstance(weight_map, dict) or not weight_map:
                 raise ValueError(f"{index} has no nonempty weight_map")
-            if not set(keys.values()).issubset(weights):
-                raise ValueError(f"{index} names shards missing from the checkpoint")
+            shards = set(weights)
+            vision_by_shard = {}
+            for key, shard in weight_map.items():
+                if shard not in shards:
+                    fail(f"inconsistent checkpoint: {index} maps {key} to absent shard {shard}", stage="fetch", code=2)
+                if key.startswith(vision_prefixes):
+                    vision_by_shard.setdefault(shard, []).append(key)
+            for shard, expected in vision_by_shard.items():
+                header = api.parse_safetensors_file_metadata(args.model, shard, revision=revision)
+                for key in expected:
+                    if key not in header.tensors:
+                        fail(f"inconsistent checkpoint: {shard} is missing indexed tensor {key}", stage="fetch", code=2)
+            has_vision = bool(vision_by_shard)
         else:
             if len(weights) != 1:
                 raise ValueError("expected a safetensors index or a single safetensors file")
             keys = api.parse_safetensors_file_metadata(args.model, weights[0], revision=revision).tensors
+            has_vision = any(key.startswith(vision_prefixes) for key in keys)
     except Exception as exc:
         fail(f"could not inspect Qwen3.5 weights at {revision}: {exc}", stage="fetch", code=2)
-    if any(key.startswith(("model.visual.", "visual.")) for key in keys):
+    if has_vision:
         return "vlm"
     reason = "vision_config is present but the pinned checkpoint has no vision tensors"
     if args.task == "vlm":
