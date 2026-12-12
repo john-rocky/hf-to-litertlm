@@ -46,7 +46,7 @@ def main():
         export_graph(model, PREFILL, cache, tmp / "float.tflite")
         quantize(tmp / "float.tflite", tmp / "int8.tflite", float_lookup_tables=gpu_int8)
         info = bundle(snap, cfg, model, str(tmp / "int8.tflite"), cache, None, str(tmp / output.name),
-                      start_token=cfg["doc_mask_eos"])
+                      start_token=cfg["doc_mask_eos"], include_suppress_tokens=not gpu_int8)
         verify_tokenizer(tmp / output.name, snap / "tokenizer.json")
         (tmp / output.name).replace(output)
     quantization = QUANTIZATION + (" and float32 embedding lookups" if gpu_int8 else "")
