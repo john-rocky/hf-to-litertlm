@@ -35,7 +35,6 @@ class GraniteGPUExperts(nn.Module):
 @contextmanager
 def granite_gpu_export():
     from litert_lm_builder import litertlm_builder as lm
-    from litert_torch.backend.composite import StableHLOCompositeBuilder
     from litert_torch.generative.export_hf.core import export_lib
     from litert_torch.generative.export_hf.core.external_emb.exportable_module import (
         LiteRTExportableModuleForDecoderOnlyLMGenerateExternalEmbedder as Decoder)
@@ -50,16 +49,6 @@ def granite_gpu_export():
             if isinstance(block, GraniteMoeMoE):
                 block.experts = GraniteGPUExperts(block.experts)
         return source
-
-    mark_inputs = StableHLOCompositeBuilder.mark_inputs
-
-    def mark_gpu_inputs(builder, *inputs):
-        marked = mark_inputs(builder, *inputs)
-        if builder.name in {"odml.cache_update", "odml.runtime_bmm"}:
-            # Parameter 2 stays INT32 on the native composite boundary. Only
-            # its zero-valued sum in the CPU decomposition needs a float.
-            return (*marked[:2], marked[2].float(), *marked[3:])
-        return marked
 
     decode = Decoder.forward
 
@@ -83,6 +72,5 @@ def granite_gpu_export():
 
     with (patch.object(Decoder, "forward", padded_decode),
           patch.object(lm.LitertLmFileBuilder, "add_tflite_model", add_granite_model),
-          patch.object(export_lib, "load_model", load_fused),
-          patch.object(StableHLOCompositeBuilder, "mark_inputs", mark_gpu_inputs)):
+          patch.object(export_lib, "load_model", load_fused)):
         yield
