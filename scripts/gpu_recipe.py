@@ -24,7 +24,17 @@ def gpu_rotary_embedding(config):
     def apply_rotary_pos_emb(q, k, cos, sin, unsqueeze_dim=1):
         # ERNIE rotates adjacent channels. Use each angle once per pair instead
         # of repeating it and stacking rank-four tensors on a fifth axis.
-        half = cos.shape[-1] // 2
+        head_dim = q.shape[-1]
+        if (head_dim % 2 or k.shape[-1] != head_dim
+                or cos.shape[-1] != head_dim or sin.shape[-1] != head_dim):
+            rope = config.get("rope_parameters") or config.get("rope_scaling") or {}
+            raise ValueError(
+                f"ERNIE GPU RoPE requires full-width tables and even heads: "
+                f"head_dim={head_dim}, key_dim={k.shape[-1]}, cos={cos.shape[-1]}, sin={sin.shape[-1]}, "
+                f"rope_type={rope.get('rope_type', rope.get('type', 'default'))}, "
+                f"partial_rotary_factor={rope.get('partial_rotary_factor', config.get('partial_rotary_factor', 1.0))}"
+            )
+        half = head_dim // 2
         cos = cos[..., :half].unsqueeze(unsqueeze_dim)
         sin = sin[..., :half].unsqueeze(unsqueeze_dim)
 
