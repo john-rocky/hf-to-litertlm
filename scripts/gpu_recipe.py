@@ -11,6 +11,42 @@ from litert_lm_builder import litertlm_header_schema_py_generated as header
 
 
 @contextmanager
+def phi_gpu_parameter_vectors(config):
+    """Store Phi's learned vectors at fp16 before the converter can fold LayerNorm into FC."""
+    if config.get("model_type") != "phi":
+        yield
+        return
+
+    from unittest.mock import patch
+
+    import torch
+    from litert_converter.mlir import ir
+    from litert_converter.mlir.dialects import arith
+    from litert_torch.backend import inline_consts
+    from litert_torch.backend.lowerings import registry
+
+    placeholder = inline_consts.tensor_lowering_placeholder
+    original = registry.lookup(placeholder)
+
+    def lower(context, tensor):
+        if not (isinstance(tensor, torch.nn.Parameter) and tensor.ndim == 1
+                and tensor.dtype == torch.float32):
+            return original(context, tensor)
+
+        # Preserve the float compute graph. An explicit DEQUANTIZE keeps the
+        # prefill optimizer from absorbing the affine into a second set of
+        # projection weights. The stock fp16 recipe handles the matrices.
+        data = tensor.detach().to(device="cpu", dtype=torch.float16).contiguous().numpy()
+        stored = ir.RankedTensorType.get(tensor.shape, ir.F16Type.get())
+        compute = ir.RankedTensorType.get(tensor.shape, ir.F32Type.get())
+        constant = arith.ConstantOp(stored, ir.DenseElementsAttr.get(data, type=stored))
+        return ir.Operation.create("tfl.dequantize", results=[compute], operands=[constant.result]).result
+
+    with patch.dict(registry.global_registry.registered_ops, {placeholder: lower}):
+        yield
+
+
+@contextmanager
 def gpu_rotary_embedding(config):
     if config.get("model_type") != "ernie4_5":
         yield
@@ -235,7 +271,7 @@ def inspect_bundle(path, cache_length, prefill_lengths, *, direct_fp32=False):
 def export_checked(export, source, out_dir, kwargs, report, refuse, *, config):
     # The exporter uses a fixed filename. Only install a freshly validated bundle.
     with TemporaryDirectory(dir=out_dir) as tmp:
-        with gpu_rotary_embedding(config):
+        with gpu_rotary_embedding(config), phi_gpu_parameter_vectors(config):
             export(model=str(source), output_dir=tmp, **kwargs)
         bundle = Path(tmp) / "model.litertlm"
         try:
