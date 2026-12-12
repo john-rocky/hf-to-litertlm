@@ -2704,8 +2704,9 @@ def convert_model(sources):
         try:
             with stock_mla_cache(src_cfg), stock_lfm2_conv(src_cfg):
                 if gpu:
-                    from gpu_recipe import export_checked
-                    export_checked(export, export_src, out_dir, export_kwargs, report, refuse)
+                    from gpu_recipe import export_checked, gpu_rotary_embedding
+                    with gpu_rotary_embedding(src_cfg):
+                        export_checked(export, export_src, out_dir, export_kwargs, report, refuse)
                 else:
                     export(model=str(export_src), output_dir=str(out_dir), **export_kwargs)
         except Exception as e:  # noqa: BLE001 — every failure becomes one FAIL line
