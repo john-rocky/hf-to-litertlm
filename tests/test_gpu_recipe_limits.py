@@ -14,7 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from gpu_recipe import check_graph_limits, export_checked
 
 
-def model(op, shape, signature, composite=None, expose_body=False):
+def model(op, shape, signature, composite=None, expose_body=False, operand_types=None, literal=None):
     graph = fb.SubGraphT()
     graph.name = "body"
     tensor = fb.TensorT()
@@ -28,6 +28,24 @@ def model(op, shape, signature, composite=None, expose_body=False):
     unused.builtinCode = fb.BuiltinOperator.BROADCAST_TO
     unused.version = 2
     graph_model = fb.ModelT(version=3, buffers=[fb.BufferT()])
+    if operand_types:
+        graph.tensors = [fb.TensorT(shape=shape, type=t) for t in operand_types]
+        graph.inputs = list(range(len(operand_types) - 1))
+        graph.outputs = [len(operand_types) - 1]
+        graph.operators = [fb.OperatorT(inputs=graph.inputs.copy(), outputs=graph.outputs)]
+        if literal:
+            index, storage = literal
+            tensor = graph.tensors[index]
+            graph.inputs.remove(index)
+            tensor.buffer = 1
+            buffer = fb.BufferT()
+            if storage == "inline":
+                buffer.data = [0, 0, 0, 0]
+            elif storage == "offset":
+                buffer.offset, buffer.size = 1024, 4
+            elif storage == "external":
+                tensor.externalBuffer = 1
+            graph_model.buffers.append(buffer)
     graph_model.subgraphs = [fb.SubGraphT(tensors=[], inputs=[], outputs=[], operators=[]), graph]
     graph_model.operatorCodes = [code, unused]
     if composite:
@@ -50,9 +68,9 @@ def model(op, shape, signature, composite=None, expose_body=False):
     return buf.Output()
 
 
-def bundle(directory, op, shape, signature, *, decoder_op=fb.BuiltinOperator.ADD, **kwargs):
+def bundle(directory, op, shape, signature, *, decoder_op=fb.BuiltinOperator.ADD, decoder_options=None, **kwargs):
     builder = lm.LitertLmFileBuilder()
-    for kind, data in ((lm.TfLiteModelType.PREFILL_DECODE, model(decoder_op, [1], [])),
+    for kind, data in ((lm.TfLiteModelType.PREFILL_DECODE, model(decoder_op, [1], [], **(decoder_options or {}))),
                        (lm.TfLiteModelType.EMBEDDER, model(op, shape, signature, **kwargs))):
         path = directory / f"{kind.value}.tflite"
         path.write_bytes(data)
@@ -110,6 +128,43 @@ class GpuRecipeLimits(unittest.TestCase):
                 check_graph_limits(path, model_type="ernie4_5")
                 path = bundle(Path(tmp), op, [1], [], decoder_op=op)
                 check_graph_limits(path, model_type="qwen3")
+
+    def test_int64_cast_in_either_direction_is_rejected_only_in_decoder(self):
+        op = fb.BuiltinOperator.CAST
+        for types in ((fb.TensorType.INT64, fb.TensorType.FLOAT32), (fb.TensorType.INT32, fb.TensorType.INT64)):
+            with self.subTest(types=types), tempfile.TemporaryDirectory() as tmp:
+                options = dict(operand_types=types)
+                path = bundle(Path(tmp), op, [1], [], decoder_op=op, decoder_options=options, **options)
+                with self.assertRaisesRegex(ValueError, r"section 0 subgraph 1 .*CAST.*INT64"):
+                    check_graph_limits(path, model_type="qwen3")
+                path = bundle(Path(tmp), op, [1], [], decoder_op=op, **options,
+                              decoder_options=dict(operand_types=(fb.TensorType.INT32, fb.TensorType.FLOAT32)))
+                check_graph_limits(path, model_type="granitemoe")
+
+    def test_granite_equal_checks_both_input_buffers(self):
+        op = fb.BuiltinOperator.EQUAL
+        operands = dict(operand_types=(fb.TensorType.INT32, fb.TensorType.INT32, fb.TensorType.BOOL))
+        with tempfile.TemporaryDirectory() as tmp:
+            for side in (0, 1):
+                for storage in ("inline", "offset", "external"):
+                    with self.subTest(side=side, storage=storage):
+                        options = dict(**operands, literal=(side, storage))
+                        path = bundle(Path(tmp), op, [1], [], **options, decoder_op=op, decoder_options=options)
+                        with self.assertRaisesRegex(ValueError, r"section 0 subgraph 1 .*EQUAL.*constant"):
+                            check_graph_limits(path, model_type="granitemoe")
+                        for family in ("qwen3", "ernie4_5"):
+                            check_graph_limits(path, model_type=family)
+            path = bundle(Path(tmp), op, [1], [], **options, decoder_op=op, decoder_options=operands)
+            check_graph_limits(path, model_type="granitemoe")
+
+    def test_granite_rejects_decoder_lookup_and_dequantize(self):
+        for name in ("EMBEDDING_LOOKUP", "DEQUANTIZE"):
+            op = getattr(fb.BuiltinOperator, name)
+            with self.subTest(op=name), tempfile.TemporaryDirectory() as tmp:
+                path = bundle(Path(tmp), op, [1], [], decoder_op=op)
+                with self.assertRaisesRegex(ValueError, rf"section 0 subgraph 1 .*{name}"):
+                    check_graph_limits(path, model_type="granitemoe")
+                check_graph_limits(bundle(Path(tmp), op, [1], []), model_type="granitemoe")
 
     def test_rank_four_and_unused_opcode_are_allowed(self):
         with tempfile.TemporaryDirectory() as tmp:
