@@ -92,3 +92,63 @@ class MinSparkRecipe(unittest.TestCase):
                         self.assertEqual(options.Axis(), 0)
                         tables.append(tuple(graph.Tensors(op.Inputs(0)).ShapeAsNumpy()))
                 self.assertCountEqual(tables, [(12,), (12, 8)])
+
+    def test_packed_suppression_by_revision(self):
+        import shutil
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+
+        import litert_torch
+        import numpy as np
+        import torch
+        from ai_edge_litert.interpreter import Interpreter
+        from litert_lm_builder import litertlm_header_schema_py_generated as header
+        from litert_lm_builder.litertlm_peek import read_litertlm_header
+
+        sys.path.insert(0, str(ROOT / "minspark_work"))
+        import convert_minspark
+        from convert import packed_llm_metadata
+
+        class Decoder(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.embed = torch.nn.Embedding(16, 8)
+
+            def forward(self, tokens):
+                return {"logits": torch.nn.functional.linear(self.embed(tokens), self.embed.weight)}
+
+            def state_shapes(self, cache):
+                return {}
+
+        ids = [12, 15]
+        with TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            model = Decoder().eval()
+            src = directory / "float.tflite"
+            example = {"tokens": torch.zeros(1, dtype=torch.int32)}
+            litert_torch.signature("decode", model, sample_kwargs=example).convert().export(str(src))
+            (directory / "generation_config.json").write_text(json.dumps({"eos_token_id": 2, "suppress_tokens": ids}))
+            (directory / "tokenizer.json").write_text("{}")
+            for source in (MINSPARK_16, MINSPARK_17):
+                with self.subTest(source=source):
+                    out = directory / source.split("@")[1]
+                    (directory / "config.json").write_text(json.dumps(minspark_recipe(source).requires))
+                    args = ["convert_minspark.py", str(directory), str(out), "--source-id", source]
+                    with patch.object(sys, "argv", args), patch.object(convert_minspark, "verify_snapshot"), \
+                            patch.object(convert_minspark, "load", return_value=model), \
+                            patch.object(convert_minspark, "export_graph", side_effect=lambda *a: shutil.copy(src, a[-1])):
+                        convert_minspark.main()
+                    bundle, = out.glob("*.litertlm")
+                    md = packed_llm_metadata(bundle)
+                    self.assertEqual(md.HasField("suppress_tokens"), source == MINSPARK_16)
+                    self.assertEqual(list(md.suppress_tokens.ids), ids if source == MINSPARK_16 else [])
+                    self.assertEqual(list(md.start_token.token_ids.ids), [2])
+                    secs = read_litertlm_header(str(bundle), sys.stdout).SectionMetadata()
+                    graph, = (s for i in range(secs.ObjectsLength()) if
+                              (s := secs.Objects(i)).DataType() == header.AnySectionDataType.TFLiteModel)
+                    data = bundle.read_bytes()[graph.BeginOffset():graph.EndOffset()]
+                    interpreter = Interpreter(model_content=data, num_threads=1)
+                    decode = interpreter.get_signature_runner("decode")
+                    logits = decode(tokens=np.array([1], dtype=np.int32))["logits"].flatten()
+                    self.assertTrue(np.isfinite(logits).all())
+                    self.assertEqual(np.flatnonzero(logits == -65504).tolist(), ids if source == MINSPARK_17 else [])
