@@ -105,6 +105,9 @@ class ErnieGpuRoPE(unittest.TestCase):
                             continue
                         logits, = (sig.Outputs(j).TensorIndex() for j in range(sig.OutputsLength())
                                    if sig.Outputs(j).Name() == b"logits")
+                        add, = (graph.Operators(j) for j, code in enumerate(ops)
+                                if code == fb.BuiltinOperator.ADD and graph.Operators(j).Outputs(0) == logits)
+                        logits = add.Inputs(0)
                         node, = (graph.Operators(j) for j, code in enumerate(ops)
                                  if code == fb.BuiltinOperator.FULLY_CONNECTED
                                  and graph.Operators(j).Outputs(0) == logits)
