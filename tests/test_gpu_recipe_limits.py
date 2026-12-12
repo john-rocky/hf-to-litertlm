@@ -85,7 +85,7 @@ class GpuRecipeLimits(unittest.TestCase):
 
                 with self.assertRaises(SystemExit):
                     export_checked(export,
-                                   "fixture", out, dict(cache_length=8, prefill_lengths=[2]), {}, refuse)
+                                   "fixture", out, dict(cache_length=8, prefill_lengths=[2]), {}, refuse, config={})
                 self.assertEqual(existing.read_bytes(), b"previous export")
 
     def test_rank_four_and_unused_opcode_are_allowed(self):
