@@ -32,8 +32,10 @@ def project(linear, x, adapters, target, loop):
 
 
 def rotate(x, cos, sin):
-    even, odd = x[..., ::2], x[..., 1::2]
-    return torch.stack((even * cos - odd * sin, even * sin + odd * cos), dim=-1).flatten(-2)
+    # Fold batch and heads so interleaving each rotary pair only needs four axes.
+    heads = x.flatten(0, 1)
+    even, odd = heads[..., ::2], heads[..., 1::2]
+    return torch.stack((even * cos - odd * sin, even * sin + odd * cos), dim=-1).reshape_as(x)
 
 
 class Attention(nn.Module):

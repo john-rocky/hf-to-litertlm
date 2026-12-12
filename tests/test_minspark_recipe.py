@@ -34,26 +34,53 @@ class MinSparkRecipe(unittest.TestCase):
             with self.subTest(source=src, changes=changes, template=template), self.assertRaises(Refused):
                 vet("minspark", {**rc.requires, **changes}, rc.code_blobs, "text-generation", template, src)
 
-    def test_document_mask_and_rotary_tables_use_axis_zero_gathers(self):
+    def test_rotary_interleaving(self):
+        import torch
+        sys.path.insert(0, str(ROOT / "minspark_work"))
+        from minspark_model import rotate
+
+        for heads in (2, 6):
+            for tokens in (1, 16):
+                x = torch.randn(1, heads, tokens, 48)
+                angles = torch.randn(tokens, 24)
+                cos, sin = angles.cos(), angles.sin()
+                even, odd = x[..., ::2], x[..., 1::2]
+                expected = torch.empty_like(x)
+                expected[..., ::2] = even * cos - odd * sin
+                expected[..., 1::2] = even * sin + odd * cos
+                torch.testing.assert_close(rotate(x, cos, sin), expected, rtol=0, atol=0)
+
+    def test_decoder_tensor_ranks_and_axis_zero_gathers(self):
         from tempfile import TemporaryDirectory
         from ai_edge_litert import schema_py_generated as fb
 
         sys.path.insert(0, str(ROOT / "minspark_work"))
-        from convert_minspark import export_graph
-        from minspark_model import MinSpark
+        from convert_minspark import export_graph, quantize
+        from minspark_model import MinSpark, RMSNorm
+        import torch
 
-        # Two blocks keep attention (and its document mask) live in prefill.
+        # Include each block type and a live document mask in prefill.
         cfg = dict(dim=16, ffn_hidden=32, n_heads=2, n_kv_heads=1, prelude_layers=1, coda_layers=1,
-                   body_blocks=0, train_loops=1, max_loops=1, vocab_size=16, doc_mask_eos=2,
+                   body_blocks=1, train_loops=1, max_loops=1, lora_rank=4, ddl_k_eps=0.01,
+                   ddl_v_sigmoid_scale=1.0, vocab_size=16, doc_mask_eos=2,
                    max_seq_len=12, rope_base=10000.)
         with TemporaryDirectory() as directory:
             graph_path = Path(directory) / "float.tflite"
-            export_graph(MinSpark(cfg).eval(), 4, cfg["max_seq_len"], graph_path)
-            model = fb.Model.GetRootAs(graph_path.read_bytes(), 0)
+            decoder = MinSpark(cfg).eval()
+            for module in decoder.modules():
+                if isinstance(module, RMSNorm):
+                    torch.nn.init.ones_(module.weight)
+            export_graph(decoder, 4, cfg["max_seq_len"], graph_path)
+            int8 = Path(directory) / "int8.tflite"
+            quantize(graph_path, int8)
+            model = fb.Model.GetRootAs(int8.read_bytes(), 0)
         self.assertEqual(model.SubgraphsLength(), 2)
         for i in range(2):
             graph = model.Subgraphs(i)
             with self.subTest(graph=graph.Name()):
+                for j in range(graph.TensorsLength()):
+                    tensor = graph.Tensors(j)
+                    self.assertLessEqual(max(tensor.ShapeLength(), tensor.ShapeSignatureLength()), 4, tensor.Name())
                 tables = []
                 for j in range(graph.OperatorsLength()):
                     op = graph.Operators(j)
