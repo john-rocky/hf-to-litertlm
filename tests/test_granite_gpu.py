@@ -12,7 +12,7 @@ from transformers.models.granitemoe import modeling_granitemoe as granite
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from convert import stock_gpu_options
-from gpu_recipe import export_checked, is_decoder_section, model_sections
+from gpu_recipe import header, export_checked, is_decoder_section, model_sections
 
 
 def tiny_granite():
@@ -69,8 +69,17 @@ class GraniteGPU(unittest.TestCase):
             for _, section, model in model_sections((Path(tmp) / "model.litertlm").read_bytes()):
                 decoder = is_decoder_section(section)
                 signatures[decoder] = set()
+                if decoder:
+                    preference, = (item.Value() for j in range(section.ItemsLength())
+                                   if (item := section.Items(j)).Key() == b"prefer_activation_type")
+                    value = header.StringValue()
+                    value.Init(preference.Bytes, preference.Pos)
+                    self.assertEqual(value.Value(), b"fp32")
                 for i in range(model.SubgraphsLength()):
                     graph = model.Subgraphs(i)
+                    if decoder:
+                        self.assertFalse(any(graph.Tensors(j).Type() == fb.TensorType.INT64
+                                             for j in range(graph.TensorsLength())))
                     for j in range(graph.OperatorsLength()):
                         node = graph.Operators(j)
                         code = model.OperatorCodes(node.OpcodeIndex())
@@ -87,6 +96,10 @@ class GraniteGPU(unittest.TestCase):
                     graph = model.Subgraphs(sig.SubgraphIndex())
                     kinds = [model.OperatorCodes(graph.Operators(j).OpcodeIndex()).BuiltinCode()
                              for j in range(graph.OperatorsLength())]
+                    if sig.SignatureKey() == b"decode":
+                        logits, = (sig.Outputs(j).TensorIndex() for j in range(sig.OutputsLength())
+                                   if sig.Outputs(j).Name() == b"logits")
+                        self.assertEqual(graph.Tensors(logits).ShapeAsNumpy()[-1], 68)
                     if decoder:
                         self.assertIn(b"embeddings", [sig.Inputs(j).Name() for j in range(sig.InputsLength())])
                         self.assertIn(fb.BuiltinOperator.TOPK_V2, kinds)
