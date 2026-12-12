@@ -47,6 +47,25 @@ def phi_gpu_parameter_vectors(config):
 
 
 @contextmanager
+def gpu_composite_indices():
+    from unittest.mock import patch
+    from litert_torch.backend.composite import StableHLOCompositeBuilder
+
+    mark_inputs = StableHLOCompositeBuilder.mark_inputs
+
+    def mark_gpu_inputs(builder, *inputs):
+        marked = mark_inputs(builder, *inputs)
+        if builder.name in {"odml.cache_update", "odml.runtime_bmm"}:
+            # Parameter 2 stays INT32 on the native composite boundary. Only
+            # its zero-valued sum in the CPU decomposition needs a float.
+            return (*marked[:2], marked[2].float(), *marked[3:])
+        return marked
+
+    with patch.object(StableHLOCompositeBuilder, "mark_inputs", mark_gpu_inputs):
+        yield
+
+
+@contextmanager
 def gpu_rotary_embedding(config):
     if config.get("model_type") != "ernie4_5":
         yield
@@ -334,7 +353,8 @@ def export_checked(export, source, out_dir, kwargs, report, refuse, *, config):
         granite = config.get("model_type") == "granitemoe"
         if granite:
             from granite_gpu import granite_gpu_export
-        with (granite_gpu_export() if granite else nullcontext(),
+        with (gpu_composite_indices() if granite else nullcontext(),
+              granite_gpu_export() if granite else nullcontext(),
               gpu_rotary_embedding(config), phi_gpu_parameter_vectors(config), gpu_llm_metadata()):
             export(model=str(source), output_dir=tmp, **kwargs)
         bundle = Path(tmp) / "model.litertlm"
