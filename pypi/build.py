@@ -31,6 +31,7 @@ PAYLOAD = [
     "scripts/source_reference.py",  # convert.py runs it (the source model's run, --source-check) and imports it
     "scripts/gpu_recipe.py", "scripts/suppress_logits.py", "tools/gpu_graph/gpu_graph_retrofit.py",
     "scripts/granite_gpu.py", "recipes/fp16_gpu.json", "recipes/granite_moe_gpu.json",
+    "recipes/lfm25_int8_linears_only.json",
     "scripts/section_identity.py", "tools/chat_template_prefix/desk_render.py",
     "scripts/remote_code.py",  # convert.py imports it (the remote-code family recipes need a clone)
     "recipes/qwen3_int4_block32_octav.json", "recipes/curated_index.json",
