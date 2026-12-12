@@ -11,8 +11,8 @@ from litert_lm_builder import litertlm_header_schema_py_generated as header
 
 
 @contextmanager
-def phi_gpu_parameter_vectors(config):
-    """Store Phi's learned vectors at fp16 before the converter can fold LayerNorm into FC."""
+def phi_gpu_layer_norms(config):
+    """Store Phi's LayerNorm vectors at fp16 before the converter can fold LayerNorm into FC."""
     if config.get("model_type") != "phi":
         yield
         return
@@ -24,25 +24,36 @@ def phi_gpu_parameter_vectors(config):
     from litert_converter.mlir.dialects import arith
     from litert_torch.backend import inline_consts
     from litert_torch.backend.lowerings import registry
+    from litert_torch.generative.export_hf.core import export_lib
+
+    load_model = export_lib.load_model
+    norm_parameters = set()
+
+    def load(*args, **kwargs):
+        source = load_model(*args, **kwargs)
+        for module in source.model.modules():
+            if isinstance(module, torch.nn.LayerNorm):
+                norm_parameters.update(id(p) for p in module.parameters())
+        return source
 
     placeholder = inline_consts.tensor_lowering_placeholder
     original = registry.lookup(placeholder)
 
     def lower(context, tensor):
-        if not (isinstance(tensor, torch.nn.Parameter) and tensor.ndim == 1
-                and tensor.dtype == torch.float32):
+        if id(tensor) not in norm_parameters or tensor.dtype != torch.float32:
             return original(context, tensor)
 
         # Preserve the float compute graph. An explicit DEQUANTIZE keeps the
         # prefill optimizer from absorbing the affine into a second set of
-        # projection weights. The stock fp16 recipe handles the matrices.
+        # projection weights. FC biases remain direct float32 constants.
         data = tensor.detach().to(device="cpu", dtype=torch.float16).contiguous().numpy()
         stored = ir.RankedTensorType.get(tensor.shape, ir.F16Type.get())
         compute = ir.RankedTensorType.get(tensor.shape, ir.F32Type.get())
         constant = arith.ConstantOp(stored, ir.DenseElementsAttr.get(data, type=stored))
         return ir.Operation.create("tfl.dequantize", results=[compute], operands=[constant.result]).result
 
-    with patch.dict(registry.global_registry.registered_ops, {placeholder: lower}):
+    with (patch.object(export_lib, "load_model", load),
+          patch.dict(registry.global_registry.registered_ops, {placeholder: lower})):
         yield
 
 
@@ -108,7 +119,7 @@ def gpu_rotary_embedding(config):
         yield
 
 
-def decode_form(model, signature, *, direct_fp32=False, granite=False):
+def decode_form(model, signature, *, direct_fp32=False, granite=False, direct_int8=False):
     graph = model.Subgraphs(signature.SubgraphIndex())
     k_lengths = []
     for i in range(signature.InputsLength()):
@@ -150,6 +161,8 @@ def decode_form(model, signature, *, direct_fp32=False, granite=False):
             "direct_int8_fc": sum(constant_weight(w, tfl.TensorType.INT8)
                                   for out, w in fc_weights.items() if out not in router_outputs),
         }
+    elif direct_int8:
+        weight_form = {"direct_int8_fc": sum(constant_weight(w, tfl.TensorType.INT8) for w in fc_weights.values())}
     elif direct_fp32:
         weight_form = {"direct_fp32_fc": sum(constant_weight(w, tfl.TensorType.FLOAT32) for w in fc_weights.values())}
     else:
@@ -259,6 +272,16 @@ def check_graph_limits(path, *, model_type=None):
                     node = graph.Operators(j)
                     code = model.OperatorCodes(node.OpcodeIndex())
                     op = max(code.DeprecatedBuiltinCode(), code.BuiltinCode())
+                    if model_type == "phi" and op in (tfl.BuiltinOperator.FULLY_CONNECTED,
+                                                       tfl.BuiltinOperator.EMBEDDING_LOOKUP):
+                        weight = graph.Tensors(node.Inputs(1))
+                        q = weight.Quantization()
+                        if not (has_constant_data(model, weight) and weight.Type() == tfl.TensorType.INT8
+                                and weight.ShapeLength() == 2 and q and q.QuantizedDimension() == 0
+                                and 0 < q.ScaleLength() == q.ZeroPointLength() == weight.Shape(0)
+                                and (q.ScaleAsNumpy() > 0).all()
+                                and not q.ZeroPointAsNumpy().any()):
+                            raise ValueError(f"{where}: op {j} needs a direct symmetric rowwise INT8 weight")
                     if separate_embedder and op in separate_embedder_forbidden:
                         name = separate_embedder_forbidden[op]
                         raise ValueError(f"{where}: op {j} {name} violates the {model_type} GPU decoder recipe")
@@ -283,7 +306,7 @@ def check_graph_limits(path, *, model_type=None):
                         raise ValueError(f"{where}: tensor {j} has rank {rank} (GPU maximum 4)")
 
 
-def inspect_bundle(path, cache_length, prefill_lengths, *, direct_fp32=False, granite=False):
+def inspect_bundle(path, cache_length, prefill_lengths, *, direct_fp32=False, granite=False, direct_int8=False):
     """Read only FlatBuffer metadata. Check every decode in its own model section."""
     decodes = {}
     with path.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as data:
@@ -298,11 +321,13 @@ def inspect_bundle(path, cache_length, prefill_lengths, *, direct_fp32=False, gr
                 name = sig.SignatureKey().decode()
                 if not name.startswith("decode"):
                     continue
-                form = decode_form(model, sig, direct_fp32=direct_fp32, granite=granite)
+                form = decode_form(model, sig, direct_fp32=direct_fp32, granite=granite, direct_int8=direct_int8)
                 if granite:
                     weight_count = form["direct_fp32_router_fc"] + form["direct_int8_fc"]
                     if form["direct_fp32_router_fc"] != form["k_caches"]:
                         raise ValueError(f"{name}: missing direct FP32 router projection {form}")
+                elif direct_int8:
+                    weight_count = form["direct_int8_fc"]
                 else:
                     weight_count = form["direct_fp32_fc" if direct_fp32 else "fp16_dequantized_fc"]
                 if not {f"prefill_{n}" for n in prefill_lengths} <= keys:
@@ -350,18 +375,20 @@ def gpu_llm_metadata():
 def export_checked(export, source, out_dir, kwargs, report, refuse, *, config):
     # The exporter uses a fixed filename. Only install a freshly validated bundle.
     with TemporaryDirectory(dir=out_dir) as tmp:
-        granite = config.get("model_type") == "granitemoe"
+        model_type = config.get("model_type")
+        granite = model_type == "granitemoe"
         if granite:
             from granite_gpu import granite_gpu_export
-        with (gpu_composite_indices() if granite else nullcontext(),
+        phi = model_type == "phi"
+        with (gpu_composite_indices() if granite or phi else nullcontext(),
               granite_gpu_export() if granite else nullcontext(),
-              gpu_rotary_embedding(config), phi_gpu_parameter_vectors(config), gpu_llm_metadata()):
+              gpu_rotary_embedding(config), phi_gpu_layer_norms(config), gpu_llm_metadata()):
             export(model=str(source), output_dir=tmp, **kwargs)
         bundle = Path(tmp) / "model.litertlm"
         try:
-            check_graph_limits(bundle, model_type=config.get("model_type"))
+            check_graph_limits(bundle, model_type=model_type)
             form = inspect_bundle(bundle, kwargs["cache_length"], kwargs["prefill_lengths"],
-                                  direct_fp32=config.get("model_type") == "ernie4_5", granite=granite)
+                                  direct_fp32=model_type == "ernie4_5", granite=granite, direct_int8=phi)
         except ValueError as exc:
             refuse(report, "gpu_form_incomplete", str(exc),
                    "use the int8 recipe for this source or extend its GPU export")
