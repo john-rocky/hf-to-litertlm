@@ -113,24 +113,58 @@ def model_sections(data):
             yield i, section, tfl.Model.GetRootAs(data, section.BeginOffset())
 
 
+# Native composite parsers in LiteRT v2.2.0, ml_drift_delegate/tflite/model_builder.cc
+# (NewOperationParser) and delegate/composite/custom_parsers.cc. The recipe targets
+# full delegation: a native composite executes as one node in that plan.
+_GPU_COMPOSITES = {
+    b"odml.cache_update", b"odml.runtime_bmm", b"odml.sdpa_transposed", b"odml.rope", b"moe",
+    b"odml.rms_norm", b"odml.group_norm", b"odml.scaled_dot_product_attention",
+    b"custom_call.rotary_positional_embedding",
+}
+
+
+def gpu_subgraphs(model):
+    """Mirror default delegate preparation order, retaining independently callable signatures."""
+    entries = {model.SignatureDefs(i).SubgraphIndex() for i in range(model.SignatureDefsLength())}
+    skippable = set()
+    for i in range(model.SubgraphsLength()):
+        graph = model.Subgraphs(i)
+        if (i in skippable and i not in entries) or (graph.Name() or b"").startswith(b"VALIDATION:"):
+            continue
+        yield i, graph
+        # BuildModel marks this specific decomposition index delegation-skippable.
+        # Unnamed graphs and unrecognized composites still receive normal checks.
+        for j in range(graph.OperatorsLength()):
+            op = graph.Operators(j)
+            if op.BuiltinOptions2Type() == tfl.BuiltinOptions2.StableHLOCompositeOptions:
+                table = op.BuiltinOptions2()
+                options = tfl.StableHLOCompositeOptions()
+                options.Init(table.Bytes, table.Pos)
+                if options.Name() in _GPU_COMPOSITES:
+                    skippable.add(options.DecompositionSubgraphIndex())
+
+
 def check_graph_limits(path):
-    """Check actual operator instances and all tensors, including composite bodies."""
+    """Check operator instances and their concrete input/output ranks for full GPU delegation."""
     forbidden = {tfl.BuiltinOperator.BROADCAST_TO: "BROADCAST_TO",
                  tfl.BuiltinOperator.GATHER_ND: "GATHER_ND"}
     with path.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as data:
         for section, _, model in model_sections(data):
-            for i in range(model.SubgraphsLength()):
-                graph = model.Subgraphs(i)
+            for i, graph in gpu_subgraphs(model):
                 name = (graph.Name() or b"").decode()
                 where = f"section {section} subgraph {i} ({name})"
+                tensors = set()
                 for j in range(graph.OperatorsLength()):
-                    code = model.OperatorCodes(graph.Operators(j).OpcodeIndex())
+                    node = graph.Operators(j)
+                    code = model.OperatorCodes(node.OpcodeIndex())
                     op = max(code.DeprecatedBuiltinCode(), code.BuiltinCode())
                     if op in forbidden:
                         raise ValueError(f"{where}: op {j} {forbidden[op]} is unsupported on GPU")
-                for j in range(graph.TensorsLength()):
-                    tensor = graph.Tensors(j)
-                    rank = max(tensor.ShapeLength(), tensor.ShapeSignatureLength())
+                    tensors.update(node.Inputs(k) for k in range(node.InputsLength()))
+                    tensors.update(node.Outputs(k) for k in range(node.OutputsLength()))
+                tensors.discard(-1)  # kTfLiteOptionalTensor
+                for j in sorted(tensors):
+                    rank = graph.Tensors(j).ShapeLength()
                     if rank > 4:
                         raise ValueError(f"{where}: tensor {j} has rank {rank} (GPU maximum 4)")
 
