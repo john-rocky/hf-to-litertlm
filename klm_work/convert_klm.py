@@ -157,6 +157,10 @@ def _pack(snap, cfg, model, tflite, cache, template, out_path, act, start_token,
       md.suppress_tokens.ids.append(int(s))
   if template is not None:
     md.jinja_prompt_template = template
+    if gpu and template == (Path(HERE) / "chat_template.lite.jinja").read_text():
+      # This template opens <think> in the default generation prompt. Declare
+      # its channel before hashing the bundle so its build record stays valid.
+      md.channels.add(channel_name="thought", start="<think>", end="</think>", is_reasoning_channel=True)
   base = os.path.splitext(out_path)[0]
   md_path = base + ".llm_metadata.pb"
   open(md_path, "wb").write(md.SerializeToString())

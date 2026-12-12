@@ -82,7 +82,8 @@ KLM_BASE = "MinimaLabs/KLM-1.6@9290c15c1bcff3f72c23ed63d2d1305b6f1c46a6"
 KLM_PLAIN_ROPE_BLOB = "6e6a29ad232bc8fa9b23766a2d918653b14ce98b"
 KLM_15 = "MinimaLabs/KLM-1.5@2abc9157ca3ac36177ff76bbfcfe82d8a569b0d5"
 KLM_15_MODEL = "e9f5a7abea076e445d82bd518fe20f84576627de"
-KLM_GPU_INT8 = (KLM_BASE, KLM_15)
+KLM_CHAT = "MinimaLabs/KLM-1.6-Chat@8fb7672abf4334913d92627c1bd2b568e0c7e5c1"
+KLM_GPU_INT8 = (KLM_BASE, KLM_15, KLM_CHAT)
 
 
 AURORA2_BASE = "AuroraAI-Research/Aurora2-400M-A20M@f2e561d38b0c0c35e910c8a519f553b2831ffad4"
@@ -270,8 +271,7 @@ RECIPES = {
         leaves_out="document resets after <eos> inside one sequence; use one document per session",
         template_sha256="548f6325967910da34f6df2bbd2d421eb7b9318e97646bb9764ab06c337d82e3",
         pipeline_tag="text-generation",
-        reference={"MinimaLabs/KLM-1.6-Chat@8fb7672abf4334913d92627c1bd2b568e0c7e5c1":
-                   "klm_work/reference_8q.json",
+        reference={KLM_CHAT: "klm_work/reference_8q.json",
                    KLM_BASE: "klm_work/reference_continuations.json"},
         requires={"auto_map": {"AutoConfig": "configuration_klm.KLMConfig",
                                "AutoModelForCausalLM": "modeling_klm.KLMForCausalLM"},
