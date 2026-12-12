@@ -1630,12 +1630,16 @@ def deepseek_v2_real_rope(stack):
 
 
 @contextmanager
-def stock_lfm2_conv(config, *, int4=False):
-    """Use the runtime positions to initialize and advance LFM2's short-conv state."""
+def stock_lfm2_conv(config, *, int4=False, tracker=None):
+    """Adapt ShortConv and select the LFM2 text exporter for every stock quantization recipe.
+
+    The int4 keyword is retained for callers of the original context manager.
+    """
     if config.get("model_type") != "lfm2":
         yield
         return
 
+    from functools import partial
     from unittest.mock import patch
     import torch
     from litert_torch.generative.export_hf.model_ext.lfm2.short_conv import Lfm2ShortConv
@@ -1653,26 +1657,46 @@ def stock_lfm2_conv(config, *, int4=False):
             valid_mask = torch.cat((first, cache_position[1:] > cache_position[:-1]))
         return forward(self, hidden_states, past_key_values, cache_position, attention_mask, valid_mask)
 
-    with ExitStack() as stack:
-        stack.enter_context(patch.object(Lfm2ShortConv, "forward", conv))
-        if int4:
-            from ai_edge_quantizer.utils import tfl_flatbuffer_utils
-            from gpu_scalars import promote_gpu_scalars
+    with patch.object(Lfm2ShortConv, "forward", conv):
+        yield partial(export_lfm2, tracker=tracker)
 
-            # Normalize the in-memory decoder before quantization, so the
-            # quantizer handles both embedded and external weight offsets.
-            read = tfl_flatbuffer_utils.read_model
 
-            def read_model(path):
-                model = read(path)
-                graphs = {s.subgraphIndex for s in model.signatureDefs or ()
-                          if s.signatureKey == b"decode" or re.fullmatch(rb"prefill_\d+", s.signatureKey)}
-                for index in graphs:
-                    promote_gpu_scalars(model, model.subgraphs[index])
-                return model
+def export_lfm2(*, model, output_dir, tracker, **options):
+    """Run the stock text tasks with scalar promotion on the decoder artifact."""
+    from dataclasses import replace
+    from tempfile import TemporaryDirectory
+    from ai_edge_quantizer import quantizer, recipe as recipes
+    from litert_torch.generative.export_hf import export_utils
+    from litert_torch.generative.export_hf.core import export_lib, litert_lm_builder
+    from litert_torch.generative.export_hf.core.exportable_module_config import ExportableModuleConfig
+    from litert_torch.generative.export_hf.export import run_export_tasks
+    from gpu_scalars import promote_gpu_scalars
 
-            stack.enter_context(patch.object(tfl_flatbuffer_utils, "read_model", read_model))
-        yield
+    def export_decoder(source, config, artifacts):
+        # Ask the stock decoder task for its float artifact. Only its owner
+        # sees this Quantizer and its offset-resolved, in-memory model.
+        artifacts = export_lib.export_text_prefill_decode_model(
+            source, replace(config, quantization_recipe=None), artifacts)
+        if tracker is not None:
+            tracker.enter("quantize")
+        path = Path(artifacts.prefill_decode_model_path)
+        recipe = config.quantization_recipe
+        qt = quantizer.Quantizer(str(path), recipe if recipe.endswith(".json") else getattr(recipes, recipe)())
+        decoder = qt._float_model
+        for index in sorted({sig.subgraphIndex for sig in decoder.signatureDefs}):
+            promote_gpu_scalars(decoder, decoder.subgraphs[index])
+        output = path.with_name(path.stem + "_quantized.tflite")
+        qt.quantize().export_model(str(output), overwrite=True)
+        return replace(artifacts, prefill_decode_model_path=str(output))
+
+    with TemporaryDirectory(dir=output_dir) as work_dir:
+        config = ExportableModuleConfig(model=model, output_dir=output_dir, work_dir=work_dir, **options)
+        export_utils.validate_pipeline_config(config)
+        tasks = [export_decoder]
+        if config.externalize_embedder:
+            tasks.append(export_lib.export_embedder_model)
+        tasks.extend((export_lib.export_additional_models, export_lib.export_tokenizer, litert_lm_builder.package_model))
+        run_export_tasks(tasks, config)
 
 
 @contextmanager
@@ -2710,7 +2734,8 @@ def convert_model(sources):
         }
         pin_system_metadata(system_metadata["uuid"], system_metadata["creation_timestamp"])
         builder_compat(report)
-        StageTracker(report).install()
+        tracker = StageTracker(report)
+        tracker.install()
         install_static_longrope(report, src_cfg, export_kwargs.get("cache_length", EXPORT_DEFAULTS["cache_length"]))
         install_moe_sequential(report, src_cfg)
         install_tokenizer_null_guard(report)
@@ -2721,12 +2746,12 @@ def convert_model(sources):
         from litert_torch.generative.export_hf.export import export
         t0 = time.time()
         try:
-            with stock_mla_cache(src_cfg), stock_lfm2_conv(src_cfg, int4=args.int4):
+            with stock_mla_cache(src_cfg), stock_lfm2_conv(src_cfg, tracker=tracker) as lfm_export:
                 if gpu:
                     from gpu_recipe import export_checked
                     export_checked(export, export_src, out_dir, export_kwargs, report, refuse)
                 else:
-                    export(model=str(export_src), output_dir=str(out_dir), **export_kwargs)
+                    (lfm_export or export)(model=str(export_src), output_dir=str(out_dir), **export_kwargs)
         except Exception as e:  # noqa: BLE001 — every failure becomes one FAIL line
             import traceback
             tb = traceback.format_exc()

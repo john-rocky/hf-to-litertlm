@@ -3,13 +3,15 @@ import sys
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 import torch
 from litert_torch.generative.export_hf.model_ext.lfm2.short_conv import Lfm2ShortConv
 from transformers import Lfm2Config
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from convert import stock_lfm2_conv
+from convert import RECIPES, stock_lfm2_conv
 
 
 class StockLfm2Conv(unittest.TestCase):
@@ -72,6 +74,60 @@ class StockLfm2Conv(unittest.TestCase):
                     if model.OperatorCodes(op.OpcodeIndex()).BuiltinCode() in (fb.BuiltinOperator.PAD, fb.BuiltinOperator.PADV2):
                         shape = tuple(graph.Tensors(op.Inputs(1)).ShapeAsNumpy())
                         self.assertIn(shape, ((3, 2), (4, 2)))
+
+    def test_quantized_decoder_operands(self):
+        from ai_edge_quantizer.utils import tfl_flatbuffer_utils as fb_utils
+        from ai_edge_litert import schema_py_generated as fb
+        from litert_torch.generative.export_hf.core import litert_lm_builder
+        from litert_torch.generative.export_hf.export import export
+        from tokenizers import Tokenizer
+        from tokenizers.models import WordLevel
+        from transformers import Lfm2ForCausalLM, PreTrainedTokenizerFast
+
+        # A conv layer exercises the mask SUM. Attention builds KV offsets.
+        config = Lfm2Config(vocab_size=128, hidden_size=64, intermediate_size=128,
+                            num_hidden_layers=2, layer_types=["conv", "full_attention"],
+                            num_attention_heads=2, num_key_value_heads=1, block_multiple_of=32)
+        with TemporaryDirectory() as tmp, torch.random.fork_rng(devices=[]):
+            torch.manual_seed(0)
+            Lfm2ForCausalLM(config).save_pretrained(tmp)
+            tokenizer = Tokenizer(WordLevel({"<unk>": 0}, unk_token="<unk>"))
+            PreTrainedTokenizerFast(tokenizer_object=tokenizer, unk_token="<unk>").save_pretrained(tmp)
+
+            def inspect_decoder(source, export_config, artifacts):
+                model = fb_utils.read_model(Path(artifacts.prefill_decode_model_path))
+                self.assertEqual({s.signatureKey for s in model.signatureDefs}, {b"prefill_4", b"decode"})
+                for sig in model.signatureDefs:
+                    graph = model.subgraphs[sig.subgraphIndex]
+                    reductions = []
+                    for op in graph.operators:
+                        for index in (*op.inputs, *op.outputs):
+                            if index >= 0:
+                                self.assertGreater(len(graph.tensors[index].shape), 0,
+                                                   (sig.signatureKey, graph.tensors[index].name))
+                        if model.operatorCodes[op.opcodeIndex].builtinCode == fb.BuiltinOperator.SUM:
+                            reductions.append(op)
+                    if sig.signatureKey == b"prefill_4":
+                        self.assertTrue(reductions)
+                        for op in reductions:
+                            self.assertTrue(op.builtinOptions.keepDims)
+                            self.assertEqual(list(graph.tensors[op.outputs[0]].shape), [1])
+                return artifacts
+
+            for recipe in ("int4", "int8", "int8-wo"):
+                with self.subTest(recipe=recipe), patch.object(
+                    litert_lm_builder, "package_model", side_effect=inspect_decoder
+                ) as package, stock_lfm2_conv({"model_type": "lfm2"}, int4=recipe == "int4") as lfm_export:
+                    (lfm_export or export)(model=tmp, output_dir=tmp, prefill_lengths=[4], cache_length=16,
+                                           quantization_recipe=RECIPES[recipe])
+                    package.assert_called_once()
+
+    def test_quantizer_reader_scope(self):
+        from ai_edge_quantizer.utils import tfl_flatbuffer_utils
+
+        reader = tfl_flatbuffer_utils.read_model
+        with stock_lfm2_conv({"model_type": "lfm2"}, int4=True):
+            self.assertIs(tfl_flatbuffer_utils.read_model, reader)
 
     def test_other_families_keep_their_forward(self):
         original = Lfm2ShortConv.forward
