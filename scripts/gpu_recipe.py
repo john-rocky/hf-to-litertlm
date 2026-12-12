@@ -216,10 +216,11 @@ def inspect_bundle(path, cache_length, prefill_lengths):
     return decodes
 
 
-def export_checked(export, source, out_dir, kwargs, report, refuse):
+def export_checked(export, source, out_dir, kwargs, report, refuse, *, config):
     # The exporter uses a fixed filename. Only install a freshly validated bundle.
     with TemporaryDirectory(dir=out_dir) as tmp:
-        export(model=str(source), output_dir=tmp, **kwargs)
+        with gpu_rotary_embedding(config):
+            export(model=str(source), output_dir=tmp, **kwargs)
         bundle = Path(tmp) / "model.litertlm"
         try:
             check_graph_limits(bundle)

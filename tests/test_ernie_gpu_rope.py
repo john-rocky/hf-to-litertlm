@@ -1,5 +1,6 @@
 """The ERNIE GPU rewrite must preserve the checkpoint's adjacent-pair RoPE."""
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -7,7 +8,7 @@ import torch
 from transformers.models.ernie4_5 import modeling_ernie4_5 as ernie
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from gpu_recipe import gpu_rotary_embedding
+from gpu_recipe import export_checked, gpu_rotary_embedding, model_sections
 
 
 class ErnieGpuRoPE(unittest.TestCase):
@@ -41,3 +42,49 @@ class ErnieGpuRoPE(unittest.TestCase):
         with gpu_rotary_embedding(config.to_dict()):
             with self.assertRaisesRegex(ValueError, r"head_dim=8.*cos=2.*sin=2.*linear.*0\.25"):
                 ernie.apply_rotary_pos_emb(q, k, cos, sin)
+
+    def test_stock_gpu_export_of_tiny_ernie(self):
+        from ai_edge_litert import schema_py_generated as fb
+        from litert_torch.generative.export_hf.export import export
+        from tokenizers import Tokenizer, models
+        from transformers import PreTrainedTokenizerFast
+
+        config = ernie.Ernie4_5Config(
+            vocab_size=32, hidden_size=32, intermediate_size=64, head_dim=8,
+            num_attention_heads=4, num_key_value_heads=2, num_hidden_layers=1,
+            max_position_embeddings=32, bos_token_id=1, eos_token_id=2, pad_token_id=0,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "ernie"
+            with torch.random.fork_rng(devices=[]):
+                torch.manual_seed(7)
+                ernie.Ernie4_5ForCausalLM(config).save_pretrained(source)
+            vocab = {"<pad>": 0, "<s>": 1, "</s>": 2, "<unk>": 3}
+            tokenizer = PreTrainedTokenizerFast(
+                tokenizer_object=Tokenizer(models.WordLevel(vocab, unk_token="<unk>")),
+                pad_token="<pad>", bos_token="<s>", eos_token="</s>", unk_token="<unk>",
+            )
+            tokenizer.save_pretrained(source)
+            recipe = Path(__file__).resolve().parents[1] / "recipes" / "fp16_gpu.json"
+            kwargs = dict(cache_length=16, prefill_lengths=[4], apply_gpu_composites=True,
+                          quantization_recipe=str(recipe))
+            report = {"decisions": {}}
+
+            def refuse(report, reason, detail, action):
+                self.fail(detail)
+
+            export_checked(export, source, Path(tmp), kwargs, report, refuse, config=config.to_dict())
+            data = (Path(tmp) / "model.litertlm").read_bytes()
+            signatures = set()
+            for _, _, model in model_sections(data):
+                for i in range(model.SignatureDefsLength()):
+                    sig = model.SignatureDefs(i)
+                    signatures.add(sig.SignatureKey())
+                    graph = model.Subgraphs(sig.SubgraphIndex())
+                    for j in range(graph.OperatorsLength()):
+                        code = model.OperatorCodes(graph.Operators(j).OpcodeIndex())
+                        self.assertNotEqual(max(code.BuiltinCode(), code.DeprecatedBuiltinCode()),
+                                            fb.BuiltinOperator.BROADCAST_TO)
+                    self.assertLessEqual(max(graph.Tensors(j).ShapeLength()
+                                             for j in range(graph.TensorsLength())), 4)
+            self.assertEqual(signatures, {b"prefill_4", b"decode"})
