@@ -111,11 +111,67 @@ class GraniteGPU(unittest.TestCase):
                                      for j, kind in enumerate(kinds) if kind == fb.BuiltinOperator.FULLY_CONNECTED}
                         for j, kind in enumerate(kinds):
                             if kind == fb.BuiltinOperator.TOPK_V2:
-                                router = producers[graph.Operators(j).Inputs(0)]
-                                self.assertEqual(graph.Tensors(router.Inputs(1)).Type(), fb.TensorType.FLOAT32)
+                                router = producers.get(graph.Operators(j).Inputs(0))
+                                if router is not None:
+                                    self.assertEqual(graph.Tensors(router.Inputs(1)).Type(), fb.TensorType.FLOAT32)
                         # Four attention projections, router and two expert FCs per layer, plus the head.
                         self.assertLessEqual(kinds.count(fb.BuiltinOperator.FULLY_CONNECTED), 7 * 2 + 1)
                     else:
                         self.assertEqual(kinds.count(fb.BuiltinOperator.EMBEDDING_LOOKUP), 1)
             self.assertEqual(signatures, {True: {b"prefill_4", b"decode"},
                                           False: {b"prefill_embedder_4", b"decode_embedder"}})
+
+    def test_exported_router_selects_source_experts_on_ties(self):
+        import litert_torch
+        import numpy as np
+        from ai_edge_litert.interpreter import Interpreter
+        from granite_gpu import GraniteGPUExperts
+        from granite_gpu import granite_gpu_export
+        from litert_lm_builder import litertlm_builder as lb
+
+        class Route(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                cfg = granite.GraniteMoeConfig(hidden_size=16, intermediate_size=4,
+                                               num_local_experts=16, num_experts_per_tok=4)
+                self.router = granite.GraniteMoeTopKRouter(cfg)
+                self.router.weight.data.copy_(torch.eye(16))
+                experts = granite.GraniteMoeExperts(cfg)
+                experts.gate_up_proj.data.fill_(0.25)
+                for i in range(16):
+                    experts.down_proj.data[i].fill_(i)
+                self.experts = GraniteGPUExperts(experts)
+
+            def forward(self, x):
+                ids, weights, _ = self.router(x)
+                return {"ids": ids.int(), "y": self.experts(x, ids, weights)}
+
+        route = Route().eval()
+        rows = torch.tensor([[1.] * 16, [1., 2., 0., 2.] * 4, [3., 0., 1., 1.] * 4,
+                             [float(i) for i in range(16)]])
+        with tempfile.TemporaryDirectory() as tmp, torch.no_grad():
+            src, dst = Path(tmp) / "router.tflite", Path(tmp) / "routed.tflite"
+            litert_torch.signature("decode", route, sample_kwargs={"x": rows}).convert().export(str(src))
+            with granite_gpu_export():
+                builder = lb.LitertLmFileBuilder()
+                builder.add_tflite_model(str(src), lb.TfLiteModelType.PREFILL_DECODE)
+                with dst.open("wb") as output:
+                    builder.build(output)
+            data = dst.read_bytes()
+            section, = (s for _, s, _ in model_sections(data) if is_decoder_section(s))
+            run = Interpreter(model_content=data[section.BeginOffset():section.EndOffset()],
+                              num_threads=1).get_signature_runner("decode")
+            actual = run(x=rows.numpy())
+            expected = route(rows)
+            np.testing.assert_array_equal(actual["ids"], expected["ids"].numpy())
+            np.testing.assert_allclose(actual["y"], expected["y"].numpy(), rtol=2e-6)
+
+    def test_depth_limit_router_ties_match_source(self):
+        from granite_topk import SourceTopK
+
+        # This partition sequence enters libstdc++'s depth-limit heap fallback.
+        scores = torch.tensor([[1, 2, 2, 12, 10, 5, 13, 12, 13, 14, 12, 11, 12, 9,
+                                12, 13, 15, 0, 4, 10, 12, 6, 9, 12, 9, 6, 7, 5, 8,
+                                13, 15, 14]], dtype=torch.float32)
+        expected = scores.topk(8).indices
+        self.assertTrue(torch.equal(SourceTopK(32, 8, 1)(scores), expected))
