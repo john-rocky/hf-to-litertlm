@@ -4,6 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import numpy as np
 import torch
 from transformers.models.ernie4_5 import modeling_ernie4_5 as ernie
 
@@ -60,7 +61,7 @@ class ErnieGpuRoPE(unittest.TestCase):
             with torch.random.fork_rng(devices=[]):
                 torch.manual_seed(7)
                 checkpoint = ernie.Ernie4_5ForCausalLM(config)
-                table = checkpoint.get_input_embeddings().weight.detach().numpy().tobytes()
+                table = checkpoint.get_input_embeddings().weight.detach().numpy()
                 checkpoint.generation_config.suppress_tokens = [7, 9]
                 checkpoint.save_pretrained(source)
             vocab = {"<pad>": 0, "<s>": 1, "</s>": 2, "<unk>": 3}
@@ -83,6 +84,7 @@ class ErnieGpuRoPE(unittest.TestCase):
             self.assertFalse(packed_llm_metadata(bundle).HasField("suppress_tokens"))
             data = bundle.read_bytes()
             signatures = {True: set(), False: set()}
+            table_scales = []
             for _, section, model in model_sections(data):
                 decoder = is_decoder_section(section)
                 for i in range(model.SignatureDefsLength()):
@@ -119,13 +121,26 @@ class ErnieGpuRoPE(unittest.TestCase):
                         node = graph.Operators(ops.index(fb.BuiltinOperator.EMBEDDING_LOOKUP))
                     # Both the output head and each embedder use the saved tied matrix.
                     weight = graph.Tensors(node.Inputs(1))
-                    self.assertEqual(weight.Type(), fb.TensorType.FLOAT32)
+                    self.assertEqual(weight.Type(), fb.TensorType.INT8)
+                    quant = weight.Quantization()
+                    self.assertEqual(quant.QuantizedDimension(), 0)
+                    scales = quant.ScaleAsNumpy()
+                    self.assertEqual(scales.shape, (len(table),))
+                    self.assertTrue((scales > 0).all())
+                    self.assertTrue((scales <= np.maximum(np.abs(table).max(axis=1), 1e-9) / 127).all())
+                    table_scales.append(scales)
+                    np.testing.assert_array_equal(quant.ZeroPointAsNumpy(), np.zeros(len(table)))
                     buffer = model.Buffers(weight.Buffer())
                     if buffer.Size():
                         start = section.BeginOffset() + buffer.Offset()
                         actual = data[start:start + buffer.Size()]
                     else:
                         actual = buffer.DataAsNumpy().tobytes()
-                    self.assertEqual(actual, table)
+                    rows = np.frombuffer(actual, dtype=np.int8).reshape(table.shape)
+                    expected = np.rint(table / scales[:, None]).clip(-127, 127)
+                    np.testing.assert_array_equal(rows, expected)
+                    np.testing.assert_array_less(np.abs(rows * scales[:, None] - table).max(axis=1), scales)
+            for scales in table_scales[1:]:
+                np.testing.assert_array_equal(scales, table_scales[0])
             self.assertEqual(signatures[True], {b"prefill_4", b"decode"})
             self.assertEqual(signatures[False], {b"prefill_embedder_4", b"decode_embedder"})
