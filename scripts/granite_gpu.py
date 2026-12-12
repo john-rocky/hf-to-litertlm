@@ -1,5 +1,6 @@
 """Dense expert projections for the stock Granite MoE GPU export."""
 from contextlib import contextmanager
+from functools import wraps
 from unittest.mock import patch
 
 import torch
@@ -33,8 +34,11 @@ class GraniteGPUExperts(nn.Module):
 
 @contextmanager
 def granite_gpu_export():
+    from litert_lm_builder import litertlm_builder as lm
     from litert_torch.backend.composite import StableHLOCompositeBuilder
     from litert_torch.generative.export_hf.core import export_lib
+    from litert_torch.generative.export_hf.core.external_emb.exportable_module import (
+        LiteRTExportableModuleForDecoderOnlyLMGenerateExternalEmbedder as Decoder)
     from transformers.models.granitemoe.modeling_granitemoe import GraniteMoeMoE
 
     load = export_lib.load_model
@@ -57,6 +61,28 @@ def granite_gpu_export():
             return (*marked[:2], marked[2].float(), *marked[3:])
         return marked
 
-    with (patch.object(export_lib, "load_model", load_fused),
+    decode = Decoder.forward
+
+    @wraps(decode)
+    def padded_decode(*args, **kwargs):
+        output = decode(*args, **kwargs)
+        # The phone sampler reads logits in groups of four channels.
+        logits = output["logits"]
+        padding = -logits.shape[-1] % 4
+        if padding:
+            tail = logits.new_full((*logits.shape[:-1], padding), -1e4)
+            output["logits"] = torch.cat((logits, tail), dim=-1)
+        return output
+
+    add_model = lm.LitertLmFileBuilder.add_tflite_model
+
+    def add_granite_model(builder, tflite_model_path, model_type, **kwargs):
+        if model_type == lm.TfLiteModelType.PREFILL_DECODE:
+            kwargs["prefer_activation_type"] = "fp32"
+        return add_model(builder, tflite_model_path, model_type, **kwargs)
+
+    with (patch.object(Decoder, "forward", padded_decode),
+          patch.object(lm.LitertLmFileBuilder, "add_tflite_model", add_granite_model),
+          patch.object(export_lib, "load_model", load_fused),
           patch.object(StableHLOCompositeBuilder, "mark_inputs", mark_gpu_inputs)):
         yield
