@@ -428,6 +428,14 @@ def extract_qwen3vl_text(report, model_id, cfg, out_dir, revision=None):
 HYBRID_EXEC_RETROFIT = {"lfm2"}
 
 
+def stock_gpu_options(model_type):
+    if model_type == "ernie4_5":
+        # Keep token lookup in the stock embedder and give FCs direct weights.
+        return dict(apply_gpu_composites=True, externalize_embedder=True,
+                    quantization_recipe="none")
+    return dict(apply_gpu_composites=True)
+
+
 def check_gpu_family(report, cfg):
     family = cfg.get("model_type")
     report["decisions"]["model_type"] = family
@@ -2235,7 +2243,8 @@ def convert_model(sources):
                          "blockwise-32 OCTAV recipe with an int8 embedding; gpu = dynamic int8 for Quark, KLM-1.6 and Olala, "
                          "float16 experts and dynamic int8 dense layers for Aurora, "
                          "dynamic int8 with float32 arithmetic and rank-four Wall Attention for Coatl, "
-                         "or FLOAT16 weights with GPU cache and attention composites for stock decoders")
+                         "direct FLOAT32 weights and a separate embedder for ERNIE, "
+                         "or FLOAT16 weights with GPU cache and attention composites for other stock decoders")
     ap.add_argument("--int4", action="store_true", help="alias of --recipe int4")
     ap.add_argument("--out", help="output dir (default: out/<name>)")
     ap.add_argument("--min-correct", type=int, default=6, help="chat question bar (of 8)")
@@ -2481,10 +2490,6 @@ def convert_model(sources):
     params = getattr(getattr(base_info or info, "safetensors", None), "total", None)
     externalize = bool(params and params >= 3e9)
     report["decisions"]["params"] = params
-    # a remote-code family's writer builds its own graph (its signatures are recorded after the build)
-    report["decisions"]["externalize_embedder"] = "not_on_recipe_path" if remote else externalize
-    if params is None:
-        print("NOTE: param count unavailable from the Hub; not externalizing the embedder")
 
     export_kwargs = dict(EXPORT_DEFAULTS)
     if externalize:
@@ -2510,10 +2515,17 @@ def convert_model(sources):
             report["decisions"]["prefill_ladder"] = "reduced_7sig_3b"
 
     if gpu and not remote:
-        export_kwargs["apply_gpu_composites"] = True
+        export_kwargs.update(stock_gpu_options(report["decisions"]["model_type"]))
         if 1024 not in export_kwargs["prefill_lengths"]:
             export_kwargs["prefill_lengths"] = [1024, *export_kwargs["prefill_lengths"]]
         report["decisions"]["apply_gpu_composites"] = True
+
+    report["decisions"]["externalize_embedder"] = (
+        "not_on_recipe_path" if remote else export_kwargs.get("externalize_embedder", False))
+    if export_kwargs["quantization_recipe"] == "none":
+        report["decisions"]["quantization"] = "float32"
+    if params is None and not export_kwargs.get("externalize_embedder"):
+        print("NOTE: param count unavailable from the Hub; not externalizing the embedder")
 
     recipe = HYBRID_RECIPE.get(report["decisions"].get("model_type"))
     if recipe and PACKAGE:
@@ -2742,7 +2754,7 @@ def convert_model(sources):
                 print(f"WARNING: the bundle header carries {pinned}, not the pinned "
                       f"{system_metadata} — a pack outside this process; the bytes will "
                       "not repeat")
-            rq = RECIPES[args.recipe]
+            rq = export_kwargs["quantization_recipe"]
             lock = {
                 "lock_version": LOCK_VERSION,
                 "task": "text",
@@ -2755,7 +2767,7 @@ def convert_model(sources):
                                           if k == "quantization_recipe" and v.endswith(".json")
                                           else Path(v).name if k == "jinja_chat_template_override"
                                           else v) for k, v in export_kwargs.items()},
-                    "quantization_recipe_sha256": recipe_sha256(rq),
+                    "quantization_recipe_sha256": None if rq == "none" else recipe_sha256(rq),
                     "post_export": {k: report["decisions"][k] for k in POST_EXPORT_KEYS
                                     if k in report["decisions"]},
                     "compat": report["decisions"].get("compat", []),
