@@ -12,7 +12,7 @@ from transformers import PhiConfig, PhiForCausalLM, PreTrainedTokenizerFast
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
-from convert import packed_llm_metadata
+from convert import packed_llm_metadata, stock_gpu_options
 from gpu_recipe import export_checked
 
 
@@ -37,8 +37,7 @@ class PhiGpuSuppression(unittest.TestCase):
             source = Path(tmp) / "phi"
             model.save_pretrained(source)
             tokenizer.save_pretrained(source)
-            kwargs = dict(cache_length=64, prefill_lengths=[4], apply_gpu_composites=True,
-                          quantization_recipe=str(ROOT / "recipes" / "fp16_gpu.json"))
+            kwargs = dict(cache_length=64, prefill_lengths=[4], **stock_gpu_options("phi"))
             export_checked(export, source, Path(tmp), kwargs, {"decisions": {}},
                            lambda report, reason, message, hint: self.fail(message), config=config.to_dict())
             bundle = Path(tmp) / "model.litertlm"
