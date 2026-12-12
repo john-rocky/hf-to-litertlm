@@ -1,0 +1,46 @@
+"""Execute the Granite pack hook using the launcher's actual payload."""
+import io
+from pathlib import Path
+import runpy
+import subprocess
+import sys
+import tempfile
+import textwrap
+import unittest
+import zipfile
+
+
+
+class GranitePayload(unittest.TestCase):
+    def test_pack_decoder_outside_checkout(self):
+        builder = Path(__file__).resolve().parents[1] / "pypi/build.py"
+        payload, _ = runpy.run_path(str(builder))["payload_zip"]()
+        with tempfile.TemporaryDirectory() as tmp:
+            with zipfile.ZipFile(io.BytesIO(payload)) as archive:
+                archive.extractall(tmp)
+            program = textwrap.dedent("""
+                from pathlib import Path
+                import sys
+                sys.path.insert(0, str(Path('scripts').resolve()))
+                from granite_gpu import granite_gpu_export
+                from litert_lm_builder import LitertLmFileBuilder, TfLiteModelType
+
+                import torch
+                import litert_torch
+                from litert_torch.backend.experimental.torch_tfl._ops import tfl_topk_v2
+
+                class Router(torch.nn.Module):
+                    def __init__(self):
+                        super().__init__()
+                        self.projection = torch.nn.Linear(16, 16, bias=False)
+
+                    def forward(self, x):
+                        return tfl_topk_v2(self.projection(x), 4)
+
+                sample = {"x": torch.ones(1, 16)}
+                litert_torch.signature("decode", Router().eval(), sample_kwargs=sample).convert().export("decoder.tflite")
+                with granite_gpu_export():
+                    LitertLmFileBuilder().add_tflite_model('decoder.tflite', TfLiteModelType.PREFILL_DECODE)
+                assert Path('decoder.routed.tflite').stat().st_size > 0
+            """)
+            subprocess.run([sys.executable, "-I", "-c", program], cwd=tmp, check=True)
