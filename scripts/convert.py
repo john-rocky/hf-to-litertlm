@@ -7,7 +7,8 @@
 
 -> out/<name>/<name>_<recipe>.litertlm, <name>.lock.json, convert_report.json.
 
---task vlm builds a Qwen3.5 fast_vlm image bundle and runs the CPU text and image checks.
+Qwen3.5 with vision_config builds a fast_vlm image bundle and runs CPU text and image checks.
+--task vlm requires that route. --task text selects the decoder alone for Qwen3.5.
 --task asr (or a standalone speech recognition model_type in config.json) takes scripts/asr_route.py
 instead: a transformers ParakeetForTDT checkpoint -> one .litertlm with Speech2TextMetadata, the form of
 litert-torch PR #1426, gated through MediaPipe's AudioTranscriber (docs/asr-route.md).
@@ -2247,12 +2248,12 @@ def convert_model(sources):
                     help="build and lock only, no exit gate and no check "
                          "(scripts/verify_lock.py rebuilds this way)")
     ap.add_argument("--task", choices=("text", "asr", "vlm", "tts"),
-                    help="vlm = a Qwen3.5 fast_vlm image bundle; text = an LLM or VLM bundle (the default);"
+                    help="vlm = a Qwen3.5 fast_vlm image bundle; text = use the text route for Qwen3.5;"
                          "asr = a standalone speech "
                          "recognition model -> a Speech2TextMetadata bundle (scripts/asr_route.py, "
                          "docs/asr-route.md); tts = a Qwen3-TTS checkpoint or a LoRA release on one -> "
                          ".tflite graphs and host tables (scripts/tts_route.py, docs/tts-route.md). "
-                         "Without it, a standalone speech recognition model_type takes the asr route "
+                         "Without it, qwen3_5 with vision_config takes the vlm route, a standalone speech recognition model_type takes the asr route "
                          "and model_type qwen3_tts / spero-tts the tts route")
     ap.add_argument("--voice",
                     help="tts route: the voice to convert, for a release with one adapter per voice "
@@ -2369,15 +2370,17 @@ def convert_model(sources):
                GATED_ACTION)
 
     cfg_peek = {}
-    if args.task is None:
+    cfg_text = None
+    if args.task in (None, "vlm"):
+        cfg_text = hub_text(args.model, "config.json", sha)
         try:
-            cfg_peek = json.loads(hub_text(args.model, "config.json", sha) or "{}")
-        except json.JSONDecodeError:
-            cfg_peek = {}
-    if vlm_route.wants_vlm(args):
-        sys.exit(vlm_route.run(sys.modules[__name__], args, report, info, api, out_dir))
-    if args.task is None and vlm_route.supports(cfg_peek):
-        report["decisions"]["image_route"] = "Use --task vlm to include the Qwen3.5 vision tower"
+            cfg_peek = json.loads(cfg_text or "{}")
+        except json.JSONDecodeError as e:
+            fail(f"invalid config.json: {e}", stage="fetch", code=2)
+    if vlm_route.wants_vlm(args, cfg_peek):
+        if args.gate_script or args.source_check:
+            ap.error("the Qwen3.5 image route uses its own image and text checks")
+        sys.exit(vlm_route.run(sys.modules[__name__], args, report, info, api, out_dir, cfg_peek))
     if tts_route.wants_tts(args, cfg_peek, {s.rfilename for s in (info.siblings or [])}):
         sys.exit(tts_route.run(sys.modules[__name__], args, report, info, api, out_dir))
     if asr_route.wants_asr(args, cfg_peek, {s.rfilename for s in (info.siblings or [])}, info):
@@ -2402,7 +2405,10 @@ def convert_model(sources):
                "point at a repo with full PyTorch weights")
 
     if not is_adapter:  # adapter path already vetted the BASE's config
-        cfg_text = hub_text(args.model, "config.json", sha)
+        # Use the config that selected the task. A failed lookup must not silently
+        # select text, then export a vision checkpoint on a successful second lookup.
+        if args.task is not None:
+            cfg_text = hub_text(args.model, "config.json", sha)
         if not cfg_text:
             fail("could not fetch config.json", stage="fetch", code=2)
         cfg = json.loads(cfg_text)

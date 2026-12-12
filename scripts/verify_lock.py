@@ -73,8 +73,8 @@ def main():
     tmp = Path(tempfile.mkdtemp(prefix=f"{name}.verify-", dir=out_root))
     cmd = [sys.executable, str(convert.REPO_ROOT / "scripts" / "convert.py"), repo,
            "--revision", rev, "--recipe", rid, "--out", str(tmp), "--no-gate"]
-    if lock.get("task"):
-        cmd += ["--task", lock["task"]]
+    # Stock text locks predate automatic image routing. Replay their original task.
+    cmd += ["--task", lock.get("task", "text")]
     print("rebuild: " + " ".join(cmd[1:]))
     t0 = time.time()
     proc = subprocess.run(cmd)

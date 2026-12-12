@@ -1,4 +1,4 @@
-"""Explicit Qwen3.5 fast_vlm image route for scripts/convert.py."""
+"""Qwen3.5 fast_vlm image route for scripts/convert.py."""
 import json
 import os
 import re
@@ -20,8 +20,8 @@ PREFILL = "1024,256,64,16,4,1"
 FLOAT_FC = "Linear_in_proj_(a|b);"
 
 
-def wants_vlm(args):
-    return args.task == "vlm"
+def wants_vlm(args, cfg):
+    return args.task == "vlm" or (args.task is None and supports(cfg))
 
 
 def supports(cfg):
@@ -189,11 +189,10 @@ def packed_renders(bundle, image):
     return {**rendered, "live_two_turn": live}
 
 
-def run(cv, args, report, info, api, out_dir):
+def run(cv, args, report, info, api, out_dir, cfg):
     out_dir = out_dir.resolve()
     sha = report["revision"]
     report["stage"] = "gate"
-    cfg = json.loads(cv.hub_text(args.model, "config.json", sha) or "{}")
     decisions = report["decisions"]
     decisions.update(task="vlm", model_type=cfg.get("model_type"), lock=False)
     if not supports(cfg):
