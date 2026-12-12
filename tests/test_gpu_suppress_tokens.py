@@ -101,6 +101,8 @@ class GpuSuppressTokens(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             graph = Path(tmp) / "granite.tflite"
             artifacts = SimpleNamespace(prefill_decode_model_path=graph)
+            vocab = {str(i): i for i in range(9) if i != 4}
+            source = SimpleNamespace(tokenizer=SimpleNamespace(get_vocab=lambda: vocab))
             for ids in ([], list(range(8)), list(range(9)), [9]):
                 with self.subTest(ids=ids):
                     write_logits_graph(graph)
@@ -110,7 +112,7 @@ class GpuSuppressTokens(unittest.TestCase):
                         pass
 
                     def export(**kwargs):
-                        litert_lm_builder.build_llm_metadata(None, None, None, artifacts)
+                        litert_lm_builder.build_llm_metadata(source, None, None, artifacts)
                         raise Exported
 
                     with patch.object(litert_lm_builder, "build_llm_metadata", return_value=metadata):
@@ -123,10 +125,12 @@ class GpuSuppressTokens(unittest.TestCase):
                             export_checked(export, tmp, tmp, {}, {}, self.fail, config=cfg)
                     self.assertFalse(metadata.HasField("suppress_tokens"))
                     scores = np.full((1, 1, 12), -65504, dtype=np.float32)
+                    scores[..., 4] = 65000  # Missing token inside the source head.
                     scores[..., 9:] = -10000
                     got = Interpreter(model_path=str(graph)).get_signature_runner("decode")(scores=scores)["logits"]
+                    self.assertEqual(got[..., 4].item(), -65504.)
                     self.assertEqual(int(got.argmax()), len(ids))
-                    self.assertTrue((got[..., 9:] < got[..., len(ids):9].min()).all())
+                    self.assertTrue((got[..., 9:] < got[..., len(ids)]).all())
 
     def test_refuse_missing_decode_logits(self):
         from suppress_logits import suppress_logits
