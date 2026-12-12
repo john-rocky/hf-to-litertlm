@@ -5,6 +5,8 @@ import unittest
 from pathlib import Path
 
 import flatbuffers
+import numpy as np
+from ai_edge_litert.interpreter import Interpreter
 from ai_edge_litert import schema_py_generated as fb
 from litert_lm_builder import litertlm_builder as lm
 
@@ -12,29 +14,46 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from gpu_recipe import check_graph_limits, export_checked
 
 
-def model(op, shape, signature):
+def model(op, shape, signature, composite=None, expose_body=False):
     graph = fb.SubGraphT()
     graph.name = "body"
     tensor = fb.TensorT()
     tensor.shape, tensor.shapeSignature = shape, signature
-    graph.tensors = [tensor]
-    graph.operators = [fb.OperatorT()]
+    graph.tensors = [tensor, fb.TensorT(shape=shape)]
+    graph.inputs, graph.outputs = [0], [1]
+    graph.operators = [fb.OperatorT(inputs=[0, 0], outputs=[1])]
     code, unused = fb.OperatorCodeT(), fb.OperatorCodeT()
     code.deprecatedBuiltinCode = min(op, 127)
     code.builtinCode = op if op > 127 else 0  # also exercise the legacy opcode field
     unused.builtinCode = fb.BuiltinOperator.BROADCAST_TO
-    graph_model = fb.ModelT()
-    graph_model.subgraphs = [fb.SubGraphT(), graph]
+    unused.version = 2
+    graph_model = fb.ModelT(version=3, buffers=[fb.BufferT()])
+    graph_model.subgraphs = [fb.SubGraphT(tensors=[], inputs=[], outputs=[], operators=[]), graph]
     graph_model.operatorCodes = [code, unused]
+    if composite:
+        code_index = len(graph_model.operatorCodes)
+        graph_model.operatorCodes.append(fb.OperatorCodeT(
+            builtinCode=fb.BuiltinOperator.STABLEHLO_COMPOSITE, deprecatedBuiltinCode=127))
+        parent = graph_model.subgraphs[0]
+        parent.tensors = [fb.TensorT(shape=[1, 4]) for _ in range(2)]
+        parent.inputs, parent.outputs = [0], [1]
+        options = fb.StableHLOCompositeOptionsT(name=composite, decompositionSubgraphIndex=1)
+        parent.operators = [fb.OperatorT(
+            opcodeIndex=code_index, inputs=[0], outputs=[1],
+            builtinOptions2Type=fb.BuiltinOptions2.StableHLOCompositeOptions, builtinOptions2=options)]
+    if expose_body:
+        graph_model.signatureDefs = [fb.SignatureDefT(
+            signatureKey="decode", subgraphIndex=1, inputs=[fb.TensorMapT(name="x", tensorIndex=0)],
+            outputs=[fb.TensorMapT(name="y", tensorIndex=1)])]
     buf = flatbuffers.Builder(512)
     buf.Finish(graph_model.Pack(buf), file_identifier=b"TFL3")
     return buf.Output()
 
 
-def bundle(directory, op, shape, signature):
+def bundle(directory, op, shape, signature, **kwargs):
     builder = lm.LitertLmFileBuilder()
     for kind, data in ((lm.TfLiteModelType.PREFILL_DECODE, model(fb.BuiltinOperator.ADD, [1], [])),
-                       (lm.TfLiteModelType.EMBEDDER, model(op, shape, signature))):
+                       (lm.TfLiteModelType.EMBEDDER, model(op, shape, signature, **kwargs))):
         path = directory / f"{kind.value}.tflite"
         path.write_bytes(data)
         builder.add_tflite_model(str(path), kind)
@@ -49,8 +68,7 @@ class GpuRecipeLimits(unittest.TestCase):
         for op, shape, signature, problem in (
             ("BROADCAST_TO", [1], [], "op 0 BROADCAST_TO"),
             ("GATHER_ND", [1], [], "op 0 GATHER_ND"),
-            ("ADD", [1] * 5, [], "tensor 0 has rank 5"),
-            ("ADD", [1], [-1] * 6, "tensor 0 has rank 6"),
+            ("ADD", [1] * 5, [1], "tensor 0 has rank 5"),
         ):
             with self.subTest(problem=problem), tempfile.TemporaryDirectory() as tmp:
                 out = Path(tmp)
@@ -74,3 +92,26 @@ class GpuRecipeLimits(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = bundle(Path(tmp), fb.BuiltinOperator.ADD, [1] * 4, [-1] * 4)
             check_graph_limits(path)
+
+    def test_longer_signature_does_not_change_rank(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            check_graph_limits(bundle(Path(tmp), fb.BuiltinOperator.ADD, [1], [-1] * 6, expose_body=True))
+            embedder = Path(tmp) / f"{lm.TfLiteModelType.EMBEDDER.value}.tflite"
+            interpreter = Interpreter(model_path=str(embedder), num_threads=1)
+            run = interpreter.get_signature_runner("decode")
+            details = run.get_input_details()["x"]
+            self.assertEqual(details["shape"].tolist(), [1])
+            self.assertEqual(details["shape_signature"].tolist(), [-1] * 6)
+            np.testing.assert_array_equal(run(x=np.array([3.0], dtype=np.float32))["y"], [6.0])
+
+    def test_composite_decomposition(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            def build(name, expose_body=False):
+                return bundle(Path(tmp), fb.BuiltinOperator.GATHER_ND, [1] * 5, [],
+                              composite=name, expose_body=expose_body)
+
+            check_graph_limits(build("odml.rms_norm"))
+            for name, exposed in (("unknown", False), ("odml.rms_norm", True)):
+                with self.subTest(name=name, exposed=exposed), self.assertRaisesRegex(
+                        ValueError, r"subgraph 1 .*GATHER_ND"):
+                    check_graph_limits(build(name, exposed))
