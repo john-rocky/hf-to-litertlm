@@ -1,0 +1,98 @@
+"""Granite GPU export on a local checkpoint with the real router and exporter."""
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+import torch
+from ai_edge_litert import schema_py_generated as fb
+from tokenizers import Tokenizer, models
+from transformers import PreTrainedTokenizerFast
+from transformers.models.granitemoe import modeling_granitemoe as granite
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from convert import stock_gpu_options
+from gpu_recipe import export_checked, is_decoder_section, model_sections
+
+
+def tiny_granite():
+    config = granite.GraniteMoeConfig(
+        tie_word_embeddings=True, vocab_size=67, hidden_size=64, intermediate_size=32,
+        num_attention_heads=4, num_key_value_heads=2, num_hidden_layers=2,
+        num_local_experts=16, num_experts_per_tok=4, max_position_embeddings=32,
+        bos_token_id=1, eos_token_id=2, pad_token_id=0)
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(5)
+        return granite.GraniteMoeForCausalLM(config).eval()
+
+
+class GraniteGPU(unittest.TestCase):
+    def test_expert_outputs_match_selected_experts(self):
+        from granite_gpu import GraniteGPUExperts
+
+        layer = tiny_granite().model.layers[0].block_sparse_moe
+        experts = layer.experts
+        fused = GraniteGPUExperts(experts)
+        gen = torch.Generator().manual_seed(2)
+        with torch.no_grad():
+            for tied in (False, True):
+                if tied:
+                    layer.router.weight.zero_()
+                for length in (1, 7):
+                    x = torch.randn(length, layer.input_size, generator=gen)
+                    ids, weights, _ = layer.router(x)
+                    expected = torch.zeros_like(x)
+                    for token in range(length):
+                        for expert, weight in zip(ids[token], weights[token]):
+                            gate, up = (experts.gate_up_proj[expert] @ x[token]).chunk(2)
+                            expected[token] += weight * (experts.down_proj[expert] @ (experts.act_fn(gate) * up))
+                    torch.testing.assert_close(fused(x, ids, weights), expected, atol=1e-7, rtol=1e-5)
+
+    def test_exported_signatures_and_expert_form(self):
+        from litert_torch.generative.export_hf.export import export
+
+        checkpoint = tiny_granite()
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "source"
+            checkpoint.save_pretrained(source)
+            vocab = {"<pad>": 0, "<s>": 1, "</s>": 2, "<unk>": 3}
+            tokenizer = PreTrainedTokenizerFast(
+                tokenizer_object=Tokenizer(models.WordLevel(vocab, unk_token="<unk>")),
+                pad_token="<pad>", bos_token="<s>", eos_token="</s>", unk_token="<unk>")
+            tokenizer.save_pretrained(source)
+            options = stock_gpu_options("granitemoe")
+            report = {"decisions": {}}
+            export_checked(export, source, Path(tmp), dict(cache_length=16, prefill_lengths=[4], **options),
+                           report, lambda r, why, detail, action: self.fail(detail),
+                           config=checkpoint.config.to_dict())
+            signatures = {}
+            for _, section, model in model_sections((Path(tmp) / "model.litertlm").read_bytes()):
+                decoder = is_decoder_section(section)
+                signatures[decoder] = set()
+                for i in range(model.SubgraphsLength()):
+                    graph = model.Subgraphs(i)
+                    for j in range(graph.OperatorsLength()):
+                        node = graph.Operators(j)
+                        code = model.OperatorCodes(node.OpcodeIndex())
+                        kind = max(code.BuiltinCode(), code.DeprecatedBuiltinCode())
+                        if decoder:
+                            self.assertNotIn(kind, (fb.BuiltinOperator.EMBEDDING_LOOKUP, fb.BuiltinOperator.DEQUANTIZE,
+                                                    fb.BuiltinOperator.EQUAL))
+                            if kind == fb.BuiltinOperator.CAST:
+                                for tid in (node.Inputs(0), node.Outputs(0)):
+                                    self.assertNotEqual(graph.Tensors(tid).Type(), fb.TensorType.INT64)
+                for i in range(model.SignatureDefsLength()):
+                    sig = model.SignatureDefs(i)
+                    signatures[decoder].add(sig.SignatureKey())
+                    graph = model.Subgraphs(sig.SubgraphIndex())
+                    kinds = [model.OperatorCodes(graph.Operators(j).OpcodeIndex()).BuiltinCode()
+                             for j in range(graph.OperatorsLength())]
+                    if decoder:
+                        self.assertIn(b"embeddings", [sig.Inputs(j).Name() for j in range(sig.InputsLength())])
+                        self.assertIn(fb.BuiltinOperator.TOPK_V2, kinds)
+                        # Four attention projections, router and two expert FCs per layer, plus the head.
+                        self.assertLessEqual(kinds.count(fb.BuiltinOperator.FULLY_CONNECTED), 7 * 2 + 1)
+                    else:
+                        self.assertEqual(kinds.count(fb.BuiltinOperator.EMBEDDING_LOOKUP), 1)
+            self.assertEqual(signatures, {True: {b"prefill_4", b"decode"},
+                                          False: {b"prefill_embedder_4", b"decode_embedder"}})
