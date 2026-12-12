@@ -290,8 +290,11 @@ def check_graph_limits(path, *, model_type=None):
                     node = graph.Operators(j)
                     code = model.OperatorCodes(node.OpcodeIndex())
                     op = max(code.DeprecatedBuiltinCode(), code.BuiltinCode())
-                    if model_type == "phi" and op in (tfl.BuiltinOperator.FULLY_CONNECTED,
-                                                       tfl.BuiltinOperator.EMBEDDING_LOOKUP):
+                    if separate_embedder and op in separate_embedder_forbidden:
+                        name = separate_embedder_forbidden[op]
+                        raise ValueError(f"{where}: op {j} {name} violates the {model_type} GPU decoder recipe")
+                    if model_type in {"phi", "ernie4_5"} and op in (
+                            tfl.BuiltinOperator.FULLY_CONNECTED, tfl.BuiltinOperator.EMBEDDING_LOOKUP):
                         weight = graph.Tensors(node.Inputs(1))
                         q = weight.Quantization()
                         if not (has_constant_data(model, weight) and weight.Type() == tfl.TensorType.INT8
@@ -300,9 +303,6 @@ def check_graph_limits(path, *, model_type=None):
                                 and (q.ScaleAsNumpy() > 0).all()
                                 and not q.ZeroPointAsNumpy().any()):
                             raise ValueError(f"{where}: op {j} needs a direct symmetric rowwise INT8 weight")
-                    if separate_embedder and op in separate_embedder_forbidden:
-                        name = separate_embedder_forbidden[op]
-                        raise ValueError(f"{where}: op {j} {name} violates the {model_type} GPU decoder recipe")
                     if decoder and op == tfl.BuiltinOperator.CAST:
                         if any(graph.Tensors(k).Type() == tfl.TensorType.INT64
                                for k in (node.Inputs(0), node.Outputs(0))):
