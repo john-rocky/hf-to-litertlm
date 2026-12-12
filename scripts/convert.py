@@ -2511,9 +2511,9 @@ def convert_model(sources):
         export_kwargs["externalize_embedder"] = True
     export_kwargs["quantization_recipe"] = RECIPES[args.recipe]
     # The family writer reports its weight format after export. On --check,
-    # identify that recipe instead of reporting the stock FLOAT16 format.
+    # identify the writer for custom GPU and int4 recipes.
     report["decisions"]["quantization"] = (
-        f"{remote.script} --recipe gpu" if gpu and remote else QUANT_NAMES[args.recipe])
+        f"{remote.script} --recipe {args.recipe}" if remote and (gpu or args.int4) else QUANT_NAMES[args.recipe])
 
     # ≥3B models get the reduced prefill ladder the shipped Qwen3.5-4B and
     # granite-4.1-3b use (6 prefill lengths + decode = 7 signatures instead of

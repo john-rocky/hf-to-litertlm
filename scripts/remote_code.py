@@ -45,6 +45,7 @@ class Recipe:
                                                    # exit gate asks chat questions, not raw-text continuations
 
 
+OLALA_MINI = "OVHaiLLM/Olala-v1.0-mini-7A1B@8528ab5107fb64fd5f8e74d57cfa9d8dfa81d1d7"
 OLALA_BASE = "OVHaiLLM/Olala-v1.0-mini-7A1B-base@7b631f39cd160dfe396c68a8564fef178e215c86"
 OLALA_BASE_TEMPLATE = "87a2728cb8dc9fe424d624542f6060ec05a1d285ebbec578bb078900e33396b5"
 
@@ -152,8 +153,7 @@ RECIPES = {
         recipes=("int8", "gpu"),
         code_blobs={"configuration_olala.py": "72d459b83032b576ce92af0f861b758aaf3fea13",
                     "modeling_olala.py": "32ec457d67dcb35a5445117d766edd6e7d07a0cc"},
-        measured="OVHaiLLM/Olala-v1.0-mini-7A1B@8528ab5107fb64fd5f8e74d57cfa9d8dfa81d1d7: "
-                 "olala_work/olala_parity.py",
+        measured=f"{OLALA_MINI}: olala_work/olala_parity.py",
         leaves_out="positions beyond the exported cache, packed-document resets and native parsing of XML tool calls",
         template_sha256="99a24952c060e95950aca0776f83e9d41638cc6d03f32a6a5ad3e00f692b8ef7",
         pipeline_tag="text-generation",
@@ -374,6 +374,8 @@ def klm_recipe(source):
 
 def olala_recipe(source):
     rc = RECIPES["olala"]
+    if source == OLALA_MINI:
+        return replace(rc, recipes=(*rc.recipes, "int4"))
     if source == OLALA_BASE:
         return replace(rc, template_sha256=OLALA_BASE_TEMPLATE,
                        measured=f"{source}: olala_work/olala_parity.py",

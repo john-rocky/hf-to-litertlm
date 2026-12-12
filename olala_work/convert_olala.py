@@ -1,4 +1,4 @@
-"""Convert a vetted local Olala snapshot into a LiteRT-LM int8 or GPU bundle."""
+"""Convert a vetted local Olala snapshot into a LiteRT-LM quantized bundle."""
 import argparse
 import hashlib
 import json
@@ -109,12 +109,14 @@ def main():
     p.add_argument("snapshot", type=Path)
     p.add_argument("out", type=Path)
     p.add_argument("--name", default="Olala-v1.0-mini-7A1B")
-    p.add_argument("--recipe", choices=["int8", "gpu"], default="int8")
+    p.add_argument("--recipe", choices=["int8", "gpu", "int4"], default="int8")
     p.add_argument("--cache", type=int, default=2048)
     p.add_argument("--prefill", type=int, default=4)
     p.add_argument("--source-id", help="repo@revision for a revision-specific recipe")
     a = p.parse_args()
     rc = olala_recipe(a.source_id)
+    if a.recipe not in rc.recipes:
+        p.error(f"{a.recipe} is unavailable for this source")
     cfg = json.loads((a.snapshot / "config.json").read_text())
     for key, want in rc.requires.items():
         if cfg.get(key) != want:
@@ -144,8 +146,12 @@ def main():
         # and creating a second weight buffer for quantization.
         with ProcessPoolExecutor(max_workers=1, mp_context=multiprocessing.get_context("spawn")) as worker:
             shapes = worker.submit(export_graph, a.snapshot, a.prefill, a.cache, tmp / "model.tflite",
-                                   a.recipe == "gpu").result()
-        qt = quantizer.Quantizer(tmp / "model.tflite", recipe.dynamic_wi8_afp32())
+                                   a.recipe in ("gpu", "int4")).result()
+        rules = recipe.dynamic_wi8_afp32()
+        if a.recipe == "int4":
+            rules += recipe.dynamic_wi4c_afp32(
+                regex=r"olala_model\.ExpertBank_", operation_name=recipe.TFLOperationName.EMBEDDING_LOOKUP)
+        qt = quantizer.Quantizer(tmp / "model.tflite", rules)
         qt.quantize(serialize_to_path=str(tmp / "quantized.tflite"))
         del qt
         (tmp / "model.tflite").unlink()
@@ -154,8 +160,9 @@ def main():
         (tmp / "quantized.tflite").unlink()
         (tmp / bundle.name).replace(bundle)
     build = dict(prefill=[a.prefill], cache=a.cache,
-                 quantization=("dynamic_wi8_afp32, int8 embedding and expert row lookups" if a.recipe == "gpu"
-                               else "int8 per-row experts + dynamic_wi8_afp32"),
+                 quantization={"gpu": "dynamic_wi8_afp32, int8 embedding and expert row lookups",
+                               "int4": "dynamic_wi8_afp32 with channelwise int4 expert row lookups",
+                               "int8": "int8 per-row experts + dynamic_wi8_afp32"}[a.recipe],
                  template=proof, state_buffers=len(shapes))
     (a.out / "build.json").write_text(json.dumps(build, indent=2) + "\n")
     print(f"{bundle.name} {bundle.stat().st_size} bytes", flush=True)

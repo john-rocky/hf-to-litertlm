@@ -67,6 +67,7 @@ class OlalaRecipe(unittest.TestCase):
         entry = remote_code.RECIPES["olala"]
         self.assertTrue((ROOT / entry.script).is_file())
         self.assertEqual(entry.recipes, ("int8", "gpu"))
+        self.assertIn("int4", remote_code.olala_recipe(remote_code.OLALA_MINI).recipes)
         self.assertEqual(entry.code_blobs, {
             "configuration_olala.py": "72d459b83032b576ce92af0f861b758aaf3fea13",
             "modeling_olala.py": "32ec457d67dcb35a5445117d766edd6e7d07a0cc",
