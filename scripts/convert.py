@@ -429,6 +429,9 @@ HYBRID_EXEC_RETROFIT = {"lfm2"}
 
 
 def stock_gpu_options(model_type):
+    if model_type == "granitemoe":
+        return dict(apply_gpu_composites=True, externalize_embedder=True,
+                    quantization_recipe="dynamic_wi8_afp32", use_bool_mask=True)
     if model_type == "ernie4_5":
         # Keep token lookup in the stock embedder and give FCs direct weights.
         return dict(apply_gpu_composites=True, externalize_embedder=True,
@@ -2243,6 +2246,7 @@ def convert_model(sources):
                          "blockwise-32 OCTAV recipe with an int8 embedding; gpu = dynamic int8 for Quark, KLM-1.6 and Olala, "
                          "float16 experts and dynamic int8 dense layers for Aurora, "
                          "dynamic int8 with float32 arithmetic and rank-four Wall Attention for Coatl, "
+                         "dynamic int8 fused Granite MoE experts with a separate embedder, "
                          "direct FLOAT32 weights and a separate embedder for ERNIE, "
                          "or FLOAT16 weights with GPU cache and attention composites for other stock decoders")
     ap.add_argument("--int4", action="store_true", help="alias of --recipe int4")
@@ -2522,6 +2526,8 @@ def convert_model(sources):
 
     report["decisions"]["externalize_embedder"] = (
         "not_on_recipe_path" if remote else export_kwargs.get("externalize_embedder", False))
+    if gpu and export_kwargs["quantization_recipe"] == "dynamic_wi8_afp32":
+        report["decisions"]["quantization"] = "dynamic_wi8_afp32"
     if export_kwargs["quantization_recipe"] == "none":
         report["decisions"]["quantization"] = "float32"
     if params is None and not export_kwargs.get("externalize_embedder"):
@@ -2705,7 +2711,10 @@ def convert_model(sources):
         builder_compat(report)
         StageTracker(report).install()
         install_static_longrope(report, src_cfg, export_kwargs.get("cache_length", EXPORT_DEFAULTS["cache_length"]))
-        install_moe_sequential(report, src_cfg)
+        if gpu and src_cfg.get("model_type") == "granitemoe":
+            report["decisions"]["moe_experts"] = "fused_granite_experts"
+        else:
+            install_moe_sequential(report, src_cfg)
         install_tokenizer_null_guard(report)
         install_tokenizer_json_for_added(report)
         if args.int4:
