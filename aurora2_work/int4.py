@@ -20,7 +20,8 @@ class FusedExperts(nn.Module):
 
     def forward(self, x, weights, ids):
         gate, up = self.gate_up(x).reshape(x.shape[0], self.count, -1).chunk(2, dim=-1)
-        selected = ids == torch.arange(self.count, dtype=ids.dtype, device=x.device)
+        # Integer iota equality lowers to a BOOL ONE_HOT. Expert IDs are exact in float32.
+        selected = ids.float() == torch.arange(self.count, dtype=torch.float32, device=x.device)
         values = (F.silu(gate) * up) * selected.unsqueeze(-1)
         return self.down(values.flatten(1)) * weights
 
