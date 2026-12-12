@@ -1,5 +1,7 @@
 """Exercise both family quantizers on two signatures with scalar and tied multi-row weights."""
 import hashlib
+import json
+import shutil
 import sys
 import tempfile
 import unittest
@@ -56,7 +58,29 @@ class MinimaInt8(unittest.TestCase):
                 convert_klm.main()
 
             spark = directory / "spark.tflite"
-            convert_minspark.quantize(src, spark)
+            # Exercise the min-spark CLI handoff, including authentication and
+            # quantization. Keep the two-signature graph for inspection below.
+            from remote_code import MINSPARK_16, minspark_recipe
+            snap = directory / "snapshot"
+            snap.mkdir()
+            cfg = minspark_recipe(MINSPARK_16).requires
+            (snap / "config.json").write_text(json.dumps(cfg))
+            (snap / "tokenizer.json").write_text("{}")
+            args = ["convert_minspark.py", str(snap), d, "--source-id", MINSPARK_16]
+
+            def pack(snapshot, cfg, model, graph, cache, template, output, **kwargs):
+                shutil.copyfile(graph, spark)
+                Path(output).touch()
+                return {}
+
+            with patch.object(sys, "argv", args), \
+                    patch("huggingface_hub.HfApi.list_repo_tree", return_value=pinned_tree(snap)) as tree, \
+                    patch.object(convert_minspark, "load"), patch.object(convert_minspark, "bundle", side_effect=pack), \
+                    patch.object(convert_minspark, "verify_tokenizer"), \
+                    patch.object(convert_minspark, "export_graph", side_effect=lambda *args: shutil.copy(src, args[-1])):
+                convert_minspark.main()
+            repo, revision = MINSPARK_16.split("@")
+            tree.assert_called_once_with(repo, revision=revision, recursive=True)
             for path in [directory / "klm_fp32_quantized.tflite", spark]:
                 result = fb.Model.GetRootAs(path.read_bytes(), 0)
                 self.assertEqual(result.SubgraphsLength(), 2)
@@ -108,7 +132,6 @@ class MinimaInt8(unittest.TestCase):
             self.assertFalse(out.exists())
 
     def test_klm_base_int8_inputs(self):
-        import json
         from subprocess import CompletedProcess
         import convert
         from litert_lm_builder.runtime.proto import llm_metadata_pb2
