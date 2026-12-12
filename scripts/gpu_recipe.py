@@ -60,6 +60,22 @@ def is_decoder_section(section):
     return False
 
 
+def check_one_hot_outputs(model, section_index):
+    codes = set()
+    for i in range(model.OperatorCodesLength()):
+        code = model.OperatorCodes(i)
+        if max(code.BuiltinCode(), code.DeprecatedBuiltinCode()) == tfl.BuiltinOperator.ONE_HOT:
+            codes.add(i)
+    if not codes:
+        return
+    for i in range(model.SubgraphsLength()):
+        graph = model.Subgraphs(i)
+        for j in range(graph.OperatorsLength()):
+            op = graph.Operators(j)
+            if op.OpcodeIndex() in codes and graph.Tensors(op.Outputs(0)).Type() == tfl.TensorType.BOOL:
+                raise ValueError(f"section {section_index} subgraph {i} op {j}: ONE_HOT has BOOL output")
+
+
 def inspect_bundle(path, cache_length, prefill_lengths):
     """Read only FlatBuffer metadata. Check every decode in its own model section."""
     decodes = {}
@@ -72,6 +88,7 @@ def inspect_bundle(path, cache_length, prefill_lengths):
             if not is_decoder_section(section):
                 continue
             model = tfl.Model.GetRootAs(data, section.BeginOffset())
+            check_one_hot_outputs(model, i)
             signatures = [model.SignatureDefs(j) for j in range(model.SignatureDefsLength())]
             keys = {sig.SignatureKey().decode() for sig in signatures}
             for sig in signatures:
