@@ -2315,8 +2315,9 @@ def convert_model(sources):
                          "to its commit sha; the lock records the sha)")
     ap.add_argument("--recipe", choices=sorted(RECIPES),
                     help="int8 = the export's dynamic_wi8_afp32 (default); int8-wo = int8 weights "
-                         "with float32 compute (weight_only_wi8_afp32); int4 = the proven "
-                         "blockwise-32 OCTAV recipe with an int8 embedding; gpu = dynamic int8 for Quark, KLM-1.6 and Olala, "
+                         "with float32 compute (weight_only_wi8_afp32); stock int4 = the "
+                         "blockwise-32 OCTAV recipe with an int8 embedding; the pinned Aurora2 QAT int4 "
+                         "recipe uses a blockwise-32 int4 token embedding; gpu = dynamic int8 for Quark, KLM-1.6 and Olala, "
                          "float16 experts and dynamic int8 dense layers for Aurora, "
                          "dynamic int8 with float32 arithmetic and rank-four Wall Attention for Coatl, "
                          "dynamic int8 fused Granite MoE experts with a separate embedder, "
@@ -2622,6 +2623,8 @@ def convert_model(sources):
                    f"model_type {cfg['model_type']} converts only through its family recipe "
                    f"{remote.script}, which the package does not carry",
                    f"in a clone of {REPO_URL}: uv run python scripts/convert.py {args.model}")
+        if args.recipe == "int4" and f"{args.model}@{sha}" == remote_code.AURORA2_QAT:
+            report["decisions"]["quantization"] = "blockwise-32 int4 experts and blockwise-32 int4 token embedding"
         if args.recipe not in remote.recipes:
             refuse(report, "recipe_no_int4",
                    f"the {cfg['model_type']} recipe was checked with {' and '.join(remote.recipes)} weights only",
