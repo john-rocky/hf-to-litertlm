@@ -26,9 +26,9 @@ class LockCommand(unittest.TestCase):
                     "--task", task, "--recipe", "int8",
                 ])
 
-    def replay(self, command, expected_options):
+    def replay(self, command, expected_options, *, recipe=None):
         lock = {"command": command, "source": {"repo": self.repo, "revision": self.revision},
-                "recipe": {"id": "int8"}, "converter": {"sha256": "test"}, "toolchain": {},
+                "recipe": recipe or {"id": "int8"}, "converter": {"sha256": "test"}, "toolchain": {},
                 "bundle": {"file": "test.litertlm", "sha256": "fixture", "size": 4}}
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "qwen.lock.json"
@@ -65,3 +65,19 @@ class LockCommand(unittest.TestCase):
     def test_legacy_command_replays_text(self):
         args = [self.repo, "--revision", self.revision, "--recipe", "int8"]
         self.replay(f"uv run python scripts/convert.py {shlex.join(args)}", [*args, "--task", "text"])
+
+    def test_legacy_tts_voice_reaches_rebuild_as_one_argument(self):
+        args = [self.repo, "--revision", self.revision, "--task", "tts"]
+        for launcher in (convert.REPO_COMMAND, convert.PACKAGE_COMMAND):
+            for voice, recipe in [("North Wind", []), ("O'Brien  West", ["--recipe", "int8"]),
+                                  ("Voice --recipe int8", []), ("'North Wind'", [])]:
+                with self.subTest(launcher=launcher, voice=voice):
+                    options = [*args, "--voice", voice, *recipe]
+                    self.replay(" ".join([launcher, *options]), options,
+                                recipe={"id": "int8" if recipe else "int4", "merge": {"voice": voice}})
+
+    def test_tts_voice_without_merge_metadata(self):
+        args = [self.repo, "--revision", self.revision, "--task", "tts", "--voice", "North Wind"]
+        for command in (" ".join(args), shlex.join(args)):
+            with self.subTest(command=command):
+                self.replay(f"{convert.PACKAGE_COMMAND} {command}", args, recipe={"id": "int4"})

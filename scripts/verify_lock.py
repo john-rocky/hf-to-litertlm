@@ -39,8 +39,30 @@ def toolchain_diffs(want, have):
     return out
 
 
-def conversion_args(command):
+def conversion_args(command, *, merged_voice=None):
     """Replay only the converter launchers and build arguments emitted by lock writers."""
+    if not isinstance(command, str):
+        raise ValueError("expected a converter command string")
+    # The TTS writer interpolated the literal voice after --task tts --voice.
+    # Only the non-default int8 recipe followed it. The writer also saved the
+    # voice in recipe.merge, disambiguating quotes and option-like suffixes.
+    prefix, voice_flag, voice = command.partition(" --task tts --voice ")
+    if not voice_flag:
+        return _shell_args(command)
+    recipe = ""
+    if voice != merged_voice and voice.endswith(" --recipe int8"):
+        recipe = " --recipe int8"
+        voice = voice.removesuffix(recipe)
+    if voice != merged_voice:
+        try:
+            return _shell_args(command)
+        except ValueError:
+            pass  # A command-only lock can still contain an unquoted voice.
+    args = _shell_args(prefix + " --task tts" + recipe)
+    return args + ([f"--voice={voice}"] if voice.startswith("-") else ["--voice", voice])
+
+
+def _shell_args(command):
     words = shlex.split(command)
     for launcher in (convert.REPO_COMMAND.split(), [convert.PACKAGE_COMMAND]):
         if words[:len(launcher)] == launcher:
@@ -93,7 +115,8 @@ def main():
               f"here {here['sha256'][:12]}); its guards change bytes — rebuilding anyway")
 
     try:
-        recorded_args = conversion_args(lock["command"])
+        merged_voice = (lock["recipe"].get("merge") or {}).get("voice")
+        recorded_args = conversion_args(lock["command"], merged_voice=merged_voice)
     except (KeyError, TypeError, ValueError) as exc:
         print(f"FAIL lock command: {exc}")
         result.update(verdict="FAIL", error=f"lock command: {exc}")
