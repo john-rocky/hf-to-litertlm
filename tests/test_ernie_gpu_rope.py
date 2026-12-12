@@ -26,3 +26,18 @@ class ErnieGpuRoPE(unittest.TestCase):
                     actual = ernie.apply_rotary_pos_emb(q, k, cos, sin)
                     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
         self.assertIs(ernie.apply_rotary_pos_emb, upstream)
+
+    def test_partial_rotary_tables_are_refused(self):
+        config = ernie.Ernie4_5Config(
+            hidden_size=16, num_attention_heads=2, head_dim=8,
+            rope_parameters={"rope_type": "linear", "factor": 2.0, "partial_rotary_factor": 0.25},
+        )
+        q = torch.zeros(1, 2, 1, 8)
+        k = torch.zeros(1, 1, 1, 8)
+        cos, sin = ernie.Ernie4_5RotaryEmbedding(config)(q, torch.tensor([[1]]))
+        self.assertEqual(cos.shape[-1], 2)
+        with self.assertRaises(RuntimeError):
+            ernie.apply_rotary_pos_emb(q, k, cos, sin)
+        with gpu_rotary_embedding(config.to_dict()):
+            with self.assertRaisesRegex(ValueError, r"head_dim=8.*cos=2.*sin=2.*linear.*0\.25"):
+                ernie.apply_rotary_pos_emb(q, k, cos, sin)
