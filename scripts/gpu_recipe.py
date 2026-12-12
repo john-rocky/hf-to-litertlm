@@ -284,6 +284,23 @@ def inspect_bundle(path, cache_length, prefill_lengths, *, direct_fp32=False, gr
     return decodes
 
 
+@contextmanager
+def gpu_llm_metadata():
+    from unittest.mock import patch
+    from litert_torch.generative.export_hf.core import litert_lm_builder
+
+    build_metadata = litert_lm_builder.build_llm_metadata
+
+    def build(*args, **kwargs):
+        metadata = build_metadata(*args, **kwargs)
+        # The phone GPU rejects the input buffer LiteRT-LM adds for the logits mask.
+        metadata.ClearField("suppress_tokens")
+        return metadata
+
+    with patch.object(litert_lm_builder, "build_llm_metadata", build):
+        yield
+
+
 def export_checked(export, source, out_dir, kwargs, report, refuse, *, config):
     # The exporter uses a fixed filename. Only install a freshly validated bundle.
     with TemporaryDirectory(dir=out_dir) as tmp:
@@ -291,7 +308,7 @@ def export_checked(export, source, out_dir, kwargs, report, refuse, *, config):
         if granite:
             from granite_gpu import granite_gpu_export
         with (granite_gpu_export() if granite else nullcontext(),
-              gpu_rotary_embedding(config), phi_gpu_parameter_vectors(config)):
+              gpu_rotary_embedding(config), phi_gpu_parameter_vectors(config), gpu_llm_metadata()):
             export(model=str(source), output_dir=tmp, **kwargs)
         bundle = Path(tmp) / "model.litertlm"
         try:

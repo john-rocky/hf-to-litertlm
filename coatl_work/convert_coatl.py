@@ -36,7 +36,7 @@ def export_graph(model, prefill, cache, path):
     mu_pass_lib.update_model(graph).export(str(path))
 
 
-def pack(snapshot, shapes, graph, cache, template, tokenizer, tmp, output):
+def pack(snapshot, shapes, graph, cache, template, tokenizer, tmp, output, *, gpu=False):
     import litert_lm_builder as lb
     from litert_lm_builder.runtime.proto import executor_metadata_pb2 as em, llm_metadata_pb2, sampler_params_pb2
     gen = json.loads((snapshot / "generation_config.json").read_text())
@@ -56,8 +56,10 @@ def pack(snapshot, shapes, graph, cache, template, tokenizer, tmp, output):
         sp.k = gen.get("top_k", 50) or cfg["vocab_size"]
         sp.p = gen.get("top_p", 1.0)
         sp.temperature = gen.get("temperature", 1.0)
-    for token in gen.get("suppress_tokens") or []:
-        md.suppress_tokens.ids.append(token)
+    # The phone GPU rejects the input buffer LiteRT-LM adds for the logits mask.
+    if not gpu:
+        for token in gen.get("suppress_tokens") or []:
+            md.suppress_tokens.ids.append(token)
     md.channels.add(channel_name="thought", start=THOUGHT_START, end=THOUGHT_END, is_reasoning_channel=True)
     md.supports_thinking = True
     md.jinja_prompt_template = template
@@ -127,7 +129,8 @@ def main():
         export_graph(model, a.prefill, a.cache, tmp / "float.tflite")
         del model
         bind_weights(a.snapshot, tmp / "float.tflite", tmp / "int8.tflite", gpu=a.recipe == "gpu")
-        pack(a.snapshot, shapes, tmp / "int8.tflite", a.cache, lite, tokenizer, tmp, tmp / output.name)
+        pack(a.snapshot, shapes, tmp / "int8.tflite", a.cache, lite, tokenizer, tmp, tmp / output.name,
+             gpu=a.recipe == "gpu")
         digest = verify_tokenizer(tmp / output.name, tokenizer)
         (tmp / output.name).replace(output)
     with output.open("rb") as f:

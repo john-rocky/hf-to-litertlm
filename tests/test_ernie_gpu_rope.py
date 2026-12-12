@@ -8,7 +8,7 @@ import torch
 from transformers.models.ernie4_5 import modeling_ernie4_5 as ernie
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from convert import stock_gpu_options
+from convert import packed_llm_metadata, stock_gpu_options
 from gpu_recipe import export_checked, gpu_rotary_embedding, is_decoder_section, model_sections
 
 
@@ -61,6 +61,7 @@ class ErnieGpuRoPE(unittest.TestCase):
                 torch.manual_seed(7)
                 checkpoint = ernie.Ernie4_5ForCausalLM(config)
                 table = checkpoint.get_input_embeddings().weight.detach().numpy().tobytes()
+                checkpoint.generation_config.suppress_tokens = [7, 9]
                 checkpoint.save_pretrained(source)
             vocab = {"<pad>": 0, "<s>": 1, "</s>": 2, "<unk>": 3}
             tokenizer = PreTrainedTokenizerFast(
@@ -78,7 +79,9 @@ class ErnieGpuRoPE(unittest.TestCase):
                 self.fail(detail)
 
             export_checked(export, source, Path(tmp), kwargs, report, refuse, config=config.to_dict())
-            data = (Path(tmp) / "model.litertlm").read_bytes()
+            bundle = Path(tmp) / "model.litertlm"
+            self.assertFalse(packed_llm_metadata(bundle).HasField("suppress_tokens"))
+            data = bundle.read_bytes()
             signatures = {True: set(), False: set()}
             for _, section, model in model_sections(data):
                 decoder = is_decoder_section(section)

@@ -12,7 +12,7 @@ from chat_template_dual import prove
 from remote_code import RECIPES, aurora2_recipe, author_template
 
 
-def pack(snapshot, graph, shapes, cache, gen, template, tmp, output, add_start):
+def pack(snapshot, graph, shapes, cache, gen, template, tmp, output, add_start, *, gpu=False):
     from litert_lm_builder import LitertLmFileBuilder, TfLiteModelType
     from litert_lm_builder.runtime.proto import executor_metadata_pb2 as em, llm_metadata_pb2
 
@@ -34,7 +34,9 @@ def pack(snapshot, graph, shapes, cache, gen, template, tmp, output, add_start):
     end = gen["eos_token_id"]
     for token in end if isinstance(end, list) else [end]:
         md.stop_tokens.add().token_ids.ids.append(token)
-    md.suppress_tokens.ids.extend(gen.get("suppress_tokens", []))
+    # The phone GPU rejects the input buffer LiteRT-LM adds for the logits mask.
+    if not gpu:
+        md.suppress_tokens.ids.extend(gen.get("suppress_tokens", []))
     ex = em.ExecutorMetadata()
     for name in shapes:
         b = ex.llm_executor_metadata.state_buffers.add()
@@ -123,7 +125,7 @@ def main():
             errors = inspect(graph, verbose=False)
             if errors:
                 raise ValueError(f"GPU graph check failed: {errors[:8]}")
-        pack(snapshot, graph, shapes, cache, gen, template, tmp, tmp / bundle.name, add_start)
+        pack(snapshot, graph, shapes, cache, gen, template, tmp, tmp / bundle.name, add_start, gpu=gpu)
         graph.unlink()
         digest = verify_tokenizer(tmp / bundle.name, snapshot / "tokenizer.json")
         (tmp / bundle.name).replace(bundle)
