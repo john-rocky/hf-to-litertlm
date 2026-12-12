@@ -35,11 +35,14 @@ import sys
 import time
 from pathlib import Path
 
+import httpx
 import torch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, str(Path(HERE).parent))
-from scripts.suppress_logits import suppress_logits
+sys.path.insert(0, str(Path(HERE).parent / "scripts"))
+from remote_code import KLM_BASE, verify_snapshot
+from suppress_logits import suppress_logits
 
 _spec = importlib.util.spec_from_file_location("klm_ext", os.path.join(HERE, "klm_ext.py"))
 ke = importlib.util.module_from_spec(_spec)
@@ -190,8 +193,15 @@ def main():
                                      "when the author's template is the one it was proven against)")
   ap.add_argument("--name", default="KLM-1.6-Chat")
   a = ap.parse_args()
-  if a.gpu_compatible_int8 and a.recipe != "int8":
-    ap.error("--gpu-compatible-int8 requires --recipe int8")
+  if a.gpu_compatible_int8:
+    if a.recipe != "int8":
+      ap.error("--gpu-compatible-int8 requires --recipe int8")
+    snap = Path(a.snap)
+    files = {p.relative_to(snap).as_posix() for p in snap.rglob("*") if p.is_file()}
+    try:
+      verify_snapshot(snap, files, KLM_BASE)
+    except (ValueError, OSError, httpx.HTTPError) as e:
+      ap.error(f"--gpu-compatible-int8 requires {KLM_BASE}: {e}")
   weight_recipe = "gpu" if a.gpu_compatible_int8 else a.recipe
   prefill = [int(x) for x in a.prefill.split(",")]
   os.makedirs(a.out, exist_ok=True)
