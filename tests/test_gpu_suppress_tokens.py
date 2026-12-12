@@ -74,7 +74,7 @@ class GpuSuppressTokens(unittest.TestCase):
                     for key, n in [("decode", 1), ("prefill_3", 3)]:
                         scores = np.arange(n * 12, dtype=np.float32).reshape(1, n, 12)
                         got = runtime.get_signature_runner(key)(scores=scores)["logits"]
-                        scores[..., [7, 9]] = -np.inf
+                        scores[..., [7, 9]] = -65504
                         np.testing.assert_array_equal(got, scores)
 
     def test_refuse_unrepresentable_list_or_logits(self):
@@ -102,16 +102,27 @@ class GpuSuppressTokens(unittest.TestCase):
                 suppress_logits(src, dst, [1])
             self.assertFalse(dst.exists())
 
-    def test_fp16_bias_broadcasts_to_each_position(self):
+    def test_mask_is_finite_and_strict_in_the_sampler_dtype(self):
         from suppress_logits import suppress_logits
 
         with tempfile.TemporaryDirectory() as tmp:
             src, dst = Path(tmp) / "src.tflite", Path(tmp) / "dst.tflite"
-            write_logits_graph(src, fb.TensorType.FLOAT16)
-            suppress_logits(src, dst, [1, 1, 11])
-            runtime = Interpreter(model_path=str(dst))
-            scores = np.arange(36, dtype=np.float16).reshape(1, 3, 12)
-            got = runtime.get_signature_runner("prefill_3")(scores=scores)["logits"]
-            self.assertEqual(got.dtype, np.float16)
-            scores[..., [1, 11]] = -np.inf
-            np.testing.assert_array_equal(got, scores)
+            for fmt, dtype in [(fb.TensorType.FLOAT16, np.float16), (fb.TensorType.FLOAT32, np.float32)]:
+                with self.subTest(dtype=dtype):
+                    write_logits_graph(src, fmt)
+                    suppress_logits(src, dst, [1, 1, 11])
+                    runtime = Interpreter(model_path=str(dst))
+                    scores = np.array([np.nan, np.inf, -np.inf, -65504, -1, 0, 1, 65504,
+                                       np.inf, np.finfo(dtype).min, 2, 65504], dtype=dtype)
+                    scores = np.tile(scores, (1, 3, 1))
+                    scores[0, 1, 1] = -np.inf
+                    scores[0, 2, 11] = np.nan
+                    got = runtime.get_signature_runner("prefill_3")(scores=scores)["logits"]
+                    self.assertEqual(got.dtype, dtype)
+                    for sampler in (np.float16, np.float32):
+                        sampled = got.astype(sampler)
+                        self.assertTrue(np.isfinite(sampled).all())
+                        banned = sampled[..., [1, 11]]
+                        self.assertTrue((banned.max() < np.delete(sampled, [1, 11], axis=-1).min()))
+                        np.testing.assert_array_equal(sampled[..., 4:8], scores[..., 4:8])
+                        self.assertTrue(np.isfinite(sampled * 0 + sampler(-65504)).all())
