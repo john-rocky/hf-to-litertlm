@@ -7,7 +7,7 @@ tokenizer files and model.safetensors.
 
   1. the writer, filled from model.safetensors (klm_ext.load; every tensor used);
   2. signatures prefill_<T> and decode (litert-torch's Converter, export_hf's post pass), fp32 weights;
-  3. int8: export_hf's quantizer with `dynamic_wi8_afp32` (int8 weights, fp32 activations), as scripts/convert.py;
+  3. int8: export_hf's quantizer with `dynamic_wi8_afp32`, except the one-output residual queries stay in float32;
      int4: the same quantizer with recipes/klm_int4_ffn_block32_octav.json: int8 channelwise weights as above,
      and int4 blockwise-32 OCTAV weights on the SwiGLU gate, up and down projections (52 M of the 99 M
      parameters). The stock int4 recipe (int4 on every fully connected weight) stops on the prefill's 16 x 16 constant
@@ -204,10 +204,17 @@ def main():
     spec.loader.exec_module(cv)
     floor = {"decisions": {}}
     cv.install_int4_scale_floor(floor)
-  if a.recipe != "fp32":
+  quantization = None
+  if a.recipe == "int8":
+    from minima_int8 import QUANTIZATION, quantize
+    tfl = os.path.join(a.out, "klm_fp32_quantized.tflite")
+    quantize(fp32, tfl)
+    quantization = QUANTIZATION
+  elif a.recipe != "fp32":
     from litert_torch.generative.export_hf.core import export_lib
-    quantization = {"int4": INT4_RECIPE, "gpu": GPU_RECIPE}.get(a.recipe, "dynamic_wi8_afp32")
-    tfl = export_lib.quantize_model(fp32, quantization)
+    recipe_path = {"int4": INT4_RECIPE, "gpu": GPU_RECIPE}[a.recipe]
+    tfl = export_lib.quantize_model(fp32, recipe_path)
+    quantization = os.path.basename(recipe_path).removesuffix(".json")
   if a.recipe == "gpu":
     from pathlib import Path
     from check_gpu import check
@@ -221,8 +228,7 @@ def main():
          hashlib.sha256(template.encode()).hexdigest() if template is not None else None, "export_seconds": t_export,
          "wall_seconds": round(time.time() - t0), "torch": torch.__version__,
          "int4_scale_floor": floor and floor["decisions"]["int4_scale_floor"],
-         "quantization": {"int4": os.path.basename(INT4_RECIPE).removesuffix(".json"),
-                          "gpu": os.path.basename(GPU_RECIPE).removesuffix(".json")}.get(a.recipe), **info}
+         "quantization": quantization, **info}
   json.dump(rec, open(os.path.join(a.out, "build.json"), "w"), indent=1)
   print("KLM_BUNDLE_DONE", out, rec["bytes"], "B", rec["bundle_sha256"][:16])
   return 0

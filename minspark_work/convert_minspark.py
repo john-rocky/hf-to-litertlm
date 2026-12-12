@@ -10,8 +10,9 @@ from minspark_model import load
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(ROOT / "nanbeige_work"))
-from convert_nanbeige import export_graph, quantize, verify_tokenizer
+from convert_nanbeige import export_graph, verify_tokenizer
 from klm_work.convert_klm import bundle
+from klm_work.minima_int8 import QUANTIZATION, quantize
 from remote_code import author_template, minspark_recipe
 
 PREFILL = 16
@@ -47,7 +48,7 @@ def main():
                       start_token=cfg["doc_mask_eos"])
         verify_tokenizer(tmp / output.name, snap / "tokenizer.json")
         (tmp / output.name).replace(output)
-    record = dict(prefill=[PREFILL], cache=cache, quantization="dynamic_wi8_afp32", **info)
+    record = dict(prefill=[PREFILL], cache=cache, quantization=QUANTIZATION, **info)
     (args.out / "build.json").write_text(json.dumps(record, indent=2) + "\n")
 
 
