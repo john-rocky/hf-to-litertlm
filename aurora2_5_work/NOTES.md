@@ -14,6 +14,8 @@ The operator numbers below are zero-based indices in the original int8 `prefill_
 
 The original `prefill_4` omits the last block's routing because its outputs are KV state. It contains 11 router selections, 22 expert-scale gathers and one history gather. Decode contains 12 selections, 24 expert-scale gathers and one history gather. Both original programs already have maximum rank four.
 
+Aurora2 int4 computes every expert’s projection and keeps the winner, producing bundles about 45% smaller than int8 while decoding more slowly on a four-thread Linux x86 CPU with LiteRT-LM 0.18.0 (93 vs 95 tok/s for base and 59 vs 96 tok/s for QAT, int4 vs int8).
+
 For Aurora2.5, author lines 92–100 select the first two experts and renormalize their probabilities. Lines 113–122 describe the corresponding gathered matrix products. The GPU prefill stacks two copies of each input explicitly, which avoids the int64 shape tensor produced by lowering the original expansion. [Aurora2.5 modeling file](https://huggingface.co/AuroraAI-Research/Aurora2.5-400M-A20M-SFT/blob/7d5200fd4b2af88b117dd16fd77d8b71c09f815f/modeling_aurora2_5.py)
 
 Run `python aurora2_5_work/check_gpu.py MODEL.litertlm` to list the operators and tensor types, shapes and ranks in every TFLite model section. The same command accepts one or more standalone TFLite files.
