@@ -426,7 +426,7 @@ HYBRID_EXEC_RETROFIT = {"lfm2"}
 def stock_gpu_options(model_type):
     if model_type == "granitemoe":
         return dict(apply_gpu_composites=True, externalize_embedder=True,
-                    quantization_recipe="dynamic_wi8_afp32", use_bool_mask=True)
+                    quantization_recipe=str(REPO_ROOT / "recipes" / "granite_moe_gpu.json"), use_bool_mask=True)
     if model_type == "ernie4_5":
         # Keep token lookup in the stock embedder and give FCs direct weights.
         return dict(apply_gpu_composites=True, externalize_embedder=True,
@@ -2489,8 +2489,8 @@ def convert_model(sources):
 
     report["decisions"]["externalize_embedder"] = (
         "not_on_recipe_path" if remote else export_kwargs.get("externalize_embedder", False))
-    if gpu and export_kwargs["quantization_recipe"] == "dynamic_wi8_afp32":
-        report["decisions"]["quantization"] = "dynamic_wi8_afp32"
+    if gpu and report["decisions"]["model_type"] == "granitemoe":
+        report["decisions"]["quantization"] = "granite_moe_gpu"
     if export_kwargs["quantization_recipe"] == "none":
         report["decisions"]["quantization"] = "float32"
     if params is None and not export_kwargs.get("externalize_embedder"):

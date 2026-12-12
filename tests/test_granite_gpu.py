@@ -103,6 +103,12 @@ class GraniteGPU(unittest.TestCase):
                     if decoder:
                         self.assertIn(b"embeddings", [sig.Inputs(j).Name() for j in range(sig.InputsLength())])
                         self.assertIn(fb.BuiltinOperator.TOPK_V2, kinds)
+                        producers = {graph.Operators(j).Outputs(0): graph.Operators(j)
+                                     for j, kind in enumerate(kinds) if kind == fb.BuiltinOperator.FULLY_CONNECTED}
+                        for j, kind in enumerate(kinds):
+                            if kind == fb.BuiltinOperator.TOPK_V2:
+                                router = producers[graph.Operators(j).Inputs(0)]
+                                self.assertEqual(graph.Tensors(router.Inputs(1)).Type(), fb.TensorType.FLOAT32)
                         # Four attention projections, router and two expert FCs per layer, plus the head.
                         self.assertLessEqual(kinds.count(fb.BuiltinOperator.FULLY_CONNECTED), 7 * 2 + 1)
                     else:
