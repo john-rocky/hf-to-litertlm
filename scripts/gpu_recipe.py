@@ -168,12 +168,17 @@ def gpu_subgraphs(model):
                     skippable.add(options.DecompositionSubgraphIndex())
 
 
-def check_graph_limits(path):
+def check_graph_limits(path, *, model_type=None):
     """Check operator instances and their concrete input/output ranks for full GPU delegation."""
     forbidden = {tfl.BuiltinOperator.BROADCAST_TO: "BROADCAST_TO",
                  tfl.BuiltinOperator.GATHER_ND: "GATHER_ND"}
+    ernie_forbidden = {tfl.BuiltinOperator.EMBEDDING_LOOKUP: "EMBEDDING_LOOKUP",
+                       tfl.BuiltinOperator.DEQUANTIZE: "DEQUANTIZE"}
     with path.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as data:
-        for section, _, model in model_sections(data):
+        for section, metadata, model in model_sections(data):
+            # Other stock GPU decoders use FP16 DEQUANTIZE nodes and can look up
+            # tokens inline. The ERNIE embedder also legitimately uses lookup.
+            ernie_decoder = model_type == "ernie4_5" and is_decoder_section(metadata)
             for i, graph in gpu_subgraphs(model):
                 name = (graph.Name() or b"").decode()
                 where = f"section {section} subgraph {i} ({name})"
@@ -182,6 +187,8 @@ def check_graph_limits(path):
                     node = graph.Operators(j)
                     code = model.OperatorCodes(node.OpcodeIndex())
                     op = max(code.DeprecatedBuiltinCode(), code.BuiltinCode())
+                    if ernie_decoder and op in ernie_forbidden:
+                        raise ValueError(f"{where}: op {j} {ernie_forbidden[op]} violates the ERNIE GPU decoder recipe")
                     if op in forbidden:
                         raise ValueError(f"{where}: op {j} {forbidden[op]} is unsupported on GPU")
                     tensors.update(node.Inputs(k) for k in range(node.InputsLength()))
@@ -232,7 +239,7 @@ def export_checked(export, source, out_dir, kwargs, report, refuse, *, config):
             export(model=str(source), output_dir=tmp, **kwargs)
         bundle = Path(tmp) / "model.litertlm"
         try:
-            check_graph_limits(bundle)
+            check_graph_limits(bundle, model_type=config.get("model_type"))
             form = inspect_bundle(bundle, kwargs["cache_length"], kwargs["prefill_lengths"],
                                   direct_fp32=config.get("model_type") == "ernie4_5")
         except ValueError as exc:
