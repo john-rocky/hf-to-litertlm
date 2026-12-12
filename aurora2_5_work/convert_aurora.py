@@ -2,14 +2,33 @@
 import argparse
 import hashlib
 import json
+import re
 import sys
 import tempfile
 from pathlib import Path
 
+import httpx
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "scripts"), str(ROOT / "nanbeige_work")]
 from chat_template_dual import prove
-from remote_code import RECIPES, aurora2_recipe, author_template
+from remote_code import RECIPES, SNAPSHOT_SUFFIXES, aurora2_recipe, author_template
+from source_files import verified_tree_files
+
+
+def verify_snapshot(snapshot, names, source):
+    from huggingface_hub import HfApi
+
+    repo, _, revision = source.rpartition("@")
+    if not repo or not re.fullmatch("[0-9a-f]{40}", revision):
+        raise ValueError("expected REPO@FULL_COMMIT_SHA")
+    tree = {f.path: f for f in HfApi().list_repo_tree(repo, revision=revision, recursive=True)
+            if hasattr(f, "size")}
+    # convert.py omits the alternate precision copies. Check those too if present.
+    required = {n for n in tree if n.endswith(SNAPSHOT_SUFFIXES) and not n.startswith(("bf16/", "fp16/"))}
+    local_suffixes = (*SNAPSHOT_SUFFIXES, ".bin")
+    local = {n for n in names if n.endswith(local_suffixes)}
+    verified_tree_files(snapshot, revision, tree, sorted(required | local))
 
 
 def pack(snapshot, graph, shapes, cache, gen, template, tmp, output, add_start):
@@ -68,10 +87,12 @@ def main():
     ap.add_argument("out", type=Path)
     ap.add_argument("--recipe", choices=["int8", "gpu", "int4"], default="int8")
     ap.add_argument("--name", default="Aurora2.5-400M-A20M-SFT")
-    ap.add_argument("--source-id", help="exact repo@revision for an Aurora2 checkpoint")
+    ap.add_argument("--source-id", help="required for Aurora2: repo@full_commit_sha to verify against the Hub")
     args = ap.parse_args()
     snapshot = args.snapshot
     cfg = json.loads((snapshot / "config.json").read_text())
+    if cfg["model_type"] == "aurora2" and not args.source_id:
+        ap.error("Aurora2 requires --source-id REPO@FULL_COMMIT_SHA")
     rc = aurora2_recipe(args.source_id) if cfg["model_type"] == "aurora2" else RECIPES["aurora2_5"]
     if args.recipe not in rc.recipes:
         ap.error(f"{args.recipe} is unavailable for this checkpoint")
@@ -79,6 +100,11 @@ def main():
         if cfg.get(key) != expected:
             ap.error(f"unsupported config value for {key}: {cfg.get(key)!r}")
     names = {p.relative_to(snapshot).as_posix() for p in snapshot.rglob("*") if p.is_file()}
+    if args.source_id is not None:
+        try:
+            verify_snapshot(snapshot, names, args.source_id)
+        except (ValueError, OSError, httpx.HTTPError) as e:
+            ap.error(f"cannot verify snapshot against {args.source_id}: {e}")
     author = author_template(names, lambda n: (snapshot / n).read_text())
     if (hashlib.sha256(author.encode()).hexdigest() if author is not None else None) != rc.template_sha256:
         ap.error("unsupported chat template")

@@ -24,7 +24,7 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parent
 PAYLOAD = [
     ".python-version", "pyproject.toml", "uv.lock", "LICENSE",
-    "scripts/convert.py", "scripts/verify_lock.py", "scripts/check_bundle.py",
+    "scripts/convert.py", "scripts/source_files.py", "scripts/verify_lock.py", "scripts/check_bundle.py",
     "scripts/verify_quality.py", "scripts/litert_lm_cli_verifier.py", "scripts/verify_continuation.py",
     "scripts/chat_template_dual.py", "scripts/failure_line.py", "scripts/failure_hints.json",
     "scripts/tts_route.py",  # convert.py imports it

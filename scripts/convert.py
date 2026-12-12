@@ -122,6 +122,7 @@ import uuid
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from source_files import verified_tree_files  # noqa: E402
 from failure_line import failure, first_line  # noqa: E402
 from verify_quality import DEFAULT_VERIFIER  # noqa: E402
 import asr_route  # noqa: E402
@@ -738,8 +739,7 @@ def convert_via_remote_recipe(report, rc, model_id, revision, out_dir, name, qua
     family = report["decisions"]["remote_recipe"]["model_type"]
     skip = ["bf16/*", "fp16/*"] if family == "aurora2" else None
     snap = Path(snapshot_download(model_id, revision=revision, ignore_patterns=skip,
-                                  allow_patterns=["*.safetensors", "*.json", "*.jinja", "*.txt",
-                                                  "*.model", "*.tiktoken"]))
+                                  allow_patterns=["*" + suffix for suffix in remote_code.SNAPSHOT_SUFFIXES]))
     names = {str(p.relative_to(snap)) for p in snap.rglob("*") if p.is_file()}
     try:
         template = remote_code.author_template(names, lambda n: (snap / n).read_text(), f"{model_id}@{revision}")
@@ -1170,31 +1170,11 @@ def verify_source(report, api, model_id, revision, snap, names, cached):
     sha1. Returns the lock's source.files (path, size, sha256, lfs)."""
     tree = {f.path: f for f in api.list_repo_tree(model_id, revision=revision)
             if hasattr(f, "size")}
-    rows, fetched = [], 0
-    for name in names:
-        path, entry = snap / name, tree.get(name)
-        if entry is None or not path.is_file():
-            fail(f"{name}: not in the snapshot or not in the Hub tree at {revision}", stage="fetch")
-        size = path.stat().st_size
-        h256 = hashlib.sha256()
-        h1 = None if entry.lfs else hashlib.sha1(f"blob {size}\0".encode())
-        with open(path, "rb") as f:
-            for chunk in iter(lambda: f.read(1 << 22), b""):
-                h256.update(chunk)
-                if h1:
-                    h1.update(chunk)
-        if size != entry.size:
-            fail(f"{name}: size mismatch (local {size:,} B, the Hub {entry.size:,} B)", stage="fetch")
-        if entry.lfs and h256.hexdigest() != entry.lfs.sha256:
-            fail(f"{name}: sha256 mismatch (local {h256.hexdigest()}, the Hub {entry.lfs.sha256})",
-                 stage="fetch")
-        if h1 and h1.hexdigest() != entry.blob_id:
-            fail(f"{name}: blob sha1 mismatch (local {h1.hexdigest()}, the Hub {entry.blob_id})",
-                 stage="fetch")
-        if name not in cached:
-            fetched += size
-        rows.append({"path": name, "size": size, "sha256": h256.hexdigest(), "lfs": bool(entry.lfs)})
-    report["download"]["bytes_fetched"] = fetched
+    try:
+        rows = verified_tree_files(snap, revision, tree, names)
+    except ValueError as e:
+        fail(str(e), stage="fetch")
+    report["download"]["bytes_fetched"] = sum(row["size"] for row in rows if row["path"] not in cached)
     report["download"]["verified"] = len(rows)
     return rows
 
