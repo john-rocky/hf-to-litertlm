@@ -34,3 +34,32 @@ class Aurora2Int4(unittest.TestCase):
             expected.append(F.linear(F.silu(gate) * up, down[expert]) * score)
         torch.testing.assert_close(FusedExperts(gu, down)(x, weights, ids),
                                    torch.stack(expected), atol=3e-5, rtol=1e-5)
+
+    def test_hash_history_restarts_only_at_position_zero(self):
+        from aurora2_work.aurora2_model import Aurora2
+        from aurora2_work.int4 import prepare_int4
+
+        cfg = dict(d_model=4, n_layers=0, n_heads=1, n_kv_heads=1, ffn_dim=32,
+                   ffn_shared_dim=32, rope_theta=10000, vocab_size=32,
+                   ngram_sizes=[2, 3, 4], ngram_buckets=16384, ngram_dim=1, ngram_seed=1337)
+        model = Aurora2(cfg, quantized=False, gpu=True)
+        with torch.no_grad():
+            model.ng_emb.copy_(torch.arange(16384)[:, None].expand_as(model.ng_emb))
+            model.ng_proj.fill_(1)
+            model.ng_gate.fill_(1)
+        model.prepare_gpu()
+        prepare_int4(model)
+        clean = torch.zeros(1, 1, 16, 4)
+        dirty = clean.clone()
+        dirty.flatten()[:3] = torch.tensor([21, 5, 17])
+        for tokens, positions in (([3], [0]), ([3, 4, 2, 2], [0, 1, 0, 0])):
+            def embed(start, history):
+                state = {}
+                result = model.embedding(torch.tensor([tokens], dtype=torch.int32),
+                                         torch.tensor(positions, dtype=torch.int32) + start,
+                                         {"history": history}, state)
+                return result, state["history"]
+
+            with self.subTest(length=len(tokens)):
+                torch.testing.assert_close(embed(0, dirty), embed(0, clean))
+                self.assertFalse(torch.equal(embed(8, dirty)[0], embed(8, clean)[0]))
