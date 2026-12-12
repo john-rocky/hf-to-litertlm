@@ -45,6 +45,9 @@ class Recipe:
                                                    # exit gate asks chat questions, not raw-text continuations
 
 
+SNAPSHOT_SUFFIXES = (".safetensors", ".json", ".jinja", ".txt", ".model", ".tiktoken")
+
+
 OLALA_BASE = "OVHaiLLM/Olala-v1.0-mini-7A1B-base@7b631f39cd160dfe396c68a8564fef178e215c86"
 OLALA_BASE_TEMPLATE = "87a2728cb8dc9fe424d624542f6060ec05a1d285ebbec578bb078900e33396b5"
 
