@@ -64,7 +64,7 @@ def model(op, shape, signature, composite=None, expose_body=False, operand_types
     if expose_body:
         graph_model.signatureDefs = [fb.SignatureDefT(
             signatureKey="decode", subgraphIndex=1, inputs=[fb.TensorMapT(name="x", tensorIndex=0)],
-            outputs=[fb.TensorMapT(name="y", tensorIndex=1)])]
+            outputs=[fb.TensorMapT(name="logits", tensorIndex=1)])]
     buf = flatbuffers.Builder(512)
     buf.Finish(graph_model.Pack(buf), file_identifier=b"TFL3")
     return buf.Output()
@@ -103,7 +103,7 @@ class GpuRecipeLimits(unittest.TestCase):
             def writer(cmd, **kwargs):
                 target = Path(cmd[3])
                 path = target / final.name
-                bundle(target, kind, [1], []).replace(path)
+                bundle(target, kind, [1], [], decoder_options=dict(expose_body=True)).replace(path)
                 (target / record.name).write_text(json.dumps({"bundle": str(path)}))
                 return CompletedProcess(cmd, 0)
 
@@ -243,7 +243,7 @@ class GpuRecipeLimits(unittest.TestCase):
             details = run.get_input_details()["x"]
             self.assertEqual(details["shape"].tolist(), [1])
             self.assertEqual(details["shape_signature"].tolist(), [-1] * 6)
-            np.testing.assert_array_equal(run(x=np.array([3.0], dtype=np.float32))["y"], [6.0])
+            np.testing.assert_array_equal(run(x=np.array([3.0], dtype=np.float32))["logits"], [6.0])
 
     def test_composite_decomposition(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -256,3 +256,64 @@ class GpuRecipeLimits(unittest.TestCase):
                 with self.subTest(name=name, exposed=exposed), self.assertRaisesRegex(
                         ValueError, r"subgraph 1 .*GATHER_ND"):
                     check_graph_limits(build(name, exposed))
+
+    def test_install_rollback_on_final_rename(self):
+        import json
+        import convert
+        from unittest.mock import patch
+        from test_gpu_suppress_tokens import write_logits_graph
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            final = out / "decoder.litertlm"
+            final.write_bytes(b"old")
+            record = out / "build.json"
+            record.write_text('{"version":"old"}')
+
+            def writer(report, rc, model, revision, stage, *args):
+                graph = stage / "new-sidecar.tflite"
+                write_logits_graph(graph)
+                builder = lm.LitertLmFileBuilder()
+                builder.add_tflite_model(str(graph), lm.TfLiteModelType.PREFILL_DECODE)
+                bundle = stage / final.name
+                with bundle.open("wb") as f:
+                    builder.build(f)
+                (stage / record.name).write_text(json.dumps({"version": "new", "bundle": str(bundle)}))
+                return bundle
+
+            replace = Path.replace
+            def fail_bundle(path, target):
+                if target == final:
+                    raise OSError("injected final rename failure")
+                return replace(path, target)
+            with patch.object(convert, "run_remote_writer", writer), patch.object(Path, "replace", fail_bundle), \
+                    self.assertRaisesRegex(OSError, "final rename"):
+                convert.convert_via_remote_recipe({"decisions": {}}, None, "test/model", "ref", out, "test", "gpu")
+            self.assertEqual(final.read_bytes(), b"old")
+            self.assertEqual(record.read_text(), '{"version":"old"}')
+            self.assertFalse((out / "new-sidecar.tflite").exists())
+
+    def test_remote_install_requires_decoder_with_callable_logits(self):
+        from unittest.mock import patch
+        import convert
+        from test_gpu_suppress_tokens import write_logits_graph
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            final = out / "sample_gpu.litertlm"
+            final.write_bytes(b"previous bundle")
+            for section, name in ((lm.TfLiteModelType.EMBEDDER, b"logits"),
+                                  (lm.TfLiteModelType.PREFILL_DECODE, b"state")):
+                def writer(report, rc, model, revision, stage, *args):
+                    graph = stage / "decoder.tflite"
+                    write_logits_graph(graph, output_name=name)
+                    builder = lm.LitertLmFileBuilder()
+                    builder.add_tflite_model(str(graph), section)
+                    bundle = stage / final.name
+                    with bundle.open("wb") as f:
+                        builder.build(f)
+                    return bundle
+                with patch.object(convert, "run_remote_writer", writer), self.assertRaises(SystemExit):
+                    convert.convert_via_remote_recipe({"output_dir": tmp, "decisions": {}},
+                                                      None, "test/model", "ref", out, "sample", "gpu")
+                self.assertEqual(final.read_bytes(), b"previous bundle")

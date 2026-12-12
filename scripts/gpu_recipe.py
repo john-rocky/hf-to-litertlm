@@ -270,7 +270,26 @@ def has_constant_data(model, tensor):
     return bool(tensor.ExternalBuffer() or buffer.Size() or buffer.DataLength())
 
 
-def check_graph_limits(path, *, model_type=None):
+def has_decode_logits(model):
+    for j in range(model.SignatureDefsLength()):
+        sig = model.SignatureDefs(j)
+        if sig.SignatureKey() != b"decode" or sig.SubgraphIndex() >= model.SubgraphsLength():
+            continue
+        graph = model.Subgraphs(sig.SubgraphIndex())
+        inputs = {graph.Inputs(i) for i in range(graph.InputsLength())}
+        mapped = {sig.Inputs(i).TensorIndex() for i in range(sig.InputsLength()) if sig.Inputs(i).Name()}
+        if not inputs or mapped != inputs or min(inputs) < 0 or max(inputs) >= graph.TensorsLength():
+            continue
+        outputs = {graph.Outputs(i) for i in range(graph.OutputsLength())}
+        logits = [arg.TensorIndex() for i in range(sig.OutputsLength()) if (arg := sig.Outputs(i)).Name() == b"logits"]
+        if len(logits) == 1 and logits[0] in outputs and 0 <= logits[0] < graph.TensorsLength():
+            t = graph.Tensors(logits[0])
+            if t.Type() in (tfl.TensorType.FLOAT16, tfl.TensorType.FLOAT32) and t.ShapeLength() and t.ShapeAsNumpy()[-1] > 0:
+                return True
+    return False
+
+
+def check_graph_limits(path, *, model_type=None, require_decode=False):
     """Check operator instances and their concrete input/output ranks for full GPU delegation."""
     forbidden = {tfl.BuiltinOperator.BROADCAST_TO: "BROADCAST_TO",
                  tfl.BuiltinOperator.GATHER_ND: "GATHER_ND"}
@@ -278,9 +297,12 @@ def check_graph_limits(path, *, model_type=None):
         tfl.BuiltinOperator.EMBEDDING_LOOKUP: "EMBEDDING_LOOKUP",
         tfl.BuiltinOperator.DEQUANTIZE: "DEQUANTIZE",
     }
+    has_decode = False
     with path.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as data:
         for section, metadata, model in model_sections(data):
             decoder = is_decoder_section(metadata)
+            if decoder and require_decode:
+                has_decode |= has_decode_logits(model)
             separate_embedder = decoder and model_type in {"ernie4_5", "granitemoe"}
             for i, graph in gpu_subgraphs(model):
                 name = (graph.Name() or b"").decode()
@@ -322,6 +344,9 @@ def check_graph_limits(path, *, model_type=None):
                     rank = graph.Tensors(j).ShapeLength()
                     if rank > 4:
                         raise ValueError(f"{where}: tensor {j} has rank {rank} (GPU maximum 4)")
+
+    if require_decode and not has_decode:
+        raise ValueError("missing decoder section with a decode logits output")
 
 
 def inspect_bundle(path, cache_length, prefill_lengths, *, direct_fp32=False, granite=False, direct_int8=False):
