@@ -8,10 +8,12 @@ import tempfile
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
+import httpx
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 from chat_template_dual import cases, prove, reference_render, sha
-from remote_code import OLALA_BASE, OLALA_TRANSLATE, author_template, olala_recipe
+from remote_code import OLALA_BASE, OLALA_TRANSLATE, author_template, olala_recipe, verify_snapshot
 
 
 def prove_translate_template(author, tokenizer):
@@ -112,7 +114,7 @@ def main():
     p.add_argument("--recipe", choices=["int8", "gpu"], default="int8")
     p.add_argument("--cache", type=int, default=2048)
     p.add_argument("--prefill", type=int, default=4)
-    p.add_argument("--source-id", help="repo@revision for a revision-specific recipe")
+    p.add_argument("--source-id", required=True, help="repo@full_commit_sha to verify against the Hub")
     a = p.parse_args()
     rc = olala_recipe(a.source_id)
     cfg = json.loads((a.snapshot / "config.json").read_text())
@@ -122,6 +124,10 @@ def main():
     if not 1 <= a.prefill <= a.cache <= min(cfg["max_position_embeddings"], cfg["slw_wsize"]):
         p.error("prefill and cache must fit the source attention window")
     names = {p.relative_to(a.snapshot).as_posix() for p in a.snapshot.rglob("*") if p.is_file()}
+    try:
+        verify_snapshot(a.snapshot, names, a.source_id)
+    except (ValueError, OSError, httpx.HTTPError) as e:
+        p.error(f"cannot verify snapshot against {a.source_id}: {e}")
     author = author_template(names, lambda name: (a.snapshot / name).read_text(), a.source_id)
     digest = hashlib.sha256(author.encode()).hexdigest() if author else None
     if digest != rc.template_sha256:

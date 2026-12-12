@@ -16,6 +16,7 @@ or raw-text continuations (verify_continuation.py). The exit gate selects the ma
 """
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field, replace
 
 
@@ -46,6 +47,22 @@ class Recipe:
 
 
 SNAPSHOT_SUFFIXES = (".safetensors", ".json", ".jinja", ".txt", ".model", ".tiktoken")
+
+
+def verify_snapshot(snapshot, names, source, *, optional_prefixes=()):
+    """Verify the family download set and any other local model data against the pinned tree."""
+    from huggingface_hub import HfApi
+    from source_files import verified_tree_files
+
+    repo, _, revision = source.rpartition("@")
+    if not repo or not re.fullmatch("[0-9a-f]{40}", revision):
+        raise ValueError("expected REPO@FULL_COMMIT_SHA")
+    tree = {f.path: f for f in HfApi().list_repo_tree(repo, revision=revision, recursive=True)
+            if hasattr(f, "size")}
+    required = {n for n in tree if n.endswith(SNAPSHOT_SUFFIXES) and not n.startswith(optional_prefixes)}
+    local_suffixes = (*SNAPSHOT_SUFFIXES, ".bin")
+    local = {n for n in names if n.endswith(local_suffixes)}
+    verified_tree_files(snapshot, revision, tree, sorted(required | local))
 
 
 OLALA_BASE = "OVHaiLLM/Olala-v1.0-mini-7A1B-base@7b631f39cd160dfe396c68a8564fef178e215c86"
