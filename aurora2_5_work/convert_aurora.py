@@ -2,7 +2,6 @@
 import argparse
 import hashlib
 import json
-import re
 import sys
 import tempfile
 from pathlib import Path
@@ -12,23 +11,7 @@ import httpx
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "scripts"), str(ROOT / "nanbeige_work")]
 from chat_template_dual import prove
-from remote_code import RECIPES, SNAPSHOT_SUFFIXES, aurora2_recipe, author_template
-from source_files import verified_tree_files
-
-
-def verify_snapshot(snapshot, names, source):
-    from huggingface_hub import HfApi
-
-    repo, _, revision = source.rpartition("@")
-    if not repo or not re.fullmatch("[0-9a-f]{40}", revision):
-        raise ValueError("expected REPO@FULL_COMMIT_SHA")
-    tree = {f.path: f for f in HfApi().list_repo_tree(repo, revision=revision, recursive=True)
-            if hasattr(f, "size")}
-    # convert.py omits the alternate precision copies. Check those too if present.
-    required = {n for n in tree if n.endswith(SNAPSHOT_SUFFIXES) and not n.startswith(("bf16/", "fp16/"))}
-    local_suffixes = (*SNAPSHOT_SUFFIXES, ".bin")
-    local = {n for n in names if n.endswith(local_suffixes)}
-    verified_tree_files(snapshot, revision, tree, sorted(required | local))
+from remote_code import RECIPES, aurora2_recipe, author_template, verify_snapshot
 
 
 def pack(snapshot, graph, shapes, cache, gen, template, tmp, output, add_start):
@@ -102,7 +85,7 @@ def main():
     names = {p.relative_to(snapshot).as_posix() for p in snapshot.rglob("*") if p.is_file()}
     if args.source_id is not None:
         try:
-            verify_snapshot(snapshot, names, args.source_id)
+            verify_snapshot(snapshot, names, args.source_id, optional_prefixes=("bf16/", "fp16/"))
         except (ValueError, OSError, httpx.HTTPError) as e:
             ap.error(f"cannot verify snapshot against {args.source_id}: {e}")
     author = author_template(names, lambda n: (snapshot / n).read_text())
