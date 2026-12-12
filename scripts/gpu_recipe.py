@@ -89,10 +89,7 @@ def gpu_rotary_embedding(config):
         yield
 
 
-DIRECT_WEIGHT_KEYS = {tfl.TensorType.FLOAT32: "direct_fp32_fc", tfl.TensorType.INT8: "direct_int8_fc"}
-
-
-def decode_form(model, signature, *, direct_weight_type=None):
+def decode_form(model, signature, *, direct_fp32=False, granite=False):
     graph = model.Subgraphs(signature.SubgraphIndex())
     k_lengths = []
     for i in range(signature.InputsLength()):
@@ -108,7 +105,8 @@ def decode_form(model, signature, *, direct_weight_type=None):
 
     composites = Counter()
     fp16_sources = set()
-    fc_weights = []
+    fc_weights = {}
+    router_outputs = set()
     for i in range(graph.OperatorsLength()):
         op = graph.Operators(i)
         code = model.OperatorCodes(op.OpcodeIndex()).BuiltinCode()
@@ -116,18 +114,27 @@ def decode_form(model, signature, *, direct_weight_type=None):
             if constant_weight(op.Inputs(0), tfl.TensorType.FLOAT16):
                 fp16_sources.add(op.Outputs(0))
         elif code == tfl.BuiltinOperator.FULLY_CONNECTED:
-            fc_weights.append(op.Inputs(1))
+            fc_weights[op.Outputs(0)] = op.Inputs(1)
+        elif code == tfl.BuiltinOperator.TOPK_V2:
+            router_outputs.add(op.Inputs(0))
         elif code == tfl.BuiltinOperator.STABLEHLO_COMPOSITE:
             table = op.BuiltinOptions2()
             options = tfl.StableHLOCompositeOptions()
             options.Init(table.Bytes, table.Pos)
             composites[options.Name().decode()] += 1
 
-    if direct_weight_type is not None:
-        key = DIRECT_WEIGHT_KEYS[direct_weight_type]
-        weight_form = {key: sum(constant_weight(w, direct_weight_type) for w in fc_weights)}
+    if granite:
+        # Keep the projection that chooses the experts in source precision.
+        weight_form = {
+            "direct_fp32_router_fc": sum(constant_weight(w, tfl.TensorType.FLOAT32)
+                                         for out, w in fc_weights.items() if out in router_outputs),
+            "direct_int8_fc": sum(constant_weight(w, tfl.TensorType.INT8)
+                                  for out, w in fc_weights.items() if out not in router_outputs),
+        }
+    elif direct_fp32:
+        weight_form = {"direct_fp32_fc": sum(constant_weight(w, tfl.TensorType.FLOAT32) for w in fc_weights.values())}
     else:
-        weight_form = {"fp16_dequantized_fc": sum(w in fp16_sources for w in fc_weights)}
+        weight_form = {"fp16_dequantized_fc": sum(w in fp16_sources for w in fc_weights.values())}
 
     return {
         "k_caches": len(k_lengths),
@@ -257,7 +264,7 @@ def check_graph_limits(path, *, model_type=None):
                         raise ValueError(f"{where}: tensor {j} has rank {rank} (GPU maximum 4)")
 
 
-def inspect_bundle(path, cache_length, prefill_lengths, *, direct_weight_type=None):
+def inspect_bundle(path, cache_length, prefill_lengths, *, direct_fp32=False, granite=False):
     """Read only FlatBuffer metadata. Check every decode in its own model section."""
     decodes = {}
     with path.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as data:
@@ -272,8 +279,13 @@ def inspect_bundle(path, cache_length, prefill_lengths, *, direct_weight_type=No
                 name = sig.SignatureKey().decode()
                 if not name.startswith("decode"):
                     continue
-                form = decode_form(model, sig, direct_weight_type=direct_weight_type)
-                weight_count = form[DIRECT_WEIGHT_KEYS.get(direct_weight_type, "fp16_dequantized_fc")]
+                form = decode_form(model, sig, direct_fp32=direct_fp32, granite=granite)
+                if granite:
+                    weight_count = form["direct_fp32_router_fc"] + form["direct_int8_fc"]
+                    if form["direct_fp32_router_fc"] != form["k_caches"]:
+                        raise ValueError(f"{name}: missing direct FP32 router projection {form}")
+                else:
+                    weight_count = form["direct_fp32_fc" if direct_fp32 else "fp16_dequantized_fc"]
                 if not {f"prefill_{n}" for n in prefill_lengths} <= keys:
                     raise ValueError(f"{name}: missing prefill signatures in {sorted(keys)}")
                 # One SDPA or the two matmuls (scores and values) per attention layer.
@@ -301,9 +313,8 @@ def export_checked(export, source, out_dir, kwargs, report, refuse, *, config):
         bundle = Path(tmp) / "model.litertlm"
         try:
             check_graph_limits(bundle, model_type=config.get("model_type"))
-            direct_type = {"ernie4_5": tfl.TensorType.FLOAT32, "granitemoe": tfl.TensorType.INT8}.get(config.get("model_type"))
             form = inspect_bundle(bundle, kwargs["cache_length"], kwargs["prefill_lengths"],
-                                  direct_weight_type=direct_type)
+                                  direct_fp32=config.get("model_type") == "ernie4_5", granite=granite)
         except ValueError as exc:
             refuse(report, "gpu_form_incomplete", str(exc),
                    "use the int8 recipe for this source or extend its GPU export")
