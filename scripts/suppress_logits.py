@@ -11,7 +11,7 @@ sys.path.append(str(Path(__file__).resolve().parents[1] / "tools" / "gpu_graph")
 from gpu_graph_retrofit import add_tensor, load_tflite, make_op, write_tflite
 
 
-def _add_mask(model, graph, index, ids):
+def _add_mask(model, graph, index, ids, source_vocab_size):
     logits = graph.tensors[index]
     dtype = {fb.TensorType.FLOAT16: "<f2", fb.TensorType.FLOAT32: "<f4"}.get(logits.type)
     if dtype is None or logits.shape is None or not len(logits.shape):
@@ -20,8 +20,14 @@ def _add_mask(model, graph, index, ids):
     signature = logits.shapeSignature
     if width <= 0 or (signature is not None and len(signature) and signature[-1] != width):
         raise ValueError("suppress_tokens requires a static logits vocabulary width")
-    if min(ids) < 0 or max(ids) >= width or len(ids) == width:
-        raise ValueError(f"suppress_tokens must leave a valid choice among {width} logits, IDs {min(ids)}..{max(ids)}")
+    vocab = width if source_vocab_size is None else source_vocab_size
+    if vocab <= 0 or width not in (vocab, vocab + (-vocab % 4)):
+        raise ValueError(f"suppress_tokens: unexpected logits width {width} for source vocabulary {vocab}")
+    if any(i < 0 or i >= vocab for i in ids) or len(ids) == vocab:
+        raise ValueError(f"suppress_tokens must leave a valid choice among {vocab} source IDs")
+    ids = ids.union(range(vocab, width))
+    if not ids:
+        return index
 
     def intermediate(name, tensor_type):
         tensor = copy(logits)
@@ -50,13 +56,13 @@ def _add_mask(model, graph, index, ids):
     return output
 
 
-def suppress_logits(source, destination, token_ids):
-    """Return the original path for an empty list, otherwise a separate masked graph."""
+def suppress_logits(source, destination, token_ids, *, source_vocab_size=None):
+    """Mask source IDs and synthetic alignment lanes in each logits output."""
     if token_ids is None:
-        return source
+        token_ids = []
     if not isinstance(token_ids, list) or any(type(i) is not int for i in token_ids):
         raise ValueError("suppress_tokens must be a list of integer token IDs")
-    if not token_ids:
+    if not token_ids and (source_vocab_size is None or source_vocab_size % 4 == 0):
         return source
     if Path(source).resolve() == Path(destination).resolve():
         raise ValueError("suppress_tokens requires a separate output graph")
@@ -94,7 +100,7 @@ def suppress_logits(source, destination, token_ids):
         graph = model.subgraphs[subgraph]
         if index not in graph.outputs:
             raise ValueError("suppress_tokens logits are missing from the subgraph outputs")
-        result = _add_mask(model, graph, index, ids)
+        result = _add_mask(model, graph, index, ids, source_vocab_size)
         for out in outputs:
             out.tensorIndex = result
     write_tflite(model, source, data_start, size, destination)
