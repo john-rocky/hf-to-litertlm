@@ -107,6 +107,8 @@ def main():
 
   parser = argparse.ArgumentParser()
   parser.add_argument("--chat-template", type=Path, help="embed this checked source template")
+  parser.add_argument("--locked-header", nargs=2, metavar=("UUID", "COMMIT_DATE"),
+                      help="pack the hybrid executor metadata and pin the bundle UUID and timestamp")
   args = parser.parse_args()
 
   DEC = os.environ.get("DEC", "out/qwen35vl-decoder")
@@ -164,10 +166,23 @@ def main():
   with open(md_path, "wb") as f:
     f.write(md.SerializeToString())
 
+  if args.locked_header:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+    from add_executor_metadata import build_pbtext, read_state_buffers
+    from convert import pin_system_metadata
+    buffers = read_state_buffers(sys.executable, prefill_decode)
+    if not buffers:
+      raise ValueError("decoder has no hybrid state inputs")
+    executor_path = Path(OUT) / "ExecutorMetadataProto.pbtext"
+    executor_path.write_text(build_pbtext(buffers))
+    pin_system_metadata(*args.locked_header)
+
   b = litertlm_builder.LitertLmFileBuilder()
   b.add_system_metadata(litertlm_builder.Metadata(
       key="Authors", value="", dtype=litertlm_builder.DType.STRING))
   b.add_llm_metadata(md_path)
+  if args.locked_header:
+    b.add_executor_metadata(str(executor_path))
   b.add_hf_tokenizer(hf_tok)
   b.add_tflite_model(embedder, litertlm_builder.TfLiteModelType.EMBEDDER)
   # DEC_ACT: the gated-delta decoder needs fp32 activations on GPU (the 8/12

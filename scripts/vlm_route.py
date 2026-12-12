@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -194,7 +195,7 @@ def run(cv, args, report, info, api, out_dir, cfg):
     sha = report["revision"]
     report["stage"] = "gate"
     decisions = report["decisions"]
-    decisions.update(task="vlm", model_type=cfg.get("model_type"), lock=False)
+    decisions.update(task="vlm", model_type=cfg.get("model_type"), lock=True)
     if not supports(cfg):
         cv.refuse(report, "vlm_architecture",
                   f"--task vlm needs qwen3_5 with vision_config (got {cfg.get('model_type')!r})",
@@ -228,7 +229,7 @@ def run(cv, args, report, info, api, out_dir, cfg):
     cv.verify_source(report, api, args.model, sha, snap, metadata, cached)
     stage("template")
     sys.path.insert(0, str(SCRIPTS))
-    from fixtures import IMAGES
+    from fixtures import ARCHIVE, IMAGES
     from vision_ops import op_hist
 
     try:
@@ -273,13 +274,15 @@ def run(cv, args, report, info, api, out_dir, cfg):
 
     cli = cv.resolve_litert_lm_cli()
     if not cli:
-        cv.fail("litert-lm is required to pack executor metadata", stage="gate", hint="run uv sync")
+        cv.fail("litert-lm is required to run the bundle checks", stage="gate", hint="run uv sync")
     stage("fetch")
     snap, cached = cv.download_source(report, args.model, sha, names)
-    cv.verify_source(report, api, args.model, sha, snap, names, cached)
+    files = cv.verify_source(report, api, args.model, sha, snap, names, cached)
     tc = cv.toolchain_info()
     report["toolchain"] = {k: tc[k] for k in ("id", "python", "pinned_env", "uv_lock_sha256")}
     bundle = out_dir / f"{args.model.split('/')[-1]}-VL_int8.litertlm"
+    commit_date = decisions["commit_date"]
+    header_uuid = str(uuid.uuid5(uuid.NAMESPACE_URL, f"{args.model}@{sha}#vlm-int8#{tc['id']}"))
     with tempfile.TemporaryDirectory(dir=out_dir, prefix="vlm-") as temp:
         work = Path(temp)
         fixtures = work / "fixtures"
@@ -296,6 +299,7 @@ def run(cv, args, report, info, api, out_dir, cfg):
         command([*git, "apply", PATCH])
         command([sys.executable, SCRIPTS / "fixtures.py", fixtures])
 
+        fixture_hashes = {name: cv.sha256_file(fixtures / name) for name in IMAGES}
         stage("convert")
         start = time.monotonic()
         command([sys.executable, SCRIPTS / "convert_qwen35_vision.py", vis], **env)
@@ -325,21 +329,39 @@ def run(cv, args, report, info, api, out_dir, cfg):
         stage("bundle")
         template_path = work / "chat_template.bundle.jinja"
         template_path.write_text(template)
-        command([sys.executable, SCRIPTS / "build_qwen35vl_bundle.py", "--chat-template", template_path],
+        command([sys.executable, SCRIPTS / "build_qwen35vl_bundle.py", "--chat-template", template_path,
+                 "--locked-header", header_uuid, commit_date],
                 DEC=str(dec), VIS=str(vis),
                 TOK=str(bundle_tokenizer(snap, work)), VENC=ENCODER, VADP=ADAPTER, DEC_ACT="fp32",
-                CACHE="4096", OUT_DIR=temp, OUT_NAME="raw.litertlm")
-        # The raw float decoder alone can take several GB. Packing executor metadata
-        # needs only the raw bundle, and temporarily unpacks its sections again.
+                CACHE="4096", OUT_DIR=temp, OUT_NAME=bundle.name)
         for directory in (dec, vis, checkout):
             shutil.rmtree(directory)
         packed = work / bundle.name
-        command([sys.executable, ROOT / "scripts/add_executor_metadata.py", work / "raw.litertlm",
-                 packed, "--litert-lm", cli])
+        ident = cv.bundle_identity(packed)
+        ident["system_metadata_pinned"] = (ident["system_metadata"]["uuid"] == header_uuid and
+                                           ident["system_metadata"]["creation_timestamp"] == commit_date)
+        if not ident["system_metadata_pinned"]:
+            cv.fail("packed header differs from the pinned recipe", stage="bundle")
         packed.replace(bundle)
-        (work / "raw.litertlm").unlink()
-        report.update(bundle=str(bundle), bundle_bytes=bundle.stat().st_size)
-        decisions["executor_metadata"] = "retrofitted"
+        decisions["executor_metadata"] = "packed from decoder state inputs"
+        lock_path = out_dir / f"{args.model.split('/')[-1]}.lock.json"
+        lock = {
+            "lock_version": cv.LOCK_VERSION, "task": "vlm",
+            "command": f"{cv.COMMAND} {args.model} --revision {sha} --task vlm --recipe int8",
+            "source": {"repo": args.model, "revision": sha, "commit_date": commit_date, "files": files},
+            "recipe": {"id": "int8", "export_kwargs": {"cache_length": 4096, "prefill_lengths": PREFILL,
+                       "externalize_embedder": True, "single_token_embedder": True},
+                       "image_size": 512, "encoder": ENCODER, "adapter": ADAPTER, "decoder_activation": "fp32",
+                       "float_fc_regex": FLOAT_FC, "exporter": decisions["decoder_exporter"],
+                       "patch_sha256": cv.sha256_file(PATCH), "fixtures": ARCHIVE,
+                       "fixture_sha256": fixture_hashes},
+            "template": {"sha256": cv.sha256_file(template_path)},
+            "toolchain": tc, "converter": cv.converter_info(), "bundle": ident, "check": None,
+            "process": {"PYTHONHASHSEED": os.environ.get("PYTHONHASHSEED")},
+            "built_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "host": cv.host_info(),
+        }
+        cv.write_lock(lock_path, lock)
+        report.update(bundle=str(bundle), bundle_bytes=ident["size"], lock=str(lock_path))
         rendered = cv.read_runtime_renders(bundle, fixtures / next(iter(IMAGES)))
         live = rendered.pop("live_two_turn")
         decisions["live_two_turn"] = live
@@ -383,4 +405,4 @@ def run(cv, args, report, info, api, out_dir, cfg):
                 args.reference = None  # no source answers were written: score with the plain bar
             report["image_gate_seconds"] = round(time.monotonic() - image_start)
             cv.write_report(report)
-    cv.finish_conversion(args, report, out_dir, bundle, None, None, gate_backend="cpu")
+    cv.finish_conversion(args, report, out_dir, bundle, lock, lock_path, gate_backend="cpu")
