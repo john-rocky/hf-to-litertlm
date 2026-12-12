@@ -74,6 +74,7 @@ class GpuSuppressTokens(unittest.TestCase):
                     for key, n in [("decode", 1), ("prefill_3", 3)]:
                         scores = np.arange(n * 12, dtype=np.float32).reshape(1, n, 12)
                         got = runtime.get_signature_runner(key)(scores=scores)["logits"]
+                        scores -= scores.max(axis=-1, keepdims=True)
                         scores[..., [7, 9]] = -65504
                         np.testing.assert_array_equal(got, scores)
 
@@ -160,5 +161,65 @@ class GpuSuppressTokens(unittest.TestCase):
                         self.assertTrue(np.isfinite(sampled).all())
                         banned = sampled[..., [1, 11]]
                         self.assertTrue((banned.max() < np.delete(sampled, [1, 11], axis=-1).min()))
-                        np.testing.assert_array_equal(sampled[..., 4:8], scores[..., 4:8])
+                        self.assertTrue((sampled[..., 8] == 0).all())
                         self.assertTrue(np.isfinite(sampled * 0 + sampler(-65504)).all())
+
+    def test_allowed_argmax_and_zero_banned_mass(self):
+        from suppress_logits import suppress_logits
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src, dst = Path(tmp) / "source", Path(tmp) / "masked"
+            for dtype, fmt in [(np.float32, fb.TensorType.FLOAT32), (np.float16, fb.TensorType.FLOAT16)]:
+                write_logits_graph(src, fmt)
+                suppress_logits(src, dst, [1], source_vocab_size=9)
+                decode = Interpreter(model_path=str(dst)).get_signature_runner("decode")
+                limit = np.finfo(dtype).max
+                pairs = [(-65472, -65472), (1, np.nextafter(dtype(1), dtype(2))), (-limit, limit)]
+                if dtype == np.float32:
+                    pairs += [(70000, 80000), (-90000, -80000), (0, np.finfo(dtype).tiny),
+                              (0, np.nextafter(dtype(0), dtype(1))),
+                              (-np.nextafter(dtype(0), dtype(1)), 0)]
+                for left, right in pairs:
+                    src_scores = np.full((1, 1, 12), -limit, dtype)
+                    src_scores[..., [0, 2]] = [left, right]
+                    forbidden = [1, 9, 10, 11]
+                    src_scores[..., forbidden] = limit
+                    logits = decode(scores=src_scores)["logits"].flatten()
+                    for sampler in (np.float16, np.float32):
+                        buf = logits.astype(sampler).astype(np.float32)
+                        self.assertEqual(buf.argmax(), 0 if left == right else 2)
+                        self.assertTrue(np.isfinite(buf).all())
+                        # At the hottest supported temperature even an unfiltered
+                        # softmax assigns exactly zero mass to every forbidden ID.
+                        masses = np.exp((buf - buf.max()) / np.float32(100))
+                        np.testing.assert_array_equal(masses[forbidden], 0)
+                        self.assertGreater(masses.sum(), 0)
+
+    def test_refuse_unaligned_granite_output(self):
+        from suppress_logits import suppress_logits
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src, dst = Path(tmp) / "source", Path(tmp) / "masked"
+            write_logits_graph(src)
+            model = fb.ModelT.InitFromPackedBuf(src.read_bytes(), 0)
+            for graph in model.subgraphs:
+                graph.tensors[0].shape = [*graph.tensors[0].shape[:-1], 9]
+            src.write_bytes(flat.convert_object_to_bytearray(model))
+            with self.assertRaisesRegex(ValueError, "unexpected logits width 9"):
+                suppress_logits(src, dst, [], source_vocab_size=9)
+
+    def test_distinct_source_winners_survive_narrowing(self):
+        from suppress_logits import suppress_logits
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src, dst = Path(tmp) / "source", Path(tmp) / "masked"
+            write_logits_graph(src)
+            suppress_logits(src, dst, [1])
+            run = Interpreter(model_path=str(dst)).get_signature_runner("decode")
+            for left, right in [(70000, 80000), (-90000, -80000),
+                                (0, np.nextafter(np.float32(0), np.float32(1)))]:
+                scores = np.full((1, 1, 12), np.finfo(np.float32).min, np.float32)
+                scores[..., [0, 1, 2]] = [left, np.finfo(np.float32).max, right]
+                logits = run(scores=scores)["logits"]
+                for dtype in (np.float32, np.float16):
+                    self.assertEqual(logits.astype(dtype).argmax(), 2)
