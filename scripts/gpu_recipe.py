@@ -58,6 +58,24 @@ def phi_gpu_layer_norms(config):
 
 
 @contextmanager
+def ernie_gpu_row_scales():
+    from unittest.mock import patch
+    import numpy as np
+    from ai_edge_quantizer.algorithms.uniform_quantize import octav
+
+    guess = octav._guess_clipping_with_octav
+
+    def positive_bounds(*args, **kwargs):
+        bounds = guess(*args, **kwargs)
+        # OCTAV clips after the quantizer's 1e-9 minimum bound. An all-zero
+        # row (e.g. a padding embedding) would otherwise have a zero scale.
+        return np.maximum(bounds, 1e-9, out=bounds)
+
+    with patch.object(octav, "_guess_clipping_with_octav", positive_bounds):
+        yield
+
+
+@contextmanager
 def gpu_composite_indices():
     from unittest.mock import patch
     from litert_torch.backend.composite import StableHLOCompositeBuilder
@@ -379,9 +397,10 @@ def export_checked(export, source, out_dir, kwargs, report, refuse, *, config):
         granite = model_type == "granitemoe"
         if granite:
             from granite_gpu import granite_gpu_export
-        phi = model_type == "phi"
-        with (gpu_composite_indices() if granite or phi else nullcontext(),
+        direct_int8 = model_type in {"phi", "ernie4_5"}
+        with (gpu_composite_indices() if granite or direct_int8 else nullcontext(),
               granite_gpu_export() if granite else nullcontext(),
+              ernie_gpu_row_scales() if model_type == "ernie4_5" else nullcontext(),
               gpu_rotary_embedding(config), phi_gpu_layer_norms(config),
               gpu_llm_metadata(source_vocab_size=config["vocab_size"] if granite else None)):
             export(model=str(source), output_dir=tmp, **kwargs)
@@ -389,7 +408,7 @@ def export_checked(export, source, out_dir, kwargs, report, refuse, *, config):
         try:
             check_graph_limits(bundle, model_type=model_type)
             form = inspect_bundle(bundle, kwargs["cache_length"], kwargs["prefill_lengths"],
-                                  direct_fp32=model_type == "ernie4_5", granite=granite, direct_int8=phi)
+                                  granite=granite, direct_int8=direct_int8)
         except ValueError as exc:
             refuse(report, "gpu_form_incomplete", str(exc),
                    "use the int8 recipe for this source or extend its GPU export")
