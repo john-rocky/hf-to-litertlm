@@ -1,5 +1,7 @@
 """Bind the same per-row int8 constants to both signatures, one checkpoint matrix at a time."""
 from collections import defaultdict
+from pathlib import Path
+import sys
 
 import flatbuffers
 import numpy as np
@@ -8,6 +10,10 @@ from ai_edge_quantizer import qtyping
 from ai_edge_quantizer.algorithms.uniform_quantize import uniform_quantize_tensor as uq
 from safetensors import safe_open
 import torch
+
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from gpu_scalars import promote_gpu_scalars
 
 
 class WeightInputs(torch.nn.Module):
@@ -24,45 +30,6 @@ def structure(model):
     builder = flatbuffers.Builder(1024)
     builder.Finish(model.Pack(builder), file_identifier=b"TFL3")
     return builder.Output()
-
-
-def promote_gpu_scalars(model, graph):
-    """Keep singleton operands after lowering has folded broadcasts and introduced scalar axes."""
-    scalar = {i for i, tensor in enumerate(graph.tensors) if tensor.shape is not None and len(tensor.shape) == 0}
-    if scalar.intersection(graph.inputs) or scalar.intersection(graph.outputs):
-        raise ValueError("unexpected scalar in Coatl signature")
-    builtin = fb.BuiltinOperator
-    codes = {code.builtinCode: i for i, code in enumerate(model.operatorCodes)}
-    elementwise = {builtin.ADD, builtin.SUB, builtin.MUL, builtin.MINIMUM, builtin.MAXIMUM,
-                   builtin.GREATER, builtin.CAST}
-    aliases = {}
-    operators = []
-    for op in graph.operators:
-        code = model.operatorCodes[op.opcodeIndex].builtinCode
-        if code == builtin.RESHAPE and op.outputs[0] in scalar:
-            # input_pos[0] squeezes an already sliced [1] position to []. Keep the slice.
-            index, = op.outputs
-            if list(graph.tensors[op.inputs[0]].shape) != [1]:
-                raise ValueError("unexpected input shape for Coatl scalar reshape")
-            aliases[index] = op.inputs[0]
-            continue
-        if code == builtin.PACK and scalar.intersection(op.inputs):
-            # Stacking scalar cache offsets on axis 0 becomes concatenating [1] offsets.
-            if op.builtinOptions.axis != 0 or not all(i in scalar for i in op.inputs):
-                raise ValueError("unexpected Coatl scalar pack")
-            op.opcodeIndex = codes[builtin.CONCATENATION]
-            op.builtinOptionsType = fb.BuiltinOptions.ConcatenationOptions
-            op.builtinOptions = fb.ConcatenationOptionsT(axis=0)
-        elif scalar.intersection(op.inputs) or scalar.intersection(op.outputs):
-            # CUMSUM reads a one-element axis. RESHAPE preserves the number of elements.
-            if code not in elementwise and code not in (builtin.CUMSUM, builtin.RESHAPE):
-                raise ValueError(f"unexpected scalar on Coatl builtin {code}")
-        if aliases.keys() & set(op.inputs):
-            op.inputs = [aliases.get(i, i) for i in op.inputs]
-        operators.append(op)
-    graph.operators = operators
-    for i in scalar:
-        graph.tensors[i].shape = [1]
 
 
 def bind_weights(snapshot, graph, output, *, gpu=False):

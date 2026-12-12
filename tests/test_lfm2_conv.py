@@ -38,6 +38,41 @@ class StockLfm2Conv(unittest.TestCase):
                 torch.testing.assert_close(actual[:, :end - start], expected[:, start:end])
         torch.testing.assert_close(cache.layers[0].conv_states, expected_state)
 
+    @torch.no_grad()
+    def test_exported_prefill_and_decode_padding(self):
+        from ai_edge_litert import schema_py_generated as fb
+        from litert_torch._convert.interface import Converter
+
+        class ShortConv(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                config = Lfm2Config(hidden_size=8, num_hidden_layers=1, layer_types=["conv"], conv_L_cache=3)
+                self.conv = Lfm2ShortConv(config, 0)
+
+            def forward(self, hidden, state, positions):
+                layer = SimpleNamespace(conv_states=state)
+                output = self.conv(hidden, SimpleNamespace(layers=[layer]), positions)
+                return output, layer.conv_states
+
+        conv = Converter()
+        module = ShortConv().eval()
+        for length in (1, 4, 8):
+            name = "decode" if length == 1 else f"prefill_{length}"
+            conv.add_signature(name, module, (torch.ones(1, length, 8), torch.ones(1, 8, 2),
+                                               torch.arange(length, dtype=torch.int32)))
+        with stock_lfm2_conv({"model_type": "lfm2"}):
+            model = fb.Model.GetRootAs(conv.convert(strict_export=False, lightweight_conversion=True).model_content())
+
+        for i in range(model.SignatureDefsLength()):
+            sig = model.SignatureDefs(i)
+            graph = model.Subgraphs(sig.SubgraphIndex())
+            with self.subTest(signature=sig.SignatureKey()):
+                for j in range(graph.OperatorsLength()):
+                    op = graph.Operators(j)
+                    if model.OperatorCodes(op.OpcodeIndex()).BuiltinCode() in (fb.BuiltinOperator.PAD, fb.BuiltinOperator.PADV2):
+                        shape = tuple(graph.Tensors(op.Inputs(1)).ShapeAsNumpy())
+                        self.assertIn(shape, ((3, 2), (4, 2)))
+
     def test_other_families_keep_their_forward(self):
         original = Lfm2ShortConv.forward
         with stock_lfm2_conv({"model_type": "llama"}):

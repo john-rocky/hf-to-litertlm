@@ -1630,7 +1630,7 @@ def deepseek_v2_real_rope(stack):
 
 
 @contextmanager
-def stock_lfm2_conv(config):
+def stock_lfm2_conv(config, *, int4=False):
     """Use the runtime positions to initialize and advance LFM2's short-conv state."""
     if config.get("model_type") != "lfm2":
         yield
@@ -1647,12 +1647,31 @@ def stock_lfm2_conv(config):
             layer = past_key_values.layers[self.layer_idx]
             # LiteRT-LM 0.18 can retain the previous Session's state at step zero.
             layer.conv_states = torch.where(cache_position[0] == 0, 0.0, layer.conv_states)
-            # The stock forward derives the real prefix from increasing positions
-            # when no mask is supplied. The runtime zero-fills the unused positions.
-            valid_mask = None
+            # The runtime zero-fills unused positions. A slice assignment in
+            # the stock fallback lowers to a rank-one PAD on the comparisons.
+            first = torch.ones_like(cache_position[:1], dtype=torch.bool)
+            valid_mask = torch.cat((first, cache_position[1:] > cache_position[:-1]))
         return forward(self, hidden_states, past_key_values, cache_position, attention_mask, valid_mask)
 
-    with patch.object(Lfm2ShortConv, "forward", conv):
+    with ExitStack() as stack:
+        stack.enter_context(patch.object(Lfm2ShortConv, "forward", conv))
+        if int4:
+            from ai_edge_quantizer.utils import tfl_flatbuffer_utils
+            from gpu_scalars import promote_gpu_scalars
+
+            # Normalize the in-memory decoder before quantization, so the
+            # quantizer handles both embedded and external weight offsets.
+            read = tfl_flatbuffer_utils.read_model
+
+            def read_model(path):
+                model = read(path)
+                graphs = {s.subgraphIndex for s in model.signatureDefs or ()
+                          if s.signatureKey == b"decode" or re.fullmatch(rb"prefill_\d+", s.signatureKey)}
+                for index in graphs:
+                    promote_gpu_scalars(model, model.subgraphs[index])
+                return model
+
+            stack.enter_context(patch.object(tfl_flatbuffer_utils, "read_model", read_model))
         yield
 
 
@@ -2702,7 +2721,7 @@ def convert_model(sources):
         from litert_torch.generative.export_hf.export import export
         t0 = time.time()
         try:
-            with stock_mla_cache(src_cfg), stock_lfm2_conv(src_cfg):
+            with stock_mla_cache(src_cfg), stock_lfm2_conv(src_cfg, int4=args.int4):
                 if gpu:
                     from gpu_recipe import export_checked
                     export_checked(export, export_src, out_dir, export_kwargs, report, refuse)
