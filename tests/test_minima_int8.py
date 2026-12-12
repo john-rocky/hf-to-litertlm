@@ -70,3 +70,59 @@ class MinimaInt8(unittest.TestCase):
                                                  (0, rows, rows))
                                 self.assertFalse(q.ZeroPointAsNumpy().any())
                         self.assertCountEqual(seen, [1, 12, 12])
+
+    def test_klm_base_int8_inputs(self):
+        import json
+        from subprocess import CompletedProcess
+        import convert
+        from litert_lm_builder.runtime.proto import llm_metadata_pb2
+        from remote_code import KLM_BASE, klm_recipe
+
+        # Exercise the pinned base model dispatch, quantizer and packer with
+        # two small blocks (one recurrent and one attention) and no Hub access.
+        cfg = dict(hidden_size=16, intermediate_size=32, num_hidden_layers=2, attention_every=2,
+                   num_attention_heads=4, num_key_value_heads=2, rope_theta=10000., rms_norm_eps=1e-6,
+                   gdn_heads=2, gdn_head_dim=8, decay_floor=-20., gdn_norm_eps=1e-5,
+                   vocab_size=40, n_bigrams=12, n_trigrams=8, ngram_dim=8, eos_token_id=2)
+        model = convert_klm.ke.KLMStatic(cfg, [16]).eval()
+        with torch.no_grad():
+            model.queries.normal_()
+            model.blocks[0].mixer.conv_w.normal_()
+        name, revision = KLM_BASE.split("@")
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            (directory / "tokenizer.json").write_text("{}")
+            (directory / "tokenizer_config.json").write_text("{}")
+            (directory / "generation_config.json").write_text(json.dumps({"suppress_tokens": [39]}))
+
+            def run_writer(cmd, **kwargs):
+                with patch.object(sys, "argv", [*cmd[1:], "--cache", "32", "--prefill", "16"]), \
+                        patch.object(convert_klm, "build_model", return_value=(cfg, model)):
+                    return CompletedProcess(cmd, convert_klm.main())
+
+            report = {"decisions": {"remote_recipe": {"model_type": "klm"}}}
+            with patch("huggingface_hub.snapshot_download", return_value=tmp), \
+                    patch.object(convert, "subprocess") as subprocess:
+                subprocess.run.side_effect = run_writer
+                bundle = convert.convert_via_remote_recipe(report, klm_recipe(KLM_BASE), name, revision,
+                                                          directory, "KLM-1.6", "int8")
+            build = json.loads((directory / "build.json").read_text())
+            graph = fb.Model.GetRootAs(Path(build["tflite"]).read_bytes(), 0)
+            self.assertEqual(graph.SignatureDefsLength(), 2)
+            for i in range(graph.SignatureDefsLength()):
+                sig = graph.SignatureDefs(i)
+                g = graph.Subgraphs(sig.SubgraphIndex())
+                with self.subTest(signature=sig.SignatureKey()):
+                    inputs = {s.Name().decode(): g.Tensors(s.TensorIndex()).Type()
+                              for s in (sig.Inputs(j) for j in range(sig.InputsLength()))}
+                    states = {f"kv_cache_{k}": fb.TensorType.FLOAT32 for k in model.state_shapes(32)}
+                    self.assertEqual(inputs, {"tokens": fb.TensorType.INT32, "input_pos": fb.TensorType.INT32,
+                                              "mask": fb.TensorType.FLOAT32, **states})
+                    tables = []
+                    for j in range(g.OperatorsLength()):
+                        op = g.Operators(j)
+                        if graph.OperatorCodes(op.OpcodeIndex()).BuiltinCode() == fb.BuiltinOperator.EMBEDDING_LOOKUP:
+                            tables.append(g.Tensors(op.Inputs(1)).Type())
+                    self.assertEqual(tables, [fb.TensorType.FLOAT32] * 3)
+            metadata = llm_metadata_pb2.LlmMetadata.FromString(bundle.with_suffix(".llm_metadata.pb").read_bytes())
+            self.assertFalse(metadata.HasField("suppress_tokens"))
