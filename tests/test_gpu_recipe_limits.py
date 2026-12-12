@@ -50,9 +50,9 @@ def model(op, shape, signature, composite=None, expose_body=False):
     return buf.Output()
 
 
-def bundle(directory, op, shape, signature, **kwargs):
+def bundle(directory, op, shape, signature, *, decoder_op=fb.BuiltinOperator.ADD, **kwargs):
     builder = lm.LitertLmFileBuilder()
-    for kind, data in ((lm.TfLiteModelType.PREFILL_DECODE, model(fb.BuiltinOperator.ADD, [1], [])),
+    for kind, data in ((lm.TfLiteModelType.PREFILL_DECODE, model(decoder_op, [1], [])),
                        (lm.TfLiteModelType.EMBEDDER, model(op, shape, signature, **kwargs))):
         path = directory / f"{kind.value}.tflite"
         path.write_bytes(data)
@@ -87,6 +87,29 @@ class GpuRecipeLimits(unittest.TestCase):
                     export_checked(export,
                                    "fixture", out, dict(cache_length=8, prefill_lengths=[2]), {}, refuse, config={})
                 self.assertEqual(existing.read_bytes(), b"previous export")
+
+    def test_ernie_rejects_decoder_lookup_and_dequantize(self):
+        for name in ("EMBEDDING_LOOKUP", "DEQUANTIZE"):
+            op = getattr(fb.BuiltinOperator, name)
+            with self.subTest(op=name), tempfile.TemporaryDirectory() as tmp:
+                def export(model, output_dir, **kwargs):
+                    bundle(Path(output_dir), op, [1], [], decoder_op=op)
+
+                def refuse(report, reason, detail, action):
+                    self.assertEqual(reason, "gpu_form_incomplete")
+                    raise ValueError(detail)
+
+                with self.assertRaisesRegex(ValueError, rf"section 0 subgraph 1 .*op 0 {name}"):
+                    export_checked(export, "fixture", Path(tmp), dict(cache_length=8, prefill_lengths=[2]),
+                                   {}, refuse, config={"model_type": "ernie4_5"})
+
+    def test_lookup_and_dequantize_in_embedder_or_stock_control(self):
+        for op in (fb.BuiltinOperator.EMBEDDING_LOOKUP, fb.BuiltinOperator.DEQUANTIZE):
+            with self.subTest(op=op), tempfile.TemporaryDirectory() as tmp:
+                path = bundle(Path(tmp), op, [1], [])
+                check_graph_limits(path, model_type="ernie4_5")
+                path = bundle(Path(tmp), op, [1], [], decoder_op=op)
+                check_graph_limits(path, model_type="qwen3")
 
     def test_rank_four_and_unused_opcode_are_allowed(self):
         with tempfile.TemporaryDirectory() as tmp:
