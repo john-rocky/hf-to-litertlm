@@ -3118,6 +3118,12 @@ def finish_conversion(args, report, out_dir, bundle, lock, lock_path, *, recipe=
             passed = False  # a source run's reference holds each answer it gives, not only as many
             print(f"   convert.py: the count passes, but the bundle is wrong on {', '.join(gate['lost'])}, which "
                   f"the source model answers right: FAIL")
+        if "image_gate" in report:
+            image = report["image_gate"]
+            combined = dict(gate or {}, text_passed=bool(gate and passed and gate["passed"]),
+                            image=image)
+            combined["passed"] = combined["text_passed"] and image["passed"]
+            write_json(own_gate, combined)
         if own_gate.exists():
             own_gate.replace(gate_json)
         # If the echo also needs a comparison, ask it during the same float32 load.

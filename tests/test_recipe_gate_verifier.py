@@ -22,12 +22,14 @@ class RecipeGateVerifier(unittest.TestCase):
         self.cli = str(self.out / "bin" / "litert-lm")
         self.recipe = convert.HYBRID_RECIPE["granitemoehybrid"]
 
-    def check_gate(self, platform, recipe, expect_cli):
+    def check_gate(self, platform, recipe, expect_cli, image=None):
         bundle = self.out / "model_int8.litertlm"
         bundle.touch()
         args = SimpleNamespace(no_gate=False, smoke=False, gate_script=None,
                                reference=None, min_correct=6)
         report = {"output_dir": str(self.out), "bundle_bytes": 0, "model": "org/model", "revision": "pinned"}
+        if image is not None:
+            report["image_gate"] = image
         score = {"score": 8, "of": 8, "passed": True, "degenerate": False}
         check = {"engine": "test", "backend": "cpu", "seconds": 0, "answer_head": "pineapple",
                  "pass": True, "arithmetic": {"answer_head": "42"}}
@@ -55,7 +57,12 @@ class RecipeGateVerifier(unittest.TestCase):
             convert.finish_conversion(args, report, self.out, bundle, None, None,
                                       recipe=recipe, gate_backend="cpu")
         run.assert_called_once()
-        self.assertEqual(stopped.exception.code, 0)
+        self.assertEqual(stopped.exception.code, int(image is not None and not image["passed"]))
+        if image is not None:
+            combined = json.loads((self.out / "gate.json").read_text())
+            self.assertTrue(combined["text_passed"])
+            self.assertEqual(combined["image"], image)
+            self.assertEqual(combined["passed"], image["passed"])
         expected = dict(score)
         if expect_cli:
             expected.update(engine="litert-lm CLI (scripts/litert_lm_cli_verifier.py)", backend="cpu")
@@ -79,3 +86,7 @@ class RecipeGateVerifier(unittest.TestCase):
     def test_stock_on_mac_uses_cli_even_with_mac_binary_present(self):
         self.mac_verifier.touch(mode=0o755)
         self.check_gate("darwin", None, expect_cli=True)
+
+
+    def test_image_failure_is_part_of_the_published_gate(self):
+        self.check_gate("linux", None, True, image={"passed": False, "first_token_flips": 2})

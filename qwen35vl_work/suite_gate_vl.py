@@ -27,7 +27,8 @@ def score(got, want, n_tok):
   g, w = got[:n_tok], want[:n_tok]
   prefix = n_tok if g == w else next((i for i, (a, b) in enumerate(zip(g, w)) if a != b),
                                       min(len(g), len(w)))
-  return {"exact": g == w, "first_div": prefix, "n_ref": len(w)}
+  return {"exact": g == w, "first_div": prefix, "n_ref": len(w),
+          "first_id": next(iter(g), None), "reference_first_id": next(iter(w), None)}
 
 
 def summary(rows, prefixes, allow_empty=False):
@@ -49,6 +50,15 @@ def image_result(rows):
     control = summary(blanks, [b["first_div"] for b in blanks], allow_empty=True)
     result["blank_control"] = {**control, "exact": sum(b["exact"] for b in blanks)}
     result["passed"] &= control["valid"] == len(rows) and result["median_first_div"] > control["median_first_div"]
+  result["thresholds"] = {
+      "valid": {"score": result["valid"], "eq": len(IMAGES) * len(PROMPTS)},
+      "first_token_flips": {"score": result["first_token_flips"], "max": 1},
+      "median_first_div": {"score": result["median_first_div"], "min": 3,
+                           "greater_than_other_photos": result["other_photo_median"]},
+  }
+  if "blank_control" in result:
+    result["thresholds"]["median_first_div"]["greater_than_blank"] = control["median_first_div"]
+    result["thresholds"]["valid_blank"] = {"score": control["valid"], "eq": len(rows)}
   return result
 
 
