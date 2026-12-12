@@ -25,6 +25,29 @@ class ContinuationGate(unittest.TestCase):
                 self.assertEqual(result["common_prefix"], 2)
                 self.assertEqual(result["input_match"], same)
 
+    def test_restart_credit_requires_a_nonblank_initial_reply(self):
+        tok = SimpleNamespace(encode=lambda text, **kw: list(text.encode()),
+                              decode=lambda ids, **kw: bytes(ids).decode())
+        expected = "\n    if n <= "
+        ids = tok.encode("code:")
+
+        def result(text, reply):
+            return dict(text=text, bundle_text=reply, bundle_prompt_ids=tok.encode(text),
+                        prefilled=len(tok.encode(text)))
+
+        def restart(engine, text, budget):
+            offset = len(text) - len("code:")
+            return result(text, expected[offset:offset + budget])
+
+        for raw, matched in (("\t\n   ", False), ("", False), ("\n    return", True)):
+            with self.subTest(raw=raw), patch.object(vc, "generate", side_effect=restart):
+                row = dict(prompt="code:", source_prompt_ids=ids, source_text=expected,
+                           source_generated_ids=tok.encode(expected))
+                vc.check_prompt(None, tok, row, [], [], result("code:", raw))
+                self.assertGreaterEqual(row["credit"], vc.MIN_CREDIT)
+                self.assertEqual(row["matched"], matched)
+                self.assertEqual(row["checks"][0]["bundle_text"], raw)
+
     def test_exit_uses_the_continuations_and_requires_a_fresh_verdict(self):
         args = SimpleNamespace(no_gate=False, smoke=False, gate_script=None, min_correct=6)
         for writes_result in (True, False):
