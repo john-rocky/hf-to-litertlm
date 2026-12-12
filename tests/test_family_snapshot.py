@@ -1,6 +1,7 @@
 """Exercise the family CLIs with tiny files and a pinned, offline Hub tree."""
 import hashlib
 import io
+import json
 import sys
 import tempfile
 import unittest
@@ -10,6 +11,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from olala_work import convert_olala
+from remote_code import MINSPARK_17, minspark_recipe
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -128,3 +130,19 @@ class OlalaSnapshot(SnapshotChecks, unittest.TestCase):
         self.tokenizer.assert_not_called()
         self.load.assert_not_called()
         self.assertFalse(self.out.exists())
+
+
+class MinSparkSnapshot(SnapshotChecks, unittest.TestCase):
+    source = MINSPARK_17
+    family = "minspark"
+    recipes = ("int8",)
+
+    def config_files(self):
+        return {"config.json": json.dumps(minspark_recipe(self.source).requires).encode()}
+
+    def setUp(self):
+        super().setUp()
+        self.enterContext(patch.object(sys, "path", [str(ROOT / "minspark_work"), *sys.path]))
+        from minspark_work import convert_minspark
+        self.writer = convert_minspark
+        self.load = self.enterContext(patch.object(self.writer, "load", side_effect=LoaderReached))

@@ -5,6 +5,8 @@ import sys
 import tempfile
 from pathlib import Path
 
+import httpx
+
 from minspark_model import load
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -12,7 +14,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(ROOT / "nanbeige_work"))
 from convert_nanbeige import export_graph, quantize, verify_tokenizer
 from klm_work.convert_klm import bundle
-from remote_code import author_template, minspark_recipe
+from remote_code import author_template, minspark_recipe, verify_snapshot
 
 PREFILL = 16
 
@@ -21,7 +23,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("snapshot", type=Path)
     parser.add_argument("out", type=Path)
-    parser.add_argument("--source-id", required=True)
+    parser.add_argument("--source-id", required=True, help="repo@full_commit_sha to verify against the Hub")
     parser.add_argument("--name", default="min-spark")
     parser.add_argument("--recipe", default="int8", choices=["int8"])
     args = parser.parse_args()
@@ -32,6 +34,10 @@ def main():
         if cfg.get(key) != expected:
             parser.error(f"unsupported {key} = {cfg.get(key)!r}")
     names = {p.relative_to(snap).as_posix() for p in snap.rglob("*") if p.is_file()}
+    try:
+        verify_snapshot(snap, names, args.source_id)
+    except (ValueError, OSError, httpx.HTTPError) as e:
+        parser.error(f"cannot verify snapshot against {args.source_id}: {e}")
     if author_template(names, lambda n: (snap / n).read_text()) is not None:
         parser.error("the measured min-spark checkpoints have no chat template")
 
