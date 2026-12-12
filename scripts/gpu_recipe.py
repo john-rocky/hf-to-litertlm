@@ -308,9 +308,19 @@ def gpu_llm_metadata():
 
     build_metadata = litert_lm_builder.build_llm_metadata
 
-    def build(*args, **kwargs):
-        metadata = build_metadata(*args, **kwargs)
+    def build(source_model_artifacts, export_config, chat_templates, exported_model_artifacts,
+              litert_lm_model_type_override=None):
+        metadata = build_metadata(source_model_artifacts, export_config, chat_templates,
+                                  exported_model_artifacts, litert_lm_model_type_override)
         # The phone GPU rejects the input buffer LiteRT-LM adds for the logits mask.
+        ids = list(metadata.suppress_tokens.ids)
+        if ids:
+            from suppress_logits import suppress_logits
+
+            graph = Path(exported_model_artifacts.prefill_decode_model_path)
+            masked = graph.with_suffix(".suppressed.tflite")
+            suppress_logits(graph, masked, ids)
+            masked.replace(graph)
         metadata.ClearField("suppress_tokens")
         return metadata
 

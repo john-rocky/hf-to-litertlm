@@ -11,6 +11,7 @@ import httpx
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "scripts"), str(ROOT / "nanbeige_work")]
 from chat_template_dual import prove
+from suppress_logits import suppress_logits
 from remote_code import RECIPES, aurora2_recipe, author_template, verify_snapshot
 
 
@@ -36,8 +37,13 @@ def pack(snapshot, graph, shapes, cache, gen, template, tmp, output, add_start, 
     end = gen["eos_token_id"]
     for token in end if isinstance(end, list) else [end]:
         md.stop_tokens.add().token_ids.ids.append(token)
-    # The phone GPU rejects the input buffer LiteRT-LM adds for the logits mask.
-    if not gpu:
+    if gpu:
+        from aurora2_5_work.check_gpu import inspect
+        graph = Path(suppress_logits(graph, tmp / "suppressed.tflite", gen.get("suppress_tokens")))
+        errors = inspect(graph, verbose=False)
+        if errors:
+            raise ValueError(f"GPU graph check failed: {errors[:8]}")
+    else:
         md.suppress_tokens.ids.extend(gen.get("suppress_tokens", []))
     ex = em.ExecutorMetadata()
     for name in shapes:
@@ -140,11 +146,7 @@ def main():
             graph = tmp / "dynamic.tflite"
             description = "int8 per-row routed experts and dynamic int8 dense layers, float32 activations"
         if gpu:
-            from check_gpu import inspect
             description = "float16 routed experts, dynamic int8 dense layers, float32 activations"
-            errors = inspect(graph, verbose=False)
-            if errors:
-                raise ValueError(f"GPU graph check failed: {errors[:8]}")
         pack(snapshot, graph, shapes, cache, gen, template, tmp, tmp / bundle.name, add_start, gpu=gpu)
         graph.unlink()
         digest = verify_tokenizer(tmp / bundle.name, snapshot / "tokenizer.json")
