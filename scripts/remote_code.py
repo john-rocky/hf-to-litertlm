@@ -316,7 +316,8 @@ def aurora2_recipe(source):
     if source not in (AURORA2_BASE, AURORA2_QAT):
         return rc
     variant = "qat" if source == AURORA2_QAT else "base"
-    rc = replace(rc, template_sha256=None, measured=f"{source}: aurora2_5_work/aurora_parity.py",
+    rc = replace(rc, recipes=(*rc.recipes, "int4"), template_sha256=None,
+                 measured=f"{source}: aurora2_5_work/aurora_parity.py",
                  reference={source: f"aurora2_work/reference_{variant}.json"})
     if source == AURORA2_QAT:
         name = "modeling_aurora2_littlebit"
