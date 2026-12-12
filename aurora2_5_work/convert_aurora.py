@@ -66,13 +66,15 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("snapshot", type=Path)
     ap.add_argument("out", type=Path)
-    ap.add_argument("--recipe", choices=["int8", "gpu"], default="int8")
+    ap.add_argument("--recipe", choices=["int8", "gpu", "int4"], default="int8")
     ap.add_argument("--name", default="Aurora2.5-400M-A20M-SFT")
     ap.add_argument("--source-id", help="exact repo@revision for an Aurora2 checkpoint")
     args = ap.parse_args()
     snapshot = args.snapshot
     cfg = json.loads((snapshot / "config.json").read_text())
     rc = aurora2_recipe(args.source_id) if cfg["model_type"] == "aurora2" else RECIPES["aurora2_5"]
+    if args.recipe not in rc.recipes:
+        ap.error(f"{args.recipe} is unavailable for this checkpoint")
     for key, expected in rc.requires.items():
         if cfg.get(key) != expected:
             ap.error(f"unsupported config value for {key}: {cfg.get(key)!r}")
@@ -101,7 +103,11 @@ def main():
     with tempfile.TemporaryDirectory(dir=args.out) as work:
         tmp = Path(work)
         gpu = args.recipe == "gpu"
-        model = load(snapshot, quantized=not gpu, gpu=gpu, half_experts=gpu)
+        int4 = args.recipe == "int4"
+        model = load(snapshot, quantized=not (gpu or int4), gpu=gpu or int4, half_experts=gpu)
+        if int4:
+            from aurora2_work.int4 import prepare_int4, quantize_experts
+            prepare_int4(model)
         shapes = model.state_shapes(cache)
         description = "int8 per-row routed experts, float32 shared weights and activations"
         graph = tmp / "export.tflite"
@@ -111,7 +117,12 @@ def main():
         else:
             export_graph(model, prefill, cache, graph)
         del model
-        if not gpu and cfg["model_type"] == "aurora2":
+        if int4:
+            floor = quantize_experts(graph, tmp / "dynamic.tflite", cfg)
+            graph.unlink()
+            graph = tmp / "dynamic.tflite"
+            description = "dynamic blockwise-32 int4 expert FCs, channelwise int8 dense layers, float32 activations"
+        if args.recipe == "int8" and cfg["model_type"] == "aurora2":
             from convert_nanbeige import quantize
             quantize(graph, tmp / "dynamic.tflite")
             graph.unlink()
@@ -129,6 +140,8 @@ def main():
         (tmp / bundle.name).replace(bundle)
     record = dict(prefill=[prefill], cache=cache, template=proof, tokenizer_sha256=digest,
                   quantization=description)
+    if int4:
+        record["int4_scale_floor"] = floor
     (args.out / "build.json").write_text(json.dumps(record, indent=2) + "\n")
     print(f"{bundle.name} {bundle.stat().st_size} bytes", flush=True)
 

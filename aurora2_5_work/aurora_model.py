@@ -70,6 +70,8 @@ class Block(nn.Module):
             ids = (scores + self.router_bias).topk(self.top_k, dim=-1).indices
             weights = probs.gather(-1, ids)
             weights = weights / weights.sum(-1, keepdim=True).clamp_min(1e-20)
+        if hasattr(self, "fused_experts"):
+            return self.fused_experts(x, weights, ids)
         flat = ids.flatten()
         if self.gpu:
             repeated = torch.stack((x, x), dim=1) if self.top_k == 2 else x
