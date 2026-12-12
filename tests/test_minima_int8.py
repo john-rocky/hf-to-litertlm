@@ -81,7 +81,9 @@ class MinimaInt8(unittest.TestCase):
                 convert_minspark.main()
             repo, revision = MINSPARK_16.split("@")
             tree.assert_called_once_with(repo, revision=revision, recursive=True)
-            for path in [directory / "klm_fp32_quantized.tflite", spark]:
+            spark_float_lookup = directory / "spark_float_lookup.tflite"
+            convert_minspark.quantize(src, spark_float_lookup, float_lookup_tables=True)
+            for path in [directory / "klm_fp32_quantized.tflite", spark, spark_float_lookup]:
                 result = fb.Model.GetRootAs(path.read_bytes(), 0)
                 self.assertEqual(result.SubgraphsLength(), 2)
                 for i in range(2):
@@ -96,7 +98,7 @@ class MinimaInt8(unittest.TestCase):
                             weight = graph.Tensors(op.Inputs(1))
                             rows = weight.Shape(0)
                             seen.append(rows)
-                            if rows == 1:
+                            if rows == 1 or (path == spark_float_lookup and code == fb.BuiltinOperator.EMBEDDING_LOOKUP):
                                 self.assertEqual(weight.Type(), fb.TensorType.FLOAT32)
                                 self.assertFalse(weight.Quantization() and weight.Quantization().ScaleLength())
                             else:
