@@ -112,7 +112,12 @@ class ErnieGpuRoPE(unittest.TestCase):
                         self.assertEqual(ops[-2:], [fb.BuiltinOperator.SELECT_V2, fb.BuiltinOperator.MINIMUM])
                         self.assertEqual(ceiling.Outputs(0), logits)
                         self.assertEqual(ceiling.Inputs(0), select.Outputs(0))
-                        logits = select.Inputs(1)
+                        caps = model.Buffers(graph.Tensors(ceiling.Inputs(1)).Buffer()).DataAsNumpy().view("<f4")
+                        self.assertEqual(caps.tolist(), [0.] * 4 + [-65504.] * 28)
+                        ordered, = (graph.Operators(j) for j, code in enumerate(ops)
+                                    if code == fb.BuiltinOperator.BITCAST
+                                    and graph.Tensors(graph.Operators(j).Outputs(0)).Name() == b"source_bits")
+                        logits = ordered.Inputs(0)
                         node, = (graph.Operators(j) for j, code in enumerate(ops)
                                  if code == fb.BuiltinOperator.FULLY_CONNECTED
                                  and graph.Operators(j).Outputs(0) == logits)
