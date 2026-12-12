@@ -223,3 +223,49 @@ class GpuSuppressTokens(unittest.TestCase):
                 logits = run(scores=scores)["logits"]
                 for dtype in (np.float32, np.float16):
                     self.assertEqual(logits.astype(dtype).argmax(), 2)
+
+    def test_klm_pack_failure_preserves_bundle_and_sidecars(self):
+        from unittest.mock import patch
+        import litert_lm_builder as lb
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            graph = root / "model.tflite"
+            write_logits_graph(graph)
+            (root / "tokenizer.json").write_text("{}")
+            gen = root / "generation_config.json"
+            gen.write_text('{"eos_token_id": 2, "suppress_tokens": [1]}')
+            out = root / "KLM_int8.litertlm"
+            args = (root, {}, SimpleNamespace(state_shapes=lambda n: {}), str(graph), 16, None, str(out))
+            pack_klm(*args, gpu=True)
+            old = {p: p.read_bytes() for p in root.glob("KLM_int8.*")}
+            gen.write_text('{"eos_token_id": 3, "suppress_tokens": [2]}')
+            with patch.object(lb.LitertLmFileBuilder, "build", side_effect=OSError("full")), self.assertRaises(OSError):
+                pack_klm(*args, gpu=True)
+            self.assertEqual({p: p.read_bytes() for p in old}, old)
+
+    def test_standalone_klm_int8_requires_common_graph_limits(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "graph.tflite"
+            write_logits_graph(src)
+            model = fb.ModelT.InitFromPackedBuf(src.read_bytes(), 0)
+            code = fb.BuiltinOperator.BROADCAST_TO
+            model.operatorCodes = [fb.OperatorCodeT(builtinCode=code, deprecatedBuiltinCode=127, version=2)]
+            for graph, sig in zip(model.subgraphs, model.signatureDefs):
+                shape = graph.tensors[0].shape.copy()
+                graph.tensors[0].shape = [1, 1, 1]
+                model.buffers.append(fb.BufferT(data=np.asarray(shape, "<i4").view("uint8")))
+                graph.tensors.extend([
+                    fb.TensorT(name=b"shape", shape=[3], type=fb.TensorType.INT32, buffer=len(model.buffers)-1),
+                    fb.TensorT(name=b"logits", shape=shape, type=fb.TensorType.FLOAT32)])
+                graph.operators = [fb.OperatorT(inputs=[0, 1], outputs=[2])]
+                graph.outputs = [2]
+                sig.outputs[0].tensorIndex = 2
+            src.write_bytes(flat.convert_object_to_bytearray(model))
+            (root / "tokenizer.json").write_text("{}")
+            (root / "generation_config.json").write_text('{"eos_token_id": 2, "suppress_tokens": [1]}')
+            out = root / "KLM_int8.litertlm"
+            with self.assertRaisesRegex(ValueError, "BROADCAST_TO"):
+                pack_klm(root, {}, SimpleNamespace(state_shapes=lambda n: {}), str(src), 16, None, str(out), gpu=True)
+            self.assertFalse(out.exists())

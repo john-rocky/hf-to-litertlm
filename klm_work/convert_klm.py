@@ -33,6 +33,7 @@ import os
 import shutil
 import sys
 import time
+from tempfile import TemporaryDirectory
 from pathlib import Path
 
 import httpx
@@ -43,6 +44,7 @@ sys.path.insert(0, str(Path(HERE).parent))
 sys.path.insert(0, str(Path(HERE).parent / "scripts"))
 from remote_code import KLM_BASE, KLM_GPU_INT8, verify_snapshot
 from suppress_logits import suppress_logits
+from install_bundle import install_bundle
 
 _spec = importlib.util.spec_from_file_location("klm_ext", os.path.join(HERE, "klm_ext.py"))
 ke = importlib.util.module_from_spec(_spec)
@@ -101,6 +103,21 @@ def export_tflite(model, prefill, cache, out_path):
 
 
 def bundle(snap, cfg, model, tflite, cache, template, out_path, act="fp32", *, start_token=None, gpu=False):
+  if not gpu:
+    return _pack(snap, cfg, model, tflite, cache, template, out_path, act, start_token, gpu)
+  from gpu_recipe import check_graph_limits
+  dest = Path(out_path)
+  with TemporaryDirectory(dir=dest.parent) as tmp:
+    staged = Path(tmp) / dest.name
+    info = _pack(snap, cfg, model, tflite, cache, template, str(staged), act, start_token, gpu)
+    check_graph_limits(staged, require_decode=True)
+    install_bundle(staged, dest.parent)
+    if Path(info["tflite"]).parent == staged.parent:
+      info["tflite"] = str(dest.parent / Path(info["tflite"]).name)
+    return info
+
+
+def _pack(snap, cfg, model, tflite, cache, template, out_path, act, start_token, gpu):
   import litert_lm_builder as lb
   from google.protobuf import text_format
   from litert_lm_builder.runtime.proto import executor_metadata_pb2 as em
@@ -187,8 +204,8 @@ def main():
   ap.add_argument("--prefill", default="128")
   ap.add_argument("--cache", type=int, help="default: the checkpoint's position limit, up to 4096")
   ap.add_argument("--recipe", default="int8", choices=["int8", "int4", "fp32", "gpu"])
-  ap.add_argument("--source-id", choices=KLM_GPU_INT8, default=KLM_BASE,
-                  help="pinned snapshot to verify for GPU-compatible int8")
+  ap.add_argument("--source-id", default=KLM_BASE,
+                  help="repo@commit to verify for GPU or GPU-compatible int8")
   ap.add_argument("--gpu-compatible-int8", action="store_true",
                   help="use KLM's GPU lookup tables and suppress tokens in decoder logits")
   ap.add_argument("--template", help="a jinja file for the bundle (default: chat_template.lite.jinja, used only "
@@ -198,15 +215,30 @@ def main():
   if a.gpu_compatible_int8:
     if a.recipe != "int8":
       ap.error("--gpu-compatible-int8 requires --recipe int8")
+    if a.source_id not in KLM_GPU_INT8:
+      ap.error("--gpu-compatible-int8 requires a reviewed source revision")
+  if a.gpu_compatible_int8 or a.recipe == "gpu":
     snap = Path(a.snap)
     files = {p.relative_to(snap).as_posix() for p in snap.rglob("*") if p.is_file()}
     try:
       verify_snapshot(snap, files, a.source_id)
     except (ValueError, OSError, httpx.HTTPError) as e:
-      ap.error(f"--gpu-compatible-int8 requires {a.source_id}: {e}")
+      ap.error(f"cannot verify {a.source_id}: {e}")
   weight_recipe = "gpu" if a.gpu_compatible_int8 else a.recipe
   prefill = [int(x) for x in a.prefill.split(",")]
   os.makedirs(a.out, exist_ok=True)
+  if weight_recipe == "gpu":
+    out = Path(a.out)
+    with TemporaryDirectory(dir=out) as tmp:
+      a.out = tmp
+      path = convert(a, prefill, weight_recipe)
+      install_bundle(path, out)
+  else:
+    convert(a, prefill, weight_recipe)
+  return 0
+
+
+def convert(a, prefill, weight_recipe):
   t0 = time.time()
   author = author_template(a.snap)
   template_path = a.template
@@ -255,7 +287,7 @@ def main():
          "quantization": quantization, **info}
   json.dump(rec, open(os.path.join(a.out, "build.json"), "w"), indent=1)
   print("KLM_BUNDLE_DONE", out, rec["bytes"], "B", rec["bundle_sha256"][:16])
-  return 0
+  return Path(out)
 
 
 if __name__ == "__main__":

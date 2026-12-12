@@ -71,7 +71,7 @@ class MinimaInt8(unittest.TestCase):
             def pack(snapshot, cfg, model, graph, cache, template, output, **kwargs):
                 shutil.copyfile(graph, spark)
                 Path(output).touch()
-                return {}
+                return {"tflite": str(graph)}
 
             with patch.object(sys, "argv", args), \
                     patch("huggingface_hub.HfApi.list_repo_tree", return_value=pinned_tree(snap)) as tree, \
@@ -124,14 +124,16 @@ class MinimaInt8(unittest.TestCase):
             weights.write_bytes(b"edited")
             out = Path(tmp) / "out"
             args = ["convert_klm.py", str(snap), str(out), "--gpu-compatible-int8"]
-            with patch.object(sys, "argv", args), patch("huggingface_hub.HfApi.list_repo_tree", return_value=tree), \
-                    patch.object(convert_klm, "build_model", side_effect=AssertionError("loaded edited weights")) as load, redirect_stderr(StringIO()) as err:
-                with self.assertRaises(SystemExit):
-                    convert_klm.main()
-            self.assertIn("model.safetensors", err.getvalue())
-            self.assertIn(KLM_BASE, err.getvalue())
-            load.assert_not_called()
-            self.assertFalse(out.exists())
+            for flags in (["--gpu-compatible-int8"], ["--recipe", "gpu"]):
+                with patch.object(sys, "argv", args[:-1] + flags), patch("huggingface_hub.HfApi.list_repo_tree", return_value=tree), \
+                        patch.object(convert_klm, "build_model", side_effect=AssertionError("loaded edited weights")) as load, redirect_stderr(StringIO()) as err:
+                    with self.assertRaises(SystemExit):
+                        convert_klm.main()
+                self.assertIn("model.safetensors", err.getvalue())
+                self.assertIn(KLM_BASE, err.getvalue())
+                load.assert_not_called()
+                self.assertFalse(out.exists())
+
 
     def test_klm_int8_revision_dispatch(self):
         import convert

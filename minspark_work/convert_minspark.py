@@ -15,6 +15,7 @@ sys.path.insert(0, str(ROOT / "nanbeige_work"))
 from convert_nanbeige import export_graph, verify_tokenizer
 from klm_work.convert_klm import bundle
 from klm_work.minima_int8 import QUANTIZATION, quantize
+from install_bundle import install_bundle
 from remote_code import MINSPARK_17, author_template, minspark_recipe, verify_snapshot
 
 PREFILL = 16
@@ -54,15 +55,16 @@ def main():
         info = bundle(snap, cfg, model, str(tmp / "int8.tflite"), cache, None, str(tmp / output.name),
                       start_token=cfg["doc_mask_eos"], gpu=gpu_int8)
         verify_tokenizer(tmp / output.name, snap / "tokenizer.json")
-        if gpu_int8:
-            # Keep the checked graph named by the build record after the stage closes.
-            graph = output.with_suffix(".suppressed.tflite")
-            Path(info["tflite"]).replace(graph)
-            info["tflite"] = str(graph)
-        (tmp / output.name).replace(output)
-    quantization = QUANTIZATION + (" and float32 embedding lookups" if gpu_int8 else "")
-    record = dict(prefill=[PREFILL], cache=cache, quantization=quantization, **info)
-    (args.out / "build.json").write_text(json.dumps(record, indent=2) + "\n")
+        graph = output.with_suffix(".suppressed.tflite" if gpu_int8 else ".tflite")
+        Path(info["tflite"]).replace(tmp / graph.name)
+        info["tflite"] = str(graph)
+        # Only install the quantized graph that the bundle actually uses.
+        (tmp / "float.tflite").unlink()
+        (tmp / "int8.tflite").unlink(missing_ok=True)
+        quantization = QUANTIZATION + (" and float32 embedding lookups" if gpu_int8 else "")
+        record = dict(prefill=[PREFILL], cache=cache, quantization=quantization, **info)
+        (tmp / "build.json").write_text(json.dumps(record, indent=2) + "\n")
+        install_bundle(tmp / output.name, args.out)
 
 
 if __name__ == "__main__":
