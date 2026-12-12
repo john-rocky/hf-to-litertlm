@@ -8,6 +8,7 @@ tokenizer files and model.safetensors.
   1. the writer, filled from model.safetensors (klm_ext.load; every tensor used);
   2. signatures prefill_<T> and decode (litert-torch's Converter, export_hf's post pass), fp32 weights;
   3. int8: export_hf's quantizer with `dynamic_wi8_afp32`, except the one-output residual queries stay in float32;
+     the vetted KLM-1.6 base int8 route uses the GPU recipe's float32 lookup tables;
      int4: the same quantizer with recipes/klm_int4_ffn_block32_octav.json: int8 channelwise weights as above,
      and int4 blockwise-32 OCTAV weights on the SwiGLU gate, up and down projections (52 M of the 99 M
      parameters). The stock int4 recipe (int4 on every fully connected weight) stops on the prefill's 16 x 16 constant
@@ -16,7 +17,7 @@ tokenizer files and model.safetensors.
   4. the bundle: LlmMetadata (stop ids from generation_config.json: <|im_end|> and <eos>; pad <pad> = 0, the id the
      prefill graph masks; no start token: add_bos_token false and the template writes none; generic_model;
      the sampler the author's generate() uses: generation_config.json (top-p 0.9, temperature 0.7) and
-     transformers' default top-k 50 where it is silent, and its suppress_tokens; the template
+     transformers' default top-k 50 where it is silent, and its suppress_tokens (omitted on the GPU-compatible int8 route); the template
      chat_template.lite.jinja: the author's with LiteRT-LM's format_content on each
      content read and its split written for the runtime's minijinja, proven byte for byte by check_template.py),
      ExecutorMetadata (the state buffers klm_ext writes), the repo's tokenizer.json byte for byte, the graph.
@@ -92,7 +93,8 @@ def export_tflite(model, prefill, cache, out_path):
   return out_path
 
 
-def bundle(snap, cfg, model, tflite, cache, template, out_path, act="fp32", *, start_token=None):
+def bundle(snap, cfg, model, tflite, cache, template, out_path, act="fp32", *,
+           start_token=None, include_suppress_tokens=True):
   import litert_lm_builder as lb
   from google.protobuf import text_format
   from litert_lm_builder.runtime.proto import executor_metadata_pb2 as em
@@ -122,8 +124,9 @@ def bundle(snap, cfg, model, tflite, cache, template, out_path, act="fp32", *, s
     sp.p = float(gen["top_p"] if gen.get("top_p") is not None else dflt["top_p"])
     sp.temperature = float(gen["temperature"] if gen.get("temperature") is not None else dflt["temperature"])
     sp.type = sampler_params_pb2.SamplerParameters.TOP_P
-  for s in gen.get("suppress_tokens") or []:
-    md.suppress_tokens.ids.append(int(s))
+  if include_suppress_tokens:
+    for s in gen.get("suppress_tokens") or []:
+      md.suppress_tokens.ids.append(int(s))
   if template is not None:
     md.jinja_prompt_template = template
   base = os.path.splitext(out_path)[0]
@@ -172,10 +175,15 @@ def main():
   ap.add_argument("--prefill", default="128")
   ap.add_argument("--cache", type=int, help="default: the checkpoint's position limit, up to 4096")
   ap.add_argument("--recipe", default="int8", choices=["int8", "int4", "fp32", "gpu"])
+  ap.add_argument("--gpu-compatible-int8", action="store_true",
+                  help="use KLM-1.6 base's GPU weight and sampler forms for int8")
   ap.add_argument("--template", help="a jinja file for the bundle (default: chat_template.lite.jinja, used only "
                                      "when the author's template is the one it was proven against)")
   ap.add_argument("--name", default="KLM-1.6-Chat")
   a = ap.parse_args()
+  if a.gpu_compatible_int8 and a.recipe != "int8":
+    ap.error("--gpu-compatible-int8 requires --recipe int8")
+  weight_recipe = "gpu" if a.gpu_compatible_int8 else a.recipe
   prefill = [int(x) for x in a.prefill.split(",")]
   os.makedirs(a.out, exist_ok=True)
   t0 = time.time()
@@ -205,23 +213,25 @@ def main():
     floor = {"decisions": {}}
     cv.install_int4_scale_floor(floor)
   quantization = None
-  if a.recipe == "int8":
+  if weight_recipe == "int8":
     from minima_int8 import QUANTIZATION, quantize
     tfl = os.path.join(a.out, "klm_fp32_quantized.tflite")
     quantize(fp32, tfl)
     quantization = QUANTIZATION
-  elif a.recipe != "fp32":
+  elif weight_recipe != "fp32":
     from litert_torch.generative.export_hf.core import export_lib
-    recipe_path = {"int4": INT4_RECIPE, "gpu": GPU_RECIPE}[a.recipe]
+    recipe_path = {"int4": INT4_RECIPE, "gpu": GPU_RECIPE}[weight_recipe]
     tfl = export_lib.quantize_model(fp32, recipe_path)
     quantization = os.path.basename(recipe_path).removesuffix(".json")
-  if a.recipe == "gpu":
+  if weight_recipe == "gpu":
     from pathlib import Path
     from check_gpu import check
     if check(Path(tfl), listing=False, gpu_weights=True):
       raise ValueError("KLM GPU graph check failed")
   out = os.path.join(a.out, f"{a.name}_{a.recipe}.litertlm")
-  info = bundle(a.snap, cfg, model, tfl, a.cache, template, out)
+  # Match the working GPU bundle: no sampler constraint for the padded vocab rows.
+  info = bundle(a.snap, cfg, model, tfl, a.cache, template, out,
+                include_suppress_tokens=not a.gpu_compatible_int8)
   rec = {"snapshot": os.path.abspath(a.snap), "bundle": out, "bytes": os.path.getsize(out),
          "bundle_sha256": sha256(out), "tflite": tfl, "tflite_sha256": sha256(tfl), "recipe": a.recipe,
          "prefill": prefill, "cache": a.cache, "chunk": ke.CHUNK, "template_sha256":

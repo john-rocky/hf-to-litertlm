@@ -757,6 +757,9 @@ def convert_via_remote_recipe(report, rc, model_id, revision, out_dir, name, qua
     print(f"recipe export ({rc.script}): {snap} -> {out_dir}")
     t0 = time.time()
     cmd = [sys.executable, str(REPO_ROOT / rc.script), str(snap), str(out_dir), "--recipe", quant, "--name", name]
+    # Only the vetted KLM-1.6 base revision has a measured GPU int8 form.
+    if family == "klm" and quant == "int8" and "gpu" in rc.recipes:
+        cmd.append("--gpu-compatible-int8")
     if family in ("olala", "aurora2", "minspark"):
         cmd += ["--source-id", f"{model_id}@{revision}"]
     proc = subprocess.run(cmd, env=env, text=True)
