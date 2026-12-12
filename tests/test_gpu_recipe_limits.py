@@ -82,6 +82,45 @@ def bundle(directory, op, shape, signature, *, decoder_op=fb.BuiltinOperator.ADD
 
 
 class GpuRecipeLimits(unittest.TestCase):
+    def test_remote_gpu_refusal_preserves_previous_bundle_and_build_record(self):
+        import json
+        from subprocess import CompletedProcess
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from convert import convert_via_remote_recipe
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            final = out / "sample_gpu.litertlm"
+            record = out / "build.json"
+            final.write_bytes(b"previous export")
+            record.write_text('{"old": true}')
+            report = {"output_dir": tmp, "decisions": {"remote_recipe": {"model_type": "klm"}}}
+            recipe = SimpleNamespace(script="klm_work/convert_klm.py", template_sha256=None)
+            def writer(cmd, **kwargs):
+                target = Path(cmd[3])
+                path = target / final.name
+                bundle(target, kind, [1], []).replace(path)
+                (target / record.name).write_text(json.dumps({"bundle": str(path)}))
+                return CompletedProcess(cmd, 0)
+
+            with patch("huggingface_hub.snapshot_download", return_value=tmp), \
+                    patch("convert.subprocess.run", side_effect=writer):
+                kind = fb.BuiltinOperator.GATHER_ND
+                try:
+                    convert_via_remote_recipe(report, recipe, "test/klm", "a" * 40, out, "sample", "gpu")
+                except SystemExit as err:
+                    self.assertEqual(err.code, 2)
+                self.assertEqual(final.read_bytes(), b"previous export")
+                self.assertEqual(record.read_text(), '{"old": true}')
+                self.assertEqual(report["refusal"]["reason"], "gpu_form_incomplete")
+                kind = fb.BuiltinOperator.ADD
+                self.assertEqual(convert_via_remote_recipe(report, recipe, "test/klm", "a" * 40,
+                                                          out, "sample", "gpu"), final)
+                check_graph_limits(final)
+                self.assertEqual(json.loads(record.read_text())["bundle"], str(final))
+                self.assertFalse(any(p.is_dir() for p in out.iterdir()))
+
     def test_second_section_and_subgraph_without_signature(self):
         for op, shape, signature, problem in (
             ("BROADCAST_TO", [1], [], "op 0 BROADCAST_TO"),
