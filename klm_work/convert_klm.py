@@ -8,7 +8,7 @@ tokenizer files and model.safetensors.
   1. the writer, filled from model.safetensors (klm_ext.load; every tensor used);
   2. signatures prefill_<T> and decode (litert-torch's Converter, export_hf's post pass), fp32 weights;
   3. int8: export_hf's quantizer with `dynamic_wi8_afp32`, except the one-output residual queries stay in float32;
-     the vetted KLM-1.6 base int8 route uses the GPU recipe's float32 lookup tables;
+     the vetted GPU-compatible int8 revisions use the GPU recipe's float32 lookup tables;
      int4: the same quantizer with recipes/klm_int4_ffn_block32_octav.json: int8 channelwise weights as above,
      and int4 blockwise-32 OCTAV weights on the SwiGLU gate, up and down projections (52 M of the 99 M
      parameters). The stock int4 recipe (int4 on every fully connected weight) stops on the prefill's 16 x 16 constant
@@ -186,7 +186,7 @@ def main():
   ap.add_argument("--cache", type=int, help="default: the checkpoint's position limit, up to 4096")
   ap.add_argument("--recipe", default="int8", choices=["int8", "int4", "fp32", "gpu"])
   ap.add_argument("--gpu-compatible-int8", action="store_true",
-                  help="use KLM-1.6 base's GPU weight and sampler forms for int8")
+                  help="use KLM's GPU lookup tables and suppress tokens in decoder logits")
   ap.add_argument("--template", help="a jinja file for the bundle (default: chat_template.lite.jinja, used only "
                                      "when the author's template is the one it was proven against)")
   ap.add_argument("--name", default="KLM-1.6-Chat")

@@ -71,6 +71,28 @@ class MinimaInt8(unittest.TestCase):
                                 self.assertFalse(q.ZeroPointAsNumpy().any())
                         self.assertCountEqual(seen, [1, 12, 12])
 
+    def test_klm_int8_revision_dispatch(self):
+        import convert
+        from remote_code import KLM_15, KLM_BASE, klm_recipe
+
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            report = {"decisions": {"remote_recipe": {"model_type": "klm"}}}
+            with patch("huggingface_hub.snapshot_download", return_value=tmp), \
+                    patch.object(convert.subprocess, "run") as run:
+                run.return_value.returncode = 0
+                for source, recipe, expected in (
+                        (KLM_15, "int8", True), (KLM_BASE, "int8", True),
+                        (KLM_15 + "0", "int8", False), (KLM_15.replace("MinimaLabs/", "other/"), "int8", False),
+                        (KLM_BASE, "gpu", False)):
+                    with self.subTest(source=source, recipe=recipe):
+                        model_id, rev = source.split("@")
+                        (directory / f"model_{recipe}.litertlm").touch()
+                        # Even an eligible family recipe needs the exact source ID.
+                        convert.convert_via_remote_recipe(report, klm_recipe(KLM_15), model_id, rev,
+                                                          directory, "model", recipe)
+                        self.assertEqual("--gpu-compatible-int8" in run.call_args.args[0], expected)
+
     def test_klm_base_int8_inputs(self):
         import json
         from subprocess import CompletedProcess
