@@ -21,10 +21,6 @@ PREFILL = "1024,256,64,16,4,1"
 FLOAT_FC = "Linear_in_proj_(a|b);"
 
 
-def wants_vlm(args, cfg):
-    return args.task == "vlm" or (args.task is None and supports(cfg))
-
-
 def supports(cfg):
     vision = (cfg or {}).get("vision_config")
     return isinstance(vision, dict) and bool(vision) and cfg.get("model_type") == "qwen3_5"

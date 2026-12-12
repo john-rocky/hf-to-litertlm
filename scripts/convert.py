@@ -7,7 +7,7 @@
 
 -> out/<name>/<name>_<recipe>.litertlm, <name>.lock.json, convert_report.json.
 
-Qwen3.5 with vision_config builds a fast_vlm image bundle and runs CPU text and image checks.
+Qwen3.5 with vision_config and vision tensors builds a fast_vlm image bundle and runs CPU text and image checks.
 --task vlm requires that route. --task text selects the decoder alone for Qwen3.5.
 --task asr (or a standalone speech recognition model_type in config.json) takes scripts/asr_route.py
 instead: a transformers ParakeetForTDT checkpoint -> one .litertlm with Speech2TextMetadata, the form of
@@ -1101,6 +1101,37 @@ def pick_source_files(files):
     weights = ([f for f in st if f.startswith("model")] or st
                or [f for f in top if f.startswith("pytorch_model") and f.endswith(".bin")])
     return sorted(set(weights) | {f for f in top if f.endswith(SOURCE_SUFFIXES)})
+
+
+def qwen35_task(args, report, api, files):
+    """Resolve a Qwen3.5 image config against the weights from the same commit."""
+    revision = report["revision"]
+    index = "model.safetensors.index.json"
+    weights = [f for f in pick_source_files(files) if f.endswith(".safetensors")]
+    # from_pretrained prefers model.safetensors if both layouts are present.
+    if "model.safetensors" in files:
+        weights = ["model.safetensors"]
+    try:
+        if index in files and "model.safetensors" not in files:
+            data = json.loads(hub_text(args.model, index, revision) or "null")
+            keys = data.get("weight_map") if isinstance(data, dict) else None
+            if not isinstance(keys, dict) or not keys:
+                raise ValueError(f"{index} has no nonempty weight_map")
+            if not set(keys.values()).issubset(weights):
+                raise ValueError(f"{index} names shards missing from the checkpoint")
+        else:
+            if len(weights) != 1:
+                raise ValueError("expected a safetensors index or a single safetensors file")
+            keys = api.parse_safetensors_file_metadata(args.model, weights[0], revision=revision).tensors
+    except Exception as exc:
+        fail(f"could not inspect Qwen3.5 weights at {revision}: {exc}", stage="fetch", code=2)
+    if any(key.startswith(("model.visual.", "visual.")) for key in keys):
+        return "vlm"
+    reason = "vision_config is present but the pinned checkpoint has no vision tensors"
+    if args.task == "vlm":
+        refuse(report, "vlm_weights", f"--task vlm: {reason}", "use --task text or an image-text checkpoint")
+    report["decisions"]["task_reason"] = f"Selected text: {reason}"
+    return "text"
 
 
 def download_source(report, model_id, revision, names):
@@ -2253,7 +2284,8 @@ def convert_model(sources):
                          "recognition model -> a Speech2TextMetadata bundle (scripts/asr_route.py, "
                          "docs/asr-route.md); tts = a Qwen3-TTS checkpoint or a LoRA release on one -> "
                          ".tflite graphs and host tables (scripts/tts_route.py, docs/tts-route.md). "
-                         "Without it, qwen3_5 with vision_config takes the vlm route, a standalone speech recognition model_type takes the asr route "
+                         "Without it, qwen3_5 with vision_config and vision tensors takes the vlm route, "
+                         "a standalone speech recognition model_type takes the asr route "
                          "and model_type qwen3_tts / spero-tts the tts route")
     ap.add_argument("--voice",
                     help="tts route: the voice to convert, for a release with one adapter per voice "
@@ -2369,6 +2401,7 @@ def convert_model(sources):
                f"gated={info.gated!r} — weights are not openly downloadable",
                GATED_ACTION)
 
+    files = {s.rfilename for s in (info.siblings or [])}
     cfg_peek = {}
     cfg_text = None
     if args.task in (None, "vlm"):
@@ -2377,18 +2410,20 @@ def convert_model(sources):
             cfg_peek = json.loads(cfg_text or "{}")
         except json.JSONDecodeError as e:
             fail(f"invalid config.json: {e}", stage="fetch", code=2)
-    if vlm_route.wants_vlm(args, cfg_peek):
+        if vlm_route.supports(cfg_peek):
+            args.task = qwen35_task(args, report, api, files)
+    if args.task == "vlm":
         if args.gate_script or args.source_check:
             ap.error("the Qwen3.5 image route uses its own image and text checks")
         sys.exit(vlm_route.run(sys.modules[__name__], args, report, info, api, out_dir, cfg_peek))
-    if tts_route.wants_tts(args, cfg_peek, {s.rfilename for s in (info.siblings or [])}):
+    if tts_route.wants_tts(args, cfg_peek, files):
         sys.exit(tts_route.run(sys.modules[__name__], args, report, info, api, out_dir))
-    if asr_route.wants_asr(args, cfg_peek, {s.rfilename for s in (info.siblings or [])}, info):
+    if asr_route.wants_asr(args, cfg_peek, files, info):
         sys.exit(asr_route.run(sys.modules[__name__], args, report, info, api, out_dir))
 
     report["stage"] = "gate"
     report["decisions"]["base_model"] = base_model_decision(args.model, args.base)
-    files = {s.rfilename for s in (info.siblings or [])}
+    report["decisions"]["task"] = "text"
     merged_dir = base_info = gate_backend = normalized_dir = remote = None
     is_adapter = "adapter_config.json" in files
     if is_adapter:
@@ -2407,7 +2442,7 @@ def convert_model(sources):
     if not is_adapter:  # adapter path already vetted the BASE's config
         # Use the config that selected the task. A failed lookup must not silently
         # select text, then export a vision checkpoint on a successful second lookup.
-        if args.task is not None:
+        if args.task is not None and cfg_text is None:
             cfg_text = hub_text(args.model, "config.json", sha)
         if not cfg_text:
             fail("could not fetch config.json", stage="fetch", code=2)
