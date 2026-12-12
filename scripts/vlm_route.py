@@ -343,7 +343,7 @@ def run(cv, args, report, info, api, out_dir, cfg):
         lock_path = out_dir / f"{args.model.split('/')[-1]}.lock.json"
         lock = {
             "lock_version": cv.LOCK_VERSION, "task": "vlm",
-            "command": f"{cv.COMMAND} {args.model} --revision {sha} --task vlm --recipe int8",
+            "command": cv.lock_command(args.model, sha, "vlm", args.recipe),
             "source": {"repo": args.model, "revision": sha, "commit_date": commit_date, "files": files},
             "recipe": {"id": "int8", "export_kwargs": {"cache_length": 4096, "prefill_lengths": PREFILL,
                        "externalize_embedder": True, "single_token_embedder": True},

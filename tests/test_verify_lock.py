@@ -1,0 +1,67 @@
+"""The lock command pins the route for manual and verifier rebuilds."""
+import json
+import shlex
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import convert
+import verify_lock
+
+
+class LockCommand(unittest.TestCase):
+    repo = "test/qwen"
+    revision = "a" * 40
+
+    def test_recorded_commands_pin_text_and_image(self):
+        for task in ("text", "vlm"):
+            with self.subTest(task=task):
+                command = convert.lock_command(self.repo, self.revision, task, "int8")
+                self.assertEqual(shlex.split(command), [
+                    *shlex.split(convert.COMMAND), self.repo, "--revision", self.revision,
+                    "--task", task, "--recipe", "int8",
+                ])
+
+    def replay(self, command, expected_options):
+        lock = {"command": command, "source": {"repo": self.repo, "revision": self.revision},
+                "recipe": {"id": "int8"}, "converter": {"sha256": "test"}, "toolchain": {},
+                "bundle": {"file": "test.litertlm", "sha256": "fixture", "size": 4}}
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "qwen.lock.json"
+            path.write_text(json.dumps(lock))
+
+            def rebuild(argv):
+                self.assertEqual(argv[:2], [sys.executable, str(convert.REPO_ROOT / "scripts/convert.py")])
+                out = Path(argv[argv.index("--out") + 1])
+                build_args = argv[2:]
+                build_args.remove("--no-gate")
+                i = build_args.index("--out")
+                del build_args[i:i + 2]
+                self.assertEqual(build_args[0], expected_options[0])
+                self.assertCountEqual(zip(build_args[1::2], build_args[2::2], strict=True),
+                                      zip(expected_options[1::2], expected_options[2::2], strict=True))
+                (out / path.name).write_text(path.read_text())
+                return SimpleNamespace(returncode=0)
+
+            with patch.object(sys, "argv", ["verify_lock.py", str(path)]), \
+                    patch.object(convert, "OUT_ROOT", Path(temp)), \
+                    patch.object(convert, "toolchain_info", return_value={}), \
+                    patch.object(convert, "converter_info", return_value=lock["converter"]), \
+                    patch.object(verify_lock.subprocess, "run", side_effect=rebuild) as run:
+                self.assertEqual(verify_lock.main(), 0)
+                run.assert_called_once()
+
+    def test_verifier_uses_recorded_route_without_task_field(self):
+        for launcher in ("uv run python scripts/convert.py", "hf-to-litertlm"):
+            for task in ("text", "vlm"):
+                with self.subTest(launcher=launcher, task=task):
+                    args = [self.repo, "--revision", self.revision, "--task", task, "--recipe", "int8"]
+                    self.replay(f"{launcher} {shlex.join(args)}", args)
+
+    def test_legacy_command_replays_text(self):
+        args = [self.repo, "--revision", self.revision, "--recipe", "int8"]
+        self.replay(f"uv run python scripts/convert.py {shlex.join(args)}", [*args, "--task", "text"])

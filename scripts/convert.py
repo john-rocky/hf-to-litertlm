@@ -113,6 +113,7 @@ import io
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -141,7 +142,9 @@ PINNED_ENV = REPO_ROOT / ".venv"
 # HF_TO_LITERTLM_PACKAGE to its version: outputs then go under the caller's directory.
 PACKAGE = os.environ.get("HF_TO_LITERTLM_PACKAGE")
 OUT_ROOT = Path.cwd() / "out" if PACKAGE else REPO_ROOT / "out"
-COMMAND = "hf-to-litertlm" if PACKAGE else "uv run python scripts/convert.py"
+PACKAGE_COMMAND = "hf-to-litertlm"
+REPO_COMMAND = "uv run python scripts/convert.py"
+COMMAND = PACKAGE_COMMAND if PACKAGE else REPO_COMMAND
 REPO_URL = "https://github.com/john-rocky/hf-to-litertlm"
 CAPPED_CHILD_ENV = "HF_TO_LITERTLM_CAPPED_CHILD"
 # PYTHONHASHSEED of every run (see the __main__ block); the lock records it
@@ -2749,7 +2752,8 @@ def convert_model(sources):
             rq = RECIPES[args.recipe]
             lock = {
                 "lock_version": LOCK_VERSION,
-                "command": f"{COMMAND} {args.model} --revision {sha} --recipe {args.recipe}",
+                "task": "text",
+                "command": lock_command(args.model, sha, "text", args.recipe),
                 "source": {"repo": args.model, "revision": sha, "commit_date": commit_date,
                            "files": source_files},
                 "recipe": {
@@ -3460,6 +3464,10 @@ def retire_report_identities(report):
             path.unlink()
             if report.get("lock") == str(path):
                 del report["lock"]
+
+
+def lock_command(model, revision, task, recipe):
+    return shlex.join([*COMMAND.split(), model, "--revision", revision, "--task", task, "--recipe", recipe])
 
 
 def write_lock(path, lock):

@@ -46,7 +46,7 @@ provides the lock’s engine check as well.
 | `process.PYTHONHASHSEED` | the hash seed of the export process | `convert.py` (`0` unless `HF_TO_LITERTLM_HASH_SEED` is set) |
 | `template` | `form` (unchanged / get / dual / get+dual), `edits`, `original_sha256`, `final_sha256`, the per-case `classes`, `basis` and render hashes, the runtime check | `chat_template_dual.py`, see below |
 | `check` | engine version, backend, the echo prompt, answer head, PASS/FAIL; `arithmetic` (17 + 25: expected 42, the answer) as information. For a base model, the continuation verdict, backend and elapsed seconds | `check_bundle.py` or `verify_continuation.py` |
-| `command` | the command with the resolved revision and recipe (`uv run python scripts/convert.py <org>/<model> --revision <sha> --recipe int8\|int4`, or `hf-to-litertlm …` from the package) | `convert.py` |
+| `command` | the command with the resolved revision, task and recipe (`uv run python scripts/convert.py <org>/<model> --revision <sha> --task text --recipe int8\|int4`, or `hf-to-litertlm …` from the package) | `convert.py` |
 | `converter`, `built_at`, `host` | informational only — `convert.py`'s sha256 and the repo commit (`verify_lock.py` warns when it differs), date, platform; in a lock the package wrote, `repo_commit` is null and `package` = `hf-to-litertlm <version>` | `sha256`, `git` or the package version, `platform` |
 
 **Same command, same bytes.** `litert_lm_builder` writes a fresh `uuid4` and `now()` into every bundle header

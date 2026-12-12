@@ -8,9 +8,8 @@
    package version, uv.lock sha256). Otherwise it stops with FAIL and lists what differs: a lock
    is only a test of the toolchain that wrote it (to move to another one, raise the toolchain as
    docs/one-command-lock.md says).
-2. scripts/convert.py <repo> --revision <sha> --recipe <id> [--task <task>] --no-gate, into a fresh
-   dir under out/ (--task asr for a lock the speech recognition route wrote)
-   (from the package: out/ in the current directory).
+2. Replay the recorded conversion arguments with this interpreter, adding --no-gate and a fresh
+   directory under out/. Commands from older text locks default to --task text.
 3. The whole-file sha256 equal -> MATCH. Otherwise DIFF, with each section's sha256 and the
    header's uuid / creation_timestamp of both files; the rebuilt file is kept for a closer look
    (tools/tfl_compare/ compares two TFLite sections).
@@ -19,6 +18,7 @@ Exit 0 = MATCH, 1 = DIFF or FAIL.
 """
 import argparse
 import json
+import shlex
 import shutil
 import subprocess
 import sys
@@ -37,6 +37,30 @@ def toolchain_diffs(want, have):
     out += [f"package {n}: lock {wp.get(n)}, here {hp.get(n)}"
             for n in sorted(set(wp) | set(hp)) if wp.get(n) != hp.get(n)]
     return out
+
+
+def conversion_args(command):
+    """Replay only the converter launchers and build arguments emitted by lock writers."""
+    words = shlex.split(command)
+    for launcher in (convert.REPO_COMMAND.split(), [convert.PACKAGE_COMMAND]):
+        if words[:len(launcher)] == launcher:
+            break
+    else:
+        raise ValueError("unrecognized converter command")
+    args = words[len(launcher):]
+    if not args or args[0].startswith("-"):
+        raise ValueError("expected a model after the converter command")
+    options = set()
+    for flag, value in zip(args[1::2], args[2::2], strict=True):
+        if flag not in {"--revision", "--task", "--recipe", "--voice"} or flag in options or value.startswith("-"):
+            raise ValueError(f"invalid recorded option {flag}")
+        options.add(flag)
+    if "--revision" not in options:
+        raise ValueError("missing pinned revision")
+    if "--task" not in options:
+        # Older stock text locks predate automatic image routing.
+        args += ["--task", "text"]
+    return args
 
 
 def main():
@@ -68,13 +92,19 @@ def main():
               f"({lock['converter']['sha256'][:12]} at {lock['converter']['repo_commit']}, "
               f"here {here['sha256'][:12]}); its guards change bytes — rebuilding anyway")
 
+    try:
+        recorded_args = conversion_args(lock["command"])
+    except (KeyError, TypeError, ValueError) as exc:
+        print(f"FAIL lock command: {exc}")
+        result.update(verdict="FAIL", error=f"lock command: {exc}")
+        _write(args.json, result)
+        return 1
+
     out_root = convert.OUT_ROOT
     out_root.mkdir(exist_ok=True)
     tmp = Path(tempfile.mkdtemp(prefix=f"{name}.verify-", dir=out_root))
-    cmd = [sys.executable, str(convert.REPO_ROOT / "scripts" / "convert.py"), repo,
-           "--revision", rev, "--recipe", rid, "--out", str(tmp), "--no-gate"]
-    # Stock text locks predate automatic image routing. Replay their original task.
-    cmd += ["--task", lock.get("task", "text")]
+    cmd = [sys.executable, str(convert.REPO_ROOT / "scripts" / "convert.py"),
+           *recorded_args, "--out", str(tmp), "--no-gate"]
     print("rebuild: " + " ".join(cmd[1:]))
     t0 = time.time()
     proc = subprocess.run(cmd)
