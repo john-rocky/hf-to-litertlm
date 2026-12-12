@@ -60,6 +60,9 @@ class Aurora2(Aurora):
 
         width, length = max(self.orders) - 1, tokens.shape[1]
         lanes = history.flatten()
+        # A new Session may inherit the previous Session's state buffers.
+        if getattr(self, "reset_history_on_start", False):
+            lanes = torch.where(input_pos[0] == 0, 0.0, lanes)
         joined = torch.cat((lanes[:width].int(), tokens.flatten()))
         features = []
         for order, table in zip(self.orders, self.ng_tables):

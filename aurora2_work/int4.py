@@ -26,6 +26,7 @@ class FusedExperts(nn.Module):
 
 
 def prepare_int4(model):
+    model.reset_history_on_start = True
     for block in model.blocks:
         block.fused_experts = FusedExperts(block.w13.weight, block.w2.weight)
         del block.w13, block.w2
