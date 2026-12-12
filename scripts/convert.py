@@ -2738,6 +2738,14 @@ def convert_model(sources):
             print(f"lock: {lock_path} (bundle sha256 {ident['sha256']})")
         else:
             print("NOTE: no lock for this source (adapter merge / rope-normalized source)")
+    if gpu and (remote or recipe):
+        # Family writers bypass the stock exporter's temporary-bundle check.
+        from gpu_recipe import check_graph_limits
+        try:
+            check_graph_limits(bundle)
+        except ValueError as exc:
+            refuse(report, "gpu_form_incomplete", str(exc),
+                   "use the int8 recipe for this source or extend its GPU export")
     report["bundle"] = str(bundle)
     finish_conversion(args, report, out_dir, bundle, lock, lock_path, recipe=recipe,
                       gate_backend=gate_backend, is_think=is_think, merged_dir=merged_dir,

@@ -94,18 +94,45 @@ def is_decoder_section(section):
     return False
 
 
+def model_sections(data):
+    meta = header.LiteRTLMMetaData.GetRootAs(data, litertlm_core.HEADER_BEGIN_BYTE_OFFSET)
+    sections = meta.SectionMetadata()
+    for i in range(sections.ObjectsLength()):
+        section = sections.Objects(i)
+        if section.DataType() == header.AnySectionDataType.TFLiteModel:
+            yield i, section, tfl.Model.GetRootAs(data, section.BeginOffset())
+
+
+def check_graph_limits(path):
+    """Check actual operator instances and all tensors, including composite bodies."""
+    forbidden = {tfl.BuiltinOperator.BROADCAST_TO: "BROADCAST_TO",
+                 tfl.BuiltinOperator.GATHER_ND: "GATHER_ND"}
+    with path.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as data:
+        for section, _, model in model_sections(data):
+            for i in range(model.SubgraphsLength()):
+                graph = model.Subgraphs(i)
+                name = (graph.Name() or b"").decode()
+                where = f"section {section} subgraph {i} ({name})"
+                for j in range(graph.OperatorsLength()):
+                    code = model.OperatorCodes(graph.Operators(j).OpcodeIndex())
+                    op = max(code.DeprecatedBuiltinCode(), code.BuiltinCode())
+                    if op in forbidden:
+                        raise ValueError(f"{where}: op {j} {forbidden[op]} is unsupported on GPU")
+                for j in range(graph.TensorsLength()):
+                    tensor = graph.Tensors(j)
+                    rank = max(tensor.ShapeLength(), tensor.ShapeSignatureLength())
+                    if rank > 4:
+                        raise ValueError(f"{where}: tensor {j} has rank {rank} (GPU maximum 4)")
+
+
 def inspect_bundle(path, cache_length, prefill_lengths):
     """Read only FlatBuffer metadata. Check every decode in its own model section."""
     decodes = {}
     with path.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as data:
-        meta = header.LiteRTLMMetaData.GetRootAs(data, litertlm_core.HEADER_BEGIN_BYTE_OFFSET)
-        sections = meta.SectionMetadata()
-        for i in range(sections.ObjectsLength()):
-            section = sections.Objects(i)
+        for i, section, model in model_sections(data):
             # An external embedder has its own decode_embedder signature.
             if not is_decoder_section(section):
                 continue
-            model = tfl.Model.GetRootAs(data, section.BeginOffset())
             signatures = [model.SignatureDefs(j) for j in range(model.SignatureDefsLength())]
             keys = {sig.SignatureKey().decode() for sig in signatures}
             for sig in signatures:
@@ -134,6 +161,7 @@ def export_checked(export, source, out_dir, kwargs, report, refuse):
         export(model=str(source), output_dir=tmp, **kwargs)
         bundle = Path(tmp) / "model.litertlm"
         try:
+            check_graph_limits(bundle)
             form = inspect_bundle(bundle, kwargs["cache_length"], kwargs["prefill_lengths"])
         except ValueError as exc:
             refuse(report, "gpu_form_incomplete", str(exc),
