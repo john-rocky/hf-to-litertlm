@@ -578,7 +578,7 @@ class RecipeTests(unittest.TestCase):
         bundle = self.out / "test.litertlm"
         bundle.touch()
         self.report["bundle_bytes"] = 0
-        args = argparse.Namespace(no_gate=False, smoke=False, gate_script=None,
+        args = argparse.Namespace(no_gate=False, smoke=False, gate_script=None, reference=None,
                                   min_correct=6, keep_merged=False)
         with patch.object(convert, "resolve_litert_lm_cli", return_value=str(self.root / "missing")), \
                 redirect_stderr(io.StringIO()) as stderr, redirect_stdout(io.StringIO()):
