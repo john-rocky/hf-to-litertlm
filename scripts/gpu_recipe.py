@@ -53,7 +53,7 @@ def gpu_rotary_embedding(config):
         yield
 
 
-def decode_form(model, signature):
+def decode_form(model, signature, *, direct_fp32=False):
     graph = model.Subgraphs(signature.SubgraphIndex())
     k_lengths = []
     for i in range(signature.InputsLength()):
@@ -62,6 +62,11 @@ def decode_form(model, signature):
             # Stock export_hf uses k_ts_idx=2.
             k_lengths.append(graph.Tensors(arg.TensorIndex()).Shape(2))
 
+    def constant_weight(index, dtype):
+        weight = graph.Tensors(index)
+        buffer = model.Buffers(weight.Buffer())
+        return weight.Type() == dtype and bool(buffer.DataLength() or buffer.Size())
+
     composites = Counter()
     fp16_sources = set()
     fc_weights = []
@@ -69,9 +74,7 @@ def decode_form(model, signature):
         op = graph.Operators(i)
         code = model.OperatorCodes(op.OpcodeIndex()).BuiltinCode()
         if code == tfl.BuiltinOperator.DEQUANTIZE:
-            weight = graph.Tensors(op.Inputs(0))
-            buffer = model.Buffers(weight.Buffer())
-            if weight.Type() == tfl.TensorType.FLOAT16 and (buffer.DataLength() or buffer.Size()):
+            if constant_weight(op.Inputs(0), tfl.TensorType.FLOAT16):
                 fp16_sources.add(op.Outputs(0))
         elif code == tfl.BuiltinOperator.FULLY_CONNECTED:
             fc_weights.append(op.Inputs(1))
@@ -81,6 +84,11 @@ def decode_form(model, signature):
             options.Init(table.Bytes, table.Pos)
             composites[options.Name().decode()] += 1
 
+    if direct_fp32:
+        weight_form = {"direct_fp32_fc": sum(constant_weight(w, tfl.TensorType.FLOAT32) for w in fc_weights)}
+    else:
+        weight_form = {"fp16_dequantized_fc": sum(w in fp16_sources for w in fc_weights)}
+
     return {
         "k_caches": len(k_lengths),
         "cache_lengths": sorted(set(k_lengths)),
@@ -88,7 +96,7 @@ def decode_form(model, signature):
         "runtime_bmm": composites["odml.runtime_bmm"],
         "sdpa": composites["odml.sdpa_transposed"],
         "fc": len(fc_weights),
-        "fp16_dequantized_fc": sum(w in fp16_sources for w in fc_weights),
+        **weight_form,
     }
 
 
@@ -169,7 +177,7 @@ def check_graph_limits(path):
                         raise ValueError(f"{where}: tensor {j} has rank {rank} (GPU maximum 4)")
 
 
-def inspect_bundle(path, cache_length, prefill_lengths):
+def inspect_bundle(path, cache_length, prefill_lengths, *, direct_fp32=False):
     """Read only FlatBuffer metadata. Check every decode in its own model section."""
     decodes = {}
     with path.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as data:
@@ -183,7 +191,8 @@ def inspect_bundle(path, cache_length, prefill_lengths):
                 name = sig.SignatureKey().decode()
                 if not name.startswith("decode"):
                     continue
-                form = decode_form(model, sig)
+                form = decode_form(model, sig, direct_fp32=direct_fp32)
+                weight_count = form["direct_fp32_fc" if direct_fp32 else "fp16_dequantized_fc"]
                 if not {f"prefill_{n}" for n in prefill_lengths} <= keys:
                     raise ValueError(f"{name}: missing prefill signatures in {sorted(keys)}")
                 # One SDPA or the two matmuls (scores and values) per attention layer.
@@ -191,7 +200,7 @@ def inspect_bundle(path, cache_length, prefill_lengths):
                 if not (form["k_caches"] > 0 and form["cache_update"] == form["k_caches"]
                         and form["runtime_bmm"] % 2 == 0 and attention_layers == form["k_caches"]
                         and form["cache_lengths"] == [cache_length]
-                        and form["fc"] > 0 and form["fp16_dequantized_fc"] == form["fc"]):
+                        and form["fc"] > 0 and weight_count == form["fc"]):
                     raise ValueError(f"{name}: incomplete GPU form {form}")
                 decodes[f"{i}/{name}"] = form
     if not decodes:
@@ -207,7 +216,8 @@ def export_checked(export, source, out_dir, kwargs, report, refuse, *, config):
         bundle = Path(tmp) / "model.litertlm"
         try:
             check_graph_limits(bundle)
-            form = inspect_bundle(bundle, kwargs["cache_length"], kwargs["prefill_lengths"])
+            form = inspect_bundle(bundle, kwargs["cache_length"], kwargs["prefill_lengths"],
+                                  direct_fp32=config.get("model_type") == "ernie4_5")
         except ValueError as exc:
             refuse(report, "gpu_form_incomplete", str(exc),
                    "use the int8 recipe for this source or extend its GPU export")
