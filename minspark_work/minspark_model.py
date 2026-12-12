@@ -4,6 +4,7 @@ import sys
 from pathlib import Path
 
 import torch
+from litert_torch.backend.experimental.torch_tfl._ops import tfl_gather
 from safetensors.torch import load_file
 from torch import nn
 from torch.nn import functional as F
@@ -156,9 +157,10 @@ class MinSpark(nn.Module):
         eos = write_cache(kv_cache["eos"], flags, start)
         flat = eos.reshape(-1)
         docs = flat.cumsum(0) - flat
-        same = docs.index_select(0, input_pos)[:, None] == docs[None, :]
+        # index_select lowers to GATHER_ND; both position lookups are axis-zero gathers.
+        same = tfl_gather(docs, input_pos, 0)[:, None] == docs[None, :]
         mask = torch.where(same, mask, -1.e30)
-        cos, sin = self.rotary.index_select(0, input_pos).chunk(2, dim=-1)
+        cos, sin = tfl_gather(self.rotary, input_pos, 0).chunk(2, dim=-1)
         x = self.embed(tokens)
         new = {"eos": eos}
         for i, (block, emb, adapters, loop) in enumerate(self.passes()):
