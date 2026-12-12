@@ -102,7 +102,9 @@ def check_prompt(engine, tok, row, stop, start, raw):
         checks.append(dict(offset=offset, **result))
     prefixes = [r["common_prefix"] for r in checks if "common_prefix" in r]
     credit = sum(min(n, PREFIX_CAP) for n in prefixes)
-    row.update(checks=checks, credit=credit, matched=bool(first["bundle_reply_ids"]) and credit >= MIN_CREDIT,
+    # Restarts can agree even when the unassisted reply contains only indentation.
+    has_reply = bool(first["bundle_text"].strip() and first["bundle_reply_ids"])
+    row.update(checks=checks, credit=credit, matched=has_reply and credit >= MIN_CREDIT,
                input_match=all(r["input_match"] for r in checks if "input_match" in r))
     print(f"   common prefixes {prefixes}, credit {credit}", flush=True)
 
