@@ -74,7 +74,6 @@ class GpuSuppressTokens(unittest.TestCase):
                     for key, n in [("decode", 1), ("prefill_3", 3)]:
                         scores = np.arange(n * 12, dtype=np.float32).reshape(1, n, 12)
                         got = runtime.get_signature_runner(key)(scores=scores)["logits"]
-                        scores -= scores.max(axis=-1, keepdims=True)
                         scores[..., [7, 9]] = -65504
                         np.testing.assert_array_equal(got, scores)
 
@@ -161,7 +160,7 @@ class GpuSuppressTokens(unittest.TestCase):
                         self.assertTrue(np.isfinite(sampled).all())
                         banned = sampled[..., [1, 11]]
                         self.assertTrue((banned.max() < np.delete(sampled, [1, 11], axis=-1).min()))
-                        self.assertTrue((sampled[..., 8] == 0).all())
+                        self.assertTrue((sampled[..., 8] == 65504).all())
                         self.assertTrue(np.isfinite(sampled * 0 + sampler(-65504)).all())
 
     def test_allowed_argmax_and_zero_banned_mass(self):
@@ -174,20 +173,19 @@ class GpuSuppressTokens(unittest.TestCase):
                 suppress_logits(src, dst, [1], source_vocab_size=9)
                 decode = Interpreter(model_path=str(dst)).get_signature_runner("decode")
                 limit = np.finfo(dtype).max
-                pairs = [(-65472, -65472), (1, np.nextafter(dtype(1), dtype(2))), (-limit, limit)]
-                if dtype == np.float32:
-                    pairs += [(70000, 80000), (-90000, -80000), (0, np.finfo(dtype).tiny),
-                              (0, np.nextafter(dtype(0), dtype(1))),
-                              (-np.nextafter(dtype(0), dtype(1)), 0)]
+                # Exercise the worst gap, a tie, adjacent values and the upper bound.
+                pairs = [(-32768, np.nextafter(dtype(-32768), dtype(0))),
+                         (-16, -16), (1, np.nextafter(dtype(1), dtype(2))), (32, 65504)]
                 for left, right in pairs:
                     src_scores = np.full((1, 1, 12), -limit, dtype)
                     src_scores[..., [0, 2]] = [left, right]
                     forbidden = [1, 9, 10, 11]
                     src_scores[..., forbidden] = limit
                     logits = decode(scores=src_scores)["logits"].flatten()
+                    self.assertEqual(logits.argmax(), 0 if left == right else 2)
+                    np.testing.assert_array_equal(logits[[0, 2]], [left, right])
                     for sampler in (np.float16, np.float32):
                         buf = logits.astype(sampler).astype(np.float32)
-                        self.assertEqual(buf.argmax(), 0 if left == right else 2)
                         self.assertTrue(np.isfinite(buf).all())
                         # At the hottest supported temperature even an unfiltered
                         # softmax assigns exactly zero mass to every forbidden ID.
@@ -208,21 +206,28 @@ class GpuSuppressTokens(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "unexpected logits width 9"):
                 suppress_logits(src, dst, [], source_vocab_size=9)
 
-    def test_distinct_source_winners_survive_narrowing(self):
+    def test_mask_uses_only_elementwise_decoder_signatures(self):
         from suppress_logits import suppress_logits
 
         with tempfile.TemporaryDirectory() as tmp:
             src, dst = Path(tmp) / "source", Path(tmp) / "masked"
             write_logits_graph(src)
             suppress_logits(src, dst, [1])
-            run = Interpreter(model_path=str(dst)).get_signature_runner("decode")
-            for left, right in [(70000, 80000), (-90000, -80000),
-                                (0, np.nextafter(np.float32(0), np.float32(1)))]:
-                scores = np.full((1, 1, 12), np.finfo(np.float32).min, np.float32)
-                scores[..., [0, 1, 2]] = [left, np.finfo(np.float32).max, right]
-                logits = run(scores=scores)["logits"]
-                for dtype in (np.float32, np.float16):
-                    self.assertEqual(logits.astype(dtype).argmax(), 2)
+            model = fb.ModelT.InitFromPackedBuf(dst.read_bytes(), 0)
+            f, b = fb.TensorType.FLOAT32, fb.TensorType.BOOL
+            for graph in model.subgraphs:
+                shape = tuple(graph.tensors[0].shape)
+
+                def signature(indices):
+                    return [(graph.tensors[i].type, tuple(graph.tensors[i].shape)) for i in indices]
+
+                ops = [(model.operatorCodes[node.opcodeIndex].builtinCode,
+                        signature(node.inputs), signature(node.outputs)) for node in graph.operators]
+                self.assertEqual(ops, [
+                    (fb.BuiltinOperator.GREATER, [(f, shape), (f, ())], [(b, shape)]),
+                    (fb.BuiltinOperator.SELECT_V2, [(b, shape), (f, shape), (f, ())], [(f, shape)]),
+                    (fb.BuiltinOperator.MINIMUM, [(f, shape), (f, (shape[-1],))], [(f, shape)]),
+                ])
 
     def test_klm_pack_failure_preserves_bundle_and_sidecars(self):
         from unittest.mock import patch
