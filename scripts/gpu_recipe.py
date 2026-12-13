@@ -270,6 +270,26 @@ def has_constant_data(model, tensor):
     return bool(tensor.ExternalBuffer() or buffer.Size() or buffer.DataLength())
 
 
+def select_v2_error(model, graph, node):
+    """Check the GPU delegate's condition type and if/else broadcasting contract."""
+    if node.InputsLength() != 3 or node.OutputsLength() != 1:
+        return "expected three inputs and one output"
+    cond = graph.Tensors(node.Inputs(0))
+    if cond.Type() not in (tfl.TensorType.BOOL, tfl.TensorType.FLOAT16, tfl.TensorType.FLOAT32):
+        return "condition must be BOOL, FLOAT16 or FLOAT32"
+
+    def shape(tensor):
+        return tuple(tensor.Shape(i) for i in range(tensor.ShapeLength()))
+
+    output = shape(graph.Tensors(node.Outputs(0)))
+    for slot in (1, 2):
+        value = graph.Tensors(node.Inputs(slot))
+        dims = shape(value)
+        if dims != output and not (dims in ((), (1,)) and has_constant_data(model, value)):
+            return f"value input {slot} has shape {dims}, expected {output} or a constant scalar"
+    return None
+
+
 def has_decode_logits(model):
     for j in range(model.SignatureDefsLength()):
         sig = model.SignatureDefs(j)
@@ -325,6 +345,10 @@ def check_graph_limits(path, *, model_type=None, require_decode=False):
                                 and (q.ScaleAsNumpy() > 0).all()
                                 and not q.ZeroPointAsNumpy().any()):
                             raise ValueError(f"{where}: op {j} needs a direct symmetric rowwise INT8 weight")
+                    if decoder and op == tfl.BuiltinOperator.SELECT_V2:
+                        error = select_v2_error(model, graph, node)
+                        if error:
+                            raise ValueError(f"{where}: op {j} SELECT_V2 {error}")
                     if decoder and op == tfl.BuiltinOperator.CAST:
                         if any(graph.Tensors(k).Type() == tfl.TensorType.INT64
                                for k in (node.Inputs(0), node.Outputs(0))):
