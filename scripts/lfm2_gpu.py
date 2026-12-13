@@ -4,6 +4,7 @@
 def short_conv(module, hidden, layer, positions, valid):
     import torch
     from litert_torch.backend.composite import StableHLOCompositeBuilder
+    from litert_torch.backend.experimental.torch_tfl._ops import tfl_gather
 
     taps = module.L_cache
     if not 2 <= taps <= 4:
@@ -33,9 +34,9 @@ def short_conv(module, hidden, layer, positions, valid):
     width = projected.shape[-1] // 3
     activation = torch.nn.functional.conv1d(padded, weight, bias, groups=width)
     y = c * activation.transpose(1, 2)
-    rows = torch.arange(padded.shape[-1], dtype=torch.int32, device=hidden.device)
     cols = count + torch.arange(history, dtype=torch.int32, device=hidden.device)
-    next_state = padded @ (rows[:, None] == cols).to(padded.dtype)
+    # Copy just the selected history. Multiplying discarded NaNs by zero propagates them.
+    next_state = tfl_gather(padded, cols, axis=2)
     y, layer.conv_states = builder.mark_outputs(y, next_state)
     layer.short_conv_activation = y
     return module.out_proj(torch.where(reset, y[:, history:], y[:, :-history]))

@@ -17,9 +17,8 @@ from klm_work.convert_klm import bundle
 from klm_work.minima_int8 import QUANTIZATION, quantize
 from gpu_recipe import check_graph_limits
 from install_bundle import install_bundle
+from remote_code import MINSPARK_PREFILL as PREFILL
 from remote_code import MINSPARK_17, author_template, minspark_recipe, verify_snapshot
-
-PREFILL = 16
 
 
 def main():
@@ -58,7 +57,8 @@ def main():
         # The GPU packer already checks 1.7. Version 1.6 keeps its quantized
         # lookup tables and metadata mask, and needs the same final graph check.
         if not gpu_int8:
-            check_graph_limits(tmp / output.name, require_decode=True)
+            check_graph_limits(tmp / output.name, require_decode=True, prefill_length=PREFILL,
+                               vocab_size=rc.requires["vocab_size"])
         verify_tokenizer(tmp / output.name, snap / "tokenizer.json")
         graph = output.with_suffix(".suppressed.tflite" if gpu_int8 else ".tflite")
         Path(info["tflite"]).replace(tmp / graph.name)

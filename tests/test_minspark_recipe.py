@@ -151,7 +151,7 @@ class MinSparkRecipe(unittest.TestCase):
         class Decoder(torch.nn.Module):
             def __init__(self):
                 super().__init__()
-                self.embed = torch.nn.Embedding(16, 8)
+                self.embed = torch.nn.Embedding(4096, 8)
 
             def forward(self, tokens):
                 return {"logits": torch.nn.functional.linear(self.embed(tokens), self.embed.weight)}
@@ -165,7 +165,9 @@ class MinSparkRecipe(unittest.TestCase):
             model = Decoder().eval()
             src = directory / "float.tflite"
             example = {"tokens": torch.zeros(1, dtype=torch.int32)}
-            litert_torch.signature("decode", model, sample_kwargs=example).convert().export(str(src))
+            graph = litert_torch.signature("decode", model, sample_kwargs=example)
+            graph.signature("prefill_16", model, sample_kwargs={"tokens": torch.zeros((1, 16), dtype=torch.int32)})
+            graph.convert().export(str(src))
             (directory / "generation_config.json").write_text(json.dumps({"eos_token_id": 2, "suppress_tokens": ids}))
             (directory / "tokenizer.json").write_text("{}")
             for source in (MINSPARK_16, MINSPARK_17):

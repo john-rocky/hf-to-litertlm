@@ -6,6 +6,7 @@ import mmap
 from pathlib import Path
 import sys
 
+import numpy as np
 from ai_edge_litert import schema_py_generated as tfl
 from litert_lm_builder import litertlm_core
 from litert_lm_builder import litertlm_header_schema_py_generated as header
@@ -28,6 +29,7 @@ def gpu_weight_ok(name, table):
     return table.Type() == tfl.TensorType.FLOAT32 and not (q and q.ScaleLength())
   return (table.Type() == tfl.TensorType.INT8 and q and q.QuantizedDimension() == 0
           and q.ScaleLength() == rows and q.ZeroPointLength() == rows
+          and np.isfinite(q.ScaleAsNumpy()).all() and (q.ScaleAsNumpy() > 0).all()
           and not q.ZeroPointAsNumpy().any())
 
 

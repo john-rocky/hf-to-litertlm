@@ -766,7 +766,11 @@ def convert_via_remote_recipe(report, rc, model_id, revision, out_dir, name, qua
         bundle = run_remote_writer(report, rc, model_id, revision, stage, name, quant)
         ensure_thought_channel(bundle, report)
         try:
-            check_graph_limits(bundle, require_decode=True)
+            if source == remote_code.MINSPARK_16:
+                check_graph_limits(bundle, require_decode=True, prefill_length=remote_code.MINSPARK_PREFILL,
+                                   vocab_size=rc.requires["vocab_size"])
+            else:
+                check_graph_limits(bundle, require_decode=True)
         except ValueError as exc:
             refuse(report, "gpu_form_incomplete", str(exc),
                    "use the int8 recipe for this source or extend its GPU export")

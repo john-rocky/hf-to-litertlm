@@ -138,7 +138,27 @@ def gpu_rotary_embedding(config):
         yield
 
 
-def check_lfm2_state_bindings(model, sig):
+def lfm2_state_names(data):
+    from litert_lm_builder.runtime.proto.executor_metadata_pb2 import ExecutorMetadata
+
+    sections = header.LiteRTLMMetaData.GetRootAs(data, litertlm_core.HEADER_BEGIN_BYTE_OFFSET).SectionMetadata()
+    for i in range(sections.ObjectsLength()):
+        section = sections.Objects(i)
+        if section.DataType() == header.AnySectionDataType.ExecutorMetadataProto:
+            meta = ExecutorMetadata.FromString(data[section.BeginOffset():section.EndOffset()])
+            names = set()
+            for buf in meta.llm_executor_metadata.state_buffers:
+                name = buf.decode_input_name
+                if not name or name in names or any(other != name for other in (
+                        buf.decode_output_name, buf.prefill_input_name, buf.prefill_output_name)):
+                    raise ValueError(f"inconsistent LFM2 executor state binding {name!r}")
+                names.add(name)
+            if names:
+                return {name.encode() for name in names}
+    raise ValueError("missing LFM2 executor state bindings")
+
+
+def check_lfm2_state_bindings(model, sig, expected_names):
     """v0.19.0 skips all global KV and linear state inputs on this GPU path."""
     inputs = {sig.Inputs(i).Name(): sig.Inputs(i).TensorIndex() for i in range(sig.InputsLength())}
     outputs = {sig.Outputs(i).Name(): sig.Outputs(i).TensorIndex() for i in range(sig.OutputsLength())}
@@ -148,6 +168,11 @@ def check_lfm2_state_bindings(model, sig):
     slots = {b"k": (b"odml.cache_update", 3, 0), b"v": (b"odml.cache_update", 4, 1),
              b"c": (b"odml.short_conv_step", 1, 1)}
     pending = {index: name for name, index in inputs.items() if name.startswith(b"kv_cache_")}
+    for bindings in (inputs, outputs):
+        actual = {name for name in bindings if name.startswith(b"kv_cache_")}
+        if actual != expected_names:
+            raise ValueError(f"{sig.SignatureKey()!r}: LFM2 state names differ from executor metadata: "
+                             f"{sorted(actual ^ expected_names)}")
     covered = set()
     graph = model.Subgraphs(sig.SubgraphIndex())
     for i in range(graph.OperatorsLength()):
@@ -318,6 +343,14 @@ def select_v2_error(model, graph, node):
         return tuple(tensor.Shape(i) for i in range(tensor.ShapeLength()))
 
     output = shape(graph.Tensors(node.Outputs(0)))
+    condition = shape(cond)
+    # Legacy SELECT also supports a row selector along the leading dimension.
+    code = model.OperatorCodes(node.OpcodeIndex())
+    row_select = (max(code.BuiltinCode(), code.DeprecatedBuiltinCode()) == tfl.BuiltinOperator.SELECT
+                  and len(condition) == 1 and condition == output[:1])
+    if not row_select and (len(condition) > len(output) or any(
+            src not in (1, dst) for src, dst in zip(reversed(condition), reversed(output)))):
+        return f"condition shape {condition} cannot broadcast to {output}"
     for slot in (1, 2):
         value = graph.Tensors(node.Inputs(slot))
         dims = shape(value)
@@ -328,7 +361,23 @@ def select_v2_error(model, graph, node):
     return None
 
 
-def has_decode_logits(model):
+def has_prefill_tokens(model, length):
+    for i in range(model.SignatureDefsLength()):
+        sig = model.SignatureDefs(i)
+        if sig.SignatureKey() != f"prefill_{length}".encode() or sig.SubgraphIndex() >= model.SubgraphsLength():
+            continue
+        graph = model.Subgraphs(sig.SubgraphIndex())
+        exposed = {graph.Inputs(j) for j in range(graph.InputsLength())}
+        for j in range(sig.InputsLength()):
+            arg = sig.Inputs(j)
+            if arg.Name() == b"tokens" and arg.TensorIndex() in exposed and arg.TensorIndex() < graph.TensorsLength():
+                tokens = graph.Tensors(arg.TensorIndex())
+                return (tokens.Type() == tfl.TensorType.INT32 and tokens.ShapeLength() == 2
+                        and tuple(tokens.ShapeAsNumpy()) == (1, length))
+    return False
+
+
+def has_decode_logits(model, vocab_size=None):
     for j in range(model.SignatureDefsLength()):
         sig = model.SignatureDefs(j)
         if sig.SignatureKey() != b"decode" or sig.SubgraphIndex() >= model.SubgraphsLength():
@@ -343,11 +392,11 @@ def has_decode_logits(model):
         if len(logits) == 1 and logits[0] in outputs and 0 <= logits[0] < graph.TensorsLength():
             t = graph.Tensors(logits[0])
             if t.Type() in (tfl.TensorType.FLOAT16, tfl.TensorType.FLOAT32) and t.ShapeLength() and t.ShapeAsNumpy()[-1] > 0:
-                return True
+                return vocab_size is None or t.ShapeAsNumpy()[-1] == vocab_size
     return False
 
 
-def check_graph_limits(path, *, model_type=None, require_decode=False):
+def check_graph_limits(path, *, model_type=None, require_decode=False, prefill_length=None, vocab_size=None):
     """Check operator instances and their concrete input/output ranks for full GPU delegation."""
     forbidden = {tfl.BuiltinOperator.BROADCAST_TO: "BROADCAST_TO",
                  tfl.BuiltinOperator.GATHER_ND: "GATHER_ND"}
@@ -356,12 +405,16 @@ def check_graph_limits(path, *, model_type=None, require_decode=False):
         tfl.BuiltinOperator.DEQUANTIZE: "DEQUANTIZE",
     }
     has_decode = False
+    has_prefill = False
     with path.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as data:
+        states = lfm2_state_names(data) if model_type == "lfm2" else None
         for section, metadata, model in model_sections(data):
             decoder = is_decoder_section(metadata)
             if decoder:
                 for n in range(model.SignatureDefsLength()):
                     sig = model.SignatureDefs(n)
+                    if states is not None:
+                        check_lfm2_state_bindings(model, sig, states)
                     graph = model.Subgraphs(sig.SubgraphIndex())
                     for k in range(sig.OutputsLength()):
                         output = sig.Outputs(k)
@@ -373,7 +426,9 @@ def check_graph_limits(path, *, model_type=None, require_decode=False):
                                         tensor.ShapeSignatureAsNumpy()[-1] != tensor.ShapeAsNumpy()[-1])):
                                 raise ValueError(f"{sig.SignatureKey()!r}: GPU logits need a static width divisible by 4")
             if decoder and require_decode:
-                has_decode |= has_decode_logits(model)
+                prefill_ok = prefill_length is None or has_prefill_tokens(model, prefill_length)
+                has_prefill |= prefill_ok
+                has_decode |= prefill_ok and has_decode_logits(model, vocab_size)
             separate_embedder = decoder and model_type in {"ernie4_5", "granitemoe"}
             for i, graph in gpu_subgraphs(model):
                 name = (graph.Name() or b"").decode()
@@ -386,15 +441,17 @@ def check_graph_limits(path, *, model_type=None, require_decode=False):
                     if separate_embedder and op in separate_embedder_forbidden:
                         name = separate_embedder_forbidden[op]
                         raise ValueError(f"{where}: op {j} {name} violates the {model_type} GPU decoder recipe")
-                    if model_type in {"phi", "ernie4_5", "qwen2", "lfm2", "gpt_neox", "gpt2"} and op in (
-                            tfl.BuiltinOperator.FULLY_CONNECTED, tfl.BuiltinOperator.EMBEDDING_LOOKUP):
+                    if op in (tfl.BuiltinOperator.FULLY_CONNECTED, tfl.BuiltinOperator.EMBEDDING_LOOKUP):
                         weight = graph.Tensors(node.Inputs(1))
                         q = weight.Quantization()
-                        if not (has_constant_data(model, weight) and weight.Type() == tfl.TensorType.INT8
+                        if weight.Type() == tfl.TensorType.INT8 and not (
+                                q and q.ScaleLength() and np.isfinite(q.ScaleAsNumpy()).all()
+                                and (q.ScaleAsNumpy() > 0).all()):
+                            raise ValueError(f"{where}: op {j} needs finite positive direct symmetric rowwise INT8 scales")
+                        if model_type in {"phi", "ernie4_5", "qwen2", "lfm2", "gpt_neox", "gpt2"} and not (
+                                has_constant_data(model, weight) and weight.Type() == tfl.TensorType.INT8
                                 and weight.ShapeLength() == 2 and q and q.QuantizedDimension() == 0
                                 and 0 < q.ScaleLength() == q.ZeroPointLength() == weight.Shape(0)
-                                and np.isfinite(q.ScaleAsNumpy()).all()
-                                and (q.ScaleAsNumpy() > 0).all()
                                 and not q.ZeroPointAsNumpy().any()):
                             raise ValueError(f"{where}: op {j} needs a direct symmetric rowwise INT8 weight")
                     if decoder and op in (tfl.BuiltinOperator.SELECT, tfl.BuiltinOperator.SELECT_V2):
@@ -422,14 +479,18 @@ def check_graph_limits(path, *, model_type=None, require_decode=False):
                     if rank > 4:
                         raise ValueError(f"{where}: tensor {j} has rank {rank} (GPU maximum 4)")
 
+    if prefill_length is not None and not has_prefill:
+        raise ValueError(f"missing prefill_{prefill_length} with a [1, {prefill_length}] token input")
     if require_decode and not has_decode:
-        raise ValueError("missing decoder section with a decode logits output")
+        width = "" if vocab_size is None else f" of width {vocab_size}"
+        raise ValueError(f"missing decoder section with a decode logits output{width}")
 
 
 def inspect_bundle(path, cache_length, prefill_lengths, *, direct_fp32=False, granite=False, direct_int8=False, lfm2=False):
     """Read only FlatBuffer metadata. Check every decode in its own model section."""
     decodes = {}
     with path.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as data:
+        states = lfm2_state_names(data) if lfm2 else None
         for i, section, model in model_sections(data):
             # An external embedder has its own decode_embedder signature.
             if not is_decoder_section(section):
@@ -447,7 +508,7 @@ def inspect_bundle(path, cache_length, prefill_lengths, *, direct_fp32=False, gr
                     continue
                 form = decode_form(model, sig, direct_fp32=direct_fp32, granite=granite, direct_int8=direct_int8)
                 if lfm2:
-                    form["short_conv_step"] = check_lfm2_state_bindings(model, sig)
+                    form["short_conv_step"] = check_lfm2_state_bindings(model, sig, states)
                 if granite:
                     weight_count = form["direct_fp32_router_fc"] + form["direct_int8_fc"]
                     if form["direct_fp32_router_fc"] != form["k_caches"]:
@@ -508,7 +569,11 @@ def export_checked(export, source, out_dir, kwargs, report, refuse, *, config, g
         model_type = config.get("model_type")
         granite = model_type == "granitemoe"
         prepare_graph = None
+        vocab_size = config.get("vocab_size")
         if model_type == "gpt2":
+            if vocab_size is None:
+                from transformers import GPT2Config
+                vocab_size = GPT2Config.from_dict(config).vocab_size
             from gpt2_export import prepare_gpu_graph
             prepare_graph = prepare_gpu_graph
         if granite:
@@ -526,8 +591,8 @@ def export_checked(export, source, out_dir, kwargs, report, refuse, *, config, g
               granite_gpu_export(exact_topk=granite_exact_topk) if granite else nullcontext(),
               ernie_gpu_row_scales() if model_type == "ernie4_5" else nullcontext(),
               gpu_rotary_embedding(config), gpu_layer_norm_weights(config),
-              gpu_llm_metadata(prepare_graph=prepare_graph, source_vocab_size=config.get("vocab_size"),
-                               tokenizer_head_size=config.get("vocab_size") if granite or (direct_int8 and model_type != "lfm2") else None)):
+              gpu_llm_metadata(prepare_graph=prepare_graph, source_vocab_size=vocab_size,
+                               tokenizer_head_size=vocab_size if granite or direct_int8 else None)):
             export(model=str(source), output_dir=tmp, **kwargs)
         bundle = Path(tmp) / "model.litertlm"
         try:
