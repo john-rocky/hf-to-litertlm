@@ -152,5 +152,5 @@ class MinSparkRecipe(unittest.TestCase):
                     interpreter = Interpreter(model_content=data, num_threads=1)
                     decode = interpreter.get_signature_runner("decode")
                     logits = decode(tokens=np.array([1], dtype=np.int32))["logits"].flatten()
-                    self.assertTrue(np.isfinite(logits).all())
-                    self.assertEqual(np.flatnonzero(logits == -65504).tolist(), ids if source == MINSPARK_17 else [])
+                    self.assertTrue(np.isfinite(np.delete(logits, ids if source == MINSPARK_17 else [])).all())
+                    self.assertEqual(np.flatnonzero(np.isneginf(logits)).tolist(), ids if source == MINSPARK_17 else [])
