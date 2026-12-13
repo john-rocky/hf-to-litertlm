@@ -72,6 +72,25 @@ class NullGuard(unittest.TestCase):
             self.assertEqual(json.loads(Path(p).read_text()), data)
         self.assertIn("tokenizer_patch", self.report["decisions"])
 
+    def test_bundle_tokenizer_encodes_unpadded_and_untruncated_prompts(self):
+        from tokenizers import Tokenizer, models, pre_tokenizers
+        from transformers import PreTrainedTokenizerFast
+
+        tk = Tokenizer(models.WordLevel({"</s>": 0, "text": 1}))
+        tk.pre_tokenizer = pre_tokenizers.Whitespace()
+        tk.enable_padding(direction="left", pad_id=0, pad_token="</s>", length=4)
+        tk.enable_truncation(max_length=4)
+        with tempfile.TemporaryDirectory() as d:
+            path = str(Path(d) / "tokenizer.json")
+            tk.save(path)
+            ref = PreTrainedTokenizerFast(tokenizer_file=path, pad_token="</s>")
+            self.assertEqual(tk.encode("text").ids, [0, 0, 0, 1])
+            self.export_lib._maybe_patch_tokenizer(path)
+            bundled = Tokenizer.from_file(path)
+            for text in ("text", "text text text text text"):
+                self.assertEqual(bundled.encode(text).ids, ref.encode(text, add_special_tokens=False))
+            self.assertEqual(self.report["decisions"]["tokenizer_batch_options_cleared"], ["padding", "truncation"])
+
     def test_metaspace_bytelevel_still_patched(self):
         data = {"model": {"type": "BPE", "vocab": {"Ġa": 0, "b": 1}},
                 "pre_tokenizer": {"type": "Metaspace", "replacement": "▁"}, "decoder": {"type": "Metaspace"}}

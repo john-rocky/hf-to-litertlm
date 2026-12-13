@@ -1880,6 +1880,15 @@ def install_tokenizer_null_guard(report):
                 data = json.loads(Path(tokenizer_path).read_text())
             except (OSError, ValueError):
                 return patch(tokenizer_path)
+            # Transformers disables saved batch padding and truncation for a single
+            # default encode. The engine calls the serialized tokenizer directly.
+            batch_options = [k for k in ("padding", "truncation")
+                             if isinstance(data, dict) and data.get(k) is not None]
+            if batch_options:
+                for key in batch_options:
+                    data[key] = None
+                Path(tokenizer_path).write_text(json.dumps(data, ensure_ascii=False))
+                report["decisions"]["tokenizer_batch_options_cleared"] = batch_options
             if isinstance(data, dict) and not (isinstance(data.get("pre_tokenizer"), dict)
                                                and isinstance(data.get("model"), dict)):
                 report["decisions"]["tokenizer_patch"] = "skipped (pre_tokenizer or model is not an object)"
