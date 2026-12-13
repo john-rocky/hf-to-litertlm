@@ -15,6 +15,7 @@ sys.path.insert(0, str(ROOT / "nanbeige_work"))
 from convert_nanbeige import export_graph, verify_tokenizer
 from klm_work.convert_klm import bundle
 from klm_work.minima_int8 import QUANTIZATION, quantize
+from gpu_recipe import check_graph_limits
 from install_bundle import install_bundle
 from remote_code import MINSPARK_17, author_template, minspark_recipe, verify_snapshot
 
@@ -54,6 +55,10 @@ def main():
         quantize(tmp / "float.tflite", tmp / "int8.tflite", float_lookup_tables=gpu_int8)
         info = bundle(snap, cfg, model, str(tmp / "int8.tflite"), cache, None, str(tmp / output.name),
                       start_token=cfg["doc_mask_eos"], gpu=gpu_int8)
+        # The GPU packer already checks 1.7. Version 1.6 keeps its quantized
+        # lookup tables and metadata mask, and needs the same final graph check.
+        if not gpu_int8:
+            check_graph_limits(tmp / output.name, require_decode=True)
         verify_tokenizer(tmp / output.name, snap / "tokenizer.json")
         graph = output.with_suffix(".suppressed.tflite" if gpu_int8 else ".tflite")
         Path(info["tflite"]).replace(tmp / graph.name)

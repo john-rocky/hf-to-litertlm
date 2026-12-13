@@ -36,7 +36,8 @@ class Projections(torch.nn.Module):
         self.table = torch.nn.Embedding(12, 8)
 
     def forward(self, x, ids):
-        return self.scalar(x), torch.nn.functional.linear(x, self.table.weight), self.table(ids)
+        return {"scalar": self.scalar(x), "logits": torch.nn.functional.linear(x, self.table.weight),
+                "lookup": self.table(ids)}
 
 
 class MinimaInt8(unittest.TestCase):
@@ -70,7 +71,11 @@ class MinimaInt8(unittest.TestCase):
 
             def pack(snapshot, cfg, model, graph, cache, template, output, **kwargs):
                 shutil.copyfile(graph, spark)
-                Path(output).touch()
+                from litert_lm_builder import LitertLmFileBuilder, TfLiteModelType
+                builder = LitertLmFileBuilder()
+                builder.add_tflite_model(graph, TfLiteModelType.PREFILL_DECODE)
+                with open(output, "wb") as f:
+                    builder.build(f)
                 return {"tflite": str(graph)}
 
             with patch.object(sys, "argv", args), \
