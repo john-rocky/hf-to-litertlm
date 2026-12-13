@@ -147,6 +147,8 @@ class MinSparkRecipe(unittest.TestCase):
                     graph, = (s for i in range(secs.ObjectsLength()) if
                               (s := secs.Objects(i)).DataType() == header.AnySectionDataType.TFLiteModel)
                     data = bundle.read_bytes()[graph.BeginOffset():graph.EndOffset()]
+                    record = json.loads((out / "build.json").read_text())
+                    self.assertEqual(Path(record["tflite"]).read_bytes(), data)
                     interpreter = Interpreter(model_content=data, num_threads=1)
                     decode = interpreter.get_signature_runner("decode")
                     logits = decode(tokens=np.array([1], dtype=np.int32))["logits"].flatten()

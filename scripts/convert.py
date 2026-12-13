@@ -750,32 +750,23 @@ def convert_via_remote_recipe(report, rc, model_id, revision, out_dir, name, qua
 
     source = f"{model_id}@{revision}"
     klm_int8 = quant == "int8" and source in remote_code.KLM_GPU_INT8
-    if quant != "gpu" and not klm_int8:
+    if quant != "gpu" and not klm_int8 and source != remote_code.MINSPARK_17:
         return run_remote_writer(report, rc, model_id, revision, out_dir, name, quant)
 
     from gpu_recipe import check_graph_limits
+    from install_bundle import install_bundle
+    out_dir.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=out_dir) as tmp:
         stage = Path(tmp)
         bundle = run_remote_writer(report, rc, model_id, revision, stage, name, quant)
         ensure_thought_channel(bundle, report)
         try:
-            check_graph_limits(bundle)
+            check_graph_limits(bundle, require_decode=True)
         except ValueError as exc:
             refuse(report, "gpu_form_incomplete", str(exc),
                    "use the int8 recipe for this source or extend its GPU export")
 
-        # Keep the writer's paths valid after moving its graph and metadata.
-        build = stage / "build.json"
-        if build.exists():
-            record = json.loads(build.read_text())
-            for key in ("bundle", "tflite"):
-                if record.get(key) and Path(record[key]).parent == stage:
-                    record[key] = str(out_dir / Path(record[key]).name)
-            build.write_text(json.dumps(record, indent=2) + "\n")
-        for path in stage.iterdir():
-            if path != bundle:
-                path.replace(out_dir / path.name)
-        return bundle.replace(out_dir / bundle.name)
+        return install_bundle(bundle, out_dir)
 
 
 def run_remote_writer(report, rc, model_id, revision, out_dir, name, quant):
@@ -807,7 +798,7 @@ def run_remote_writer(report, rc, model_id, revision, out_dir, name, quant):
     cmd = [sys.executable, str(REPO_ROOT / rc.script), str(snap), str(out_dir), "--recipe", quant, "--name", name]
     if family == "klm" and quant == "int8" and f"{model_id}@{revision}" in remote_code.KLM_GPU_INT8:
         cmd += ["--gpu-compatible-int8", "--source-id", f"{model_id}@{revision}"]
-    if family in ("olala", "aurora2", "minspark"):
+    if family in ("olala", "aurora2", "minspark") or (family == "klm" and quant == "gpu"):
         cmd += ["--source-id", f"{model_id}@{revision}"]
     proc = subprocess.run(cmd, env=env, text=True)
     if proc.returncode:
