@@ -431,7 +431,7 @@ def export_checked(export, source, out_dir, kwargs, report, refuse, *, config):
               ernie_gpu_row_scales() if model_type == "ernie4_5" else nullcontext(),
               gpu_rotary_embedding(config), phi_gpu_layer_norms(config),
               gpu_llm_metadata(source_vocab_size=config["vocab_size"] if granite else None,
-                               tokenizer_head_size=config.get("vocab_size") if direct_int8 else None)):
+                               tokenizer_head_size=config.get("vocab_size") if granite or direct_int8 else None)):
             export(model=str(source), output_dir=tmp, **kwargs)
         bundle = Path(tmp) / "model.litertlm"
         try:

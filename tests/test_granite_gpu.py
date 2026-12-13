@@ -103,7 +103,7 @@ class GraniteGPU(unittest.TestCase):
                         ceiling_op = graph.Operators(graph.OperatorsLength() - 1)
                         self.assertEqual((kinds[-1], ceiling_op.Outputs(0)), (fb.BuiltinOperator.MINIMUM, logits))
                         ceilings = model.Buffers(graph.Tensors(ceiling_op.Inputs(1)).Buffer()).DataAsNumpy()
-                        self.assertEqual(ceilings.view("<f4").tolist(), [65504.] * 67 + [-65504.])
+                        self.assertEqual(ceilings.view("<f4").tolist(), [65504.] * 4 + [-65504.] * 64)
                     if decoder:
                         self.assertIn(b"embeddings", [sig.Inputs(j).Name() for j in range(sig.InputsLength())])
                         self.assertIn(fb.BuiltinOperator.TOPK_V2, kinds)
