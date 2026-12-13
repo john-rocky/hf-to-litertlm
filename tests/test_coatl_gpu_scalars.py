@@ -37,7 +37,7 @@ class CoatlGpuScalars(unittest.TestCase):
                     promote_gpu_scalars(model, graph)
                 data = bytes(structure(model))
                 with contextlib.redirect_stdout(io.StringIO()):
-                    self.assertEqual(inspect_graph(fb.Model.GetRootAsModel(data, 0)), violations)
+                    self.assertEqual(inspect_graph(fb.Model.GetRootAsModel(data, 0), coatl=True), violations)
                 vm = Interpreter(model_content=data)
                 vm.allocate_tensors()
                 vm.set_tensor(0, np.array([7], dtype=np.int32))

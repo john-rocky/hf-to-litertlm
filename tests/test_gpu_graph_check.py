@@ -50,6 +50,42 @@ class GraphCheck(unittest.TestCase):
             actual, = run(**{input_name: token.numpy()}).values()
         torch.testing.assert_close(torch.from_numpy(actual), expected)
 
+    def test_both_checkers_accept_scalar_constants_in_either_slot(self):
+        from test_gpu_recipe_limits import model
+        from tools.gpu_graph.check_gpu_graph import inspect_graph as standalone
+
+        for slot in (0, 1):
+            shapes = [[1, 4], [1, 4], [1, 4]]
+            shapes[slot] = []
+            data = model(fb.BuiltinOperator.MAXIMUM, [1, 4], [],
+                         operand_types=[fb.TensorType.FLOAT32] * 3,
+                         operand_shapes=shapes, literal=(slot, "inline"))
+            for check in (inspect_graph, standalone):
+                with self.subTest(slot=slot, checker=check.__module__), contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(check(fb.Model.GetRootAsModel(data, 0)), 0)
+
+    def test_only_read_only_fp16_weights_bypass_dequantize(self):
+        f = fb.TensorType
+        ops = fb.BuiltinOperator
+        for dtype, readonly, slot, expected in ((f.FLOAT16, True, 1, 0), (f.FLOAT16, False, 1, 1),
+                                                (f.INT8, True, 1, 1), (f.FLOAT16, True, 0, 1)):
+            with self.subTest(dtype=dtype, readonly=readonly, slot=slot):
+                inputs = [0, 0]
+                inputs[slot] = 2
+                graph = fb.SubGraphT(tensors=[fb.TensorT(shape=[1, 4], type=t) for t in
+                                              (f.FLOAT32, dtype, f.FLOAT32, f.FLOAT32)],
+                                     inputs=[0], outputs=[3], operators=[
+                                         fb.OperatorT(opcodeIndex=0, inputs=[1], outputs=[2]),
+                                         fb.OperatorT(opcodeIndex=1, inputs=inputs, outputs=[3])])
+                graph.tensors[1].buffer = int(readonly)
+                model = fb.ModelT(subgraphs=[graph], buffers=[fb.BufferT(), fb.BufferT(data=[0] * 8)],
+                                  operatorCodes=[fb.OperatorCodeT(builtinCode=op) for op in
+                                                 (ops.DEQUANTIZE, ops.FULLY_CONNECTED)])
+                builder = flatbuffers.Builder(512)
+                builder.Finish(model.Pack(builder))
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(inspect_graph(fb.Model.GetRootAsModel(builder.Output(), 0)), expected)
+
     def test_refused_forms_in_second_subgraph(self):
         model = fb.ModelT()
         model.buffers = [fb.BufferT()]
