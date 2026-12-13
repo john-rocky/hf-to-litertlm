@@ -1830,9 +1830,9 @@ def sp_missing_used(tok):
 
 
 def install_tokenizer_json_for_added(report):
-    """Pack the HF tokenizer for missing added tokens and proven EOS edits.
+    """Pack the HF tokenizer for missing added tokens and proven BOS/EOS edits.
 
-    SentencePiece can hold EOS as a control ID while splitting its spelling in prompt text.
+    SentencePiece can hold special tokens as control IDs while splitting their spellings in prompt text.
     Unsetting vocab_file for the export selects the tokenizer used by apply_chat_template.
     """
     from litert_torch.generative.export_hf.core import export_lib
@@ -1842,11 +1842,12 @@ def install_tokenizer_json_for_added(report):
         tok = source_model_artifacts.tokenizer
         used = sp_missing_used(tok)
         template = report["decisions"].get("template") or {}
-        eos_literal = (template.get("edits") or {}).get("eos_literal")
-        sp_eos = eos_literal and str(getattr(tok, "vocab_file", "")).endswith("tokenizer.model")
-        if not (used or sp_eos):
+        edits = template.get("edits") or {}
+        literal = edits.get("eos_literal") or edits.get("bos_literal")
+        sp_literal = literal and str(getattr(tok, "vocab_file", "")).endswith("tokenizer.model")
+        if not (used or sp_literal):
             return export_tokenizer(source_model_artifacts, *a, **k)
-        reason = "the chat template writes a literal EOS" if sp_eos else f"missing added tokens {used[:3]}"
+        reason = "the chat template writes a literal special token" if sp_literal else f"missing added tokens {used[:3]}"
         print(f"tokenizer: packing the HF tokenizer.json ({reason})")
         vocab_file = tok.vocab_file
         tok.vocab_file = None
@@ -2768,7 +2769,12 @@ def convert_model(sources):
             fail("export finished without producing model.litertlm", stage="bundle")
         ensure_thought_channel(exported, report)
         ensure_turn_end_stop(exported, export_src, report)
-        ensure_no_spurious_start_token(exported, export_src, report, in_process=True)
+        if template_record and (template_record.get("edits") or {}).get("bos_literal"):
+            # The proof includes every BOS in the render, including the first.
+            dropped = drop_start_token_in_process(exported)
+            report["decisions"]["start_token"] = "dropped_template_bos" if dropped else "absent"
+        else:
+            ensure_no_spurious_start_token(exported, export_src, report, in_process=True)
         if report["decisions"].get("model_type") in HYBRID_EXEC_RETROFIT:
             ensure_executor_metadata(exported, report)
         bundle = out_dir / f"{name}_{args.recipe}.litertlm"
@@ -3449,26 +3455,29 @@ def check_runtime_template(report, bundle, export_src, record):
         else:
             fail(f"the runtime's prompt for {name} is not what transformers renders ({form} "
                  f"basis): {got[name][:120]!r}", stage="template")
-    eos_edit = bool((record.get("edits") or {}).get("eos_literal"))
-    json_switch = bool(report["decisions"].get("tokenizer_bundle"))
-    if eos_edit or json_switch:
+    edits = record.get("edits") or {}
+    literal_tokens = [name for name in ("eos", "bos") if edits.get(f"{name}_literal")]
+    if literal_tokens or report["decisions"].get("tokenizer_bundle"):
         # the eos string is now text in the prompt, or the bundle carries tokenizer.json in place of tokenizer.model:
         # the runtime's tokenizer must read each prompt as transformers does (the eos and chat tokens as their ids,
         # not as pieces), or the same text is a different prompt
-        what = "eos literal" if eos_edit else "tokenizer.json bundle"
+        what = "+".join(literal_tokens) + " literal" if literal_tokens else "tokenizer.json bundle"
         ids = got.get("_ids") or {}
         names = list(result)
-        # the eos check means something only when a compared prompt carries the eos string (a runtime that returned
-        # only the increment after the history would leave every eos out of the compared text)
-        if eos_edit and not any(tok.eos_token and tok.eos_token in got[name] for name in names):
-            fail(f"eos literal: no runtime prompt of {', '.join(names)} carries {tok.eos_token!r}, so its token "
-                 "was not checked", stage="template")
+        for kind in literal_tokens:
+            token = getattr(tok, f"{kind}_token")
+            if not any(token and token in got[name] for name in names):
+                fail(f"{kind} literal: no runtime prompt of {', '.join(names)} carries {token!r}, "
+                     "so its token was not checked", stage="template")
         for name in names:
             want = tok(got[name], add_special_tokens=False)["input_ids"]
             if ids.get(name) != want:
                 fail(f"{what}: the runtime tokenizes the {name} prompt to other ids than transformers "
                      f"(runtime {str(ids.get(name))[:80]}, transformers {str(want)[:80]})", stage="template")
-        result["eos_literal_ids" if eos_edit else "prompt_ids"] = "equal"
+        if literal_tokens:
+            result.update({f"{kind}_literal_ids": "equal" for kind in literal_tokens})
+        else:
+            result["prompt_ids"] = "equal"
     report["decisions"]["template_runtime"] = result
     print(f"chat template: the runtime's prompt equals transformers' render ({result})")
     return result
