@@ -502,7 +502,7 @@ def gpu_llm_metadata(*, source_vocab_size=None, tokenizer_head_size=None, prepar
         yield
 
 
-def export_checked(export, source, out_dir, kwargs, report, refuse, *, config):
+def export_checked(export, source, out_dir, kwargs, report, refuse, *, config, granite_exact_topk=None):
     # The exporter uses a fixed filename. Only install a freshly validated bundle.
     with TemporaryDirectory(dir=out_dir) as tmp:
         model_type = config.get("model_type")
@@ -523,7 +523,7 @@ def export_checked(export, source, out_dir, kwargs, report, refuse, *, config):
         with (neox_gpu_export() if neox else nullcontext(),
               qwen2_gpu_export() if model_type == "qwen2" else nullcontext(),
               gpu_composite_indices() if granite or direct_int8 else nullcontext(),
-              granite_gpu_export() if granite else nullcontext(),
+              granite_gpu_export(exact_topk=granite_exact_topk) if granite else nullcontext(),
               ernie_gpu_row_scales() if model_type == "ernie4_5" else nullcontext(),
               gpu_rotary_embedding(config), gpu_layer_norm_weights(config),
               gpu_llm_metadata(prepare_graph=prepare_graph, source_vocab_size=config.get("vocab_size"),

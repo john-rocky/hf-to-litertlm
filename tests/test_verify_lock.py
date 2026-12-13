@@ -62,6 +62,12 @@ class LockCommand(unittest.TestCase):
                     args = [self.repo, "--revision", self.revision, "--task", task, "--recipe", "int8"]
                     self.replay(f"{launcher} {shlex.join(args)}", args)
 
+    def test_granite_command_replays_both_topk_modes(self):
+        for mode in ("native", "exact"):
+            command = convert.lock_command(self.repo, self.revision, "text", "gpu", granite_topk=mode)
+            self.replay(command, [self.repo, "--revision", self.revision, "--task", "text", "--recipe", "gpu",
+                                  "--granite-topk", mode], recipe={"id": "gpu", "granite_topk": mode})
+
     def test_legacy_command_replays_text(self):
         args = [self.repo, "--revision", self.revision, "--recipe", "int8"]
         self.replay(f"uv run python scripts/convert.py {shlex.join(args)}", [*args, "--task", "text"])
