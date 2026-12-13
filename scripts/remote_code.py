@@ -391,6 +391,8 @@ def klm_recipe(source):
         return replace(rc, template_sha256=None, recipes=("int8",))
     if source == KLM_BASE:
         return replace(rc, template_sha256=None, recipes=("int8", "gpu"))
+    if source == KLM_CHAT:
+        return replace(rc, recipes=(*rc.recipes, "gpu"))
     return rc
 
 
