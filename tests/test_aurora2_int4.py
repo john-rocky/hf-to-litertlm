@@ -1,8 +1,11 @@
 """Aurora2 int4 route, expert layout and state on session restart."""
+import json
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 from torch.nn import functional as F
@@ -20,6 +23,28 @@ class Aurora2Int4(unittest.TestCase):
             self.assertNotIn("int4", remote_code.aurora2_recipe(source).recipes)
         self.assertNotIn("int4", remote_code.RECIPES["aurora2.5"].recipes)
 
+    def test_family_writer_selects_embedding_by_checkpoint(self):
+        from aurora2_5_work import convert_aurora
+
+        class ReachedQuantizer(Exception):
+            pass
+
+        for source, expected in ((remote_code.AURORA2_BASE, False), (remote_code.AURORA2_QAT, True)):
+            with self.subTest(source=source), tempfile.TemporaryDirectory() as tmp:
+                snapshot = Path(tmp)
+                cfg = dict(remote_code.aurora2_recipe(source).requires, model_type="aurora2")
+                (snapshot / "config.json").write_text(json.dumps(cfg))
+                (snapshot / "generation_config.json").write_text('{"bos_token_id": 1}')
+                argv = ["convert_aurora", tmp, tmp, "--recipe", "int4", "--source-id", source]
+                with (patch.object(sys, "argv", argv), patch.object(convert_aurora, "verify_snapshot"),
+                      patch("transformers.AutoTokenizer.from_pretrained", return_value=SimpleNamespace(bos_token_id=1)),
+                      patch("aurora2_5_work.aurora_model.load"), patch("aurora2_work.int4.prepare_int4"),
+                      patch("convert_nanbeige.export_graph"),
+                      patch("aurora2_work.int4.quantize_experts", side_effect=ReachedQuantizer) as quantize,
+                      self.assertRaises(ReachedQuantizer)):
+                    convert_aurora.main()
+                self.assertIs(quantize.call_args.kwargs["qat_embedding"], expected)
+
     def test_littlebit_embedding_keeps_separate_group_scales(self):
         import numpy as np
         from ai_edge_litert import schema_py_generated as fb
@@ -31,7 +56,7 @@ class Aurora2Int4(unittest.TestCase):
         # rounds the smaller group to zero, even with eight bits.
         codes = torch.arange(32) % 15 - 7
         row = torch.cat((codes.float(), codes / 1024))
-        table = torch.nn.Embedding.from_pretrained(torch.stack((row, -row)))
+        table = torch.nn.Embedding.from_pretrained(torch.stack((row, -row / 4)))
         ids = torch.tensor([1, 0], dtype=torch.int32)
         with tempfile.TemporaryDirectory() as tmp, torch.no_grad():
             graph = Path(tmp) / "float.tflite"
@@ -46,7 +71,8 @@ class Aurora2Int4(unittest.TestCase):
                     op = sub.Operators(0)
                     self.assertEqual(model.OperatorCodes(op.OpcodeIndex()).BuiltinCode(),
                                      fb.BuiltinOperator.EMBEDDING_LOOKUP)
-                    self.assertEqual(sub.Tensors(op.Inputs(1)).Type(), dtype)
+                    embedding = sub.Tensors(op.Inputs(1))
+                    self.assertEqual(embedding.Type(), dtype)
                     interp = Interpreter(model_path=str(out), num_threads=1)
                     interp.allocate_tensors()
                     interp.set_tensor(sub.Inputs(0), ids.numpy())
@@ -55,6 +81,10 @@ class Aurora2Int4(unittest.TestCase):
                     if qat:
                         np.testing.assert_array_equal(actual, table(ids).numpy())
                     else:
+                        scales = embedding.Quantization()
+                        self.assertEqual(scales.QuantizedDimension(), 0)
+                        self.assertEqual(scales.ScaleLength(), table.num_embeddings)
+                        self.assertAlmostEqual(scales.Scale(0) / scales.Scale(1), 4.)
                         np.testing.assert_array_equal(actual[:, 32:], 0)
 
     def test_fused_experts(self):
