@@ -429,10 +429,13 @@ HYBRID_EXEC_RETROFIT = {"lfm2"}
 
 
 def stock_gpu_options(model_type):
-    if model_type == "phi":
+    if model_type in {"phi", "qwen2"}:
         # This recipe targets only FULLY_CONNECTED and EMBEDDING_LOOKUP weights.
-        return dict(apply_gpu_composites=True,
-                    quantization_recipe=str(REPO_ROOT / "recipes" / "lfm25_int8_linears_only.json"))
+        options = dict(apply_gpu_composites=True,
+                       quantization_recipe=str(REPO_ROOT / "recipes" / "lfm25_int8_linears_only.json"))
+        if model_type == "qwen2":
+            options["use_bool_mask"] = True
+        return options
     if model_type == "granitemoe":
         return dict(apply_gpu_composites=True, externalize_embedder=True,
                     quantization_recipe=str(REPO_ROOT / "recipes" / "granite_moe_gpu.json"), use_bool_mask=True)
@@ -446,7 +449,7 @@ def stock_gpu_options(model_type):
 def check_gpu_family(report, cfg):
     family = cfg.get("model_type")
     report["decisions"]["model_type"] = family
-    if family not in {"qwen3", "gemma3_text", "llama", "ernie4_5", "phi", "granitemoe"}:
+    if family not in {"qwen2", "qwen3", "gemma3_text", "llama", "ernie4_5", "phi", "granitemoe"}:
         refuse(report, "gpu_composites_unsupported",
                f"no stock GPU composite recipe for model_type {family!r}",
                "use the int8 recipe for this source")
@@ -2332,7 +2335,7 @@ def convert_model(sources):
                          "float16 experts and dynamic int8 dense layers for Aurora, "
                          "dynamic int8 with float32 arithmetic and rank-four Wall Attention for Coatl, "
                          "dynamic int8 fused Granite MoE experts with a separate embedder, "
-                         "direct rowwise int8 projection and lookup weights for Phi and ERNIE "
+                         "direct rowwise int8 projection and lookup weights for Qwen2, Phi and ERNIE "
                          "(with a separate embedder for ERNIE), "
                          "or FLOAT16 weights with GPU cache and attention composites for other stock decoders")
     ap.add_argument("--int4", action="store_true", help="alias of --recipe int4")
@@ -2614,7 +2617,7 @@ def convert_model(sources):
         "not_on_recipe_path" if remote else export_kwargs.get("externalize_embedder", False))
     if gpu and report["decisions"]["model_type"] == "granitemoe":
         report["decisions"]["quantization"] = "granite_moe_gpu"
-    if gpu and report["decisions"]["model_type"] in {"phi", "ernie4_5"}:
+    if gpu and report["decisions"]["model_type"] in {"phi", "ernie4_5", "qwen2"}:
         report["decisions"]["quantization"] = "int8_fc_embedding_gpu"
     if export_kwargs["quantization_recipe"] == "none":
         report["decisions"]["quantization"] = "float32"

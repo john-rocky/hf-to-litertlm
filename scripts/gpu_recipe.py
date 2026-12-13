@@ -351,7 +351,7 @@ def check_graph_limits(path, *, model_type=None, require_decode=False):
                     if separate_embedder and op in separate_embedder_forbidden:
                         name = separate_embedder_forbidden[op]
                         raise ValueError(f"{where}: op {j} {name} violates the {model_type} GPU decoder recipe")
-                    if model_type in {"phi", "ernie4_5"} and op in (
+                    if model_type in {"phi", "ernie4_5", "qwen2"} and op in (
                             tfl.BuiltinOperator.FULLY_CONNECTED, tfl.BuiltinOperator.EMBEDDING_LOOKUP):
                         weight = graph.Tensors(node.Inputs(1))
                         q = weight.Quantization()
@@ -466,8 +466,11 @@ def export_checked(export, source, out_dir, kwargs, report, refuse, *, config):
         granite = model_type == "granitemoe"
         if granite:
             from granite_gpu import granite_gpu_export
-        direct_int8 = model_type in {"phi", "ernie4_5"}
-        with (gpu_composite_indices() if granite or direct_int8 else nullcontext(),
+        direct_int8 = model_type in {"phi", "ernie4_5", "qwen2"}
+        if model_type == "qwen2":
+            from qwen2_gpu import qwen2_gpu_export
+        with (qwen2_gpu_export() if model_type == "qwen2" else nullcontext(),
+              gpu_composite_indices() if granite or direct_int8 else nullcontext(),
               granite_gpu_export() if granite else nullcontext(),
               ernie_gpu_row_scales() if model_type == "ernie4_5" else nullcontext(),
               gpu_rotary_embedding(config), phi_gpu_layer_norms(config),
