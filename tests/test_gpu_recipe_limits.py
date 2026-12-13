@@ -14,7 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from gpu_recipe import check_graph_limits, export_checked
 
 
-def model(op, shape, signature, composite=None, expose_body=False, operand_types=None, literal=None, rowwise=False, operand_shapes=None):
+def model(op, shape, signature, composite=None, expose_body=False, operand_types=None, literal=None, rowwise=False, operand_shapes=None, scale=0.5):
     graph = fb.SubGraphT()
     graph.name = "body"
     tensor = fb.TensorT()
@@ -42,7 +42,7 @@ def model(op, shape, signature, composite=None, expose_body=False, operand_types
             graph.inputs.remove(index)
             tensor.buffer = 1
             if rowwise:
-                tensor.quantization = fb.QuantizationParametersT(scale=[0.5], zeroPoint=[0], quantizedDimension=0)
+                tensor.quantization = fb.QuantizationParametersT(scale=[scale], zeroPoint=[0], quantizedDimension=0)
             buffer = fb.BufferT()
             if storage == "inline":
                 buffer.data = [0, 0, 0, 0]
@@ -194,6 +194,20 @@ class GpuRecipeLimits(unittest.TestCase):
                     section = 0
                 with self.assertRaisesRegex(ValueError, rf"section {section} .*direct symmetric rowwise INT8"):
                     check_graph_limits(path, model_type="ernie4_5")
+
+    def test_row_scales_must_be_positive_and_finite(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for scale in (np.inf, np.nan, -np.inf, 0., -1., 0.25):
+                for family in ("phi", "ernie4_5"):
+                    with self.subTest(scale=scale, family=family):
+                        path = bundle(Path(tmp), fb.BuiltinOperator.EMBEDDING_LOOKUP, [1, 4], [],
+                                      operand_types=(fb.TensorType.INT32, fb.TensorType.INT8, fb.TensorType.FLOAT32),
+                                      literal=(1, "inline"), rowwise=True, scale=scale)
+                        if scale == 0.25:
+                            check_graph_limits(path, model_type=family)
+                        else:
+                            with self.assertRaisesRegex(ValueError, "direct symmetric rowwise INT8"):
+                                check_graph_limits(path, model_type=family)
 
     def test_int64_cast_in_either_direction_is_rejected_only_in_decoder(self):
         op = fb.BuiltinOperator.CAST

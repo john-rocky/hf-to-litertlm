@@ -5,6 +5,7 @@ from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+import numpy as np
 from ai_edge_litert import schema_py_generated as tfl
 from litert_lm_builder import litertlm_core
 from litert_lm_builder import litertlm_header_schema_py_generated as header
@@ -355,6 +356,7 @@ def check_graph_limits(path, *, model_type=None, require_decode=False):
                         if not (has_constant_data(model, weight) and weight.Type() == tfl.TensorType.INT8
                                 and weight.ShapeLength() == 2 and q and q.QuantizedDimension() == 0
                                 and 0 < q.ScaleLength() == q.ZeroPointLength() == weight.Shape(0)
+                                and np.isfinite(q.ScaleAsNumpy()).all()
                                 and (q.ScaleAsNumpy() > 0).all()
                                 and not q.ZeroPointAsNumpy().any()):
                             raise ValueError(f"{where}: op {j} needs a direct symmetric rowwise INT8 weight")
