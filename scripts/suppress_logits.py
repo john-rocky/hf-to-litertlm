@@ -67,7 +67,7 @@ def _add_mask(model, graph, index, ids, source_vocab_size):
     return output
 
 
-def suppress_logits(source, destination, token_ids, *, source_vocab_size=None, vector_constants=False):
+def suppress_logits(source, destination, token_ids, *, source_vocab_size=None, prepare_graph=None):
     """Mask source IDs and synthetic alignment lanes in each logits output."""
     if token_ids is None:
         token_ids = []
@@ -114,9 +114,8 @@ def suppress_logits(source, destination, token_ids, *, source_vocab_size=None, v
         changed |= result != index
         for out in outputs:
             out.tensorIndex = result
-    if vector_constants:
-        from neox_gpu import vectorize_constants
-        vectorize_constants(model)
+    if prepare_graph is not None:
+        prepare_graph(model)
     elif not changed:
         return source
     write_tflite(model, source, data_start, size, destination)
