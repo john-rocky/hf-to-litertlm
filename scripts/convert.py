@@ -2358,6 +2358,8 @@ def convert_model(sources):
                          "direct rowwise int8 projection and lookup weights for GPT-2, GPT-NeoX, LFM2, Qwen2, Phi and ERNIE "
                          "(with a separate embedder for ERNIE), "
                          "or FLOAT16 weights with GPU cache and attention composites for other stock decoders")
+    ap.add_argument("--granite-topk", choices=("native", "exact"),
+                    help="Granite GPU router tie handling (defaults to HF2L_GRANITE_EXACT_TOPK)")
     ap.add_argument("--int4", action="store_true", help="alias of --recipe int4")
     ap.add_argument("--out", help="output dir (default: out/<name>)")
     ap.add_argument("--min-correct", type=int, default=6, help="chat question bar (of 8)")
@@ -2641,8 +2643,15 @@ def convert_model(sources):
 
     report["decisions"]["externalize_embedder"] = (
         "not_on_recipe_path" if remote else export_kwargs.get("externalize_embedder", False))
+    granite_topk = args.granite_topk
     if gpu and report["decisions"]["model_type"] == "granitemoe":
+        from granite_gpu import EXACT_TOPK_ENV
+        if granite_topk is None:
+            granite_topk = "exact" if os.environ.get(EXACT_TOPK_ENV) == "1" else "native"
+        report["decisions"]["granite_topk"] = granite_topk
         report["decisions"]["quantization"] = "granite_moe_gpu"
+    elif granite_topk is not None:
+        ap.error("--granite-topk requires a Granite MoE GPU export")
     if gpu and report["decisions"]["model_type"] in {"phi", "ernie4_5", "qwen2", "lfm2", "gpt_neox", "gpt2"}:
         report["decisions"]["quantization"] = "int8_fc_embedding_gpu"
     if export_kwargs["quantization_recipe"] == "none":
@@ -2858,7 +2867,8 @@ def convert_model(sources):
             with stock_mla_cache(src_cfg), stock_lfm2_conv(src_cfg, gpu=gpu, tracker=tracker) as lfm_export:
                 if gpu:
                     from gpu_recipe import export_checked
-                    export_checked(lfm_export or export, export_src, out_dir, export_kwargs, report, refuse, config=src_cfg)
+                    export_checked(lfm_export or export, export_src, out_dir, export_kwargs, report, refuse,
+                                   config=src_cfg, granite_exact_topk=granite_topk == "exact")
                 else:
                     (lfm_export or export)(model=str(export_src), output_dir=str(out_dir), **export_kwargs)
         except Exception as e:  # noqa: BLE001 — every failure becomes one FAIL line
@@ -2904,7 +2914,7 @@ def convert_model(sources):
             lock = {
                 "lock_version": LOCK_VERSION,
                 "task": "text",
-                "command": lock_command(args.model, sha, "text", args.recipe),
+                "command": lock_command(args.model, sha, "text", args.recipe, granite_topk=granite_topk),
                 "source": {"repo": args.model, "revision": sha, "commit_date": commit_date,
                            "files": source_files},
                 "recipe": {
@@ -2927,6 +2937,11 @@ def convert_model(sources):
                 "built_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
                 "host": host_info(),
             }
+            if granite_topk is not None:
+                lock["recipe"]["granite_topk"] = granite_topk
+            if gpu and src_cfg.get("model_type") == "lfm2":
+                # The GPU kernel reads the taps of one channel from a single vector.
+                lock["recipe"]["litert_lm_gpu_version"] = "0.19.0"
             lock_path = out_dir / f"{name}.lock.json"
             write_lock(lock_path, lock)
             report["lock"] = str(lock_path)
@@ -3620,8 +3635,11 @@ def retire_report_identities(report):
                 del report["lock"]
 
 
-def lock_command(model, revision, task, recipe):
-    return shlex.join([*COMMAND.split(), model, "--revision", revision, "--task", task, "--recipe", recipe])
+def lock_command(model, revision, task, recipe, *, granite_topk=None):
+    args = [*COMMAND.split(), model, "--revision", revision, "--task", task, "--recipe", recipe]
+    if granite_topk is not None:
+        args += ["--granite-topk", granite_topk]
+    return shlex.join(args)
 
 
 def write_lock(path, lock):

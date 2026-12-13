@@ -74,7 +74,7 @@ def _shell_args(command):
         raise ValueError("expected a model after the converter command")
     options = set()
     for flag, value in zip(args[1::2], args[2::2], strict=True):
-        if flag not in {"--revision", "--task", "--recipe", "--voice"} or flag in options or value.startswith("-"):
+        if flag not in {"--revision", "--task", "--recipe", "--voice", "--granite-topk"} or flag in options or value.startswith("-"):
             raise ValueError(f"invalid recorded option {flag}")
         options.add(flag)
     if "--revision" not in options:
