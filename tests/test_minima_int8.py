@@ -137,7 +137,7 @@ class MinimaInt8(unittest.TestCase):
 
     def test_klm_int8_revision_dispatch(self):
         import convert
-        from remote_code import KLM_15, KLM_BASE, klm_recipe
+        from remote_code import KLM_15, KLM_BASE, KLM_CHAT, klm_recipe
 
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
@@ -148,7 +148,8 @@ class MinimaInt8(unittest.TestCase):
                 for source, recipe, expected in (
                         (KLM_15, "int8", True), (KLM_BASE, "int8", True),
                         (KLM_15 + "0", "int8", False), (KLM_15.replace("MinimaLabs/", "other/"), "int8", False),
-                        (KLM_BASE, "gpu", False)):
+                        (KLM_CHAT[:-1] + "0", "int8", False), (KLM_CHAT.replace("MinimaLabs/", "other/"), "int8", False),
+                        (KLM_CHAT, "int4", False), (KLM_BASE, "gpu", False)):
                     with self.subTest(source=source, recipe=recipe):
                         model_id, rev = source.split("@")
                         (directory / f"model_{recipe}.litertlm").touch()
@@ -160,6 +161,11 @@ class MinimaInt8(unittest.TestCase):
                         if expected:
                             self.assertEqual(cmd[cmd.index("--source-id") + 1], source)
 
+    def test_klm_chat_int8_inputs(self):
+        source = "MinimaLabs/KLM-1.6-Chat@8fb7672abf4334913d92627c1bd2b568e0c7e5c1"
+        author = (ROOT / "tests/fixtures/klm/chat_template.jinja").read_text()
+        self.check_klm_int8_inputs(source, author)
+
     def test_klm_base_int8_inputs(self):
         from remote_code import KLM_BASE
         self.check_klm_int8_inputs(KLM_BASE)
@@ -168,13 +174,13 @@ class MinimaInt8(unittest.TestCase):
         from remote_code import KLM_15
         self.check_klm_int8_inputs(KLM_15)
 
-    def check_klm_int8_inputs(self, source):
+    def check_klm_int8_inputs(self, source, author_template=None):
         from subprocess import CompletedProcess
         import convert
         from litert_lm_builder.runtime.proto import llm_metadata_pb2
         from remote_code import klm_recipe
 
-        # Exercise the pinned base model dispatch, quantizer and packer with
+        # Exercise the pinned model dispatch, quantizer and packer with
         # two small blocks (one recurrent and one attention) and no Hub access.
         cfg = dict(hidden_size=16, intermediate_size=32, num_hidden_layers=2, attention_every=2,
                    num_attention_heads=4, num_key_value_heads=2, rope_theta=10000., rms_norm_eps=1e-6,
@@ -188,7 +194,8 @@ class MinimaInt8(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
             (directory / "tokenizer.json").write_text("{}")
-            (directory / "tokenizer_config.json").write_text("{}")
+            tokenizer_config = {"chat_template": author_template} if author_template else {}
+            (directory / "tokenizer_config.json").write_text(json.dumps(tokenizer_config))
             (directory / "generation_config.json").write_text(json.dumps({"suppress_tokens": [39]}))
 
             def run_writer(cmd, **kwargs):
@@ -228,7 +235,22 @@ class MinimaInt8(unittest.TestCase):
                         op = g.Operators(g.OperatorsLength() - 1)
                         self.assertEqual(op.Outputs(0), logits)
                         self.assertEqual(graph.OperatorCodes(op.OpcodeIndex()).BuiltinCode(), fb.BuiltinOperator.MINIMUM)
+                        greater, select = (g.Operators(g.OperatorsLength() - n) for n in (3, 2))
+                        self.assertEqual([graph.OperatorCodes(node.OpcodeIndex()).BuiltinCode()
+                                          for node in (greater, select)],
+                                         [fb.BuiltinOperator.GREATER, fb.BuiltinOperator.SELECT_V2])
+                        self.assertEqual(select.Inputs(0), greater.Outputs(0))
+                        self.assertEqual(select.Outputs(0), op.Inputs(0))
+                        floor = graph.Buffers(g.Tensors(greater.Inputs(1)).Buffer()).DataAsNumpy()
+                        self.assertEqual(floor.view("<f4").item(), -32768.)
                         ceilings = graph.Buffers(g.Tensors(op.Inputs(1)).Buffer()).DataAsNumpy().view("<f4")
                         self.assertEqual(ceilings.tolist(), [65504.] * 39 + [-65504.])
             metadata = llm_metadata_pb2.LlmMetadata.FromString(bundle.with_suffix(".llm_metadata.pb").read_bytes())
             self.assertFalse(metadata.HasField("suppress_tokens"))
+            if author_template:
+                packed = convert.packed_llm_metadata(bundle)
+                self.assertEqual(build["bundle_sha256"], hashlib.sha256(bundle.read_bytes()).hexdigest())
+                channel, = packed.channels
+                self.assertEqual((channel.channel_name, channel.start, channel.end), ("thought", "<think>", "</think>"))
+                self.assertFalse(packed.HasField("suppress_tokens"))
+                self.assertEqual(packed.jinja_prompt_template, (ROOT / "klm_work/chat_template.lite.jinja").read_text())
