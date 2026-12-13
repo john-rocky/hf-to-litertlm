@@ -1,5 +1,7 @@
 """Qwen2's half-precision decoder export."""
 from contextlib import contextmanager
+from dataclasses import replace
+import json
 from pathlib import Path
 from unittest.mock import patch
 
@@ -42,14 +44,37 @@ def promote_broadcast_constants(model):
                 graph.tensors[i].shapeSignature = [1]
 
 
+def pre_tokenizer_splits(path):
+    # ByteLevel.trim_offsets changes span reporting only. Its split boundaries
+    # depend on add_prefix_space and use_regex, including inside a Sequence.
+    def ignore_offsets(component):
+        if component.get("type") == "ByteLevel":
+            component.pop("trim_offsets", None)
+        return component
+
+    with path.open() as stream:
+        return json.load(stream, object_hook=ignore_offsets).get("pre_tokenizer")
+
+
 @contextmanager
 def qwen2_gpu_export():
     from litert_lm_builder import litertlm_builder as lm
+    from litert_torch.generative.export_hf.core import export_lib
     from litert_torch.generative.export_hf.experimental.composites import sdpa
     from transformers.models.qwen2.modeling_qwen2 import Qwen2RMSNorm
     from suppress_logits import load_tflite, write_tflite
 
     add_model = lm.LitertLmFileBuilder.add_tflite_model
+    export_tokenizer = export_lib.export_tokenizer
+
+    def preserve_splits(source, config, artifacts):
+        result = export_tokenizer(source, config, artifacts)
+        original = Path(source.tokenizer.name_or_path) / "tokenizer.json"
+        saved = Path(result.tokenizer_model_path)
+        if (original.is_file() and saved.suffix == ".json"
+                and pre_tokenizer_splits(original) != pre_tokenizer_splits(saved)):
+            return replace(result, tokenizer_model_path=str(original))
+        return result
 
     def pack(builder, tflite_model_path, model_type, **kwargs):
         source = Path(tflite_model_path)
@@ -59,7 +84,8 @@ def qwen2_gpu_export():
         write_tflite(model, source, start, size, output)
         return add_model(builder, str(output), model_type, **kwargs)
 
-    with (patch.object(sdpa, "MASK_FILL_VALUE", -65504.),
+    with (patch.object(export_lib, "export_tokenizer", preserve_splits),
+          patch.object(sdpa, "MASK_FILL_VALUE", -65504.),
           patch.object(Qwen2RMSNorm, "forward", scaled_rms_norm),
           patch.object(lm.LitertLmFileBuilder, "add_tflite_model", pack)):
         yield
