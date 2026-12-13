@@ -1,5 +1,6 @@
 """Dense expert projections for the stock Granite MoE GPU export."""
 from contextlib import contextmanager
+import os
 from unittest.mock import patch
 
 import torch
@@ -31,8 +32,21 @@ class GraniteGPUExperts(nn.Module):
         return F.linear(activated.reshape(tokens, -1), self.down)
 
 
+EXACT_TOPK_ENV = "HF2L_GRANITE_EXACT_TOPK"
+
+
 @contextmanager
-def granite_gpu_export():
+def granite_gpu_export(exact_topk=None):
+    """Patch the stock export for the Granite GPU route.
+
+    By default the decoder keeps the native TOPK_V2 indices, as the device-tested
+    file did. exact_topk=True (or HF2L_GRANITE_EXACT_TOPK=1 when it is None)
+    instead inlines granite_topk.SourceTopK after each router TOPK_V2, so expert
+    choices on tied router scores equal torch.topk's. That replay adds about
+    2,500 operators per router.
+    """
+    if exact_topk is None:
+        exact_topk = os.environ.get(EXACT_TOPK_ENV) == "1"
     from litert_lm_builder import litertlm_builder as lm
     from litert_torch.generative.export_hf.core import export_lib
     from transformers.models.granitemoe.modeling_granitemoe import GraniteMoeMoE
@@ -51,12 +65,13 @@ def granite_gpu_export():
 
     def add_granite_model(builder, tflite_model_path, model_type, **kwargs):
         if model_type == lm.TfLiteModelType.PREFILL_DECODE:
-            from pathlib import Path
-            from granite_topk import rewrite_router_indices
+            if exact_topk:
+                from pathlib import Path
+                from granite_topk import rewrite_router_indices
 
-            routed = Path(tflite_model_path).with_suffix(".routed.tflite")
-            rewrite_router_indices(tflite_model_path, routed)
-            tflite_model_path = str(routed)
+                routed = Path(tflite_model_path).with_suffix(".routed.tflite")
+                rewrite_router_indices(tflite_model_path, routed)
+                tflite_model_path = str(routed)
             kwargs["prefer_activation_type"] = "fp32"
         return add_model(builder, tflite_model_path, model_type, **kwargs)
 
