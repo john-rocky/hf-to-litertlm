@@ -8,10 +8,16 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from remote_code import KLM_BASE, RECIPES, Refused, vet
+from remote_code import KLM_BASE, KLM_CHAT, RECIPES, Refused, klm_recipe, vet
 
 
 class RemoteCode(unittest.TestCase):
+    def test_chat_gpu_recipe_is_bound_to_the_reviewed_source(self):
+        self.assertEqual(klm_recipe(KLM_CHAT).recipes, ("int8", "int4", "gpu"))
+        for source in (KLM_CHAT[:-1] + "0", KLM_CHAT.replace("MinimaLabs/", "other/")):
+            with self.subTest(source=source):
+                self.assertNotIn("gpu", klm_recipe(source).recipes)
+
     def test_each_file_must_match_a_whole_checked_blob(self):
         template = "test template"
         first, second = RECIPES["klm"].code_blobs["modeling_klm.py"]
