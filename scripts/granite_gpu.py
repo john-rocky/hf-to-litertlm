@@ -67,6 +67,12 @@ def granite_gpu_export():
 
     def add_granite_model(builder, tflite_model_path, model_type, **kwargs):
         if model_type == lm.TfLiteModelType.PREFILL_DECODE:
+            from pathlib import Path
+            from granite_topk import rewrite_router_indices
+
+            routed = Path(tflite_model_path).with_suffix(".routed.tflite")
+            rewrite_router_indices(tflite_model_path, routed)
+            tflite_model_path = str(routed)
             kwargs["prefer_activation_type"] = "fp32"
         return add_model(builder, tflite_model_path, model_type, **kwargs)
 
