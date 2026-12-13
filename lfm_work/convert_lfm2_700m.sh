@@ -43,8 +43,8 @@ echo "### $(date '+%F %T %Z') OUT=$PWD HF_CACHE=$HF_CACHE"
 # 0. the checkpoint at the pinned commit (export_hf takes no revision), every file checked against the Hub's record
 "$EXPORT_PY" "$HERE/fetch_pinned.py" "$MODEL" "$REVISION" "$HF_CACHE" fetch_manifest.json
 # 1. exports, offline from that cache: the exporter's default recipe (= the int8 file) and unquantized (= the int4 base)
-HF_HUB_CACHE="$HF_CACHE" "$EXPORT_PY" "$HERE/export_lfm2_700m.py" out_wi8
-HF_HUB_CACHE="$HF_CACHE" "$EXPORT_PY" "$HERE/export_lfm2_700m.py" out_fp --fp
+HF_HUB_CACHE="$HF_CACHE" "$EXPORT_PY" "$HERE/export_lfm_zeroed.py" "$HERE/export_lfm2_700m.py" out_wi8
+HF_HUB_CACHE="$HF_CACHE" "$EXPORT_PY" "$HERE/export_lfm_zeroed.py" "$HERE/export_lfm2_700m.py" out_fp --fp
 # 2. post-hoc int4, every section kept (the recipe is minicpm_work/quantize_litertlm.py build_recipe)
 "$EXPORT_PY" "$HERE/quantize_keep_sections.py" out_fp/model.litertlm q/int4.litertlm --recipe wi4b32_wi8 --algo octav --report q/quant_int4.report.json
 # 3. int4: patch zero blockwise scales in place, if any (prints the count; 0 for this checkpoint)

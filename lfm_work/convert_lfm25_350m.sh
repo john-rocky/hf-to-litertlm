@@ -33,7 +33,7 @@ echo "### $(date '+%F %T %Z') OUT=$PWD"
 "$LITERT_LM" --version
 
 # 1. export, unquantized (the base of both recipes)
-"$EXPORT_PY" "$HERE/export_lfm25_350m.py" out_fp --fp
+"$EXPORT_PY" "$HERE/export_lfm_zeroed.py" "$HERE/export_lfm25_350m.py" out_fp --fp
 # 2. post-hoc quantization, every section kept (the recipes are minicpm_work/quantize_litertlm.py build_recipe)
 "$EXPORT_PY" "$HERE/quantize_keep_sections.py" out_fp/model.litertlm q/wi8fc.litertlm --recipe wi8fc --report q/quant_wi8fc.report.json
 "$EXPORT_PY" "$HERE/quantize_keep_sections.py" out_fp/model.litertlm q/int4.litertlm --recipe wi4b32_wi8 --algo octav --report q/quant_int4.report.json

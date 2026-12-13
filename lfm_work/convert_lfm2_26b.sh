@@ -51,7 +51,7 @@ echo "### $(date '+%F %T %Z') OUT=$PWD HF_CACHE=$HF_CACHE ${PREFILL[*]:-}"
 # 0. the checkpoint at the pinned commit (export_hf takes no revision), every file checked against the Hub's record
 "$EXPORT_PY" "$HERE/fetch_pinned.py" "$MODEL" "$REVISION" "$HF_CACHE" fetch_manifest.json
 # 1. export, unquantized (the base of both recipes), offline from that cache; bash 3.2 (macOS) needs the ${a[@]+...} form
-HF_HUB_CACHE="$HF_CACHE" "$EXPORT_PY" "$HERE/export_lfm2_26b.py" out_fp --fp ${PREFILL[@]+"${PREFILL[@]}"}
+HF_HUB_CACHE="$HF_CACHE" "$EXPORT_PY" "$HERE/export_lfm_zeroed.py" "$HERE/export_lfm2_26b.py" out_fp --fp ${PREFILL[@]+"${PREFILL[@]}"}
 # 2. post-hoc quantization, every section kept (the recipes are minicpm_work/quantize_litertlm.py build_recipe)
 "$EXPORT_PY" "$HERE/quantize_keep_sections.py" out_fp/model.litertlm q/wi8fc.litertlm --recipe wi8fc --report q/quant_wi8fc.report.json
 "$EXPORT_PY" "$HERE/quantize_keep_sections.py" out_fp/model.litertlm q/int4.litertlm --recipe wi4b32_wi8 --algo octav --report q/quant_int4.report.json
