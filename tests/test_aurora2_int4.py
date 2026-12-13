@@ -1,4 +1,6 @@
 """Aurora2 int4 route, expert layout and state on session restart."""
+import datetime
+import subprocess
 import json
 import sys
 import tempfile
@@ -44,6 +46,34 @@ class Aurora2Int4(unittest.TestCase):
                       self.assertRaises(ReachedQuantizer)):
                     convert_aurora.main()
                 self.assertIs(quantize.call_args.kwargs["qat_embedding"], expected)
+
+    def test_recipe_help_names_qat_embedding(self):
+        output = subprocess.check_output([sys.executable, str(ROOT / "scripts/convert.py"), "--help"], text=True)
+        help_text = " ".join(output.split())
+        self.assertIn("blockwise-32 int4 token embedding", help_text)
+        self.assertIn("Aurora2", help_text)
+
+    def test_qat_int4_preflight_names_embedding(self):
+        import convert
+
+        model, revision = remote_code.AURORA2_QAT.split("@")
+        rc = remote_code.aurora2_recipe(remote_code.AURORA2_QAT)
+        cfg = dict(rc.requires, model_type="aurora2")
+        info = SimpleNamespace(sha=revision, last_modified=datetime.datetime.now(datetime.timezone.utc),
+                               siblings=[SimpleNamespace(rfilename="model.safetensors")],
+                               pipeline_tag=rc.pipeline_tag)
+        tree = [SimpleNamespace(path=path, blob_id=blob) for path, blob in rc.code_blobs.items()]
+        with tempfile.TemporaryDirectory() as out:
+            argv = ["convert.py", model, "--revision", revision, "--recipe", "int4", "--check", "--out", out]
+            with (patch.object(sys, "argv", argv), patch.object(convert, "_REPORT", None),
+                  patch("huggingface_hub.HfApi.model_info", return_value=info),
+                  patch("huggingface_hub.HfApi.list_repo_tree", return_value=tree),
+                  patch.object(convert, "hub_text", return_value=json.dumps(cfg)),
+                  self.assertRaises(SystemExit) as stop):
+                convert.main()
+            self.assertEqual(stop.exception.code, 0)
+            report = json.loads((Path(out) / "convert_report.json").read_text())
+            self.assertIn("blockwise-32 int4 token embedding", report["decisions"]["quantization"])
 
     def test_littlebit_embedding_keeps_separate_group_scales(self):
         import numpy as np
