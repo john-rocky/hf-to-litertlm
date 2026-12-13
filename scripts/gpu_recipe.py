@@ -364,7 +364,7 @@ def inspect_bundle(path, cache_length, prefill_lengths, *, direct_fp32=False, gr
 
 
 @contextmanager
-def gpu_llm_metadata(*, source_vocab_size=None):
+def gpu_llm_metadata(*, source_vocab_size=None, tokenizer_head_size=None):
     from unittest.mock import patch
     from litert_torch.generative.export_hf.core import litert_lm_builder
 
@@ -376,7 +376,10 @@ def gpu_llm_metadata(*, source_vocab_size=None):
                                   exported_model_artifacts, litert_lm_model_type_override)
         # The phone GPU rejects the input buffer LiteRT-LM adds for the logits mask.
         ids = list(metadata.suppress_tokens.ids)
-        if ids or (source_vocab_size is not None and source_vocab_size % 4):
+        if tokenizer_head_size is not None:
+            valid_ids = set(source_model_artifacts.tokenizer.get_vocab().values())
+            ids.extend(i for i in range(tokenizer_head_size) if i not in valid_ids)
+        if ids or source_vocab_size is not None:
             from suppress_logits import suppress_logits
 
             graph = Path(exported_model_artifacts.prefill_decode_model_path)
@@ -402,7 +405,8 @@ def export_checked(export, source, out_dir, kwargs, report, refuse, *, config):
               granite_gpu_export() if granite else nullcontext(),
               ernie_gpu_row_scales() if model_type == "ernie4_5" else nullcontext(),
               gpu_rotary_embedding(config), phi_gpu_layer_norms(config),
-              gpu_llm_metadata(source_vocab_size=config["vocab_size"] if granite else None)):
+              gpu_llm_metadata(source_vocab_size=config["vocab_size"] if granite else None,
+                               tokenizer_head_size=config.get("vocab_size") if direct_int8 else None)):
             export(model=str(source), output_dir=tmp, **kwargs)
         bundle = Path(tmp) / "model.litertlm"
         try:

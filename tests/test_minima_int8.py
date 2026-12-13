@@ -227,6 +227,6 @@ class MinimaInt8(unittest.TestCase):
                         self.assertEqual(op.Outputs(0), logits)
                         self.assertEqual(graph.OperatorCodes(op.OpcodeIndex()).BuiltinCode(), fb.BuiltinOperator.MINIMUM)
                         ceilings = graph.Buffers(g.Tensors(op.Inputs(1)).Buffer()).DataAsNumpy().view("<f4")
-                        self.assertEqual(ceilings.tolist(), [65504.] * 39 + [-65504.])
+                        self.assertEqual(ceilings.tolist(), [0.] * 39 + [-65504.])
             metadata = llm_metadata_pb2.LlmMetadata.FromString(bundle.with_suffix(".llm_metadata.pb").read_bytes())
             self.assertFalse(metadata.HasField("suppress_tokens"))

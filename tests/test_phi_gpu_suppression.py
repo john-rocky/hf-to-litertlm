@@ -48,3 +48,34 @@ class PhiGpuSuppression(unittest.TestCase):
                     session.run_prefill(["word6"])
                     answer, = session.run_decode().texts
             self.assertEqual(answer.strip(), "no")
+
+    def test_hot_full_vocabulary_draws_exclude_banned_id(self):
+        words = ["pad", "start", "end", "unknown", "allowed4", "allowed5", "banned6", "allowed7"]
+        vocab = {word: i for i, word in enumerate(words)}
+        tok = PreTrainedTokenizerFast(tokenizer_object=Tokenizer(models.WordLevel(vocab, unk_token="unknown")),
+                                      pad_token="pad", bos_token="start", eos_token="end", unk_token="unknown")
+        config = PhiConfig(vocab_size=8, hidden_size=32, intermediate_size=64, num_hidden_layers=1,
+                           num_attention_heads=4, num_key_value_heads=4, max_position_embeddings=64,
+                           bos_token_id=1, eos_token_id=2, pad_token_id=0)
+        with tempfile.TemporaryDirectory() as tmp, torch.random.fork_rng(devices=[]):
+            torch.manual_seed(7)
+            model = PhiForCausalLM(config).eval()
+            with torch.no_grad():
+                model.lm_head.weight.zero_()
+                model.lm_head.bias.fill_(-65472)
+            model.generation_config.suppress_tokens = [6]
+            src = Path(tmp) / "phi"
+            model.save_pretrained(src)
+            tok.save_pretrained(src)
+            export_checked(export, src, Path(tmp), dict(cache_length=32, prefill_lengths=[4], **stock_gpu_options("phi")),
+                           {"decisions": {}}, lambda r, why, msg, hint: self.fail(msg), config=config.to_dict())
+            bundle = Path(tmp) / "model.litertlm"
+            self.assertFalse(packed_llm_metadata(bundle).HasField("suppress_tokens"))
+            with Engine(str(bundle), backend=Backend.CPU(thread_count=1), cache_dir=":nocache") as engine:
+                for temperature in (32, 100):
+                    for seed in range(64):
+                        params = SamplerConfig(top_k=8, top_p=1, temperature=temperature, seed=seed)
+                        with engine.create_session(apply_prompt_template=False, max_output_tokens=1,
+                                                   sampler_config=params) as session:
+                            session.run_prefill(["allowed4"])
+                            self.assertNotIn("banned6", session.run_decode().texts)
