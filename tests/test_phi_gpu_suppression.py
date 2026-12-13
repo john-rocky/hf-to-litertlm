@@ -62,7 +62,9 @@ class PhiGpuSuppression(unittest.TestCase):
             model = PhiForCausalLM(config).eval()
             with torch.no_grad():
                 model.lm_head.weight.zero_()
-                model.lm_head.bias.fill_(-65472)
+                model.lm_head.bias.fill_(-32768)
+                model.lm_head.bias[4] = -32752
+                model.lm_head.bias[6] = 65504
             model.generation_config.suppress_tokens = [6]
             src = Path(tmp) / "phi"
             model.save_pretrained(src)
