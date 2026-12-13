@@ -16,7 +16,7 @@ tokenizer files and model.safetensors.
   4. the bundle: LlmMetadata (stop ids from generation_config.json: <|im_end|> and <eos>; pad <pad> = 0, the id the
      prefill graph masks; no start token: add_bos_token false and the template writes none; generic_model;
      the sampler the author's generate() uses: generation_config.json (top-p 0.9, temperature 0.7) and
-     transformers' default top-k 50 where it is silent, and its suppress_tokens; the template
+     transformers' default top-k 50 where it is silent, and its suppress_tokens (except on GPU); the template
      chat_template.lite.jinja: the author's with LiteRT-LM's format_content on each
      content read and its split written for the runtime's minijinja, proven byte for byte by check_template.py),
      ExecutorMetadata (the state buffers klm_ext writes), the repo's tokenizer.json byte for byte, the graph.
@@ -92,7 +92,7 @@ def export_tflite(model, prefill, cache, out_path):
   return out_path
 
 
-def bundle(snap, cfg, model, tflite, cache, template, out_path, act="fp32", *, start_token=None):
+def bundle(snap, cfg, model, tflite, cache, template, out_path, act="fp32", *, start_token=None, gpu=False):
   import litert_lm_builder as lb
   from google.protobuf import text_format
   from litert_lm_builder.runtime.proto import executor_metadata_pb2 as em
@@ -122,8 +122,10 @@ def bundle(snap, cfg, model, tflite, cache, template, out_path, act="fp32", *, s
     sp.p = float(gen["top_p"] if gen.get("top_p") is not None else dflt["top_p"])
     sp.temperature = float(gen["temperature"] if gen.get("temperature") is not None else dflt["temperature"])
     sp.type = sampler_params_pb2.SamplerParameters.TOP_P
-  for s in gen.get("suppress_tokens") or []:
-    md.suppress_tokens.ids.append(int(s))
+  # The phone GPU rejects the input buffer LiteRT-LM adds for the logits mask.
+  if not gpu:
+    for s in gen.get("suppress_tokens") or []:
+      md.suppress_tokens.ids.append(int(s))
   if template is not None:
     md.jinja_prompt_template = template
   base = os.path.splitext(out_path)[0]
@@ -214,7 +216,7 @@ def main():
     if check(Path(tfl), listing=False, gpu_weights=True):
       raise ValueError("KLM GPU graph check failed")
   out = os.path.join(a.out, f"{a.name}_{a.recipe}.litertlm")
-  info = bundle(a.snap, cfg, model, tfl, a.cache, template, out)
+  info = bundle(a.snap, cfg, model, tfl, a.cache, template, out, gpu=a.recipe == "gpu")
   rec = {"snapshot": os.path.abspath(a.snap), "bundle": out, "bytes": os.path.getsize(out),
          "bundle_sha256": sha256(out), "tflite": tfl, "tflite_sha256": sha256(tfl), "recipe": a.recipe,
          "prefill": prefill, "cache": a.cache, "chunk": ke.CHUNK, "template_sha256":
