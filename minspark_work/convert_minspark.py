@@ -52,8 +52,13 @@ def main():
         export_graph(model, PREFILL, cache, tmp / "float.tflite")
         quantize(tmp / "float.tflite", tmp / "int8.tflite", float_lookup_tables=gpu_int8)
         info = bundle(snap, cfg, model, str(tmp / "int8.tflite"), cache, None, str(tmp / output.name),
-                      start_token=cfg["doc_mask_eos"])
+                      start_token=cfg["doc_mask_eos"], gpu=gpu_int8)
         verify_tokenizer(tmp / output.name, snap / "tokenizer.json")
+        if gpu_int8:
+            # Keep the checked graph named by the build record after the stage closes.
+            graph = output.with_suffix(".suppressed.tflite")
+            Path(info["tflite"]).replace(graph)
+            info["tflite"] = str(graph)
         (tmp / output.name).replace(output)
     quantization = QUANTIZATION + (" and float32 embedding lookups" if gpu_int8 else "")
     record = dict(prefill=[PREFILL], cache=cache, quantization=quantization, **info)
