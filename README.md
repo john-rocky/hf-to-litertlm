@@ -186,6 +186,15 @@ The list runs from LFM2.5-230M to Qwen3.5-122B-A10B: chat, reasoning, vision, OC
 
 Conversions without a manifest and the non-chat ones (encoders, embeddings, text to speech, image generation) are in [REPRODUCE.md](REPRODUCE.md).
 
+## Granite Docling v2 image bundles
+
+The Granite Docling v2 vision encoder runs on CPU. GPU vision gives wrong output on a Pixel 11 Pro (PowerVR) with LiteRT-LM v0.19.0.
+
+```sh
+uv run python scripts/convert.py ibm-granite/granite-docling-v2-500m --revision 5c755096c2bda47ca448794fb842f758dd959a58 --task vlm
+docling_v2_work/phone_check.sh SERIAL out/granite-docling-v2-500m/granite-docling-v2-500m-VL_int8.litertlm gpu
+```
+
 ## Qwen3.5 image bundles
 
 ```sh

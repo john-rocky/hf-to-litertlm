@@ -105,6 +105,8 @@ reference, and three check refusals of genuinely defective derivatives — are i
 [REPRODUCE.md](../REPRODUCE.md).
 
 
+For the Granite Docling v2 single-tile bundle, select `--vision_backend=cpu` with either decoder backend. [Build and run commands](../README.md#granite-docling-v2-image-bundles)
+
 **VLM derivatives.** `bash scripts/ship_qwen2vl_derivative.sh <org>/<model>` builds the full
 bundle. Qwen2-VL derivatives train the vision tower too (measured: 339/391 vision tensors
 differ on the top derivative), so vision re-exports from the derivative's own weights. The

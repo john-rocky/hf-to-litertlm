@@ -24,14 +24,6 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "minicpm5_work"))
 from quantize_minicpm5 import build_recipe  # noqa: E402
 
-MODEL = sys.argv[1] if len(sys.argv) > 1 else "Qwen/Qwen3.5-2B"
-OUT = sys.argv[2] if len(sys.argv) > 2 else "out/qwen35vl-decoder"
-os.makedirs(OUT, exist_ok=True)
-CACHE = int(os.environ.get("CACHE", "4096"))
-PREFILL = [int(x) for x in os.environ.get(
-    "PREFILL", "1024,512,256,128,64,32,16,8,4,2,1").split(",")]
-
-
 def find_tflites(d):
   """Return (embedder, prefill_decode) among raw tflites by kv/state inputs."""
   from ai_edge_litert.interpreter import Interpreter
@@ -72,31 +64,43 @@ def quant_wi8fc(src, dst):
   return round(os.path.getsize(dst) / 1e6, 1)
 
 
-if os.environ.get("SKIP_EXPORT") != "1":
-  from litert_torch.generative.export_hf.export import export
+def main():
+  MODEL = sys.argv[1] if len(sys.argv) > 1 else "Qwen/Qwen3.5-2B"
+  OUT = sys.argv[2] if len(sys.argv) > 2 else "out/qwen35vl-decoder"
+  os.makedirs(OUT, exist_ok=True)
+  CACHE = int(os.environ.get("CACHE", "4096"))
+  PREFILL = [int(x) for x in os.environ.get(
+      "PREFILL", "1024,512,256,128,64,32,16,8,4,2,1").split(",")]
 
-  export(
-      model=MODEL,
-      output_dir=OUT,
-      quantization_recipe="",        # float; post-hoc wi8fc below (house rule)
-      externalize_embedder=True,
-      single_token_embedder=True,
-      cache_length=CACHE,
-      prefill_lengths=PREFILL,
-      bundle_litert_lm=False,        # raw tflites; hand-assembled FastVlm bundle
-      keep_temporary_files=True,
-      use_jinja_template=False,
-  )
-  print("DECODER_EXPORT_DONE")
+  if os.environ.get("SKIP_EXPORT") != "1":
+    from litert_torch.generative.export_hf.export import export
 
-print("tflites:", [f for f in os.listdir(OUT) if f.endswith(".tflite")])
-emb, dec = find_tflites(OUT)
-assert emb and dec, (emb, dec)
-print("embedder:", emb, "\nprefill_decode:", dec)
+    export(
+        model=MODEL,
+        output_dir=OUT,
+        quantization_recipe="",        # float; post-hoc wi8fc below (house rule)
+        externalize_embedder=True,
+        single_token_embedder=True,
+        cache_length=CACHE,
+        prefill_lengths=PREFILL,
+        bundle_litert_lm=False,        # raw tflites; hand-assembled FastVlm bundle
+        keep_temporary_files=True,
+        use_jinja_template=False,
+    )
+    print("DECODER_EXPORT_DONE")
 
-res = {"embedder": emb, "prefill_decode": dec}
-res["emb_wi8_mb"] = quant_wi8fc(emb, os.path.join(OUT, "embedder_wi8.tflite"))
-res["dec_wi8_mb"] = quant_wi8fc(dec, os.path.join(OUT, "prefill_decode_wi8.tflite"))
-print("QUANT_DONE", json.dumps(res))
-with open(os.path.join(OUT, "export_result.json"), "w") as f:
-  json.dump(res, f, indent=2)
+  print("tflites:", [f for f in os.listdir(OUT) if f.endswith(".tflite")])
+  emb, dec = find_tflites(OUT)
+  assert emb and dec, (emb, dec)
+  print("embedder:", emb, "\nprefill_decode:", dec)
+
+  res = {"embedder": emb, "prefill_decode": dec}
+  res["emb_wi8_mb"] = quant_wi8fc(emb, os.path.join(OUT, "embedder_wi8.tflite"))
+  res["dec_wi8_mb"] = quant_wi8fc(dec, os.path.join(OUT, "prefill_decode_wi8.tflite"))
+  print("QUANT_DONE", json.dumps(res))
+  with open(os.path.join(OUT, "export_result.json"), "w") as f:
+    json.dump(res, f, indent=2)
+
+
+if __name__ == "__main__":
+  main()

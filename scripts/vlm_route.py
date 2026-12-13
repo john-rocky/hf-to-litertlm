@@ -1,4 +1,4 @@
-"""Qwen3.5 fast_vlm image route for scripts/convert.py."""
+"""fast_vlm image routes for scripts/convert.py."""
 import json
 import os
 import re
@@ -22,8 +22,11 @@ FLOAT_FC = "Linear_in_proj_(a|b);"
 
 
 def supports(cfg):
-    vision = (cfg or {}).get("vision_config")
-    return isinstance(vision, dict) and bool(vision) and cfg.get("model_type") == "qwen3_5"
+    cfg = cfg or {}
+    vision = cfg.get("vision_config")
+    family = cfg.get("model_type")
+    return (isinstance(vision, dict) and bool(vision) and isinstance(family, str)
+            and family in {"qwen3_5", "granite_docling"})
 
 
 SOURCE_IMAGE = "<|vision_start|><|image_pad|><|vision_end|>"
@@ -194,8 +197,8 @@ def run(cv, args, report, info, api, out_dir, cfg):
     decisions.update(task="vlm", model_type=cfg.get("model_type"), lock=True)
     if not supports(cfg):
         cv.refuse(report, "vlm_architecture",
-                  f"--task vlm needs qwen3_5 with vision_config (got {cfg.get('model_type')!r})",
-                  "use a Qwen3.5 image-text checkpoint or select --task text")
+                  f"--task vlm needs qwen3_5 or granite_docling with vision_config (got {cfg.get('model_type')!r})",
+                  "use a supported image-text checkpoint or select --task text")
     if cfg.get("quantization_config") or cfg.get("text_config", {}).get("quantization_config"):
         cv.refuse(report, "pre_quantized", "the decoder needs float weights", "use the full-precision source repo")
     if args.recipe != "int8":
@@ -203,6 +206,9 @@ def run(cv, args, report, info, api, out_dir, cfg):
     names = cv.pick_source_files({s.rfilename for s in info.siblings or []})
     if "tokenizer.json" not in names or not any(n.endswith(".safetensors") for n in names):
         cv.refuse(report, "vlm_source", "missing tokenizer.json or safetensors", "use a full image-text checkpoint")
+    if cfg["model_type"] == "granite_docling":
+        from granite_docling_route import run as run_granite_docling
+        return run_granite_docling(cv, args, report, api, out_dir, cfg, names)
     gates = ["8 text answers scored by each question's expected-answer rule, "
              "bar = min(--min-correct, source model float32 score)",
              "9 image/prompt pairs vs sequential-position float32 reference, other photos and black image"]

@@ -19,15 +19,22 @@ class GranitePayload(unittest.TestCase):
             with zipfile.ZipFile(io.BytesIO(payload)) as archive:
                 archive.extractall(tmp)
             program = textwrap.dedent("""
+                import json
                 from pathlib import Path
                 import sys
                 sys.path.insert(0, str(Path('scripts').resolve()))
+                from granite_docling_route import FIXTURES
                 from granite_gpu import granite_gpu_export
                 from litert_lm_builder import LitertLmFileBuilder, TfLiteModelType
 
                 import torch
                 import litert_torch
                 from litert_torch.backend.experimental.torch_tfl._ops import tfl_topk_v2
+
+                assert FIXTURES == Path("docling_v2_work/fixtures").resolve()
+                prompts = json.loads((FIXTURES / "prompts.json").read_text())
+                assert set(prompts) == {"paragraph.png", "table.png", "list.png", "formula.png"}
+                assert all((FIXTURES / name).is_file() for name in prompts)
 
                 class Router(torch.nn.Module):
                     def __init__(self):

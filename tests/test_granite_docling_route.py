@@ -1,0 +1,256 @@
+"""Granite Docling v2 family selection and the encoder/decoder shape contract."""
+import copy
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+ROOT = Path(__file__).resolve().parents[1]
+with patch.object(sys, "path", [str(ROOT / "scripts"), *sys.path]):
+    from granite_docling_route import check_decoder_shapes, check_shapes, check_vision_shapes
+    from vlm_route import PREFILL, supports
+
+
+class GraniteDoclingRoute(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.object(sys, "path", [str(ROOT / "scripts"), str(ROOT), *sys.path]))
+
+    config = {
+        "model_type": "granite_docling", "image_token_id": 100337,
+        "vision_config": {"model_type": "granite_docling_vision", "hidden_size": 768,
+                          "image_size": 512, "patch_size": 16, "num_channels": 3, "num_attention_heads": 12,
+                          "num_hidden_layers": 12, "scale_factor": 4, "deepstack_visual_indexes": [3, 7, 10],
+                          "out_hidden_size": 1024},
+        "text_config": {"model_type": "granite_docling_text", "hidden_size": 1024, "num_attention_heads": 16,
+                        "num_key_value_heads": 4, "intermediate_size": 2048, "num_hidden_layers": 28,
+                        "vocab_size": 133800},
+    }
+
+    def test_family(self):
+        self.assertTrue(supports(self.config))
+        self.assertFalse(supports(dict(self.config, vision_config={})))
+        self.assertFalse(supports(dict(self.config, model_type="idefics3")))
+
+    def test_non_string_model_type(self):
+        for value in (None, [], {}, 1):
+            with self.subTest(value=value):
+                self.assertFalse(supports(dict(self.config, model_type=value)))
+
+    def test_pinned_vision_weight_dispatch(self):
+        from convert import image_task
+
+        api = Mock()
+        args = SimpleNamespace(model="test/granite", task=None)
+        report = {"revision": "a" * 40, "decisions": {}}
+        for key, task in [("model.vision_model.embeddings.patch_embedding.weight", "vlm"),
+                          ("model.text_model.embed_tokens.weight", "text")]:
+            with self.subTest(key=key):
+                api.parse_safetensors_file_metadata.return_value = SimpleNamespace(tensors={key: None})
+                self.assertEqual(image_task(args, report, api, {"model.safetensors"}, "granite_docling"), task)
+                api.parse_safetensors_file_metadata.assert_called_with(
+                    args.model, "model.safetensors", revision=report["revision"])
+
+    def test_500m_shapes(self):
+        check_shapes(self.config)
+
+    def test_connector_shapes(self):
+        for key, value in [("patch_size", 14), ("scale_factor", 2), ("out_hidden_size", 960),
+                           ("deepstack_visual_indexes", [3, 7])]:
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):
+                cfg = copy.deepcopy(self.config)
+                cfg["vision_config"][key] = value
+                check_shapes(cfg)
+
+    def test_decoder_shapes(self):
+        for key, value in [("num_key_value_heads", 8), ("hidden_size", 2560), ("num_hidden_layers", 24)]:
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):
+                cfg = copy.deepcopy(self.config)
+                cfg["text_config"][key] = value
+                check_shapes(cfg)
+
+    def test_exported_tensor_shapes(self):
+        inputs = (1, 512, 512, 3)
+        taps, wide = (1, 1024, 3072), (1, 64, 4096)
+        check_vision_shapes(inputs, taps, taps, wide)
+        with self.assertRaisesRegex(ValueError, "connector input"):
+            check_vision_shapes(inputs, taps, (1, 1024, 768), wide)
+        with self.assertRaisesRegex(ValueError, "connector output"):
+            check_vision_shapes(inputs, taps, taps, (1, 64, 1024))
+
+    def test_image_token_bounds(self):
+        with self.assertRaisesRegex(ValueError, "image_token_id"):
+            check_shapes(dict(self.config, image_token_id=133800))
+
+    def test_exported_decoder_contract(self):
+        text = self.config["text_config"]
+        cache = {f"kv_cache_{kind}_{i}": shape for i in range(text["num_hidden_layers"])
+                 for kind, shape in [("k", (1, 4, 4096, 64)), ("v", (1, 4, 64, 4096))]}
+        lengths = {"decode": 1, **{f"prefill_{n}": int(n) for n in PREFILL.split(",")}}
+        inputs = {name: dict(cache, embeddings=(1, n, 4096)) for name, n in lengths.items()}
+        check_decoder_shapes((1, 1, 4096), inputs, text)
+        with self.assertRaisesRegex(ValueError, "external embedder"):
+            check_decoder_shapes((1, 1, 1024), inputs, text)
+        inputs["decode"]["kv_cache_v_27"] = (1, 4, 64, 2048)
+        with self.assertRaisesRegex(ValueError, "KV cache shape at layer 27"):
+            check_decoder_shapes((1, 1, 4096), inputs, text)
+        del inputs["prefill_256"]
+        with self.assertRaisesRegex(ValueError, "decoder signatures"):
+            check_decoder_shapes((1, 1, 4096), inputs, text)
+
+    def test_grouping_preserves_float_projection_and_embedding_layout(self):
+        import torch
+        from docling_v2_work.grouped_graph import column_groups
+        from docling_v2_work.quantization import GroupedEmbedding
+
+        generator = torch.Generator().manual_seed(4)
+        width = 384
+        x = torch.randn(1, 4, width, generator=generator)
+        linear = torch.nn.Linear(width, 16, bias=False)
+        order = torch.randperm(width, generator=generator).int()
+        weights = column_groups(linear.weight.detach().numpy(), order.numpy())
+        with self.assertRaisesRegex(ValueError, "permutation"):
+            column_groups(linear.weight.detach().numpy(), torch.zeros_like(order).numpy())
+        pieces = x.index_select(-1, order).split(128, dim=-1)
+        actual = sum(part @ torch.from_numpy(weight).T for part, weight in zip(pieces, weights, strict=True))
+        torch.testing.assert_close(actual, linear(x))
+        embedding = torch.nn.Embedding(17, width)
+        ids = torch.tensor([[13, 0, 16]])
+        torch.testing.assert_close(GroupedEmbedding(embedding)(ids), embedding(ids), rtol=0, atol=0)
+
+    def test_grouped_graph_preserves_both_signatures_and_shared_weights(self):
+        import numpy as np
+        import torch
+        from ai_edge_litert.interpreter import Interpreter
+        from ai_edge_litert.tools import flatbuffer_utils
+        from docling_v2_work.grouped_graph import group_projections
+        from tools.gpu_graph.test_fc_int8 import build, weights, write_inline
+
+        weight = weights().astype(np.float32)
+        model = build(weight)
+        for graph in model.subgraphs:
+            dequantize, fc = graph.operators
+            graph.tensors[fc.inputs[1]].buffer = graph.tensors[dequantize.inputs[0]].buffer
+            graph.tensors[dequantize.inputs[0]].buffer = 0
+            graph.tensors[fc.outputs[0]].name += "/Linear_lm_head"
+            graph.operators = [fc]
+        x = np.random.default_rng(5).standard_normal((1, 3, weight.shape[1])).astype(np.float32)
+        order = torch.from_numpy(np.random.default_rng(6).permutation(weight.shape[1]).astype(np.int32))
+        with tempfile.TemporaryDirectory() as directory:
+            original, grouped = (Path(directory) / name for name in ("original.tflite", "grouped.tflite"))
+            write_inline(model, original)
+            parsed = flatbuffer_utils.read_model(original)
+            # Schema readers can expose these vectors as read-only NumPy views.
+            sg = parsed.subgraphs[0]
+            activation, weights = sg.operators[0].inputs[:2]
+            input_sig = np.array([1, -1, weight.shape[1]], np.int32)
+            weight_sig = np.array(weight.shape, np.int32)
+            for index, signature in ((activation, input_sig), (weights, weight_sig)):
+                signature.setflags(write=False)
+                sg.tensors[index].shapeSignature = signature
+            with patch.object(flatbuffer_utils, "read_model", return_value=parsed):
+                group_projections(original, grouped, {"lm_head": order})
+            np.testing.assert_array_equal(weight_sig, weight.shape)
+            np.testing.assert_array_equal(sg.tensors[weights].shapeSignature, [weight.shape[0], 128])
+            split_act = next(t for t in sg.tensors if t.name == sg.tensors[activation].name + b"/g0")
+            np.testing.assert_array_equal(split_act.shapeSignature, [1, -1, 128])
+            graph = Interpreter(model_path=str(grouped), num_threads=1)
+            for signature in ("a", "b"):
+                with self.subTest(signature=signature):
+                    result = graph.get_signature_runner(signature)(x=x)["y"]
+                    np.testing.assert_allclose(result, x @ weight.T, atol=1e-5)
+
+    def test_vision_norm_and_gelu_at_large_magnitudes(self):
+        import torch
+        from docling_v2_work.vision import BoundedTanhGELU, ScaledLayerNorm
+
+        x = torch.tensor([[-21258., -398., -16., 0., 0.5, 16., 398., 21258.]])
+        norm = torch.nn.LayerNorm(x.shape[-1], eps=1e-6)
+        self.assertFalse(torch.isfinite(x.half().square()).all())
+        self.assertTrue(torch.isfinite((x / 256).half().square()).all())
+        torch.testing.assert_close(ScaledLayerNorm(norm, 256)(x), norm(x), rtol=0, atol=0)
+        torch.testing.assert_close(BoundedTanhGELU()(x), torch.nn.functional.gelu(x, approximate="tanh"),
+                                   rtol=0, atol=0)
+
+    def test_fp16_constants_and_gelu_tail(self):
+        import torch
+        from docling_v2_work.vision import BoundedTanhGELU, ScaledLayerNorm
+
+        norm = torch.nn.LayerNorm(768, eps=1e-6, dtype=torch.float16)
+        with torch.no_grad():
+            norm.bias.fill_(0.25)
+        rows = torch.tensor([0., -2., 32800., 65504.], dtype=torch.float16)[:, None].expand(-1, 768)
+        for scale in (4, 8, 16, 64, 256):
+            with self.subTest(scale=scale):
+                result = ScaledLayerNorm(norm, scale)(rows)
+                self.assertEqual(result.dtype, torch.float16)
+                torch.testing.assert_close(result, norm.bias.expand_as(rows), rtol=0, atol=0)
+        tail = torch.tensor([16., 16.015625, 32800., 65504.], dtype=torch.float16)
+        torch.testing.assert_close(BoundedTanhGELU()(tail), tail, rtol=0, atol=0)
+
+    @unittest.skipUnless(os.environ.get("DOCLING_ACTIVATIONS_DIR"), "requires saved encoder replay activations")
+    def test_fp16_norm_on_fixture_activations(self):
+        import numpy as np
+        import torch
+        from docling_v2_work.vision import ScaledLayerNorm
+
+        recorded = Path(os.environ["DOCLING_ACTIVATIONS_DIR"])
+        norm = ScaledLayerNorm(torch.nn.LayerNorm(768, eps=1e-6, dtype=torch.float16), 8)
+        for name in ("formula", "list", "paragraph", "table"):
+            with self.subTest(name=name):
+                packed = torch.from_numpy(np.load(recorded / f"{name}-enc16.npy")).half()
+                # The last two taps are the residual inputs to blocks 8 and 11.
+                for residual in packed.split(768, dim=-1)[2:]:
+                    self.assertTrue(torch.isfinite(norm(residual)).all())
+
+    def test_empty_phone_reference(self):
+        from docling_v2_work.phone_score import score
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            reference = path / "source.json"
+            reference.write_text(json.dumps({"images": {}}))
+            with self.assertRaisesRegex(ValueError, "no images"):
+                score(path / "model.litertlm", "gpu", path, reference)
+
+    def test_multiline_phone_answer(self):
+        from docling_v2_work.phone_score import read_answer
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            log = path / "table.log"
+            stream = path / "table.stream"
+            log.write_bytes(b"I0000 00:00:01.0 12 litert_lm_lib.cc:211] Captured model output: line one\n"
+                            b"INFO: [image:1] line two\nI0000 00:00:01.1 12 litert_lm_lib.cc:461] BenchmarkInfo:\n"
+                            b"    Decode Turn 1: Processed 2 tokens in 0.1s\n")
+            stream.write_bytes(b"\x1b[33mline one\x1b[0m\n")
+            with self.assertRaisesRegex(ValueError, "differs from the stream"):
+                read_answer(path, "table")
+            stream.write_bytes(b"\x1b[33mline one\nINFO: [image:1] line two\x1b[0m\n")
+            self.assertEqual(read_answer(path, "table"), ("line one\nINFO: [image:1] line two",
+                                                             ["line one\nINFO: [image:1] line two"]))
+
+    def test_phone_stream_with_opencl_startup(self):
+        from docling_v2_work.phone_score import read_answer
+
+        info = b"INFO: Loaded OpenCL library with dlopen.\n"
+        first = b"\x1b[33m<doclang>\x1b[0m"
+        second = b"\x1b[33m<text>\x1b[0m\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            (path / "paragraph.log").write_bytes(
+                b"Captured model output: <doclang><text>\nDecode Turn 1: Processed 3 tokens in 0.1s\n")
+            stream = path / "paragraph.stream"
+            for prefix in (b"", info, info + b"INFO: Ready.\n"):
+                with self.subTest(prefix=prefix):
+                    stream.write_bytes(prefix + first + second)
+                    self.assertEqual(read_answer(path, "paragraph"), ("<doclang><text>", ["<doclang>", "<text>"]))
+            for raw in (b"warning\n" + first + second, info + b"\n" + first + second,
+                        info.rstrip() + first + second, first + info + second, first + second + info):
+                with self.subTest(raw=raw):
+                    stream.write_bytes(raw)
+                    with self.assertRaisesRegex(ValueError, "stream framing"):
+                        read_answer(path, "paragraph")

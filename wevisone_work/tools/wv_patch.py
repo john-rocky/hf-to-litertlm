@@ -118,13 +118,7 @@ def install_model(model, grid):
         return flagged_cos_sin(position_ids, emb[:, :, FLAG:FLAG + 1], rotary.inv_freq, grid,
                                rotary.attention_scaling, dtype=x.dtype)
     rotary.forward = rotary_forward
-    handles = []
-    for i in range(3):
-        lo, hi = HID * (i + 1), HID * (i + 2)
-
-        def hook(module, args, out, lo=lo, hi=hi):
-            return out + STATE["emb"][:, :, lo:hi]
-        handles.append(inner.layers[i].register_forward_hook(hook))
+    handles = install_deepstack(inner.layers, HID, 3)
 
     def undo():
         rotary.__dict__.pop("forward", None)
@@ -133,9 +127,23 @@ def install_model(model, grid):
     return undo
 
 
-def install_classes():
+def install_deepstack(layers, hidden_size, num_taps):
+    handles = []
+    for i in range(num_taps):
+        lo, hi = hidden_size * (i + 1), hidden_size * (i + 2)
+
+        def hook(module, args, out, lo=lo, hi=hi):
+            return out + STATE["emb"][:, :, lo:hi]
+        handles.append(layers[i].register_forward_hook(hook))
+
+    return handles
+
+
+def install_classes(hidden_size=None, wide_size=None):
     """Wide inputs on the external-embedder prefill / decode modules and the EMBEDDER's zero fill."""
     from litert_torch.generative.export_hf.core.external_emb import exportable_module as ext
+    hidden_size = HID if hidden_size is None else hidden_size
+    wide_size = WIDE if wide_size is None else wide_size
     undo = []
     for cls in (ext.LiteRTExportableModuleForDecoderOnlyLMPrefillExternalEmbedder,
                 ext.LiteRTExportableModuleForDecoderOnlyLMGenerateExternalEmbedder):
@@ -144,7 +152,7 @@ def install_classes():
         def forward(self, embeddings, input_pos, kv_cache, mask, local_mask=None, _orig=orig_fwd, **kwargs):
             STATE["emb"] = embeddings
             try:
-                return _orig(self, embeddings[:, :, :HID], input_pos, kv_cache, mask, local_mask=local_mask,
+                return _orig(self, embeddings[:, :, :hidden_size], input_pos, kv_cache, mask, local_mask=local_mask,
                              **kwargs)
             finally:
                 STATE["emb"] = None
@@ -152,7 +160,7 @@ def install_classes():
         def get_input(self, batch_size, length, length_dim, model_config, _orig=orig_inp):
             inputs, dyn = _orig(self, batch_size, length, length_dim, model_config)
             e = inputs["embeddings"]
-            inputs["embeddings"] = torch.ones((e.shape[0], e.shape[1], WIDE), dtype=e.dtype, device=e.device)
+            inputs["embeddings"] = torch.ones((e.shape[0], e.shape[1], wide_size), dtype=e.dtype, device=e.device)
             return inputs, dyn
         cls.forward, cls._get_input = forward, get_input
         undo.append((cls, orig_fwd, orig_inp))
@@ -162,7 +170,7 @@ def install_classes():
 
     def emb_forward(self, token_ids, _orig=orig_emb):
         e = _orig(self, token_ids)["embeddings"]
-        return {"embeddings": F.pad(e, (0, WIDE - e.shape[-1]))}
+        return {"embeddings": F.pad(e, (0, wide_size - e.shape[-1]))}
     emb_cls.forward = emb_forward
 
     def restore():

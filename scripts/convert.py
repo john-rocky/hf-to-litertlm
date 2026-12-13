@@ -1156,11 +1156,11 @@ def pick_source_files(files):
     return sorted(set(weights) | {f for f in top if f.endswith(SOURCE_SUFFIXES)})
 
 
-def qwen35_task(args, report, api, files):
-    """Resolve a Qwen3.5 image config against the weights from the same commit."""
+def image_task(args, report, api, files, family):
+    """Resolve an image config against the weights from the same commit."""
     revision = report["revision"]
     index = "model.safetensors.index.json"
-    vision_prefixes = ("model.visual.", "visual.")
+    vision_prefixes = ("model.vision_model.",) if family == "granite_docling" else ("model.visual.", "visual.")
     weights = [f for f in pick_source_files(files) if f.endswith(".safetensors")]
     # from_pretrained prefers model.safetensors if both layouts are present.
     if "model.safetensors" in files:
@@ -1190,7 +1190,7 @@ def qwen35_task(args, report, api, files):
             keys = api.parse_safetensors_file_metadata(args.model, weights[0], revision=revision).tensors
             has_vision = any(key.startswith(vision_prefixes) for key in keys)
     except Exception as exc:
-        fail(f"could not inspect Qwen3.5 weights at {revision}: {exc}", stage="fetch", code=2)
+        fail(f"could not inspect {family} weights at {revision}: {exc}", stage="fetch", code=2)
     if has_vision:
         return "vlm"
     reason = "vision_config is present but the pinned checkpoint has no vision tensors"
@@ -2403,12 +2403,12 @@ def convert_model(sources):
                     help="build and lock only, no exit gate and no check "
                          "(scripts/verify_lock.py rebuilds this way)")
     ap.add_argument("--task", choices=("text", "asr", "vlm", "tts"),
-                    help="vlm = a Qwen3.5 fast_vlm image bundle; text = use the text route for Qwen3.5;"
+                    help="vlm = a Qwen3.5 or Granite Docling v2 fast_vlm image bundle; text = use the text route;"
                          "asr = a standalone speech "
                          "recognition model -> a Speech2TextMetadata bundle (scripts/asr_route.py, "
                          "docs/asr-route.md); tts = a Qwen3-TTS checkpoint or a LoRA release on one -> "
                          ".tflite graphs and host tables (scripts/tts_route.py, docs/tts-route.md). "
-                         "Without it, qwen3_5 with vision_config and vision tensors takes the vlm route, "
+                         "Without it, qwen3_5 or granite_docling with vision_config and vision tensors takes the vlm route, "
                          "a standalone speech recognition model_type takes the asr route "
                          "and model_type qwen3_tts / spero-tts the tts route")
     ap.add_argument("--voice",
@@ -2535,10 +2535,10 @@ def convert_model(sources):
         except json.JSONDecodeError as e:
             fail(f"invalid config.json: {e}", stage="fetch", code=2)
         if vlm_route.supports(cfg_peek):
-            args.task = qwen35_task(args, report, api, files)
+            args.task = image_task(args, report, api, files, cfg_peek["model_type"])
     if args.task == "vlm":
         if args.gate_script or args.source_check:
-            ap.error("the Qwen3.5 image route uses its own image and text checks")
+            ap.error("the image route uses its own checks")
         sys.exit(vlm_route.run(sys.modules[__name__], args, report, info, api, out_dir, cfg_peek))
     if tts_route.wants_tts(args, cfg_peek, files):
         sys.exit(tts_route.run(sys.modules[__name__], args, report, info, api, out_dir))

@@ -13,7 +13,7 @@ from litert_lm_builder.runtime.proto import llm_model_type_pb2
 DEC = os.environ.get("DEC", "out/smolvlm2-decoder")
 VIS = os.environ.get("VIS", "out/smolvlm2-vision")
 OUT = "out/internvl-bundle"
-os.makedirs(OUT, exist_ok=True)
+
 IMAGE_SIZE = int(os.environ.get("IMAGE_SIZE", "512"))
 MAX_TOKENS = int(os.environ.get("CACHE", "2048"))
 
@@ -45,6 +45,7 @@ def find_tflite(d, *keywords):
 
 
 def main():
+  os.makedirs(OUT, exist_ok=True)
   embedder = find_tflite(DEC, "embedder_quantized", "embedder")
   prefill_decode = find_tflite(DEC, "model_quantized", "prefill", "decode")
   ve8 = os.path.join(VIS, "vision_encoder_int8.tflite")
@@ -73,20 +74,29 @@ def main():
   with open(md_path, "wb") as f:
     f.write(md.SerializeToString())
 
+  out_path = os.path.join(OUT, os.environ.get("OUT_NAME", "SmolVLM2-500M.litertlm"))
+  pack_fast_vlm(out_path, md_path, embedder, prefill_decode, vision_encoder, vision_adapter,
+                sp[0] if sp else "src_models/smolvlm2-500m-llm/tokenizer.json", sentencepiece=bool(sp))
+
+
+def pack_fast_vlm(out_path, md_path, embedder, prefill_decode, vision_encoder, vision_adapter,
+                  tokenizer, *, sentencepiece=False, executor=None, decoder_activation=None):
   b = litertlm_builder.LitertLmFileBuilder()
   b.add_system_metadata(litertlm_builder.Metadata(
       key="Authors", value="", dtype=litertlm_builder.DType.STRING))
-  b.add_llm_metadata(md_path)
-  if sp:
-    b.add_sentencepiece_tokenizer(sp[0]); print("added SP tokenizer:", sp[0])
+  b.add_llm_metadata(str(md_path))
+  if executor:
+    b.add_executor_metadata(str(executor))
+  if sentencepiece:
+    b.add_sentencepiece_tokenizer(str(tokenizer))
   else:
-    b.add_hf_tokenizer(os.path.join("src_models/smolvlm2-500m-llm", "tokenizer.json"))
-    print("added HF tokenizer")
-  b.add_tflite_model(embedder, litertlm_builder.TfLiteModelType.EMBEDDER)
-  b.add_tflite_model(prefill_decode, litertlm_builder.TfLiteModelType.PREFILL_DECODE)
-  b.add_tflite_model(vision_encoder, litertlm_builder.TfLiteModelType.VISION_ENCODER)
-  b.add_tflite_model(vision_adapter, litertlm_builder.TfLiteModelType.VISION_ADAPTER)
-  out_path = os.path.join(OUT, os.environ.get("OUT_NAME", "SmolVLM2-500M.litertlm"))
+    b.add_hf_tokenizer(str(tokenizer))
+  for path, kind in [(embedder, "EMBEDDER"), (prefill_decode, "PREFILL_DECODE"),
+                     (vision_encoder, "VISION_ENCODER"), (vision_adapter, "VISION_ADAPTER")]:
+    options = {}
+    if kind == "PREFILL_DECODE" and decoder_activation is not None:
+      options["prefer_activation_type"] = decoder_activation
+    b.add_tflite_model(str(path), getattr(litertlm_builder.TfLiteModelType, kind), **options)
   with open(out_path, "wb") as f:
     b.build(f)
   print("BUNDLE_DONE", out_path, round(os.path.getsize(out_path) / 1e6, 1), "MB")
