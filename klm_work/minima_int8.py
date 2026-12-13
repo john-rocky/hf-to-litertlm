@@ -8,7 +8,7 @@ from ai_edge_quantizer import quantizer, recipe
 QUANTIZATION = "dynamic_wi8_afp32 with single-output FC weights in float32"
 
 
-def quantize(graph, output):
+def quantize(graph, output, *, float_lookup_tables=False):
     # A channelwise weight with one output row has just one scale, which selects
     # the scalar FC kernel on OpenCL. Select by weight shape in every signature.
     names = set()
@@ -25,6 +25,8 @@ def quantize(graph, output):
                     names.add(subgraph.Tensors(op.Outputs(0)).Name().decode())
 
     rules = recipe.dynamic_wi8_afp32()
+    if float_lookup_tables:
+        rules.append(dict(regex=".*", operation="EMBEDDING_LOOKUP", algorithm_key="no_quantize"))
     if names:
         # The quantizer matches the output tensor name followed by a semicolon.
         scopes = "|".join(re.escape(name) for name in sorted(names))
