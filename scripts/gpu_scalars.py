@@ -10,7 +10,8 @@ def promote_gpu_scalars(model, graph):
     builtin = fb.BuiltinOperator
     codes = {max(c.builtinCode, c.deprecatedBuiltinCode): i for i, c in enumerate(model.operatorCodes)}
     singleton_safe = {builtin.ADD, builtin.SUB, builtin.MUL, builtin.MINIMUM, builtin.MAXIMUM,
-                      builtin.GREATER, builtin.EQUAL, builtin.CAST, builtin.SELECT_V2, builtin.CUMSUM, builtin.RESHAPE}
+                      builtin.GREATER, builtin.EQUAL, builtin.NOT_EQUAL, builtin.CAST, builtin.SELECT_V2,
+                      builtin.CUMSUM, builtin.RESHAPE}
     aliases = {}
     ops = []
     for op in graph.operators:
