@@ -139,17 +139,29 @@ def main():
         _write(args.json, result)
         return 1
     new = json.loads(new_lock.read_text())
-    a, b = lock["bundle"], new["bundle"]
-    result["sha256"] = {"lock": a["sha256"], "rebuild": b["sha256"]}
     for part in ("source", "recipe"):
-        if {k: v for k, v in lock[part].items()} != {k: v for k, v in new[part].items()}:
+        if lock[part] != new[part]:
             print(f"NOTE: the rebuild's {part} differs from the lock's")
             result[f"{part}_differs"] = True
 
-    if a["sha256"] == b["sha256"]:
+    if lock.get("task") == "image-tagger":
+        expected, rebuilt = lock["artifacts"], new["artifacts"]
+        result["artifacts"] = {}
+        for file in sorted(expected.keys() | rebuilt.keys()):
+            pair = {"lock": expected.get(file), "rebuild": rebuilt.get(file)}
+            result["artifacts"][file] = pair
+            print(f"{file}: lock {pair['lock']}, rebuild {pair['rebuild']}")
+        matches = expected == rebuilt
+        summary = f"{len(expected)} PixAI artifacts"
+    else:
+        a, b = lock["bundle"], new["bundle"]
+        result["sha256"] = {"lock": a["sha256"], "rebuild": b["sha256"]}
+        matches = a["sha256"] == b["sha256"]
+        summary = f"{a['file']} {a['size']:,} B sha256 {a['sha256']}"
+
+    if matches:
         result["verdict"] = "MATCH"
-        print(f"MATCH {a['file']} {a['size']:,} B sha256 {a['sha256']} "
-              f"(rebuilt in {result['rebuild_seconds']} s)")
+        print(f"MATCH {summary} (rebuilt in {result['rebuild_seconds']} s)")
         if not args.keep:
             shutil.rmtree(tmp, ignore_errors=True)
         else:
@@ -159,6 +171,10 @@ def main():
 
     result["verdict"] = "DIFF"
     result["rebuild_dir"] = str(tmp)
+    if lock.get("task") == "image-tagger":
+        print(f"DIFF PixAI artifacts (rebuild kept in {tmp})")
+        _write(args.json, result)
+        return 1
     print(f"DIFF {a['file']}\n  lock    {a['sha256']} {a['size']:,} B\n"
           f"  rebuild {b['sha256']} {b['size']:,} B  ({tmp})")
     rows = []

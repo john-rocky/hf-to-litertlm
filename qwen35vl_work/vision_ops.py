@@ -20,3 +20,21 @@ def op_hist(p):
         gather.add("GATHER_ND")
     return {"n": model.OperatorCodesLength(), "custom": sorted(custom),
             "flex": sorted(op for op in custom if op.startswith("Flex")), "gather": sorted(gather)}
+
+
+def quantize_int8(src, dst):
+  import os
+  from ai_edge_quantizer import quantizer
+  import ai_edge_quantizer.recipe as r
+  q = quantizer.Quantizer(src, r.dynamic_wi8_afp32())
+  q.quantize().export_model(dst)
+  return round(os.path.getsize(dst) / 1e6, 1)
+
+
+if __name__ == "__main__":
+  import argparse
+  args = argparse.ArgumentParser(description="Quantize an image graph with dynamic_wi8_afp32")
+  args.add_argument("source")
+  args.add_argument("output")
+  paths = args.parse_args()
+  quantize_int8(paths.source, paths.output)

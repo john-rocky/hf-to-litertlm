@@ -44,7 +44,7 @@ import sys
 import traceback
 
 import litert_torch  # noqa: F401  import before transformers submodules
-from vision_ops import op_hist
+from vision_ops import op_hist, quantize_int8
 
 import numpy as np
 import torch
@@ -88,14 +88,6 @@ def tfl_run(p, x):
   it.invoke()
   o = it.get_output_details()[0]
   return it.get_tensor(o["index"])
-
-
-def _quant_int8(src, dst):
-  from ai_edge_quantizer import quantizer
-  import ai_edge_quantizer.recipe as r
-  q = quantizer.Quantizer(src, r.dynamic_wi8_afp32())
-  q.quantize().export_model(dst)
-  return round(os.path.getsize(dst) / 1e6, 1)
 
 
 def main():
@@ -300,9 +292,9 @@ def main():
     print("enc ops", res["enc_ops"], "\nadp ops", res["adp_ops"], flush=True)
 
     res["stage"] = "quant-int8"
-    res["enc_int8_mb"] = _quant_int8(
+    res["enc_int8_mb"] = quantize_int8(
         os.path.join(OUT, "vision_encoder.tflite"), os.path.join(OUT, "vision_encoder_int8.tflite"))
-    res["adp_int8_mb"] = _quant_int8(
+    res["adp_int8_mb"] = quantize_int8(
         os.path.join(OUT, "vision_adapter.tflite"), os.path.join(OUT, "vision_adapter_int8.tflite"))
     e8 = tfl_run(os.path.join(OUT, "vision_encoder_int8.tflite"), img01)
     a8 = tfl_run(os.path.join(OUT, "vision_adapter_int8.tflite"), torch.from_numpy(e8))

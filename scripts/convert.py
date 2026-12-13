@@ -127,6 +127,7 @@ from source_files import verified_tree_files  # noqa: E402
 from failure_line import failure, first_line  # noqa: E402
 from verify_quality import DEFAULT_VERIFIER  # noqa: E402
 import asr_route  # noqa: E402
+import pixai_route  # noqa: E402
 import vlm_route  # noqa: E402
 import tts_route  # noqa: E402
 import gemma4_v2  # noqa: E402
@@ -2347,7 +2348,7 @@ def convert_model(sources):
     global _REPORT
     sys.stdout.reconfigure(line_buffering=True)  # keep stdout in step with the exporter's stderr in a log
     ap = argparse.ArgumentParser()
-    ap.add_argument("model", help="HF model id (org/name), or a local Gemma 4 E2B folder")
+    ap.add_argument("model", help="HF model id (org/name), or a local Gemma 4 E2B or pinned PixAI folder")
     ap.add_argument("--revision",
                     help="commit sha, branch or tag to convert (default: main, resolved "
                          "to its commit sha; the lock records the sha)")
@@ -2402,8 +2403,9 @@ def convert_model(sources):
     ap.add_argument("--no-gate", action="store_true",
                     help="build and lock only, no exit gate and no check "
                          "(scripts/verify_lock.py rebuilds this way)")
-    ap.add_argument("--task", choices=("text", "asr", "vlm", "tts"),
-                    help="vlm = a Qwen3.5 or Granite Docling v2 fast_vlm image bundle; text = use the text route;"
+    ap.add_argument("--task", choices=("text", "asr", "vlm", "tts", "image-tagger"),
+                    help="image-tagger = the PixAI ViTDetCls float32 and dynamic-int8 tagger; "
+                         "vlm = a Qwen3.5 or Granite Docling v2 fast_vlm image bundle; text = use the text route; "
                          "asr = a standalone speech "
                          "recognition model -> a Speech2TextMetadata bundle (scripts/asr_route.py, "
                          "docs/asr-route.md); tts = a Qwen3-TTS checkpoint or a LoRA release on one -> "
@@ -2416,6 +2418,8 @@ def convert_model(sources):
                          "(default: the first by name), or the gate's speaker of a CustomVoice "
                          "checkpoint")
     args = ap.parse_args()
+    args.build_only = args.no_gate
+    args.check_script = args.gate_script
     if args.task == "vlm" and (args.curated or args.gate_script):
         ap.error("--task vlm uses its own image recipe and checks")
     if args.reference:  # checked before anything downloads
@@ -2447,7 +2451,9 @@ def convert_model(sources):
     args.recipe = args.recipe or ("int4" if gemma4 else "int8")
     args.int4 = args.recipe == "int4"
 
-    name = Path(args.model).resolve().name if gemma4 and Path(args.model).is_dir() else args.model.split("/")[-1]
+    folder = Path(args.model)
+    local_folder = folder.is_dir() and (gemma4 or pixai_route.pinned_local_source(folder))
+    name = folder.resolve().name if local_folder else args.model.split("/")[-1]
     out_dir = Path(args.out) if args.out else OUT_ROOT / name
     if args.smoke and args.max_minutes is None:
         args.max_minutes = 45
@@ -2473,6 +2479,13 @@ def convert_model(sources):
         refuse(report, "gpu_composites_unsupported",
                "the GPU recipe requires the stock text decoder export",
                "run the selected route with its own recipe")
+    if (args.task in (None, "image-tagger") and args.model != pixai_route.MODEL
+            and folder.is_dir() and pixai_route.pinned_local_source(folder)):
+        report["revision"] = args.revision or pixai_route.REVISION
+        cfg = json.loads((folder / "config.json").read_text())
+        files = {p.name for p in folder.iterdir() if p.is_file()}
+        sys.exit(pixai_route.run(sys.modules[__name__], args, report, None, out_dir, cfg, files,
+                                 local_source=folder))
     if gemma4:
         return run_gemma4(args, report, out_dir, name)
 
@@ -2528,12 +2541,21 @@ def convert_model(sources):
     files = {s.rfilename for s in (info.siblings or [])}
     cfg_peek = {}
     cfg_text = None
-    if args.task in (None, "vlm"):
+    if args.task in (None, "vlm", "image-tagger"):
         cfg_text = hub_text(args.model, "config.json", sha)
         try:
             cfg_peek = json.loads(cfg_text or "{}")
         except json.JSONDecodeError as e:
             fail(f"invalid config.json: {e}", stage="fetch", code=2)
+        if args.task in (None, "image-tagger") and pixai_route.supports(cfg_peek):
+            if args.model == pixai_route.MODEL:
+                sys.exit(pixai_route.run(sys.modules[__name__], args, report, api, out_dir, cfg_peek, files))
+            print(f"PixAI configuration detected in {args.model}. Only {pixai_route.MODEL} uses "
+                  "the pinned image tagger. Continuing with standard model dispatch.")
+            args.task = None
+        elif args.task == "image-tagger":
+            refuse(report, "tagger_config", "the source does not declare the PixAI pipeline",
+                   f"use {pixai_route.MODEL} --revision {pixai_route.REVISION}")
         if vlm_route.supports(cfg_peek):
             args.task = image_task(args, report, api, files, cfg_peek["model_type"])
     if args.task == "vlm":

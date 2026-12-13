@@ -210,6 +210,14 @@ After packing, the CPU engine renders the eight conversations that end with a ge
 
 The CPU check scores each of eight text answers with its question's expected-answer rule: a regex, or for 0.9 against 0.11, that the answer says 0.9 is larger. The passing score is the lower of `--min-correct` (default 6) and the source model's float32 score. For images, the check compares three prompts on each of three COCO val2017 photos with greedy float32 answers generated using sequential positions. All nine CLI answers must succeed and contain text; on the black image an empty answer counts. Both sides are compared with surrounding whitespace removed. At most one may differ at the first token. The median matching prefix must reach three tokens and exceed both the median against the other two photos' answers for the same prompt and the median for the same prompts on a black image. An exact match earns the full 48-token window. The report records each comparison. The conversion lock records the verified source files, toolchain, patched decoder exporter, calibration fixtures, prompt template and bundle sections.
 
+## PixAI image tagger
+
+```sh
+uv run python scripts/convert.py pixai-labs/pixai-tagger-v1.0 --revision 9fe10addf9326e292da8a85a98ea74cd91b41771
+```
+
+The command runs the pinned PixAI pipeline on four drawings, exports float32 and dynamic-int8 LiteRT graphs, then checks each on CPU. Both accept a single 1008×1008 RGB image as NHWC float32 in [0, 1] after aspect-preserving resize and black padding. They return 30,877 logits in the order of `config.json`'s `tags`. Outputs and per-image comparisons are under `out/pixai-tagger-v1.0/`. [Input, output and check criteria](docs/pixai-tagger.md)
+
 ## Speech recognition models
 
 The same command converts transformers' `ParakeetForTDT` checkpoints: nvidia/parakeet-tdt-0.6b-v3 and finetunes saved with transformers. MediaPipe's `AudioTranscriber` runs the file ([example](docs/convert.md#speech-recognition-models)).
