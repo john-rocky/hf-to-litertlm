@@ -7,7 +7,9 @@ import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 
+import numpy as np
 import torch
+from ai_edge_litert.interpreter import Interpreter
 from ai_edge_litert import schema_py_generated as fb
 from litert_lm_builder.runtime.proto import executor_metadata_pb2 as em
 from tokenizers import Tokenizer, models
@@ -17,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 from check_gpu_graph import inspect_graph
 from convert import check_gpu_family, stock_gpu_options, stock_lfm2_conv
-from gpu_recipe import export_checked, header, is_decoder_section, litertlm_core
+from gpu_recipe import export_checked, header, is_decoder_section, litertlm_core, model_sections
 from tools.gpu_graph.check_gpu_graph import inspect_graph as inspect_mobile_graph
 
 
@@ -108,6 +110,24 @@ class Lfm2Gpu(unittest.TestCase):
             path = Path(tmp) / "model.litertlm"
             self.assertEqual(device_reads(path), {"prefill_8": [], "decode": []})
             with path.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as data:
+                decoder = next(sec for _, sec, _ in model_sections(data) if is_decoder_section(sec))
+                runner = Interpreter(model_content=data[decoder.BeginOffset():decoder.EndOffset()],
+                                     num_threads=1).get_signature_runner("decode")
+                inputs = {k: np.zeros(v["shape"], v["dtype"]) for k, v in runner.get_input_details().items()}
+                for key, array in inputs.items():
+                    if key.startswith("kv_cache_c_"):
+                        array.fill(np.nan)
+                for pos, token in enumerate([1, 0]):
+                    inputs["tokens"].fill(token)
+                    inputs["input_pos"].fill(pos)
+                    inputs["mask"][..., :pos + 1] = True
+                    inputs["param_tensor"].flat[:3] = (pos, pos + 1, pos + 1)
+                    outputs = runner(**inputs)
+                    logits = outputs.pop("logits").flatten()
+                    self.assertTrue(np.isfinite(logits[:len(vocab)]).all())
+                    self.assertTrue(np.isneginf(logits[len(vocab):]).all())
+                    self.assertTrue(np.isfinite(outputs["kv_cache_c_0"]).all())
+                    inputs.update(outputs)
                 sections = header.LiteRTLMMetaData.GetRootAs(data, litertlm_core.HEADER_BEGIN_BYTE_OFFSET).SectionMetadata()
                 for i in range(sections.ObjectsLength()):
                     sec = sections.Objects(i)

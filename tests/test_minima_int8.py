@@ -33,11 +33,11 @@ class Projections(torch.nn.Module):
     def __init__(self):
         super().__init__()
         self.scalar = torch.nn.Linear(8, 1, bias=False)
-        self.table = torch.nn.Embedding(12, 8)
+        self.table = torch.nn.Embedding(4096, 8)
 
-    def forward(self, x, ids):
+    def forward(self, x, tokens):
         return {"scalar": self.scalar(x), "logits": torch.nn.functional.linear(x, self.table.weight),
-                "lookup": self.table(ids)}
+                "lookup": self.table(tokens)}
 
 
 class MinimaInt8(unittest.TestCase):
@@ -46,8 +46,10 @@ class MinimaInt8(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             directory = Path(d)
             src = directory / "klm_fp32.tflite"
-            exporter = litert_torch.signature("prefill_2", model, (torch.ones(2, 8), torch.arange(2, dtype=torch.int32)))
-            exporter.add_signature("decode", model, (torch.ones(1, 8), torch.zeros(1, dtype=torch.int32)))
+            prefill = {"x": torch.ones(1, 16, 8), "tokens": torch.arange(16, dtype=torch.int32).view(1, 16)}
+            decode = {"x": torch.ones(1, 1, 8), "tokens": torch.zeros(1, 1, dtype=torch.int32)}
+            exporter = litert_torch.signature("prefill_16", model, sample_kwargs=prefill)
+            exporter.add_signature("decode", model, sample_kwargs=decode)
             exporter.convert().export(str(src))
 
             # Run KLM's default int8 dispatch with the tiny exported graph.
@@ -112,7 +114,7 @@ class MinimaInt8(unittest.TestCase):
                                 self.assertEqual((q.QuantizedDimension(), q.ScaleLength(), q.ZeroPointLength()),
                                                  (0, rows, rows))
                                 self.assertFalse(q.ZeroPointAsNumpy().any())
-                        self.assertCountEqual(seen, [1, 12, 12])
+                        self.assertCountEqual(seen, [1, 4096, 4096])
 
     def test_standalone_klm_refuses_substituted_weights(self):
         from contextlib import redirect_stderr
