@@ -3,6 +3,32 @@ from contextlib import contextmanager, nullcontext
 from unittest.mock import patch
 
 
+STAT_SCALE = 2.0 ** -6
+
+
+def gpt2_layer_norm(torch_module):
+    """Build a LayerNorm whose variance is measured on activations scaled by 2**-6.
+
+    GPT-2 keeps a few residual channels in the thousands on its first token, so
+    the squared deviation of the stock lowering exceeds 65504 in half precision.
+    The scale is a power of two, hence exact, and the variance is restored before
+    epsilon is added.
+    """
+    class ScaledStatsLayerNorm(torch_module.nn.Module):
+        def __init__(self, source):
+            super().__init__()
+            self.weight, self.bias, self.eps = source.weight, source.bias, source.eps
+
+        def forward(self, x):
+            small = x * STAT_SCALE
+            mean = small.mean(-1, keepdim=True)
+            var = (small - mean).square().mean(-1, keepdim=True)
+            inv = torch_module.rsqrt(var * STAT_SCALE ** -2 + self.eps)
+            return (x - mean * STAT_SCALE ** -1) * inv * self.weight + self.bias
+
+    return ScaledStatsLayerNorm
+
+
 @contextmanager
 def gpt2_export(*, gpu):
     import torch
@@ -26,6 +52,10 @@ def gpt2_export(*, gpu):
                 linear.bias = layer.bias
                 model.set_submodule(name, linear)
         if gpu:
+            norm = gpt2_layer_norm(torch)
+            for name, layer in list(model.named_modules()):
+                if isinstance(layer, torch.nn.LayerNorm):
+                    model.set_submodule(name, norm(layer))
             head = model.get_output_embeddings()
             padding = -head.out_features % 4
             if padding:
