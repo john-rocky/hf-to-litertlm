@@ -30,7 +30,7 @@ PAYLOAD = [
     "scripts/tts_route.py",  # convert.py imports it
     "scripts/source_reference.py",  # convert.py runs it (the source model's run, --source-check) and imports it
     "scripts/gpu_scalars.py", "scripts/gpt2_export.py", "scripts/lfm2_gpu.py", "scripts/neox_gpu.py",
-    "scripts/qwen2_gpu.py", "scripts/gpu_recipe.py", "scripts/suppress_logits.py", "tools/gpu_graph/gpu_graph_retrofit.py",
+    "scripts/runtime_tokenizer.py", "scripts/qwen2_gpu.py", "scripts/gpu_recipe.py", "scripts/suppress_logits.py", "tools/gpu_graph/gpu_graph_retrofit.py",
     "scripts/granite_gpu.py", "scripts/granite_topk.py", "recipes/fp16_gpu.json", "recipes/granite_moe_gpu.json",
     "recipes/lfm25_int8_linears_only.json", "recipes/ernie_gpu_int8.json",
     "scripts/section_identity.py", "tools/chat_template_prefix/desk_render.py",

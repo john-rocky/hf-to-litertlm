@@ -521,7 +521,7 @@ def export_checked(export, source, out_dir, kwargs, report, refuse, *, config):
             from neox_gpu import neox_gpu_export, vectorize_constants
             prepare_graph = vectorize_constants
         with (neox_gpu_export() if neox else nullcontext(),
-              qwen2_gpu_export() if model_type == "qwen2" else nullcontext(),
+              qwen2_gpu_export(report) if model_type == "qwen2" else nullcontext(),
               gpu_composite_indices() if granite or direct_int8 else nullcontext(),
               granite_gpu_export() if granite else nullcontext(),
               ernie_gpu_row_scales() if model_type == "ernie4_5" else nullcontext(),

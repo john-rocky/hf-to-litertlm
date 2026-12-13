@@ -31,6 +31,38 @@ class Qwen2Gpu(unittest.TestCase):
         torch.testing.assert_close(scaled_rms_norm(norm.half(), x.half()).float(), norm.float()(x),
                                    atol=0.002, rtol=0.002)
 
+    def test_source_splits_with_serialized_batch_options(self):
+        from types import SimpleNamespace
+        from litert_torch.generative.export_hf.core import export_lib
+        from tokenizers import pre_tokenizers
+        from transformers import AutoTokenizer, Qwen2Tokenizer
+        from qwen2_gpu import qwen2_gpu_export
+
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "source"
+            work = Path(tmp) / "work"
+            work.mkdir()
+            tok = Qwen2Tokenizer(vocab={"<|endoftext|>": 0, "1": 1, "2": 2, "12": 3}, merges=[("1", "2")])
+            tok.save_pretrained(source)
+            (source / "config.json").write_text('{"model_type":"qwen2"}')
+            path = source / "tokenizer.json"
+            trained = Tokenizer.from_file(str(path))
+            trained.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False)
+            trained.enable_padding(length=2, pad_id=0, pad_token="<|endoftext|>")
+            trained.enable_truncation(max_length=2)
+            trained.save(str(path))
+            original = path.read_bytes()
+            report = {"decisions": {}}
+            with qwen2_gpu_export(report):
+                result = export_lib.export_tokenizer(
+                    SimpleNamespace(tokenizer=AutoTokenizer.from_pretrained(source)),
+                    SimpleNamespace(work_dir=str(work)), export_lib.ExportedModelArtifacts())
+            packed = Tokenizer.from_file(str(result.tokenizer_model_path))
+            self.assertEqual(packed.encode("12").ids, [3])
+            self.assertEqual(packed.encode("121212").ids, [3, 3, 3])
+            self.assertEqual(report["decisions"]["tokenizer_batch_options_cleared"], ["padding", "truncation"])
+            self.assertEqual(path.read_bytes(), original)
+
     def test_gpu_export(self):
         from litert_torch.generative.export_hf.export import export
 
