@@ -351,7 +351,7 @@ def check_graph_limits(path, *, model_type=None, require_decode=False):
                     if separate_embedder and op in separate_embedder_forbidden:
                         name = separate_embedder_forbidden[op]
                         raise ValueError(f"{where}: op {j} {name} violates the {model_type} GPU decoder recipe")
-                    if model_type in {"phi", "ernie4_5", "qwen2"} and op in (
+                    if model_type in {"phi", "ernie4_5", "qwen2", "lfm2"} and op in (
                             tfl.BuiltinOperator.FULLY_CONNECTED, tfl.BuiltinOperator.EMBEDDING_LOOKUP):
                         weight = graph.Tensors(node.Inputs(1))
                         q = weight.Quantization()
@@ -391,7 +391,7 @@ def check_graph_limits(path, *, model_type=None, require_decode=False):
         raise ValueError("missing decoder section with a decode logits output")
 
 
-def inspect_bundle(path, cache_length, prefill_lengths, *, direct_fp32=False, granite=False, direct_int8=False):
+def inspect_bundle(path, cache_length, prefill_lengths, *, direct_fp32=False, granite=False, direct_int8=False, lfm2=False):
     """Read only FlatBuffer metadata. Check every decode in its own model section."""
     decodes = {}
     with path.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as data:
@@ -402,9 +402,13 @@ def inspect_bundle(path, cache_length, prefill_lengths, *, direct_fp32=False, gr
             check_one_hot_outputs(model, i)
             signatures = [model.SignatureDefs(j) for j in range(model.SignatureDefsLength())]
             keys = {sig.SignatureKey().decode() for sig in signatures}
+            if not {f"prefill_{n}" for n in prefill_lengths} <= keys:
+                raise ValueError(f"section {i}: missing prefill signatures in {sorted(keys)}")
+            if not any(name.startswith("decode") for name in keys):
+                raise ValueError(f"section {i}: missing decode signature")
             for sig in signatures:
                 name = sig.SignatureKey().decode()
-                if not name.startswith("decode"):
+                if not name.startswith("decode") and not (lfm2 and name.startswith("prefill_")):
                     continue
                 form = decode_form(model, sig, direct_fp32=direct_fp32, granite=granite, direct_int8=direct_int8)
                 if granite:
@@ -415,12 +419,13 @@ def inspect_bundle(path, cache_length, prefill_lengths, *, direct_fp32=False, gr
                     weight_count = form["direct_int8_fc"]
                 else:
                     weight_count = form["direct_fp32_fc" if direct_fp32 else "fp16_dequantized_fc"]
-                if not {f"prefill_{n}" for n in prefill_lengths} <= keys:
-                    raise ValueError(f"{name}: missing prefill signatures in {sorted(keys)}")
                 # One SDPA or the two matmuls (scores and values) per attention layer.
                 attention_layers = form["sdpa"] + form["runtime_bmm"] // 2
+                # A final attention layer may end at its KV update in a state-only prefill.
+                missing = form["k_caches"] - attention_layers
                 if not (form["k_caches"] > 0 and form["cache_update"] == form["k_caches"]
-                        and form["runtime_bmm"] % 2 == 0 and attention_layers == form["k_caches"]
+                        and form["runtime_bmm"] % 2 == 0
+                        and (missing == 0 or (lfm2 and name.startswith("prefill_") and missing == 1))
                         and form["cache_lengths"] == [cache_length]
                         and form["fc"] > 0 and weight_count == form["fc"]):
                     raise ValueError(f"{name}: incomplete GPU form {form}")
@@ -466,7 +471,7 @@ def export_checked(export, source, out_dir, kwargs, report, refuse, *, config):
         granite = model_type == "granitemoe"
         if granite:
             from granite_gpu import granite_gpu_export
-        direct_int8 = model_type in {"phi", "ernie4_5", "qwen2"}
+        direct_int8 = model_type in {"phi", "ernie4_5", "qwen2", "lfm2"}
         if model_type == "qwen2":
             from qwen2_gpu import qwen2_gpu_export
         with (qwen2_gpu_export() if model_type == "qwen2" else nullcontext(),
@@ -475,13 +480,13 @@ def export_checked(export, source, out_dir, kwargs, report, refuse, *, config):
               ernie_gpu_row_scales() if model_type == "ernie4_5" else nullcontext(),
               gpu_rotary_embedding(config), phi_gpu_layer_norms(config),
               gpu_llm_metadata(source_vocab_size=config.get("vocab_size"),
-                               tokenizer_head_size=config.get("vocab_size") if granite or direct_int8 else None)):
+                               tokenizer_head_size=config.get("vocab_size") if granite or (direct_int8 and model_type != "lfm2") else None)):
             export(model=str(source), output_dir=tmp, **kwargs)
         bundle = Path(tmp) / "model.litertlm"
         try:
             check_graph_limits(bundle, model_type=model_type)
             form = inspect_bundle(bundle, kwargs["cache_length"], kwargs["prefill_lengths"],
-                                  granite=granite, direct_int8=direct_int8)
+                                  granite=granite, direct_int8=direct_int8, lfm2=model_type == "lfm2")
         except ValueError as exc:
             refuse(report, "gpu_form_incomplete", str(exc),
                    "use the int8 recipe for this source or extend its GPU export")

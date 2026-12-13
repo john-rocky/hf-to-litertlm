@@ -429,11 +429,11 @@ HYBRID_EXEC_RETROFIT = {"lfm2"}
 
 
 def stock_gpu_options(model_type):
-    if model_type in {"phi", "qwen2"}:
+    if model_type in {"phi", "qwen2", "lfm2"}:
         # This recipe targets only FULLY_CONNECTED and EMBEDDING_LOOKUP weights.
         options = dict(apply_gpu_composites=True,
                        quantization_recipe=str(REPO_ROOT / "recipes" / "lfm25_int8_linears_only.json"))
-        if model_type == "qwen2":
+        if model_type in {"qwen2", "lfm2"}:
             options["use_bool_mask"] = True
         return options
     if model_type == "granitemoe":
@@ -449,7 +449,7 @@ def stock_gpu_options(model_type):
 def check_gpu_family(report, cfg):
     family = cfg.get("model_type")
     report["decisions"]["model_type"] = family
-    if family not in {"qwen2", "qwen3", "gemma3_text", "llama", "ernie4_5", "phi", "granitemoe"}:
+    if family not in {"lfm2", "qwen2", "qwen3", "gemma3_text", "llama", "ernie4_5", "phi", "granitemoe"}:
         refuse(report, "gpu_composites_unsupported",
                f"no stock GPU composite recipe for model_type {family!r}",
                "use the int8 recipe for this source")
@@ -1675,7 +1675,7 @@ def deepseek_v2_real_rope(stack):
 
 
 @contextmanager
-def stock_lfm2_conv(config, *, int4=False, tracker=None):
+def stock_lfm2_conv(config, *, int4=False, gpu=False, tracker=None):
     """Adapt ShortConv and select the LFM2 text exporter for every stock quantization recipe.
 
     The int4 keyword is retained for callers of the original context manager.
@@ -1702,13 +1702,17 @@ def stock_lfm2_conv(config, *, int4=False, tracker=None):
             valid_mask = torch.cat((first, cache_position[1:] > cache_position[:-1]))
         return forward(self, hidden_states, past_key_values, cache_position, attention_mask, valid_mask)
 
-    with patch.object(Lfm2ShortConv, "forward", conv):
-        yield partial(export_lfm2, tracker=tracker)
+    with ExitStack() as stack:
+        stack.enter_context(patch.object(Lfm2ShortConv, "forward", conv))
+        if gpu:
+            from litert_torch.generative.export_hf.experimental.composites import sdpa
+            stack.enter_context(patch.object(sdpa, "MASK_FILL_VALUE", -65504.0))
+        yield partial(export_lfm2, tracker=tracker, gpu=gpu)
 
 
-def export_lfm2(*, model, output_dir, tracker, **options):
+def export_lfm2(*, model, output_dir, tracker, gpu, **options):
     """Run the stock text tasks with scalar promotion on the decoder artifact."""
-    from dataclasses import replace
+    from dataclasses import fields, replace
     from tempfile import TemporaryDirectory
     from ai_edge_quantizer import quantizer, recipe as recipes
     from litert_torch.generative.export_hf import export_utils
@@ -1728,14 +1732,24 @@ def export_lfm2(*, model, output_dir, tracker, **options):
         recipe = config.quantization_recipe
         qt = quantizer.Quantizer(str(path), recipe if recipe.endswith(".json") else getattr(recipes, recipe)())
         decoder = qt._float_model
-        for index in sorted({sig.subgraphIndex for sig in decoder.signatureDefs}):
+        graphs = {sig.subgraphIndex for sig in decoder.signatureDefs}
+        if gpu:
+            graphs.update({
+                op.builtinOptions2.decompositionSubgraphIndex
+                for index in graphs for op in decoder.subgraphs[index].operators
+                if hasattr(op.builtinOptions2, "decompositionSubgraphIndex")
+            })
+        for index in sorted(graphs):
             promote_gpu_scalars(decoder, decoder.subgraphs[index])
         output = path.with_name(path.stem + "_quantized.tflite")
         qt.quantize().export_model(str(output), overwrite=True)
         return replace(artifacts, prefill_decode_model_path=str(output))
 
     with TemporaryDirectory(dir=output_dir) as work_dir:
-        config = ExportableModuleConfig(model=model, output_dir=output_dir, work_dir=work_dir, **options)
+        config_fields = {f.name for f in fields(ExportableModuleConfig)}
+        extra = {k: v for k, v in options.items() if k not in config_fields}
+        config = ExportableModuleConfig(model=model, output_dir=output_dir, work_dir=work_dir,
+                                        extra_kwargs=extra, **{k: v for k, v in options.items() if k in config_fields})
         export_utils.validate_pipeline_config(config)
         tasks = [export_decoder]
         if config.externalize_embedder:
@@ -2325,7 +2339,7 @@ def convert_model(sources):
                          "float16 experts and dynamic int8 dense layers for Aurora, "
                          "dynamic int8 with float32 arithmetic and rank-four Wall Attention for Coatl, "
                          "dynamic int8 fused Granite MoE experts with a separate embedder, "
-                         "direct rowwise int8 projection and lookup weights for Qwen2, Phi and ERNIE "
+                         "direct rowwise int8 projection and lookup weights for LFM2, Qwen2, Phi and ERNIE "
                          "(with a separate embedder for ERNIE), "
                          "or FLOAT16 weights with GPU cache and attention composites for other stock decoders")
     ap.add_argument("--int4", action="store_true", help="alias of --recipe int4")
@@ -2607,7 +2621,7 @@ def convert_model(sources):
         "not_on_recipe_path" if remote else export_kwargs.get("externalize_embedder", False))
     if gpu and report["decisions"]["model_type"] == "granitemoe":
         report["decisions"]["quantization"] = "granite_moe_gpu"
-    if gpu and report["decisions"]["model_type"] in {"phi", "ernie4_5", "qwen2"}:
+    if gpu and report["decisions"]["model_type"] in {"phi", "ernie4_5", "qwen2", "lfm2"}:
         report["decisions"]["quantization"] = "int8_fc_embedding_gpu"
     if export_kwargs["quantization_recipe"] == "none":
         report["decisions"]["quantization"] = "float32"
@@ -2808,10 +2822,10 @@ def convert_model(sources):
         from litert_torch.generative.export_hf.export import export
         t0 = time.time()
         try:
-            with stock_mla_cache(src_cfg), stock_lfm2_conv(src_cfg, tracker=tracker) as lfm_export:
+            with stock_mla_cache(src_cfg), stock_lfm2_conv(src_cfg, gpu=gpu, tracker=tracker) as lfm_export:
                 if gpu:
                     from gpu_recipe import export_checked
-                    export_checked(export, export_src, out_dir, export_kwargs, report, refuse, config=src_cfg)
+                    export_checked(lfm_export or export, export_src, out_dir, export_kwargs, report, refuse, config=src_cfg)
                 else:
                     (lfm_export or export)(model=str(export_src), output_dir=str(out_dir), **export_kwargs)
         except Exception as e:  # noqa: BLE001 — every failure becomes one FAIL line
