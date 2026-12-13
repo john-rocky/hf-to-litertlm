@@ -1694,17 +1694,27 @@ def stock_lfm2_conv(config, *, int4=False, gpu=False, tracker=None):
     def conv(self, hidden_states, past_key_values=None, cache_position=None, attention_mask=None, valid_mask=None):
         if cache_position is not None:
             layer = past_key_values.layers[self.layer_idx]
-            # LiteRT-LM 0.18 can retain the previous Session's state at step zero.
-            layer.conv_states = torch.where(cache_position[0] == 0, 0.0, layer.conv_states)
             # The runtime zero-fills unused positions. A slice assignment in
             # the stock fallback lowers to a rank-one PAD on the comparisons.
             first = torch.ones_like(cache_position[:1], dtype=torch.bool)
             valid_mask = torch.cat((first, cache_position[1:] > cache_position[:-1]))
+            if gpu:
+                from lfm2_gpu import short_conv
+                return short_conv(self, hidden_states, layer, cache_position, valid_mask)
+            # LiteRT-LM 0.18 can retain the previous Session's state at step zero.
+            layer.conv_states = torch.where(cache_position[0] == 0, 0.0, layer.conv_states)
         return forward(self, hidden_states, past_key_values, cache_position, attention_mask, valid_mask)
 
     with ExitStack() as stack:
         stack.enter_context(patch.object(Lfm2ShortConv, "forward", conv))
         if gpu:
+            from lfm2_gpu import prefill_with_activation
+            from litert_torch.generative.export_hf.core import exportable_module
+            from litert_torch.generative.export_hf.core.external_emb import exportable_module as external
+
+            for prefill in (exportable_module.LiteRTExportableModuleForDecoderOnlyLMPrefill,
+                            external.LiteRTExportableModuleForDecoderOnlyLMPrefillExternalEmbedder):
+                stack.enter_context(patch.object(prefill, "forward", prefill_with_activation(prefill.forward)))
             from litert_torch.generative.export_hf.experimental.composites import sdpa
             stack.enter_context(patch.object(sdpa, "MASK_FILL_VALUE", -65504.0))
         yield partial(export_lfm2, tracker=tracker, gpu=gpu)
@@ -1734,6 +1744,9 @@ def export_lfm2(*, model, output_dir, tracker, gpu, **options):
         decoder = qt._float_model
         graphs = {sig.subgraphIndex for sig in decoder.signatureDefs}
         if gpu:
+            from lfm2_gpu import fold_short_conv_filters, remove_prefill_activation
+            remove_prefill_activation(decoder)
+            fold_short_conv_filters(decoder)
             graphs.update({
                 op.builtinOptions2.decompositionSubgraphIndex
                 for index in graphs for op in decoder.subgraphs[index].operators

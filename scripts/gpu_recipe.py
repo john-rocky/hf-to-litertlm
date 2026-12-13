@@ -138,6 +138,40 @@ def gpu_rotary_embedding(config):
         yield
 
 
+def check_lfm2_state_bindings(model, sig):
+    """v0.19.0 skips all global KV and linear state inputs on this GPU path."""
+    inputs = {sig.Inputs(i).Name(): sig.Inputs(i).TensorIndex() for i in range(sig.InputsLength())}
+    outputs = {sig.Outputs(i).Name(): sig.Outputs(i).TensorIndex() for i in range(sig.OutputsLength())}
+    if b"param_tensor" not in inputs:
+        raise ValueError(f"{sig.SignatureKey()!r}: missing GPU runtime parameter")
+    # The native parsers omit these operands and read/write the paired outputs.
+    slots = {b"k": (b"odml.cache_update", 3, 0), b"v": (b"odml.cache_update", 4, 1),
+             b"c": (b"odml.short_conv_step", 1, 1)}
+    pending = {index: name for name, index in inputs.items() if name.startswith(b"kv_cache_")}
+    covered = set()
+    graph = model.Subgraphs(sig.SubgraphIndex())
+    for i in range(graph.OperatorsLength()):
+        op = graph.Operators(i)
+        for slot, tensor in enumerate(op.InputsAsNumpy()):
+            name = pending.get(tensor)
+            if name is None:
+                continue
+            kind = name.split(b"_")[2]
+            expected, operand, result = slots[kind]
+            if (model.OperatorCodes(op.OpcodeIndex()).BuiltinCode() == tfl.BuiltinOperator.STABLEHLO_COMPOSITE
+                    and slot == operand and op.OutputsLength() == 2 and op.Outputs(result) == outputs.get(name)):
+                table = op.BuiltinOptions2()
+                options = tfl.StableHLOCompositeOptions()
+                options.Init(table.Bytes, table.Pos)
+                if options.Name() == expected:
+                    covered.add(name)
+                    continue
+            raise ValueError(f"{sig.SignatureKey()!r}: skipped state {name!r} has incompatible consumer at op {i}")
+    if covered != set(pending.values()):
+        raise ValueError(f"{sig.SignatureKey()!r}: missing in-place update for {set(pending.values()) - covered}")
+    return sum(name.startswith(b"kv_cache_c_") for name in covered)
+
+
 def decode_form(model, signature, *, direct_fp32=False, granite=False, direct_int8=False):
     graph = model.Subgraphs(signature.SubgraphIndex())
     k_lengths = []
@@ -240,6 +274,7 @@ def model_sections(data):
 # full delegation: a native composite executes as one node in that plan.
 _GPU_COMPOSITES = {
     b"odml.cache_update", b"odml.runtime_bmm", b"odml.sdpa_transposed", b"odml.rope", b"moe",
+    b"odml.short_conv_step",
     b"odml.rms_norm", b"odml.group_norm", b"odml.scaled_dot_product_attention",
     b"custom_call.rotary_positional_embedding",
 }
@@ -411,6 +446,8 @@ def inspect_bundle(path, cache_length, prefill_lengths, *, direct_fp32=False, gr
                 if not name.startswith("decode") and not (lfm2 and name.startswith("prefill_")):
                     continue
                 form = decode_form(model, sig, direct_fp32=direct_fp32, granite=granite, direct_int8=direct_int8)
+                if lfm2:
+                    form["short_conv_step"] = check_lfm2_state_bindings(model, sig)
                 if granite:
                     weight_count = form["direct_fp32_router_fc"] + form["direct_int8_fc"]
                     if form["direct_fp32_router_fc"] != form["k_caches"]:
