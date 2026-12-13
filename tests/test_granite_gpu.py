@@ -121,7 +121,11 @@ class GraniteGPU(unittest.TestCase):
             self.assertEqual(signatures, {True: {b"prefill_4", b"decode"},
                                           False: {b"prefill_embedder_4", b"decode_embedder"}})
 
-    def test_exported_router_selects_source_experts_on_ties(self):
+    def pack_tied_router(self, **options):
+        """Pack a tiny router + fused experts through the Granite pack hook.
+
+        Returns (route output, source output, native TOPK_V2 ids, operator count).
+        """
         import litert_torch
         import numpy as np
         from ai_edge_litert.interpreter import Interpreter
@@ -152,19 +156,37 @@ class GraniteGPU(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, torch.no_grad():
             src, dst = Path(tmp) / "router.tflite", Path(tmp) / "routed.tflite"
             litert_torch.signature("decode", route, sample_kwargs={"x": rows}).convert().export(str(src))
-            with granite_gpu_export():
+            native = Interpreter(model_path=str(src), num_threads=1).get_signature_runner("decode")(x=rows.numpy())
+            with granite_gpu_export(**options):
                 builder = lb.LitertLmFileBuilder()
                 builder.add_tflite_model(str(src), lb.TfLiteModelType.PREFILL_DECODE)
                 with dst.open("wb") as output:
                     builder.build(output)
             data = dst.read_bytes()
             section, = (s for _, s, _ in model_sections(data) if is_decoder_section(s))
+            model = fb.Model.GetRootAsModel(data, section.BeginOffset())
+            sig, = (model.SignatureDefs(i) for i in range(model.SignatureDefsLength()))
+            operators = model.Subgraphs(sig.SubgraphIndex()).OperatorsLength()
             run = Interpreter(model_content=data[section.BeginOffset():section.EndOffset()],
                               num_threads=1).get_signature_runner("decode")
-            actual = run(x=rows.numpy())
-            expected = route(rows)
-            np.testing.assert_array_equal(actual["ids"], expected["ids"].numpy())
-            np.testing.assert_allclose(actual["y"], expected["y"].numpy(), rtol=2e-6)
+            return run(x=rows.numpy()), route(rows), native["ids"], operators
+
+    def test_exact_router_selects_source_experts_on_ties(self):
+        import numpy as np
+
+        actual, expected, _, _ = self.pack_tied_router(exact_topk=True)
+        np.testing.assert_array_equal(actual["ids"], expected["ids"].numpy())
+        np.testing.assert_allclose(actual["y"], expected["y"].numpy(), rtol=2e-6)
+
+    def test_default_router_keeps_native_topk_indices_and_stays_small(self):
+        import numpy as np
+
+        actual, expected, native_ids, operators = self.pack_tied_router()
+        _, _, _, exact_operators = self.pack_tied_router(exact_topk=True)
+        np.testing.assert_array_equal(actual["ids"], native_ids)
+        # Without ties the native indices are the source's.
+        np.testing.assert_array_equal(actual["ids"][3], expected["ids"].numpy()[3])
+        self.assertLess(operators * 10, exact_operators)
 
     def test_depth_limit_router_ties_match_source(self):
         from granite_topk import SourceTopK

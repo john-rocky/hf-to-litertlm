@@ -41,6 +41,9 @@ class GranitePayload(unittest.TestCase):
                 litert_torch.signature("decode", Router().eval(), sample_kwargs=sample).convert().export("decoder.tflite")
                 with granite_gpu_export():
                     LitertLmFileBuilder().add_tflite_model('decoder.tflite', TfLiteModelType.PREFILL_DECODE)
+                assert not Path('decoder.routed.tflite').exists()
+                with granite_gpu_export(exact_topk=True):
+                    LitertLmFileBuilder().add_tflite_model('decoder.tflite', TfLiteModelType.PREFILL_DECODE)
                 assert Path('decoder.routed.tflite').stat().st_size > 0
             """)
             subprocess.run([sys.executable, "-I", "-c", program], cwd=tmp, check=True)
