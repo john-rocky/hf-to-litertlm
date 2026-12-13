@@ -321,6 +321,19 @@ def check_graph_limits(path, *, model_type=None, require_decode=False):
     with path.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as data:
         for section, metadata, model in model_sections(data):
             decoder = is_decoder_section(metadata)
+            if decoder:
+                for n in range(model.SignatureDefsLength()):
+                    sig = model.SignatureDefs(n)
+                    graph = model.Subgraphs(sig.SubgraphIndex())
+                    for k in range(sig.OutputsLength()):
+                        output = sig.Outputs(k)
+                        if output.Name() == b"logits":
+                            tensor = graph.Tensors(output.TensorIndex())
+                            if (not tensor.ShapeLength() or tensor.ShapeAsNumpy()[-1] <= 0
+                                    or tensor.ShapeAsNumpy()[-1] % 4
+                                    or (tensor.ShapeSignatureLength() and
+                                        tensor.ShapeSignatureAsNumpy()[-1] != tensor.ShapeAsNumpy()[-1])):
+                                raise ValueError(f"{sig.SignatureKey()!r}: GPU logits need a static width divisible by 4")
             if decoder and require_decode:
                 has_decode |= has_decode_logits(model)
             separate_embedder = decoder and model_type in {"ernie4_5", "granitemoe"}
@@ -428,12 +441,11 @@ def gpu_llm_metadata(*, source_vocab_size=None, tokenizer_head_size=None):
         if tokenizer_head_size is not None:
             valid_ids = set(source_model_artifacts.tokenizer.get_vocab().values())
             ids.extend(i for i in range(tokenizer_head_size) if i not in valid_ids)
-        if ids or source_vocab_size is not None:
-            from suppress_logits import suppress_logits
+        from suppress_logits import suppress_logits
 
-            graph = Path(exported_model_artifacts.prefill_decode_model_path)
-            masked = graph.with_suffix(".suppressed.tflite")
-            suppress_logits(graph, masked, ids, source_vocab_size=source_vocab_size)
+        graph = Path(exported_model_artifacts.prefill_decode_model_path)
+        masked = graph.with_suffix(".suppressed.tflite")
+        if suppress_logits(graph, masked, ids, source_vocab_size=source_vocab_size) != graph:
             masked.replace(graph)
         metadata.ClearField("suppress_tokens")
         return metadata
@@ -454,7 +466,7 @@ def export_checked(export, source, out_dir, kwargs, report, refuse, *, config):
               granite_gpu_export() if granite else nullcontext(),
               ernie_gpu_row_scales() if model_type == "ernie4_5" else nullcontext(),
               gpu_rotary_embedding(config), phi_gpu_layer_norms(config),
-              gpu_llm_metadata(source_vocab_size=config["vocab_size"] if granite else None,
+              gpu_llm_metadata(source_vocab_size=config.get("vocab_size"),
                                tokenizer_head_size=config.get("vocab_size") if granite or direct_int8 else None)):
             export(model=str(source), output_dir=tmp, **kwargs)
         bundle = Path(tmp) / "model.litertlm"

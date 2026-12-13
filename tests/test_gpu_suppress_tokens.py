@@ -20,7 +20,7 @@ from gpu_recipe import is_decoder_section, model_sections
 from klm_work.convert_klm import bundle as pack_klm
 
 
-def write_logits_graph(path, dtype=fb.TensorType.FLOAT32, output_name=b"logits"):
+def write_logits_graph(path, dtype=fb.TensorType.FLOAT32, output_name=b"logits", width=12):
     model = fb.ModelT()
     model.version = 3
     model.buffers = [fb.BufferT()]
@@ -28,7 +28,7 @@ def write_logits_graph(path, dtype=fb.TensorType.FLOAT32, output_name=b"logits")
     for key, positions in [(b"decode", 1), (b"prefill_3", 3)]:
         graph = fb.SubGraphT()
         tensor = fb.TensorT()
-        tensor.type, tensor.name, tensor.shape = dtype, b"scores", [1, positions, 12]
+        tensor.type, tensor.name, tensor.shape = dtype, b"scores", [1, positions, width]
         graph.tensors, graph.inputs, graph.outputs = [tensor], [0], [0]
         signature = fb.SignatureDefT()
         signature.signatureKey, signature.subgraphIndex = key, len(model.subgraphs)
@@ -89,6 +89,7 @@ class GpuSuppressTokens(unittest.TestCase):
             write_logits_graph(src, fb.TensorType.INT32)
             with self.assertRaisesRegex(ValueError, "floating-point logits"):
                 suppress_logits(src, dst, [1])
+            write_logits_graph(src)
             self.assertEqual(suppress_logits(src, dst, []), src)
             self.assertFalse(dst.exists())
 
@@ -197,18 +198,25 @@ class GpuSuppressTokens(unittest.TestCase):
                         np.testing.assert_array_equal(masses[forbidden], 0)
                         self.assertGreater(masses.sum(), 0)
 
-    def test_refuse_unaligned_granite_output(self):
+    def test_pad_and_mask_unaligned_logits(self):
         from suppress_logits import suppress_logits
 
         with tempfile.TemporaryDirectory() as tmp:
             src, dst = Path(tmp) / "source", Path(tmp) / "masked"
-            write_logits_graph(src)
-            model = fb.ModelT.InitFromPackedBuf(src.read_bytes(), 0)
-            for graph in model.subgraphs:
-                graph.tensors[0].shape = [*graph.tensors[0].shape[:-1], 9]
-            src.write_bytes(flat.convert_object_to_bytearray(model))
-            with self.assertRaisesRegex(ValueError, "unexpected logits width 9"):
-                suppress_logits(src, dst, [], source_vocab_size=9)
+            write_logits_graph(src, width=9)
+            for ids in ([], [3]):
+                with self.subTest(ids=ids):
+                    path = suppress_logits(src, dst, ids)
+                    vm = Interpreter(model_path=str(path))
+                    for key, rows in (("decode", 1), ("prefill_3", 3)):
+                        scores = np.arange(9 * rows, dtype=np.float32).reshape(1, rows, 9)
+                        got = vm.get_signature_runner(key)(scores=scores)["logits"]
+                        self.assertEqual(got.shape, (1, rows, 12))
+                        np.testing.assert_array_equal(got.argmax(axis=-1), [[8] * rows])
+                        np.testing.assert_array_equal(got[..., 8], scores[..., 8])
+                        self.assertTrue((got[..., 9:] < got[..., :1]).all())
+                        if ids:
+                            self.assertTrue((got[..., 3] < got[..., 0]).all())
 
     def test_mask_uses_only_elementwise_decoder_signatures(self):
         from suppress_logits import suppress_logits
