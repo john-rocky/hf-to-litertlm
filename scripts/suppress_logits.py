@@ -23,16 +23,29 @@ def _add_mask(model, graph, index, ids):
     if min(ids) < 0 or max(ids) >= width or len(ids) == width:
         raise ValueError(f"suppress_tokens must leave a valid choice among {width} logits, IDs {min(ids)}..{max(ids)}")
 
-    values = np.zeros(width, dtype=dtype)
-    values[list(ids)] = -np.inf
-    bias = add_tensor(model, graph, b"suppress_tokens_bias", logits.type, [width], const=values)
-    result = copy(logits)
-    result.name, result.buffer = b"suppressed_logits", 0
-    output = len(graph.tensors)
-    graph.tensors.append(result)
-    op = make_op(model, fb.BuiltinOperator.ADD, [index, bias], [output], fb.BuiltinOptions.AddOptions,
-                 fb.AddOptionsT())
-    graph.operators = [*(graph.operators or []), op]
+    def intermediate(name, tensor_type):
+        tensor = copy(logits)
+        tensor.name, tensor.buffer, tensor.type = name, 0, tensor_type
+        graph.tensors.append(tensor)
+        return len(graph.tensors) - 1
+
+    # The sampler may narrow FLOAT32 outputs to half. Reserve the lowest
+    # finite half for bans and the next half (-65472) for allowed scores.
+    # The comparison also sends unordered (NaN) inputs to the allowed floor.
+    lower = add_tensor(model, graph, b"logit_floor", logits.type, [],
+                       const=np.array(-65472, dtype=dtype))
+    ceiling = np.full(width, 65504, dtype=dtype)
+    ceiling[list(ids)] = -65504
+    upper = add_tensor(model, graph, b"logit_ceilings", logits.type, [width], const=ceiling)
+    above = intermediate(b"above_logit_floor", fb.TensorType.BOOL)
+    bounded = intermediate(b"floored_logits", logits.type)
+    output = intermediate(b"suppressed_logits", logits.type)
+    graph.operators = [
+        *(graph.operators or []),
+        make_op(model, fb.BuiltinOperator.GREATER, [index, lower], [above]),
+        make_op(model, fb.BuiltinOperator.SELECT_V2, [above, index, lower], [bounded]),
+        make_op(model, fb.BuiltinOperator.MINIMUM, [bounded, upper], [output]),
+    ]
     graph.outputs = [output if t == index else t for t in graph.outputs]
     return output
 
