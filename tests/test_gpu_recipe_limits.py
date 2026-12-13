@@ -14,7 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from gpu_recipe import check_graph_limits, export_checked
 
 
-def model(op, shape, signature, composite=None, expose_body=False, operand_types=None, literal=None, rowwise=False):
+def model(op, shape, signature, composite=None, expose_body=False, operand_types=None, literal=None, rowwise=False, operand_shapes=None):
     graph = fb.SubGraphT()
     graph.name = "body"
     tensor = fb.TensorT()
@@ -30,6 +30,9 @@ def model(op, shape, signature, composite=None, expose_body=False, operand_types
     graph_model = fb.ModelT(version=3, buffers=[fb.BufferT()])
     if operand_types:
         graph.tensors = [fb.TensorT(shape=shape, type=t) for t in operand_types]
+        if operand_shapes:
+            for tensor, dims in zip(graph.tensors, operand_shapes, strict=True):
+                tensor.shape = dims
         graph.inputs = list(range(len(operand_types) - 1))
         graph.outputs = [len(operand_types) - 1]
         graph.operators = [fb.OperatorT(inputs=graph.inputs.copy(), outputs=graph.outputs)]
@@ -203,6 +206,35 @@ class GpuRecipeLimits(unittest.TestCase):
                 path = bundle(Path(tmp), op, [1], [], decoder_op=op, **options,
                               decoder_options=dict(operand_types=(fb.TensorType.INT32, fb.TensorType.FLOAT32)))
                 check_graph_limits(path, model_type="granitemoe")
+
+    def test_decoder_select_value_shapes_and_condition(self):
+        typ = fb.TensorType
+        with tempfile.TemporaryDirectory() as tmp:
+            for rows in (1, 128):
+                full = [rows, 32]
+                for side in (1, 2):
+                    for cond, dims, constant, valid in (
+                        (typ.BOOL, [rows, 1], False, False),
+                        (typ.BOOL, [1, 1], True, False),
+                        (typ.FLOAT16, full, False, True),
+                        (typ.FLOAT32, [], True, True),
+                        (typ.BOOL, [1], True, True),
+                        (typ.BOOL, [], False, False),
+                        (typ.INT32, full, False, False),
+                    ):
+                        with self.subTest(rows=rows, side=side, cond=cond, dims=dims, constant=constant):
+                            shapes = [full] * 4
+                            shapes[side] = dims
+                            path = bundle(Path(tmp), fb.BuiltinOperator.ADD, [1], [],
+                                          decoder_op=fb.BuiltinOperator.SELECT_V2,
+                                          decoder_options=dict(operand_shapes=shapes,
+                                                               operand_types=(cond, typ.FLOAT32, typ.FLOAT32, typ.FLOAT32),
+                                                               literal=(side, "inline") if constant else None))
+                            if valid:
+                                check_graph_limits(path, model_type="granitemoe")
+                            else:
+                                with self.assertRaisesRegex(ValueError, "op 0 SELECT_V2"):
+                                    check_graph_limits(path, model_type="granitemoe")
 
     def test_granite_equal_checks_both_input_buffers(self):
         op = fb.BuiltinOperator.EQUAL
