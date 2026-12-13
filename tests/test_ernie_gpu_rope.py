@@ -107,13 +107,11 @@ class ErnieGpuRoPE(unittest.TestCase):
                             continue
                         logits, = (sig.Outputs(j).TensorIndex() for j in range(sig.OutputsLength())
                                    if sig.Outputs(j).Name() == b"logits")
-                        ceiling = graph.Operators(graph.OperatorsLength() - 1)
-                        select = graph.Operators(graph.OperatorsLength() - 2)
-                        self.assertEqual(ops[-2:], [fb.BuiltinOperator.SELECT_V2, fb.BuiltinOperator.MINIMUM])
-                        self.assertEqual(ceiling.Outputs(0), logits)
-                        self.assertEqual(ceiling.Inputs(0), select.Outputs(0))
-                        caps = model.Buffers(graph.Tensors(ceiling.Inputs(1)).Buffer()).DataAsNumpy().view("<f4")
-                        self.assertEqual(caps.tolist(), [65504.] * 4 + [-65504.] * 28)
+                        select = graph.Operators(graph.OperatorsLength() - 1)
+                        self.assertEqual(ops[-1], fb.BuiltinOperator.SELECT_V2)
+                        self.assertEqual(select.Outputs(0), logits)
+                        allowed = model.Buffers(graph.Tensors(select.Inputs(0)).Buffer()).DataAsNumpy()
+                        self.assertEqual(allowed.tolist(), [1] * 4 + [0] * 28)
                         logits = select.Inputs(1)
                         node, = (graph.Operators(j) for j, code in enumerate(ops)
                                  if code == fb.BuiltinOperator.FULLY_CONNECTED

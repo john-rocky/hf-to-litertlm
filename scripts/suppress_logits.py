@@ -47,29 +47,22 @@ def _add_mask(model, graph, index, ids, source_vocab_size):
     if not ids:
         return index
 
-    def intermediate(name, tensor_type):
-        tensor = copy(logits)
-        tensor.name, tensor.buffer, tensor.type = name, 0, tensor_type
-        graph.tensors.append(tensor)
-        return len(graph.tensors) - 1
-
-    # Leave ordinary allowed logits in source precision. NaNs and -inf take
-    # the floor. Both endpoints survive a half-precision sampler buffer.
-    # Even at T=100 a ban has weight <= exp(-32736/100), zero in float32.
-    lower = add_tensor(model, graph, b"logit_floor", logits.type, [],
-                       const=np.array(-32768, dtype=dtype))
-    ceiling = np.full(width, 65504, dtype=dtype)
-    ceiling[list(ids)] = -65504
-    upper = add_tensor(model, graph, b"logit_ceilings", logits.type, [width], const=ceiling)
-    above = intermediate(b"above_logit_floor", fb.TensorType.BOOL)
-    bounded = intermediate(b"floored_logits", logits.type)
-    output = intermediate(b"suppressed_logits", logits.type)
-    graph.operators = [
-        *(graph.operators or []),
-        make_op(model, fb.BuiltinOperator.GREATER, [index, lower], [above]),
-        make_op(model, fb.BuiltinOperator.SELECT_V2, [above, index, lower], [bounded]),
-        make_op(model, fb.BuiltinOperator.MINIMUM, [bounded, upper], [output]),
-    ]
+    # The ML Drift SELECT_V2 parser accepts a constant BOOL condition, an
+    # output-shaped true value and a scalar constant false value. Keep the
+    # vocabulary on the channel axis when broadcasting over prefill rows.
+    mask_shape = [1] * (len(logits.shape) - 1) + [width]
+    allowed = np.ones(width, dtype=np.bool_)
+    allowed[list(ids)] = False
+    condition = add_tensor(model, graph, b"allowed_tokens", fb.TensorType.BOOL,
+                           mask_shape, const=allowed)
+    banned = add_tensor(model, graph, b"banned_logit", logits.type, [],
+                        const=np.array(-np.inf, dtype=dtype))
+    tensor = copy(logits)
+    tensor.name, tensor.buffer = b"suppressed_logits", 0
+    output = len(graph.tensors)
+    graph.tensors.append(tensor)
+    graph.operators = [*(graph.operators or []),
+                       make_op(model, fb.BuiltinOperator.SELECT_V2, [condition, index, banned], [output])]
     graph.outputs = [output if t == original_index else t for t in graph.outputs]
     return output
 

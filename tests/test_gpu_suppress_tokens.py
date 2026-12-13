@@ -74,7 +74,7 @@ class GpuSuppressTokens(unittest.TestCase):
                     for key, n in [("decode", 1), ("prefill_3", 3)]:
                         scores = np.arange(n * 12, dtype=np.float32).reshape(1, n, 12)
                         got = runtime.get_signature_runner(key)(scores=scores)["logits"]
-                        scores[..., [7, 9]] = -65504
+                        scores[..., [7, 9]] = -np.inf
                         np.testing.assert_array_equal(got, scores)
 
     def test_refuse_unrepresentable_list_or_logits(self):
@@ -129,7 +129,7 @@ class GpuSuppressTokens(unittest.TestCase):
                     scores[..., 4] = 65000  # Missing token inside the source head.
                     scores[..., 9:] = -10000
                     got = Interpreter(model_path=str(graph)).get_signature_runner("decode")(scores=scores)["logits"]
-                    self.assertEqual(got[..., 4].item(), -65504.)
+                    self.assertEqual(got[..., 4].item(), -np.inf)
                     self.assertEqual(int(got.argmax()), len(ids))
                     self.assertTrue((got[..., 9:] < got[..., len(ids)]).all())
 
@@ -143,30 +143,26 @@ class GpuSuppressTokens(unittest.TestCase):
                 suppress_logits(src, dst, [1])
             self.assertFalse(dst.exists())
 
-    def test_mask_is_finite_and_strict_in_the_sampler_dtype(self):
+    def test_allowed_score_bits_survive_the_mask(self):
         from suppress_logits import suppress_logits
 
         with tempfile.TemporaryDirectory() as tmp:
-            src, dst = Path(tmp) / "src.tflite", Path(tmp) / "dst.tflite"
-            for fmt, dtype in [(fb.TensorType.FLOAT16, np.float16), (fb.TensorType.FLOAT32, np.float32)]:
+            src, dst = Path(tmp) / "src", Path(tmp) / "masked"
+            for fmt, dtype, extremes in (
+                    (fb.TensorType.FLOAT16, np.float16, [-65504, -32800, -32768, 65504]),
+                    (fb.TensorType.FLOAT32, np.float32, [-90000, -80000, 70000, 80000])):
                 with self.subTest(dtype=dtype):
                     write_logits_graph(src, fmt)
-                    suppress_logits(src, dst, [1, 1, 11])
-                    runtime = Interpreter(model_path=str(dst))
-                    scores = np.array([np.nan, np.inf, -np.inf, -65504, -1, 0, 1, 65504,
-                                       np.inf, np.finfo(dtype).min, 2, 65504], dtype=dtype)
-                    scores = np.tile(scores, (1, 3, 1))
-                    scores[0, 1, 1] = -np.inf
-                    scores[0, 2, 11] = np.nan
-                    got = runtime.get_signature_runner("prefill_3")(scores=scores)["logits"]
-                    self.assertEqual(got.dtype, dtype)
-                    for sampler in (np.float16, np.float32):
-                        sampled = got.astype(sampler)
-                        self.assertTrue(np.isfinite(sampled).all())
-                        banned = sampled[..., [1, 11]]
-                        self.assertTrue((banned.max() < np.delete(sampled, [1, 11], axis=-1).min()))
-                        self.assertTrue((sampled[..., 8] == 65504).all())
-                        self.assertTrue(np.isfinite(sampled * 0 + sampler(-65504)).all())
+                    suppress_logits(src, dst, [1, 11])
+                    vm = Interpreter(model_path=str(dst))
+                    values = np.array([extremes[0], np.nan, *extremes[1:], -0., 0.,
+                                       np.nextafter(dtype(0), dtype(1)), -np.inf, np.inf,
+                                       np.nan, np.inf], dtype=dtype)
+                    scores = np.tile(values, (1, 3, 1))
+                    got = vm.get_signature_runner("prefill_3")(scores=scores)["logits"]
+                    expected = scores.copy()
+                    expected[..., [1, 11]] = -np.inf
+                    self.assertEqual(got.tobytes(), expected.tobytes())
 
     def test_allowed_argmax_and_zero_banned_mass(self):
         from suppress_logits import suppress_logits
@@ -191,7 +187,7 @@ class GpuSuppressTokens(unittest.TestCase):
                     np.testing.assert_array_equal(logits[[0, 2]], [left, right])
                     for sampler in (np.float16, np.float32):
                         buf = logits.astype(sampler).astype(np.float32)
-                        self.assertTrue(np.isfinite(buf).all())
+                        self.assertTrue(np.isneginf(buf[forbidden]).all())
                         # At the hottest supported temperature even an unfiltered
                         # softmax assigns exactly zero mass to every forbidden ID.
                         masses = np.exp((buf - buf.max()) / np.float32(100))
@@ -236,9 +232,7 @@ class GpuSuppressTokens(unittest.TestCase):
                 ops = [(model.operatorCodes[node.opcodeIndex].builtinCode,
                         signature(node.inputs), signature(node.outputs)) for node in graph.operators]
                 self.assertEqual(ops, [
-                    (fb.BuiltinOperator.GREATER, [(f, shape), (f, ())], [(b, shape)]),
-                    (fb.BuiltinOperator.SELECT_V2, [(b, shape), (f, shape), (f, ())], [(f, shape)]),
-                    (fb.BuiltinOperator.MINIMUM, [(f, shape), (f, (shape[-1],))], [(f, shape)]),
+                    (fb.BuiltinOperator.SELECT_V2, [(b, (1, 1, shape[-1])), (f, shape), (f, ())], [(f, shape)]),
                 ])
 
     def test_klm_pack_failure_preserves_bundle_and_sidecars(self):
