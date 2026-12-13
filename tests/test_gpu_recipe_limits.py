@@ -106,7 +106,7 @@ class GpuRecipeLimits(unittest.TestCase):
             def writer(cmd, **kwargs):
                 target = Path(cmd[3])
                 path = target / final.name
-                bundle(target, kind, [1], [], decoder_options=dict(expose_body=True)).replace(path)
+                bundle(target, kind, [1], [], decoder_options=dict(expose_body=True, shape=[4])).replace(path)
                 (target / record.name).write_text(json.dumps({"bundle": str(path)}))
                 return CompletedProcess(cmd, 0)
 
@@ -324,6 +324,13 @@ class GpuRecipeLimits(unittest.TestCase):
             self.assertEqual(final.read_bytes(), b"old")
             self.assertEqual(record.read_text(), '{"version":"old"}')
             self.assertFalse((out / "new-sidecar.tflite").exists())
+
+    def test_final_gpu_check_refuses_unaligned_writer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = bundle(Path(tmp), fb.BuiltinOperator.ADD, [1], [],
+                          decoder_options=dict(shape=[1, 1, 9], expose_body=True))
+            with self.assertRaisesRegex(ValueError, "width divisible by 4"):
+                check_graph_limits(path, require_decode=True)
 
     def test_remote_install_requires_decoder_with_callable_logits(self):
         from unittest.mock import patch

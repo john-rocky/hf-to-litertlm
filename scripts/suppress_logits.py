@@ -21,10 +21,28 @@ def _add_mask(model, graph, index, ids, source_vocab_size):
     if width <= 0 or (signature is not None and len(signature) and signature[-1] != width):
         raise ValueError("suppress_tokens requires a static logits vocabulary width")
     vocab = width if source_vocab_size is None else source_vocab_size
-    if vocab <= 0 or (source_vocab_size is not None and width != vocab + (-vocab % 4)):
+    padded_width = vocab + (-vocab % 4)
+    if vocab <= 0 or width not in (vocab, padded_width):
         raise ValueError(f"suppress_tokens: unexpected logits width {width} for source vocabulary {vocab}")
     if any(i < 0 or i >= vocab for i in ids) or len(ids) == vocab:
         raise ValueError(f"suppress_tokens must leave a valid choice among {vocab} source IDs")
+    original_index = index
+    if width < padded_width:
+        # Concatenate on the channel axis for the mobile four-lane sampler.
+        # A fixed tail is valid only if the other dimensions are static.
+        if any(d <= 0 for d in logits.shape[:-1]) or (
+                signature is not None and any(d <= 0 for d in signature[:-1])):
+            raise ValueError("cannot pad dynamic non-vocabulary dimensions on GPU")
+        tail_shape = [*logits.shape[:-1], padded_width - width]
+        tail = add_tensor(model, graph, b"logits_padding", logits.type, tail_shape,
+                          const=np.zeros(tail_shape, dtype=dtype))
+        shape = [*logits.shape[:-1], padded_width]
+        padded = add_tensor(model, graph, b"aligned_logits", logits.type, shape)
+        concat = make_op(model, fb.BuiltinOperator.CONCATENATION, [index, tail], [padded],
+                         fb.BuiltinOptions.ConcatenationOptions,
+                         fb.ConcatenationOptionsT(axis=len(shape) - 1))
+        graph.operators = [*(graph.operators or []), concat]
+        index, logits, width = padded, graph.tensors[padded], padded_width
     ids = ids.union(range(vocab, width))
     if not ids:
         return index
@@ -52,7 +70,7 @@ def _add_mask(model, graph, index, ids, source_vocab_size):
         make_op(model, fb.BuiltinOperator.SELECT_V2, [above, index, lower], [bounded]),
         make_op(model, fb.BuiltinOperator.MINIMUM, [bounded, upper], [output]),
     ]
-    graph.outputs = [output if t == index else t for t in graph.outputs]
+    graph.outputs = [output if t == original_index else t for t in graph.outputs]
     return output
 
 
@@ -62,8 +80,6 @@ def suppress_logits(source, destination, token_ids, *, source_vocab_size=None):
         token_ids = []
     if not isinstance(token_ids, list) or any(type(i) is not int for i in token_ids):
         raise ValueError("suppress_tokens must be a list of integer token IDs")
-    if not token_ids and source_vocab_size is None:
-        return source
     if Path(source).resolve() == Path(destination).resolve():
         raise ValueError("suppress_tokens requires a separate output graph")
     with open(source, "rb") as stream:
@@ -96,12 +112,16 @@ def suppress_logits(source, destination, token_ids, *, source_vocab_size=None):
 
     ids = set(token_ids)
     model.operatorCodes = model.operatorCodes or []
+    changed = False
     for (subgraph, index), outputs in targets.items():
         graph = model.subgraphs[subgraph]
         if index not in graph.outputs:
             raise ValueError("suppress_tokens logits are missing from the subgraph outputs")
         result = _add_mask(model, graph, index, ids, source_vocab_size)
+        changed |= result != index
         for out in outputs:
             out.tensorIndex = result
+    if not changed:
+        return source
     write_tflite(model, source, data_start, size, destination)
     return str(destination)
