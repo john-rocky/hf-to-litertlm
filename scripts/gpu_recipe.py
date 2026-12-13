@@ -386,7 +386,7 @@ def check_graph_limits(path, *, model_type=None, require_decode=False):
                     if separate_embedder and op in separate_embedder_forbidden:
                         name = separate_embedder_forbidden[op]
                         raise ValueError(f"{where}: op {j} {name} violates the {model_type} GPU decoder recipe")
-                    if model_type in {"phi", "ernie4_5", "qwen2", "lfm2", "gpt_neox"} and op in (
+                    if model_type in {"phi", "ernie4_5", "qwen2", "lfm2", "gpt_neox", "gpt2"} and op in (
                             tfl.BuiltinOperator.FULLY_CONNECTED, tfl.BuiltinOperator.EMBEDDING_LOOKUP):
                         weight = graph.Tensors(node.Inputs(1))
                         q = weight.Quantization()
@@ -473,7 +473,7 @@ def inspect_bundle(path, cache_length, prefill_lengths, *, direct_fp32=False, gr
 
 
 @contextmanager
-def gpu_llm_metadata(*, source_vocab_size=None, tokenizer_head_size=None, vector_constants=False):
+def gpu_llm_metadata(*, source_vocab_size=None, tokenizer_head_size=None, prepare_graph=None):
     from unittest.mock import patch
     from litert_torch.generative.export_hf.core import litert_lm_builder
 
@@ -493,7 +493,7 @@ def gpu_llm_metadata(*, source_vocab_size=None, tokenizer_head_size=None, vector
         graph = Path(exported_model_artifacts.prefill_decode_model_path)
         masked = graph.with_suffix(".suppressed.tflite")
         if suppress_logits(graph, masked, ids, source_vocab_size=source_vocab_size,
-                           vector_constants=vector_constants) != graph:
+                           prepare_graph=prepare_graph) != graph:
             masked.replace(graph)
         metadata.ClearField("suppress_tokens")
         return metadata
@@ -507,21 +507,26 @@ def export_checked(export, source, out_dir, kwargs, report, refuse, *, config):
     with TemporaryDirectory(dir=out_dir) as tmp:
         model_type = config.get("model_type")
         granite = model_type == "granitemoe"
+        prepare_graph = None
+        if model_type == "gpt2":
+            from gpt2_export import prepare_gpu_graph
+            prepare_graph = prepare_gpu_graph
         if granite:
             from granite_gpu import granite_gpu_export
-        direct_int8 = model_type in {"phi", "ernie4_5", "qwen2", "lfm2", "gpt_neox"}
+        direct_int8 = model_type in {"phi", "ernie4_5", "qwen2", "lfm2", "gpt_neox", "gpt2"}
         if model_type == "qwen2":
             from qwen2_gpu import qwen2_gpu_export
         neox = model_type == "gpt_neox"
         if neox:
-            from neox_gpu import neox_gpu_export
+            from neox_gpu import neox_gpu_export, vectorize_constants
+            prepare_graph = vectorize_constants
         with (neox_gpu_export() if neox else nullcontext(),
               qwen2_gpu_export() if model_type == "qwen2" else nullcontext(),
               gpu_composite_indices() if granite or direct_int8 else nullcontext(),
               granite_gpu_export() if granite else nullcontext(),
               ernie_gpu_row_scales() if model_type == "ernie4_5" else nullcontext(),
               gpu_rotary_embedding(config), gpu_layer_norm_weights(config),
-              gpu_llm_metadata(vector_constants=neox, source_vocab_size=config.get("vocab_size"),
+              gpu_llm_metadata(prepare_graph=prepare_graph, source_vocab_size=config.get("vocab_size"),
                                tokenizer_head_size=config.get("vocab_size") if granite or (direct_int8 and model_type != "lfm2") else None)):
             export(model=str(source), output_dir=tmp, **kwargs)
         bundle = Path(tmp) / "model.litertlm"

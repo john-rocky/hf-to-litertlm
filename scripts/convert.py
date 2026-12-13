@@ -429,7 +429,7 @@ HYBRID_EXEC_RETROFIT = {"lfm2"}
 
 
 def stock_gpu_options(model_type):
-    if model_type in {"phi", "qwen2", "lfm2", "gpt_neox"}:
+    if model_type in {"phi", "qwen2", "lfm2", "gpt_neox", "gpt2"}:
         # This recipe targets only FULLY_CONNECTED and EMBEDDING_LOOKUP weights.
         options = dict(apply_gpu_composites=True,
                        quantization_recipe=str(REPO_ROOT / "recipes" / "lfm25_int8_linears_only.json"))
@@ -449,7 +449,7 @@ def stock_gpu_options(model_type):
 def check_gpu_family(report, cfg):
     family = cfg.get("model_type")
     report["decisions"]["model_type"] = family
-    if family not in {"lfm2", "qwen2", "qwen3", "gemma3_text", "llama", "ernie4_5", "phi", "granitemoe", "gpt_neox"}:
+    if family not in {"lfm2", "qwen2", "qwen3", "gemma3_text", "llama", "ernie4_5", "phi", "granitemoe", "gpt_neox", "gpt2"}:
         refuse(report, "gpu_composites_unsupported",
                f"no stock GPU composite recipe for model_type {family!r}",
                "use the int8 recipe for this source")
@@ -2362,7 +2362,7 @@ def convert_model(sources):
                          "float16 experts and dynamic int8 dense layers for Aurora, "
                          "dynamic int8 with float32 arithmetic and rank-four Wall Attention for Coatl, "
                          "dynamic int8 fused Granite MoE experts with a separate embedder, "
-                         "direct rowwise int8 projection and lookup weights for GPT-NeoX, LFM2, Qwen2, Phi and ERNIE "
+                         "direct rowwise int8 projection and lookup weights for GPT-2, GPT-NeoX, LFM2, Qwen2, Phi and ERNIE "
                          "(with a separate embedder for ERNIE), "
                          "or FLOAT16 weights with GPU cache and attention composites for other stock decoders")
     ap.add_argument("--int4", action="store_true", help="alias of --recipe int4")
@@ -2650,12 +2650,20 @@ def convert_model(sources):
         "not_on_recipe_path" if remote else export_kwargs.get("externalize_embedder", False))
     if gpu and report["decisions"]["model_type"] == "granitemoe":
         report["decisions"]["quantization"] = "granite_moe_gpu"
-    if gpu and report["decisions"]["model_type"] in {"phi", "ernie4_5", "qwen2", "lfm2", "gpt_neox"}:
+    if gpu and report["decisions"]["model_type"] in {"phi", "ernie4_5", "qwen2", "lfm2", "gpt_neox", "gpt2"}:
         report["decisions"]["quantization"] = "int8_fc_embedding_gpu"
     if export_kwargs["quantization_recipe"] == "none":
         report["decisions"]["quantization"] = "float32"
     if params is None and not export_kwargs.get("externalize_embedder"):
         print("NOTE: param count unavailable from the Hub; not externalizing the embedder")
+
+    if (gpu or args.int4) and report["decisions"].get("model_type") == "gpt2":
+        # Learned absolute position embeddings bound the usable cache.
+        config = base_cfg if is_adapter else cfg
+        length = min(export_kwargs["cache_length"], config.get("n_positions", config.get("max_position_embeddings", 1024)))
+        export_kwargs["cache_length"] = length
+        export_kwargs["prefill_lengths"] = sorted(
+            {min(n, length) for n in export_kwargs["prefill_lengths"]}, reverse=True)
 
     recipe = HYBRID_RECIPE.get(report["decisions"].get("model_type"))
     if recipe and PACKAGE:
@@ -2851,6 +2859,9 @@ def convert_model(sources):
         from litert_torch.generative.export_hf.export import export
         t0 = time.time()
         try:
+            if (gpu or args.int4) and src_cfg.get("model_type") == "gpt2":
+                from gpt2_export import gpt2_export
+                sources.enter_context(gpt2_export(gpu=gpu))
             with stock_mla_cache(src_cfg), stock_lfm2_conv(src_cfg, gpu=gpu, tracker=tracker) as lfm_export:
                 if gpu:
                     from gpu_recipe import export_checked
