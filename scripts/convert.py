@@ -750,7 +750,8 @@ def convert_via_remote_recipe(report, rc, model_id, revision, out_dir, name, qua
 
     source = f"{model_id}@{revision}"
     klm_int8 = quant == "int8" and source in remote_code.KLM_GPU_INT8
-    if quant != "gpu" and not klm_int8 and source != remote_code.MINSPARK_17:
+    minspark_int8 = quant == "int8" and source in (remote_code.MINSPARK_16, remote_code.MINSPARK_17)
+    if quant != "gpu" and not klm_int8 and not minspark_int8:
         return run_remote_writer(report, rc, model_id, revision, out_dir, name, quant)
 
     from gpu_recipe import check_graph_limits

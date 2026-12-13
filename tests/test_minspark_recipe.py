@@ -34,6 +34,45 @@ class MinSparkRecipe(unittest.TestCase):
             with self.subTest(source=src, changes=changes, template=template), self.assertRaises(Refused):
                 vet("minspark", {**rc.requires, **changes}, rc.code_blobs, "text-generation", template, src)
 
+    def test_16_refuses_invalid_gpu_graph_before_install(self):
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+        from ai_edge_litert import schema_py_generated as fb
+        import convert
+        from test_gpu_recipe_limits import bundle
+
+        sys.path.insert(0, str(ROOT / "minspark_work"))
+        import convert_minspark
+
+        def invalid(stage):
+            return bundle(stage, fb.BuiltinOperator.BROADCAST_TO, [1], [],
+                          decoder_options=dict(shape=[4], expose_body=True))
+
+        with TemporaryDirectory() as tmp:
+            snap = Path(tmp)
+            out = snap / "out"
+            out.mkdir()
+            installed = out / "min-spark_int8.litertlm"
+            installed.write_bytes(b"previous")
+            mid, rev = MINSPARK_16.split("@")
+            rc = minspark_recipe(MINSPARK_16)
+            with patch.object(convert, "run_remote_writer", side_effect=lambda r, rc, m, v, stage, *a: invalid(stage)):
+                with self.assertRaises(SystemExit) as refused:
+                    convert.convert_via_remote_recipe({"decisions": {}, "output_dir": str(out)},
+                                                      rc, mid, rev, out, "min-spark", "int8")
+                self.assertEqual(refused.exception.code, 2)
+            (snap / "config.json").write_text(json.dumps(rc.requires))
+            def pack(source, cfg, model, tflite, cache, template, dest, **kwargs):
+                invalid(Path(dest).parent).replace(dest)
+                return {"tflite": tflite}
+            with patch.object(sys, "argv", ["min-spark", str(snap), str(out), "--source-id", MINSPARK_16]), \
+                    patch.object(convert_minspark, "verify_snapshot"), patch.object(convert_minspark, "load"), \
+                    patch.object(convert_minspark, "export_graph"), patch.object(convert_minspark, "quantize"), \
+                    patch.object(convert_minspark, "verify_tokenizer"), patch.object(convert_minspark, "bundle", pack):
+                with self.assertRaisesRegex(ValueError, "BROADCAST_TO"):
+                    convert_minspark.main()
+            self.assertEqual(installed.read_bytes(), b"previous")
+
     def test_rotary_interleaving(self):
         import torch
         sys.path.insert(0, str(ROOT / "minspark_work"))
