@@ -8,7 +8,8 @@ import torch
 from transformers.models.ernie4_5 import modeling_ernie4_5 as ernie
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from gpu_recipe import export_checked, gpu_rotary_embedding, model_sections
+from convert import stock_gpu_options
+from gpu_recipe import export_checked, gpu_rotary_embedding, is_decoder_section, model_sections
 
 
 class ErnieGpuRoPE(unittest.TestCase):
@@ -50,7 +51,7 @@ class ErnieGpuRoPE(unittest.TestCase):
         from transformers import PreTrainedTokenizerFast
 
         config = ernie.Ernie4_5Config(
-            vocab_size=32, hidden_size=32, intermediate_size=64, head_dim=8,
+            tie_word_embeddings=True, vocab_size=32, hidden_size=32, intermediate_size=64, head_dim=8,
             num_attention_heads=4, num_key_value_heads=2, num_hidden_layers=1,
             max_position_embeddings=32, bos_token_id=1, eos_token_id=2, pad_token_id=0,
         )
@@ -58,7 +59,9 @@ class ErnieGpuRoPE(unittest.TestCase):
             source = Path(tmp) / "ernie"
             with torch.random.fork_rng(devices=[]):
                 torch.manual_seed(7)
-                ernie.Ernie4_5ForCausalLM(config).save_pretrained(source)
+                checkpoint = ernie.Ernie4_5ForCausalLM(config)
+                table = checkpoint.get_input_embeddings().weight.detach().numpy().tobytes()
+                checkpoint.save_pretrained(source)
             vocab = {"<pad>": 0, "<s>": 1, "</s>": 2, "<unk>": 3}
             tokenizer = PreTrainedTokenizerFast(
                 tokenizer_object=Tokenizer(models.WordLevel(vocab, unk_token="<unk>")),
@@ -68,6 +71,7 @@ class ErnieGpuRoPE(unittest.TestCase):
             recipe = Path(__file__).resolve().parents[1] / "recipes" / "fp16_gpu.json"
             kwargs = dict(cache_length=16, prefill_lengths=[4], apply_gpu_composites=True,
                           quantization_recipe=str(recipe))
+            kwargs.update(stock_gpu_options(config.model_type))
             report = {"decisions": {}}
 
             def refuse(report, reason, detail, action):
@@ -75,16 +79,44 @@ class ErnieGpuRoPE(unittest.TestCase):
 
             export_checked(export, source, Path(tmp), kwargs, report, refuse, config=config.to_dict())
             data = (Path(tmp) / "model.litertlm").read_bytes()
-            signatures = set()
-            for _, _, model in model_sections(data):
+            signatures = {True: set(), False: set()}
+            for _, section, model in model_sections(data):
+                decoder = is_decoder_section(section)
                 for i in range(model.SignatureDefsLength()):
                     sig = model.SignatureDefs(i)
-                    signatures.add(sig.SignatureKey())
+                    signatures[decoder].add(sig.SignatureKey())
                     graph = model.Subgraphs(sig.SubgraphIndex())
+                    ops = []
                     for j in range(graph.OperatorsLength()):
                         code = model.OperatorCodes(graph.Operators(j).OpcodeIndex())
-                        self.assertNotEqual(max(code.BuiltinCode(), code.DeprecatedBuiltinCode()),
-                                            fb.BuiltinOperator.BROADCAST_TO)
+                        ops.append(max(code.BuiltinCode(), code.DeprecatedBuiltinCode()))
+                    self.assertNotIn(fb.BuiltinOperator.BROADCAST_TO, ops)
                     self.assertLessEqual(max(graph.Tensors(j).ShapeLength()
                                              for j in range(graph.TensorsLength())), 4)
-            self.assertEqual(signatures, {b"prefill_4", b"decode"})
+                    if decoder:
+                        self.assertNotIn(fb.BuiltinOperator.EMBEDDING_LOOKUP, ops)
+                        self.assertNotIn(fb.BuiltinOperator.DEQUANTIZE, ops)
+                        inputs = {sig.Inputs(j).Name() for j in range(sig.InputsLength())}
+                        self.assertIn(b"embeddings", inputs)
+                        if sig.SignatureKey() != b"decode":
+                            continue
+                        logits, = (sig.Outputs(j).TensorIndex() for j in range(sig.OutputsLength())
+                                   if sig.Outputs(j).Name() == b"logits")
+                        node, = (graph.Operators(j) for j, code in enumerate(ops)
+                                 if code == fb.BuiltinOperator.FULLY_CONNECTED
+                                 and graph.Operators(j).Outputs(0) == logits)
+                    else:
+                        self.assertEqual(ops.count(fb.BuiltinOperator.EMBEDDING_LOOKUP), 1)
+                        node = graph.Operators(ops.index(fb.BuiltinOperator.EMBEDDING_LOOKUP))
+                    # Both the output head and each embedder use the saved tied matrix.
+                    weight = graph.Tensors(node.Inputs(1))
+                    self.assertEqual(weight.Type(), fb.TensorType.FLOAT32)
+                    buffer = model.Buffers(weight.Buffer())
+                    if buffer.Size():
+                        start = section.BeginOffset() + buffer.Offset()
+                        actual = data[start:start + buffer.Size()]
+                    else:
+                        actual = buffer.DataAsNumpy().tobytes()
+                    self.assertEqual(actual, table)
+            self.assertEqual(signatures[True], {b"prefill_4", b"decode"})
+            self.assertEqual(signatures[False], {b"prefill_embedder_4", b"decode_embedder"})
