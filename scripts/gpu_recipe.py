@@ -286,8 +286,10 @@ def select_v2_error(model, graph, node):
     for slot in (1, 2):
         value = graph.Tensors(node.Inputs(slot))
         dims = shape(value)
-        if dims != output and not (dims in ((), (1,)) and has_constant_data(model, value)):
-            return f"value input {slot} has shape {dims}, expected {output} or a constant scalar"
+        # SelectV2OperationParser checks the dimensions in either value slot
+        # and calls PreCheckRuntimeOrConstantInput on all three operands.
+        if dims != output and dims not in ((), (1,)):
+            return f"value input {slot} has shape {dims}, expected {output} or a scalar"
     return None
 
 
@@ -360,10 +362,11 @@ def check_graph_limits(path, *, model_type=None, require_decode=False):
                                 and (q.ScaleAsNumpy() > 0).all()
                                 and not q.ZeroPointAsNumpy().any()):
                             raise ValueError(f"{where}: op {j} needs a direct symmetric rowwise INT8 weight")
-                    if decoder and op == tfl.BuiltinOperator.SELECT_V2:
+                    if decoder and op in (tfl.BuiltinOperator.SELECT, tfl.BuiltinOperator.SELECT_V2):
                         error = select_v2_error(model, graph, node)
                         if error:
-                            raise ValueError(f"{where}: op {j} SELECT_V2 {error}")
+                            kind = "SELECT" if op == tfl.BuiltinOperator.SELECT else "SELECT_V2"
+                            raise ValueError(f"{where}: op {j} {kind} {error}")
                     if decoder and op == tfl.BuiltinOperator.CAST:
                         if any(graph.Tensors(k).Type() == tfl.TensorType.INT64
                                for k in (node.Inputs(0), node.Outputs(0))):

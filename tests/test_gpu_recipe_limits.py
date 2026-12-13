@@ -233,22 +233,24 @@ class GpuRecipeLimits(unittest.TestCase):
                         (typ.FLOAT16, full, False, True),
                         (typ.FLOAT32, [], True, True),
                         (typ.BOOL, [1], True, True),
-                        (typ.BOOL, [], False, False),
+                        (typ.BOOL, [], False, True),
+                        (typ.BOOL, [1], False, True),
                         (typ.INT32, full, False, False),
                     ):
                         with self.subTest(rows=rows, side=side, cond=cond, dims=dims, constant=constant):
                             shapes = [full] * 4
                             shapes[side] = dims
-                            path = bundle(Path(tmp), fb.BuiltinOperator.ADD, [1], [],
-                                          decoder_op=fb.BuiltinOperator.SELECT_V2,
-                                          decoder_options=dict(operand_shapes=shapes,
-                                                               operand_types=(cond, typ.FLOAT32, typ.FLOAT32, typ.FLOAT32),
-                                                               literal=(side, "inline") if constant else None))
-                            if valid:
-                                check_graph_limits(path, model_type="granitemoe")
-                            else:
-                                with self.assertRaisesRegex(ValueError, "op 0 SELECT_V2"):
+                            for op in (fb.BuiltinOperator.SELECT, fb.BuiltinOperator.SELECT_V2):
+                                path = bundle(Path(tmp), fb.BuiltinOperator.ADD, [1], [],
+                                              decoder_op=op,
+                                              decoder_options=dict(operand_shapes=shapes,
+                                                                   operand_types=(cond, typ.FLOAT32, typ.FLOAT32, typ.FLOAT32),
+                                                                   literal=(side, "inline") if constant else None))
+                                if valid:
                                     check_graph_limits(path, model_type="granitemoe")
+                                else:
+                                    with self.assertRaisesRegex(ValueError, "op 0 SELECT"):
+                                        check_graph_limits(path, model_type="granitemoe")
 
     def test_granite_equal_checks_both_input_buffers(self):
         op = fb.BuiltinOperator.EQUAL
