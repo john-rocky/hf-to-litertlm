@@ -60,6 +60,12 @@ def inspect_graph(model, *, olala=False):
             if name == "GATHER_ND" or name.startswith("BITWISE_") or name in ("LEFT_SHIFT", "RIGHT_SHIFT"):
                 print(f"ERROR op {j} {name}")
                 errors += 1
+            if name == "SELECT_V2":
+                from gpu_recipe import select_v2_error
+                error = select_v2_error(model, graph, op)
+                if error:
+                    print(f"ERROR op {j} SELECT_V2 {error}")
+                    errors += 1
             if olala and name in ("BROADCAST_TO", "SELECT_V2", "L2_NORMALIZATION"):
                 print(f"ERROR op {j} {name}")
                 errors += 1

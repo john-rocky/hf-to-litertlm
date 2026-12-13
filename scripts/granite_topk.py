@@ -61,6 +61,11 @@ class SourceTopK(nn.Module):
                 keys = torch.nn.functional.pad(keys, (0, -width % 4), value=-1e9)
             return tfl_topk_v2(keys, width)[1].float()
 
+        def select_index(mask, selected, other):
+            # GPU SELECT_V2 cannot broadcast a per-row value across expert lanes.
+            # Positions and their differences are small, exactly representable integers.
+            return other + mask.float() * (selected - other)
+
         # Each row maintains its own [first,last) and permutation. The median of
         # three and both ends of the partition use strict comparisons, including
         # the exact sequence of swaps when both scans encounter equal elements.
@@ -77,7 +82,8 @@ class SourceTopK(nn.Module):
             ab, bc, ac = va > vb, vb > vc, va > vc
             median = torch.where(ab, torch.where(bc, b, torch.where(ac, c, a)),
                                  torch.where(ac, a, torch.where(bc, c, b)))
-            moved = torch.where((pos - median).abs() < .5, at(perm, first), torch.where((pos - first).abs() < .5, at(perm, median), perm))
+            moved = select_index((pos - first).abs() < .5, at(perm, median), perm)
+            moved = select_index((pos - median).abs() < .5, at(perm, first), moved)
             values = at(scores, moved)
             pivot = at(values, first)
             inside = (pos > first) & (pos < last)
@@ -91,13 +97,13 @@ class SourceTopK(nn.Module):
             rdest = at(torch.where(swap, li, ri), descending(-ri))
             dst = torch.where((ldest - pos).abs() > .5, ldest, rdest)
             perm = torch.where(active, at(moved, dst), perm)
-            cut = torch.where((left & ((ldest - pos).abs() < .5)) | ((rdest - pos).abs() > .5), pos, last).amin(1, keepdim=True)
+            cut = select_index((left & ((ldest - pos).abs() < .5)) | ((rdest - pos).abs() > .5), pos, last).amin(1, keepdim=True)
             first = torch.where(active & (cut <= k - 1), cut, first)
             last = torch.where(active & (cut > k - 1), cut, last)
 
         fallback = (last - first) > 3
         def put(table, slot, value, take):
-            return torch.where(take & ((pos - slot).abs() < .5), value, table)
+            return select_index(take & ((pos - slot).abs() < .5), value, table)
 
         def item(table, slot):
             return at(table, slot.clamp(0, n - 1))
@@ -121,16 +127,16 @@ class SourceTopK(nn.Module):
                     ri = at(table, right.clamp_max(k-1))
                     use_left = (right >= size) | (at(scores, ri) > at(scores, li))
                     down = take & (left < size)
-                    table = torch.where(down & ((hp-hole).abs() < .5), torch.where(use_left, li, ri), table)
+                    table = select_index(down & ((hp-hole).abs() < .5), torch.where(use_left, li, ri), table)
                     hole = torch.where(down, torch.where(use_left, left, right), hole)
                 value_score = at(scores, value)
                 for _ in range(k.bit_length() - 1):
                     parent = ((hole - 1) * .5).floor().clamp_min(0)
                     previous = at(table, parent)
                     up = take & (hole > top) & (at(scores, previous) > value_score)
-                    table = torch.where(up & ((hp-hole).abs() < .5), previous, table)
+                    table = select_index(up & ((hp-hole).abs() < .5), previous, table)
                     hole = torch.where(up, parent, hole)
-                return torch.where(take & ((hp-hole).abs() < .5), value, table)
+                return select_index(take & ((hp-hole).abs() < .5), value, table)
             weights = at(scores, table)
             value_score = at(scores, value)
             cmp = (weights <= value_score).float()
@@ -150,7 +156,8 @@ class SourceTopK(nn.Module):
             take = (last > j) & (at(scores, value) > at(scores, heap[:, :1]))
             heap = adjust(heap, 0, value, take)
         end = size - 1
-        heap = torch.where(hp < .5, at(heap, end), torch.where((hp - end).abs() < .5, heap[:, :1], heap))
+        swapped = select_index((hp - end).abs() < .5, heap[:, :1], heap)
+        heap = select_index(hp < .5, at(heap, end), swapped)
         from_heap = at(heap, (pos - first).clamp(0, k-1))
         perm = torch.where(fallback & (pos >= first) & (pos < k), from_heap, perm)
 
