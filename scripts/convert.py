@@ -746,6 +746,37 @@ def vet_remote_recipe(report, api, model_id, revision, cfg, pipeline_tag):
 
 
 def convert_via_remote_recipe(report, rc, model_id, revision, out_dir, name, quant="int8"):
+    from tempfile import TemporaryDirectory
+
+    if quant != "gpu":
+        return run_remote_writer(report, rc, model_id, revision, out_dir, name, quant)
+
+    from gpu_recipe import check_graph_limits
+    with TemporaryDirectory(dir=out_dir) as tmp:
+        stage = Path(tmp)
+        bundle = run_remote_writer(report, rc, model_id, revision, stage, name, quant)
+        ensure_thought_channel(bundle, report)
+        try:
+            check_graph_limits(bundle)
+        except ValueError as exc:
+            refuse(report, "gpu_form_incomplete", str(exc),
+                   "use the int8 recipe for this source or extend its GPU export")
+
+        # Keep the writer's paths valid after moving its graph and metadata.
+        build = stage / "build.json"
+        if build.exists():
+            record = json.loads(build.read_text())
+            for key in ("bundle", "tflite"):
+                if record.get(key) and Path(record[key]).parent == stage:
+                    record[key] = str(out_dir / Path(record[key]).name)
+            build.write_text(json.dumps(record, indent=2) + "\n")
+        for path in stage.iterdir():
+            if path != bundle:
+                path.replace(out_dir / path.name)
+        return bundle.replace(out_dir / bundle.name)
+
+
+def run_remote_writer(report, rc, model_id, revision, out_dir, name, quant):
     """Download the repo without its .py files and run the family's static writer on it."""
     import os
     from huggingface_hub import snapshot_download
@@ -2741,7 +2772,8 @@ def convert_model(sources):
         gate_backend = "cpu"
         report["decisions"]["gate_backend"] = "cpu"
         bundle = convert_via_remote_recipe(report, remote, args.model, sha, out_dir, name, args.recipe)
-        ensure_thought_channel(bundle, report)
+        if not gpu:
+            ensure_thought_channel(bundle, report)
         report["bundle_bytes"] = bundle.stat().st_size
     elif recipe:
         gate_backend = "cpu"
@@ -2865,14 +2897,6 @@ def convert_model(sources):
             print(f"lock: {lock_path} (bundle sha256 {ident['sha256']})")
         else:
             print("NOTE: no lock for this source (adapter merge / rope-normalized source)")
-    if gpu and (remote or recipe):
-        # Family writers bypass the stock exporter's temporary-bundle check.
-        from gpu_recipe import check_graph_limits
-        try:
-            check_graph_limits(bundle)
-        except ValueError as exc:
-            refuse(report, "gpu_form_incomplete", str(exc),
-                   "use the int8 recipe for this source or extend its GPU export")
     report["bundle"] = str(bundle)
     finish_conversion(args, report, out_dir, bundle, lock, lock_path, recipe=recipe,
                       gate_backend=gate_backend, is_think=is_think, merged_dir=merged_dir,

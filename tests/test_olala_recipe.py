@@ -59,8 +59,11 @@ class OlalaRecipe(unittest.TestCase):
             ):
                 convert.main()
             cmd = run.call_args.args[0]
+            stage = Path(cmd[3])
+            self.assertEqual(stage.parent, out)
+            self.assertFalse(stage.exists())
             self.assertEqual(cmd, [sys.executable, str(ROOT / "olala_work" / "convert_olala.py"),
-                                   str(snapshot), str(out), "--recipe", "gpu", "--name", model.split("/")[-1],
+                                   str(snapshot), str(stage), "--recipe", "gpu", "--name", model.split("/")[-1],
                                    "--source-id", f"{model}@{revision}"])
 
     def test_pin_and_refusals(self):
