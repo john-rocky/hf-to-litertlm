@@ -40,7 +40,10 @@ def gpt2_export(*, gpu):
     def load_gpt2(*args, **kwargs):
         source = load(*args, **kwargs)
         config = source.text_model_config
-        config.num_key_value_heads = config.num_attention_heads
+        if gpu or not hasattr(config, "num_key_value_heads"):
+            config.num_key_value_heads = config.num_attention_heads
+        if not gpu:
+            return source
         # Conv1D in GPT-2 stores dense kernels in [input, output] order.
         # F.linear exposes the projection and bias as a single quantizable FC.
         model = source.model
@@ -51,20 +54,19 @@ def gpt2_export(*, gpu):
                 linear.weight = torch.nn.Parameter(kernel, requires_grad=False)
                 linear.bias = layer.bias
                 model.set_submodule(name, linear)
-        if gpu:
-            norm = gpt2_layer_norm(torch)
-            for name, layer in list(model.named_modules()):
-                if isinstance(layer, torch.nn.LayerNorm):
-                    model.set_submodule(name, norm(layer))
-            head = model.get_output_embeddings()
-            padding = -head.out_features % 4
-            if padding:
-                # Only the sampler head needs four-channel alignment. Keep the
-                # input embeddings and source vocabulary intact for tokenization.
-                weight = torch.nn.functional.pad(head.weight.detach(), (0, 0, 0, padding))
-                aligned = torch.nn.Linear(head.in_features, weight.shape[0], bias=False, device="meta")
-                aligned.weight = torch.nn.Parameter(weight, requires_grad=False)
-                model.set_output_embeddings(aligned)
+        norm = gpt2_layer_norm(torch)
+        for name, layer in list(model.named_modules()):
+            if isinstance(layer, torch.nn.LayerNorm):
+                model.set_submodule(name, norm(layer))
+        head = model.get_output_embeddings()
+        padding = -head.out_features % 4
+        if padding:
+            # Only the sampler head needs four-channel alignment. Keep the
+            # input embeddings and source vocabulary intact for tokenization.
+            weight = torch.nn.functional.pad(head.weight.detach(), (0, 0, 0, padding))
+            aligned = torch.nn.Linear(head.in_features, weight.shape[0], bias=False, device="meta")
+            aligned.weight = torch.nn.Parameter(weight, requires_grad=False)
+            model.set_output_embeddings(aligned)
         return source
 
     from litert_torch.generative.export_hf.experimental.composites import sdpa

@@ -2647,7 +2647,7 @@ def convert_model(sources):
     if params is None and not export_kwargs.get("externalize_embedder"):
         print("NOTE: param count unavailable from the Hub; not externalizing the embedder")
 
-    if (gpu or args.int4) and report["decisions"].get("model_type") == "gpt2":
+    if gpu and report["decisions"].get("model_type") == "gpt2":
         # Learned absolute position embeddings bound the usable cache.
         config = base_cfg if is_adapter else cfg
         length = min(export_kwargs["cache_length"], config.get("n_positions", config.get("max_position_embeddings", 1024)))
@@ -2849,7 +2849,7 @@ def convert_model(sources):
         from litert_torch.generative.export_hf.export import export
         t0 = time.time()
         try:
-            if (gpu or args.int4) and src_cfg.get("model_type") == "gpt2":
+            if src_cfg.get("model_type") == "gpt2":
                 from gpt2_export import gpt2_export
                 sources.enter_context(gpt2_export(gpu=gpu))
             with stock_mla_cache(src_cfg), stock_lfm2_conv(src_cfg, gpu=gpu, tracker=tracker) as lfm_export:
