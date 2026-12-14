@@ -6,6 +6,7 @@ import numpy as np
 
 FRAME_SAMPLES = 1920
 SAMPLE_RATE = 48000
+CLIPS = ("libri1", "vibeace", "nutcracker", "humpback")
 PROMPTS = (
     "Soft brushed jazz drums",
     "SOLO cello in a stone chapel",

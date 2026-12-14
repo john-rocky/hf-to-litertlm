@@ -291,9 +291,9 @@ Code: Apache-2.0. Converted model files inherit their base model's license.
 
 This is an independent open-source project, not affiliated with or endorsed by Google. LiteRT and LiteRT-LM are Google projects, and `.litertlm` is their runtime's model file format.
 
-## Magenta RealTime 3 audio codec and style embeddings
+## Magenta RealTime 3 audio codec, style embeddings and music generator
 
-Convert the 48 kHz stereo SpectroStream encoder, quantizer and decoder to streaming float32 LiteRT graphs. The same command includes Google’s five MusicCoCa graphs for text and audio style prompts.
+Convert the 48 kHz stereo SpectroStream encoder, quantizer and decoder to streaming float32 LiteRT graphs. The same command includes Google’s five MusicCoCa style graphs and the Depthformer music generator. Add `--recipe float16` for a roughly 4.68 GB generator with float32 arithmetic.
 
 ```sh
 uv run python scripts/convert.py google/magenta-realtime-3 --revision d432ee581d834114ee99e1b11cca1b1d91f5b61b
@@ -303,9 +303,11 @@ uv run python scripts/convert.py google/magenta-realtime-3 --revision d432ee581d
 |---|---|
 | Float32 codec, four clips | 25,600/25,600 tokens identical, zero dequantized embedding error, lowest per-channel SNR 111.97 dB for both source-code and default decoding |
 | MusicCoCa, four text prompts and one audio prompt | 60/60 tokens identical, maximum embedding error 0 |
+| Float32 music generator, 20 clip–prompt pairs | 12,000/12,000 generated tokens identical, maximum fixed-input logit error 8.5830688e-05 |
+| Dynamic int8 generator, same 20 pairs | 3.50%–22.83% token agreement per pair, 0/20 reaching 95% |
 | Dynamic int8 codec, after one mixed-precision retry | 32.47–44.27% token agreement per clip against a 95% requirement. The converter refuses int8. |
 
-The 2.3B music generator belongs to a later stage. Live accompaniment requires that generator and a real-time host. The converted weights carry Google’s attribution and CC BY 4.0 licence notice. [Streaming interface, per-clip results and licences](docs/mrt3.md)
+The generator comparison covers the greedy step (temperature 0, top-k 1) with the measured conditioning, including every step’s logits and a continuation from the returned state. The upstream default sampler (temperature 1.3, top-k 40) samples differently by design. The converted weights carry Google’s attribution and CC BY 4.0 licence notice. [Streaming interface, per-clip results and licences](docs/mrt3.md)
 
 ## SAM 3 image segmentation
 

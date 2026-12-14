@@ -11,7 +11,7 @@ from interface import signature
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from pixai_work.export import Graph, OP, TT, add_tensor, fb, make_op
 
-TYPES = {"float32": TT.FLOAT32, "bool": TT.BOOL, "int32": TT.INT32, "int64": TT.INT64, "uint32": TT.UINT32}
+TYPES = {"float16": TT.FLOAT16, "float32": TT.FLOAT32, "bool": TT.BOOL, "int32": TT.INT32, "int64": TT.INT64, "uint32": TT.UINT32}
 POINTWISE = {
     "Add": "ADD",
     "Subtract": "SUB",

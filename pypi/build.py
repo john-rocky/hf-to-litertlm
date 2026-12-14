@@ -31,6 +31,7 @@ PAYLOAD = [
     "chronos3_work/fixtures/reference.py", "chronos3_work/fixtures/series.csv", "tools/gpu_graph/fc_int8.py",
     "scripts/mrt3_route.py", "docs/mrt3.md",
     *("mrt3_work/" + name for name in (
+        "generator_check.py", "generator-float16.json", "generator_int8.py", "generator_lower.py", "generator_reference.py", "generator_source.py", "generator_trace.py",
         "build.py", "check.py", "codec_source.py", "host.py", "interface.py", "inspect_graphs.py", "limits.py",
         "lower.py", "quantizer.py", "reference.py", "source_inputs.py", "trace.py", "source-sha256.json",
         "ATTRIBUTION.md", "LICENSE", "source/pyproject.toml", "source/uv.lock", "fixtures/sources.json",

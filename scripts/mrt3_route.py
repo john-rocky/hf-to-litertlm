@@ -1,9 +1,10 @@
-"""Build and compare the pinned Magenta RealTime 3 codec and style graphs."""
+"""Build and compare the pinned Magenta RealTime 3 codec, style and generator graphs."""
 
 import ctypes
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -21,12 +22,59 @@ def selected(model, task):
     return model == MODEL and task in (None, TASK)
 
 
+FAILED_COMPARISON = "mrt3-failed-comparison.json"
+
+
+def previous_report(out):
+    path = out / "convert_report.json"
+    if out.is_symlink() or path.is_symlink():
+        raise ValueError(f"Unexpected symbolic link at {out} or {path}")
+    if not path.exists():
+        return {}
+    record = json.loads(path.read_text())
+    if (
+        not isinstance(record, dict)
+        or record.get("model") != MODEL
+        or record.get("status") not in ("started", "accepted", "refused", "failed", "built", "converted_pass")
+        or not isinstance(record.get("decisions"), dict)
+        or not {"recipe", "timestamp", "output_dir", "stage"} <= record.keys()
+    ):
+        raise ValueError(f"Existing {path} is not an MRT3 conversion report")
+    return record
+
+
+def verify_ownership(out):
+    owned = set()
+    if report := previous_report(out):
+        owned.add("convert_report.json")
+        if report.get("failed_comparison") == FAILED_COMPARISON:
+            owned.add(FAILED_COMPARISON)
+    prior = out / LOCK_NAME
+    if prior.is_file() and not prior.is_symlink():
+        record = json.loads(prior.read_text())
+        if (
+            not isinstance(record, dict)
+            or not isinstance(record.get("source"), dict)
+            or record["source"].get("repo") != MODEL
+            or record.get("task") != TASK
+            or not isinstance(record.get("artifacts"), dict)
+        ):
+            raise ValueError(f"Invalid prior MRT3 lock at {prior}")
+        comparisons = record.get("comparison_files", [])
+        if not isinstance(comparisons, list) or not all(isinstance(name, str) for name in comparisons):
+            raise ValueError(f"Invalid comparison paths in {prior}")
+        owned.update(record["artifacts"])
+        owned.update(comparisons)
+        owned.add(LOCK_NAME)
+    for path in out.rglob("*"):
+        name = path.relative_to(out).as_posix()
+        if path.is_symlink() or name not in owned:
+            raise ValueError(f"Choose a dedicated MRT3 output directory. {out} also contains {name}")
+
+
 def publish(directory, out):
     """Exchange complete generations on the Linux conversion host."""
-    owned = {p.name for p in directory.iterdir()} | {"check", "mrt3-failed-comparison.json"}
-    unrelated = sorted(p.name for p in out.iterdir() if p.name not in owned)
-    if unrelated:
-        raise ValueError(f"Choose a dedicated codec output directory. {out} also contains {unrelated[0]}")
+    verify_ownership(out)
     # os.replace cannot replace a nonempty directory. Both generations reside
     # on the same filesystem; a failed exchange leaves the old one intact.
     exchange = ctypes.CDLL(None, use_errno=True).renameat2
@@ -35,6 +83,30 @@ def publish(directory, out):
     if exchange(at_fdcwd, os.fsencode(directory), at_fdcwd, os.fsencode(out), rename_exchange):
         errno = ctypes.get_errno()
         raise OSError(errno, os.strerror(errno), str(out))
+
+
+def read_generator_result(path):
+    # JSON objects normally discard earlier occurrences of duplicate keys.
+    def unique(items):
+        result = dict(items)
+        if len(result) != len(items):
+            raise ValueError("Duplicate name in generator comparison")
+        return result
+
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    from mrt3_work.host import CLIPS, PROMPTS
+
+    result = json.loads(path.read_text(), object_pairs_hook=unique)
+    rows = result.get("generator")
+    if not isinstance(rows, dict) or len(rows) != 4 or rows.keys() != set(CLIPS):
+        raise ValueError("Expected the four distinct generator clips")
+    for prompts in rows.values():
+        if not isinstance(prompts, dict) or len(prompts) != 5 or prompts.keys() != {*PROMPTS, "vibeace.wav"}:
+            raise ValueError("Expected all five distinct generator prompts per clip")
+        if not all(isinstance(row, dict) and row.get("pass") is True for row in prompts.values()):
+            raise ValueError("Failed generator pair")
+    return result
 
 
 def run(cv, args, report, out):
@@ -48,10 +120,11 @@ def run(cv, args, report, out):
     if args.recipe == "int8":
         refuse(
             "mrt3_precision",
-            "Dynamic int8 missed 95% encoder-token agreement, including the mixed-precision retry",
+            "Dynamic int8 missed 95% encoder-token agreement, including the mixed-precision retry. "
+            "The generator-only trial reached 95% agreement on 0 of 20 clip and style pairs.",
         )
-    if args.recipe != "float32":
-        refuse("mrt3_precision", f"Unsupported codec precision {args.recipe}")
+    if args.recipe not in ("float32", "float16"):
+        refuse("mrt3_precision", f"Unsupported generator precision {args.recipe}")
     if args.reference or args.check_script or args.source_check or args.smoke or args.curated:
         refuse("mrt3_check", "The codec route has its own audio and style fixtures")
     report["revision"] = REVISION
@@ -65,9 +138,12 @@ def run(cv, args, report, out):
     if not snapshot:
         from huggingface_hub import snapshot_download
 
-        snapshot = snapshot_download(
-            MODEL, revision=REVISION, allow_patterns=list(hashes), max_workers=1, token=False
-        )
+        try:
+            snapshot = snapshot_download(
+                MODEL, revision=REVISION, allow_patterns=list(hashes), max_workers=1, token=False
+            )
+        except Exception as exc:
+            cv.fail(f"Download of pinned MRT3 files failed: {exc}", stage="fetch")
     snapshot = Path(snapshot).expanduser().resolve()
     uncached = []
     for name, digest in hashes.items():
@@ -82,6 +158,11 @@ def run(cv, args, report, out):
         cv.write_report(report)
         print(json.dumps(report, indent=2))
         return 0
+    try:
+        verify_ownership(out)
+    except (OSError, ValueError) as exc:
+        report["stage"] = "publish"
+        cv.fail(str(exc), stage="publish")
     ref = ["uv", "run", "--project", str(WORK / "source"), "--frozen", "python"]
     env = dict(os.environ, CUDA_VISIBLE_DEVICES="", JAX_PLATFORMS="cpu", HF_HUB_OFFLINE="1")
     # uv must resolve the reference stack independently of the converter environment.
@@ -95,9 +176,12 @@ def run(cv, args, report, out):
         print(f"Magenta RealTime 3 {stage}", flush=True)
         rc = subprocess.run(command, env=env).returncode
         if rc:
-            if stage == "compare" and Path(command[-1]).is_file():
-                Path(command[-1]).replace(out / "mrt3-failed-comparison.json")
-                cv.fail("Magenta RealTime 3 fixture comparison failed", stage="compare", code=1)
+            if stage in ("compare", "generator_compare") and rc == 1:
+                if Path(command[-1]).is_file():
+                    verify_ownership(out)
+                    Path(command[-1]).replace(out / FAILED_COMPARISON)
+                    report["failed_comparison"] = FAILED_COMPARISON
+                cv.fail("Magenta RealTime 3 fixture comparison failed", stage=stage, code=1)
             cv.fail(f"Magenta RealTime 3 {stage} exited {rc}", stage=stage)
 
     out = out.resolve()
@@ -115,7 +199,39 @@ def run(cv, args, report, out):
                 "inspect", [sys.executable, WORK / "inspect_graphs.py", dest, check / "gpu-inspection.json"]
             )
             comparison = check / "comparison.json"
-            execute("compare", [*ref, WORK / "check.py", dest, fixtures, check, args.recipe, comparison])
+            execute("compare", [*ref, WORK / "check.py", dest, fixtures, check, "float32", comparison])
+        if traces.exists():
+            shutil.rmtree(traces)
+        generator_trace = work / "generator-trace"
+        execute("generator_trace", [*ref, WORK / "generator_trace.py", snapshot, generator_trace])
+        execute(
+            "generator_export",
+            [sys.executable, WORK / "generator_lower.py", generator_trace, dest, args.recipe],
+        )
+        if generator_trace.exists():
+            shutil.rmtree(generator_trace)
+        if not args.build_only:
+            execute(
+                "generator_inspect",
+                [
+                    sys.executable,
+                    WORK / "inspect_graphs.py",
+                    dest / "generator.tflite",
+                    check / "generator-gpu-inspection.json",
+                ],
+            )
+            execute("generator_reference", [*ref, WORK / "generator_reference.py", snapshot, check])
+            generator_result = check / "generator-comparison.json"
+            execute(
+                "generator_compare",
+                [*ref, WORK / "generator_check.py", dest, check, args.recipe, generator_result],
+            )
+            combined = json.loads(comparison.read_text())
+            try:
+                combined.update(read_generator_result(generator_result))
+            except (ValueError, TypeError, AttributeError, OSError) as exc:
+                cv.fail(str(exc), stage="generator_compare", code=1)
+            comparison.write_text(json.dumps(combined, allow_nan=False, indent=2) + "\n")
         files = {
             p.name: dict(size=p.stat().st_size, sha256=cv.sha256_file(p)) for p in sorted(dest.iterdir())
         }
@@ -124,6 +240,7 @@ def run(cv, args, report, out):
             WORK / "source/pyproject.toml",
             WORK / "source/uv.lock",
             WORK / "source-sha256.json",
+            WORK / "generator-float16.json",
             WORK / "LICENSE",
             WORK / "ATTRIBUTION.md",
             fixtures / "sources.json",
@@ -149,6 +266,12 @@ def run(cv, args, report, out):
             dict(
                 lock_version=cv.LOCK_VERSION,
                 task=TASK,
+                mrt3_stage=2,
+                comparison_files=sorted(
+                    ["check", *("check/" + p.relative_to(check).as_posix() for p in check.rglob("*"))]
+                )
+                if check.exists()
+                else [],
                 command=cv.lock_command(MODEL, REVISION, TASK, args.recipe),
                 source=dict(repo=MODEL, revision=REVISION, files=hashes, code_revision=SOURCE),
                 recipe=dict(
@@ -170,10 +293,15 @@ def run(cv, args, report, out):
         )
         if not args.build_only:
             published["comparison"] = str(out / "check/comparison.json")
+            published["sampling"] = combined.get("sampling")
+            published["conditioning"] = combined.get("conditioning")
+            published["parity"] = combined.get("scope")
+        published.pop("failed_comparison", None)
         (dest / "convert_report.json").write_text(json.dumps(published, indent=2) + "\n")
         try:
             publish(dest, out)
         except (OSError, ValueError) as exc:
+            report["stage"] = "publish"
             cv.fail(str(exc), stage="publish")
     print(f"{published['status']} {out}", flush=True)
     return 0

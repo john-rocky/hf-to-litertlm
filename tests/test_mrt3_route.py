@@ -146,6 +146,7 @@ def test_int8_refusal_before_fetch(tmp_path, monkeypatch):
         report["refusal"]["action"] == f"hf-to-litertlm {mrt3_route.MODEL} --revision {mrt3_route.REVISION}"
     )
     assert "95%" in report["refusal"]["detail"]
+    assert "generator-only trial" in report["refusal"]["detail"]
     assert not list(tmp_path.glob("*.tflite"))
 
 
@@ -248,6 +249,7 @@ def test_cold_cache_check_prints_report_without_download(tmp_path, monkeypatch, 
     assert json.loads(capfd.readouterr().out) == report
     assert report["decisions"]["verified_files"] == 0
     assert "resources/spectrostream/encoder.safetensors" in report["decisions"]["uncached_files"]
+    assert "checkpoints/mrt3_base.safetensors" in report["decisions"]["uncached_files"]
 
 
 def test_explicit_task_on_other_repo_uses_standard_dispatch(tmp_path):
@@ -277,7 +279,7 @@ def synthetic_build(tmp_path, monkeypatch):
     from types import SimpleNamespace
     import convert
 
-    state = {"mismatch": False, "generation": "first"}
+    state = {"mismatch": False, "generator_mismatch": False, "stages": [], "generation": "first"}
     out = tmp_path / "out"
     snapshot = tmp_path / "source"
     snapshot.mkdir()
@@ -298,12 +300,29 @@ def synthetic_build(tmp_path, monkeypatch):
     monkeypatch.setattr(convert, "_REPORT", None)
 
     def execute(command, **kwargs):
+        state["stages"].extend(p.stem for p in command if isinstance(p, Path) and p.suffix == ".py")
+        if mrt3_route.WORK / "inspect_graphs.py" in command:
+            assert command[0] == sys.executable
+        if mrt3_route.WORK / "generator_lower.py" in command:
+            state["generator_precision"] = command[-1]
+        if mrt3_route.WORK / "generator_check.py" in command:
+            if state.get("malformed"):
+                return SimpleNamespace(returncode=1)
+            if "matrix_json" in state:
+                command[-1].write_text('{"generator": ' + state["matrix_json"] + "}")
+                return SimpleNamespace(returncode=0)
+            from mrt3_work.generator_check import CLIPS, STYLES
+
+            rows = {c: {s: {"pass": not state["generator_mismatch"]} for s in STYLES} for c in CLIPS}
+            command[-1].write_text(json.dumps({"generator": rows}))
+            return SimpleNamespace(returncode=int(state["generator_mismatch"]))
         if mrt3_route.WORK / "reference.py" in command:
             command[-1].mkdir()
         if mrt3_route.WORK / "build.py" in command:
             command[-1].mkdir()
             (command[-1] / "encoder.tflite").write_text(state["generation"])
         if mrt3_route.WORK / "check.py" in command:
+            state["codec_precision"] = command[-2]
             command[-1].write_text(json.dumps({"pass": not state["mismatch"]}))
             return SimpleNamespace(returncode=int(state["mismatch"]))
         return SimpleNamespace(returncode=0)
@@ -336,7 +355,9 @@ def test_build_only_replaces_directory_and_retires_comparisons(synthetic_build):
     assert run() == 0
     first_inode = out.stat().st_ino
     state["generation"] = "second"
-    (out / "mrt3-failed-comparison.json").write_text("{}")
+    state["generator_mismatch"] = True
+    assert run() == 1
+    state["generator_mismatch"] = False
     assert run("--no-gate") == 0
     assert out.stat().st_ino != first_inode
     assert not (out / "check").exists()
@@ -402,3 +423,212 @@ def test_publish_preserves_unrelated_output_files(synthetic_build):
     assert notes.read_text() == "keep"
     assert (out / "encoder.tflite").read_text() == "first"
     assert (out / "magenta-realtime-3.lock.json").read_bytes() == old_lock
+
+
+def test_generator_runs_after_codec_and_preserves_prior_result_on_mismatch(synthetic_build):
+    run, state, out = synthetic_build
+    assert run() == 0
+    assert state["stages"][-6:] == [
+        "check",
+        "generator_trace",
+        "generator_lower",
+        "inspect_graphs",
+        "generator_reference",
+        "generator_check",
+    ]
+    previous = (out / "check/comparison.json").read_bytes()
+    assert json.loads(previous)["generator"]["libri1"]["Soft brushed jazz drums"]["pass"]
+    state["generator_mismatch"] = True
+    assert run() == 1
+    assert (out / "check/comparison.json").read_bytes() == previous
+    assert not json.loads((out / "mrt3-failed-comparison.json").read_text())["generator"]["libri1"][
+        "Soft brushed jazz drums"
+    ]["pass"]
+
+
+def test_report_and_docs_describe_sampling():
+    from mrt3_work.generator_check import SAMPLING
+
+    assert SAMPLING["checked"] == {"temperature": 0, "top_k": 1}
+    assert SAMPLING["upstream_default"] == {"temperature": 1.3, "top_k": 40}
+    docs = (ROOT / "docs/mrt3.md").read_text()
+    assert "temperature 1.3" in docs and "top-k 40" in docs
+
+
+def test_lock_records_generator_stage_and_help(synthetic_build):
+    run, _, out = synthetic_build
+    assert run() == 0
+    assert json.loads((out / mrt3_route.LOCK_NAME).read_text())["mrt3_stage"] == 2
+
+
+def test_help_names_generator():
+    proc = subprocess.run(
+        [sys.executable, ROOT / "scripts/convert.py", "--help"], capture_output=True, text=True
+    )
+    assert "Depthformer generator" in " ".join(proc.stdout.split())
+
+
+def test_stray_graph_without_lock_is_preserved(tmp_path):
+    dest, out = tmp_path / "new", tmp_path / "old"
+    for folder in (dest, out):
+        folder.mkdir()
+        (folder / "generator.tflite").write_text(folder.name)
+    with pytest.raises(ValueError):
+        mrt3_route.publish(dest, out)
+    assert (out / "generator.tflite").read_text() == "old"
+
+
+def test_download_error_records_build_failure(monkeypatch, tmp_path):
+    import errno
+    import convert
+    import huggingface_hub
+
+    def fail(*args, **kwargs):
+        raise OSError(errno.ENOSPC, "disk full")
+
+    monkeypatch.delenv("MRT3_SNAPSHOT", raising=False)
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", fail)
+    monkeypatch.setattr(sys, "argv", ["convert.py", mrt3_route.MODEL, "--out", str(tmp_path)])
+    with pytest.raises(SystemExit) as stopped:
+        convert.main()
+    report = json.loads((tmp_path / "convert_report.json").read_text())
+    assert stopped.value.code == 3 and report["failure"]["stage"] == report["stage"] == "fetch"
+
+
+def test_full_upstream_license():
+    import hashlib
+
+    assert (
+        hashlib.sha256((ROOT / "mrt3_work/LICENSE").read_bytes()).hexdigest()
+        == "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+    )
+
+
+@pytest.mark.parametrize("matrix", ["{}", '{"libri1": {}}', '{"libri1": {}, "libri1": {}}'])
+def test_incomplete_or_duplicate_matrix_fails_before_publish(synthetic_build, matrix):
+    run, state, out = synthetic_build
+    state["matrix_json"] = matrix
+    assert run() == 1
+    report = json.loads((out / "convert_report.json").read_text())
+    assert report["stage"] == report["failure"]["stage"] == "generator_compare"
+    assert not (out / mrt3_route.LOCK_NAME).exists()
+
+
+def test_malformed_generator_comparison_exit(synthetic_build):
+    run, state, out = synthetic_build
+    state["malformed"] = True
+    assert run() == 1
+    report = json.loads((out / "convert_report.json").read_text())
+    assert report["stage"] == report["failure"]["stage"] == "generator_compare"
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "extra_clip",
+        "extra_style",
+        "missing_style",
+        "wrong_style",
+        "repeated_clip",
+        "repeated_style",
+        "empty_styles",
+    ],
+)
+def test_pair_matrix_requires_each_named_pair(synthetic_build, fault):
+    from mrt3_work.generator_check import CLIPS, STYLES
+
+    run, state, out = synthetic_build
+    rows = {c: {p: {"pass": True} for p in STYLES} for c in CLIPS}
+    prompts = rows[CLIPS[0]]
+    if fault == "extra_clip":
+        rows["unexpected"] = prompts
+    elif fault == "extra_style":
+        prompts["unexpected"] = {"pass": True}
+    elif fault in ("wrong_style", "missing_style"):
+        del prompts[STYLES[-1]]
+        if fault == "wrong_style":
+            prompts["unexpected"] = {"pass": True}
+    elif fault == "empty_styles":
+        prompts.clear()
+    encoded = json.dumps(rows)
+    if fault in ("repeated_clip", "repeated_style"):
+        name = CLIPS[0] if fault == "repeated_clip" else STYLES[0]
+        label = json.dumps(name)
+        encoded = encoded.replace(label + ": ", label + ": {}, " + label + ": ", 1)
+    state["matrix_json"] = encoded
+    assert run() == 1
+    assert not (out / mrt3_route.LOCK_NAME).exists()
+
+
+def test_output_matching_incoming_name_requires_prior_lock(synthetic_build):
+    run, state, out = synthetic_build
+    assert run() == 0
+    lock_path = out / mrt3_route.LOCK_NAME
+    lock = json.loads(lock_path.read_text())
+    del lock["artifacts"]["encoder.tflite"]
+    lock_path.write_text(json.dumps(lock))
+    state["generation"] = "replacement"
+    assert run() == 3
+    assert (out / "encoder.tflite").read_text() == "first"
+
+
+@pytest.mark.parametrize(
+    "name", ["convert_report.json", "check/personal.txt", "mrt3-failed-comparison.json", "generator.tflite"]
+)
+def test_unowned_files_survive_cli(synthetic_build, name):
+    run, _, out = synthetic_build
+    path = out / name
+    path.parent.mkdir(parents=True)
+    path.write_text("my content")
+    assert run() == 3
+    assert path.read_text() == "my content"
+
+
+def test_failed_first_conversion_can_be_retried(synthetic_build):
+    run, state, out = synthetic_build
+    state["generator_mismatch"] = True
+    assert run() == 1
+    state["generator_mismatch"] = False
+    assert run() == 0
+    assert not (out / "mrt3-failed-comparison.json").exists()
+
+def test_unowned_failure_diagnostic_survives_prior_success(synthetic_build):
+    run, _, out = synthetic_build
+    assert run() == 0
+    stray = out / mrt3_route.FAILED_COMPARISON
+    stray.write_text("keep my notes")
+    assert run() == 3
+    assert stray.read_text() == "keep my notes"
+
+
+def test_unrelated_json_report_survives_cli(synthetic_build):
+    run, _, out = synthetic_build
+    out.mkdir()
+    path = out / "convert_report.json"
+    contents = json.dumps({"model": mrt3_route.MODEL, "status": "my notes"})
+    path.write_text(contents)
+    assert run() == 3 and path.read_text() == contents
+
+
+def test_incomplete_prior_lock_preserves_artifacts(synthetic_build):
+    run, _, out = synthetic_build
+    assert run() == 0
+    lock = out / mrt3_route.LOCK_NAME
+    record = json.loads(lock.read_text())
+    del record["artifacts"]
+    lock.write_text(json.dumps(record))
+    assert run() == 3
+    assert json.loads(lock.read_text()) == record
+    assert (out / "encoder.tflite").read_text() == "first"
+
+def test_float16_recipe_keeps_codec_float32_and_locks_retained_weights(synthetic_build):
+    import hashlib
+
+    run, state, out = synthetic_build
+    assert run("--recipe", "float16") == 0
+    assert state["codec_precision"] == "float32" and state["generator_precision"] == "float16"
+    lock = json.loads((out / mrt3_route.LOCK_NAME).read_text())
+    path = Path("mrt3_work/generator-float16.json")
+    assert lock["mrt3_stage"] == 2 and lock["recipe"]["id"] == "float16"
+    assert lock["recipe"]["scripts"][path.as_posix()] == hashlib.sha256((ROOT / path).read_bytes()).hexdigest()
+    assert "--recipe float16" in lock["command"]

@@ -1,12 +1,12 @@
-# Magenta RealTime 3 codec and style graphs
+# Magenta RealTime 3 codec, style and music generator graphs
 
-The stage 1 route builds three SpectroStream streaming graphs and copies the five MusicCoCa LiteRT graphs and the SentencePiece model from Google’s pinned release. Run the following from the converter checkout on Linux x86-64 with Python 3.12 and uv.
+The CPU route builds a Depthformer generator and three float32 SpectroStream streaming graphs. The default generator uses float32 weights. It also copies the five MusicCoCa LiteRT graphs and the SentencePiece model from Google’s pinned release. Run the following from the converter checkout on Linux x86-64 with Python 3.12 and uv.
 
 ```sh
 uv run python scripts/convert.py google/magenta-realtime-3 --revision d432ee581d834114ee99e1b11cca1b1d91f5b61b
 ```
 
-Use `--check` to print eligibility, verified cache entries and missing files without downloading weights. A conversion fetches the model card, the three standalone SpectroStream safetensors and the MusicCoCa resources. It verifies each digest, runs the pinned source in a separate CPU environment and writes the verified graphs, source comparison, initial state, attribution and lock under `out/magenta-realtime-3/`. An existing local snapshot may be supplied with `MRT3_SNAPSHOT`. [Model card and Terms of Use](https://huggingface.co/google/magenta-realtime-3/blob/d432ee581d834114ee99e1b11cca1b1d91f5b61b/README.md) · [Pinned source](https://github.com/magenta/magenta-realtime/tree/2adbefaa4d312f8f795deb201d239560e58370eb)
+Use `--check` to print eligibility, verified cache entries and missing files without downloading weights. A conversion fetches the model card, the generator checkpoint, the three standalone SpectroStream safetensors and the MusicCoCa resources. It verifies each digest, runs the pinned source in a separate CPU environment and writes the verified graphs, source comparison, initial state, attribution and lock under `out/magenta-realtime-3/`. An existing local snapshot may be supplied with `MRT3_SNAPSHOT`. [Model card and Terms of Use](https://huggingface.co/google/magenta-realtime-3/blob/d432ee581d834114ee99e1b11cca1b1d91f5b61b/README.md) · [Pinned source](https://github.com/magenta/magenta-realtime/tree/2adbefaa4d312f8f795deb201d239560e58370eb)
 
 ## Streaming interface
 
@@ -54,7 +54,7 @@ Dynamic int8 quantized both activations and weights in the convolution and fully
 | nutcracker | 2078/6400 | 32.46875% | 5.261219 | 29.607 | 31.098 | fail |
 | humpback | 2322/6400 | 36.28125% | 5.314013 | 33.315 | 33.262 | fail |
 
-The route records static GPU inspection for all eight graphs in `check/gpu-inspection.json`. The figures above measure Linux CPU inference. Stage 1 covers codec and style processing. The 2.3B encoder-decoder language model and the real-time accompaniment host are future work.
+The route records static GPU inspection for all eight graphs in `check/gpu-inspection.json`. The figures above measure Linux CPU inference. These eight graphs comprise the codec and style stage.
 
 ## Whole clips and live state
 
@@ -79,3 +79,49 @@ The four float32 clips had 0 differing codes across 25,600 entries. The comparis
 ## Phone fixture files
 
 The one-shot CPU runner takes a runtime directory, graph, input directory and output directory. Typed fixture files use numeric filenames such as `0.f32`. Each manifest entry records the original tensor name, type, shape, tensor index, subgraph ordinal and `runner_ordinal`. Inputs use the graph’s signature order and outputs use primary subgraph order. Both mapper inputs have the fixed shape `[1, 768]`, or 3,072 bytes each. An input error reports the tensor’s name, shape and expected byte count. [Runner](../mrt3_work/phone/once.cc) · [Signature mapping](../mrt3_work/phone/ordinals.py)
+
+## Music generator
+
+The route exports one 25 Hz step of the 2,306,516,694-parameter Depthformer. It reads only the generator weights from the verified checkpoint. The file stores large weight buffers at 64-bit offsets after the LiteRT operator tables. The conditioning encoder and temporal decoder each have ten 3072-wide layers. Six 1024-wide depth layers predict twelve codebooks in succession for each frame.
+
+Supply the int32 conditioning tensor shaped `[1,1,24]`, int32 forced unique IDs shaped `[1,12]`, and the 186 state arrays from `generator-initial.npz` in numerical order. Convert initial boolean masks to int32. The conditioning row packs twelve MusicCoCa codes and eight audio codes, all offset by seven, followed by the role and three scale tokens. The checked case uses masked role 6 and scale IDs 26, 16 and 21 for style, audio and role. Every forced ID of −1 selects the graph's argmax for that codebook. Codebook q's unique ID is its raw audio code plus 6+1024q.
+
+Each step returns unique IDs shaped `[1,1,12]`, logits shaped `[1,1,12,1024]` and the next state. Reuse the step for sequential prefill. A forced prefix must use the unique IDs above. The decoder carries its previous output frame across steps, independently of the current encoder audio input. Depth attention starts fresh within each frame.
+
+The CPU check crosses four source clips with the five stage 1 style prompts, starting from SOS for every pair. It compares all twelve first-frame logits with matched prefixes and all 600 token positions in an independent, free-running two-second generation. Each float32 pair requires a maximum absolute first-frame logit error of 0.001 and at least 99.9% greedy token agreement. The separate dynamic int8 experiment requires at least 95% agreement per pair. [Fixed limits](../mrt3_work/limits.py)
+
+The float32 step matched 12,000 of 12,000 generated tokens. Its largest fixed-input logit error was 8.5830688e-05. When each runtime carried its own state across the 50 frames, the largest logit difference was 0.001868844. Every argmax decision still matched. At the frame with that largest difference (libri1, syncopated bass, frame 42 counting from zero), replaying the step with the upstream input state and codebook prefix on both sides gave a maximum logit error of 0.0000610352. Each table entry gives matching token positions out of 600.
+
+**Float32 token agreement**
+
+| Clip | Soft brushed jazz drums | SOLO cello in a stone chapel | syncopated bass, bright horns | Ambient café — slow and spacious | vibeace.wav |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| libri1 | 600 | 600 | 600 | 600 | 600 |
+| vibeace | 600 | 600 | 600 | 600 | 600 |
+| nutcracker | 600 | 600 | 600 | 600 | 600 |
+| humpback | 600 | 600 | 600 | 600 | 600 |
+
+**Dynamic int8 token agreement**
+
+| Clip | Soft brushed jazz drums | SOLO cello in a stone chapel | syncopated bass, bright horns | Ambient café — slow and spacious | vibeace.wav |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| libri1 | 71 | 110 | 21 | 62 | 67 |
+| vibeace | 45 | 69 | 72 | 85 | 90 |
+| nutcracker | 45 | 89 | 37 | 45 | 55 |
+| humpback | 44 | 137 | 49 | 33 | 54 |
+
+The generator-only dynamic int8 trial quantized fully connected weights per output channel and activations at runtime. Agreement ranged from 3.50% to 22.83%, with 0/20 pairs reaching 95%. The full route refuses int8 before fetching weights. The CPU graph's maximum tensor rank is five. Static GPU inspection recorded 1,300 findings.
+
+Parity covers the greedy step (temperature 0, top-k 1) with the measured conditioning. The upstream default sampler (temperature 1.3, top-k 40) samples differently by design. The four clips and five prompts use masked role and embedded guidance 3/1/2. Separate first-frame fixtures change the role to bass and set each guidance scale to zero individually. A forced branch overrides codebook zero with a non-greedy ID and compares the remaining decisions and the following frame.
+
+The shared-prefix comparison checks all 50 steps. If a greedy ID differs, the checker also carries a state forced to the upstream trajectory. The independent greedy rollout supplies the 600 token decisions and its final state supplies a 51st comparison. Float32 allows 0.01 maximum absolute rollout logit error. Float16-weight trials keep the codec and generator arithmetic in float32 and require at least 99.9% agreement per pair and at most 0.0625 absolute logit error. At 600 decisions per pair, 599 matches give 99.833% and fail. [Limits and rounding budgets](../mrt3_work/limits.py)
+
+The historical task name `mrt3-codec` now exports stage 2, including the generator. The lock records `mrt3_stage: 2`. To reproduce a stage 1 codec-only lock, check out its `converter.repo_commit` and run `python scripts/verify_lock.py PATH_TO_LOCK` in the pinned environment.
+
+## Float16 generator weights
+
+Add `--recipe float16` to the checked command above. The codec and style graphs use the same files as the float32 recipe. The generator stores most learned weights in binary16. Each such tensor feeds a LiteRT DEQUANTIZE operation whose output is float32. All floating-point activations and streaming state stay in float32.
+
+Rounding every weight produced 10,907/12,000 free-running token matches. Keeping the normalization parameters in float32 brought the maximum shared-prefix logit error from 0.041568 to 0.029490. That trial matched 10,473/12,000 free-running IDs across 14 exact pairs. One changed early token can affect the rest of a rollout.
+
+The mixed recipe also retains eleven projections in the depth decoder. Layer numbers start at zero. Layer 0 retains query and combined key/value. Layer 1 retains query, key/value, attention output and the second feed-forward projection. Layer 2 retains attention output and the first feed-forward projection. Layer 3 retains key/value. Layer 4 retains attention output and the second feed-forward projection. On the 1,000 upstream-prefix frames used to select these layers, the mixed depth decoder chose all 12,000 source IDs. The export checks the full float32 value digest of every retained checkpoint parameter. The checked command publishes only after the 20 greedy rollouts, continuations and conditioning fixtures pass. [Retained checkpoint parameters](../mrt3_work/generator-float16.json)

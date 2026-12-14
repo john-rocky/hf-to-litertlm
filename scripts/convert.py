@@ -2382,8 +2382,9 @@ def convert_model(sources):
     ap.add_argument("--revision",
                     help="commit sha, branch or tag to convert (default: main, resolved "
                          "to its commit sha; the lock records the sha)")
-    ap.add_argument("--recipe", choices=sorted([*RECIPES, "float32"]),
-                    help="Parler-TTS defaults to float32. The stock export defaults to int8 (dynamic_wi8_afp32). "
+    ap.add_argument("--recipe", choices=sorted([*RECIPES, "float32", "float16"]),
+                    help="Magenta RealTime 3 float16 stores half-precision generator weights with float32 compute. "
+                         "Parler-TTS defaults to float32. The stock export defaults to int8 (dynamic_wi8_afp32). "
                          "int8-wo = int8 weights "
                          "with float32 compute (weight_only_wi8_afp32); stock int4 = the "
                          "blockwise-32 OCTAV recipe with an int8 embedding; the pinned Aurora2 QAT int4 "
@@ -2435,7 +2436,7 @@ def convert_model(sources):
                     help="build and lock only, no exit gate and no check "
                          "(scripts/verify_lock.py rebuilds this way)")
     ap.add_argument("--task", choices=("text", "asr", "vlm", "tts", "image-tagger", "forecast", "parler-tts", "image-segmentation", "mrt3-codec"),
-                    help="mrt3-codec = pinned SpectroStream codec and MusicCoCa style graphs; "
+                    help="mrt3-codec = pinned SpectroStream codec, MusicCoCa style graphs and Depthformer generator (stage 2); "
                          "image-segmentation = text-prompted SAM 3 instances; "
                          "forecast = the pinned Chronos-3 numeric forecasters; "
                          "parler-tts = pinned Parler speech synthesis graphs; "
@@ -2489,6 +2490,8 @@ def convert_model(sources):
     parler = args.task == "parler-tts" or (args.task is None and args.model in parler_route.PINS)
     sam3 = sam3_route.selected(args.model, args.task)
     mrt3 = mrt3_route.selected(args.model, args.task)
+    if args.recipe == "float16" and not mrt3:
+        ap.error("--recipe float16 is available for Magenta RealTime 3")
     if args.recipe == "float32" and not (parler or sam3 or mrt3):
         ap.error("--recipe float32 is available for Parler-TTS, SAM 3 and Magenta RealTime 3")
     if parler or sam3 or mrt3:
@@ -2515,7 +2518,16 @@ def convert_model(sources):
         "decisions": {},
         "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
     }
-    retire_report_identities(report)
+    if mrt3:
+        try:
+            previous = mrt3_route.previous_report(out_dir)
+        except (OSError, ValueError) as exc:
+            print(f"FAIL publish: {exc}", file=sys.stderr)
+            sys.exit(3)
+        if previous.get("failed_comparison") == mrt3_route.FAILED_COMPARISON:
+            report["failed_comparison"] = mrt3_route.FAILED_COMPARISON
+    else:
+        retire_report_identities(report)
     _REPORT = report
     write_report(report)
     # hf_xet stalls on multi-GB downloads on this host; plain HTTP is set before the import

@@ -1,5 +1,6 @@
 {
   "README.md": "a731074c82186f62f3abd857c36a0f2d5d84a355037f2c2f0e7a5b8ac9be3a7a",
+  "checkpoints/mrt3_base.safetensors": "7cf961f6b16a21e51ed10832051a9a7f7147e0d869d54d16d040edb411ab1b96",
   "resources/musiccoca/audio_preprocessor.tflite": "656ca4c358451c2b85932e66efcfd2ba62492f4435953d775bfc1d3c08329a30",
   "resources/musiccoca/mapper.tflite": "2f9743cc8f121a588b69c7f4d79a2a4111ce81864cbde8830054cd5e97f3d717",
   "resources/musiccoca/music_encoder.tflite": "0d4501af799834e383d904c34ee826c61eb53c69682bf15a981a46c1bb32793a",
