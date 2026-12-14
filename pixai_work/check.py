@@ -16,6 +16,7 @@ def inspect(path):
     names = {v: k for k, v in vars(fb.BuiltinOperator).items() if isinstance(v, int)}
     ops, weights = Counter(), Counter()
     float_filters = 0
+    float_matrices = 0
     versions = {}
     high_rank, dynamic = [], []
     max_rank = 0
@@ -42,6 +43,8 @@ def inspect(path):
                     storage = model.Buffers(t.Buffer())
                     if name == "CONV_2D" and t.Type() == fb.TensorType.FLOAT32 and (storage.DataLength() or storage.Size()):
                         float_filters += 1
+                    if name == "FULLY_CONNECTED" and t.Type() == fb.TensorType.FLOAT32 and (storage.DataLength() or storage.Size()):
+                        float_matrices += 1
                     if t.Type() == fb.TensorType.INT8 and (storage.DataLength() or storage.Size()):
                         weights[name + "_direct_int8"] += 1
     analysis = _pywrap_analyzer_wrapper.ModelAnalyzer(str(path), True, True)
@@ -49,7 +52,7 @@ def inspect(path):
     gpu = ("looks compatible with GPU delegate" in analysis and not warnings and not high_rank
            and not dynamic and not {"GATHER_ND", "BROADCAST_TO", "CUSTOM"}.intersection(ops))
     return dict(runtime=version("ai-edge-litert"), ops=dict(sorted(ops.items())), max_rank=max_rank,
-                high_rank=high_rank, dynamic=dynamic,
+                high_rank=high_rank, dynamic=dynamic, float32_fc_weights=float_matrices,
                 op_versions={k: sorted(v) for k, v in sorted(versions.items())}, analyzer_warnings=warnings, gpu_static_pass=gpu, direct_int8=dict(weights), float32_conv_filters=float_filters)
 
 

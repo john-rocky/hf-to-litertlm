@@ -220,6 +220,10 @@ uv run python scripts/convert.py pixai-labs/pixai-tagger-v1.0 --revision 9fe10ad
 
 The command runs the pinned PixAI pipeline on four drawings, exports float32 and dynamic-int8 LiteRT graphs, then checks each on CPU. Both accept a single 1008×1008 RGB image as NHWC float32 in [0, 1] after aspect-preserving resize and black padding. They return 30,877 logits in the order of `config.json`'s `tags`. Outputs and per-image comparisons are under `out/pixai-tagger-v1.0/`. [Input, output and check criteria](docs/pixai-tagger.md)
 
+## Chronos-3 time-series forecasts
+
+The pinned base and large checkpoints export LiteRT forecasts for a single numeric series. The CPU check compares the raw quantile heads and scores held-out forecasts against the PyTorch source. [Commands, input contract and measurements](docs/chronos3.md)
+
 ## Speech recognition models
 
 The same command converts transformers' `ParakeetForTDT` checkpoints: nvidia/parakeet-tdt-0.6b-v3 and finetunes saved with transformers. MediaPipe's `AudioTranscriber` runs the file ([example](docs/convert.md#speech-recognition-models)).

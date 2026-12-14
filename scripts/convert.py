@@ -3,7 +3,7 @@
 
     uv sync
     uv run python scripts/convert.py <hf_model_id> [--revision SHA] [--recipe int8|int4]
-                                     [--out DIR] [--min-correct N] [--smoke] [--check] [--task text|asr|vlm|tts]
+                                     [--out DIR] [--min-correct N] [--smoke] [--check] [--task text|asr|vlm|tts|image-tagger|forecast]
 
 -> out/<name>/<name>_<recipe>.litertlm, <name>.lock.json, convert_report.json.
 
@@ -127,6 +127,7 @@ from source_files import verified_tree_files  # noqa: E402
 from failure_line import failure, first_line  # noqa: E402
 from verify_quality import DEFAULT_VERIFIER  # noqa: E402
 import asr_route  # noqa: E402
+import chronos3_route  # noqa: E402
 import pixai_route  # noqa: E402
 import vlm_route  # noqa: E402
 import tts_route  # noqa: E402
@@ -2403,8 +2404,9 @@ def convert_model(sources):
     ap.add_argument("--no-gate", action="store_true",
                     help="build and lock only, no exit gate and no check "
                          "(scripts/verify_lock.py rebuilds this way)")
-    ap.add_argument("--task", choices=("text", "asr", "vlm", "tts", "image-tagger"),
-                    help="image-tagger = the PixAI ViTDetCls float32 and dynamic-int8 tagger; "
+    ap.add_argument("--task", choices=("text", "asr", "vlm", "tts", "image-tagger", "forecast"),
+                    help="forecast = the pinned Chronos-3 numeric forecasters; "
+                         "image-tagger = the PixAI ViTDetCls float32 and dynamic-int8 tagger; "
                          "vlm = a Qwen3.5 or Granite Docling v2 fast_vlm image bundle; text = use the text route; "
                          "asr = a standalone speech "
                          "recognition model -> a Speech2TextMetadata bundle (scripts/asr_route.py, "
@@ -2541,12 +2543,21 @@ def convert_model(sources):
     files = {s.rfilename for s in (info.siblings or [])}
     cfg_peek = {}
     cfg_text = None
-    if args.task in (None, "vlm", "image-tagger"):
+    if args.task in (None, "vlm", "image-tagger", "forecast"):
         cfg_text = hub_text(args.model, "config.json", sha)
         try:
             cfg_peek = json.loads(cfg_text or "{}")
         except json.JSONDecodeError as e:
             fail(f"invalid config.json: {e}", stage="fetch", code=2)
+        if args.task in (None, "forecast") and chronos3_route.supports(cfg_peek):
+            if args.model in chronos3_route.PINS:
+                sys.exit(chronos3_route.run(sys.modules[__name__], args, report, api, out_dir, files))
+            if args.task is None:
+                print(f"Chronos-3 configuration detected in {args.model}. Only the two pinned Amazon "
+                      "checkpoints use the forecast route. Continuing with standard model dispatch.")
+        if args.task == "forecast":
+            refuse(report, "forecast_config", "forecast requires a pinned Chronos-3 checkpoint and config",
+                   chronos3_route.pinned_command(args.model))
         if args.task in (None, "image-tagger") and pixai_route.supports(cfg_peek):
             if args.model == pixai_route.MODEL:
                 sys.exit(pixai_route.run(sys.modules[__name__], args, report, api, out_dir, cfg_peek, files))
