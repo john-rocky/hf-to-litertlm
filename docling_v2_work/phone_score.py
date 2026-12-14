@@ -37,7 +37,8 @@ def prefix_within_tolerance(ids, teacher, n, piece):
 
 
 def read_answer(directory, stem):
-    raw = (directory / f"{stem}.stream").read_bytes()
+    # The Android PTY can translate LF to CRLF, including inside a streamed piece.
+    raw = (directory / f"{stem}.stream").read_bytes().replace(b"\r\n", b"\n")
     # OpenCL can log to stdout before the first callback. Strip only complete
     # leading INFO lines immediately followed by a yellow piece.
     raw = re.sub(rb"\A(?:INFO: [^\n\x1b]*\n)+(?=\x1b\[33m)", b"", raw, count=1)
@@ -46,7 +47,7 @@ def read_answer(directory, stem):
     pieces = re.findall(rb"\x1b\[33m(.*?)\x1b\[0m", raw, re.DOTALL)
     if raw != b"".join(b"\x1b[33m" + p + b"\x1b[0m" for p in pieces) + b"\n":
         raise ValueError(f"{stem}: unexpected advanced_main stream framing")
-    log = (directory / f"{stem}.log").read_bytes()
+    log = (directory / f"{stem}.log").read_bytes().replace(b"\r\n", b"\n")
     text = b"".join(pieces)
     # advanced_main emits the benchmark after the entire capture. A line
     # inside the answer can itself look like an INFO message.

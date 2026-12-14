@@ -1,8 +1,11 @@
 """Granite Docling v2 family selection and the encoder/decoder shape contract."""
 import copy
+import hashlib
 import json
 import os
 from pathlib import Path
+import shlex
+import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -323,6 +326,70 @@ class GraniteDoclingRoute(unittest.TestCase):
             stream.write_bytes(b"\x1b[33mline one\nINFO: [image:1] line two\x1b[0m\n")
             self.assertEqual(read_answer(path, "table"), ("line one\nINFO: [image:1] line two",
                                                              ["line one\nINFO: [image:1] line two"]))
+
+    def test_phone_memory_dry_run(self):
+        work = ROOT / "docling_v2_work"
+        fixtures = work / "fixtures"
+        prompts = json.loads((fixtures / "prompts.json").read_text())
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            check = path / "check"
+            check.mkdir()
+            remote = "/data/local/tmp/docling with spaces"
+            for tokens, backend in ((256, "cpu"), (256, "gpu"), (64, "cpu")):
+                with self.subTest(tokens=tokens, backend=backend):
+                    cases = {name: {"prompt": prompt, "image_tokens": tokens,
+                                    "sha256": hashlib.sha256((fixtures / name).read_bytes()).hexdigest()}
+                             for name, prompt in prompts.items()}
+                    (check / "source.json").write_text(json.dumps({"images": cases}))
+                    plan = subprocess.check_output(
+                        [work / "phone_check.sh", "--dry-run", "DEVICE", path / "model", backend, "cpu"],
+                        env=dict(os.environ, DOCLING_REMOTE_DIR=remote), text=True)
+                    commands = [shlex.split(line) for line in plan.splitlines()]
+                    launches = [i for i, cmd in enumerate(commands) if cmd[3:5] == ["shell", "-tt"]]
+                    self.assertEqual(len(launches), 4)
+                    for i in launches:
+                        args = shlex.split(commands[i][5])
+                        if tokens == 256 and backend == "cpu":
+                            self.assertIn(f"--cache_dir={remote}", args)
+                            self.assertNotIn("--disable_cache=true", args)
+                        else:
+                            self.assertIn("--disable_cache=true", args)
+                    if tokens == 64:
+                        self.assertNotIn("/proc/meminfo", plan)
+                        continue
+                    self.assertIn("/proc/meminfo", commands[0][-1])
+                    for i in launches:
+                        self.assertIn("/proc/meminfo", commands[i - 1][-1])
+                    guard = commands[launches[0] - 1][-1]
+                    for meminfo, allowed in (("MemAvailable:  1280000 kB", False),
+                                              ("MemAvailable: 7340031 kB", False),
+                                              ("MemAvailable: 7340032 kB", True),
+                                              ("MemTotal: 16000000 kB", False)):
+                        (path / "meminfo").write_text(meminfo + "\n")
+                        local_guard = guard.replace("/proc/meminfo", shlex.quote(str(path / "meminfo")))
+                        result = subprocess.run(["sh", "-c", local_guard], capture_output=True, text=True)
+                        self.assertEqual(result.returncode == 0, allowed)
+                        if not allowed:
+                            self.assertIn("MemAvailable", result.stderr)
+
+    def test_pixel_gpu_pty_captures(self):
+        from docling_v2_work.phone_score import read_answer
+
+        # Original streams and the capture/count lines from the independent phone logs.
+        captures = json.loads((ROOT / "tests/fixtures/docling-pixel-gpu.json").read_text())
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            for stem, capture in captures.items():
+                (path / f"{stem}.stream").write_bytes(capture["stream"].encode())
+                for newline in ("\n", "\r\n"):
+                    with self.subTest(stem=stem, log_newline=repr(newline)):
+                        log = capture["log"].replace("\n", newline)
+                        (path / f"{stem}.log").write_bytes(log.encode())
+                        text, pieces = read_answer(path, stem)
+                        self.assertEqual(pieces[0], "<doclang>")
+                        self.assertEqual(pieces[-1], "</doclang>")
+                        self.assertIn(f"Captured model output: {text}{newline}", log)
 
     def test_phone_stream_with_opencl_startup(self):
         from docling_v2_work.phone_score import read_answer

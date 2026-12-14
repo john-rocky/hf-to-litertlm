@@ -198,6 +198,10 @@ docling_v2_work/phone_check.sh SERIAL out/granite-docling-v2-500m/granite-doclin
 
 The phone check compares each page's first 32 tokens with the source model's. Text tokens must match exactly. A box coordinate may differ by up to 2 of 512 units, and the report lists each such shift. With the 500M on a Pixel 8a, the text of all four pages matched the source exactly. On one page, box coordinates came out one unit off: one coordinate with the GPU decoder and three with the CPU decoder. On a Pixel 11 Pro with the GPU decoder, the first 32 tokens matched exactly.
 
+The 2B bundle has six prefill signatures and one decode signature. On x86-64 with LiteRT-LM v0.19.0 (2026-12-15), CPU decoding with CPU vision peaked at 17.65 GiB RSS on the paragraph with caching disabled. The CPU phone check now shares packed weights across signatures in its temporary remote directory. The same host run peaked at 5.24 GiB building the cache and 6.22 GiB reopening it. Allow space for the 3.21 GiB bundle plus the cache (3.28 GiB on x86-64).
+
+For either 2B decoder, the script requires 7 GiB of `MemAvailable` before transfer and before each page. This rounds up the host CPU measurement. Android and GPU memory use can differ. With the GPU decoder and CPU vision, the Pixel 11 Pro passed all four pages at 149–158 prefill and about 4 decode tokens/s. The uncached 11 Pro CPU run and the 8a GPU run both rebooted under memory pressure. The 8a started with 1.28 GB available and would now refuse the run.
+
 ## Qwen3.5 image bundles
 
 ```sh

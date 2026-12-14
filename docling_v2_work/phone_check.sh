@@ -85,6 +85,8 @@ if set(names) != prompts.keys():
     sys.exit("Expected the four fixed Docling images in the prompt manifest")
 if prompts != {n: c["prompt"] for n, c in cases.items()}:
     sys.exit("Image/prompt manifest differs from the CPU reference")
+tile_tokens, = {case["image_tokens"] for case in cases.values()}
+sys.stdout.buffer.write(f"{tile_tokens}\0".encode())
 for name in names:
     digest = hashlib.sha256((fixtures / name).read_bytes()).hexdigest()
     if digest != cases[name]["sha256"]:
@@ -94,9 +96,27 @@ for name in names:
     sys.stdout.buffer.write(shlex.quote(arg).encode() + b"\0")
 PY
 inputs=()
-while IFS= read -r -d '' arg; do inputs+=("$arg"); done <"$scratch/inputs"
+{
+    IFS= read -r -d '' tile_tokens
+    while IFS= read -r -d '' arg; do inputs+=("$arg"); done
+} <"$scratch/inputs"
+
+# The 2B tile has 256 image tokens. Give its CPU decoder a shared XNNPACK
+# weight cache, scoped to this bundle by the exclusive remote directory.
+cache_flag=--disable_cache=true
+if [[ $tile_tokens == 256 && $backend == cpu ]]; then cache_flag="--cache_dir=$remote_q"; fi
+
+check_memory() {
+    if [[ $tile_tokens == 256 ]]; then
+        local command='need=7340032; set -- $(grep "^MemAvailable:" /proc/meminfo); '
+        command+='[ "$3" = kB ] && [ "$2" -ge "$need" ] || '
+        command+='{ echo "Docling 2B requires $need kB (MemAvailable ${2:-unknown} kB)" >&2; exit 1; }'
+        device shell "$command"
+    fi
+}
 
 # Exclusive mkdir keeps two invocations from deleting each other's files.
+check_memory
 device shell "mkdir -- $remote_q"
 owned=true
 if ! "$dry_run"; then mkdir -p -- "$logs"; fi
@@ -110,9 +130,10 @@ for i in "${!images[@]}"; do
     command="cd $remote_q && stty -opost && export LD_LIBRARY_PATH=$bin_q TMPDIR=$remote_q &&"
     command+=" $bin_q/litert_lm_advanced_main --model_path=$remote_q/model.litertlm"
     command+=" --backend=$backend --vision_backend=$vision_backend --sampler_top_k=1"
-    command+=" --max_output_tokens=128 --num_cpu_threads=8 --disable_cache=true --async=true"
+    command+=" --max_output_tokens=128 --num_cpu_threads=8 $cache_flag --async=true"
     command+=" --benchmark --min_log_severity=2 ${inputs[i]} 2>$remote_q/$stem.log"
     command+=" || { rc=\$?; cat $remote_q/$stem.log >&2; exit \$rc; }"
+    check_memory
     if "$dry_run"; then
         printf '%s </dev/null >%q\n' "$(device shell -tt "$command")" "$logs/$stem.stream"
     else
