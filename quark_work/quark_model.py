@@ -209,6 +209,9 @@ class Quark(nn.Module):
         # The runtime pads a short prefill with position zero. Advance the
         # convolution state only through the last real position.
         length = real_token_count(input_pos)
+        # LiteRT-LM restarts positions on a new session but reuses the state
+        # buffers. Drop the convolution rows of the previous session there.
+        fresh = (input_pos[0] == zero).float()
         tail = length + torch.arange(self.cfg["conv_kernel_size"] - 1, dtype=torch.int32)
         x = self.norm_emb(self.embed_tokens(tokens))
         anchor = None
@@ -222,7 +225,8 @@ class Quark(nn.Module):
                                               sliding if layer.local else mask, start, kv_cache[k], kv_cache[v])
             if layer.local:
                 name = f"conv_{i}"
-                conv, new[name] = mixer.conv(h, kv_cache[name], tail)
+                rows = kv_cache[name]
+                conv, new[name] = mixer.conv(h, rows - rows * fresh, tail)
                 y = conv + mixer.mix.sigmoid() * (y - conv)
             x = layer.finish(x, y)
         out = {"kv_cache": new}
