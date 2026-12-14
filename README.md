@@ -299,26 +299,24 @@ Convert the pinned `facebook/sam3` image detector from your local snapshot. One 
 SAM3_SNAPSHOT=/path/to/3c879f39826c281e95690f02c7821c4de09afae7 uv run python scripts/convert.py facebook/sam3 --revision 3c879f39826c281e95690f02c7821c4de09afae7 --recipe float32 --out out/sam3-float32
 ```
 
-Float32 passed all eight pairs. Int8 passed seven. On `camera-elephant`, both models kept zero instances, but 2,997 of 262,144 semantic pixels changed (1.143265%). The 1% limit allows 2,621 whole pixels, so the int8 checked conversion fails by 376 pixels.
-
-Int8 is not for publishing until this passes; float32 passed every pair.
+Float32 and int8 passed all eight image–phrase pairs on LiteRT 2.2.0 CPU on 2026-12-14. Keeping the final 1×1 semantic projection in float32 reduced the `camera-elephant` semantic difference from 2,997 to 2,523 of 262,144 pixels (0.962448%), within the 1% limit.
 
 Both precisions require the source instance count. At float32 every matched mask needs IoU ≥ 0.99 and at most 0.1% of the original image's pixels changed. At int8 the limits are IoU ≥ 0.95 and at most 1% changed. The same changed-pixel allowance applies independently to the semantic map on every pair. Only the float32 query logits, presence logits and boxes have a raw maximum absolute error limit of 0.001.
 
-LiteRT 2.2.0 CPU, 2026-12-14. All float32 instance and semantic masks were pixel-identical to Transformers. Both precisions kept the source instance count.
+All float32 instance and semantic masks matched the source pixel for pixel.
 
-| Image | Phrase | Kept | Int8 instance IoU | Int8 instance pixels changed | Int8 semantic pixels changed |
-| --- | --- | ---: | ---: | ---: | ---: |
-| chelsea | cat | 1 | 0.995053 | 493 | 345 |
-| chelsea | airplane | 0 | — | — | 78 |
-| camera | person | 1 | 0.996143 | 308 | 176 |
-| camera | elephant | 0 | — | — | 2,997 |
-| coffee | coffee cup | 1 | 0.995875 | 158 | 57 |
-| coffee | bicycle | 0 | — | — | 959 |
-| horse | horse | 1 | 0.998869 | 49 | 41 |
-| horse | refrigerator | 0 | — | — | 79 |
+| Image and phrase | Instances (source / int8) | Instance IoU | Changed instance pixels (% of image) | Semantic IoU | Changed semantic pixels (% of image) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| chelsea-cat | 1 / 1 | 0.995053 | 493 (0.364375%) | 0.997423 | 269 (0.198817%) |
+| chelsea-airplane | 0 / 0 | — | — | 0.999445 | 75 (0.055432%) |
+| camera-person | 1 / 1 | 0.996143 | 308 (0.117493%) | 0.998090 | 156 (0.059509%) |
+| camera-elephant | 0 / 0 | — | — | 0.974150 | 2,523 (0.962448%) |
+| coffee-coffee-cup | 1 / 1 | 0.995875 | 158 (0.065833%) | 0.998899 | 56 (0.023333%) |
+| coffee-bicycle | 0 / 0 | — | — | 0.995805 | 984 (0.410000%) |
+| horse-horse | 1 / 1 | 0.998869 | 49 (0.037348%) | 0.999117 | 39 (0.029726%) |
+| horse-refrigerator | 0 / 0 | — | — | 0.999355 | 84 (0.064024%) |
 
-The int8 recipe’s 559 fully connected and convolution kernels read int8 weights and quantize activations at runtime. Embeddings and other operations retain float32. The graph folder includes the tokenizer and SAM License.
+In the int8 recipe, 558 fully connected and convolution operators read int8 weights and quantize their inputs at runtime. Embeddings and the final semantic projection retain float32. Keeping this projection in float32 adds 736 bytes to the 18-graph set. The graph folder includes the tokenizer and SAM License.
 
 The largest float32 corner error was 0.0000611 pixels. At both precisions the repository static GPU checker found 18 rank violations in the DETR decoder and four `GATHER_ND` violations in the mask head. The other 16 graphs each had zero violations. CPU inference is supported. GPU execution, video tracking, geometry prompts and weight-only quantization are outside the route. [Host usage, per-instance limits and fixture credits](docs/sam3.md)
 

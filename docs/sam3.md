@@ -9,9 +9,18 @@ Every pair must have the source instance count. One-to-one matching maximizes to
 | float32 | 0.99 | 0.1% | 0.1% | 1 px | 0.001 |
 | int8 | 0.95 | 1% | 1% | 2 px | 0.05 |
 
-On LiteRT 2.2.0 CPU (2026-12-14), float32 passed all eight pairs with zero changed pixels. Int8 passed all instance comparisons and seven of eight semantic comparisons. On `camera-elephant`, the semantic map changed at 2,997 of 262,144 pixels (1.143265%, or 0.143265 percentage points above the limit). At most 2,621 whole pixels may change. The excess of 376 pixels makes the checked int8 conversion exit 1.
+Float32 and int8 passed all eight image–phrase pairs on LiteRT 2.2.0 CPU on 2026-12-14. Keeping the final 1×1 semantic projection in float32 reduced the `camera-elephant` semantic difference from 2,997 to 2,523 of 262,144 pixels (0.962448%), within the 1% limit. The float32 instance and semantic masks matched every source pixel.
 
-Int8 is not for publishing until this passes; float32 passed every pair.
+| Image and phrase | Instances (source / int8) | Instance IoU | Changed instance pixels (% of image) | Semantic IoU | Changed semantic pixels (% of image) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| chelsea-cat | 1 / 1 | 0.995053 | 493 (0.364375%) | 0.997423 | 269 (0.198817%) |
+| chelsea-airplane | 0 / 0 | — | — | 0.999445 | 75 (0.055432%) |
+| camera-person | 1 / 1 | 0.996143 | 308 (0.117493%) | 0.998090 | 156 (0.059509%) |
+| camera-elephant | 0 / 0 | — | — | 0.974150 | 2,523 (0.962448%) |
+| coffee-coffee-cup | 1 / 1 | 0.995875 | 158 (0.065833%) | 0.998899 | 56 (0.023333%) |
+| coffee-bicycle | 0 / 0 | — | — | 0.995805 | 984 (0.410000%) |
+| horse-horse | 1 / 1 | 0.998869 | 49 (0.037348%) | 0.999117 | 39 (0.029726%) |
+| horse-refrigerator | 0 / 0 | — | — | 0.999355 | 84 (0.064024%) |
 
 The raw comparison records maximum absolute and relative errors before instance filtering, with a denominator floor of 1e-6 for relative error. Float32 requires maximum absolute error ≤ 0.001 for `pred_logits`, `presence_logits` and `pred_boxes`. All other float32 raw outputs and all int8 raw outputs are diagnostics. Each int8 graph must contain at least one int8 fully connected or convolution weight. Float32 graphs require zero. Across the 18 pinned graphs per precision, no two tensor records refer to the same nonempty constant buffer.
 
@@ -21,7 +30,7 @@ The raw comparison records maximum absolute and relative errors before instance 
 | `presence_logits` | 0.0000400543 | 0.281979 |
 | `pred_boxes` | 0.000534534 | 0.919017 |
 | `pred_masks` | 0.0487785 | 55.5963 |
-| `semantic_seg` | 0.00180626 | 6.47540 |
+| `semantic_seg` | 0.00180626 | 6.4918 |
 
 | Fixture | Credit | Present phrase | Absent phrase |
 | --- | --- | --- | --- |
@@ -61,4 +70,4 @@ The host decoded the Pixel decoder and mask dumps by manifest ordinal, applied t
 
 Each phone invocation consumed host-captured inputs. For chelsea-cat the saved `vision-04` input already differs from the preceding Pixel output by up to 0.00002289 at float32 and 0.09695 at int8. Reconstructing an end-to-end Pixel result requires running each dependent graph on the phone with the preceding phone outputs.
 
-The earlier device run used the int8 decoder with SHA-256 beginning `3e7d5fdeef01`. The rebuilt decoder (`093f47c2433e`) sets the dynamic input quantization option on each fully connected operator that reuses a weight. The host results above use the rebuilt decoder. A Pixel run with a verified decoder digest would establish the result for those bytes.
+The saved Pixel run used earlier int8 decoder (`3e7d5fdeef01`) and mask (`1ed9b6ccd5ae`) graphs. The rebuilt host and phone sets use decoder `093f47c2433e` and mask `216706411db7`. The rebuilt decoder enables dynamic input quantization on each fully connected operator that reuses a weight. The rebuilt mask keeps the final semantic projection in float32.

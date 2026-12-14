@@ -29,6 +29,9 @@ def quantize_weights(src, model, sg, owners):
         w = sg.tensors[op.inputs[1]]
         if not w.buffer:
             continue
+        # Keep the final 1x1 semantic projection in float32 at the mask threshold.
+        if src.name == "mask.tflite" and b"/torch.nn.modules.conv.Conv2d_semantic_projection;" in w.name:
+            continue
         code.version = max(code.version, 5 if kind == OP.CONV_2D else 12)
         if kind == OP.FULLY_CONNECTED:
             op.builtinOptions.asymmetricQuantizeInputs = True
