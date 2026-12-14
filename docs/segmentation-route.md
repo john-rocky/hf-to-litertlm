@@ -14,7 +14,7 @@ Choose `float32` (default), `fp16`, or `int8`. Use a separate output directory f
 
 The graph includes ImageNet normalization, DINOv3 ViT-B/16, DPT, the mask sigmoid and the ranking head. The author reads hidden-state entries 2, 5, 8 and 11, discards the class and four register tokens, and reconstructs four 64 × 64 grids. These entries use the hidden-state tuple’s numbering, which includes the embedding output. The unused final encoder block has no path to either output and drops out during export. The author’s Python class loads the complete checkpoint. LiteRT-Torch 0.9.4 traces the segmentation module at the fixed input size. Two equivalent substitutions remove operations flagged by the GPU check. The rotary module reads the author’s precomputed sine and cosine at the 64 × 64 grid. A spatial mean replaces adaptive 1 × 1 average pooling in the score head. Before export, every one of the 24 maps and 24 logits matched the untouched PyTorch class exactly (maximum absolute difference 0). The checked route writes the per-image maxima to an equivalence JSON file.
 
-## Eight-photo CPU comparison
+## Original eight-photo CPU comparison
 
 The reference uses the pinned author's `BEN3` class in FP32 on CPU and saves all three maps, the ranking logits, and the original-size alpha. OpenCV Lanczos4 resizes EXIF-oriented RGB inputs. Postprocessing selects each runtime's own top hypothesis, bilinearly resizes it to the original dimensions with `align_corners=False`, clamps to [0,1], multiplies by 255 and rounds. The float32 limits are MAE ≤ 0.001 separately for each ordered map, top-index agreement on 8/8, original-size alpha MAE ≤ 1 level per photo, and foreground IoU ≥ 0.995 at alpha ≥ 128. Empty union scores 1. Measurements use LiteRT 2.2.0 CPU with XNNPACK. The smaller forms have descriptive measurements only. [Fixture sources and licences](../ben3_work/fixtures/SOURCES.md)
 
@@ -70,7 +70,22 @@ FP16 stores 127 weight buffers at half precision and keeps the rotary position t
 
 ## Android GPU coverage
 
-Both the LiteRT 2.2.0 model analyzer and the repository GPU screen reported zero flagged operators in each final graph. Each model also ran through the Linux CompiledModel CPU API with named buffers on the astronaut image. Android GPU placement, peak memory and latency remain unmeasured. [LiteRT GPU operation support](https://developers.google.com/edge/litert/performance/gpu)
+The original float32 graph on a Galaxy S26 left 42 of 938 ops on CPU. The three transposed convolutions shared opcode version 4 because the mask upsampler fused a ReLU. LiteRT 2.4.2 ML Drift accepts biased version 3. The export now emits the ReLU separately, preserves the learned biases and retains the transposed convolutions. [LiteRT operator versioning](https://github.com/google-ai-edge/LiteRT/blob/v2.4.2/tflite/converter/tools/versioning/op_version.cc)
+
+Each of the 11 used encoder blocks keeps its attention output and MLP down projection at `[1,4101,768]` through LayerScale. This preserves the token axis through ML Drift’s conversion of linear layers to 1×1 convolutions. In the mask head, one zero column extends the 1024² refinement filter from 3×3 to 3×4. Stride-one SAME padding still has one column on the left. This selects direct convolution and avoids a 288 MiB half-precision Winograd scratch buffer.
+
+Request **FP32 GPU arithmetic for all three weight formats**. On astronaut, first-block attention scores exceed 133,000 before softmax. FP16 arithmetic produced nonfinite attention values and nearly constant final masks. The LiteRT Android option is `CompiledModel.GpuOptions(precision = CompiledModel.GpuOptions.Precision.FP32)`.
+
+All three exports ran the eight photos fully delegated on an RTX 5080 Laptop GPU using Linux LiteRT 2.4.1 WebGPU through Mesa Dozen. The tagged 2.4.2 changes leave the ML Drift parsers and GPU kernels used here unchanged. Physical Android placement, memory and latency for the revised graphs require a device run. [LiteRT release comparison](https://github.com/google-ai-edge/LiteRT/compare/v2.4.1...v2.4.2)
+
+| Weights | Desktop GPU top matches | Worst map MAE | Worst alpha MAE | Lowest IoU |
+| --- | ---: | ---: | ---: | ---: |
+| Float32 | 8/8 | 5.52e-7 | 0.000025 | 1.000000 |
+| FP16 | 8/8 | 0.00007455 | 0.003517 | 0.999536 |
+| Dynamic INT8 | 6/8 | 0.009349 | 1.553175 | 0.952612 |
+
+On the same Linux XNNPACK CPU, the original and revised graphs returned byte-identical ordered masks and logits on all eight photos for each weight format. Both INT8 files selected the author’s top hypothesis on 5/8 on this machine. The original CPU measurements above record 7/8 on the earlier host.
+
 
 ## Source terms
 

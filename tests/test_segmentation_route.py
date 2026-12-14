@@ -127,3 +127,61 @@ def test_float32_limits_are_per_map_and_per_image():
     assert passes(row)
     for change in ({"map_mae": [0, 0, .001001]}, {"index": 1}, {"alpha_mae": 1.001}, {"iou": .99499}):
         assert not passes(dict(row, **change))
+
+
+def test_gpu_export_preserves_projection_axes_and_decoder_weights(tmp_path):
+    """Exercise the serialized rewrites without downloading the checkpoint."""
+    from contextlib import ExitStack
+
+    np = pytest.importorskip("numpy")
+    pytest.importorskip("ai_edge_litert")
+    from ben3_work.gpu_graph import rewrite
+    from irodori_tts_work.graph_tools import fb, open_model, pack
+
+    kinds = fb.BuiltinOperator
+    codes = [kinds.RESHAPE, kinds.FULLY_CONNECTED, kinds.MUL, kinds.TRANSPOSE_CONV,
+             kinds.RELU, kinds.CONV_2D]
+    shapes = [[1, 4101, 12, 64], [2], [4101, 768], [4101, 768], [1, 4101, 768],
+              [1, 4101, 3072], [4101, 768], [1, 4101, 768], [64, 3, 3, 64],
+              [1, 1024, 1024, 64], [1, 1024, 1024, 64]]
+    tensors = [fb.TensorT(shape=shape, type=fb.TensorType.FLOAT32, name=str(i).encode(),
+                          hasRank=True) for i, shape in enumerate(shapes)]
+    weights = np.arange(64 * 3 * 3 * 64, dtype="<f4").reshape(shapes[8])
+    tensors[8].buffer = 1
+    tensors[1].type = fb.TensorType.INT32
+    tensors[1].buffer = 2
+
+    def op(kind, inputs, out, options=None):
+        return fb.OperatorT(opcodeIndex=codes.index(kind), inputs=inputs, outputs=[out],
+                            builtinOptionsType=getattr(fb.BuiltinOptions, type(options).__name__[:-1])
+                            if options is not None else fb.BuiltinOptions.NONE, builtinOptions=options)
+
+    transpose = fb.TransposeConvOptionsT(fusedActivationFunction=fb.ActivationFunctionType.RELU)
+    ops = [op(kinds.RESHAPE, [0, 1], 2), op(kinds.FULLY_CONNECTED, [2], 3, fb.FullyConnectedOptionsT()),
+           op(kinds.MUL, [3], 4), op(kinds.FULLY_CONNECTED, [5], 6, fb.FullyConnectedOptionsT()),
+           op(kinds.MUL, [6], 7), op(kinds.TRANSPOSE_CONV, [0, 1, 4, 7], 9, transpose),
+           op(kinds.CONV_2D, [9, 8], 10, fb.Conv2DOptionsT(padding=fb.Padding.SAME, strideW=1))]
+    model = fb.ModelT(version=3, operatorCodes=[fb.OperatorCodeT(
+        builtinCode=kind, deprecatedBuiltinCode=kind, version=4 if kind == kinds.TRANSPOSE_CONV else 1)
+        for kind in codes], subgraphs=[fb.SubGraphT(tensors=tensors, operators=ops)],
+        buffers=[fb.BufferT(), fb.BufferT(data=weights.view(np.uint8).ravel()),
+                 fb.BufferT(data=np.array(shapes[2], "<i4").view(np.uint8))])
+    source, dest = tmp_path / "trace.tflite", tmp_path / "ben3.tflite"
+    source.write_bytes(pack(model))
+    rewrite(source, dest)
+    with ExitStack() as stack:
+        result = open_model(stack, dest)
+        graph, = result.subgraphs
+        reshape, attention, _, down, _, deconv, relu, conv = graph.operators
+        shape = graph.tensors[reshape.inputs[1]]
+        assert result.buffers[shape.buffer].data.view("<i4").tolist() == [1, 4101, 768]
+        for proj in (reshape, attention, down):
+            assert list(graph.tensors[proj.outputs[0]].shape) == [1, 4101, 768]
+        assert attention.builtinOptions.keepNumDims and down.builtinOptions.keepNumDims
+        assert result.operatorCodes[deconv.opcodeIndex].version == 3
+        assert deconv.builtinOptions.fusedActivationFunction == fb.ActivationFunctionType.NONE
+        assert list(deconv.outputs) == list(relu.inputs) and list(relu.outputs) == [9]
+        kernel = graph.tensors[conv.inputs[1]]
+        padded = result.buffers[kernel.buffer].data.view("<f4").reshape(kernel.shape)
+        np.testing.assert_array_equal(padded[:, :, :3], weights)
+        assert not padded[:, :, 3].any()

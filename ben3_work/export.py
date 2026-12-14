@@ -2,6 +2,7 @@
 import json
 import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import litert_torch
 import torch
@@ -58,6 +59,9 @@ def check_rewrites(model, fixtures, output):
 
 
 def export(snapshot, output, fixtures=None, proof=None):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from ben3_work.gpu_graph import rewrite
+
     sys.path.insert(0, str(snapshot))
     from ben3 import BEN3
 
@@ -69,7 +73,10 @@ def export(snapshot, output, fixtures=None, proof=None):
         model.model.seg_head.classifier_head[0] = GlobalMean()
         if fixtures is not None:
             check_rewrites(model, fixtures, proof)
-        litert_torch.convert(model, sample_kwargs={"pixels": pixels}).export(str(output))
+        with TemporaryDirectory(dir=output.parent) as scratch:
+            traced = Path(scratch) / "traced.tflite"
+            litert_torch.convert(model, sample_kwargs={"pixels": pixels}).export(str(traced))
+            rewrite(traced, output)
 
 
 if __name__ == "__main__":

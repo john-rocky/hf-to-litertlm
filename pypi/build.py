@@ -46,7 +46,7 @@ PAYLOAD = [
                                 "heads.py", "flatbuffer.py", "quantize.py", "source-sha256.json")),
     *(f"sam3_work/fixtures/{name}.png" for name in ("chelsea", "camera", "coffee", "horse")),
     "scripts/segmentation_route.py", "docs/segmentation-route.md", "irodori_tts_work/graph_tools.py",
-    *("ben3_work/" + name for name in ("export.py", "check.py", "quantize.py")),
+    *("ben3_work/" + name for name in ("export.py", "check.py", "quantize.py", "gpu_graph.py")),
     *(f"ben3_work/fixtures/{name}" for name in ("astronaut.png", "camera.png", "chelsea.png",
         "clock_motion.png", "coffee.png", "cola.jpg", "glass.jpg", "rocket.jpg", "SOURCES.md")),
     "scripts/parler_route.py",
