@@ -164,6 +164,11 @@ def build_mtp(src, cfg, tc, cp):
     import torch.nn.functional as F
     from safetensors import safe_open
 
+    if __package__:
+        from .mtp_ops import book_argmax
+    else:
+        from mtp_ops import book_argmax
+
     L, H, KV, HD = cp["num_hidden_layers"], cp["num_attention_heads"], cp["num_key_value_heads"], cp["head_dim"]
     V, STEPS = cp["vocab_size"], tc["num_code_groups"]
     TH, CH = tc["hidden_size"], cp["hidden_size"]
@@ -193,6 +198,13 @@ def build_mtp(src, cfg, tc, cp):
     def rot_half(x):
         a, b = x[..., : HD // 2], x[..., HD // 2:]
         return torch.cat((-b, a), dim=-1)
+
+    def repeat_kv(cache):
+        # Duplicate each head's contiguous [time, head_dim] block.
+        if H == KV:
+            return cache
+        blocks = cache.reshape(KV, -1)
+        return torch.cat([blocks] * (H // KV), dim=-1).reshape(1, H, -1, HD)
 
     class MTPFolded(nn.Module):
         """past_hidden [1,1,TH], cb0_embed [1,1,TH], noise [S-1,V] -> codes [S-1] int32, logits [S-1,V]."""
@@ -231,10 +243,15 @@ def build_mtp(src, cfg, tc, cp):
                 kc = k if ks[i] is None else torch.cat((ks[i], k), dim=2)
                 vc = v if vs[i] is None else torch.cat((vs[i], v), dim=2)
                 ks[i], vs[i] = kc, vc
-                kr = kc.repeat_interleave(H // KV, dim=1)
-                vr = vc.repeat_interleave(H // KV, dim=1)
-                att = (torch.matmul(q, kr.transpose(2, 3)) * (HD ** -0.5)).softmax(dim=-1)
-                o = torch.matmul(att, vr).transpose(1, 2).reshape(1, 1, H * HD)
+                # With only the first key, softmax is exactly one.
+                vr = repeat_kv(vc)
+                if t == 0:
+                    o = vr
+                else:
+                    kr = repeat_kv(kc)
+                    att = (torch.matmul(q, kr.transpose(2, 3)) * (HD ** -0.5)).softmax(dim=-1)
+                    o = torch.matmul(att, vr)
+                o = o.transpose(1, 2).reshape(1, 1, H * HD)
                 x = x + F.linear(o, g("self_attn_o_proj_weight"))
                 h2 = rms(x, g("post_attention_layernorm_weight"))
                 x = x + F.linear(F.silu(F.linear(h2, g("mlp_gate_proj_weight"))) *
@@ -253,11 +270,12 @@ def build_mtp(src, cfg, tc, cp):
                 head = t - 1
                 logits = F.linear(hidden, self.heads[head]).reshape(V)
                 logits_seq.append(logits)
-                code = (logits + noise[head]).argmax(-1)
+                code = book_argmax((logits + noise[head]).reshape(1, V))
                 codes.append(code)
                 if t < STEPS - 1:
-                    embed = self.tables[head].index_select(0, code.reshape(1)).reshape(1, 1, TH)
-            return torch.stack(codes).to(torch.int32), torch.stack(logits_seq)
+                    # ML Drift can share float32 FC weights with this axis-zero GATHER.
+                    embed = torch.ops.tfl.gather(self.tables[head], code, 0).reshape(1, 1, TH)
+            return torch.cat(codes), torch.stack(logits_seq)
 
     return MTPFolded().eval(), tables, (TH, V, STEPS)
 

@@ -47,6 +47,11 @@ folder of `.tflite` graphs and host tables that every size takes, in the layout 
 `tts/qwen3_tts_runner.py` is the host loop: the author's `generate()` prefill rows, suppressed control tokens,
 repetition penalty 1.05, min_new_tokens 2, greedy or top-k 50 / T 0.9 sampling.
 
+For a newly exported 1.7B CustomVoice predictor on Android LiteRT 2.4.2, use GPU options
+`backend = OPENCL`, `precision = FP32` and `constantTensorSharing = true`. The repeated predictor steps
+share their float32 FC weights. On Mesa llvmpipe (Linux WebGPU/Vulkan, 2026-12-14), default precision
+changed the first residual code of a saved frame. FP32 reproduced all 15. The predictor still takes one call per frame.
+
 The codec windows were measured on 199-frame greedy runs of Qwen3-TTS-12Hz-0.6B-Base, chunked decode against
 one-shot decode (correlation, the lowest of four sentences): the whole decoder in one window of 64 frames with 25
 of left context (the 0.6B release's form) 0.970, 128 / 72 0.9992, 200 / 136 1.000000; the convnet half alone on
