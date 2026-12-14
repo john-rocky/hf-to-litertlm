@@ -22,14 +22,14 @@ def order_key(output_name):
     return int(layer[1]), {"k_proj": "q_proj", "v_proj": "q_proj", "gate_proj": "up_proj"}.get(kind, kind)
 
 
-def column_groups(weight, order):
+def column_groups(weight, order, group_width=GROUP_WIDTH):
     if (weight.ndim != 2 or order.ndim != 1 or weight.shape[1] != len(order)
-            or len(order) % GROUP_WIDTH):
+            or group_width < 1 or len(order) % group_width):
         raise ValueError(f"incompatible projection {weight.shape} and channel order {order.shape}")
     if not np.array_equal(np.sort(order), np.arange(len(order))):
         raise ValueError("channel order must be a permutation of the input channels")
     ordered = weight[:, order]
-    return np.split(ordered, len(order) // GROUP_WIDTH, axis=1)
+    return np.split(ordered, len(order) // group_width, axis=1)
 
 
 def append(items, item):
@@ -38,7 +38,8 @@ def append(items, item):
 
 
 class DecoderGroups:
-    def __init__(self, model, orders):
+    def __init__(self, model, orders, group_width):
+        self.group_width = group_width
         self.model = model
         self.codes = {code.builtinCode: i for i, code in enumerate(model.operatorCodes)}
         self.orders = {key: order.numpy().astype(np.int32, copy=False) for key, order in orders.items()}
@@ -70,7 +71,7 @@ class DecoderGroups:
         if index not in self.weights:
             order = self.orders[key]
             data = np.frombuffer(self.model.buffers[index].data, np.float32).reshape(tensor.shape)
-            blocks = column_groups(data, order)
+            blocks = column_groups(data, order, self.group_width)
             buffers = [index, *[self.buffer(block) for block in blocks[1:]]]
             self.model.buffers[index].data = np.ascontiguousarray(blocks[0]).view(np.uint8).ravel()
             self.weights[index] = key, buffers
@@ -104,7 +105,7 @@ class DecoderGroups:
             x, w = op.inputs[:2]
             y, = op.outputs
             weight = graph.tensors[w]
-            if weight.shape[-1] <= GROUP_WIDTH and w not in weights:
+            if weight.shape[-1] <= self.group_width and w not in weights:
                 ops.append(op)
                 continue
             key = order_key(graph.tensors[y].name)
@@ -115,7 +116,7 @@ class DecoderGroups:
             if w not in weights:
                 weights[w] = [w]
                 for i, buf in enumerate(buffers[1:], 1):
-                    part = tensor_like(w, f"/g{i}", GROUP_WIDTH)
+                    part = tensor_like(w, f"/g{i}", self.group_width)
                     graph.tensors[part].buffer = buf
                     weights[w].append(part)
             if x not in activations:
@@ -130,7 +131,7 @@ class DecoderGroups:
                 ops.append(self.operator("GATHER", [x, indices], [ordered], gather))
                 split = fb.SplitOptionsT()
                 split.numSplits = len(buffers)
-                parts = [tensor_like(x, f"/g{i}", GROUP_WIDTH) for i in range(len(buffers))]
+                parts = [tensor_like(x, f"/g{i}", self.group_width) for i in range(len(buffers))]
                 ops.append(self.operator("SPLIT", [axis, ordered], parts, split))
                 activations[x] = key, parts
             owner, parts = activations[x]
@@ -154,15 +155,55 @@ class DecoderGroups:
 
         for w in weights:
             tensor = graph.tensors[w]
-            tensor.shape = [*tensor.shape[:-1], GROUP_WIDTH]
+            tensor.shape = [*tensor.shape[:-1], self.group_width]
             if tensor.shapeSignature is not None:
-                tensor.shapeSignature = [*tensor.shapeSignature[:-1], GROUP_WIDTH]
+                tensor.shapeSignature = [*tensor.shapeSignature[:-1], self.group_width]
         graph.operators = ops
 
 
-def group_projections(source, dest, orders):
+def fold_projection_scales(model):
+    """Evaluate the lightweight exporter's scalar multiplies on FC weights once per shared buffer."""
+    scaled = {}
+    originals = set()
+    for graph in model.subgraphs:
+        weights = {op.inputs[1] for op in graph.operators
+                   if model.operatorCodes[op.opcodeIndex].builtinCode == fb.BuiltinOperator.FULLY_CONNECTED}
+        kept, sources = [], set()
+        for op in graph.operators:
+            if model.operatorCodes[op.opcodeIndex].builtinCode != fb.BuiltinOperator.MUL or op.outputs[0] not in weights:
+                kept.append(op)
+                continue
+            left, right = (graph.tensors[i] for i in op.inputs)
+            result = graph.tensors[op.outputs[0]]
+            pair = (left.buffer, right.buffer)
+            if (op.builtinOptions.fusedActivationFunction or len(left.shape) != 2
+                    or tuple(result.shape) != tuple(left.shape) or np.prod(right.shape) != 1
+                    or any(t.type != fb.TensorType.FLOAT32 for t in (left, right, result))
+                    or any(model.buffers[i].data is None for i in pair)):
+                raise ValueError("expected a float32 projection matrix multiplied by a scalar constant")
+            if pair not in scaled:
+                matrix, scalar = (np.frombuffer(model.buffers[i].data, np.float32) for i in pair)
+                buffer = fb.BufferT()
+                buffer.data = (matrix * scalar).view(np.uint8)
+                scaled[pair] = append(model.buffers, buffer)
+            result.buffer = scaled[pair]
+            sources.add(op.inputs[0])
+            originals.add(left.buffer)
+        graph.operators = kept
+        live = {i for op in kept for i in op.inputs} | set(graph.inputs) | set(graph.outputs)
+        for i in sources - live:
+            graph.tensors[i].buffer = 0
+    # Other signatures can still use an unscaled matrix.
+    referenced = {t.buffer for graph in model.subgraphs for t in graph.tensors}
+    for i in originals - referenced:
+        model.buffers[i] = fb.BufferT()
+
+
+def group_projections(source, dest, orders, *, group_width=GROUP_WIDTH, fold_scales=False):
     model = flatbuffer_utils.read_model(source)
-    grouping = DecoderGroups(model, orders)
+    if fold_scales:
+        fold_projection_scales(model)
+    grouping = DecoderGroups(model, orders, group_width)
     for i, graph in enumerate(model.subgraphs):
         grouping.rewrite(graph, i)
     # Use the pinned quantizer's external-buffer writer for the large constants.

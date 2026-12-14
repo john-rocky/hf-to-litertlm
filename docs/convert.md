@@ -105,7 +105,7 @@ reference, and three check refusals of genuinely defective derivatives — are i
 [REPRODUCE.md](../REPRODUCE.md).
 
 
-For the Granite Docling v2 single-tile bundle, select `--vision_backend=cpu` with either decoder backend. [Build and run commands](../README.md#granite-docling-v2-image-bundles)
+Granite Docling v2 exports one 512 × 512 tile. The 500M connector produces 64 visual tokens and the 2B connector produces 256. Both use an fp16-weight vision encoder, int8 connector projections and int8 decoder projections grouped by input channel. Projection groups contain 128 columns on the 500M and 256 on the 2B. Both embeddings use 128-column groups. The CPU check compares the same four pages to the checkpoint's own float32 greedy answers. Each page must match the first 32 tokens (or the entire shorter answer), reach 0.90 character edit similarity and reach 0.95 teacher-forced top-1 agreement. Select `--vision_backend=cpu` with either phone decoder backend. [Build and run commands](../README.md#granite-docling-v2-image-bundles)
 
 **VLM derivatives.** `bash scripts/ship_qwen2vl_derivative.sh <org>/<model>` builds the full
 bundle. Qwen2-VL derivatives train the vision tower too (measured: 339/391 vision tensors

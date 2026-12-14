@@ -57,6 +57,33 @@ class GraniteDoclingRoute(unittest.TestCase):
     def test_500m_shapes(self):
         check_shapes(self.config)
 
+    def config_2b(self):
+        cfg = copy.deepcopy(self.config)
+        cfg["density_router_hidden_size"] = None
+        cfg["vision_config"].update(hidden_size=1152, intermediate_size=4304, num_attention_heads=16,
+                                    num_hidden_layers=27, out_hidden_size=2048, scale_factor=2,
+                                    deepstack_visual_indexes=[8, 16, 24], use_fine_route=False)
+        cfg["text_config"].update(num_hidden_layers=24, intermediate_size=8192, hidden_size=2048)
+        return cfg
+
+    def test_2b_shapes(self):
+        cfg = self.config_2b()
+        check_shapes(cfg)
+        taps = (1, 1024, 4608)
+        check_vision_shapes((1, 512, 512, 3), taps, taps, (1, 256, 8192), cfg["vision_config"])
+
+    def test_mixed_2b_decoder_and_500m_tower_refused(self):
+        cfg = self.config_2b()
+        cfg["vision_config"] = self.config["vision_config"]
+        with self.assertRaisesRegex(ValueError, "text_config.hidden_size"):
+            check_shapes(cfg)
+
+    def test_2b_router_refused(self):
+        cfg = self.config_2b()
+        cfg["density_router_hidden_size"] = 128
+        with self.assertRaisesRegex(ValueError, "density_router_hidden_size"):
+            check_shapes(cfg)
+
     def test_connector_shapes(self):
         for key, value in [("patch_size", 14), ("scale_factor", 2), ("out_hidden_size", 960),
                            ("deepstack_visual_indexes", [3, 7])]:
@@ -75,11 +102,11 @@ class GraniteDoclingRoute(unittest.TestCase):
     def test_exported_tensor_shapes(self):
         inputs = (1, 512, 512, 3)
         taps, wide = (1, 1024, 3072), (1, 64, 4096)
-        check_vision_shapes(inputs, taps, taps, wide)
+        check_vision_shapes(inputs, taps, taps, wide, self.config["vision_config"])
         with self.assertRaisesRegex(ValueError, "connector input"):
-            check_vision_shapes(inputs, taps, (1, 1024, 768), wide)
+            check_vision_shapes(inputs, taps, (1, 1024, 768), wide, self.config["vision_config"])
         with self.assertRaisesRegex(ValueError, "connector output"):
-            check_vision_shapes(inputs, taps, taps, (1, 64, 1024))
+            check_vision_shapes(inputs, taps, taps, (1, 64, 1024), self.config["vision_config"])
 
     def test_image_token_bounds(self):
         with self.assertRaisesRegex(ValueError, "image_token_id"):
@@ -100,6 +127,26 @@ class GraniteDoclingRoute(unittest.TestCase):
         del inputs["prefill_256"]
         with self.assertRaisesRegex(ValueError, "decoder signatures"):
             check_decoder_shapes((1, 1, 4096), inputs, text)
+
+    def test_size_selects_projection_groups_and_preserves_embedding_groups(self):
+        import numpy as np
+        import torch
+        from docling_v2_work.grouped_graph import column_groups
+        from docling_v2_work.quantization import GroupedEmbedding
+        from granite_docling_route import decoder_group_width
+
+        for config, group_width in ((self.config, 128), (self.config_2b(), 256)):
+            hidden = config["text_config"]["hidden_size"]
+            with self.subTest(hidden=hidden):
+                width = decoder_group_width(hidden)
+                self.assertEqual(width, group_width)
+                weight = np.arange(2 * hidden, dtype=np.float32).reshape(2, hidden)
+                order = np.arange(hidden)[::-1]
+                blocks = column_groups(weight, order, width)
+                self.assertEqual(len(blocks), hidden // group_width)
+                np.testing.assert_array_equal(np.concatenate(blocks, axis=1), weight[:, order])
+                embedding = GroupedEmbedding(torch.nn.Embedding(3, hidden))
+                self.assertEqual([w.shape[1] for w in embedding.weights], [128] * (hidden // 128))
 
     def test_grouping_preserves_float_projection_and_embedding_layout(self):
         import torch
@@ -162,6 +209,36 @@ class GraniteDoclingRoute(unittest.TestCase):
                 with self.subTest(signature=signature):
                     result = graph.get_signature_runner(signature)(x=x)["y"]
                     np.testing.assert_allclose(result, x @ weight.T, atol=1e-5)
+
+    def test_fold_shared_projection_scale(self):
+        import numpy as np
+        from ai_edge_litert import schema_py_generated as fb
+        from docling_v2_work.grouped_graph import fold_projection_scales
+        from tools.gpu_graph.test_fc_int8 import build, weights
+
+        w = weights().astype(np.float32)
+        model = build(w)
+        model.operatorCodes[0].builtinCode = fb.BuiltinOperator.MUL
+        scalar = fb.BufferT()
+        scalar.data = np.array([0.22], np.float32).view(np.uint8)
+        model.buffers.append(scalar)
+        for graph in model.subgraphs:
+            mul, fc = graph.operators
+            graph.tensors[mul.inputs[0]].type = fb.TensorType.FLOAT32
+            scale = fb.TensorT()
+            scale.type, scale.shape, scale.buffer = fb.TensorType.FLOAT32, [1, 1], 2
+            mul.inputs.append(len(graph.tensors))
+            mul.builtinOptions = fb.MulOptionsT()
+            graph.tensors.append(scale)
+        fold_projection_scales(model)
+        buffers = []
+        for graph in model.subgraphs:
+            fc, = graph.operators
+            buffers.append(graph.tensors[fc.inputs[1]].buffer)
+        self.assertEqual(*buffers)
+        self.assertIsNone(model.buffers[1].data)
+        actual = np.frombuffer(model.buffers[buffers[0]].data, np.float32).reshape(w.shape)
+        np.testing.assert_array_equal(actual, w * np.float32(0.22))
 
     def test_vision_norm_and_gelu_at_large_magnitudes(self):
         import torch

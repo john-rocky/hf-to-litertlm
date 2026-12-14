@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -16,14 +17,24 @@ IMAGE_SLOT = "<fake_token_around_image><row_1_col_1><image_soft_token>\\n"
 
 
 def check_shapes(cfg):
-    """The exported graphs implement the 500M tower, connector and Granite GQA decoder."""
+    """Accept the two released tower/decoder pairs, including their connector geometry."""
+    vision = cfg.get("vision_config") or {}
+    if vision.get("hidden_size") == 1152:
+        tower = dict(hidden_size=1152, num_hidden_layers=27, num_attention_heads=16,
+                     intermediate_size=4304, scale_factor=2, deepstack_visual_indexes=[8, 16, 24],
+                     out_hidden_size=2048, use_fine_route=False)
+        decoder = dict(hidden_size=2048, intermediate_size=8192, num_hidden_layers=24)
+        if cfg.get("density_router_hidden_size") is not None:
+            raise ValueError("density_router_hidden_size must be null for the 2B tower")
+    else:
+        tower = dict(hidden_size=768, num_hidden_layers=12, num_attention_heads=12,
+                     scale_factor=4, deepstack_visual_indexes=[3, 7, 10], out_hidden_size=1024)
+        decoder = dict(hidden_size=1024, intermediate_size=2048, num_hidden_layers=28)
     expected = {
         "vision_config": {"model_type": "granite_docling_vision", "image_size": 512, "patch_size": 16,
-                          "num_channels": 3, "hidden_size": 768, "num_hidden_layers": 12,
-                          "num_attention_heads": 12, "scale_factor": 4, "deepstack_visual_indexes": [3, 7, 10],
-                          "out_hidden_size": 1024},
-        "text_config": {"model_type": "granite_docling_text", "hidden_size": 1024, "num_attention_heads": 16,
-                        "num_key_value_heads": 4, "intermediate_size": 2048, "num_hidden_layers": 28},
+                          "num_channels": 3, **tower},
+        "text_config": {"model_type": "granite_docling_text", "num_attention_heads": 16,
+                        "num_key_value_heads": 4, **decoder},
     }
     for section, required in expected.items():
         for key, value in required.items():
@@ -34,20 +45,31 @@ def check_shapes(cfg):
         raise ValueError("image_token_id outside the decoder vocabulary")
 
 
-def check_vision_shapes(encoder_input, encoder_output, adapter_input, adapter_output):
+def decoder_group_width(hidden_size):
+    return {1024: 128, 2048: 256}[hidden_size]
+
+
+def tokens_per_tile(vision):
+    return (vision["image_size"] // vision["patch_size"] // vision["scale_factor"]) ** 2
+
+
+def check_vision_shapes(encoder_input, encoder_output, adapter_input, adapter_output, vision):
+    side = vision["image_size"]
+    patches = (side // vision["patch_size"]) ** 2
+    streams = 1 + len(vision["deepstack_visual_indexes"])
     shapes = {
-        "encoder input": (encoder_input, (1, 512, 512, 3)),
-        "encoder output": (encoder_output, (1, 1024, 4 * 768)),
+        "encoder input": (encoder_input, (1, side, side, vision["num_channels"])),
+        "encoder output": (encoder_output, (1, patches, streams * vision["hidden_size"])),
         "connector input": (adapter_input, encoder_output),
-        "connector output": (adapter_output, (1, 64, 4 * 1024)),
+        "connector output": (adapter_output, (1, tokens_per_tile(vision), streams * vision["out_hidden_size"])),
     }
     for name, (actual, expected) in shapes.items():
         if tuple(actual) != tuple(expected):
             raise ValueError(f"{name}: expected {tuple(expected)}, got {tuple(actual)}")
 
 
-def check_decoder_shapes(embedder_output, inputs, text):
-    width = 4 * text["hidden_size"]
+def check_decoder_shapes(embedder_output, inputs, text, num_taps=3):
+    width = (1 + num_taps) * text["hidden_size"]
     kv_heads = text["num_key_value_heads"]
     head_dim = text["hidden_size"] // text["num_attention_heads"]
     lengths = {"decode": 1, **{f"prefill_{n}": int(n) for n in PREFILL.split(",")}}
@@ -70,7 +92,10 @@ def prepare_template(snapshot, cfg):
     from tokenizers import Tokenizer
 
     processor = json.loads((snapshot / "processor_config.json").read_text())
-    if processor["image_seq_len"] != 64 or processor["image_processor"]["size"] != {"width": 512, "height": 512}:
+    vision = cfg["vision_config"]
+    side = vision["image_size"]
+    if (processor["image_seq_len"] != tokens_per_tile(vision)
+            or processor["image_processor"]["size"] != {"width": side, "height": side}):
         raise ValueError("the processor image size or tokens per tile differ from the connector")
     tok = Tokenizer.from_file(str(snapshot / "tokenizer.json"))
     if tok.token_to_id("<image>") != cfg["image_token_id"]:
@@ -98,21 +123,23 @@ def pack(cv, snapshot, work, template, bundle, header, cfg):
         (input_tensor,) = graph.get_input_details()
         (output_tensor,) = graph.get_output_details()
         shapes.extend((input_tensor["shape"], output_tensor["shape"]))
-    check_vision_shapes(*shapes)
+    check_vision_shapes(*shapes, cfg["vision_config"])
     decoder = work / "decoder/prefill_decode_wi8.tflite"
     embedder = work / "decoder/embedder_wi8.tflite"
     embed = Interpreter(model_path=str(embedder))
     dec = Interpreter(model_path=str(decoder))
     inputs = {sig: {k: v["shape"] for k, v in dec.get_signature_runner(sig).get_input_details().items()}
               for sig in dec.get_signature_list()}
-    check_decoder_shapes(embed.get_output_details()[0]["shape"], inputs, cfg["text_config"])
+    check_decoder_shapes(embed.get_output_details()[0]["shape"], inputs, cfg["text_config"],
+                         len(cfg["vision_config"]["deepstack_visual_indexes"]))
     del embed, dec
     md = LlmMetadata(max_num_tokens=4096, jinja_prompt_template=template)
     for role, speaker in (("user", "user"), ("model", "assistant"), ("system", "system")):
         turn = getattr(md.prompt_templates, role)
         turn.prefix = f"<|start_of_role|>{speaker}<|end_of_role|>"
         turn.suffix = "<|end_of_text|>\n"
-    md.llm_model_type.fast_vlm.image_tensor_width = md.llm_model_type.fast_vlm.image_tensor_height = 512
+    vision_md = md.llm_model_type.fast_vlm
+    vision_md.image_tensor_width = vision_md.image_tensor_height = cfg["vision_config"]["image_size"]
     generation = json.loads((snapshot / "generation_config.json").read_text())
     eos = generation.get("eos_token_id", cfg["text_config"]["eos_token_id"])
     for token in eos if isinstance(eos, list) else [eos]:
@@ -135,7 +162,7 @@ def run(cv, args, report, api, out_dir, cfg, names):
     try:
         check_shapes(cfg)
     except (ValueError, KeyError, TypeError) as exc:
-        cv.refuse(report, "vlm_shape", str(exc), "use the Granite Docling v2 500M architecture")
+        cv.refuse(report, "vlm_shape", str(exc), "use the Granite Docling v2 500M or 2B architecture")
     sha = report["revision"]
     stage("fetch")
     needed = [n for n in names if n.endswith(cv.SOURCE_SUFFIXES)] if args.check else names
@@ -147,8 +174,9 @@ def run(cv, args, report, api, out_dir, cfg, names):
     except (ValueError, KeyError, TypeError) as exc:
         cv.refuse(report, "vlm_template", str(exc), "check the source chat template and image processor")
     decisions = report["decisions"]
-    decisions.update(route="fast_vlm", prefill=PREFILL, cache=4096, image_size=512, tiles=1,
-                     image_tokens=64, decoder_int8_group_width=128, decoder_activation="fp32",
+    group_width = decoder_group_width(cfg["text_config"]["hidden_size"])
+    decisions.update(route="fast_vlm", prefill=PREFILL, cache=4096, image_size=cfg["vision_config"]["image_size"], tiles=1,
+                     image_tokens=tokens_per_tile(cfg["vision_config"]), decoder_int8_group_width=group_width, decoder_activation="fp32",
                      vision_backend="cpu", vision_encoder=ENCODER, vision_adapter=ADAPTER, source_transformers=SOURCE_TRANSFORMERS, gate_backend="cpu")
     if args.check:
         report.update(status="accepted", stage=None)
@@ -183,11 +211,19 @@ def run(cv, args, report, api, out_dir, cfg, names):
         command([sys.executable, ROOT / "tools/vlm_text_ckpt/make_text_ckpt.py", snapshot, work / "text",
                  "--prefix", "model.text_model.", "--model-type", "granite", "--architectures", "GraniteForCausalLM",
                  "--drop", "model.vision_model.", "model.density_router.", "mtp."])
-        command([sys.executable, WORK / "decoder.py", work / "text", work / "decoder", work / "orders.pt"])
+        command([sys.executable, WORK / "decoder.py", work / "text", work / "decoder", work / "orders.pt",
+                 str(len(cfg["vision_config"]["deepstack_visual_indexes"]))])
         stage("bundle")
         built = work / bundle.name
         pack(cv, snapshot, work, template, built, header, cfg)
         built.replace(bundle)
+        if cfg["text_config"]["hidden_size"] == 2048:
+            # The CPU check builds its own weight cache from the packed model.
+            for parts in ("text", "decoder", "vision"):
+                shutil.rmtree(work / parts)
+        if args.model == "ibm-granite/granite-docling-v2-2b":
+            for name in ("ATTRIBUTION.md", "LICENSE"):
+                shutil.copyfile(WORK / name, out_dir / name)
         (check / "compare.json").unlink(missing_ok=True)
         if args.no_gate:
             (check / "source.json").unlink(missing_ok=True)
@@ -200,7 +236,7 @@ def run(cv, args, report, api, out_dir, cfg, names):
                 "toolchain": toolchain, "converter": cv.converter_info(), "bundle": ident, "recipe": {
                     "id": "int8", "export_kwargs": {"cache_length": 4096, "prefill_lengths": PREFILL,
                     "externalize_embedder": True, "single_token_embedder": True}, "source_transformers": SOURCE_TRANSFORMERS,
-                    "vision_backend": "cpu", "encoder": ENCODER, "adapter": ADAPTER, "decoder_int8_group_width": 128}, "check": None}
+                    "vision_backend": "cpu", "encoder": ENCODER, "adapter": ADAPTER, "decoder_int8_group_width": group_width}, "check": None}
         report.update(bundle=str(bundle), bundle_bytes=ident["size"], lock=str(lock_path), status="built")
         cv.write_lock(lock_path, lock)
         if not args.no_gate:

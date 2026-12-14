@@ -42,8 +42,8 @@ def main():
         prompt_ids = inputs["input_ids"][0].tolist()
         tiles = int(inputs["pixel_attention_mask"].sum())
         image_tokens = prompt_ids.count(model.config.image_token_id)
-        if tiles != 1 or image_tokens != 64 or inputs.get("tile_fine_mask") is not None:
-            raise ValueError(f"{name}: expected one coarse tile and 64 image tokens, "
+        if tiles != 1 or image_tokens != model.model.image_seq_len or inputs.get("tile_fine_mask") is not None:
+            raise ValueError(f"{name}: expected one coarse tile and {model.model.image_seq_len} image tokens, "
                              f"got {tiles} tiles, {image_tokens} image tokens, "
                              f"fine mask present={inputs.get('tile_fine_mask') is not None}")
         ids = model.generate(**inputs, do_sample=False, max_new_tokens=128)[0, len(prompt_ids):].tolist()

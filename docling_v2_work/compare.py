@@ -1,10 +1,12 @@
 """Score greedy and teacher-forced decoding with the packed CPU LiteRT-LM engine."""
 import argparse
+from contextlib import nullcontext
 import hashlib
 import importlib.metadata
 import json
 import os
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import litert_lm
 
@@ -60,7 +62,7 @@ def expanded_ids(engine, rendered, image_count):
 def measure(engine, message, case, eos):
     prompt, pieces = generate(engine, message)
     teacher = case["token_ids"]
-    image_count = 64  # one coarse tile in the packed graph
+    image_count = case["image_tokens"]
     prompt_ids = expanded_ids(engine, prompt, image_count)
     if prompt_ids != case["prompt_ids"]:
         raise ValueError("packed image/text prompt ids differ from source")
@@ -100,8 +102,11 @@ def score(bundle, fixtures, source):
         raise ValueError("the reference does not contain all fixed image/prompt pairs")
     results = {}
     cpu = litert_lm.Backend.CPU(thread_count=min(8, int(os.environ.get("OMP_NUM_THREADS", "8"))))
-    with litert_lm.Engine(str(bundle), backend=cpu, vision_backend=cpu,
-                          enable_benchmark=True, cache_dir=":nocache") as engine:
+    # Let XNNPACK reuse file-backed packed weights across the larger decoder's signatures.
+    tile_lengths = {case["image_tokens"] for case in cases.values()}
+    cache = TemporaryDirectory(prefix="docling-cpu-") if tile_lengths == {256} else nullcontext(":nocache")
+    with cache as directory, litert_lm.Engine(str(bundle), backend=cpu, vision_backend=cpu,
+                                              enable_benchmark=True, cache_dir=directory) as engine:
         ((eos,),) = engine.eos_token_ids
         for name, case in cases.items():
             path = (fixtures / name).resolve()

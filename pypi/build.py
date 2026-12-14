@@ -69,6 +69,7 @@ PAYLOAD = [
     "scripts/granite_docling_route.py", "scripts/build_smolvlm_bundle.py", "tools/vlm_text_ckpt/make_text_ckpt.py",
     "wevisone_work/tools/wv_patch.py", "docling_v2_work/quantization.py", "docling_v2_work/grouped_graph.py",
     "docling_v2_work/vision_graph.py", "docling_v2_work/vision.py", "docling_v2_work/decoder.py", "docling_v2_work/source.py", "docling_v2_work/compare.py",
+    "docling_v2_work/ATTRIBUTION.md", "docling_v2_work/LICENSE",
     *(f"docling_v2_work/fixtures/{name}" for name in
       ("prompts.json", "paragraph.png", "table.png", "list.png", "formula.png")),
     # the speech recognition route (convert.py imports asr_route; asr/ is its second uv project)

@@ -32,6 +32,8 @@ class GranitePayload(unittest.TestCase):
                 from litert_torch.backend.experimental.torch_tfl._ops import tfl_topk_v2
 
                 assert FIXTURES == Path("docling_v2_work/fixtures").resolve()
+                assert (FIXTURES.parent / "LICENSE").is_file()
+                assert "1188de9c73d1944d15bbd03ea8691fffe9d1ac09" in (FIXTURES.parent / "ATTRIBUTION.md").read_text()
                 prompts = json.loads((FIXTURES / "prompts.json").read_text())
                 assert set(prompts) == {"paragraph.png", "table.png", "list.png", "formula.png"}
                 assert all((FIXTURES / name).is_file() for name in prompts)

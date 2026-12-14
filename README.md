@@ -188,14 +188,15 @@ Conversions without a manifest and the non-chat ones (encoders, embeddings, text
 
 ## Granite Docling v2 image bundles
 
-The Granite Docling v2 vision encoder runs on CPU. GPU vision gives wrong output on a Pixel 11 Pro (PowerVR) with LiteRT-LM v0.19.0.
+The single-tile route accepts the 500M and 2B checkpoints. Both use CPU vision. The 500M produced incorrect output with GPU vision on a Pixel 11 Pro (PowerVR) running LiteRT-LM v0.19.0.
 
 ```sh
 uv run python scripts/convert.py ibm-granite/granite-docling-v2-500m --revision 5c755096c2bda47ca448794fb842f758dd959a58 --task vlm
+uv run python scripts/convert.py ibm-granite/granite-docling-v2-2b --revision 1188de9c73d1944d15bbd03ea8691fffe9d1ac09 --task vlm
 docling_v2_work/phone_check.sh SERIAL out/granite-docling-v2-500m/granite-docling-v2-500m-VL_int8.litertlm gpu
 ```
 
-The phone check compares each page's first 32 tokens with the source model's. Text tokens must match exactly. A box coordinate may differ by up to 2 of 512 units, and the report lists each such shift. On a Pixel 8a, the text of all four pages matched the source exactly. On one page, box coordinates came out one unit off: one coordinate with the GPU decoder and three with the CPU decoder. On a Pixel 11 Pro with the GPU decoder, the first 32 tokens matched exactly.
+The phone check compares each page's first 32 tokens with the source model's. Text tokens must match exactly. A box coordinate may differ by up to 2 of 512 units, and the report lists each such shift. With the 500M on a Pixel 8a, the text of all four pages matched the source exactly. On one page, box coordinates came out one unit off: one coordinate with the GPU decoder and three with the CPU decoder. On a Pixel 11 Pro with the GPU decoder, the first 32 tokens matched exactly.
 
 ## Qwen3.5 image bundles
 

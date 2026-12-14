@@ -167,7 +167,7 @@ class VisionGraph(tfl.Graph):
                        "MUL RESHAPE SOFTMAX RESHAPE BATCH_MATMUL RESHAPE TRANSPOSE")
 
 
-def prepare_graph(source, target, *, encoder):
+def prepare_graph(source, target, *, encoder, layers, taps):
     model, start, size = tfl.load_tflite(source)
     g = VisionGraph(model, source)
     norms = attentions = 0
@@ -178,7 +178,8 @@ def prepare_graph(source, target, *, encoder):
         elif g.opcode(op) == tfl.OP.SOFTMAX:
             g.attention(op)
             attentions += 1
-    require((norms, attentions) == ((25, 12) if encoder else (6, 0)), "normalization or attention count")
+    expected = (2 * layers + 1, layers) if encoder else (3 + taps, 0)
+    require((norms, attentions) == expected, "normalization or attention count")
     ops = []
     for idx, op in enumerate(g.sg.operators):
         if idx in g.replacements:

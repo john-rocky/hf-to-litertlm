@@ -113,7 +113,10 @@ def main(snapshot, out, orders):
             with tempfile.TemporaryDirectory(dir=out) as tmp:
                 quantized = str(Path(tmp) / f"{name}_{suffix}.tflite")
                 quantize(raw, quantized)
-                prepare_graph(quantized, out / f"{name}_{suffix}.tflite", encoder=name == "vision_encoder")
+                prepare_graph(quantized, out / f"{name}_{suffix}.tflite", encoder=name == "vision_encoder",
+                              layers=tower.config.num_hidden_layers, taps=len(tower.config.deepstack_visual_indexes))
+            if tower.config.out_hidden_size == 2048:
+                Path(raw).unlink()
 
 
 if __name__ == "__main__":
