@@ -22,3 +22,11 @@ def test_codec_and_reference_are_packaged():
     )
     assert required <= payload
     assert all((root / p).is_file() for p in required)
+
+
+
+def test_midi_recipe_files_are_packaged():
+    root = Path(__file__).resolve().parents[2]
+    payload = set(runpy.run_path(str(root / "pypi/build.py"))["PAYLOAD"])
+    required = {p.relative_to(root).as_posix() for p in (root / "mrt2_work").iterdir() if p.is_file()}
+    assert required | {"docs/mrt2.md", "mrt3_work/variants.py"} <= payload

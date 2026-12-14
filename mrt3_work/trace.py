@@ -61,8 +61,8 @@ def trace_step(layer, value, directory):
     print(directory.name, len(flat), "state tensors,", len(graph["ops"]), "operations", flush=True)
 
 
-def trace(snapshot, directory):
-    codec, _ = load_codec(snapshot)
+def trace(snapshot, directory, variant="mrt3_base"):
+    codec, _ = load_codec(snapshot, variant)
     make_arrays_contiguous(codec)
     codec.quantizer.precompute_codebook_norms()
     directory.mkdir(parents=True, exist_ok=True)
@@ -75,4 +75,4 @@ def trace(snapshot, directory):
 
 
 if __name__ == "__main__":
-    trace(Path(sys.argv[1]), Path(sys.argv[2]))
+    trace(Path(sys.argv[1]), Path(sys.argv[2]), *sys.argv[3:])

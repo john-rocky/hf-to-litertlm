@@ -24,7 +24,11 @@ def raw_codes(name, value, shape):
     return value.astype(np.int32, copy=False)
 
 
-def condition(style, audio):
+def condition(style, audio, *, midi=False):
+    if midi:
+        pitches_and_drum = np.full(129, 6, np.int32)
+        guidance = np.array([26, 16, 8], np.int32)
+        return np.concatenate((raw_codes("style", style, (12,)) + 7, pitches_and_drum, guidance))[None, None]
     values = np.concatenate(
         (
             raw_codes("style", style, (12,)) + 7,
@@ -66,6 +70,9 @@ class GeneratorRunner(Runner):
 
 SAMPLING = {"checked": {"temperature": 0, "top_k": 1}, "upstream_default": {"temperature": 1.3, "top_k": 40}}
 PROBES = ("forced", "forced_next", "bass", "musiccoca", "audio", "role")
+
+
+MIDI_PROBES = ("forced", "forced_next", "note_on", "drum_hit", "musiccoca", "notes", "drums")
 
 
 def validate_decisions(ids, scores, force):
@@ -128,25 +135,29 @@ def compare_probes(runner, starting_state, archive, names, precision):
         results[name] = {
             "max_logit_error": error,
             "ids": ids.ravel().tolist(),
-            "role_and_guidance_ids": inputs[0, 0, -4:].tolist(),
+            ("drum_and_guidance_ids" if inputs.shape[-1] == 144 else "role_and_guidance_ids"): inputs[0, 0, -4:].tolist(),
         }
         if name == "forced":
             results[name].update(greedy_id=greedy, forced_id=int(force[0, 0]))
     return results
 
 
-def rollout(runner, starting_state, codes, style, archive, precision):
+def rollout(runner, starting_state, codes, style, archive, precision, *, midi=False):
     count = GENERATOR_FRAMES
     source = raw_codes("source frames", archive["tokens"], (count, 12))
     logits = archive["rollout_logits"]
     require_shape("source rollout scores", logits, (count, 12, 1024))
     if not np.array_equal(source, np.argmax(logits, axis=-1)):
         raise FixtureError("Upstream greedy IDs disagree with logits")
+    if midi:
+        _, _, starting_state = checked_step(
+            runner, condition(style, None, midi=True), codes[0:1, :12] + OFFSETS, starting_state
+        )
     state = shared = starting_state
     frames, errors = [], []
     first_difference = None
     for n, frame in enumerate(codes[:count]):
-        inputs = condition(style, frame[:8])
+        inputs = condition(style, frame[:8], midi=midi)
         ids, scores, state = checked_step(runner, inputs, SAMPLE, state)
         frames.append(ids[0, 0] - OFFSETS)
         differences = np.flatnonzero(frames[-1] != source[n])
@@ -165,7 +176,7 @@ def rollout(runner, starting_state, codes, style, archive, precision):
         errors.append(max(prefix_error, max_error(scores[0, 0], logits[n])))
         if n == 0:
             _, fixed, _ = checked_step(runner, inputs, force, starting_state)
-    ids, scores, _ = checked_step(runner, condition(style, codes[count, :8]), SAMPLE, state)
+    ids, scores, _ = checked_step(runner, condition(style, codes[count, :8], midi=midi), SAMPLE, state)
     continuation_ids = archive["continuation_ids"]
     continuation_logits = archive["continuation_logits"]
     validate_decisions(continuation_ids, continuation_logits, SAMPLE)
@@ -185,7 +196,8 @@ def rollout(runner, starting_state, codes, style, archive, precision):
     return row
 
 
-def check(graphs, reference, precision, result):
+def check(graphs, reference, precision, result, variant="mrt3_base"):
+    midi = variant.startswith("mrt2_")
     comparison = {"generator": {}, "generator_precision": precision, "sampling": SAMPLING}
     comparison["conditioning"] = {
         "style_codes": 12,
@@ -193,6 +205,11 @@ def check(graphs, reference, precision, result):
         "role": "masked",
         "guidance": {"musiccoca": 3, "audio": 1, "role": 2},
     }
+    if midi:
+        comparison["conditioning"] = {
+            "style_codes": 12, "notes": "masked", "drums": "masked",
+            "forced_clip_prefix_frames": 1, "guidance": {"musiccoca": 3, "notes": 1, "drums": 1},
+        }
     comparison["scope"] = (
         "Parity covers the greedy step with the measured conditioning (temperature 0, top-k 1). "
         "The upstream default sampler (temperature 1.3, top-k 40) samples differently by design."
@@ -210,12 +227,12 @@ def check(graphs, reference, precision, result):
                 with np.load(reference / f"style-{i}.npz") as data:
                     style = data["tokens"]
                 with np.load(reference / clip / f"generator-{i}.npz") as archive:
-                    row = rollout(runner, state, codes, style, archive, precision)
+                    row = rollout(runner, state, codes, style, archive, precision, midi=midi)
                 rows[prompt] = row
                 passed &= row["pass"]
                 print(clip, prompt, row["matches"], row["shared_prefix_max_logit_error"], flush=True)
         with np.load(reference / "generator-probes.npz") as data:
-            comparison["generator_probes"] = compare_probes(runner, state, data, PROBES, precision)
+            comparison["generator_probes"] = compare_probes(runner, state, data, MIDI_PROBES if midi else PROBES, precision)
     except FixtureError as exc:
         comparison["error"] = str(exc)
         passed = False
@@ -224,4 +241,4 @@ def check(graphs, reference, precision, result):
 
 
 if __name__ == "__main__":
-    sys.exit(0 if check(Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3], Path(sys.argv[4])) else 1)
+    sys.exit(0 if check(Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3], Path(sys.argv[4]), *sys.argv[5:]) else 1)

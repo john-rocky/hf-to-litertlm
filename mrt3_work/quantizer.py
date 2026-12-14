@@ -13,9 +13,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from pixai_work.export import Graph, TT, add_tensor, fb
 
 
-def export(weights, path, norms):
+def export(weights, path, norms, generation=3):
     graph = Graph()
-    graph.model.description = "Magenta RealTime 3 SpectroStream residual vector quantizer"
+    graph.model.description = f"Magenta RealTime {generation} SpectroStream residual vector quantizer"
     graph.sg.name = "quantizer"
     encoded = add_tensor(graph.model, graph.sg, "encoded", TT.FLOAT32, (1, 256))
     source_codes = add_tensor(graph.model, graph.sg, "decode_codes", TT.INT32, (12,))

@@ -292,6 +292,10 @@ Code: Apache-2.0. Converted model files inherit their base model's license.
 
 This is an independent open-source project, not affiliated with or endorsed by Google. LiteRT and LiteRT-LM are Google projects, and `.litertlm` is their runtime's model file format.
 
+## Magenta RealTime 2 MIDI music generator
+
+Run `uv run python scripts/convert.py google/magenta-realtime-2 --task mrt2-codec --size small` to build the MIDI-conditioned generator, SpectroStream codec and MusicCoCa style graphs on Linux CPU. [RealTime 2 interface and checks](docs/mrt2.md)
+
 ## Magenta RealTime 3 audio codec, style embeddings and music generator
 
 Convert the 48 kHz stereo SpectroStream encoder, quantizer and decoder to streaming float32 LiteRT graphs. The same command includes Google’s five MusicCoCa style graphs and the Depthformer music generator. Add `--recipe float16` for a roughly 4.68 GB generator with float32 arithmetic.

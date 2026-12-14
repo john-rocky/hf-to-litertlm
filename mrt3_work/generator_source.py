@@ -11,12 +11,14 @@ from flax.traverse_util import unflatten_dict
 from magenta_rt.mlx import depthformer, load_weights, model
 from magenta_rt.mlx.export import _flatten_state, _unflatten_state
 from safetensors import safe_open
+from variants import PARAMETERS
 
 
 class Generator:
-    def __init__(self):
+    def __init__(self, variant="mrt3_base"):
         mx.set_default_device(mx.cpu)
-        exp = model.get_model_class("mrt3_base")()
+        self.variant = variant
+        exp = model.get_model_class(variant)()
         exp.compute_dtype = mx.float32
         self.input_spec = sl.ChannelSpec((exp.input_num_channels,), mx.int32)
         self.model = exp.depthformer_config().make()
@@ -47,7 +49,7 @@ class Generator:
         # Build deferred layers lazily. The upstream mapper replaces these parameters
         # before the first inference, so eager allocation of random weights is unnecessary.
         flat = self.initial()
-        self.step(mx.zeros((1, 1, 24), mx.int32), mx.full((1, 12), -1, mx.int32), *flat)
+        self.step(mx.zeros((1, 1, *self.input_spec.shape), mx.int32), mx.full((1, 12), -1, mx.int32), *flat)
         sampler = SimpleNamespace(
             depthformer=self.model, spectrostream=None, parameters=self.model.parameters
         )
@@ -81,5 +83,6 @@ class Generator:
                 flush=True,
             )
             load_weights.load_weights(sampler, checkpoint, self.input_spec.shape[0])
-            if load_weights._loaded_param_count[0] != 2_306_516_694:
-                raise ValueError("Incomplete pinned Depthformer checkpoint mapping")
+            count = load_weights._loaded_param_count[0]
+            if count != PARAMETERS[self.variant]:
+                raise ValueError(f"Incomplete {self.variant} checkpoint mapping: loaded {count} parameters")

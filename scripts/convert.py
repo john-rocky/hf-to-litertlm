@@ -1069,6 +1069,7 @@ def failure_fields():
 # Refusals that happen before any file is read are the fetch stage; the rest are the gate.
 REFUSAL_STAGE = {"ben3_source": "fetch", "ben3_config": "fetch", "ben3_digest": "fetch",
                  "ben3_precision": "fetch", "ben3_check": "check", "ben3_dependency": "route",
+                 "mrt2_source": "fetch", "mrt2_precision": "fetch", "mrt2_check": "check",
                  "mrt3_source": "fetch", "mrt3_precision": "fetch", "mrt3_check": "check",
                  "sam3_weights": "fetch", "sam3_source": "fetch", "sam3_precision": "fetch",
                  "sam3_check": "fetch", "sam3_local_source": "fetch", "sam3_digest": "fetch",
@@ -2412,6 +2413,7 @@ def convert_model(sources):
                          "to its commit sha; the lock records the sha)")
     ap.add_argument("--recipe", choices=sorted([*RECIPES, "float32", "float16", "fp16"]),
                     help="Magenta RealTime 3 float16 stores half-precision generator weights with float32 compute. "
+                         "RealTime 2 uses the same storage and compute types for its checked float16 sizes. "
                          "BEN3 fp16 stores half-precision weights. "
                          "Parler-TTS defaults to float32. The stock export defaults to int8 (dynamic_wi8_afp32). "
                          "int8-wo = int8 weights "
@@ -2464,8 +2466,10 @@ def convert_model(sources):
     ap.add_argument("--no-gate", action="store_true",
                     help="build and lock only, no exit gate and no check "
                          "(scripts/verify_lock.py rebuilds this way)")
-    ap.add_argument("--task", choices=("text", "asr", "vlm", "tts", "image-tagger", "forecast", "parler-tts", "image-segmentation", "mrt3-codec", "segmentation"),
+    ap.add_argument("--size", choices=("small", "base"), help="Magenta RealTime 2 checkpoint size (default small)")
+    ap.add_argument("--task", choices=("text", "asr", "vlm", "tts", "image-tagger", "forecast", "parler-tts", "image-segmentation", "mrt3-codec", "mrt2-codec", "segmentation"),
                     help="segmentation = pinned BEN3 foreground masks and ranking logits; "
+                         "mrt2-codec = pinned RealTime 2 MIDI generator, codec and style graphs; "
                          "mrt3-codec = pinned SpectroStream codec, MusicCoCa style graphs and Depthformer generator (stage 2); "
                          "image-segmentation = text-prompted SAM 3 instances; "
                          "forecast = the pinned Chronos-3 numeric forecasters; "
@@ -2515,19 +2519,21 @@ def convert_model(sources):
     args.recipe_given = args.recipe is not None  # the tts route has its own default (scripts/tts_route.py)
     gemma4 = in_gemma4_env()
     if ((args.task == sam3_route.TASK and args.model not in sam3_route.PINS)
-            or (args.task == mrt3_route.TASK and args.model != mrt3_route.MODEL)):
+            or any(args.task == r.task and args.model != r.model for r in mrt3_route.RELEASES.values())):
         args.task = None  # Let the standard model dispatch inspect this repo.
     parler = args.task == "parler-tts" or (args.task is None and args.model in parler_route.PINS)
     ben3 = args.task == segmentation_route.TASK or (args.task is None and args.model == segmentation_route.MODEL)
     sam3 = sam3_route.selected(args.model, args.task)
-    mrt3 = mrt3_route.selected(args.model, args.task)
-    if args.recipe == "float16" and not mrt3:
+    magenta = mrt3_route.selected(args.model, args.task)
+    if args.size and not (magenta and args.model == mrt3_route.MRT2.model):
+        ap.error("--size is available for Magenta RealTime 2")
+    if args.recipe == "float16" and not magenta:
         ap.exit(2, f"{ap.prog}: error: --recipe float16 is available for Magenta RealTime 3\n")
     if args.recipe == "fp16" and not (ben3 and args.model == segmentation_route.MODEL):
         ap.exit(2, f"{ap.prog}: error: --recipe fp16 is available for BEN3\n")
-    if args.recipe == "float32" and not (parler or sam3 or mrt3 or ben3):
+    if args.recipe == "float32" and not (parler or sam3 or magenta or ben3):
         ap.error("--recipe float32 is available for Parler-TTS, SAM 3, BEN3 and Magenta RealTime 3")
-    if parler or sam3 or mrt3 or ben3:
+    if parler or sam3 or magenta or ben3:
         args.recipe = args.recipe or "float32"
     else:
         args.recipe = args.recipe or ("int4" if gemma4 else "int8")
@@ -2536,6 +2542,8 @@ def convert_model(sources):
     folder = Path(args.model)
     local_folder = folder.is_dir() and (gemma4 or pixai_route.pinned_local_source(folder))
     name = folder.resolve().name if local_folder else args.model.split("/")[-1]
+    if magenta and args.model == mrt3_route.MRT2.model:
+        name += "-" + (args.size or "small")
     out_dir = Path(args.out) if args.out else OUT_ROOT / name
     if args.smoke and args.max_minutes is None:
         args.max_minutes = 45
@@ -2551,14 +2559,15 @@ def convert_model(sources):
         "decisions": {},
         "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
     }
-    if mrt3:
+    if magenta:
+        release = mrt3_route.RELEASES[args.model]
         try:
-            previous = mrt3_route.previous_report(out_dir)
+            previous = mrt3_route.previous_report(out_dir, release)
         except (OSError, ValueError) as exc:
             print(f"FAIL publish: {exc}", file=sys.stderr)
             sys.exit(3)
-        if previous.get("failed_comparison") == mrt3_route.FAILED_COMPARISON:
-            report["failed_comparison"] = mrt3_route.FAILED_COMPARISON
+        if previous.get("failed_comparison") == release.failure:
+            report["failed_comparison"] = release.failure
     else:
         retire_report_identities(report, keep_build_locks=args.check)
     _REPORT = report
@@ -2567,7 +2576,7 @@ def convert_model(sources):
     os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
     if ben3:
         sys.exit(segmentation_route.run(sys.modules[__name__], args, report, out_dir))
-    if mrt3:
+    if magenta:
         sys.exit(mrt3_route.run(sys.modules[__name__], args, report, out_dir))
     if sam3:
         sys.exit(sam3_route.run(sys.modules[__name__], args, report, out_dir))

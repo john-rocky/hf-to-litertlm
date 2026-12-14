@@ -28,9 +28,9 @@ POINTWISE = {
 
 
 class StepGraph(Graph):
-    def __init__(self, name):
+    def __init__(self, name, generation=3):
         super().__init__()
-        self.model.description = f"Magenta RealTime 3 SpectroStream {name} step"
+        self.model.description = f"Magenta RealTime {generation} SpectroStream {name} step"
         self.sg.name = name
 
     def constant(self, value):
@@ -174,9 +174,9 @@ class StepGraph(Graph):
         raise ValueError(f"Unsupported SpectroStream primitive {op} {args}")
 
 
-def export(directory, path):
+def export(directory, path, generation=3):
     trace = json.loads((directory / "trace.json").read_text())
-    graph = StepGraph(directory.name)
+    graph = StepGraph(directory.name, generation)
     tensors = {}
     encoder = directory.name == "encoder"
     input_names = ["spectrum", "valid"] if encoder else ["dequantized"]

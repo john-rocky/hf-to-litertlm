@@ -25,8 +25,9 @@ static std::string shape(const TensorInfo& tensor) {
 }
 
 int main(int argc, char** argv) {
-  if (argc != 5) {
-    std::fprintf(stderr, "usage: ftfl_once LIBDIR MODEL INPUTDIR OUTPUTDIR\n");
+  const bool warmup = argc == 6 && std::strcmp(argv[5], "--warmup") == 0;
+  if (argc != 5 && !warmup) {
+    std::fprintf(stderr, "usage: ftfl_once LIBDIR MODEL INPUTDIR OUTPUTDIR [--warmup]\n");
     return 2;
   }
   LoadOpts options;
@@ -67,6 +68,12 @@ int main(int argc, char** argv) {
       return 1;
     }
   }
+  // The step has explicit state. Replaying the same inputs warms the runtime
+  // while leaving the measured fixture at the same point in its stream.
+  if (warmup && (!backend->Write(inputs, &error) || !backend->Run(&error))) {
+    std::fprintf(stderr, "%s\n", error.c_str());
+    return 1;
+  }
   std::vector<std::vector<uint8_t>> outputs;
   if (!backend->Write(inputs, &error) || !backend->Run(&error) || !backend->Read(&outputs, &error)) {
     std::fprintf(stderr, "%s\n", error.c_str());
@@ -89,5 +96,6 @@ int main(int argc, char** argv) {
   }
   std::printf("%s: 1 CPU invocation, %zu inputs, %zu outputs\n",
               argv[2], inputs.size(), outputs.size());
+  if (warmup) std::printf("One preceding warm-up invocation used the same inputs.\n");
   return 0;
 }

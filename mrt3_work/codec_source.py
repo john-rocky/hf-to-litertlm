@@ -7,10 +7,10 @@ from magenta_rt.mlx import model, spectrostream
 from magenta_rt.mlx.spectrostream.load_weights import _load_jax_params, load_spectrostream_weights
 
 
-def load_codec(snapshot):
+def load_codec(snapshot, variant="mrt3_base"):
     mx.set_default_device(mx.cpu)
     resources = Path(snapshot) / "resources/spectrostream"
-    depth = model.get_model_class("mrt3_base")().spectrostream.rvq_truncation_level
+    depth = model.get_model_class(variant)().spectrostream.rvq_truncation_level
     codec = spectrostream.stft_spectrostream_40ms_generic_48khz_stereo_config(
         rvq_truncation_level=depth, use_unique_codes=False
     ).make()

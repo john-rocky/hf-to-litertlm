@@ -45,7 +45,7 @@ def capture_step(generator, directory):
                 }
             )
 
-    condition = mx.zeros((1, 1, 24), mx.int32)
+    condition = mx.zeros((1, 1, *generator.input_spec.shape), mx.int32)
     forced = mx.full((1, 12), -1, mx.int32)
     mx.export_function(save, step, condition, forced, *inputs)
     (directory / "trace.json").write_text(json.dumps(trace))
@@ -53,6 +53,6 @@ def capture_step(generator, directory):
 
 
 if __name__ == "__main__":
-    generator = Generator()
-    generator.load(Path(sys.argv[1]) / "checkpoints/mrt3_base.safetensors")
+    generator = Generator(*sys.argv[3:])
+    generator.load(Path(sys.argv[1]) / "checkpoints" / f"{generator.variant}.safetensors")
     capture_step(generator, Path(sys.argv[2]))

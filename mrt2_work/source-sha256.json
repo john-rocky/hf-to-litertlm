@@ -1,0 +1,5 @@
+{
+  "README.md": "e60f9bc417b60f7bea55064f883d5866b001b1568bfa53541d20d500d4bcf279",
+  "checkpoints/mrt2_base.safetensors": "60f3e813d9da4a41a166c734a3074e6d54254c2fc14b0817bad6b8d25cddc044",
+  "checkpoints/mrt2_small.safetensors": "5dd1cbc7c606c512c21de0bcb04d4818bf0a3b873d7cbb9d1556d67d3b034de3"
+}

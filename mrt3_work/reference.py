@@ -21,9 +21,9 @@ def sequence(x):
     return sl.Sequence(x, mx.ones(x.shape[:2], dtype=mx.bool_))
 
 
-def record(snapshot, fixtures, directory):
+def record(snapshot, fixtures, directory, variant="mrt3_base"):
     directory.mkdir(parents=True, exist_ok=True)
-    codec, depth = load_codec(snapshot)
+    codec, depth = load_codec(snapshot, variant)
     encoder = codec.waveform_to_embeddings_layer
     decoder = codec.embeddings_to_waveform_layer
     example = sequence(mx.zeros((1, 1920, 2)))
@@ -57,4 +57,4 @@ def record(snapshot, fixtures, directory):
 
 
 if __name__ == "__main__":
-    record(*map(Path, sys.argv[1:]))
+    record(*map(Path, sys.argv[1:4]), *sys.argv[4:])

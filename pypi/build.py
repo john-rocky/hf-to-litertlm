@@ -29,7 +29,8 @@ PAYLOAD = [
     "scripts/chat_template_dual.py", "scripts/failure_line.py", "scripts/failure_hints.json",
     "scripts/chronos3_route.py", "chronos3_work/export.py", "chronos3_work/check.py", "chronos3_work/forecast.py",
     "chronos3_work/fixtures/reference.py", "chronos3_work/fixtures/series.csv", "tools/gpu_graph/fc_int8.py",
-    "scripts/mrt3_route.py", "docs/mrt3.md",
+    "scripts/mrt3_route.py", "docs/mrt3.md", "docs/mrt2.md",
+    "mrt2_work/source-sha256.json", "mrt2_work/mrt2_small-float16.json", "mrt2_work/mrt2_base-float16.json", "mrt2_work/ATTRIBUTION.md", "mrt3_work/variants.py",
     *("mrt3_work/" + name for name in (
         "generator_check.py", "generator-float16.json", "generator_int8.py", "generator_lower.py", "generator_reference.py", "generator_source.py", "generator_trace.py",
         "build.py", "check.py", "codec_source.py", "host.py", "interface.py", "inspect_graphs.py", "limits.py",

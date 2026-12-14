@@ -9,14 +9,19 @@ from pathlib import Path
 
 import flatbuffers
 import numpy as np
+from variants import PARAMETERS
 from interface import signature
 from lower import TT, TYPES, StepGraph, add_tensor, fb
 
 
-def constant_result(op, args, values, shape, dtype):
+def constant_result(op, args, values, shape, dtype, *, midi=False):
     x = values[0] if values else None
     if op in ("Reshape", "ExpandDims", "Squeeze", "Unflatten", "Flatten"):
         return x.reshape(shape)
+    if midi and op == "Exp":
+        return np.exp(x.astype(dtype, copy=False))
+    if op == "Log1p":
+        return np.log1p(x)
     if op == "Broadcast":
         return np.broadcast_to(x, shape)
     if op == "Transpose":
@@ -35,7 +40,7 @@ def constant_result(op, args, values, shape, dtype):
 
 
 class GeneratorGraph(StepGraph):
-    def __init__(self, stream, precision="float32", retained=None):
+    def __init__(self, stream, precision="float32", retained=None, *, title="Magenta RealTime 3"):
         super().__init__("generator")
         if precision not in ("float32", "float16"):
             raise ValueError(f"Unsupported generator precision {precision}")
@@ -47,7 +52,7 @@ class GeneratorGraph(StepGraph):
         label = "float16 weights, float32 compute" if precision == "float16" else precision
         if self.retained:
             label = "float16 weights with retained float32 layers, float32 compute"
-        self.model.description = f"Magenta RealTime 3 {label} generator, one 25 Hz frame"
+        self.model.description = f"{title} {label} generator, one 25 Hz frame"
         self.stream = stream
         self.weights = {}
         # Leave space for the operator tables at the start. Large buffers are
@@ -160,7 +165,7 @@ class GeneratorGraph(StepGraph):
         return self.lower(op, args, inputs, specs, shape, dtype)
 
 
-def export(directory, output, precision="float32", retained_file=None):
+def export(directory, output, precision="float32", retained_file=None, *, variant="mrt3_base"):
     """Consume the private trace directory as each weight is needed."""
     trace = json.loads((directory / "trace.json").read_text())
     uses = Counter(name for node in trace["ops"] for name, _, _ in node["inputs"])
@@ -168,9 +173,12 @@ def export(directory, output, precision="float32", retained_file=None):
     constant_files = {name: directory / f"{name}.npy" for name in trace["constants"]}
     with (output / "generator.tflite").open("wb") as stream:
         if precision == "float16" and retained_file is None:
-            retained_file = Path(__file__).with_name("generator-float16.json")
+            work = Path(__file__).resolve().parent
+            retained_file = (work / "generator-float16.json" if variant == "mrt3_base"
+                             else work.parent / "mrt2_work" / f"{variant}-float16.json")
         retained = json.loads(Path(retained_file).read_text()) if retained_file else None
-        graph = GeneratorGraph(stream, precision, retained)
+        title = "Magenta RealTime 3" if variant == "mrt3_base" else "Magenta RealTime 2 " + variant.removeprefix("mrt2_")
+        graph = GeneratorGraph(stream, precision, retained, title=title)
         graph.sg.inputs = []
         values = {}
         for i, (name, shape, dtype) in enumerate(trace["inputs"]):
@@ -195,7 +203,7 @@ def export(directory, output, precision="float32", retained_file=None):
                 path = constant_files.pop(name)
                 value = np.load(path)
                 # In this pinned trace all non-scalar float constants are learned
-                # parameters. Their constant-only uses are shape/view operations.
+                # parameters, including MRT2 attention query scales.
                 # Scalar mask, normalization and indexing constants stay exact.
                 if value.dtype == np.float32 and value.ndim:
                     parameter_count += value.size
@@ -228,7 +236,7 @@ def export(directory, output, precision="float32", retained_file=None):
             ((name, shape, dtype),) = node["outputs"]
             result = None
             if all(isinstance(x, np.ndarray) for x in operands):
-                result = constant_result(op, args, operands, shape, dtype)
+                result = constant_result(op, args, operands, shape, dtype, midi=variant.startswith("mrt2_"))
             if result is None:
                 result = graph.node(op, args, operands, specs, shape, dtype)
             values[name] = result
@@ -244,7 +252,7 @@ def export(directory, output, precision="float32", retained_file=None):
                 idx = graph.shaped(idx, shape, dtype)
             graph.sg.tensors[idx].name = ("unique_tokens", "logits")[i] if i < 2 else f"next_state_{i - 2}"
             graph.sg.outputs.append(idx)
-        if parameter_count != 2_306_516_694:
+        if parameter_count != PARAMETERS[variant]:
             raise ValueError(f"Unexpected generator parameter count {parameter_count}")
         signature(graph.model, graph.sg, fb)
         graph.finish()
@@ -252,4 +260,13 @@ def export(directory, output, precision="float32", retained_file=None):
 
 
 if __name__ == "__main__":
-    export(Path(sys.argv[1]), Path(sys.argv[2]), *sys.argv[3:])
+    import argparse
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("trace", type=Path)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("precision", nargs="?", default="float32")
+    parser.add_argument("retained_file", nargs="?", type=Path)
+    parser.add_argument("--variant", choices=PARAMETERS, default="mrt3_base")
+    args = parser.parse_args()
+    export(args.trace, args.output, args.precision, args.retained_file, variant=args.variant)
