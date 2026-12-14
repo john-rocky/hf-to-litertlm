@@ -78,6 +78,40 @@ class CompatibilityCheck(unittest.TestCase):
         self.assertEqual(len(gpu["measured on another shape: not checked"]), 5)
 
     @unittest.skipUnless(find_spec("litert_compat"), "install the optional compat group")
+    def test_android_int64_engine_prediction(self):
+        from litert_compat.parser.builder import GraphSpec, OpSpec, SignatureDefSpec, TensorSpec, build_tflite
+        from litert_compat.parser.litertlm import TFLITE_MODEL, build_bundle
+
+        matrix = json.loads((FIXTURES / "matrix_example.json").read_text())
+        matrix["backend"] = "gpu_mldrift_android"
+        (self.tables / "matrix" / "android.json").write_text(json.dumps(matrix))
+        for dtype, first_op in (("int32", None), ("int64", "BROADCAST_TO"), ("int64", "CAST")):
+            with self.subTest(dtype=dtype, first_op=first_op):
+                x = TensorSpec("x", "float32", (1,))
+                shape = TensorSpec("shape", dtype, (1,), data=(1).to_bytes(8 if dtype == "int64" else 4, "little"))
+                ids = TensorSpec("ids", dtype, (1,))
+                middle = OpSpec("CAST", (2,), (3,)) if first_op == "CAST" else OpSpec("BROADCAST_TO", (2, 1), (4,))
+                ops = (OpSpec("ABS", (0,), (2,)), middle, OpSpec("CAST", (2,), (5,)))
+                graph = GraphSpec((x, shape, x, ids, x, ids), ops, (0,), (5,),
+                                  name="internal", signature_defs=(SignatureDefSpec("prefill_4", (), ()),))
+                model = build_tflite(graph)
+                self.bundle.write_bytes(build_bundle([(TFLITE_MODEL, {}, model)] * 2))
+                report = self.cli("--tables", self.tables)
+                android = report["backends"]["gpu_mldrift_android"]
+                self.assertEqual(sum(android["counts"].values()), 6)
+                findings = [f for f in android["findings"] if f["provenance"] == "prediction"]
+                if first_op is None:
+                    self.assertEqual(findings, [])
+                    self.assertIn("expected to delegate", report["lines"][0])
+                else:
+                    hit, = findings
+                    self.assertEqual((hit["section"], hit["subgraph"], hit["signature"], hit["node"], hit["op"]),
+                                     (0, 0, "prefill_4", 1, first_op))
+                    operand = hit["inputs"][1] if first_op == "BROADCAST_TO" else hit["outputs"][0]
+                    self.assertEqual(operand["dtype"], "int64")
+                    self.assertIn("engine creation will fail", report["lines"][0])
+
+    @unittest.skipUnless(find_spec("litert_compat"), "install the optional compat group")
     def test_unreviewed_local_failure_rows(self):
         from litert_compat.parser.fixtures import fixture_fix_square
         from litert_compat.parser.litertlm import TFLITE_MODEL, build_bundle
@@ -172,7 +206,7 @@ class CompatibilityCheck(unittest.TestCase):
                     "gpu_mldrift_android": {"scalar": "0.16.0", "int64": "0.16.0"}}
         for backend, wanted in expected.items():
             actual = report["backends"][backend]
-            matches = actual["findings"] + actual["other_runtime_matches"]
+            matches = [f for f in actual["findings"] if f["provenance"] != "prediction"] + actual["other_runtime_matches"]
             self.assertEqual({f["model_type"]: f["row_version"] for f in matches}, wanted)
             self.assertEqual(sum(actual["counts"].values()), len(cases))
             for f in matches:

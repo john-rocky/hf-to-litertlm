@@ -91,6 +91,11 @@ def read_graphs(payload):
                 and _scalar(ref, 10, N.Uint64Flags, 0) > 0):
             external.add(_scalar(ref, 4, N.Uint32Flags, 0))
 
+    # A public SignatureDef key can differ from the internal SubGraph.name.
+    signatures = {}
+    for sig in _table_vector(root, 18):  # Model.signature_defs
+        signatures.setdefault(_scalar(sig, 12, N.Uint32Flags, 0), _string(sig, 8))
+
     result = []
     for graph, table in zip(model.subgraphs, _table_vector(root, 8)):
         runtime = set(graph.inputs)
@@ -134,5 +139,5 @@ def read_graphs(payload):
                 producers[t] = op
             for t in node.inputs:
                 consumers[t].append(op)
-        result.append((graph, operations))
+        result.append((graph, signatures.get(graph.index), operations))
     return result

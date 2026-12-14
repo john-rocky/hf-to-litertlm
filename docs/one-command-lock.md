@@ -94,7 +94,11 @@ shapes, types and constant roles. The JSON quotes the evidence and the actual in
 each finding. Rows that require runtime facts or lack a reproducible shape appear under
 `measured on another shape: not checked`. A zero-match summary can include unknown nodes.
 
-The backend counts cover both lists and count each node once. Multiple matching failure rows retain their individual evidence.
+The Android OpenCL report also adds one advisory entry to `findings` when any operator has an INT64
+input or output, including a constant shape. It records the first such operator in file order, its
+public signature key when present, and `provenance: "prediction"`. In the LiteRT-LM 0.19.0 phone
+sample this predicted failure to create a fully delegated engine. Other graph features can also
+prevent delegation. The backend counts cover table matches and count each node once. Multiple matching failure rows retain their individual evidence.
 Disagreeing failure statuses count as unknown. For other nodes, delegated, partial and unknown use the newest
 row per signature, with numbered versions taking precedence over unnumbered builds. Transform IDs identify
 published rewrites for the matched op. A device run is needed to confirm whole-bundle behavior.

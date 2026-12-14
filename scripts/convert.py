@@ -1860,6 +1860,27 @@ def stock_mla_cache(config):
         yield
 
 
+@contextmanager
+def granite_int32_router(config):
+    """Keep TOPK_V2's native indices for the sequential experts' INT32 masks."""
+    if config.get("model_type") != "granitemoe":
+        yield
+        return
+
+    import torch
+    from unittest.mock import patch
+    from litert_torch.backend.experimental.torch_tfl._ops import tfl_topk_v2
+    from transformers.models.granitemoe.modeling_granitemoe import GraniteMoeTopKRouter
+
+    def forward(router, hidden_states):
+        logits = torch.nn.functional.linear(hidden_states, router.weight).float()
+        values, ids = tfl_topk_v2(logits, router.top_k)
+        return ids, values.softmax(dim=-1).type_as(hidden_states), logits
+
+    with patch.object(GraniteMoeTopKRouter, "forward", forward):
+        yield
+
+
 def install_moe_sequential(report, cfg):
     """A mixture-of-experts model other than Gemma: litert-torch 0.9.4's default experts implementation, litert_moe,
     is a custom op whose reference computes GELU-tanh (layers/moe.py _moe_experts_reference, the Gemma 4 FFN) and reads
@@ -2907,7 +2928,12 @@ def convert_model(sources):
                     export_checked(lfm_export or export, export_src, out_dir, export_kwargs, report, refuse,
                                    config=src_cfg, granite_exact_topk=granite_topk == "exact")
                 else:
-                    (lfm_export or export)(model=str(export_src), output_dir=str(out_dir), **export_kwargs)
+                    with ExitStack() as stock_export:
+                        if src_cfg.get("model_type") == "ernie4_5":
+                            from gpu_recipe import gpu_rotary_embedding
+                            stock_export.enter_context(gpu_rotary_embedding(src_cfg))
+                        stock_export.enter_context(granite_int32_router(src_cfg))
+                        (lfm_export or export)(model=str(export_src), output_dir=str(out_dir), **export_kwargs)
         except Exception as e:  # noqa: BLE001 — every failure becomes one FAIL line
             import traceback
             tb = traceback.format_exc()

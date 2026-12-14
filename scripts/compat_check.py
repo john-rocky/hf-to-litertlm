@@ -88,10 +88,31 @@ def read_models(bundle):
         for section in parse_litertlm(mapped).sections:
             if section.data_type == TFLITE_MODEL:
                 with memoryview(mapped)[section.begin:section.end] as payload:
-                    models.extend((section, graph, nodes) for graph, nodes in read_graphs(payload))
+                    models.extend((section, *graph) for graph in read_graphs(payload))
     if not models:
         raise ValueError("bundle contains no TFLiteModel sections")
     return models
+
+
+def android_int64_finding(models):
+    """One bundle-level prediction, independent of measured per-node table counts."""
+    for section, graph, signature, operations in models:
+        for op in operations:
+            if any(t.dtype == "int64" for t in (*op.inputs, *op.outputs)):
+                runtime = "LiteRT-LM 0.19.0 Android OpenCL (full delegation)"
+                source = "ERNIE-4.5-0.3B-PT, Granite-3.0-1B-A400M int4 and Olala int8"
+                return {
+                    "op": op.node.custom_code or op.node.op, "status": "fallback",
+                    "condition": "INT64 input or output", "conditions": "phone GPU engine creation predicted to fail",
+                    "provenance": "prediction", "source": source, "runtime": runtime,
+                    "evidence": {"source_model": source, "litert_version": runtime},
+                    "row_version": None, "constraints": {}, "row_dtypes": ["int64"],
+                    "section": section.index, "model_type": section.model_type,
+                    "subgraph": graph.index, "signature": signature, "node": op.node.index,
+                    "inputs": [t.describe() for t in op.inputs], "outputs": [t.describe() for t in op.outputs],
+                    "dtypes": sorted({t.dtype for t in op.outputs}), "transform_ids": [],
+                }
+    return None
 
 
 def lint_backend(models, snapshots, transforms):
@@ -125,7 +146,7 @@ def lint_backend(models, snapshots, transforms):
                 matches = findings if measured_in_lm else other_runtime_matches
                 rules[row["op"]].append((match, record, matches))
 
-    for section, graph, operations in models:
+    for section, graph, _, operations in models:
         for operation in operations:
             node = operation.node
             statuses = set()
@@ -200,6 +221,13 @@ def check(bundle, tables):
               "backends": {}, "lines": []}
     for backend, snapshots in families.items():
         result, line = lint_backend(models, snapshots, transforms)
+        if backend == "gpu_mldrift_android":
+            finding = android_int64_finding(models)
+            if finding:
+                result["findings"].append(finding)
+                line += " INT64 rule predicts phone GPU engine creation will fail."
+            else:
+                line += " INT64 rule: expected to delegate (prediction only)."
         report["backends"][backend] = result
         report["lines"].append(line)
     return report
