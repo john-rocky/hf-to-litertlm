@@ -17,6 +17,8 @@ Use the GPU at its default precision, or the CPU. The Pixel 11 Pro results below
 
 With fp16 precision and fp32 accumulation, `clEnqueueMapBuffer` returned `-14`.
 
+To repeat the phone check after a checked conversion, run `pixai_work/phone_check.sh SERIAL out/pixai-tagger-v1.0 [cpu|gpu] [f32|int8]` (default `gpu f32`). It needs `adb`, and a LiteRT CompiledModel runner for Android set in `PIXAI_RUNNER` with its libraries in `PIXAI_RUNNER_LIBS`; the script header gives the runner's arguments. It writes `check/phone_<variant>_<backend>.json` and exits 0 only when all four drawings pass.
+
 On the phone, passed means at least 18 of the source's top 20 tags and an overall tag Jaccard of at least 0.9. On the GPU at default precision the sigmoid scores differ from the source by up to 0.17, more than the CPU check allows (0.0001 float32, 0.05 int8). Times are the median of three runs.
 
 The route exports `tagger-f32.tflite` and `tagger-int8.tflite` to `out/pixai-tagger-v1.0/`, along with the source vocabulary in `config.json`. Both files use the same input and output. The int8 file stores the convolution filters as per-channel int8 weights and uses float32 activations.
