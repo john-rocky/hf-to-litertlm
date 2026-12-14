@@ -125,3 +125,27 @@ Add `--recipe float16` to the checked command above. The codec and style graphs 
 Rounding every weight produced 10,907/12,000 free-running token matches. Keeping the normalization parameters in float32 brought the maximum shared-prefix logit error from 0.041568 to 0.029490. That trial matched 10,473/12,000 free-running IDs across 14 exact pairs. One changed early token can affect the rest of a rollout.
 
 The mixed recipe also retains eleven projections in the depth decoder. Layer numbers start at zero. Layer 0 retains query and combined key/value. Layer 1 retains query, key/value, attention output and the second feed-forward projection. Layer 2 retains attention output and the first feed-forward projection. Layer 3 retains key/value. Layer 4 retains attention output and the second feed-forward projection. On the 1,000 upstream-prefix frames used to select these layers, the mixed depth decoder chose all 12,000 source IDs. The export checks the full float32 value digest of every retained checkpoint parameter. The checked command publishes only after the 20 greedy rollouts, continuations and conditioning fixtures pass. [Retained checkpoint parameters](../mrt3_work/generator-float16.json)
+
+## Stage 2 generator on a phone CPU
+
+The generator runner maps the graph read-only and uses a persistent, device-local XNNPACK packed-weight cache. A builder holds a file lock and renames the staging file after successful inference. The runner calls `MADV_DONTNEED` on clean graph and cache mappings before each invocation and when RSS sampled during inference exceeds 3 GiB. The kernel can bring these pages back on demand. The reported peak is the process high-water mark.
+
+| Phone | Cold, cache creation (KiB) | Warm, cache reuse (KiB) |
+| --- | ---: | ---: |
+| Pixel 11 Pro | 3,146,792 | 4,516,096 |
+| Pixel 8a | 3,148,460 | 4,517,896 |
+
+These single steps ran on 2026-12-15 with Android LiteRT 2.3.2 and four CPU threads. Cold used the `libri1` fixture and warm used `vibeace`. Both phones matched every x86 integer output. Across all float outputs the largest absolute difference was 3.910065e-5 (about 3.9e-5). The earlier Linux CPU measurements were 3.24 GiB cold and 4.32 GiB warm.
+
+The paged runner is the default in the stage 2 phone bundle. A rollout loads the graph once, takes one conditioning row per frame, selects the graph's greedy unique IDs and feeds its own state back for the next step. The kit starts at the sixteenth frame of two checker pairs. A separate x86 run uses the route's `GeneratorRunner` and `checked_step` to record each frame's IDs and twelve top-two logit margins. Linux replay matched all 96 unique IDs and all 186 final state tensors per pair. The four-step Pixel 8a budget is 122 s cold plus 96 s warm. [libri1 reference](../mrt3_work/phone/fixtures/libri1/rollout.json) · [vibeace reference](../mrt3_work/phone/fixtures/vibeace/rollout.json)
+
+Build on x86 Linux with LiteRT 2.4.1 (`ai-edge-litert`), NumPy, SciPy, Python 3.11 or later, the Android NDK 29.0.14206865 and the LiteRT v2.3.2 C headers. Set `SDK` to the header root containing `litert/c` and the generated `litert/build_common/build_config.h`. Use the checked mixed-weight phone fixture folder, its x86 replay JSON and the matching export's `check/` directory. The output directory must be new and on the same filesystem as the fixtures for hard links.
+
+```sh
+export SDK=/path/to/litert-headers NDK=/path/to/android-ndk
+python3 mrt3_work/phone/build_phone.py /path/to/phone-float16 \
+  /path/to/float16/check /path/to/host-replay.json phone
+mrt3_work/phone/paged/build.sh linux ./ftfl_paged
+```
+
+The Android build targets arm64 API 28. The paged backend derives from the stage 1 CPU backend at revision `0fb61a10`. The kit includes the graph, fixtures, runtime, rebuilt executable, sources, reference IDs, comparison scripts and SHA-256 sums. [Phone commands and result formats](../mrt3_work/phone/RUN.md) · [Backend source](https://github.com/john-rocky/LiteRT-Models/tree/0fb61a10b2f34b0a1aaf4d1a2db7596f0de7baca/interpreter-vs-compiledmodel/runner)

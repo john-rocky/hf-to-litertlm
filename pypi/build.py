@@ -36,7 +36,10 @@ PAYLOAD = [
         "build.py", "check.py", "codec_source.py", "host.py", "interface.py", "inspect_graphs.py", "limits.py",
         "lower.py", "quantizer.py", "reference.py", "source_inputs.py", "trace.py", "source-sha256.json",
         "ATTRIBUTION.md", "LICENSE", "source/pyproject.toml", "source/uv.lock", "fixtures/sources.json",
-        "phone/once.cc", "phone/ordinals.py")),
+        "phone/once.cc", "phone/ordinals.py", "phone/build_phone.py", "phone/compare.py", "phone/compare_rollout.py",
+        "phone/run-pixel.sh", "phone/RUN.md", "phone/fixtures/libri1/rollout.json", "phone/fixtures/vibeace/rollout.json")),
+    *("mrt3_work/phone/paged/" + name for name in (
+        "build.sh", "bench_common.h", "cache_file.h", "weight_pages.h", "lrt_path.cc", "once.cc", "LICENSE-MIT")),
     *(f"mrt3_work/fixtures/{clip}.wav" for clip in ("libri1", "vibeace", "nutcracker", "humpback")),
     "scripts/sam3_route.py", "scripts/check_gpu_graph.py", "docs/sam3.md",
     *("sam3_work/" + f for f in ("contract.py", "segment.py", "reference.py", "check.py", "backbone.py",
