@@ -272,6 +272,7 @@ class RaonStatic(nn.Module):
       ar = getattr(self.consts, f"ar_{t}")
       valid = ((input_pos - ar) == input_pos[0:1]).to(torch.float32)
       n_valid = valid.sum(0, keepdim=True)
+    session_start = input_pos[0] == 0
     e = self.embed(tokens)  # [1, T, D]
     ple = (self.ple_norm(self.ple_mp(e).reshape(1, t, self.nl, self.w))
            + self.ple_table(tokens).reshape(1, t, self.nl, self.w) * math.sqrt(self.w)) * (1.0 / math.sqrt(2.0))
@@ -281,8 +282,10 @@ class RaonStatic(nn.Module):
       h_pre, h_post, h_res = l.mhc_attn.route(streams)
       x = l.in_norm(MHC.aggregate(streams, h_pre)).reshape(1, t, -1)
       if l.is_rda:
-        y, new[f"c_{i}"], new[f"r_{i}"] = l.mixer(x, kv_cache[f"c_{i}"], kv_cache[f"r_{i}"], self.consts, valid,
-                                                  n_valid)
+        # RDA reads the entire carried state, including on the first call of a new session.
+        conv = torch.where(session_start, 0.0, kv_cache[f"c_{i}"])
+        recurrent = torch.where(session_start, 0.0, kv_cache[f"r_{i}"])
+        y, new[f"c_{i}"], new[f"r_{i}"] = l.mixer(x, conv, recurrent, self.consts, valid, n_valid)
       else:
         y, new[f"k_{i}"], new[f"v_{i}"] = l.mixer(x, input_pos, mask, kv_cache[f"k_{i}"], kv_cache[f"v_{i}"])
       streams = MHC.mix(streams, y.reshape(t, -1), h_post, h_res)

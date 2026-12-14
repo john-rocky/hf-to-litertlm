@@ -31,7 +31,8 @@ class Aurora2(Aurora):
     def embedding(self, tokens, input_pos, kv_cache, state):
         if self.gpu:
             return self.gpu_embedding(tokens, input_pos, kv_cache["history"], state)
-        history = kv_cache["history"].int()
+        # A reused engine starts at position zero with the previous session's history.
+        history = torch.where(input_pos[0] == 0, 0.0, kv_cache["history"]).int()
         joined = torch.cat((history, tokens), dim=-1)
         width, length = history.shape[1], tokens.shape[1]
         features = []
@@ -63,7 +64,13 @@ class Aurora2(Aurora):
         # A new Session may inherit the previous Session's state buffers.
         if getattr(self, "reset_history_on_start", False):
             lanes = torch.where(input_pos[0] == 0, 0.0, lanes)
-        joined = torch.cat((lanes[:width].int(), tokens.flatten()))
+            prior = lanes[:width]
+        else:
+            # Only the token lanes feed the hash. Carry the texture padding through.
+            start = input_pos[0]
+            fresh = (start == torch.zeros_like(start)).float()
+            prior = lanes[:width] - lanes[:width] * fresh
+        joined = torch.cat((prior.int(), tokens.flatten()))
         features = []
         for order, table in zip(self.orders, self.ng_tables):
             rows = hash_rows(joined, width, length, order, self.cfg["ngram_seed"], self.xor_table)
