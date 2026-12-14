@@ -293,26 +293,32 @@ This is an independent open-source project, not affiliated with or endorsed by G
 
 ## SAM 3 image segmentation
 
-Convert the pinned `facebook/sam3` image detector from your local snapshot. One image and one short noun phrase produce instance masks, xyxy boxes in original image coordinates and confidence scores. The checked conversion compares 18 LiteRT graphs against Transformers 5.14.1 on CPU. The example uses dynamic int8.
+Convert the pinned `facebook/sam3` image detector from your local snapshot. One image and one short noun phrase produce instance masks, xyxy boxes in original image coordinates and confidence scores. The checked conversion compares 18 LiteRT graphs against Transformers 5.14.1 on CPU. The example uses float32.
 
 ```sh
-SAM3_SNAPSHOT=/path/to/3c879f39826c281e95690f02c7821c4de09afae7 uv run python scripts/convert.py facebook/sam3 --revision 3c879f39826c281e95690f02c7821c4de09afae7 --recipe int8 --out out/sam3-int8
+SAM3_SNAPSHOT=/path/to/3c879f39826c281e95690f02c7821c4de09afae7 uv run python scripts/convert.py facebook/sam3 --revision 3c879f39826c281e95690f02c7821c4de09afae7 --recipe float32 --out out/sam3-float32
 ```
 
-The default float32 recipe passes the raw head limits and instance comparisons on all eight pairs. The int8 recipe’s 559 fully connected and convolution kernels read int8 weights and quantize activations at runtime. Embeddings and other operations retain float32. Both builds include the tokenizer and SAM License.
+Float32 passed all eight pairs. Int8 passed seven. On `camera-elephant`, both models kept zero instances, but 2,997 of 262,144 semantic pixels changed (1.143265%). The 1% limit allows 2,621 whole pixels, so the int8 checked conversion fails by 376 pixels.
 
-LiteRT 2.2.0 CPU, 2026-12-14. Each precision kept the source count on every pair. Mask IoU and absolute score error are shown for kept instances.
+Int8 is not for publishing until this passes; float32 passed every pair.
 
-| Image | Phrase | Kept | Float32 mask IoU | Float32 score error | Int8 mask IoU | Int8 score error |
-| --- | --- | ---: | ---: | ---: | ---: | ---: |
-| chelsea | cat | 1 | 1 | 1.192093e-07 | 0.9950532 | 0.001555741 |
-| chelsea | airplane | 0 | — | — | — | — |
-| camera | person | 1 | 1 | 1.192093e-07 | 0.996143 | 0.002399564 |
-| camera | elephant | 0 | — | — | — | — |
-| coffee | coffee cup | 1 | 1 | 1.192093e-07 | 0.9958754 | 0.003113985 |
-| coffee | bicycle | 0 | — | — | — | — |
-| horse | horse | 1 | 1 | 1.192093e-07 | 0.9988689 | 0.0001379251 |
-| horse | refrigerator | 0 | — | — | — | — |
+Both precisions require the source instance count. At float32 every matched mask needs IoU ≥ 0.99 and at most 0.1% of the original image's pixels changed. At int8 the limits are IoU ≥ 0.95 and at most 1% changed. The same changed-pixel allowance applies independently to the semantic map on every pair. Only the float32 query logits, presence logits and boxes have a raw maximum absolute error limit of 0.001.
+
+LiteRT 2.2.0 CPU, 2026-12-14. All float32 instance and semantic masks were pixel-identical to Transformers. Both precisions kept the source instance count.
+
+| Image | Phrase | Kept | Int8 instance IoU | Int8 instance pixels changed | Int8 semantic pixels changed |
+| --- | --- | ---: | ---: | ---: | ---: |
+| chelsea | cat | 1 | 0.995053 | 493 | 345 |
+| chelsea | airplane | 0 | — | — | 78 |
+| camera | person | 1 | 0.996143 | 308 | 176 |
+| camera | elephant | 0 | — | — | 2,997 |
+| coffee | coffee cup | 1 | 0.995875 | 158 | 57 |
+| coffee | bicycle | 0 | — | — | 959 |
+| horse | horse | 1 | 0.998869 | 49 | 41 |
+| horse | refrigerator | 0 | — | — | 79 |
+
+The int8 recipe’s 559 fully connected and convolution kernels read int8 weights and quantize activations at runtime. Embeddings and other operations retain float32. The graph folder includes the tokenizer and SAM License.
 
 The largest float32 corner error was 0.0000611 pixels. At both precisions the repository static GPU checker found 18 rank violations in the DETR decoder and four `GATHER_ND` violations in the mask head. The other 16 graphs each had zero violations. CPU inference is supported. GPU execution, video tracking, geometry prompts and weight-only quantization are outside the route. [Host usage, per-instance limits and fixture credits](docs/sam3.md)
 

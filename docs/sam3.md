@@ -1,27 +1,27 @@
 # SAM 3 image segmentation comparison
 
-One image and one short phrase produce instance masks, xyxy boxes in original image coordinates and scores. The reference uses Transformers 5.14.1 Sam3Model and Sam3Processor on CPU. The processor uses its default instance score and mask thresholds.
+One image and one short phrase produce instance masks, xyxy boxes in original image coordinates and scores. The reference uses Transformers 5.14.1 Sam3Model and Sam3Processor on CPU. Both sides use the source defaults of score > 0.3 for keeping instances and probability > 0.5 for binarizing masks. The semantic comparison applies sigmoid, bilinear resizing to the original image size with `align_corners=False`, then the same strict probability threshold.
 
-Each of the eight pairs must have the same number of instances as the source. Each instance has one score, one xyxy box and one binary mask with the source dimensions. One-to-one assignment maximizes total mask IoU, using total box IoU to break ties.
+Every pair must have the source instance count. One-to-one matching maximizes total mask IoU, using total box IoU to break ties. For each matched instance and for the whole semantic map, the check counts pixels whose binary values differ and divides by the original image area. Two masks with an empty union have IoU 1. The semantic map is checked even when there are zero instances. Its IoU is recorded for context.
 
-| Precision | Minimum matched mask IoU | Maximum error per box corner coordinate | Maximum score error |
-| --- | ---: | ---: | ---: |
-| float32 | 0.98 | 1 px | 0.001 |
-| int8 | 0.90 | 2 px | 0.05 |
+| Precision | Minimum IoU per matched instance | Maximum changed pixels per instance (% of image) | Maximum changed semantic pixels (% of image) | Maximum box corner error | Maximum score error |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| float32 | 0.99 | 0.1% | 0.1% | 1 px | 0.001 |
+| int8 | 0.95 | 1% | 1% | 2 px | 0.05 |
 
-Each graph in the int8 recipe must contain at least one int8 fully connected or convolution weight. The float32 recipe requires zero. Across the 18 pinned graphs per precision, no two tensor records refer to the same nonempty constant buffer.
+On LiteRT 2.2.0 CPU (2026-12-14), float32 passed all eight pairs with zero changed pixels. Int8 passed all instance comparisons and seven of eight semantic comparisons. On `camera-elephant`, the semantic map changed at 2,997 of 262,144 pixels (1.143265%, or 0.143265 percentage points above the limit). At most 2,621 whole pixels may change. The excess of 376 pixels makes the checked int8 conversion exit 1.
 
-The host compares every element of each raw head before score or mask filtering. The table gives the worst absolute error across eight pairs in the calibration run. For int8 and the two float32 mask heads, round the measured maximum up to one significant digit and double it. The other three float32 heads use 0.001, the minimum float32 limit. The comparison also records maximum relative error using a denominator floor of 1e-6.
+Int8 is not for publishing until this passes; float32 passed every pair.
 
-| Raw head | Float32 measured | Float32 limit | Int8 measured | Int8 limit |
-| --- | ---: | ---: | ---: | ---: |
-| `pred_logits` | 0.000546455 | 0.001 | 1.653416 | 4 |
-| `presence_logits` | 0.0000400543 | 0.001 | 0.281979 | 0.6 |
-| `pred_boxes` | 0.000534534 | 0.001 | 0.919017 | 2 |
-| `pred_masks` | 0.0487785 | 0.1 | 55.5963 | 120 |
-| `semantic_seg` | 0.00180626 | 0.004 | 6.47540 | 14 |
+The raw comparison records maximum absolute and relative errors before instance filtering, with a denominator floor of 1e-6 for relative error. Float32 requires maximum absolute error ≤ 0.001 for `pred_logits`, `presence_logits` and `pred_boxes`. All other float32 raw outputs and all int8 raw outputs are diagnostics. Each int8 graph must contain at least one int8 fully connected or convolution weight. Float32 graphs require zero. Across the 18 pinned graphs per precision, no two tensor records refer to the same nonempty constant buffer.
 
-The mask heads have larger absolute errors because their logits span a wider range, with maximum absolute source values of 109.589729 for `pred_masks` and 29.658970 for `semantic_seg` across the eight pairs. Both checked conversions passed the raw and instance comparisons on all eight pairs.
+| Raw head | Largest float32 absolute error | Largest int8 absolute error |
+| --- | ---: | ---: |
+| `pred_logits` | 0.000546455 | 1.653416 |
+| `presence_logits` | 0.0000400543 | 0.281979 |
+| `pred_boxes` | 0.000534534 | 0.919017 |
+| `pred_masks` | 0.0487785 | 55.5963 |
+| `semantic_seg` | 0.00180626 | 6.47540 |
 
 | Fixture | Credit | Present phrase | Absent phrase |
 | --- | --- | --- | --- |
@@ -50,15 +50,15 @@ The conversion copies the pinned SAM License and tokenizer beside the graphs. Th
 
 On 2026-12-14 the phone ran every graph with the LiteRT 2.2 runtime shipped in the phone folder, using four CPU threads. The run log records **2 m 33 s** wall time for one pair across both precisions. The saved dumps contain one tensor file per invocation and provide no per-graph timing summaries. GPU execution remains unverified.
 
-The host split the Pixel decoder and mask dumps in manifest output order, applied the standard postprocessing and compared the instances with Transformers.
+The host decoded the Pixel decoder and mask dumps by manifest ordinal, applied the default thresholds and compared both masks with Transformers. All four captured comparisons met the mask limits.
 
-| Precision | Pair | Source / Pixel instances | Min mask IoU | Max corner error (px) | Max score error | Result |
-| --- | --- | ---: | ---: | ---: | ---: | --- |
-| float32 | chelsea-cat | 1 / 1 | 1 | 0.00003052 | 0.0000001192 | pass |
-| float32 | coffee-bicycle | 0 / 0 | — | — | — | pass |
-| int8 | chelsea-cat | 1 / 1 | 0.995053 | 0.209395 | 0.00190157 | pass |
-| int8 | coffee-bicycle | 0 / 0 | — | — | — | pass |
+| Precision | Pair | Source / Pixel instances | Instance IoU | Instance pixels changed (% of image) | Semantic IoU | Semantic pixels changed (% of image) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| float32 | chelsea-cat | 1 / 1 | 1 | 0 (0%) | 1 | 0 (0%) |
+| float32 | coffee-bicycle | 0 / 0 | — | — | 1 | 0 (0%) |
+| int8 | chelsea-cat | 1 / 1 | 0.995053 | 493 (0.364375%) | 0.996695 | 345 (0.254989%) |
+| int8 | coffee-bicycle | 0 / 0 | — | — | 0.995919 | 957 (0.398750%) |
 
 Each phone invocation consumed host-captured inputs. For chelsea-cat the saved `vision-04` input already differs from the preceding Pixel output by up to 0.00002289 at float32 and 0.09695 at int8. Reconstructing an end-to-end Pixel result requires running each dependent graph on the phone with the preceding phone outputs.
 
-The int8 rows use the measured decoder with SHA-256 beginning `3e7d5fdeef01`. The rebuilt decoder (`093f47c2433e`) sets the dynamic input quantization option on each fully connected operator that reuses a weight. The new decoder passed the host comparison. Its Pixel result is pending a device run with those bytes.
+The earlier device run used the int8 decoder with SHA-256 beginning `3e7d5fdeef01`. The rebuilt decoder (`093f47c2433e`) sets the dynamic input quantization option on each fully connected operator that reuses a weight. The host results above use the rebuilt decoder. A Pixel run with a verified decoder digest would establish the result for those bytes.

@@ -46,6 +46,13 @@ def postprocess(raw, size):
     return dict(scores=scores[keep].numpy(), boxes=boxes.numpy(), masks=(masks > 0.5).long().numpy())
 
 
+def postprocess_semantic(logits, size):
+    """Return the thresholded semantic mask at the original image size."""
+    probabilities = torch.as_tensor(logits).sigmoid()
+    resized = torch.nn.functional.interpolate(probabilities, size=size, mode="bilinear", align_corners=False)
+    return (resized[0, 0] > 0.5).numpy()
+
+
 def stages():
     for start in range(0, 32, 4):
         yield f"vision-{start:02d}", ["pixel_values" if start == 0 else f"vision_{start}"], [f"vision_{start + 4}"]

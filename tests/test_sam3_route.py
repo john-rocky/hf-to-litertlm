@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 import sam3_route
 from sam3_work.check import compare, raw_errors
-from sam3_work.segment import preprocess, postprocess
+from sam3_work.segment import preprocess, postprocess, postprocess_semantic
 
 
 @pytest.fixture
@@ -50,16 +50,44 @@ def test_postprocess_matches_source_with_empty_or_kept_masks(presence):
         np.testing.assert_array_equal(got[key], expected[key].numpy())
 
 
-@pytest.mark.parametrize("precision,iou,px,score,passed", [
-    ("float32", 98, 1., .001, True), ("float32", 97, 0., 0., False),
-    ("float32", 100, 1.001, 0., False), ("float32", 100, 0., .0011, False),
-    ("int8", 90, 2., .05, True), ("int8", 100, 2.001, 0., False), ("int8", 89, 0., 0., False), ("int8", 100, 0., .051, False),
+def test_semantic_postprocess_matches_source(processor):
+    logits = torch.tensor([[[[-8., 0., 2.], [-1., 4., 0.]]]])
+    expected = processor[0].post_process_semantic_segmentation(SimpleNamespace(semantic_seg=logits),
+                                                               target_sizes=[(4, 9)])[0]
+    np.testing.assert_array_equal(postprocess_semantic(logits, (4, 9)), expected.numpy())
+
+
+@pytest.mark.parametrize("precision,px,score,passed", [
+    ("float32", 1., .001, True), ("float32", 1.001, 0., False), ("float32", 0., .0011, False),
+    ("int8", 2., .05, True), ("int8", 2.001, 0., False), ("int8", 0., .051, False),
 ])
-def test_instance_limits(precision, iou, px, score, passed):
+def test_instance_limits(precision, px, score, passed):
     expected = dict(scores=np.array([0.]), boxes=np.array([[0., 0., 50., 50.]]), masks=np.ones((1, 10, 10), bool))
-    actual = dict(scores=np.array([score]), boxes=expected["boxes"] + px, masks=expected["masks"].copy())
-    actual["masks"].ravel()[iou:] = False
+    actual = dict(scores=np.array([score]), boxes=expected["boxes"] + px, masks=expected["masks"])
     assert compare(expected, actual, precision)["passed"] is passed
+
+
+@pytest.mark.parametrize("precision,area,changed,foreground,passed", [
+    ("float32", 1000, 1, 100, True),   # IoU 0.99, changed share 0.001
+    ("float32", 1000, 1, 99, False),   # IoU below minimum
+    ("float32", 999, 1, 100, False),   # changed share above maximum
+    ("int8", 500, 5, 100, True),       # IoU 0.95, changed share 0.01
+    ("int8", 500, 5, 99, False),
+    ("int8", 499, 5, 100, False),
+])
+def test_every_matched_mask(precision, area, changed, foreground, passed):
+    masks = np.zeros((2, 1, area), dtype=bool)
+    masks[0, 0, :foreground] = True
+    expected = dict(scores=np.ones(2), boxes=np.ones((2, 4)), masks=masks)
+    actual = {key: value[::-1].copy() for key, value in expected.items()}
+    actual["masks"][1, 0, :changed] = False
+    row = compare(expected, actual, precision)
+    assert row["passed"] is passed
+    assert row["masks"] == [
+        dict(source_index=0, actual_index=1, changed_pixels=changed, changed_share=changed/area,
+             iou=(foreground-changed)/foreground, passed=passed),
+        dict(source_index=1, actual_index=0, changed_pixels=0, changed_share=0., iou=1., passed=True),
+    ]
 
 
 def test_instances_match_reordered_and_empty_sets():
@@ -207,22 +235,37 @@ def test_check_rejects_mislabeled_graphs(tiny_check, precision, count):
     assert not run(precision, count)
 
 
-@pytest.mark.parametrize("key,float32_limit,int8_limit", [
-    ("pred_logits", .001, 4.),
-    ("presence_logits", .001, .6),
-    ("pred_boxes", .001, 2.),
-    ("pred_masks", .1, 120.),
-    ("semantic_seg", .004, 14.),
-])
+@pytest.mark.parametrize("key", ["pred_logits", "presence_logits", "pred_boxes", "pred_masks", "semantic_seg"])
 @pytest.mark.parametrize("precision", ["int8", "float32"])
-def test_check_enforces_raw_head_limits(tiny_check, precision, key, float32_limit, int8_limit):
+def test_check_enforces_raw_head_limits(tiny_check, tmp_path, precision, key):
     raw, run = tiny_check
-    limit = int8_limit if precision == "int8" else float32_limit
-    # Negative logits leave the synthetic pair empty on both sides.
-    raw[key].fill(-limit)
+    bounded = precision == "float32" and key in ("pred_logits", "presence_logits", "pred_boxes")
+    raw[key].fill(-.001)
     assert run(precision, int(precision == "int8"))
-    raw[key].fill(-np.nextafter(limit, np.inf))
-    assert not run(precision, int(precision == "int8"))
+    # Leave the thresholded masks and kept instances unchanged.
+    error = np.nextafter(.001, np.inf) if bounded else 1000.
+    raw[key].fill(-error)
+    assert run(precision, int(precision == "int8")) is (not bounded)
+    row = json.loads((tmp_path / "comparison.json").read_text())["pairs"]["image-a"]
+    assert row["raw"][key]["max_abs"] == error
+    assert row["raw_exceeded"] == ([key] if bounded else [])
+
+
+@pytest.mark.parametrize("precision,max_changed", [("float32", 1), ("int8", 10)])
+def test_semantic_limit_with_no_kept_instances(tiny_check, tmp_path, precision, max_changed):
+    raw, run = tiny_check
+    Image.new("RGB", (50, 20)).save(tmp_path / "image.png")
+    raw["semantic_seg"] = np.zeros((1, 1, 20, 50))
+    for pair in ("image-a", "image-b"):
+        np.savez(tmp_path / pair / "raw.npz", **raw)
+    for changed in (max_changed, max_changed + 1):
+        raw["semantic_seg"].ravel()[:changed] = 1.
+        passed = changed == max_changed
+        assert run(precision, int(precision == "int8")) is passed
+        row = json.loads((tmp_path / "comparison.json").read_text())["pairs"]["image-a"]
+        assert row["instances_passed"] and not row["masks"]
+        assert row["semantic"] == dict(iou=0., changed_pixels=changed, changed_share=changed/1000, passed=passed)
+        assert row["masks_passed"] is passed and row["passed"] is passed
 
 
 @pytest.fixture
