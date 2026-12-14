@@ -65,6 +65,10 @@ def unpack():
             # an entry keeps its git mode: verify_quality.py runs litert_lm_cli_verifier.py as a program
             if (z.getinfo(rel).external_attr >> 16) & 0o111 and not os.access(p, os.X_OK):
                 os.chmod(p, (p.stat().st_mode & 0o777) | 0o111)
+        commit_file = d / "CONVERTER_COMMIT"
+        tmp = commit_file.with_suffix(f".tmp{os.getpid()}")
+        tmp.write_text(manifest["commit"] + "\n")
+        os.replace(tmp, commit_file)
     return d
 
 

@@ -664,14 +664,8 @@ def recipe_checkout(recipe):
     return main if (main / "litert_torch").exists() else own
 
 
-def convert_via_recipe(report, recipe, export_src, out_dir, args):
-    """HYBRID_RECIPE path: run the family recipe converter as a subprocess with
-    the pinned patched litert-torch checkout on PYTHONPATH, then the family's
-    post-steps (start_token drop). Returns the bundle path; these families gate
-    on CPU (the Mamba2 5-D SSM ops exceed the GPU delegate's rank limit)."""
-    import os
+def checked_recipe_checkout(report, recipe, args):
     checkout = recipe_checkout(recipe)
-    script = REPO_ROOT / recipe["script"]
     if args.recipe != "int8":
         refuse(report, "recipe_no_int4",
                "this family's recipe ships post-hoc int8 over linears+embedding only "
@@ -685,6 +679,15 @@ def convert_via_recipe(report, recipe, export_src, out_dir, args):
                "on 0.9.4: dies at cache construction, GraniteMoeHybridConfig has no "
                "attribute 'linear_key_head_dim')",
                "one-time setup: " + recipe["setup"] + " ; then rerun")
+    return checkout
+
+
+def convert_via_recipe(report, recipe, export_src, out_dir, checkout):
+    """HYBRID_RECIPE path: run the family recipe converter as a subprocess with
+    the pinned patched litert-torch checkout on PYTHONPATH, then the family's
+    post-steps (start_token drop). Returns the bundle path; these families gate
+    on CPU (the Mamba2 5-D SSM ops exceed the GPU delegate's rank limit)."""
+    script = REPO_ROOT / recipe["script"]
     print(f"recipe export ({recipe['script']}, pinned checkout): {export_src} -> {out_dir}")
     env = dict(os.environ, PYTHONPATH=str(checkout))
     # the recipe's sub-steps shell out to litert-lm-builder / litert-lm by bare
@@ -1256,10 +1259,22 @@ def pin_system_metadata(uuid_value, timestamp):
     lb.populate_system_metadata = populate_system_metadata
 
 
-def gemma4_local_system_metadata(folder, toolchain_id):
-    """Identify the exported checkpoint by its input filenames and contents."""
+def local_checkpoint_files(folder, *, adapter=False):
     names = pick_source_files(p.name for p in folder.iterdir() if p.is_file())
-    files = [(name, sha256_file(folder / name)) for name in names]
+    if adapter and (folder / "adapter_model.bin").is_file():
+        names.append("adapter_model.bin")
+    return [(name, sha256_file(folder / name)) for name in sorted(names)]
+
+
+def local_source(folder, files):
+    encoded = json.dumps(files, separators=(",", ":")).encode()
+    return {"repo": str(folder), "revision": "sha256:" + hashlib.sha256(encoded).hexdigest()}
+
+
+def gemma4_local_system_metadata(folder, toolchain_id, *, files=None):
+    """Identify the exported checkpoint by its input filenames and contents."""
+    if files is None:
+        files = local_checkpoint_files(folder)
     identity = json.dumps(["gemma4_v2", toolchain_id, files], separators=(",", ":"))
     return {
         "uuid": str(uuid.uuid5(uuid.NAMESPACE_URL, identity)),
@@ -1293,14 +1308,14 @@ def read_system_metadata(path):
     return out
 
 
-def bundle_identity(path):
+def bundle_identity(path, *, sha256=None):
     """sha256, size, per-section sha256 (scripts/section_identity.py) and the
     header's system metadata of a bundle."""
     from section_identity import sections
     return {
         "file": Path(path).name,
         "size": Path(path).stat().st_size,
-        "sha256": sha256_file(path),
+        "sha256": sha256 or sha256_file(path),
         "sections": [{"index": i, "type": t, "size": s, "sha256": h}
                      for i, (t, s, h) in enumerate(sections(str(path)))],
         "system_metadata": read_system_metadata(path),
@@ -2073,7 +2088,7 @@ def run_capped(args, out_dir):
                                 f"timeout after {args.max_minutes:g} min (--max-minutes)",
                                 seconds=round(time.time() - t0),
                                 toolchain=(report.get("toolchain") or {}).get("id"))
-    retire_report_identities(report)
+    retire_report_identities(report, keep_build_locks=getattr(args, "check", False))
     write_report(report)
     print(report["failure"]["line"], file=sys.stderr)
     return 3
@@ -2311,7 +2326,16 @@ def run_gemma4(args, report, out_dir, name):
         if not template_proof["pass"]:
             fail(template_proof["reason"], stage="template")
         try:
-            metadata = gemma4_local_system_metadata(export_src, toolchain["id"])
+            export_files = local_checkpoint_files(export_src)
+            metadata = gemma4_local_system_metadata(export_src, toolchain["id"], files=export_files)
+            if is_adapter:
+                family_source = local_source(source, local_checkpoint_files(source, adapter=True))
+                family_source["base"] = (local_source(model, local_checkpoint_files(model))
+                                         if isinstance(model, Path) else {"repo": model, "revision": model_sha})
+            else:
+                family_source = local_source(source, export_files)
+            if (args.revision or "").startswith("sha256:") and args.revision != family_source["revision"]:
+                fail("local checkpoint contents differ from the recorded revision", stage="load")
         except OSError as e:
             fail(f"could not fingerprint the export checkpoint: {e}", stage="load",
                  hint="check that the checkpoint files are readable")
@@ -2356,7 +2380,8 @@ def run_gemma4(args, report, out_dir, name):
                   bundle_export_name="model.litertlm")
     # Both existing gate adapters call this recipe's runtime, even if the caller has set a CLI.
     os.environ["LITERT_LM_CLI"] = str(Path(sys.executable).parent / "litert-lm")
-    finish_conversion(args, report, out_dir, bundle, None, None, gate_backend="cpu")
+    finish_conversion(args, report, out_dir, bundle, None, None, gate_backend="cpu",
+                      family_source=family_source)
 
 
 def base_model_decision(model_id, override=None):
@@ -2535,7 +2560,7 @@ def convert_model(sources):
         if previous.get("failed_comparison") == mrt3_route.FAILED_COMPARISON:
             report["failed_comparison"] = mrt3_route.FAILED_COMPARISON
     else:
-        retire_report_identities(report)
+        retire_report_identities(report, keep_build_locks=args.check)
     _REPORT = report
     write_report(report)
     # hf_xet stalls on multi-GB downloads on this host; plain HTTP is set before the import
@@ -2821,11 +2846,10 @@ def convert_model(sources):
                 args.reference = str(path)
                 report["decisions"]["reference"] = measured_ref
                 print(f"NOTE: the check uses the author's measured float32 run ({measured_ref})")
-    # The lock covers the generic stock path from a plain repo; an adapter merge,
-    # a rope-normalized source and a family recipe carry none yet.
-    lockable = not (is_adapter or normalized_dir or recipe or remote or report["decisions"].get(
+    # Only the plain stock export includes a verified source-file manifest in its lock.
+    stock_lock = not (is_adapter or normalized_dir or recipe or remote or report["decisions"].get(
         "rope_normalization") or report["decisions"].get("vlm_text_extraction"))
-    report["decisions"]["lock"] = lockable
+    report["decisions"]["lock"] = True
 
     if args.check:
         report["status"] = "accepted"
@@ -2835,7 +2859,9 @@ def convert_model(sources):
 
     # ---------------- source (pinned commit, every file checked) ----------------
     source_files = None
-    if lockable:
+    if recipe:
+        checkout = checked_recipe_checkout(report, recipe, args)
+    if stock_lock:
         report["stage"] = "fetch"
         names = pick_source_files(files)
         snap, cached = download_source(report, args.model, sha, names)
@@ -2847,6 +2873,12 @@ def convert_model(sources):
         export_src, cfg = sources.enter_context(phi3_longrope_source(snap, cfg))
         if export_src != snap:
             report["decisions"].setdefault("compat", []).append("phi3 su -> longrope")
+    elif recipe and not (merged_dir or normalized_dir):
+        # The family drivers take a checkpoint path and use its basename for the bundle.
+        from tempfile import TemporaryDirectory
+        snap, _ = download_source(report, args.model, sha, pick_source_files(files))
+        export_src = Path(sources.enter_context(TemporaryDirectory())) / name
+        export_src.symlink_to(snap, target_is_directory=True)
     else:
         export_src = merged_dir or normalized_dir or args.model
     # every config load below (template, export, runtime check) goes through it
@@ -2935,7 +2967,7 @@ def convert_model(sources):
     elif recipe:
         gate_backend = "cpu"
         report["decisions"]["gate_backend"] = "cpu"
-        bundle = convert_via_recipe(report, recipe, str(export_src), out_dir, args)
+        bundle = convert_via_recipe(report, recipe, str(export_src), out_dir, checkout)
         ensure_turn_end_stop(bundle, export_src, report)
         # The same generic guard the stock path runs. Its condition reproduces
         # every hand-made per-family choice here (measured 2026-08-25: fires on
@@ -3022,7 +3054,7 @@ def convert_model(sources):
         if template_record and template_record["form"] != "none" and not args.no_gate:
             template_record["runtime"] = check_runtime_template(report, bundle, export_src,
                                                                 template_record)
-        if lockable:
+        if stock_lock:
             ident = bundle_identity(bundle)
             pinned = {k: ident["system_metadata"].get(k) for k in system_metadata}
             ident["system_metadata_pinned"] = pinned == system_metadata
@@ -3066,12 +3098,17 @@ def convert_model(sources):
             write_lock(lock_path, lock)
             report["lock"] = str(lock_path)
             print(f"lock: {lock_path} (bundle sha256 {ident['sha256']})")
-        else:
-            print("NOTE: no lock for this source (adapter merge / rope-normalized source)")
+
+    family_source = None
+    if not stock_lock:
+        family_source = {"repo": args.model, "revision": sha}
+        if is_adapter:
+            family_source["base"] = {"repo": base_id, "revision": base_info.sha}
     report["bundle"] = str(bundle)
     finish_conversion(args, report, out_dir, bundle, lock, lock_path, recipe=recipe,
                       gate_backend=gate_backend, is_think=is_think, merged_dir=merged_dir,
-                      normalized_dir=normalized_dir, continuation_source=continuation_source)
+                      normalized_dir=normalized_dir, continuation_source=continuation_source,
+                      family_source=family_source)
 
 
 SOURCE_REFERENCE_MAX_PARAMS = 4_000_000_000  # the source model in float32 on CPU: 16 GB of weights
@@ -3321,11 +3358,15 @@ def gate_failure_what(g, min_correct, source=None, harness_exit="?", gate_script
 
 
 def finish_conversion(args, report, out_dir, bundle, lock, lock_path, *, recipe=None,
-                      gate_backend=None, is_think=False, merged_dir=None, normalized_dir=None, continuation_source=None):
+                      gate_backend=None, is_think=False, merged_dir=None, normalized_dir=None,
+                      continuation_source=None, family_source=None):
     if args.no_gate:
         report["status"] = "built"
         report["stage"] = None
-        write_report(report)
+        if family_source:
+            write_family_lock(args, report, bundle, family_source)
+        else:
+            write_report(report)
         print(f"built (no gate): {bundle} ({report['bundle_bytes']:,} B)")
         sys.exit(0)
 
@@ -3543,8 +3584,12 @@ def finish_conversion(args, report, out_dir, bundle, lock, lock_path, *, recipe=
         else:
             tmp = out_dir / f".{lock_path.name}.{uuid.uuid4().hex}"
             report["lock"] = str(lock_path)
+    new_lock = None
     try:
-        write_report(report)
+        if family_source and report["status"] in ("converted_pass", "smoke_pass"):
+            new_lock = write_family_lock(args, report, bundle, family_source)
+        else:
+            write_report(report)
         print(f"{report['status']}: {bundle} ({report['bundle_bytes']:,} B); "
               f"report: {out_dir / 'convert_report.json'}{lock_note}", flush=True)
         if report.get("failure"):
@@ -3560,6 +3605,9 @@ def finish_conversion(args, report, out_dir, bundle, lock, lock_path, *, recipe=
             })
             tmp.replace(lock_path)
     except BaseException:
+        if new_lock:
+            new_lock.unlink(missing_ok=True)
+            report.pop("lock", None)
         if tmp is not None:
             lock_path.unlink(missing_ok=True)
             tmp.unlink(missing_ok=True)
@@ -3742,14 +3790,60 @@ def host_info():
     return {"platform": platform.platform(), "machine": platform.machine()}
 
 
-def retire_report_identities(report):
-    """A fresh report or a timeout supersedes every identity-only lock in this directory."""
+def write_family_lock(args, report, bundle, source):
+    """Publish the replayable lock after this route has finished writing the bundle."""
+    decisions = report["decisions"]
+    recipe = {"id": args.recipe}
+    script = decisions.get("recipe") or decisions.get("route")
+    if script:
+        recipe["export"] = script
+    converter = converter_info()
+    if PACKAGE:
+        converter["repo_commit"] = (REPO_ROOT / "CONVERTER_COMMIT").read_text().strip()
+    if not converter["repo_commit"]:
+        raise ValueError("cannot identify the converter commit for the build lock")
+    lock = {
+        "lock_version": LOCK_VERSION, "kind": "family-build", "task": "text",
+        "command": lock_command(source["repo"], source["revision"], "text", args.recipe,
+                                granite_topk=decisions.get("granite_topk")),
+        "source": source, "recipe": recipe, "converter": converter,
+        "toolchain": toolchain_info(), "bundle": bundle_identity(bundle, sha256=report.get("bundle_sha256")),
+    }
+    # A checked pass reserves the model name for its identity-only file.
+    # Keep it (and any unrelated pre-existing lock) byte for byte.
+    path = bundle.parent / (Path(source["repo"]).name + ".lock.json")
+    if report["status"] == "converted_pass" or os.path.lexists(path):
+        path = bundle.with_suffix(".lock.json")
+    tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}")
+    try:
+        write_lock(tmp, lock)
+        report["lock"] = str(path)
+        report["decisions"]["lock"] = True
+        write_report(report)
+        os.link(tmp, path)
+    except BaseException:
+        report.pop("lock", None)
+        raise
+    finally:
+        tmp.unlink(missing_ok=True)
+    return path
+
+
+def retire_report_identities(report, *, keep_build_locks=False):
+    """Retire locks published with the previous family report, including after a timeout."""
     for path in Path(report["output_dir"]).glob("*.lock.json"):
         try:
             record = json.loads(path.read_text())
         except (OSError, ValueError):
             continue
-        if isinstance(record, dict) and record.get("kind") == "identity-only":
+        if not isinstance(record, dict):
+            continue
+        previous_build = (not keep_build_locks and record.get("kind") == "family-build"
+                          and isinstance(record.get("source"), dict)
+                          and isinstance(record.get("recipe"), dict)
+                          and record["source"].get("repo") in (report["model"], str(Path(report["model"]).resolve()))
+                          and record["recipe"].get("id") == report.get("recipe"))
+        if record.get("kind") == "identity-only" or previous_build:
             path.unlink()
             if report.get("lock") == str(path):
                 del report["lock"]
