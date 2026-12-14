@@ -758,10 +758,10 @@ index 00000000..c0f98a7b
 +# ==============================================================================
 diff --git a/litert_torch/generative/export_hf/model_ext/qwen3_5/patch.py b/litert_torch/generative/export_hf/model_ext/qwen3_5/patch.py
 new file mode 100644
-index 00000000..693f8fa3
+index 00000000..827950aa
 --- /dev/null
 +++ b/litert_torch/generative/export_hf/model_ext/qwen3_5/patch.py
-@@ -0,0 +1,431 @@
+@@ -0,0 +1,442 @@
 +# Copyright 2026 The LiteRT Torch Authors.
 +#
 +# Licensed under the Apache License, Version 2.0 (the "License");
@@ -817,6 +817,7 @@ index 00000000..693f8fa3
 +import textwrap
 +
 +import torch
++from litert_torch.generative.export_hf.core.cache import LiteRTLMLinearAttentionCacheLayer
 +from litert_torch.generative.export_hf.model_ext import patches as patches_lib
 +from transformers.models.qwen3_5 import modeling_qwen3_5
 +
@@ -856,6 +857,16 @@ index 00000000..693f8fa3
 +      p = position_ids[0] if position_ids.ndim == 3 else position_ids
 +      if p.ndim == 1:
 +        p = p.unsqueeze(0)
++      # LiteRT-LM restarts positions on a new Session but reuses the state
++      # buffers. Only the first position distinguishes a restart from a
++      # continuation chunk whose unused tail is filled with zeros.
++      cache = kwargs.get("past_key_values")
++      if cache is not None:
++        start = p[:, :1] == 0
++        for layer in cache.layers:
++          if isinstance(layer, LiteRTLMLinearAttentionCacheLayer):
++            layer.conv_states = torch.where(start[:, :, None], 0.0, layer.conv_states[0])
++            layer.recurrent_states = torch.where(start[:, :, None, None], 0.0, layer.recurrent_states[0])
 +      v0 = torch.ones_like(p[:, :1], dtype=torch.float32)
 +      v1 = (p[:, 1:] > p[:, :-1]).to(torch.float32)
 +      valid = torch.cat([v0, v1], dim=1)

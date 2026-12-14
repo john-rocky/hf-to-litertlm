@@ -1709,6 +1709,35 @@ def deepseek_v2_real_rope(stack):
 
 
 @contextmanager
+def stock_qwen35_session_state(config):
+    """Clear linear attention on the first prefill or decode of a new CPU session."""
+    if config.get("model_type") not in ("qwen3_5", "qwen3_5_text"):
+        yield
+        return
+
+    from unittest.mock import patch
+    import torch
+    from litert_torch.generative.export_hf.core.cache import LiteRTLMConvCacheLayer
+    from litert_torch.generative.export_hf.core.exportable_module import LiteRTExportableModuleForDecoderOnlyLM
+
+    adapt = LiteRTExportableModuleForDecoderOnlyLM.adapt_inputs
+
+    def adapt_inputs(self, *args, **kwargs):
+        inputs = adapt(self, *args, **kwargs)
+        # Continuation chunks can have zero-filled tails. Only the first position
+        # restarts the session, including a one-token prompt entering decode.
+        start = inputs["cache_position"][0] == 0
+        for layer in inputs["past_key_values"].layers:
+            if isinstance(layer, LiteRTLMConvCacheLayer):
+                layer.conv_states = torch.where(start, 0.0, layer.conv_states)
+                layer.recurrent_states = torch.where(start, 0.0, layer.recurrent_states)
+        return inputs
+
+    with patch.object(LiteRTExportableModuleForDecoderOnlyLM, "adapt_inputs", adapt_inputs):
+        yield
+
+
+@contextmanager
 def stock_lfm2_conv(config, *, int4=False, gpu=False, tracker=None):
     """Adapt ShortConv and select the LFM2 text exporter for every stock quantization recipe.
 
@@ -3030,6 +3059,7 @@ def convert_model(sources):
                         if src_cfg.get("model_type") == "ernie4_5":
                             from gpu_recipe import gpu_rotary_embedding
                             stock_export.enter_context(gpu_rotary_embedding(src_cfg))
+                        stock_export.enter_context(stock_qwen35_session_state(src_cfg))
                         stock_export.enter_context(granite_int32_router(src_cfg))
                         (lfm_export or export)(model=str(export_src), output_dir=str(out_dir), **export_kwargs)
         except Exception as e:  # noqa: BLE001 — every failure becomes one FAIL line
