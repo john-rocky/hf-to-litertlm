@@ -144,7 +144,12 @@ def main():
             print(f"NOTE: the rebuild's {part} differs from the lock's")
             result[f"{part}_differs"] = True
 
-    if lock.get("task") in ("image-tagger", "forecast"):
+    artifact_family = {
+        "image-tagger": "PixAI",
+        "forecast": "Chronos-3",
+        "parler-tts": "Parler-TTS",
+    }.get(lock.get("task"))
+    if artifact_family:
         expected, rebuilt = lock["artifacts"], new["artifacts"]
         result["artifacts"] = {}
         for file in sorted(expected.keys() | rebuilt.keys()):
@@ -152,8 +157,7 @@ def main():
             result["artifacts"][file] = pair
             print(f"{file}: lock {pair['lock']}, rebuild {pair['rebuild']}")
         matches = expected == rebuilt
-        kind = "PixAI" if lock["task"] == "image-tagger" else "Chronos-3"
-        summary = f"{len(expected)} {kind} artifacts"
+        summary = f"{len(expected)} {artifact_family} artifacts"
     else:
         a, b = lock["bundle"], new["bundle"]
         result["sha256"] = {"lock": a["sha256"], "rebuild": b["sha256"]}
@@ -172,8 +176,8 @@ def main():
 
     result["verdict"] = "DIFF"
     result["rebuild_dir"] = str(tmp)
-    if lock.get("task") in ("image-tagger", "forecast"):
-        print(f"DIFF {kind} artifacts (rebuild kept in {tmp})")
+    if artifact_family:
+        print(f"DIFF {artifact_family} artifacts (rebuild kept in {tmp})")
         _write(args.json, result)
         return 1
     print(f"DIFF {a['file']}\n  lock    {a['sha256']} {a['size']:,} B\n"

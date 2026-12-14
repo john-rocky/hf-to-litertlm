@@ -1,0 +1,20 @@
+[project]
+name = "parler-source-reference"
+version = "0.1.0"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "parler-tts", "transformers==4.46.1", "torch==2.6.0", "torchaudio==2.6.0",
+    "torchvision==0.21.0", "numpy<2", "sentencepiece==0.2.0", "accelerate", "descript-audiotools",
+]
+[tool.uv]
+package = false
+override-dependencies = ["descript-audiotools @ git+https://github.com/descriptinc/audiotools@348ebf2034ce24e2a91a553e3171cb00c0c71678"]
+[tool.uv.sources]
+parler-tts = { git = "https://github.com/huggingface/parler-tts", rev = "d108732cd57788ec86bc857d99a6cabd66663d68" }
+torch = { index = "cpu" }
+torchaudio = { index = "cpu" }
+torchvision = { index = "cpu" }
+[[tool.uv.index]]
+name = "cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true

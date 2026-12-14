@@ -232,6 +232,30 @@ The same command converts transformers' `ParakeetForTDT` checkpoints: nvidia/par
 
 The same command converts Qwen3-TTS 12 Hz checkpoints (0.6B and 1.7B, Base and CustomVoice) and LoRA releases on them (cloud0day3/spero-1) to `.tflite` graphs and host tables, checked against the author's own qwen-tts output; `tts/qwen3_tts_runner.py` speaks with them ([docs/tts-route.md](docs/tts-route.md)).
 
+## Parler-TTS Mini
+
+The checked Mini v1.1 conversion builds five float32 LiteRT graphs and two tokenizers. Given text and a voice description, they synthesize up to 44,544 samples of mono speech at 44,100 Hz. [Graph interfaces and WAV example](docs/parler-tts.md)
+
+```sh
+uv run python scripts/convert.py parler-tts/parler-tts-mini-v1.1 --revision fbb2dd281092c5b414ef29cf9d8895f386f1feef
+```
+
+On the host CPU, float32 matched all 783 reference codebook tokens on each of five text and voice pairs.
+
+| Prompt | Mean log-mel distance |
+| --- | ---: |
+| Good morning. | 7.4496e-05 |
+| The rain has stopped. | 3.8073e-05 |
+| Where is the station? | 2.6289e-05 |
+| Please take a seat. | 2.5473e-05 |
+| See you tomorrow. | 1.1987e-05 |
+
+On a Pixel 11 Pro (LiteRT CPU, 2 threads, 2026-12-14), each of the five graphs ran once on the “Good morning.” fixture inputs and matched the host LiteRT outputs within 5e-5 (the largest difference was in the decoder-step logits, and the DAC waveform matched within 4e-7), with 7.4 s of wall time for all five graphs including process starts.
+
+Int8 is unavailable because its decoder already picks a different first token for “Good morning.” The source model’s own PyTorch dynamic int8 decoder also diverges.
+
+Indic requires approved Hub access (HTTP 401) and was not checked.
+
 ## Reproduce a published model
 
 ```bash

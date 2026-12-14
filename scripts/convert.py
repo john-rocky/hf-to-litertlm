@@ -3,7 +3,7 @@
 
     uv sync
     uv run python scripts/convert.py <hf_model_id> [--revision SHA] [--recipe int8|int4]
-                                     [--out DIR] [--min-correct N] [--smoke] [--check] [--task text|asr|vlm|tts|image-tagger|forecast]
+                                     [--out DIR] [--min-correct N] [--smoke] [--check] [--task text|asr|vlm|tts|image-tagger|forecast|parler-tts]
 
 -> out/<name>/<name>_<recipe>.litertlm, <name>.lock.json, convert_report.json.
 
@@ -128,6 +128,7 @@ from failure_line import failure, first_line  # noqa: E402
 from verify_quality import DEFAULT_VERIFIER  # noqa: E402
 import asr_route  # noqa: E402
 import chronos3_route  # noqa: E402
+import parler_route  # noqa: E402
 import pixai_route  # noqa: E402
 import vlm_route  # noqa: E402
 import tts_route  # noqa: E402
@@ -1060,7 +1061,8 @@ def failure_fields():
 
 
 # Refusals that happen before any file is read are the fetch stage; the rest are the gate.
-REFUSAL_STAGE = {"gated": "fetch", "adapter_base_gated": "fetch", "adapter_base_missing": "fetch"}
+REFUSAL_STAGE = {"parler_access": "fetch", "parler_precision": "fetch",
+                 "gated": "fetch", "adapter_base_gated": "fetch", "adapter_base_missing": "fetch"}
 
 
 # The entry gate reads the repo's own gated flag, so a token does not change a gated refusal.
@@ -1070,14 +1072,15 @@ GATED_ACTION = ("gated repos are not converted, with or without a token; for a m
                 "litert-community/gemma-4-E2B-it-litert-lm")
 
 
-def refuse(report, reason, detail, action):
+def refuse(report, reason, detail, action, *, print_details=True):
     report["status"] = "refused"
     report["refusal"] = {"reason": reason, "detail": detail, "action": action}
     report["failure"] = failure(
         REFUSAL_STAGE.get(reason, "gate"), f"{reason}: {detail}",
         context=f"model_type={report['decisions'].get('model_type')}", hint=action,
         **failure_fields())
-    print(json.dumps(report["refusal"], indent=2))
+    if print_details:
+        print(json.dumps(report["refusal"], indent=2))
     write_report(report)
     print(report["failure"]["line"], file=sys.stderr)
     sys.exit(2)
@@ -1202,14 +1205,14 @@ def image_task(args, report, api, files, family):
     return "text"
 
 
-def download_source(report, model_id, revision, names):
+def download_source(report, model_id, revision, names, *, max_workers=8):
     """snapshot_download of exactly `names` at the pinned commit (xet off: it
     stalls on multi-GB pulls on this host). Returns the snapshot dir."""
     from huggingface_hub import snapshot_download, try_to_load_from_cache
     cached = {n for n in names
               if isinstance(try_to_load_from_cache(model_id, n, revision=revision), str)}
     t0 = time.time()
-    snap = Path(snapshot_download(model_id, revision=revision,
+    snap = Path(snapshot_download(model_id, revision=revision, max_workers=max_workers,
                                   allow_patterns=[re.sub(r"([*?\[])", r"[\1]", n) for n in names]))
     report["download"] = {"seconds": round(time.time() - t0, 1), "files": len(names),
                           "files_already_cached": len(cached)}
@@ -2374,8 +2377,9 @@ def convert_model(sources):
     ap.add_argument("--revision",
                     help="commit sha, branch or tag to convert (default: main, resolved "
                          "to its commit sha; the lock records the sha)")
-    ap.add_argument("--recipe", choices=sorted(RECIPES),
-                    help="int8 = the export's dynamic_wi8_afp32 (default); int8-wo = int8 weights "
+    ap.add_argument("--recipe", choices=sorted([*RECIPES, "float32"]),
+                    help="Parler-TTS defaults to float32. The stock export defaults to int8 (dynamic_wi8_afp32). "
+                         "int8-wo = int8 weights "
                          "with float32 compute (weight_only_wi8_afp32); stock int4 = the "
                          "blockwise-32 OCTAV recipe with an int8 embedding; the pinned Aurora2 QAT int4 "
                          "recipe uses a blockwise-32 int4 token embedding; gpu = dynamic int8 for Quark, KLM-1.6 and Olala, "
@@ -2425,8 +2429,9 @@ def convert_model(sources):
     ap.add_argument("--no-gate", action="store_true",
                     help="build and lock only, no exit gate and no check "
                          "(scripts/verify_lock.py rebuilds this way)")
-    ap.add_argument("--task", choices=("text", "asr", "vlm", "tts", "image-tagger", "forecast"),
+    ap.add_argument("--task", choices=("text", "asr", "vlm", "tts", "image-tagger", "forecast", "parler-tts"),
                     help="forecast = the pinned Chronos-3 numeric forecasters; "
+                         "parler-tts = pinned Parler speech synthesis graphs; "
                          "image-tagger = the PixAI ViTDetCls float32 and dynamic-int8 tagger; "
                          "vlm = a Qwen3.5 or Granite Docling v2 fast_vlm image bundle; text = use the text route; "
                          "asr = a standalone speech "
@@ -2471,7 +2476,13 @@ def convert_model(sources):
         args.recipe = "int4"
     args.recipe_given = args.recipe is not None  # the tts route has its own default (scripts/tts_route.py)
     gemma4 = in_gemma4_env()
-    args.recipe = args.recipe or ("int4" if gemma4 else "int8")
+    parler = args.task == "parler-tts" or (args.task is None and args.model in parler_route.PINS)
+    if args.recipe == "float32" and not parler:
+        ap.error("--recipe float32 is available for the Parler-TTS route")
+    if parler:
+        args.recipe = args.recipe or "float32"
+    else:
+        args.recipe = args.recipe or ("int4" if gemma4 else "int8")
     args.int4 = args.recipe == "int4"
 
     folder = Path(args.model)
@@ -2497,6 +2508,8 @@ def convert_model(sources):
     write_report(report)
     # hf_xet stalls on multi-GB downloads on this host; plain HTTP is set before the import
     os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
+    if parler and args.recipe != "float32":
+        parler_route.check_precision(sys.modules[__name__], report, args.recipe)
     gpu = args.recipe == "gpu"
     if gpu and (gemma4 or args.curated):
         refuse(report, "gpu_composites_unsupported",
@@ -2556,7 +2569,8 @@ def convert_model(sources):
         fail(f"no curated recipe for {args.model} in recipes/curated_index.json", stage="gate",
              code=2)
 
-    if getattr(info, "gated", False):
+    pinned_parler = (args.task in (None, "parler-tts") and parler_route.PINS.get(args.model) == sha)
+    if getattr(info, "gated", False) and not pinned_parler:
         refuse(report, "gated",
                f"gated={info.gated!r} — weights are not openly downloadable",
                GATED_ACTION)
@@ -2564,7 +2578,7 @@ def convert_model(sources):
     files = {s.rfilename for s in (info.siblings or [])}
     cfg_peek = {}
     cfg_text = None
-    if args.task in (None, "vlm", "image-tagger", "forecast"):
+    if args.task in (None, "vlm", "image-tagger", "forecast", "parler-tts"):
         cfg_text = hub_text(args.model, "config.json", sha)
         try:
             cfg_peek = json.loads(cfg_text or "{}")
@@ -2579,6 +2593,11 @@ def convert_model(sources):
         if args.task == "forecast":
             refuse(report, "forecast_config", "forecast requires a pinned Chronos-3 checkpoint and config",
                    chronos3_route.pinned_command(args.model))
+        if pinned_parler and not cfg_text:
+            refuse(report, "parler_access", "could not read the pinned model configuration",
+                   "sign in to Hugging Face with access to this checkpoint")
+        if args.task == "parler-tts" or (args.task is None and parler_route.supports(cfg_peek)):
+            sys.exit(parler_route.run(sys.modules[__name__], args, report, api, out_dir, cfg_peek))
         if args.task in (None, "image-tagger") and pixai_route.supports(cfg_peek):
             if args.model == pixai_route.MODEL:
                 sys.exit(pixai_route.run(sys.modules[__name__], args, report, api, out_dir, cfg_peek, files))

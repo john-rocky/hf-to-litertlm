@@ -1,5 +1,7 @@
 # The TTS route (`--task tts`)
 
+For description-conditioned Parler-TTS checkpoints, see the [Parler-TTS route and CPU results](parler-tts.md).
+
 ```bash
 uv sync
 uv sync --frozen --project tts        # the reference environment (qwen-tts 0.1.1, transformers 4.57.3)
