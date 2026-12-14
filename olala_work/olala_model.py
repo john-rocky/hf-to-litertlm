@@ -287,6 +287,10 @@ class Olala(nn.Module):
     def run(self, tokens, input_pos, mask, kv_cache, logits):
         x = F.normalize(self.model.embedding(tokens)[0], dim=-1)
         valid, last = valid_positions(input_pos, self.gpu)
+        # LiteRT-LM restarts positions on a new session but reuses the state
+        # buffers. Drop the recurrent state of the previous session there.
+        # Attention already ignores its previous raw key and value at position zero.
+        fresh = (input_pos[0] == torch.zeros_like(input_pos[0])).float()
 
         states = {}
         for i, layer in enumerate(self.model.layers):
@@ -295,6 +299,7 @@ class Olala(nn.Module):
                 y, new = layer.mixer(x, state, input_pos, mask, last)
                 y = y * F.silu(layer.gate_proj(x) + 1.15)
             else:
+                state = {k: v - v * fresh for k, v in state.items()}
                 y, new = layer.mixer(x, state, valid)
             states.update({f"{k}_{i}": v for k, v in new.items()})
             x = layer.geodesic_mixer(x, layer.mixer_proj(y))
