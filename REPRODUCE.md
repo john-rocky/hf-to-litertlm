@@ -5257,6 +5257,8 @@ PY=/path/to/python-with-litert-torch-0.10.0-at-0a81bf6f \
 PY=... MODEL_DIR=/path/to/a/local/copy/of/49843eed bash nemotron_bolt_work/convert_bolt_e4b.sh out_bolt   # no download
 ```
 
+For NVIDIA-Nemotron-3.5-Bolt-E2B-BF16 at `a72c56a64fbff24246ca8ffb44e7e445c1d08631`, run `PY=/path/to/the/same/python bash nemotron_bolt_work/convert_bolt_e2b.sh out_bolt_e2b` to use the same text-only int4 recipe in its own output directory.
+
 `PY`: Python 3.12 with litert-torch 0.10.0 installed editable from a checkout at [`0a81bf6f`](https://github.com/google-ai-edge/litert-torch/commit/0a81bf6f3243a6f7c846d05d62afeff4008f2542), torch 2.12.0, transformers 5.19.0, ai-edge-quantizer-nightly 0.10.0.dev20261013, ai-edge-litert-nightly 2.4.0.dev20261011, litert-converter 0.5.0 and litert-lm-builder 0.18.0 (the environment of the run below, not this repository's uv.lock, which pins litert-torch 0.9.4). The `fetch` step downloads the 9 files the export reads with `dory_work/fetch_pinned.sh` and checks them against the Hub's record of the commit with `dory_work/verify_pinned.py`; with `MODEL_DIR` it links a local copy instead and checks it the same way. The export peaked at 73.6 GB of memory footprint and 87 GB resident on a 128 GB Mac: run one at a time.
 
 | file | section | bytes | sha256 |
