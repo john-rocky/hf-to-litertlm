@@ -19,6 +19,9 @@ dependencies = [
     "minijinja==2.14.0",  # the template engine version of litert-lm 0.18.0 (scripts/chat_template_dual.py)
 ]
 
+[project.optional-dependencies]
+segmentation = ["opencv-python-headless==5.1.0.95"]  # BEN3 reference image resize
+
 [tool.uv]
 package = false
 

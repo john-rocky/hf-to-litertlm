@@ -24,6 +24,9 @@ classifiers = [
 # the launcher runs the converter with `uv run --frozen` on the repo's uv.lock (hf_to_litertlm/cli.py)
 dependencies = ["uv>=0.11", "huggingface-hub>=0.31"]
 
+[project.optional-dependencies]
+segmentation = ["opencv-python-headless==5.1.0.95"]
+
 [project.urls]
 Homepage = "https://github.com/john-rocky/hf-to-litertlm"
 Documentation = "https://github.com/john-rocky/hf-to-litertlm/blob/main/docs/one-command-lock.md"

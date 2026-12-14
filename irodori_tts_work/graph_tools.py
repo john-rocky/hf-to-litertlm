@@ -123,7 +123,7 @@ def merge(paths, path):
     return {"logical_buffer_bytes": logical_bytes, "unique_buffer_bytes": unique_bytes}
 
 
-def fp16(source, path):
+def fp16(source, path, *, preserve_shapes=()):
     """Lower finite, representable matrix/filter constants to fp16 + DEQUANTIZE."""
     with ExitStack() as stack:
         model = open_model(stack, source)
@@ -147,7 +147,7 @@ def fp16(source, path):
                 if (i in inputs_and_outputs or i not in used or tensor.type != fb.TensorType.FLOAT32
                         or tensor.isVariable or (tensor.quantization is not None
                                                  and tensor.quantization.scale is not None)
-                        or tensor.shape is None or len(tensor.shape) < 2
+                        or tensor.shape is None or len(tensor.shape) < 2 or tuple(tensor.shape) in preserve_shapes
                         or data is None or len(data) < 1024):
                     continue
                 original = tensor.buffer

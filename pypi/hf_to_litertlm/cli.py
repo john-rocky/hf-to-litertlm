@@ -4,6 +4,7 @@
     hf-to-litertlm verify out/<model>/<model>.lock.json   rebuild from the lock: MATCH = the same bytes
     hf-to-litertlm check out/<model>/<model>_int8.litertlm   load it on litert-lm (CPU), an echo prompt
 
+For PramaLLC/BEN3, --task segmentation writes one foreground-mask .tflite graph and its CPU comparison.
 For the pinned SAM 3 image detector (facebook/sam3), the first form writes .tflite graphs, a pair comparison
 against Transformers, sam3.lock.json and convert_report.json. For text models it writes
 out/<model>/<model>_<recipe>.litertlm, <model>.lock.json and convert_report.json under the current
@@ -100,6 +101,21 @@ def routing_args(argv):
         return None
 
 
+def verifies_segmentation(argv):
+    # Read the task before letting uv set up the isolated converter environment.
+    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False, exit_on_error=False)
+    parser.add_argument("--json")
+    parser.add_argument("lock", nargs="?")
+    try:
+        args, _ = parser.parse_known_args(argv)
+        if args.lock and Path(args.lock).is_file():
+            lock = json.loads(Path(args.lock).read_text())
+            return isinstance(lock, dict) and lock.get("task") == "segmentation"
+    except (argparse.ArgumentError, OSError, ValueError):
+        pass  # verify_lock.py handles invalid arguments and lock files.
+    return False
+
+
 def dry_run_args(argv):
     parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
     parser.add_argument("--dry-run", action="store_true")
@@ -132,13 +148,16 @@ def main(argv=None):
     script = SUBCOMMANDS[subcommand] if subcommand else "scripts/convert.py"
     dry_run = False
     project = None
+    segmentation = subcommand == "verify" and verifies_segmentation(argv)
     if subcommand is None:
         dry, argv = dry_run_args(argv)
         dry_run = dry.dry_run
     if subcommand is None and not {"--help", "-h"}.intersection(argv):
         args = routing_args(argv)
+        segmentation = args and (args.task == "segmentation" or
+                                 (args.task is None and args.model == "PramaLLC/BEN3"))
         source = Path(args.model).expanduser() if args and args.model else None
-        if source is not None and source.is_dir():
+        if not segmentation and source is not None and source.is_dir():
             recipe = load_payload_script(home().resolve(), "gemma4_v2")
             linux = recipe.supported_platform()
             available = ram_error = None
@@ -171,10 +190,16 @@ def main(argv=None):
             if str(source) != args.model:
                 argv[argv.index(args.model)] = str(source)
             project = recipe.PROJECT
+    extra = []
+    if segmentation:
+        route = load_payload_script(home().resolve(), "segmentation_route")
+        if not dry_run and not route.opencv_available():
+            return stop(f"ben3_dependency: {route.EXTRA_DETAIL}", hint=route.EXTRA_HINT)
+        extra = ["--extra", "segmentation"]
     d = home() if dry_run else unpack()
     env = {k: v for k, v in os.environ.items() if k not in DROP_ENV}
     env["HF_TO_LITERTLM_PACKAGE"] = __version__
-    cmd = [uv_bin(), "run", "--frozen", "--project", str(project or d), "python", str(d / script), *argv]
+    cmd = [uv_bin(), "run", "--frozen", *extra, "--project", str(project or d), "python", str(d / script), *argv]
     if dry_run:
         if project is not None:
             if not linux:
