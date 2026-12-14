@@ -145,6 +145,7 @@ def main():
             result[f"{part}_differs"] = True
 
     artifact_family = {
+        "image-segmentation": "SAM 3",
         "image-tagger": "PixAI",
         "forecast": "Chronos-3",
         "parler-tts": "Parler-TTS",

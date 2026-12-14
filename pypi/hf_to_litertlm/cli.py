@@ -1,16 +1,16 @@
-"""hf-to-litertlm: a Hugging Face model repo to a .litertlm bundle in one command, on a pinned toolchain.
+"""hf-to-litertlm: convert a Hugging Face model on a pinned toolchain.
 
     hf-to-litertlm <folder or org/model> [--revision SHA] [--dry-run] [--check] [--smoke] ...
     hf-to-litertlm verify out/<model>/<model>.lock.json   rebuild from the lock: MATCH = the same bytes
     hf-to-litertlm check out/<model>/<model>_int8.litertlm   load it on litert-lm (CPU), an echo prompt
 
-The first form is scripts/convert.py of https://github.com/john-rocky/hf-to-litertlm: it writes
+For the pinned SAM 3 image detector (facebook/sam3), the first form writes .tflite graphs, a pair comparison
+against Transformers, sam3.lock.json and convert_report.json. For text models it writes
 out/<model>/<model>_<recipe>.litertlm, <model>.lock.json and convert_report.json under the current
-directory. --check runs the entry gate only (downloads no weights); --smoke runs the one-prompt check
-instead of the 8-question gate. `hf-to-litertlm <org>/<model> --help` lists every flag; it runs inside
-the toolchain environment, so on a new machine it installs that first. Exit code of the first form: 0 =
-converted and passed the gate, 1 = the gate or the check failed, 2 = refused or stopped before any
-weight file is downloaded, 3 = any later failure. verify exits 0 on MATCH, check exits 0 on PASS.
+directory. --check checks eligibility before downloading weights. For text models, --smoke runs a
+one-prompt check. `hf-to-litertlm <org>/<model> --help` lists every flag inside the toolchain environment.
+Conversion exits 0 on success, 1 on a quality check failure, 2 on an early refusal and 3 on a later
+build failure. verify exits 0 on MATCH, check exits 0 on PASS.
 
 This package carries those scripts with the repo's pyproject.toml and uv.lock. Each run puts them in
 ~/.cache/hf-to-litertlm/<version>/ (HF_TO_LITERTLM_HOME replaces ~/.cache/hf-to-litertlm) and runs

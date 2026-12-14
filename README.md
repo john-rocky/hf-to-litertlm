@@ -290,3 +290,34 @@ I wrote the two manifest resolvers and sent them as pull requests ([#25](https:/
 Code: Apache-2.0. Converted model files inherit their base model's license.
 
 This is an independent open-source project, not affiliated with or endorsed by Google. LiteRT and LiteRT-LM are Google projects, and `.litertlm` is their runtime's model file format.
+
+## SAM 3 image segmentation
+
+Convert the pinned `facebook/sam3` image detector from your local snapshot. One image and one short noun phrase produce instance masks, xyxy boxes in original image coordinates and confidence scores. The checked conversion compares 18 LiteRT graphs against Transformers 5.14.1 on CPU. The example uses dynamic int8.
+
+```sh
+SAM3_SNAPSHOT=/path/to/3c879f39826c281e95690f02c7821c4de09afae7 uv run python scripts/convert.py facebook/sam3 --revision 3c879f39826c281e95690f02c7821c4de09afae7 --recipe int8 --out out/sam3-int8
+```
+
+The default float32 recipe passes the raw head limits and instance comparisons on all eight pairs. The int8 recipe’s 559 fully connected and convolution kernels read int8 weights and quantize activations at runtime. Embeddings and other operations retain float32. Both builds include the tokenizer and SAM License.
+
+LiteRT 2.2.0 CPU, 2026-12-14. Each precision kept the source count on every pair. Mask IoU and absolute score error are shown for kept instances.
+
+| Image | Phrase | Kept | Float32 mask IoU | Float32 score error | Int8 mask IoU | Int8 score error |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| chelsea | cat | 1 | 1 | 1.192093e-07 | 0.9950532 | 0.001555741 |
+| chelsea | airplane | 0 | — | — | — | — |
+| camera | person | 1 | 1 | 1.192093e-07 | 0.996143 | 0.002399564 |
+| camera | elephant | 0 | — | — | — | — |
+| coffee | coffee cup | 1 | 1 | 1.192093e-07 | 0.9958754 | 0.003113985 |
+| coffee | bicycle | 0 | — | — | — | — |
+| horse | horse | 1 | 1 | 1.192093e-07 | 0.9988689 | 0.0001379251 |
+| horse | refrigerator | 0 | — | — | — | — |
+
+The largest float32 corner error was 0.0000611 pixels. At both precisions the repository static GPU checker found 18 rank violations in the DETR decoder and four `GATHER_ND` violations in the mask head. The other 16 graphs each had zero violations. CPU inference is supported. GPU execution, video tracking, geometry prompts and weight-only quantization are outside the route. [Host usage, per-instance limits and fixture credits](docs/sam3.md)
+
+The local `facebook/sam3.1` revision `daa63191845a41281374e725f4c9e51c7a824460` contains `sam3.1_multiplex.pt`. Transformers 5.14.1 raised this error when loading it as an image model, so conversion is offered only for `facebook/sam3`.
+
+```text
+OSError: Error no file named model.safetensors, or pytorch_model.bin, found in directory hub-files/facebook/sam3.1/daa63191845a41281374e725f4c9e51c7a824460.
+```

@@ -129,6 +129,7 @@ from verify_quality import DEFAULT_VERIFIER  # noqa: E402
 import asr_route  # noqa: E402
 import chronos3_route  # noqa: E402
 import parler_route  # noqa: E402
+import sam3_route  # noqa: E402
 import pixai_route  # noqa: E402
 import vlm_route  # noqa: E402
 import tts_route  # noqa: E402
@@ -1061,7 +1062,9 @@ def failure_fields():
 
 
 # Refusals that happen before any file is read are the fetch stage; the rest are the gate.
-REFUSAL_STAGE = {"parler_access": "fetch", "parler_precision": "fetch",
+REFUSAL_STAGE = {"sam3_weights": "fetch", "sam3_source": "fetch", "sam3_precision": "fetch",
+                 "sam3_check": "fetch", "sam3_local_source": "fetch", "sam3_digest": "fetch",
+                 "parler_access": "fetch", "parler_precision": "fetch",
                  "gated": "fetch", "adapter_base_gated": "fetch", "adapter_base_missing": "fetch"}
 
 
@@ -2429,8 +2432,9 @@ def convert_model(sources):
     ap.add_argument("--no-gate", action="store_true",
                     help="build and lock only, no exit gate and no check "
                          "(scripts/verify_lock.py rebuilds this way)")
-    ap.add_argument("--task", choices=("text", "asr", "vlm", "tts", "image-tagger", "forecast", "parler-tts"),
-                    help="forecast = the pinned Chronos-3 numeric forecasters; "
+    ap.add_argument("--task", choices=("text", "asr", "vlm", "tts", "image-tagger", "forecast", "parler-tts", "image-segmentation"),
+                    help="image-segmentation = text-prompted SAM 3 instances; "
+                         "forecast = the pinned Chronos-3 numeric forecasters; "
                          "parler-tts = pinned Parler speech synthesis graphs; "
                          "image-tagger = the PixAI ViTDetCls float32 and dynamic-int8 tagger; "
                          "vlm = a Qwen3.5 or Granite Docling v2 fast_vlm image bundle; text = use the text route; "
@@ -2476,10 +2480,13 @@ def convert_model(sources):
         args.recipe = "int4"
     args.recipe_given = args.recipe is not None  # the tts route has its own default (scripts/tts_route.py)
     gemma4 = in_gemma4_env()
+    if args.task == sam3_route.TASK and args.model not in sam3_route.PINS:
+        args.task = None  # Let the standard model dispatch inspect this repo.
     parler = args.task == "parler-tts" or (args.task is None and args.model in parler_route.PINS)
-    if args.recipe == "float32" and not parler:
-        ap.error("--recipe float32 is available for the Parler-TTS route")
-    if parler:
+    sam3 = sam3_route.selected(args.model, args.task)
+    if args.recipe == "float32" and not (parler or sam3):
+        ap.error("--recipe float32 is available for the Parler-TTS and SAM 3 routes")
+    if parler or sam3:
         args.recipe = args.recipe or "float32"
     else:
         args.recipe = args.recipe or ("int4" if gemma4 else "int8")
@@ -2508,6 +2515,8 @@ def convert_model(sources):
     write_report(report)
     # hf_xet stalls on multi-GB downloads on this host; plain HTTP is set before the import
     os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
+    if sam3:
+        sys.exit(sam3_route.run(sys.modules[__name__], args, report, out_dir))
     if parler and args.recipe != "float32":
         parler_route.check_precision(sys.modules[__name__], report, args.recipe)
     gpu = args.recipe == "gpu"
