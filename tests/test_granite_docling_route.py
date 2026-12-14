@@ -216,6 +216,20 @@ class GraniteDoclingRoute(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "no images"):
                 score(path / "model.litertlm", "gpu", path, reference)
 
+    def test_phone_prefix_location_tolerance(self):
+        from docling_v2_work.phone_score import prefix_within_tolerance
+
+        pieces = {1: "<text>", 2: "A", 3: "B", 10: '<location value="181"/>', 11: '<location value="180"/>',
+                  12: '<location value="183"/>', 13: '<location value="184"/>'}
+        piece = pieces.__getitem__
+        self.assertEqual(prefix_within_tolerance([1, 11, 2], [1, 10, 2], 3, piece),
+                         (True, [{"token": 1, "source": 181, "phone": 180}]))
+        self.assertTrue(prefix_within_tolerance([1, 12, 2], [1, 10, 2], 3, piece)[0])
+        self.assertFalse(prefix_within_tolerance([1, 13, 2], [1, 10, 2], 3, piece)[0])
+        self.assertFalse(prefix_within_tolerance([1, 10, 3], [1, 10, 2], 3, piece)[0])
+        self.assertFalse(prefix_within_tolerance([1, 2, 10], [1, 10, 2], 3, piece)[0])
+        self.assertFalse(prefix_within_tolerance([1, 10], [1, 10, 2], 3, piece)[0])
+
     def test_multiline_phone_answer(self):
         from docling_v2_work.phone_score import read_answer
 

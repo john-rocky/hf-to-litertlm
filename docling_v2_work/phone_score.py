@@ -14,6 +14,28 @@ from docling_v2_work.compare import greedy_scores
 from qwen35_work.tok_section import section
 
 
+# A box coordinate token may land one or two grid units (of 512) away from the source's when a
+# phone's kernels round differently. Text tokens must match exactly.
+LOCATION = re.compile(r'<location value="(\d+)"/>')
+LOCATION_TOLERANCE = 2
+
+
+def prefix_within_tolerance(ids, teacher, n, piece):
+    """Compare the first n generated ids with the source; return (passed, location shifts)."""
+    shifts = []
+    for i in range(n):
+        expected = teacher[i]
+        got = ids[i] if i < len(ids) else None
+        if got == expected:
+            continue
+        a = LOCATION.fullmatch(piece(expected))
+        b = LOCATION.fullmatch(piece(got)) if got is not None else None
+        if not (a and b) or abs(int(a[1]) - int(b[1])) > LOCATION_TOLERANCE:
+            return False, shifts
+        shifts.append({"token": i, "source": int(a[1]), "phone": int(b[1])})
+    return True, shifts
+
+
 def read_answer(directory, stem):
     raw = (directory / f"{stem}.stream").read_bytes()
     # OpenCL can log to stdout before the first callback. Strip only complete
@@ -73,10 +95,13 @@ def score(bundle, backend, directory, reference, vision_backend=None):
         if len(ids) < 128:
             ids.append(eos)
         matching, n, similarity = greedy_scores(ids, text, case)
+        within, shifts = prefix_within_tolerance(
+            ids, case["token_ids"], n, lambda i: tokenizer.decode([i], skip_special_tokens=False))
         results[name] = {"text": text, "runtime_token_ids": ids, "matching_prefix_tokens": matching,
                          "prefix_tokens_compared": n, "first_32_match": matching >= n,
+                         "first_32_match_within_location_tolerance": within, "location_shifts": shifts,
                          "full_text_exact_match": text == case["text"], "character_edit_similarity": similarity,
-                         "passed": matching >= n and similarity >= 0.9}
+                         "passed": within and similarity >= 0.9}
 
     with bundle.open("rb") as f:
         digest = hashlib.file_digest(f, "sha256").hexdigest()

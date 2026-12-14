@@ -195,6 +195,8 @@ uv run python scripts/convert.py ibm-granite/granite-docling-v2-500m --revision 
 docling_v2_work/phone_check.sh SERIAL out/granite-docling-v2-500m/granite-docling-v2-500m-VL_int8.litertlm gpu
 ```
 
+The phone check compares each page's first 32 tokens with the source model's. Text tokens must match exactly. A box coordinate may differ by up to 2 of 512 units, and the report lists each such shift. On a Pixel 8a, the text of all four pages matched the source exactly. On one page, box coordinates came out one unit off: one coordinate with the GPU decoder and three with the CPU decoder. On a Pixel 11 Pro with the GPU decoder, the first 32 tokens matched exactly.
+
 ## Qwen3.5 image bundles
 
 ```sh
