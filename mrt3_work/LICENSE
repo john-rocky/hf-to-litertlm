@@ -1,0 +1,6 @@
+Magenta RealTime 3 model weights
+Copyright 2026 Google LLC
+
+The original and converted model weights and MusicCoCa resources are licensed under the Creative Commons Attribution 4.0 International License. A copy of this license is available at https://creativecommons.org/licenses/by/4.0/legalcode . See ATTRIBUTION.md for authorship, source links, and modifications. Google's original Terms of Use accompany these resources in MODEL-CARD.md.
+
+The upstream implementation is licensed under the Apache License, Version 2.0 (https://www.apache.org/licenses/LICENSE-2.0). The four excerpted recordings retain the separate licenses and credits listed in fixture-sources.json.

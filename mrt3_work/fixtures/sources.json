@@ -1,0 +1,46 @@
+[
+  {
+    "name": "libri1",
+    "source": "https://raw.githubusercontent.com/librosa/data/6bdf74f2f0e5b1d3de450e52fe2a0b53e3d34a77/audio/5703-47212-0000.hq.ogg",
+    "license_notice": "Ashiel Mystery - A Detective Story, chapter 2, narrated by Garth Comira\nFrom the LibriSpeech SLR12 collection: https://www.openslr.org/12/\nCC-BY 4.0 https://creativecommons.org/licenses/by/4.0/\n",
+    "sha256": "f09254a0daf4b14b292868d46dc2e3c8e158d19fafff739ad4c3931e2ce7b1b0",
+    "rate": 16000,
+    "channels": 1,
+    "start_seconds": 1,
+    "duration_seconds": 4,
+    "processing": "Float WAV excerpt, pinned magenta_rt.mlx.spectrostream.encode.load_audio"
+  },
+  {
+    "name": "vibeace",
+    "source": "https://raw.githubusercontent.com/librosa/data/6bdf74f2f0e5b1d3de450e52fe2a0b53e3d34a77/audio/Kevin_MacLeod_-_Vibe_Ace.hq.ogg",
+    "license_notice": "Vibe Ace by Kevin MacLeod is licensed under a Creative Commons Attribution License.\nFrom the Free Music Archive: https://freemusicarchive.org/music/Kevin_MacLeod/Jazz_Sampler/Vibe_Ace\nCC-BY https://creativecommons.org/licenses/by/3.0/\n",
+    "sha256": "73d6443ef90a7c022f164e5aa90e56c2291585930b39b1656d0765abbc1f1779",
+    "rate": 44100,
+    "channels": 2,
+    "start_seconds": 1,
+    "duration_seconds": 4,
+    "processing": "Float WAV excerpt, pinned magenta_rt.mlx.spectrostream.encode.load_audio"
+  },
+  {
+    "name": "nutcracker",
+    "source": "https://raw.githubusercontent.com/librosa/data/6bdf74f2f0e5b1d3de450e52fe2a0b53e3d34a77/audio/Kevin_MacLeod_-_P_I_Tchaikovsky_Dance_of_the_Sugar_Plum_Fairy.hq.ogg",
+    "license_notice": "P. I. Tchaikovsky: Dance of the Sugar Plum Fairy by Kevin MacLeod is licensed under a Creative Commons Attribution License. \nFrom the Free Music Archive: https://freemusicarchive.org/music/Kevin_MacLeod/Classical_Sampler/Dance_of_the_Sugar_Plum_Fairy\nCC-BY https://creativecommons.org/licenses/by/3.0/\n",
+    "sha256": "f062221a56a227cdb7c067cf2e6ac0e250a50012f7693ca0c8e31f05f83e49b1",
+    "rate": 44100,
+    "channels": 2,
+    "start_seconds": 1,
+    "duration_seconds": 4,
+    "processing": "Float WAV excerpt, pinned magenta_rt.mlx.spectrostream.encode.load_audio"
+  },
+  {
+    "name": "humpback",
+    "source": "https://raw.githubusercontent.com/librosa/data/6bdf74f2f0e5b1d3de450e52fe2a0b53e3d34a77/audio/glacier-bay-humpback.hq.ogg",
+    "license_notice": "Glacier Bay 60-second clip humpback whale song November 2020\nRecorded by NPS - Chris Gabriele, 2020/11/13\nhttps://www.nps.gov/glba/learn/nature/soundclips.htm\nPublic domain, https://www.nps.gov/aboutus/disclaimer.htm\n",
+    "sha256": "c3250ff526898aa5528aeb6b81a49aff58f63400ec2ddb8bcb86caf611d33144",
+    "rate": 44100,
+    "channels": 1,
+    "start_seconds": 1,
+    "duration_seconds": 4,
+    "processing": "Float WAV excerpt, pinned magenta_rt.mlx.spectrostream.encode.load_audio"
+  }
+]

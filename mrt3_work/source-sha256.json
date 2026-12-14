@@ -1,0 +1,12 @@
+{
+  "README.md": "a731074c82186f62f3abd857c36a0f2d5d84a355037f2c2f0e7a5b8ac9be3a7a",
+  "resources/musiccoca/audio_preprocessor.tflite": "656ca4c358451c2b85932e66efcfd2ba62492f4435953d775bfc1d3c08329a30",
+  "resources/musiccoca/mapper.tflite": "2f9743cc8f121a588b69c7f4d79a2a4111ce81864cbde8830054cd5e97f3d717",
+  "resources/musiccoca/music_encoder.tflite": "0d4501af799834e383d904c34ee826c61eb53c69682bf15a981a46c1bb32793a",
+  "resources/musiccoca/pretrained_vector_quantizer.tflite": "7a8a19e2119ad405818eae84a331a970f1a582b3389d4bfd27814f75b455a444",
+  "resources/musiccoca/spm.model": "ff325a99b61ba5726cf6437cde6eefbb633dbaa363a684f7a97ed99b55202cca",
+  "resources/musiccoca/text_encoder.tflite": "e1222e3418cbe8cc2623939571bae8e9ab6f0d511404b0d83da69f4e6e11b272",
+  "resources/spectrostream/decoder.safetensors": "0ac6f100a24945fb434783fde6acd7902ceaa8bca492ca317edfc75dd51c42dd",
+  "resources/spectrostream/encoder.safetensors": "f20c197ddcbb9cd43e1a97f9bee0d07d211f79966cd3862d9830a32885090f72",
+  "resources/spectrostream/quantizer.safetensors": "0ba89dcb85344bb14f4f34b8f597c0d6adaa560002d4fd88879a2944c98a20f0"
+}

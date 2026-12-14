@@ -1,0 +1,81 @@
+# Magenta RealTime 3 codec and style graphs
+
+The stage 1 route builds three SpectroStream streaming graphs and copies the five MusicCoCa LiteRT graphs and the SentencePiece model from Google’s pinned release. Run the following from the converter checkout on Linux x86-64 with Python 3.12 and uv.
+
+```sh
+uv run python scripts/convert.py google/magenta-realtime-3 --revision d432ee581d834114ee99e1b11cca1b1d91f5b61b
+```
+
+Use `--check` to print eligibility, verified cache entries and missing files without downloading weights. A conversion fetches the model card, the three standalone SpectroStream safetensors and the MusicCoCa resources. It verifies each digest, runs the pinned source in a separate CPU environment and writes the verified graphs, source comparison, initial state, attribution and lock under `out/magenta-realtime-3/`. An existing local snapshot may be supplied with `MRT3_SNAPSHOT`. [Model card and Terms of Use](https://huggingface.co/google/magenta-realtime-3/blob/d432ee581d834114ee99e1b11cca1b1d91f5b61b/README.md) · [Pinned source](https://github.com/magenta/magenta-realtime/tree/2adbefaa4d312f8f795deb201d239560e58370eb)
+
+## Streaming interface
+
+SpectroStream takes 48 kHz stereo audio. The host duplicates mono channels, scales integer PCM by its positive maximum, right-pads to SciPy’s next fast real FFT length for resampling, resamples both channels, trims to the source duration and discards an incomplete 1,920-sample frame. For each step it prepends the previous 480 samples and computes four periodic Hann-windowed, 960-point real FFTs at a 480-sample hop. It keeps DC, drops Nyquist, and interleaves real and imaginary values for the left and right channels. The host passes the spectrum and four validity flags to the learned encoder. One trailing silent step flushes the encoder. The host discards the stale first output. [Host implementation](../mrt3_work/host.py)
+
+| Graph | Inputs | Outputs per 40 ms step |
+|---|---|---|
+| Encoder | Stereo STFT `[1,4,480,4]`, validity `[1,4]`, 38 state tensors | Continuous features `[1,1,256]` and next state |
+| Residual quantizer | Continuous features `[1,256]`, 12 integer codes to dequantize | 64 encoder codes and a 256-value dequantized embedding |
+| Decoder | Dequantized embedding `[1,1,256]`, 29 state tensors | Stereo waveform `[1,1920,2]` and next state |
+
+Use the initial-state arrays supplied with each graph. The host represents mask tensors as int32 at the interface. The model’s encoder computes all 64 residual codebooks. The pinned MRT3 decoder consumes the first 12. The isolated decoder check supplies source tokens. A separate whole-clip run uses the converted encoder’s own codes. Both keep the source streaming delay.
+
+MusicCoCa lowercases text and adds the start token, limits the sequence to 128 IDs and supplies a padding mask. The optional mapper consumes the raw embedding and seeded noise. The audio path averages channels, resamples to 16 kHz with resampy and zero-pads the four-second prompt to a ten-second clip for the shipped preprocessor. The style quantizer accepts a normalized 768-value embedding and returns 12 integer codes.
+
+## Fixed host checks
+
+For each four-second clip, float32 requires at least 99.9% agreement across all frame and codebook entries, maximum dequantized embedding error at most 0.001, and at least 40 dB decoded SNR in each channel. The int8 thresholds are 95% agreement and 20 dB in each channel. MusicCoCa requires exact tokens and maximum embedding error at most 0.00001 on each prompt. Float32 also requires at least 40 dB per channel on its default encode-then-decode path, measured against the upstream codec’s own reconstruction. The scores use exactly two channels and equal sample counts. An exact channel scores 999 dB in JSON. A silent reference channel with nonzero noise scores −999 dB. Embedding error uses the route’s own codes. [Limits](../mrt3_work/limits.py) · [Fixtures and recording licences](../mrt3_work/fixtures/sources.json)
+
+## Linux CPU results
+
+The reference used the pinned source’s MLX CPU implementation, standalone SpectroStream safetensors and original MusicCoCa LiteRT files. Each recording supplied 100 aligned codec frames. The stereo SNR comparison decoded the same first 12 source codes in each implementation.
+
+| Clip | Matching tokens | Agreement | Max embedding error | Source-code SNR, L / R (dB) | Own-code SNR, L / R (dB) |
+|---|---:|---:|---:|---:|---:|
+| libri1 | 6400/6400 | 100.00000% | 0 | 112.194 / 111.974 | 112.194 / 111.974 |
+| vibeace | 6400/6400 | 100.00000% | 0 | 116.199 / 117.706 | 116.199 / 117.706 |
+| nutcracker | 6400/6400 | 100.00000% | 0 | 118.474 / 119.691 | 118.474 / 119.691 |
+| humpback | 6400/6400 | 100.00000% | 0 | 121.454 / 121.447 | 121.454 / 121.447 |
+
+| Style prompt | Equal RVQ tokens | Max embedding error | Result |
+|---|---:|---:|---|
+| Soft brushed jazz drums | 12/12 | 0 | pass |
+| SOLO cello in a stone chapel | 12/12 | 0 | pass |
+| syncopated bass, bright horns | 12/12 | 0 | pass |
+| Ambient café — slow and spacious | 12/12 | 0 | pass |
+| vibeace.wav | 12/12 | 0 | pass |
+
+Dynamic int8 quantized both activations and weights in the convolution and fully connected kernels. Token agreement ranged from 1.02% to 4.44%. Layer probes showed feature drift growing through the encoder’s spatial convolutions. One retry kept those filters in float32 and retained dynamic int8 in the pointwise convolutions and affine layers. All retry decodes cleared 20 dB, while all four token comparisons fell below 95%. Requesting int8 returns a refusal with the pinned float32 command.
+
+| Clip | Matching tokens | Agreement | Max embedding error | Left SNR (dB) | Right SNR (dB) | Result |
+|---|---:|---:|---:|---:|---:|---|
+| libri1 | 2833/6400 | 44.26562% | 7.47354 | 22.023 | 23.186 | fail |
+| vibeace | 2432/6400 | 38.00000% | 5.608532 | 28.342 | 29.151 | fail |
+| nutcracker | 2078/6400 | 32.46875% | 5.261219 | 29.607 | 31.098 | fail |
+| humpback | 2322/6400 | 36.28125% | 5.314013 | 33.315 | 33.262 | fail |
+
+The route records static GPU inspection for all eight graphs in `check/gpu-inspection.json`. The figures above measure Linux CPU inference. Stage 1 covers codec and style processing. The 2.3B encoder-decoder language model and the real-time accompaniment host are future work.
+
+## Whole clips and live state
+
+`SpectroStream.frames(stereo, decode_codes=None)` processes one whole clip per call. It requires at least one complete 1,920-sample frame. It expects floating-point samples shaped `[samples, 2]` at 48 kHz, starts from the supplied initial states, drops a partial final frame and flushes once. Raw column-mono arrays are refused. The WAV loader duplicates mono. Its resampling follows the pinned loader’s squeeze and trim operations, including the single-sample case. Empty style prompts are refused.
+
+Continuous streaming state is exposed only through the graphs. A live host must retain unfinished samples, the 480-sample STFT overlap, the encoder and decoder state tensors, and the initial-step validity and delay across calls. Supply the final silent step at the end of the clip. Decoder overrides require an integer array shaped `[frames, 12]` with entries from 0 through 1,023.
+
+## RVQ midpoint reproducer
+
+On the pinned MLX and LiteRT CPU implementations, take the float32 midpoint of entries 1 and 462 of the first SpectroStream codebook. MLX chooses 462 and the exported graph chooses 1. Their nearest-neighbor searches accumulate float32 distances with different kernels. A near tie can therefore change the selected code. This example uses the pinned source `codec` and the LiteRT quantizer `runner`.
+
+```python
+book = np.array(codec.quantizer.embedding[0])
+x = ((book[1] + book[462]) * np.float32(0.5))[None]
+seq = sl.Sequence(mx.array(x[:, None]), mx.ones((1, 1), dtype=mx.bool_))
+source = codec.quantizer.embeddings_to_codes(seq, num_quantizers=1).values.item()
+converted = runner(x, np.zeros(12, np.int32))[0][0]
+```
+
+The four float32 clips had 0 differing codes across 25,600 entries. The comparison counts every difference, including those caused by near ties.
+
+## Phone fixture files
+
+The one-shot CPU runner takes a runtime directory, graph, input directory and output directory. Typed fixture files use numeric filenames such as `0.f32`. Each manifest entry records the original tensor name, type, shape, tensor index, subgraph ordinal and `runner_ordinal`. Inputs use the graph’s signature order and outputs use primary subgraph order. Both mapper inputs have the fixed shape `[1, 768]`, or 3,072 bytes each. An input error reports the tensor’s name, shape and expected byte count. [Runner](../mrt3_work/phone/once.cc) · [Signature mapping](../mrt3_work/phone/ordinals.py)

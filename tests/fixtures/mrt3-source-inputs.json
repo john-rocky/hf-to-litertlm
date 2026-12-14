@@ -1,0 +1,40 @@
+{
+  "codec": {
+    "libri1": "fe60fac4e3566d08a0e9520c402fbbc66bddb26031d6e12acc245dd8944f5fc5",
+    "vibeace": "a41e315e9c998337d050fe30ccf4df8736aaa2ebc475002bedaddc24bcb13131",
+    "nutcracker": "75267c3972db6dd6fb4f177ec352e680af59cb1d50a4521dc96f1502c178d702",
+    "humpback": "7ed649188700ba1b312fcb41c2f2976d4a2c2edf928a78b45d33d5cc16b81537"
+  },
+  "audio": {
+    "libri1": "536e51ab5f179b5ff132a93496c79f95b3edfea21f4751ab5269a91477ca265f",
+    "vibeace": "2163cba68b256d2524b986b63f3ec62eeb6c27637a6efcaa706ef0c66ba7686e",
+    "nutcracker": "7df8c88ebc65a78b0c207d7d12d376f04c9b65b47760a59e85f3bac099001110",
+    "humpback": "c3d8111e5f20049728de9cdf9485e0eb0655e6c7c853a7cd9e006a9864f398f0"
+  },
+  "text": {
+    "Soft brushed jazz drums": [
+      "68c78cd2444ccb09745bebfdb1e0ef27a635d065fc1c414fe418ed4b9bda6d33",
+      "0884e449eb2a768ec1fd861f0f4355d3f83262acb6050eeddc06c2cd0de68339"
+    ],
+    "SOLO cello in a stone chapel": [
+      "057eb6a6792333bd1fda2479ac9875c9b5386e495b896f47a6722450009ea5ce",
+      "6c749df365f0c8b8b840e3b7dfa0f06c55dc96ef0250ebaadcdc0f3886a3e2c4"
+    ],
+    "syncopated bass, bright horns": [
+      "9c98f0b3022ac3104cfe909f122a2f1013cb85aa5534f648a91ac265da2d1cc2",
+      "70660b24ebf05a0fb7bf3f4974616a7a2c1ab8f1e06170c64503048a2b9ab9e4"
+    ],
+    "Ambient caf\u00e9 \u2014 slow and spacious": [
+      "6e296fa9be9ad3f57dfdc886dfc14ce3f0d77312551f33272d916c1bcd6f6c22",
+      "6ac51c595f13cc6610e3c4f39489116d36a285e89e458720a5a05b1c3ad4874c"
+    ],
+    "": [
+      "d839a3521723b8a55d09d8eed9848940b284828e4d09218202c3ee11046bc16d",
+      "df9d9936e5e3a045e42c16e8a452d92f9bbec66b8b8d18bdf5a205767c9348d9"
+    ],
+    "Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE Mixed CASE ": [
+      "2ebd1d93c14aae9d1a2040b1127ebc74d8da48705d05ed6d40d85bc411de20ae",
+      "076a27c79e5ace2a3d47f9dd2e83e4ff6ea8872b3c2218f66c92b89b55f36560"
+    ]
+  }
+}

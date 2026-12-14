@@ -146,6 +146,7 @@ def main():
 
     artifact_family = {
         "image-segmentation": "SAM 3",
+        "mrt3-codec": "Magenta RealTime 3",
         "image-tagger": "PixAI",
         "forecast": "Chronos-3",
         "parler-tts": "Parler-TTS",

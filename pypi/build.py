@@ -29,6 +29,13 @@ PAYLOAD = [
     "scripts/chat_template_dual.py", "scripts/failure_line.py", "scripts/failure_hints.json",
     "scripts/chronos3_route.py", "chronos3_work/export.py", "chronos3_work/check.py", "chronos3_work/forecast.py",
     "chronos3_work/fixtures/reference.py", "chronos3_work/fixtures/series.csv", "tools/gpu_graph/fc_int8.py",
+    "scripts/mrt3_route.py", "docs/mrt3.md",
+    *("mrt3_work/" + name for name in (
+        "build.py", "check.py", "codec_source.py", "host.py", "interface.py", "inspect_graphs.py", "limits.py",
+        "lower.py", "quantizer.py", "reference.py", "source_inputs.py", "trace.py", "source-sha256.json",
+        "ATTRIBUTION.md", "LICENSE", "source/pyproject.toml", "source/uv.lock", "fixtures/sources.json",
+        "phone/once.cc", "phone/ordinals.py")),
+    *(f"mrt3_work/fixtures/{clip}.wav" for clip in ("libri1", "vibeace", "nutcracker", "humpback")),
     "scripts/sam3_route.py", "scripts/check_gpu_graph.py", "docs/sam3.md",
     *("sam3_work/" + f for f in ("contract.py", "segment.py", "reference.py", "check.py", "backbone.py",
                                 "heads.py", "flatbuffer.py", "quantize.py", "source-sha256.json")),

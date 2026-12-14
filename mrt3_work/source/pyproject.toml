@@ -1,0 +1,13 @@
+[project]
+name = "mrt3-codec-reference"
+version = "0.1.0"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "magenta-rt[mlx] @ git+https://github.com/magenta/magenta-realtime@2adbefaa4d312f8f795deb201d239560e58370eb",
+    "mlx[cpu]==0.32.1",
+    "ai-edge-litert==2.4.1",
+    "sequence-layers==0.3",
+]
+
+[tool.uv]
+package = false
