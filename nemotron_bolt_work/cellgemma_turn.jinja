@@ -1,0 +1,10 @@
+{%- set content = messages[0]['content'] -%}
+{{- '<bos><|turn>user\n' -}}
+{%- if content is string -%}
+  {{- content -}}
+{%- else -%}
+  {%- for part in content -%}
+    {%- if part['type'] == 'text' -%}{{- part['text'] -}}{%- endif -%}
+  {%- endfor -%}
+{%- endif -%}
+{{- '<turn|>\n<|turn>model\n' -}}

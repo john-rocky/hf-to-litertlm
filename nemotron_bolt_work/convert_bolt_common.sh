@@ -8,6 +8,14 @@ mkdir -p "$1"; OUT=$(cd "$1" && pwd); shift
 export PYTHONHASHSEED=0
 FILES=(config.json generation_config.json model.safetensors.index.json model-00001-of-00001.safetensors
   model-frozen-shared-kv.safetensors tokenizer.json tokenizer_config.json chat_template.jinja processor_config.json)
+prefill_lengths=128,512,1024
+cache_length=2048
+if [[ $REPO == google/cellgemma-e4b ]]; then
+  FILES=(config.json generation_config.json model.safetensors.index.json model-0000{1,2,3}-of-00003.safetensors
+    tokenizer.json tokenizer_config.json)
+  prefill_lengths=$cell_prefill
+  cache_length=$cell_cache
+fi
 SNAP=$OUT/hf_cache/models--${REPO//\//--}/snapshots/$REV
 STEPS=("$@"); [ ${#STEPS[@]} -gt 0 ] || STEPS=(fetch shim int4 sections)
 mkdir -p "$OUT/.done"
@@ -20,9 +28,15 @@ export_int4() {  # export_int4 <file name> [extra export_hf flags...]
   local dest=$1; shift
   local work=$OUT/work_${dest%.litertlm}
   rm -rf "$work"; mkdir -p "$work"
-  run env RESOURCE_CONSTANT_NUMEL_THRESHOLD=30000000 PYTHONPATH="$OUT/tfstub" "$PY" "$W/export_clamped_hf.py" \
-    --model="$(model_dir)" --output_dir="$work" --task=text_generation \
-    --prefill_lengths=128,512,1024 --cache_length=2048 \
+  local source_dir exporter="$W/export_clamped_hf.py"
+  source_dir=$(model_dir)
+  if [[ $REPO == google/cellgemma-e4b ]]; then
+    exporter="$W/export_cellgemma_hf.py"
+    set -- "$@" --sampler_temperature=0.7 --jinja_chat_template_override="$W/cellgemma_turn.jinja" --tokenizer_path_override="$source_dir/tokenizer.json"
+  fi
+  run env RESOURCE_CONSTANT_NUMEL_THRESHOLD=30000000 PYTHONPATH="$OUT/tfstub" "$PY" "$exporter" \
+    --model="$source_dir" --output_dir="$work" --task=text_generation \
+    --prefill_lengths="$prefill_lengths" --cache_length="$cache_length" \
     --externalize_embedder=True \
     --export_vision_encoder=False --export_audio_encoder=False \
     --bundle_litert_lm=True --use_rope_composite=True --experimental_lightweight_conversion=True \
