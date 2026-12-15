@@ -136,6 +136,7 @@ import phonon_tts_route  # noqa: E402
 import mrt3_route  # noqa: E402
 import sam3_route  # noqa: E402
 import mirage_route  # noqa: E402
+import pleias_ocr_route  # noqa: E402
 import nemoparse_route  # noqa: E402
 import needle3_route  # noqa: E402
 import mmembed_route  # noqa: E402
@@ -1076,7 +1077,8 @@ def failure_fields():
 
 
 # Refusals that happen before any file is read are the fetch stage; the rest are the gate.
-REFUSAL_STAGE = {"mirage_source": "fetch", "mirage_digest": "fetch", "mirage_check": "check",
+REFUSAL_STAGE = {"pleias_source": "fetch", "pleias_digest": "fetch", "pleias_precision": "fetch",
+                 "pleias_check": "check", "mirage_source": "fetch", "mirage_digest": "fetch", "mirage_check": "check",
                  "mirage_precision": "fetch", "nemoparse_source": "fetch", "nemoparse_digest": "fetch", "nemoparse_check": "check",
                  "nemoparse_precision": "fetch", "ben3_source": "fetch", "ben3_config": "fetch", "ben3_digest": "fetch",
                  "ben3_precision": "fetch", "ben3_check": "check", "ben3_dependency": "route",
@@ -2520,7 +2522,7 @@ def convert_model(sources):
     ap.add_argument("--task", choices=("text", "asr", "vlm", "tts", "image-tagger", "forecast", "parler-tts", "kokoro-tts", "kokoro-enroll", "image-segmentation", "mrt3-codec", "mrt2-codec", "segmentation", "document", "multimodal-embed"),
                     help="multimodal-embed = pinned Mistral text and image encoders; "
                          "kokoro-enroll = INNO speaker enrollment; kokoro-tts = pinned Kokoro generator and preset voice; "
-                         "document = pinned Nemotron Parse 2.0 or Mirage CPU graphs; "
+                         "document = pinned Nemotron Parse 2.0, Pleias-OCR or Mirage CPU graphs; "
                          "segmentation = pinned BEN3 foreground masks and ranking logits; "
                          "mrt2-codec = pinned RealTime 2 MIDI generator, codec and style graphs; "
                          "mrt3-codec = pinned SpectroStream codec, MusicCoCa style graphs and Depthformer generator (stage 2); "
@@ -2590,7 +2592,7 @@ def convert_model(sources):
     if args.parler_max_length is not None and not parler:
         ap.error("--parler-max-length requires a Parler-TTS checkpoint")
     document = args.task == nemoparse_route.TASK or (
-        args.task is None and args.model in (nemoparse_route.MODEL, mirage_route.MODEL))
+        args.task is None and args.model in (nemoparse_route.MODEL, mirage_route.MODEL, pleias_ocr_route.MODEL))
     ben3 = args.task == segmentation_route.TASK or (args.task is None and args.model == segmentation_route.MODEL)
     sam3 = sam3_route.selected(args.model, args.task)
     magenta = mrt3_route.selected(args.model, args.task)
@@ -2667,7 +2669,8 @@ def convert_model(sources):
     if mmembed:
         sys.exit(mmembed_route.run(sys.modules[__name__], args, report, out_dir))
     if document:
-        document_route = mirage_route if args.model == mirage_route.MODEL else nemoparse_route
+        document_route = {mirage_route.MODEL: mirage_route, pleias_ocr_route.MODEL: pleias_ocr_route}.get(
+            args.model, nemoparse_route)
         sys.exit(document_route.run(sys.modules[__name__], args, report, out_dir))
     if ben3:
         sys.exit(segmentation_route.run(sys.modules[__name__], args, report, out_dir))

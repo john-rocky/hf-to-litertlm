@@ -348,6 +348,14 @@ uv run python scripts/convert.py google/magenta-realtime-3 --revision d432ee581d
 
 The generator comparison covers the greedy step (temperature 0, top-k 1) with the measured conditioning, including every step’s logits and a continuation from the returned state. The upstream default sampler (temperature 1.3, top-k 40) samples differently by design. The converted weights carry Google’s attribution and CC BY 4.0 licence notice. [Streaming interface, per-clip results and licences](docs/mrt3.md)
 
+## Pleias-OCR document recognition
+
+```sh
+uv run --frozen python scripts/convert.py PleIAs/Pleias-OCR --revision 1b64b7684b082493708657aab7dd6fb39103ef70 --out out/pleias
+```
+
+This pinned CPU route exports 14 float32 LiteRT files from 12 PyTorch checkpoints. It runs the original Python page pipeline on eight sample pages and checks Markdown character error rate, line counts and graph outputs. See [Pleias-OCR](docs/pleias-ocr.md) for the runner, fixed shapes, dependencies and lock replay.
+
 ## Mirage document OCR
 
 Run `uv run python scripts/convert.py Cactus-Compute/mirage --task document` for four static LiteRT graphs and a CPU runner.
