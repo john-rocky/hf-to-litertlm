@@ -79,6 +79,10 @@ PAYLOAD = [
     "scripts/voice_isolator_route.py", "docs/voice-isolator.md",
     *("voice_isolator_work/" + name for name in ("export.py", "host.py", "reference.py", "check.py",
                                                  "pyproject.toml", "uv.lock", "source-sha256.json", "NOTICE")),
+    "scripts/overtone_route.py", "docs/overtone.md",
+    *("overtone_work/" + name for name in (
+        "pyproject.toml", "uv.lock", "source-sha256.json", "export.py", "check.py", "host.py", "fft.py",
+        "phone_check.sh", "phone.py")),
     "scripts/pixai_route.py", "pixai_work/export.py", "pixai_work/check.py",
     "pixai_work/fixtures/reference.py", "pixai_work/fixtures/render.py",
     "pixai_work/fixtures/cat.png", "pixai_work/fixtures/cup.png", "pixai_work/fixtures/night.png",

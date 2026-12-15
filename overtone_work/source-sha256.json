@@ -1,0 +1,12 @@
+{
+  "README.md": "66954cbb4856284c36dff08b6bf5a8593a89637d1bdf61d463a0763bb7cca813",
+  "overtone-base.json": "2d2d18fd1075040653c6bb2a017662f01e4a72bc1266f21fedb952806d600b42",
+  "overtone-base.safetensors": "bddbe8fb925fbce7f14025acc6b1fee1a866a19a753e3f6aa68e6af3ffba0ad2",
+  "overtone-small.json": "2bb81db44db828f05f7e8c047b3ea063d83bd60835df485f819fb9ac5059f470",
+  "overtone-small.safetensors": "12c62966d6925814f508f0ab0eb66b6f1628d52904ca43ab1020c7b4dc87b76b",
+  "samples/dreams_input.mp3": "82a3c135f9af89f7c289546dad72cc56a46ba7b6b32d9d9913786201ce2c3b20",
+  "samples/get_lucky_input.mp3": "f00ff9d03401858092952fcdcc20fcdcf312621ac9de3d1d079af3b4aabb341b",
+  "samples/jigsaw_input.mp3": "88901f852f634c56c445c2406f9958491fc22eb2df13ec5e1054eccf35504a63",
+  "samples/levitating_input.m4a": "f4ff1c42b0dac46e863245e5a347d3de8cddda5a5487d896b6d65ae1c0636b73",
+  "samples/take_five_input.mp3": "c9d793ea0de45282297431c4aebbd41912bbe038e301535aae928d38d8a09672"
+}

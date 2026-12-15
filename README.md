@@ -251,6 +251,14 @@ The pinned base and large checkpoints export LiteRT forecasts for a single numer
 
 [Convert Mistral Multimodal Embed 1B](docs/mmembed.md) with `--task multimodal-embed` for text-to-image or image-to-text search. The route writes two LiteRT graphs and a text EmbeddingEngine bundle. The CPU check compares all 24 vectors and both retrieval directions against the pinned reference.
 
+## Overtone stereo bandwidth extension
+
+```sh
+uv run --frozen python scripts/convert.py mrfakename/overtone --revision 779a51098736eab030fc2985e0e359009a55e47a --out out/overtone
+```
+
+The command exports base and small as float32 LiteRT graphs. It runs the NumPy host on all five 48 kHz stereo card inputs and checks the complete waveforms and restored 9–24 kHz band against the pinned PyTorch pipeline on CPU. [Host interface, limits and results](docs/overtone.md)
+
 ## Speech recognition models
 
 The same command converts Parakeet TDT, Cohere Transcribe and [Whisper and Distil-Whisper](docs/asr-route.md#whisper-and-distil-whisper) checkpoints. MediaPipe's `AudioTranscriber` runs the file ([example](docs/convert.md#speech-recognition-models)).

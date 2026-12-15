@@ -78,6 +78,11 @@ class LockCommand(unittest.TestCase):
                 recorded = f"{command} --parler-max-length {limit}" if limit else command
                 self.replay(recorded, [*args, "--parler-max-length", str(limit or 96)], task="parler-tts")
 
+    def test_overtone_replays_artifacts(self):
+        args = [self.repo, "--revision", self.revision, "--task", "overtone", "--recipe", "float32"]
+        self.replay(convert.lock_command(self.repo, self.revision, "overtone", "float32"),
+                    args, recipe={"id": "float32"}, task="overtone")
+
     def test_legacy_command_replays_text(self):
         args = [self.repo, "--revision", self.revision, "--recipe", "int8"]
         self.replay(f"uv run python scripts/convert.py {shlex.join(args)}", [*args, "--task", "text"])
