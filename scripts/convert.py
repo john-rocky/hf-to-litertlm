@@ -2512,6 +2512,8 @@ def convert_model(sources):
                          "(scripts/verify_lock.py rebuilds this way)")
     ap.add_argument("--upsample", choices=("transpose", "subpixel"),
                     help="BEN3 upsamplers (default: transpose). Subpixel uses CONV_2D and DEPTH_TO_SPACE in float32.")
+    ap.add_argument("--parler-max-length", type=int, choices=(parler_route.SHORT_LENGTH, parler_route.MAX_LENGTH),
+                    help=f"Parler-TTS decoder positions including the codebook delay (default {parler_route.MAX_LENGTH})")
     ap.add_argument("--size", choices=("small", "base"), help="Magenta RealTime 2 checkpoint size (default small)")
     ap.add_argument("--task", choices=("text", "asr", "vlm", "tts", "image-tagger", "forecast", "parler-tts", "kokoro-tts", "kokoro-enroll", "image-segmentation", "mrt3-codec", "mrt2-codec", "segmentation", "document", "multimodal-embed"),
                     help="multimodal-embed = pinned Mistral text and image encoders; "
@@ -2582,6 +2584,8 @@ def convert_model(sources):
     kokoro = kokoro_route.selected(args.model, args.task)
     parler = args.task == "parler-tts" or (args.task is None and args.model in parler_route.PINS)
     mmembed = args.task == mmembed_route.TASK or (args.task is None and args.model == mmembed_route.MODEL)
+    if args.parler_max_length is not None and not parler:
+        ap.error("--parler-max-length requires a Parler-TTS checkpoint")
     document = args.task == nemoparse_route.TASK or (
         args.task is None and args.model in (nemoparse_route.MODEL, mirage_route.MODEL))
     ben3 = args.task == segmentation_route.TASK or (args.task is None and args.model == segmentation_route.MODEL)

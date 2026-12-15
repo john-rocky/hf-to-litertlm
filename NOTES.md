@@ -1,3 +1,13 @@
+# Parler-TTS decoder length
+
+Line numbers in this section refer to the original checkout at `ce53482`.
+
+- `parler_work/contract.py:4` sets 96 generated positions. Lines 11–14 subtract nine codebooks for the aligned frame count, reserve 64 more positions for prompt tokens, and set 512 samples per frame at 44,100 Hz. The 32 description tokens go through a separate encoder. Both pinned checkpoints specify 2,610 in their own `generation_config.json`.
+- `parler_work/speak.py:76` consumes the prompt once. Lines 83–105 feed back one delayed column at a time, suppress out-of-order EOS, offset book `b` by `b + 1` and discard aligned columns containing a special ID. Thus the old maximum was 87 frames × 512 = 44,544 samples (1.0101 s). `parler_work/reference.py:40` explicitly gave the same ceiling to the source generator.
+- `parler_work/export.py:117` projects description K/V once. Lines 124–145 build one decoder step with 24 self-attention layers, 16 heads of width 64, an input cache per key/value and one new column per output. `parler_work/speak.py:60` allocates 48 float32 arrays of 159 positions and lines 66–73 copy them into the interpreter and append the new column on the host. Prefix recomputation was already avoided.
+- `parler_work/export.py:49` slices a position table into each embedding graph. Line 186 fixes the DAC input at 87 frames. Lines 189–203 apply validity masks at each convolution scale. Extending that graph directly would scale its intermediate waveform buffers with maximum duration even for short clips. `pixai_work/export.py:77` serializes each graph once with inline weights. Generation steps are never unrolled into the file.
+- The original commit (`ac27e82`) and its documentation (`docs/parler-tts.md:3`, `README.md:265`) record a bounded one-second comparison and a short phone fixture. They give no measured memory ceiling, export-time cutoff, or specific reason for choosing exactly 96. The concrete tradeoffs are cache memory, DAC activation memory and reference/check time. Most serialized bytes come from shared model weights. See [the measured comparison](docs/parler-tts.md).
+
 # Curated shell cases
 
 The shipped index at `24bbcd7` selects 23 cases from 24 Hub IDs. The two Qwen2.5 IDs select the same two-input conversion. The table gives the standalone shell behavior and the line of the case in this checkout. Every standalone source selection in the table is unpinned. “Hub ID” means the exporter receives the literal ID and loads the default Hub revision or a local directory at that relative path.

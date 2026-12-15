@@ -266,13 +266,13 @@ Gradium Phonon 31M English exports a cached backbone, one-step flow head and str
 
 ## Parler-TTS Mini
 
-The checked Mini v1.1 conversion builds five float32 LiteRT graphs and two tokenizers. Given text and a voice description, they synthesize up to 44,544 samples of mono speech at 44,100 Hz. [Graph interfaces and WAV example](docs/parler-tts.md)
+The checked Mini v1.1 conversion builds five float32 LiteRT graphs and two tokenizers. Given text and a voice description, the default 896-position decoder synthesizes up to 454,144 samples of mono speech at 44,100 Hz (10.30 s). Use `--parler-max-length 96` for the original one-second profile. [Graph interfaces and WAV example](docs/parler-tts.md)
 
 ```sh
 uv run python scripts/convert.py parler-tts/parler-tts-mini-v1.1 --revision fbb2dd281092c5b414ef29cf9d8895f386f1feef
 ```
 
-On the host CPU, float32 matched all 783 reference codebook tokens on each of five text and voice pairs.
+With the original 96-position profile, float32 matched all 783 reference codebook tokens on each of five text and voice pairs on the host CPU.
 
 | Prompt | Mean log-mel distance |
 | --- | ---: |
@@ -282,7 +282,7 @@ On the host CPU, float32 matched all 783 reference codebook tokens on each of fi
 | Please take a seat. | 2.5473e-05 |
 | See you tomorrow. | 1.1987e-05 |
 
-On a Pixel 11 Pro (LiteRT CPU, 2 threads, 2026-12-14), each of the five graphs ran once on the “Good morning.” fixture inputs and matched the host LiteRT outputs within 5e-5 (the largest difference was in the decoder-step logits, and the DAC waveform matched within 4e-7), with 7.4 s of wall time for all five graphs including process starts.
+On a Pixel 11 Pro (96-position profile, LiteRT CPU, 2 threads, 2026-12-14), each of the five graphs ran once on the “Good morning.” fixture inputs and matched the host LiteRT outputs within 5e-5 (the largest difference was in the decoder-step logits, and the DAC waveform matched within 4e-7), with 7.4 s of wall time for all five graphs including process starts.
 
 Int8 is unavailable because its decoder already picks a different first token for “Good morning.” The source model’s own PyTorch dynamic int8 decoder also diverges.
 

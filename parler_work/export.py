@@ -9,15 +9,16 @@ from safetensors import safe_open
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from pixai_work.export import Graph, OP, TT, add_tensor, fb
-from parler_work.contract import CACHE, CODEBOOKS, DESCRIPTION_LENGTH, FRAMES, LAYERS, WIDTH
+from parler_work.contract import CODEBOOKS, DAC_FRAMES, DESCRIPTION_LENGTH, LAYERS, MAX_LENGTH, PROMPT_LIMIT, WIDTH
 
 DEC = "decoder.model.decoder."
 
 
 class ParlerGraph(Graph):
-    def __init__(self, weights, name):
+    def __init__(self, weights, name, max_length):
         super().__init__()
         self.weights = weights
+        self.cache = PROMPT_LIMIT + max_length
         self.sg.name = name
         self.model.description = "Parler-TTS " + name
         self.sg.inputs = []
@@ -49,7 +50,7 @@ class ParlerGraph(Graph):
     def add_position(self, embedding):
         position = self.input("position", (1,), TT.INT32)
         # Only positions within the fixed decoder cache are reachable.
-        table = self.const(self.array(DEC + "embed_positions.weights")[:CACHE])
+        table = self.const(self.array(DEC + "embed_positions.weights")[:self.cache])
         pos = self.op("GATHER", [table, position], (1, WIDTH), axis=0)
         self.output("hidden", self.binary("ADD", embedding, pos))
 
@@ -123,7 +124,7 @@ class ParlerGraph(Graph):
 
     def step(self):
         x = self.input("hidden", (1, WIDTH))
-        history_mask = self.input("history_mask", (1, 1, 1, CACHE))
+        history_mask = self.input("history_mask", (1, 1, 1, self.cache))
         description_mask = self.input("description_mask", (1, 1, 1, DESCRIPTION_LENGTH))
         for i in range(LAYERS):
             layer = f"{DEC}layers.{i}."
@@ -134,8 +135,8 @@ class ParlerGraph(Graph):
             for key in "kv":
                 current = self.heads(self.linear(y, a + key + "_proj"))
                 self.output(f"current_{key}{i}", current)
-                past = self.input(f"past_{key}{i}", (1, 16, CACHE-1, 64))
-                context.append(self.op("CONCATENATION", [past, current], (1, 16, CACHE, 64), axis=2))
+                past = self.input(f"past_{key}{i}", (1, 16, self.cache - 1, 64))
+                context.append(self.op("CONCATENATION", [past, current], (1, 16, self.cache, 64), axis=2))
             y = self.attention(self.binary("MUL", q, self.const([0.125])), *context, history_mask)
             x = self.binary("ADD", x, self.linear(y, a + "out_proj"))
             y = self.norm(x, layer + "encoder_attn_layer_norm")
@@ -183,11 +184,11 @@ class ParlerGraph(Graph):
             code = self.array(quantizer + "codebook.weight")
             projection = self.array(quantizer + "out_proj.weight")[:, :, 0]
             table = self.const(code @ projection.T + self.array(quantizer + "out_proj.bias"))
-            ids = self.input(f"codes{i}", (FRAMES,), TT.INT32)
-            entry = self.op("GATHER", [table, ids], (FRAMES, WIDTH), axis=0)
+            ids = self.input(f"codes{i}", (DAC_FRAMES,), TT.INT32)
+            entry = self.op("GATHER", [table, ids], (DAC_FRAMES, WIDTH), axis=0)
             x = entry if x is None else self.binary("ADD", x, entry)
-        mask = self.input("mask0", (1, 1, FRAMES, 1))
-        x = self.binary("MUL", self.reshape(x, (1, 1, FRAMES, WIDTH)), mask)
+        mask = self.input("mask0", (1, 1, DAC_FRAMES, 1))
+        x = self.binary("MUL", self.reshape(x, (1, 1, DAC_FRAMES, WIDTH)), mask)
         x = self.binary("MUL", self.conv(x, prefix + "conv1"), mask)
         for i, stride in enumerate((8, 8, 4, 2)):
             block = prefix + f"block.{i}."
@@ -203,7 +204,7 @@ class ParlerGraph(Graph):
         self.output("waveform", self.op("TANH", [x], self.shape(x)))
 
 
-def export(snapshot, out):
+def export(snapshot, out, max_length=MAX_LENGTH):
     cfg = json.loads((snapshot / "config.json").read_text())
     dec, enc = cfg["decoder"], cfg["text_encoder"]
     if (dec["num_codebooks"], dec["num_hidden_layers"], dec["num_attention_heads"], dec["hidden_size"],
@@ -214,11 +215,11 @@ def export(snapshot, out):
     with safe_open(snapshot / "model.safetensors", framework="np") as weights:
         for kind in ("encoder", "prompt", "audio", "step", "codec"):
             name = "dac" if kind == "codec" else f"{kind}-f32"
-            graph = ParlerGraph(weights, name)
+            graph = ParlerGraph(weights, name, max_length)
             getattr(graph, kind)()
             graph.write(out / (name + ".tflite"))
             del graph
 
 
 if __name__ == "__main__":
-    export(Path(sys.argv[1]), Path(sys.argv[2]))
+    export(Path(sys.argv[1]), Path(sys.argv[2]), int(sys.argv[3]) if len(sys.argv) > 3 else MAX_LENGTH)

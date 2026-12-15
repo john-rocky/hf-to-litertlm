@@ -26,10 +26,12 @@ class LockCommand(unittest.TestCase):
                     "--task", task, "--recipe", "int8",
                 ])
 
-    def replay(self, command, expected_options, *, recipe=None):
+    def replay(self, command, expected_options, *, recipe=None, task=None):
         lock = {"command": command, "source": {"repo": self.repo, "revision": self.revision},
                 "recipe": recipe or {"id": "int8"}, "converter": {"sha256": "test"}, "toolchain": {},
                 "bundle": {"file": "test.litertlm", "sha256": "fixture", "size": 4}}
+        if task:
+            lock.update(task=task, artifacts={"test.tflite": {"size": 4, "sha256": "fixture"}})
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "qwen.lock.json"
             path.write_text(json.dumps(lock))
@@ -67,6 +69,14 @@ class LockCommand(unittest.TestCase):
             command = convert.lock_command(self.repo, self.revision, "text", "gpu", granite_topk=mode)
             self.replay(command, [self.repo, "--revision", self.revision, "--task", "text", "--recipe", "gpu",
                                   "--granite-topk", mode], recipe={"id": "gpu", "granite_topk": mode})
+
+    def test_parler_replays_original_limit_and_recorded_lengths(self):
+        command = convert.lock_command(self.repo, self.revision, "parler-tts", "float32")
+        args = [self.repo, "--revision", self.revision, "--task", "parler-tts", "--recipe", "float32"]
+        for limit in (None, 96, 896):
+            with self.subTest(limit=limit):
+                recorded = f"{command} --parler-max-length {limit}" if limit else command
+                self.replay(recorded, [*args, "--parler-max-length", str(limit or 96)], task="parler-tts")
 
     def test_legacy_command_replays_text(self):
         args = [self.repo, "--revision", self.revision, "--recipe", "int8"]

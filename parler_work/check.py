@@ -8,7 +8,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from pixai_work.check import inspect
-from parler_work.contract import CODEBOOKS, SAMPLE_RATE, pairs
+from parler_work.contract import CODEBOOKS, SAMPLE_RATE, SHORT_LENGTH, pairs
 from parler_work.speak import Speaker
 
 MEL_LIMIT = 1e-4
@@ -34,7 +34,7 @@ def mel_distance(expected, actual):
     return float(np.abs(a - b).mean())
 
 
-def score_tokens(actual, ref):
+def score_tokens(actual, ref, *, allow_tie=False):
     expected = ref["codes"]
     if any(x.ndim != 2 or x.shape[0] != CODEBOOKS for x in (actual, expected)):
         raise ValueError("expected nine codebooks")
@@ -54,7 +54,7 @@ def score_tokens(actual, ref):
         mismatch = dict(book=book, frame=frame, delayed_step=t+1,
                         source=int(expected[book, frame]), actual=int(actual[book, frame]),
                         source_margin=float(ref["margins"][t, book]))
-        tie = bool(na == ne and len(differences) == 1 and 0 <= mismatch["source_margin"] < 1e-4
+        tie = bool(allow_tie and na == ne and len(differences) == 1 and 0 <= mismatch["source_margin"] < 1e-4
                    and ref["winners"][t, book] == mismatch["source"]
                    and ref["runners"][t, book] == mismatch["actual"])
     passed = agreement == 1 or tie
@@ -88,12 +88,15 @@ def check(folder, model, threads):
                     raise ValueError(f"pair {i} {name} tokenizer differs from the source")
             hidden, context = speaker.encode(desc, mask)
             codes = speaker.generate(context, mask, prompt)
-            row = score_tokens(codes, ref)
+            row = score_tokens(codes, ref, allow_tie=speaker.max_length == SHORT_LENGTH)
             wave = speaker.decode(codes)
             same_token = speaker.decode(ref["codes"]) if not np.array_equal(codes, ref["codes"]) else wave
             if same_token.shape != ref["waveform"].shape:
                 raise ValueError("DAC output length differs from source")
-            row.update(prompt=text, description=voice, encoder_max_abs=float(np.abs(hidden - ref["encoder"][0]).max()),
+            row.update(prompt=text, description=voice, source_seconds=ref["waveform"].size / SAMPLE_RATE,
+                       litert_seconds=wave.size / SAMPLE_RATE,
+                       source_steps=ref["winners"].shape[0],
+                       encoder_max_abs=float(np.abs(hidden - ref["encoder"][0]).max()),
                        codec_max_abs=float(np.abs(same_token - ref["waveform"]).max()),
                        mel_distance=mel_distance(ref["waveform"], wave))
             row["tokens_pass"] = row.pop("passed")
@@ -103,7 +106,8 @@ def check(folder, model, threads):
     passed = all(r["passed"] for r in rows) and all(not r["direct_int8"] and r["gpu_static_pass"]
                                                    for r in static.values())
     result = dict(model=model, revision=lock["source"]["revision"], precision="f32",
-                  threads=threads, passed=passed, pairs=rows, graphs=static, mel_limit=MEL_LIMIT)
+                  max_length=speaker.max_length, threads=threads, passed=passed, pairs=rows,
+                  graphs=static, mel_limit=MEL_LIMIT)
     (folder / "check" / "f32.json").write_text(json.dumps(result, indent=2, allow_nan=False) + "\n")
     return passed
 

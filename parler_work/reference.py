@@ -11,7 +11,7 @@ from contract import CODEBOOKS, DESCRIPTION_LENGTH, MAX_LENGTH, pairs
 
 
 @torch.inference_mode()
-def capture(snapshot, description_dir, out, model_name):
+def capture(snapshot, description_dir, out, model_name, max_length=MAX_LENGTH):
     model = ParlerTTSForConditionalGeneration.from_pretrained(snapshot, low_cpu_mem_usage=True).eval()
     description = AutoTokenizer.from_pretrained(description_dir)
     prompt = AutoTokenizer.from_pretrained(snapshot)
@@ -39,7 +39,7 @@ def capture(snapshot, description_dir, out, model_name):
         captured.clear()
         generated = model.generate(**desc, prompt_input_ids=speech.input_ids,
                                    prompt_attention_mask=speech.attention_mask, do_sample=False,
-                                   max_length=MAX_LENGTH, return_dict_in_generate=True, output_scores=True)
+                                   max_length=max_length, return_dict_in_generate=True, output_scores=True)
         scores = torch.stack(generated.scores).cpu()
         top = scores.topk(2, dim=-1)
         # Generation strips columns containing a special token before calling DAC.
@@ -61,4 +61,5 @@ def capture(snapshot, description_dir, out, model_name):
 
 
 if __name__ == "__main__":
-    capture(Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4])
+    capture(Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4],
+            int(sys.argv[5]) if len(sys.argv) > 5 else MAX_LENGTH)

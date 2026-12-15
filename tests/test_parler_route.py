@@ -68,7 +68,8 @@ def test_int8_refused_before_export(tmp_path, monkeypatch, capsys, repo):
     assert json.loads((tmp_path / "convert_report.json").read_text())["status"] == "refused"
 
 
-def test_build_only_lock(tmp_path):
+@pytest.mark.parametrize("requested, expected", [(None, 896), (96, 96)])
+def test_build_only_lock(tmp_path, requested, expected):
     source = tmp_path / "source"
     source.mkdir()
     (source / "tokenizer.json").write_bytes(b"tokenizer")
@@ -82,13 +83,15 @@ def test_build_only_lock(tmp_path):
     unrelated.touch()
     (out / "parler-tts-mini-v1.1.lock.json").write_text(json.dumps(
         {"task": "parler-tts", "artifacts": {old_graph.name: {}}}))
-    args = SimpleNamespace(model=MINI, recipe="float32", recipe_given=True, check_script=None, source_check=False,
-                           reference=None, smoke=False, check=False, build_only=True)
+    args = SimpleNamespace(model=MINI, parler_max_length=requested, recipe="float32", recipe_given=True,
+                           check_script=None, source_check=False, reference=None, smoke=False, check=False,
+                           build_only=True)
     report = dict(revision=PINS[MINI], output_dir=str(out), decisions={})
 
     def export(argv, **_):
         assert Path(argv[1]).name == "export.py"
-        (Path(argv[-1]) / "dac.tflite").write_bytes(b"dac")
+        assert argv[-1] == str(expected)
+        (Path(argv[-2]) / "dac.tflite").write_bytes(b"dac")
 
     with (patch.object(convert, "download_source", return_value=(source, set())),
           patch.object(convert, "verify_source", return_value=[]),
@@ -102,13 +105,15 @@ def test_build_only_lock(tmp_path):
     lock = json.loads(Path(report["lock"]).read_text())
     assert lock["recipe"]["id"] == "float32"
     assert lock["recipe"]["quantization"] == "none"
+    assert lock["recipe"]["max_length"] == expected
     assert lock["artifacts"]["dac.tflite"] == {"size": 3, "sha256": hashlib.sha256(b"dac").hexdigest()}
     assert lock["source"]["revision"] == PINS[MINI]
     assert lock["source"]["description_tokenizer"]["revision"] == parler_route.DESCRIPTION_REV
     assert lock["recipe"]["parler_commit"] == parler_route.SOURCE_COMMIT
     assert lock["recipe"]["transformers"] == "4.46.1"
     assert verify_lock.conversion_args(lock["command"]) == [MINI, "--revision", PINS[MINI],
-                                                            "--task", "parler-tts", "--recipe", "float32"]
+                                                            "--task", "parler-tts", "--recipe", "float32",
+                                                            "--parler-max-length", str(expected)]
 
 
 def test_local_indic_lock(tmp_path, monkeypatch):
@@ -136,8 +141,8 @@ def test_local_indic_lock(tmp_path, monkeypatch):
 
     def export(command, **kwargs):
         assert kwargs["env"]["HF_HUB_OFFLINE"] == "1"
-        assert {p.name for p in Path(command[-2]).iterdir()} == set(parler_route.MODEL_FILES)
-        (Path(command[-1]) / "dac.tflite").write_bytes(b"dac")
+        assert {p.name for p in Path(command[-3]).iterdir()} == set(parler_route.MODEL_FILES)
+        (Path(command[-2]) / "dac.tflite").write_bytes(b"dac")
 
     with (patch("huggingface_hub.HfApi.model_info", side_effect=AssertionError),
           patch("huggingface_hub.hf_hub_download", side_effect=download),
@@ -149,7 +154,7 @@ def test_local_indic_lock(tmp_path, monkeypatch):
         convert.main()
     assert stop.value.code == 0
     lock = json.loads((out / "indic-parler-tts.lock.json").read_text())
-    assert verify_lock.conversion_args(lock["command"]) == argv[1:] + ["--recipe", "float32"]
+    assert verify_lock.conversion_args(lock["command"]) == argv[1:] + ["--recipe", "float32", "--parler-max-length", "896"]
     src = lock["source"]
     assert (src["repo"], src["revision"]) == (parler_route.INDIC, revision)
     for part, pins in ((src, parler_route.INDIC_SHA256),
@@ -183,15 +188,16 @@ def test_first_mismatch_uses_delayed_source_score():
     actual = ref["codes"].copy()
     actual[3, 2] = 1
     ref["margins"][5, 3] = 0.0001
-    assert not score_tokens(actual, ref)["passed"]
+    assert not score_tokens(actual, ref, allow_tie=True)["passed"]
     ref["margins"][5, 3] = 0.000099
-    row = score_tokens(actual, ref)
+    assert not score_tokens(actual, ref)["passed"]
+    row = score_tokens(actual, ref, allow_tie=True)
     assert row["passed"] and row["accepted_tie"] and row["first_mismatch"]["delayed_step"] == 6
     actual[3, 2] = 2
-    assert not score_tokens(actual, ref)["passed"]
+    assert not score_tokens(actual, ref, allow_tie=True)["passed"]
     actual[3, 2] = 1
     actual[0, 3] = 1
-    assert not score_tokens(actual, ref)["passed"]
+    assert not score_tokens(actual, ref, allow_tie=True)["passed"]
 
 
 def test_missing_frames_count_as_mismatches():
@@ -220,3 +226,62 @@ def test_acoustic_limits(field, value, passed):
     row = dict(tokens_pass=True, encoder_max_abs=0., codec_max_abs=1e-3, mel_distance=0.)
     row[field] = value
     assert passes_pair(row) == passed
+
+
+@pytest.mark.parametrize(("limit", "eos_at"), [(96, None), (896, None), (896, 121)])
+def test_delayed_rollout_and_cache(monkeypatch, limit, eos_at):
+    from parler_work import speak
+
+    # One synthetic layer exposes one K/V column per step, with its position as the value.
+    monkeypatch.setattr(speak, "LAYERS", 1)
+    model = speak.Speaker.__new__(speak.Speaker)
+    model.max_length = limit
+    model.cache = speak.PROMPT_LIMIT + limit
+    slots = {key: np.full((1, 1, model.cache - 1, 1), -1.) for key in ("past_k0", "past_v0")}
+    calls = 0
+
+    def step(hidden, history_mask):
+        nonlocal calls
+        assert hidden.item() == calls
+        for slot in slots.values():
+            np.testing.assert_array_equal(slot.ravel()[:calls], np.arange(1, calls + 1))
+        np.testing.assert_array_equal(history_mask.ravel()[:-1] == 0, np.arange(model.cache - 1) < calls)
+        assert history_mask.ravel()[-1] == 0
+        scores = np.zeros((9, 1088), np.float32)
+        scores[np.arange(9), np.arange(9) + 10] = 1
+        if eos_at and calls >= speak.PROMPT_LIMIT + eos_at - 1:
+            scores[:, speak.EOS] = 2
+        calls += 1
+        column = np.array([[[[calls]]]])
+        return dict(logits=scores, current_k0=column, current_v0=column)
+
+    model.step = SimpleNamespace(
+        it=SimpleNamespace(tensor=lambda index: lambda: slots[index], set_tensor=lambda *_: None),
+        inputs={key: key for key in (*slots, "description_mask")}, run=step)
+    model.prompt = model.audio = SimpleNamespace(run=lambda position, **_: {"hidden": position})
+    codes = model.generate({}, np.ones(32), np.arange(speak.PROMPT_LIMIT))
+    frames = eos_at - 1 if eos_at else limit - 9
+    assert calls == speak.PROMPT_LIMIT + (eos_at + 8 if eos_at else limit - 1)
+    np.testing.assert_array_equal(codes, np.broadcast_to(np.arange(10, 19)[:, None], (9, frames)))
+
+
+@pytest.mark.parametrize("frames", [0, 1, 87, 88, 142, 143, 887])
+def test_windowed_codec_preserves_boundaries(frames):
+    from parler_work import speak
+
+    model = speak.Speaker.__new__(speak.Speaker)
+    model.max_length = 896
+    weights = np.arange(1, 2 * speak.DAC_CONTEXT + 2)
+
+    def decode(codes):
+        padded = np.pad(codes[0], speak.DAC_CONTEXT)
+        return np.repeat(np.convolve(padded, weights, "valid"), speak.HOP)
+
+    def window(codes):
+        assert 0 < codes.shape[1] <= speak.DAC_FRAMES
+        return decode(codes)
+
+    model._decode_window = window
+    codes = np.tile(np.arange(frames) % 17, (9, 1))
+    expected = decode(codes) if frames else np.zeros(1)
+    np.testing.assert_array_equal(model.decode(codes), expected)

@@ -9,8 +9,9 @@ import numpy as np
 from tokenizers import Tokenizer
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from parler_work.contract import (BOS, CACHE, CODEBOOKS, CODEBOOK_SIZE, DESCRIPTION_LENGTH, EOS, FRAMES,
-                                  HOP, LAYERS, MAX_LENGTH, PROMPT_LIMIT, SAMPLE_RATE)
+from parler_work.contract import (BOS, CODEBOOKS, CODEBOOK_SIZE, DAC_CONTEXT, DAC_FRAMES,
+                                  DESCRIPTION_LENGTH, EOS,
+                                  HOP, LAYERS, PROMPT_LIMIT, SAMPLE_RATE)
 
 
 class Graph:
@@ -35,6 +36,9 @@ class Speaker:
         self.prompt = Graph(folder / "prompt-f32.tflite", threads)
         self.audio = Graph(folder / "audio-f32.tflite", threads)
         self.step = Graph(folder / "step-f32.tflite", threads)
+        step_inputs = self.step.it.get_input_details()
+        self.cache = int(next(d["shape"][-1] for d in step_inputs if d["name"] == "history_mask"))
+        self.max_length = self.cache - PROMPT_LIMIT
         self.codec = Graph(folder / "dac.tflite", threads)
         self.tokenizers = [Tokenizer.from_file(str(folder / (key + "-tokenizer.json")))
                            for key in ("description", "prompt")]
@@ -57,19 +61,23 @@ class Speaker:
         for key, value in context.items():
             self.step.it.set_tensor(self.step.inputs[key], value)
         self.step.it.set_tensor(self.step.inputs["description_mask"], desc_mask)
-        past = {f"past_{key}{i}": np.zeros((1, 16, CACHE - 1, 64), np.float32)
+        # Write each new K/V slice directly into the interpreter input arena.
+        # Keep accessors, since live NumPy views prevent the next invoke().
+        past = {f"current_{key}{i}": self.step.it.tensor(self.step.inputs[f"past_{key}{i}"])
                 for i in range(LAYERS) for key in "kv"}
+        for tensor in past.values():
+            tensor().fill(0)
+        bias = np.full((1, 1, 1, self.cache), -1e9, np.float32)
+        bias[..., -1] = 0
         position = 0
 
         def advance(hidden):
             nonlocal position
-            bias = np.full((1, 1, 1, CACHE), -1e9, np.float32)
-            bias[..., :position] = 0
-            bias[..., -1] = 0
-            result = self.step.run(hidden=hidden, history_mask=bias, **past)
+            result = self.step.run(hidden=hidden, history_mask=bias)
             logits = result.pop("logits")
             for key, value in result.items():
-                past[key.replace("current_", "past_")][:, :, position:position + 1] = value
+                past[key]()[:, :, position:position + 1] = value
+            bias[..., position] = 0
             position += 1
             return logits
 
@@ -77,10 +85,11 @@ class Speaker:
             inputs = dict(token=np.array([token], np.int32), position=np.array([position], np.int32))
             advance(self.prompt.run(**inputs)["hidden"])
         books = np.arange(CODEBOOKS)
-        ids = np.full((CODEBOOKS, MAX_LENGTH), BOS, np.int32)
+        frames = self.max_length - CODEBOOKS
+        ids = np.full((CODEBOOKS, self.max_length), BOS, np.int32)
         finished = np.zeros(CODEBOOKS, bool)
         first = 0
-        for t in range(1, MAX_LENGTH):
+        for t in range(1, self.max_length):
             # Source generation tracks EOS on the unmasked argmax history.
             if finished[first]:
                 first = min(first + 1, CODEBOOKS - 1)
@@ -92,7 +101,7 @@ class Speaker:
             finished |= selected == EOS
             ids[:, t] = selected
             ids[t <= books, t] = BOS
-            ids[t >= FRAMES + 1 + books, t] = EOS
+            ids[t >= frames + 1 + books, t] = EOS
             if finished.all():
                 break
         length = t + 1
@@ -110,11 +119,26 @@ class Speaker:
         n = codes.shape[1]
         if n == 0:
             return np.zeros(1, np.float32)
-        if n > FRAMES or np.any((codes < 0) | (codes >= CODEBOOK_SIZE)):
+        if n > self.max_length - CODEBOOKS or np.any((codes < 0) | (codes >= CODEBOOK_SIZE)):
             raise ValueError("invalid DAC codes")
-        inputs = {f"codes{i}": np.pad(row.astype(np.int32), (0, FRAMES - n))
+        if n <= DAC_FRAMES:
+            return self._decode_window(codes)
+        samples = np.empty(n * HOP, np.float32)
+        start = 0
+        while start < n:
+            left = max(0, start - DAC_CONTEXT)
+            right = min(n, left + DAC_FRAMES)
+            end = right if right == n else right - DAC_CONTEXT
+            window = self._decode_window(codes[:, left:right])
+            samples[start * HOP:end * HOP] = window[(start - left) * HOP:(end - left) * HOP]
+            start = end
+        return samples
+
+    def _decode_window(self, codes):
+        n = codes.shape[1]
+        inputs = {f"codes{i}": np.pad(row.astype(np.int32), (0, DAC_FRAMES - n))
                   for i, row in enumerate(codes)}
-        masks = {f"mask{i}": (np.arange(FRAMES * scale) < n * scale).astype(np.float32)[None, None, :, None]
+        masks = {f"mask{i}": (np.arange(DAC_FRAMES * scale) < n * scale).astype(np.float32)[None, None, :, None]
                  for i, scale in enumerate((1, 8, 64, 256, 512))}
         return self.codec.run(**inputs, **masks)["waveform"].reshape(-1)[:n * HOP]
 

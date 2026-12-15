@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 ROOT = Path(__file__).resolve().parents[1]
 WORK = ROOT / "parler_work"
 sys.path.insert(0, str(ROOT))
-from parler_work.contract import DESCRIPTION_MODEL, DESCRIPTION_REV, PINS, SOURCE_COMMIT
+from parler_work.contract import DESCRIPTION_MODEL, DESCRIPTION_REV, MAX_LENGTH, PINS, SHORT_LENGTH, SOURCE_COMMIT
 
 MODEL_FILES = ("config.json", "generation_config.json", "model.safetensors", "tokenizer.json",
                "tokenizer.model", "tokenizer_config.json", "special_tokens_map.json")
@@ -87,9 +87,11 @@ def run_local(cv, args, report, out):
 
 
 def run(cv, args, report, api, out, cfg, *, local_source=None):
+    max_length = args.parler_max_length or MAX_LENGTH
     repo = INDIC if local_source else args.model
     revision = report["revision"]
-    report["decisions"].update(task="parler-tts", route="parler_tts", check_backend="cpu", precision="float32")
+    report["decisions"].update(task="parler-tts", route="parler_tts", max_length=max_length,
+                               check_backend="cpu", precision="float32")
     if args.recipe_given:
         check_precision(cv, report, args.recipe)
     args.recipe = report["recipe"] = "float32"
@@ -144,10 +146,11 @@ def run(cv, args, report, api, out, cfg, *, local_source=None):
         if not args.build_only:
             stage("reference")
             subprocess.run(["uv", "run", "--project", str(WORK / "source"), "--frozen", "python",
-                            str(WORK / "reference.py"), str(snapshot), str(desc), str(check), repo],
+                            str(WORK / "reference.py"), str(snapshot), str(desc), str(check), repo, str(max_length)],
                            check=True, env=env)
         stage("export")
-        subprocess.run([sys.executable, str(WORK / "export.py"), str(snapshot), str(work)], check=True, env=env)
+        subprocess.run([sys.executable, str(WORK / "export.py"), str(snapshot), str(work), str(max_length)],
+                       check=True, env=env)
         for tokenizer, label in ((desc, "description"), (snapshot, "prompt")):
             shutil.copyfile(tokenizer / "tokenizer.json", work / (label + "-tokenizer.json"))
         artifacts = {p.name: {"size": p.stat().st_size, "sha256": cv.sha256_file(p)}
@@ -157,11 +160,11 @@ def run(cv, args, report, api, out, cfg, *, local_source=None):
                    "tools/gpu_graph/gpu_graph_retrofit.py", "pixai_work/check.py",
                    *("parler_work/" + f for f in ("export.py", "contract.py", "reference.py", "speak.py",
                                                   "check.py", "source/pyproject.toml", "source/uv.lock"))]
+        command = cv.lock_command(str(folder) if local_source else repo, revision, "parler-tts", args.recipe)
         cv.write_lock(lock, {"lock_version": cv.LOCK_VERSION, "task": "parler-tts",
-                             "command": cv.lock_command(str(folder) if local_source else repo, revision,
-                                                        "parler-tts", args.recipe),
+                             "command": f"{command} --parler-max-length {max_length}",
                              "source": dict(source, description_tokenizer=desc_source),
-                             "recipe": {"id": args.recipe, "quantization": "none",
+                             "recipe": {"id": args.recipe, "quantization": "none", "max_length": max_length,
                                         "parler_commit": SOURCE_COMMIT, "transformers": "4.46.1",
                                         "scripts": {p: cv.sha256_file(ROOT / p) for p in scripts}},
                              "toolchain": cv.toolchain_info(), "converter": cv.converter_info(),

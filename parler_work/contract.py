@@ -1,15 +1,17 @@
 """Fixed graph sizes and source comparison inputs."""
 DESCRIPTION_LENGTH = 32
 PROMPT_LIMIT = 64
-MAX_LENGTH = 96
+SHORT_LENGTH = 96
+MAX_LENGTH = 896
 CODEBOOKS = 9
 CODEBOOK_SIZE = 1024
 EOS = CODEBOOK_SIZE
 BOS = EOS + 1
 WIDTH = 1024
 LAYERS = 24
-FRAMES = MAX_LENGTH - CODEBOOKS
-CACHE = PROMPT_LIMIT + MAX_LENGTH
+DAC_FRAMES = SHORT_LENGTH - CODEBOOKS
+# Each window carries both convolution boundaries. Only its interior is emitted.
+DAC_CONTEXT = 16
 HOP = 512
 SAMPLE_RATE = 44100
 PINS = {
