@@ -246,6 +246,10 @@ The command runs the pinned PixAI pipeline on four drawings, exports float32 and
 
 The pinned base and large checkpoints export LiteRT forecasts for a single numeric series. The CPU check compares the raw quantile heads and scores held-out forecasts against the PyTorch source. [Commands, input contract and measurements](docs/chronos3.md)
 
+## Multimodal embeddings
+
+[Convert Mistral Multimodal Embed 1B](docs/mmembed.md) with `--task multimodal-embed` for text-to-image or image-to-text search. The route writes two LiteRT graphs and a text EmbeddingEngine bundle. The CPU check compares all 24 vectors and both retrieval directions against the pinned reference.
+
 ## Speech recognition models
 
 The same command converts transformers' `ParakeetForTDT` checkpoints: nvidia/parakeet-tdt-0.6b-v3 and finetunes saved with transformers. MediaPipe's `AudioTranscriber` runs the file ([example](docs/convert.md#speech-recognition-models)).

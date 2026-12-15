@@ -152,6 +152,7 @@ def main():
     artifact_family = {
         "image-segmentation": "SAM 3",
         "segmentation": "BEN3",
+        "multimodal-embed": "Mistral Multimodal Embed",
         "document": "Mirage" if repo == "Cactus-Compute/mirage" else "Nemotron Parse",
         "mrt2-codec": "Magenta RealTime 2",
         "mrt3-codec": "Magenta RealTime 3",

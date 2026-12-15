@@ -3,7 +3,7 @@
 
     uv sync
     uv run python scripts/convert.py <hf_model_id> [--revision SHA] [--recipe int8|int4]
-                                     [--out DIR] [--min-correct N] [--smoke] [--check] [--task text|asr|vlm|tts|image-tagger|forecast|parler-tts|document]
+                                     [--out DIR] [--min-correct N] [--smoke] [--check] [--task text|asr|vlm|tts|image-tagger|forecast|parler-tts|document|multimodal-embed]
 
 -> out/<name>/<name>_<recipe>.litertlm, <name>.lock.json, convert_report.json.
 
@@ -137,6 +137,7 @@ import sam3_route  # noqa: E402
 import mirage_route  # noqa: E402
 import nemoparse_route  # noqa: E402
 import needle3_route  # noqa: E402
+import mmembed_route  # noqa: E402
 import segmentation_route  # noqa: E402
 import pixai_route  # noqa: E402
 import vlm_route  # noqa: E402
@@ -2512,8 +2513,9 @@ def convert_model(sources):
     ap.add_argument("--upsample", choices=("transpose", "subpixel"),
                     help="BEN3 upsamplers (default: transpose). Subpixel uses CONV_2D and DEPTH_TO_SPACE in float32.")
     ap.add_argument("--size", choices=("small", "base"), help="Magenta RealTime 2 checkpoint size (default small)")
-    ap.add_argument("--task", choices=("text", "asr", "vlm", "tts", "image-tagger", "forecast", "parler-tts", "kokoro-tts", "kokoro-enroll", "image-segmentation", "mrt3-codec", "mrt2-codec", "segmentation", "document"),
-                    help="kokoro-enroll = INNO speaker enrollment; kokoro-tts = pinned Kokoro generator and preset voice; "
+    ap.add_argument("--task", choices=("text", "asr", "vlm", "tts", "image-tagger", "forecast", "parler-tts", "kokoro-tts", "kokoro-enroll", "image-segmentation", "mrt3-codec", "mrt2-codec", "segmentation", "document", "multimodal-embed"),
+                    help="multimodal-embed = pinned Mistral text and image encoders; "
+                         "kokoro-enroll = INNO speaker enrollment; kokoro-tts = pinned Kokoro generator and preset voice; "
                          "document = pinned Nemotron Parse 2.0 or Mirage CPU graphs; "
                          "segmentation = pinned BEN3 foreground masks and ranking logits; "
                          "mrt2-codec = pinned RealTime 2 MIDI generator, codec and style graphs; "
@@ -2579,6 +2581,7 @@ def convert_model(sources):
     phonon = phonon_tts_route.selected(args.model, args.task)
     kokoro = kokoro_route.selected(args.model, args.task)
     parler = args.task == "parler-tts" or (args.task is None and args.model in parler_route.PINS)
+    mmembed = args.task == mmembed_route.TASK or (args.task is None and args.model == mmembed_route.MODEL)
     document = args.task == nemoparse_route.TASK or (
         args.task is None and args.model in (nemoparse_route.MODEL, mirage_route.MODEL))
     ben3 = args.task == segmentation_route.TASK or (args.task is None and args.model == segmentation_route.MODEL)
@@ -2594,9 +2597,9 @@ def convert_model(sources):
         ap.exit(2, f"{ap.prog}: error: --recipe float16 is available for Magenta RealTime 3\n")
     if args.recipe == "fp16" and not (kokoro or (ben3 and args.model == segmentation_route.MODEL)):
         ap.exit(2, f"{ap.prog}: error: --recipe fp16 is available for BEN3 and Kokoro\n")
-    if args.recipe == "float32" and not (voxcpm2 or needle3 or phonon or parler or sam3 or magenta or ben3 or kokoro or document):
-        ap.error("--recipe float32 is available for VoxCPM2, Needle 3, Phonon TTS, Kokoro, Parler-TTS, SAM 3, BEN3, Mirage, Nemotron Parse and Magenta RealTime 3")
-    if voxcpm2 or phonon or parler or sam3 or magenta or ben3 or kokoro or document:
+    if args.recipe == "float32" and not (voxcpm2 or needle3 or phonon or parler or sam3 or magenta or ben3 or kokoro or document or mmembed):
+        ap.error("--recipe float32 is available for VoxCPM2, Needle 3, Phonon TTS, Kokoro, Parler-TTS, SAM 3, BEN3, Mirage, Mistral Multimodal Embed, Nemotron Parse and Magenta RealTime 3")
+    if voxcpm2 or phonon or parler or sam3 or magenta or ben3 or kokoro or document or mmembed:
         args.recipe = args.recipe or "float32"
     else:
         args.recipe = args.recipe or ("int4" if gemma4 else "int8")
@@ -2648,6 +2651,8 @@ def convert_model(sources):
         sys.exit(phonon_tts_route.run(sys.modules[__name__], args, report, out_dir))
     if kokoro:
         sys.exit(kokoro_route.run(sys.modules[__name__], args, report, out_dir))
+    if mmembed:
+        sys.exit(mmembed_route.run(sys.modules[__name__], args, report, out_dir))
     if document:
         document_route = mirage_route if args.model == mirage_route.MODEL else nemoparse_route
         sys.exit(document_route.run(sys.modules[__name__], args, report, out_dir))

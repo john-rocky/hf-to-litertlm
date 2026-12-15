@@ -1,4 +1,4 @@
-"""Fixed-shape, CPU float32 WeMM text graphs. Weight buffers are shared by all lengths."""
+"""Streaming LiteRT writer shared by WeMM and Clipstral, plus the WeMM text graphs."""
 import flatbuffers
 import numpy as np
 from ai_edge_litert import schema_py_generated as fb
@@ -22,6 +22,7 @@ class Writer:
         self.codes = {}
         self.buffers = {}
         self.external = {}
+        self.scales = {}
 
     def opcode(self, name, version):
         key = (name, version)
@@ -52,6 +53,19 @@ class Writer:
         builder.Finish(self.model.Pack(builder), file_identifier=b"TFL3")
         return builder.Output()
 
+    def row_scales(self, name):
+        if name not in self.scales:
+            self.scales[name] = np.concatenate([lookup_scales(block) for block in self.weight_blocks(name)])
+        return self.scales[name]
+
+    def quantized(self, name):
+        return self.int8 and name.endswith("embed_tokens.weight")
+
+    def weight_blocks(self, name):
+        tensor = self.weights.get_slice(name)
+        for start in range(0, tensor.get_shape()[0], 1024):
+            yield tensor[start:start+1024].float().numpy()
+
     def save(self, path):
         # Inline weights exceed FlatBuffers' 2 GiB limit for the fused graph.
         # Stream each source tensor in row blocks after the aligned model header.
@@ -59,14 +73,14 @@ class Writer:
         with path.open("wb") as stream:
             stream.seek(len(header))
             for index, name in self.external.items():
-                tensor = self.weights.get_slice(name)
                 buf = self.model.buffers[index]
                 stream.seek((-stream.tell()) % 64, 1)
                 buf.offset = stream.tell()
-                for start in range(0, tensor.get_shape()[0], 1024):
-                    values = tensor[start:start+1024].float().numpy()
-                    if self.int8 and name.endswith("embed_tokens.weight"):
-                        scale = lookup_scales(values)
+                row = 0
+                for values in self.weight_blocks(name):
+                    if self.quantized(name):
+                        scale = self.row_scales(name)[row:row+len(values)]
+                        row += len(values)
                         values = np.rint(values / scale[:, None]).clip(-127, 127).astype(np.int8)
                     stream.write(values.tobytes())
                 buf.size = stream.tell() - buf.offset
@@ -81,6 +95,8 @@ def lookup_scales(rows):
 
 
 class Graph:
+    prefix = "model.language_model."
+
     def __init__(self, writer, name):
         self.writer = writer
         self.graph = fb.SubGraphT()
@@ -181,21 +197,22 @@ class Graph:
         return self.op("BATCH_MATMUL", [x, y], shape, "BatchMatMul", adjX=adj_x, adjY=adj_y)
 
     def weight(self, name):
-        name = "model.language_model." + name
+        name = self.prefix + name
         shape = self.writer.weights.get_slice(name).get_shape()
-        quant = self.writer.int8 and name.endswith("embed_tokens.weight")
-        x = self.tensor(shape, fb.TensorType.INT8 if quant else FLOAT, name, self.writer.buffer(name))
+        return self.matrix(name, shape, name)
+
+    def matrix(self, name, shape, key):
+        quant = self.writer.quantized(key)
+        x = self.tensor(shape, fb.TensorType.INT8 if quant else FLOAT, name, self.writer.buffer(key))
         if quant:
-            weights = self.writer.weights.get_slice(name)
             params = fb.QuantizationParametersT()
-            params.scale = np.concatenate([lookup_scales(weights[i:i+1024].float().numpy())
-                                           for i in range(0, shape[0], 1024)])
+            params.scale = self.writer.row_scales(key)
             params.zeroPoint = np.zeros(shape[0], np.int64)
             self.graph.tensors[x].quantization = params
         return x
 
     def small_weight(self, name):
-        return self.writer.weights.get_tensor("model.language_model." + name).float().numpy()
+        return self.writer.weights.get_tensor(self.prefix + name).float().numpy()
 
     def fc(self, x, name):
         weight = self.weight(name + ".weight")

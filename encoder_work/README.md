@@ -1,5 +1,7 @@
 # Text encoders and sentence selectors
 
+For paired image and text retrieval with Mistral Multimodal Embed 1B, see [the multimodal route](../docs/mmembed.md).
+
 `scripts/convert_encoder.py` converts a Hugging Face text encoder or a LEAN sentence selector to LiteRT files: an fp32 form and, if fp32 passes, an attempted int8 form. A form passes only if it is built and its outputs match the source model's reference implementation on CPU. `verdict.json` records each form's verdict.
 
 Run it from the repository root, in a Python environment with the packages below:

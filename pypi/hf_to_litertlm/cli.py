@@ -109,7 +109,7 @@ def routing_args(argv):
         return None
 
 
-def verifies_segmentation(argv):
+def verification_task(argv):
     # Read the task before letting uv set up the isolated converter environment.
     parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False, exit_on_error=False)
     parser.add_argument("--json")
@@ -118,10 +118,10 @@ def verifies_segmentation(argv):
         args, _ = parser.parse_known_args(argv)
         if args.lock and Path(args.lock).is_file():
             lock = json.loads(Path(args.lock).read_text())
-            return isinstance(lock, dict) and lock.get("task") == "segmentation"
+            return lock.get("task") if isinstance(lock, dict) else None
     except (argparse.ArgumentError, OSError, ValueError):
         pass  # verify_lock.py handles invalid arguments and lock files.
-    return False
+    return None
 
 
 def dry_run_args(argv):
@@ -156,12 +156,16 @@ def main(argv=None):
     script = SUBCOMMANDS[subcommand] if subcommand else "scripts/convert.py"
     dry_run = False
     project = None
-    segmentation = subcommand == "verify" and verifies_segmentation(argv)
+    task = verification_task(argv) if subcommand == "verify" else None
+    segmentation = task == "segmentation"
+    mmembed = task == "multimodal-embed"
     if subcommand is None:
         dry, argv = dry_run_args(argv)
         dry_run = dry.dry_run
     if subcommand is None and not {"--help", "-h"}.intersection(argv):
         args = routing_args(argv)
+        mmembed = args and (args.task == "multimodal-embed" or
+                             (args.task is None and args.model == "mistralai/Mistral-Multimodal-Embed-1B"))
         segmentation = args and (args.task == "segmentation" or
                                  (args.task is None and args.model == "PramaLLC/BEN3"))
         source = Path(args.model).expanduser() if args and args.model else None
@@ -203,6 +207,7 @@ def main(argv=None):
         route = load_payload_script(home().resolve(), "segmentation_route")
         if not dry_run and not route.opencv_available():
             return stop(f"ben3_dependency: {route.EXTRA_DETAIL}", hint=route.EXTRA_HINT)
+    if segmentation or mmembed:  # both reference processors use the pinned OpenCV wheel
         extra = ["--extra", "segmentation"]
     d = home() if dry_run else unpack()
     env = {k: v for k, v in os.environ.items() if k not in DROP_ENV}
