@@ -660,8 +660,12 @@ def wemm_cases(root, spec, texts, raw, phone_skipped):
         scratch = Path(tmp)
         source = scratch / "reviewed_wemm"
         source.mkdir()
-        for name in [*WEMM_FILES, "model.safetensors"]:
-            (source / name).symlink_to(root / name)
+        # Transformers 5.11 looks for relative imports beside the resolved
+        # module, which would be a nameless Hub blob if we staged symlinks.
+        for name in WEMM_FILES:
+            shutil.copyfile(root / name, source / name)
+        verify_wemm(source)
+        (source / "model.safetensors").symlink_to(root / "model.safetensors")
         write_json(scratch / "texts.json", [row[2] for row in todo])
         subprocess.run(["uv", "run", "--frozen", "--with", "sentence-transformers==6.3.0",
                         "--with", "transformers==5.11.0", "--with", "qwen-vl-utils==0.0.14",

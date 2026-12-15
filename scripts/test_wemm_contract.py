@@ -63,6 +63,42 @@ class WeMMContractTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "expected a single WeMM user turn"):
                 converter.wemm_input("hello", tokenizer, preformatted=True)
 
+    def test_reference_resolves_relative_imports_inside_reviewed_files(self):
+        tokenizer = CharacterTokenizer()
+        _, ids, _ = converter.wemm_input("hello", tokenizer)
+        rows = [("document", "hello", "hello", "")]
+        spec = dict(lengths=[64], dimension=2)
+
+        def run_reference(cmd, **kwargs):
+            source, scratch = map(Path, cmd[-2:])
+            # Transformers 5.11 resolves the module before looking for its imports.
+            module = (source / "modeling_wemm_embedding.py").resolve()
+            self.assertEqual(module.with_name("h5_modeling_bert.py").read_bytes(), b"h5_modeling_bert.py")
+            self.assertEqual(module.parent, source.resolve())
+            self.assertEqual({p.name for p in source.iterdir()}, {*reviewed, "model.safetensors"})
+            converter.verify_wemm(source)
+            converter.write_json(scratch / "ids.json", [ids])
+            np.save(scratch / "vectors.npy", np.array([[1, 0]], dtype=np.float32))
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "snapshot"
+            blobs = Path(directory) / "blobs"
+            root.mkdir()
+            blobs.mkdir()
+            reviewed = {name: hashlib.sha256(name.encode()).hexdigest() for name in converter.WEMM_FILES}
+            for name, digest in reviewed.items():
+                (blobs / digest).write_bytes(name.encode())
+                (root / name).symlink_to(blobs / digest)
+            (root / "model.safetensors").touch()
+            (root / "unreviewed.py").touch()
+            with patch.object(converter, "WEMM_FILES", reviewed), \
+                    patch.object(converter.subprocess, "run", side_effect=run_reference) as run:
+                converter.wemm_cases(root, spec, rows, tokenizer, None)
+                (root / "modeling_wemm_embedding.py").write_bytes(b"changed")
+                with self.assertRaisesRegex(ValueError, "unreviewed WeMM file"):
+                    converter.wemm_cases(root, spec, rows, tokenizer, None)
+                run.assert_called_once()
+
     def test_phone_refs_skip_multiline_text_after_host_check(self):
         tokenizer = CharacterTokenizer()
         prefix, suffix = "<|im_start|>user\n", "<|im_end|>\n<embedding>"
@@ -81,7 +117,8 @@ class WeMMContractTest(unittest.TestCase):
             rows = [("document", text, text, "") for text in texts]
             spec = dict(lengths=[64], dimension=2)
             skipped = []
-            with patch.multiple(converter, WEMM_BOS=list(map(ord, prefix)), WEMM_EOS=list(map(ord, suffix))), \
+            with patch.multiple(converter, WEMM_FILES={}, WEMM_BOS=list(map(ord, prefix)),
+                                WEMM_EOS=list(map(ord, suffix))), \
                     patch.object(converter.subprocess, "run", side_effect=run_reference):
                 cases, _ = converter.wemm_cases(root, spec, rows, tokenizer, skipped)
             self.assertEqual([case.text for case in cases], texts)
