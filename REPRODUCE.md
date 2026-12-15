@@ -14,6 +14,18 @@ from `cards/*.md` + conversion reports that are not in this repository (a few en
 best-inference, flagged below). The tables here are the dense/reasoning LLMs; the **Vision-language
 models** section at the bottom covers the VLMs (`scripts/reproduce_vlm.sh`).
 
+## Mirage document OCR
+
+```sh
+uv run --frozen python scripts/convert.py Cactus-Compute/mirage --task document \
+  --revision 3d03cee88c0acbe4e71b94b567ab14e6e55f40c9 --recipe float32 --out out/mirage
+uv run --frozen python out/mirage/run.py out/mirage docling_v2_work/fixtures/list.png
+```
+
+Use `--recipe int8` in a separate output directory for the smaller reader and lookup
+tables. [Mirage reproduction notes](docs/mirage.md) cover the independent reference,
+all eight fixtures, the 512-position decoder, per-page checks and the Android runner.
+
 ## Checking a model with no chat template
 
 ```bash

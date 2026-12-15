@@ -333,6 +333,13 @@ uv run python scripts/convert.py google/magenta-realtime-3 --revision d432ee581d
 
 The generator comparison covers the greedy step (temperature 0, top-k 1) with the measured conditioning, including every step’s logits and a continuation from the returned state. The upstream default sampler (temperature 1.3, top-k 40) samples differently by design. The converted weights carry Google’s attribution and CC BY 4.0 licence notice. [Streaming interface, per-clip results and licences](docs/mrt3.md)
 
+## Mirage document OCR
+
+Run `uv run python scripts/convert.py Cactus-Compute/mirage --task document` for four static LiteRT graphs and a CPU runner.
+Read a page with `uv run python out/mirage/run.py out/mirage page.png --ocr-only`. Omit `--ocr-only` to also generate a scene description.
+Float32 and mixed `--recipe int8` reproduced all 68 OCR strings and boxes on eight pages against an independent PyTorch implementation using the original Mirage weights.
+See [the Mirage route](docs/mirage.md) for the pinned source, CPU measurements, GPU limitations and Android kit.
+
 ## NVIDIA Nemotron Parse 2.0 documents
 
 Run `uv run python scripts/convert.py nvidia/NVIDIA-Nemotron-Parse-2.0 --task document` for a CPU document parser with separate LiteRT vision, cross-attention cache and token graphs. The default float32 route matched the author’s text and line order on all four Docling fixtures. The optional int8 recipe trades some accuracy for a smaller download. See [page inference, memory measurements and Android checks](docs/nemoparse.md).
