@@ -1,3 +1,14 @@
+{%- macro format_content(content) -%}
+    {%- if content is string -%}
+        {{- content -}}
+    {%- elif content is sequence -%}
+        {%- for item in content -%}
+            {%- if item['type'] == 'text' -%}
+                {{- item['text'] -}}
+            {%- endif -%}
+        {%- endfor -%}
+    {%- endif -%}
+{%- endmacro -%}
 {#- Spark-X2.5 (XHToken; model_type spark2_5; THINKING by default) -- the jinja
     the .litertlm bundle carries verbatim (USE_JINJA=1 in spark_work/convert_spark.py).
     Byte-identical to the vendor chat_template.jinja for the plain chat shapes
@@ -20,17 +31,17 @@
         that keep the live stream, the KV cache still holds the full reasoning.
     Stop = <｜end▁of▁sentence｜> (id 1). Tool-call formatting is not carried. -#}
 {{- '<｜start▁of▁sentence｜><|System|>\nyou are a helpful assistant.' -}}
-{%- if messages[0].role == 'system' -%}
-{{- '\n\n' + messages[0].content -}}
+{%- if messages and messages[0].role == 'system' -%}
+{{- '\n\n' + format_content(messages[0].content) -}}
 {%- endif -%}
 {{- '<｜end▁of▁sentence｜>' -}}
 {%- for message in messages -%}
 {%- if message.role == 'user' -%}
-{{- '<｜start▁of▁sentence｜><|User|>' + message.content + '<｜end▁of▁sentence｜>' -}}
+{{- '<｜start▁of▁sentence｜><|User|>' + format_content(message.content) + '<｜end▁of▁sentence｜>' -}}
 {%- elif message.role == 'assistant' -%}
-{{- '<｜start▁of▁sentence｜><|Bot|></think>' + message.content + '<｜end▁of▁sentence｜>' -}}
+{{- '<｜start▁of▁sentence｜><|Bot|></think>' + format_content(message.content) + '<｜end▁of▁sentence｜>' -}}
 {%- elif message.role == 'system' and not loop.first -%}
-{{- '<｜start▁of▁sentence｜><|System|>\n' + message.content + '<｜end▁of▁sentence｜>' -}}
+{{- '<｜start▁of▁sentence｜><|System|>\n' + format_content(message.content) + '<｜end▁of▁sentence｜>' -}}
 {%- endif -%}
 {%- endfor -%}
 {%- if add_generation_prompt -%}

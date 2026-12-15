@@ -2,7 +2,7 @@
 # openbmb/MiniCPM5-2B (dense LlamaForCausalLM, hybrid thinking, 2.5B) -> .litertlm   (2026-09-08)
 #
 # Same packaging as litert-community/MiniCPM5-1B: the LlmMetadata carries the checkpoint's
-# chat_template.jinja VERBATIM (jinja path), a `thought` channel (<think>/</think>) that the
+# chat_template.jinja adapted for content parts, a `thought` channel (<think>/</think>) that the
 # exporter auto-declares because the template contains the literal marker, start_token <s>
 # (the template's own `{{ bos_token }}` renders empty at runtime and the engine prepends the
 # metadata start token instead -> exactly one <s>, as upstream), stops = generation_config eos
@@ -11,7 +11,7 @@
 # unset -> the model thinks by default; true -> '<think>\n' prefill; false -> empty think block.
 #
 # Env: the repo's standard dense env (python >=3.11; litert-torch 0.9.3, ai-edge-quantizer 0.9.0,
-# litert-lm-builder 0.16.1, transformers 5.14.1) - NOT the 0.9.1/5.6.2 env of convert_minicpm.sh.
+# litert-lm-builder 0.16.1, transformers 5.14.1, minijinja 2.14.0) - NOT the 0.9.1/5.6.2 env of convert_minicpm.sh.
 #
 # Recipes: int4 = BOCTAV4 (blockwise-32 int4 OCTAV + int8 embedding) -> needs the zero-scale
 # post-fix (layer-0 MLP has 13 all-zero rows; XNNPACK refuses scale 0, the GPU delegate does not);
@@ -27,11 +27,18 @@ SRC=${SRC:-openbmb/MiniCPM5-2B}
 OUT=${OUT:-out/minicpm5-2b}
 mkdir -p "$OUT"
 
-# The template is taken from the checkpoint itself, so the bundle can never drift from upstream.
+# Keep the checkpoint template intact. LiteRT-LM 0.18 passes lists of text parts,
+# which the vendor's string-only branch would silently replace with empty text.
 TEMPLATE=$OUT/chat_template.jinja
 [ -s "$TEMPLATE" ] || $PY -c "
 from huggingface_hub import hf_hub_download; import shutil
 shutil.copyfile(hf_hub_download('$SRC', 'chat_template.jinja'), '$TEMPLATE')"
+
+# The normalizer writes --out only when a change is needed. Start each run
+# from the source, including when reusing an output directory.
+BUNDLE_TEMPLATE=$OUT/chat_template.bundle.jinja
+cp "$TEMPLATE" "$BUNDLE_TEMPLATE"
+$PY scripts/chat_template_dual.py "$TEMPLATE" --out "$BUNDLE_TEMPLATE" --json "$OUT/template_proof.json"
 
 export CACHE=${CACHE:-4096}
 export PREFILL=${PREFILL:-1024,256,64,16,4,1}   # 6-signature ladder (iPhone engine-init memory)
@@ -47,7 +54,7 @@ for R in $RECIPES; do
     *) echo "unknown recipe $R"; exit 2 ;;
   esac
   echo "=== $R ($Q) ==="
-  $PY scripts/export_simple_template.py "$SRC" "$OUT/raw_$R" "$TEMPLATE" "$Q" 2>&1 | tee "$OUT/export_$R.log"
+  $PY scripts/export_simple_template.py "$SRC" "$OUT/raw_$R" "$BUNDLE_TEMPLATE" "$Q" 2>&1 | tee "$OUT/export_$R.log"
   case "$R" in
     int4|int4b128)
       # blockwise int4: replace the all-zero blocks' scale 0 by an epsilon, in place (dequant unchanged)
