@@ -83,6 +83,20 @@ The files' `odml.short_conv_step` nodes are channels-first, as in the 0.8B file.
 
 Checked on 2026-11-14 on an Apple M4 Max (128 GB, macOS 27.0), from a clean worktree of this repository with the tool and the files it uses as committed, except `tools/externalize/externalize_repo.sh`, which was the version before `2c2de3a` (that commit replaces one of its lines with three; with macOS's own `stat`, the one and the three read a file's size with the same `stat -L -f %z`): the command above exited 0 and printed `SAME` for every section of both files (both: LlmMetadataProto 4,458 B `75ad5a72…`, ExecutorMetadataProto 4,101 B `0346374d…`, HF_Tokenizer_Zlib 3,614,174 B `f7099e03…`; int8: TFLiteModel 147,227,504 B `2d9755ab…`, TFLiteWeights 4,216,586,240 B `6e1ecb45…`; Mixed INT4: TFLiteModel 275,167,136 B `e378c46c…`, TFLiteWeights 2,434,007,040 B `43d59ac9…`). It ran for 60 minutes by its own log, with the work directory on a USB hard disk. Its peak resident size was 52.9 GB; that count includes pages of the checkpoint read from disk, and the memory footprint of the export that made the published files peaked at 24.8 GB. The files it wrote have other sha256s than the published ones, because the packer writes a new uuid and creation timestamp into the header.
 
+## Qwen3.5-2B with GPU composites for LiteRT-LM 0.20 (2026-12-15)
+
+[`Qwen3.5-2B_int8_gpu_composite_v0200.litertlm`](https://huggingface.co/litert-community/Qwen3.5-2B) (2,042,986,496 B, sha256 `3310d2c2…`) is the GPU build for LiteRT-LM 0.20.
+
+Run on Linux x86-64 from the repository root with Bash, Git, uv (with `uvx`), curl, shasum, unzip and GNU time at `/usr/bin/time`. Replace `RUN` with a directory where the script can create a fresh `w` subdirectory.
+
+```sh
+bash qwen35_work/rebuild_qwen35_2b_v0200.sh RUN/w
+```
+
+The script compares the rebuilt file with the published one section by section. The packer writes a fresh UUID and creation timestamp into the header, so the two files' sha256 differ.
+
+Checked on 2026-12-15 (UTC) on an Intel Xeon Platinum 8488C (Linux, x86-64) with Python 3.12.16, from a fresh clone of this repository with this entry's scripts. The command exited 0 in about 40 minutes with a peak resident size of 46.32 GiB, and the work directory held 21.1 GB at the end. The comparison printed `SAME` for all five sections (LlmMetadataProto 746 B `600a70d1…`, ExecutorMetadataProto 3,057 B `6ac6d910…`, HF_Tokenizer_Zlib 3,614,174 B `f7099e03…`, TFLiteModel 158,033,352 B `78534cb2…`, TFLiteWeights 1,881,276,416 B `84982bc5…`). The rebuilt file (sha256 `7ac83da1…`) differed from the published file only in those two header values.
+
 ## Qwen3.5-0.8B with GPU composites (2026-11-05)
 
 `Qwen3.5-0.8B_int8_gpu_composite_v0190.litertlm` on [litert-community/Qwen3.5-0.8B](https://huggingface.co/litert-community/Qwen3.5-0.8B) (888,373,248 B, sha256 `177b57e1…`) is that model's file for the GPU on LiteRT-LM 0.19.0. It is an export of litert-torch's own Qwen3.5 graph with `--apply_gpu_composites=True`, not an output of `qwen35_work/convert_qwen35_hybrid.py`. The command below rebuilds the file as it was uploaded on 2026-11-05 (888,273,664 B, sha256 `ebddb6d5…`, its weights inside the TFLiteModel section); on 2026-11-09 its integer weights moved into a TFLiteWeights section (see the 2026-11-09 external weights entry below; this file's row is in `tools/externalize/moves/2026-11-09.tsv`).
