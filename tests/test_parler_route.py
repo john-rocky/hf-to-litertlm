@@ -111,6 +111,67 @@ def test_build_only_lock(tmp_path):
                                                             "--task", "parler-tts", "--recipe", "float32"]
 
 
+def test_local_indic_lock(tmp_path, monkeypatch):
+    folder = tmp_path / "local checkpoint"
+    desc = tmp_path / "desc"
+    out = tmp_path / "out"
+    for root, pins, names in ((folder, parler_route.INDIC_SHA256, parler_route.MODEL_FILES),
+                              (desc, parler_route.DESCRIPTION_SHA256, parler_route.DESCRIPTION_FILES)):
+        assert set(pins) == set(names)
+        root.mkdir()
+        for name in names:
+            data = json.dumps(CONFIG).encode() if name == "config.json" else name.encode()
+            (root / name).write_bytes(data)
+            monkeypatch.setitem(pins, name, hashlib.sha256(data).hexdigest())
+    (folder / "adapter_config.json").touch()
+    revision = PINS[parler_route.INDIC]
+    argv = ["convert.py", str(folder), "--revision", revision, "--task", "parler-tts"]
+    monkeypatch.setattr(sys, "argv", argv + ["--out", str(out), "--no-gate"])
+    monkeypatch.setattr(convert, "_REPORT", None)
+
+    def download(repo, name, **kwargs):
+        assert repo == parler_route.DESCRIPTION_MODEL
+        assert kwargs == dict(revision=parler_route.DESCRIPTION_REV, token=False)
+        return str(desc / name)
+
+    def export(command, **kwargs):
+        assert kwargs["env"]["HF_HUB_OFFLINE"] == "1"
+        assert {p.name for p in Path(command[-2]).iterdir()} == set(parler_route.MODEL_FILES)
+        (Path(command[-1]) / "dac.tflite").write_bytes(b"dac")
+
+    with (patch("huggingface_hub.HfApi.model_info", side_effect=AssertionError),
+          patch("huggingface_hub.hf_hub_download", side_effect=download),
+          patch.object(convert, "download_source", side_effect=AssertionError),
+          patch.object(convert, "converter_info", return_value={}),
+          patch.object(convert, "toolchain_info", return_value={}),
+          patch.object(parler_route.subprocess, "run", side_effect=export),
+          pytest.raises(SystemExit) as stop):
+        convert.main()
+    assert stop.value.code == 0
+    lock = json.loads((out / "indic-parler-tts.lock.json").read_text())
+    assert verify_lock.conversion_args(lock["command"]) == argv[1:] + ["--recipe", "float32"]
+    src = lock["source"]
+    assert (src["repo"], src["revision"]) == (parler_route.INDIC, revision)
+    for part, pins in ((src, parler_route.INDIC_SHA256),
+                       (src["description_tokenizer"], parler_route.DESCRIPTION_SHA256)):
+        assert {row["path"]: row["sha256"] for row in part["files"]} == pins
+
+
+@pytest.mark.parametrize("revision", [None, "main", PINS[MINI], PINS[parler_route.INDIC]])
+def test_local_indic_refuses_wrong_pin_or_changed_bytes(tmp_path, monkeypatch, revision):
+    (tmp_path / "config.json").write_text(json.dumps(CONFIG))
+    argv = ["convert.py", str(tmp_path), "--task", "parler-tts", "--check", "--out", str(tmp_path / "out")]
+    monkeypatch.setattr(sys, "argv", argv + (["--revision", revision] if revision else []))
+    monkeypatch.setattr(convert, "_REPORT", None)
+    with (patch("huggingface_hub.HfApi.model_info", side_effect=AssertionError),
+          patch("huggingface_hub.hf_hub_download", side_effect=AssertionError),
+          pytest.raises(SystemExit) as stop):
+        convert.main()
+    assert stop.value.code == 2
+    detail = json.loads((tmp_path / "out/convert_report.json").read_text())["refusal"]["detail"]
+    assert ("config.json" if revision == PINS[parler_route.INDIC] else "revision") in detail
+
+
 def reference(frames=20):
     return {"codes": np.zeros((9, frames), np.int32), "frame_indices": np.arange(frames),
             "margins": np.ones((frames+8, 9)), "winners": np.zeros((frames+8, 9), np.int32),

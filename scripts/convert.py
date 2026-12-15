@@ -2440,7 +2440,7 @@ def convert_model(sources):
     global _REPORT
     sys.stdout.reconfigure(line_buffering=True)  # keep stdout in step with the exporter's stderr in a log
     ap = argparse.ArgumentParser()
-    ap.add_argument("model", help="HF model id (org/name), or a local Gemma 4 E2B or pinned PixAI folder")
+    ap.add_argument("model", help="HF model id (org/name), or a local Gemma 4 E2B, pinned PixAI or Indic Parler-TTS folder")
     ap.add_argument("--revision",
                     help="commit sha, branch or tag to convert (default: main, resolved "
                          "to its commit sha; the lock records the sha)")
@@ -2591,8 +2591,13 @@ def convert_model(sources):
     args.int4 = args.recipe == "int4"
 
     folder = Path(args.model)
-    local_folder = folder.is_dir() and (gemma4 or pixai_route.pinned_local_source(folder))
-    name = folder.resolve().name if local_folder else args.model.split("/")[-1]
+    local_parler = args.task == "parler-tts" and (
+        folder.is_dir() or folder.is_absolute() or args.model.startswith(("./", "../")))
+    if local_parler:
+        name = parler_route.INDIC.split("/")[-1]
+    else:
+        local_folder = folder.is_dir() and (gemma4 or pixai_route.pinned_local_source(folder))
+        name = folder.resolve().name if local_folder else args.model.split("/")[-1]
     if magenta and args.model == mrt3_route.MRT2.model:
         name += "-" + (args.size or "small")
     out_dir = Path(args.out) if args.out else OUT_ROOT / name
@@ -2639,6 +2644,8 @@ def convert_model(sources):
         sys.exit(sam3_route.run(sys.modules[__name__], args, report, out_dir))
     if parler and args.recipe != "float32":
         parler_route.check_precision(sys.modules[__name__], report, args.recipe)
+    if local_parler:
+        sys.exit(parler_route.run_local(sys.modules[__name__], args, report, out_dir))
     gpu = args.recipe == "gpu"
     if gpu and (gemma4 or args.curated):
         refuse(report, "gpu_composites_unsupported",

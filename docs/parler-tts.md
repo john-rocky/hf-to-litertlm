@@ -2,6 +2,30 @@
 
 Parler-TTS Mini v1.1 takes the words to speak and a separate voice description. The checked conversion builds five fixed-shape float32 LiteRT graphs and two tokenizers. Its 96-position decoder produces up to 87 audio frames, about one second of speech. Longer utterances can end mid-word. [Checked command and CPU measurements](../README.md#parler-tts-mini)
 
+## Use a local Indic Parler-TTS checkpoint
+
+For an existing local copy of `ai4bharat/indic-parler-tts`, pass the directory with `--task parler-tts` and the full revision. The converter checks the SHA-256 of each of the seven inputs against the pinned release before loading the model. These are `config.json`, `generation_config.json`, `model.safetensors`, `tokenizer.json`, `tokenizer.model`, `tokenizer_config.json` and `special_tokens_map.json`. Extra files in the directory are ignored.
+
+The checkpoint includes the encoder and audio codec. Only the public Flan-T5 tokenizer needs a separate download. To prepare both environments and cache its four files ahead of an offline run, use the following commands from the repository root.
+
+```sh
+uv sync --frozen
+uv sync --frozen --project parler_work/source
+uv run --frozen python -c 'from huggingface_hub import hf_hub_download
+from scripts.parler_route import DESCRIPTION_FILES, DESCRIPTION_MODEL, DESCRIPTION_REV
+for name in DESCRIPTION_FILES:
+    hf_hub_download(DESCRIPTION_MODEL, name, revision=DESCRIPTION_REV, token=False)'
+```
+
+```sh
+export HF_HUB_OFFLINE=1 UV_OFFLINE=1
+uv run --frozen python scripts/convert.py /path/to/ckpt --task parler-tts \
+  --revision 660bc53c64ae83150613264111708a0465211237
+uv run --frozen python scripts/verify_lock.py out/indic-parler-tts/indic-parler-tts.lock.json
+```
+
+The lock records the upstream ID, revision and input hashes. Replay uses the original absolute directory. The five Indic checks cover English, Hindi and Tamil under the same 87-frame limit. Greedy decoding can produce quiet or truncated audio even when every token matches. Check intelligibility separately before using the graphs for speech.
+
 ## Speak with the graphs
 
 ```sh

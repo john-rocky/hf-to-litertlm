@@ -16,6 +16,23 @@ MODEL_FILES = ("config.json", "generation_config.json", "model.safetensors", "to
                "tokenizer.model", "tokenizer_config.json", "special_tokens_map.json")
 DESCRIPTION_FILES = ("tokenizer.json", "tokenizer_config.json", "special_tokens_map.json", "spiece.model")
 
+INDIC = "ai4bharat/indic-parler-tts"
+INDIC_SHA256 = {
+    "config.json": "14b8b2352e854758fc2c6ad8bf72fb8330a8361cdcf79d7eb52a3f665e904cd2",
+    "generation_config.json": "86d035c0fd9589d60fb763aad1feafeee2040fb9cf51515a0144816cec4d029d",
+    "model.safetensors": "c68daecb60f80c8f1faf0a6d2e6ddd6de8e224fb19750f3e9a33bca43c552c90",
+    "special_tokens_map.json": "4859e5dbde90e059988a0a2136d8df3f2773d4d2fc4c4543690028f0b2166e7f",
+    "tokenizer.json": "8b5f3a5080f95e5333930b57181cd2a9bf387632bd7b277af5d4fea59acb58de",
+    "tokenizer.model": "bc8fa773221597d09cfadb23a2b1bd717488a0481505469ea56d42cb044de9b5",
+    "tokenizer_config.json": "47baa70cba964a32daa581a4af50b4f2c77edaa18bec2257660133ab204ca36f",
+}
+DESCRIPTION_SHA256 = {
+    "special_tokens_map.json": "5c87151ef0f72a99d1f766a4c418bd2a1f90aaa30a8e22fe5eca9641daebb64f",
+    "spiece.model": "d60acb128cf7b7f2536e8f38a5b18a05535c9e14c7a355904270e15b0945ea86",
+    "tokenizer.json": "fe2ebbbbde2985be723e0ce18217853e4020c5e9d35bd07be2c27ab9d3ead57a",
+    "tokenizer_config.json": "5d19985330a9123285cc583fc60616d083aa9df7435812b5d8bb3e749f435d56",
+}
+
 
 def supports(config):
     return (isinstance(config, dict) and config.get("model_type") == "parler_tts"
@@ -31,8 +48,47 @@ def check_precision(cv, report, recipe):
               print_details=False)
 
 
-def run(cv, args, report, api, out, cfg):
-    repo, revision = args.model, report["revision"]
+def verified_local_files(cv, report, folder, names, hashes):
+    rows = []
+    for name in names:
+        path = folder / name
+        if not path.is_file() or cv.sha256_file(path) != hashes[name]:
+            cv.refuse(report, "parler_access", f"{name} missing or differs from the pinned source in {folder}",
+                      "restore the pinned files listed in docs/parler-tts.md")
+        rows.append(dict(path=name, size=path.stat().st_size, sha256=hashes[name],
+                         lfs=name.endswith((".safetensors", ".model"))))
+    return rows
+
+
+def description_tokenizer(cv, report, work):
+    # Pinned individual downloads also work with an offline cache, without a Hub tree lookup.
+    from huggingface_hub import hf_hub_download
+
+    folder = work / "description"
+    folder.mkdir()
+    for name in DESCRIPTION_FILES:
+        path = hf_hub_download(DESCRIPTION_MODEL, name, revision=DESCRIPTION_REV, token=False)
+        (folder / name).symlink_to(Path(path).resolve())
+    rows = verified_local_files(cv, report, folder, DESCRIPTION_FILES, DESCRIPTION_SHA256)
+    report["download"] = dict(verified=len(rows))
+    return folder, dict(repo=DESCRIPTION_MODEL, revision=DESCRIPTION_REV, files=rows)
+
+
+def run_local(cv, args, report, out):
+    report["revision"] = args.revision
+    if args.revision != PINS[INDIC]:
+        cv.refuse(report, "parler_access", "local Parler input requires the pinned Indic revision",
+                  f"use --revision {PINS[INDIC]}")
+    folder = Path(args.model).resolve()
+    rows = verified_local_files(cv, report, folder, MODEL_FILES, INDIC_SHA256)
+    report["download"] = dict(local=True, bytes_fetched=0, verified=len(rows))
+    cfg = json.loads((folder / "config.json").read_text())
+    return run(cv, args, report, None, out, cfg, local_source=(folder, rows))
+
+
+def run(cv, args, report, api, out, cfg, *, local_source=None):
+    repo = INDIC if local_source else args.model
+    revision = report["revision"]
     report["decisions"].update(task="parler-tts", route="parler_tts", check_backend="cpu", precision="float32")
     if args.recipe_given:
         check_precision(cv, report, args.recipe)
@@ -66,12 +122,24 @@ def run(cv, args, report, api, out, cfg):
         return folder, {"repo": model, "revision": sha, "files": rows}
 
     stage("fetch")
-    snapshot, source = fetch(repo, revision, MODEL_FILES)
-    model_download = report.get("download", {})
-    desc, desc_source = fetch(DESCRIPTION_MODEL, DESCRIPTION_REV, DESCRIPTION_FILES)
-    report["download"] = {repo: model_download, DESCRIPTION_MODEL: report.get("download", {})}
     with TemporaryDirectory(dir=out) as temp:
         work = Path(temp)
+        if local_source:
+            folder, rows = local_source
+            source = dict(repo=repo, revision=revision, files=rows)
+            model_download = report["download"]
+            # Only expose verified files to from_pretrained, even with extra files in the directory.
+            snapshot = work / "source"
+            snapshot.mkdir()
+            for filename in MODEL_FILES:
+                (snapshot / filename).symlink_to(folder / filename)
+            desc, desc_source = description_tokenizer(cv, report, work)
+            env.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1")
+        else:
+            snapshot, source = fetch(repo, revision, MODEL_FILES)
+            model_download = report.get("download", {})
+            desc, desc_source = fetch(DESCRIPTION_MODEL, DESCRIPTION_REV, DESCRIPTION_FILES)
+        report["download"] = {repo: model_download, DESCRIPTION_MODEL: report.get("download", {})}
         check = work / "check"
         if not args.build_only:
             stage("reference")
@@ -80,8 +148,8 @@ def run(cv, args, report, api, out, cfg):
                            check=True, env=env)
         stage("export")
         subprocess.run([sys.executable, str(WORK / "export.py"), str(snapshot), str(work)], check=True, env=env)
-        for folder, label in ((desc, "description"), (snapshot, "prompt")):
-            shutil.copyfile(folder / "tokenizer.json", work / (label + "-tokenizer.json"))
+        for tokenizer, label in ((desc, "description"), (snapshot, "prompt")):
+            shutil.copyfile(tokenizer / "tokenizer.json", work / (label + "-tokenizer.json"))
         artifacts = {p.name: {"size": p.stat().st_size, "sha256": cv.sha256_file(p)}
                      for p in sorted(work.iterdir()) if p.is_file()}
         lock = work / (name + ".lock.json")
@@ -90,7 +158,8 @@ def run(cv, args, report, api, out, cfg):
                    *("parler_work/" + f for f in ("export.py", "contract.py", "reference.py", "speak.py",
                                                   "check.py", "source/pyproject.toml", "source/uv.lock"))]
         cv.write_lock(lock, {"lock_version": cv.LOCK_VERSION, "task": "parler-tts",
-                             "command": cv.lock_command(repo, revision, "parler-tts", args.recipe),
+                             "command": cv.lock_command(str(folder) if local_source else repo, revision,
+                                                        "parler-tts", args.recipe),
                              "source": dict(source, description_tokenizer=desc_source),
                              "recipe": {"id": args.recipe, "quantization": "none",
                                         "parler_commit": SOURCE_COMMIT, "transformers": "4.46.1",
