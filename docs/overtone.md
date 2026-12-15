@@ -65,3 +65,16 @@ overtone_work/phone_check.sh SERIAL out/overtone cpu f32
 Set `OVERTONE_RUNNER` to an Android build of the [one-shot LiteRT runner](../mrt3_work/phone/once.cc) and `OVERTONE_RUNNER_LIBS` to the directory containing its `libLiteRt.so`. The checked build saves the inputs and predictions for the small graph's two steps on the first Dreams chunk in `check/fixtures/step0` and `step1`. Each directory holds three little-endian float32 tensors in signature order and one Linux LiteRT prediction.
 
 The script pushes the small graph and the three fixed inputs per step. It compares each returned tensor independently with its Linux prediction. Both must have the expected size, finite values and maximum absolute error ≤ 0.001. This covers two forwards only. The script writes `check/phone_f32_cpu.json` and prints a JSON line with `passed`, `step0` and `step1`. Exit codes are 0 for a pass, 1 for a failed run or comparison and 2 for usage or missing files. The phone check has not been run.
+
+## Pixel 8a results
+
+On 2026-12-16 a separate test build ran both float32 graphs on a Pixel 8a with LiteRT 2.4.1 CompiledModel, eight forwards each, compared with the Linux LiteRT outputs.
+
+| Graph | Accelerator | Max error | Min cosine | Median ms per forward |
+|---|---|---:|---:|---:|
+| small | CPU, 4 threads | 4.95e-05 | 0.99999999997 | 4,272 |
+| base | CPU, 4 threads | 9.67e-05 | 0.99999999986 | 13,622 |
+| small | GPU | 3.29 | 0.570 | wrong output |
+| base | GPU | 3.24 | 0.662 | wrong output |
+
+The CPU results match Linux. Each 2.03 s chunk takes two forwards, so the CPU needs about 4.2 s (small) and 13.4 s (base) per second of audio. The GPU accelerator placed 268 of 1,502 nodes (small) and 326 of 2,010 nodes (base) on the GPU and returned wrong values on every forward. Use the CPU.
