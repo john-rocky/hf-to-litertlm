@@ -3,7 +3,7 @@
 
     uv sync
     uv run python scripts/convert.py <hf_model_id> [--revision SHA] [--recipe int8|int4]
-                                     [--out DIR] [--min-correct N] [--smoke] [--check] [--task text|asr|vlm|tts|image-tagger|forecast|parler-tts]
+                                     [--out DIR] [--min-correct N] [--smoke] [--check] [--task text|asr|vlm|tts|image-tagger|forecast|parler-tts|document]
 
 -> out/<name>/<name>_<recipe>.litertlm, <name>.lock.json, convert_report.json.
 
@@ -133,6 +133,7 @@ import parler_route  # noqa: E402
 import phonon_tts_route  # noqa: E402
 import mrt3_route  # noqa: E402
 import sam3_route  # noqa: E402
+import nemoparse_route  # noqa: E402
 import segmentation_route  # noqa: E402
 import pixai_route  # noqa: E402
 import vlm_route  # noqa: E402
@@ -1069,7 +1070,8 @@ def failure_fields():
 
 
 # Refusals that happen before any file is read are the fetch stage; the rest are the gate.
-REFUSAL_STAGE = {"ben3_source": "fetch", "ben3_config": "fetch", "ben3_digest": "fetch",
+REFUSAL_STAGE = {"nemoparse_source": "fetch", "nemoparse_digest": "fetch", "nemoparse_check": "check",
+                 "nemoparse_precision": "fetch", "ben3_source": "fetch", "ben3_config": "fetch", "ben3_digest": "fetch",
                  "ben3_precision": "fetch", "ben3_check": "check", "ben3_dependency": "route",
                  "mrt2_source": "fetch", "mrt2_precision": "fetch", "mrt2_check": "check",
                  "mrt3_source": "fetch", "mrt3_precision": "fetch", "mrt3_check": "check",
@@ -2503,8 +2505,9 @@ def convert_model(sources):
     ap.add_argument("--upsample", choices=("transpose", "subpixel"),
                     help="BEN3 upsamplers (default: transpose). Subpixel uses CONV_2D and DEPTH_TO_SPACE in float32.")
     ap.add_argument("--size", choices=("small", "base"), help="Magenta RealTime 2 checkpoint size (default small)")
-    ap.add_argument("--task", choices=("text", "asr", "vlm", "tts", "image-tagger", "forecast", "parler-tts", "kokoro-tts", "kokoro-enroll", "image-segmentation", "mrt3-codec", "mrt2-codec", "segmentation"),
+    ap.add_argument("--task", choices=("text", "asr", "vlm", "tts", "image-tagger", "forecast", "parler-tts", "kokoro-tts", "kokoro-enroll", "image-segmentation", "mrt3-codec", "mrt2-codec", "segmentation", "document"),
                     help="kokoro-enroll = INNO speaker enrollment; kokoro-tts = pinned Kokoro generator and preset voice; "
+                         "document = pinned Nemotron Parse 2.0 CPU graphs with cached mBART decoding; "
                          "segmentation = pinned BEN3 foreground masks and ranking logits; "
                          "mrt2-codec = pinned RealTime 2 MIDI generator, codec and style graphs; "
                          "mrt3-codec = pinned SpectroStream codec, MusicCoCa style graphs and Depthformer generator (stage 2); "
@@ -2565,6 +2568,7 @@ def convert_model(sources):
     phonon = phonon_tts_route.selected(args.model, args.task)
     kokoro = kokoro_route.selected(args.model, args.task)
     parler = args.task == "parler-tts" or (args.task is None and args.model in parler_route.PINS)
+    document = args.task == nemoparse_route.TASK or (args.task is None and args.model == nemoparse_route.MODEL)
     ben3 = args.task == segmentation_route.TASK or (args.task is None and args.model == segmentation_route.MODEL)
     sam3 = sam3_route.selected(args.model, args.task)
     magenta = mrt3_route.selected(args.model, args.task)
@@ -2578,9 +2582,9 @@ def convert_model(sources):
         ap.exit(2, f"{ap.prog}: error: --recipe float16 is available for Magenta RealTime 3\n")
     if args.recipe == "fp16" and not (kokoro or (ben3 and args.model == segmentation_route.MODEL)):
         ap.exit(2, f"{ap.prog}: error: --recipe fp16 is available for BEN3 and Kokoro\n")
-    if args.recipe == "float32" and not (phonon or parler or sam3 or magenta or ben3 or kokoro):
-        ap.error("--recipe float32 is available for Phonon TTS, Kokoro, Parler-TTS, SAM 3, BEN3 and Magenta RealTime 3")
-    if phonon or parler or sam3 or magenta or ben3 or kokoro:
+    if args.recipe == "float32" and not (phonon or parler or sam3 or magenta or ben3 or kokoro or document):
+        ap.error("--recipe float32 is available for Phonon TTS, Kokoro, Parler-TTS, SAM 3, BEN3, Nemotron Parse and Magenta RealTime 3")
+    if phonon or parler or sam3 or magenta or ben3 or kokoro or document:
         args.recipe = args.recipe or "float32"
     else:
         args.recipe = args.recipe or ("int4" if gemma4 else "int8")
@@ -2625,6 +2629,8 @@ def convert_model(sources):
         sys.exit(phonon_tts_route.run(sys.modules[__name__], args, report, out_dir))
     if kokoro:
         sys.exit(kokoro_route.run(sys.modules[__name__], args, report, out_dir))
+    if document:
+        sys.exit(nemoparse_route.run(sys.modules[__name__], args, report, out_dir))
     if ben3:
         sys.exit(segmentation_route.run(sys.modules[__name__], args, report, out_dir))
     if magenta:

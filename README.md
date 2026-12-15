@@ -331,6 +331,10 @@ uv run python scripts/convert.py google/magenta-realtime-3 --revision d432ee581d
 
 The generator comparison covers the greedy step (temperature 0, top-k 1) with the measured conditioning, including every step’s logits and a continuation from the returned state. The upstream default sampler (temperature 1.3, top-k 40) samples differently by design. The converted weights carry Google’s attribution and CC BY 4.0 licence notice. [Streaming interface, per-clip results and licences](docs/mrt3.md)
 
+## NVIDIA Nemotron Parse 2.0 documents
+
+Run `uv run python scripts/convert.py nvidia/NVIDIA-Nemotron-Parse-2.0 --task document` for a CPU document parser with separate LiteRT vision, cross-attention cache and token graphs. The default float32 route matched the author’s text and line order on all four Docling fixtures. The optional int8 recipe trades some accuracy for a smaller download. See [page inference, memory measurements and Android checks](docs/nemoparse.md).
+
 ## BEN3 background removal
 
 With the `segmentation` extra installed (`uv sync --extra segmentation`), `--task segmentation` converts the pinned `PramaLLC/BEN3` generator to one 1024 × 1024 LiteRT graph with three foreground masks and their ranking logits. Use `--upsample subpixel` with float32 to replace all three transposed convolutions. FP32 passed all eight CPU comparisons. FP16 retained the selected mask on 8/8 photos at 208.51 MiB. [Build command and per-photo results](docs/segmentation-route.md)

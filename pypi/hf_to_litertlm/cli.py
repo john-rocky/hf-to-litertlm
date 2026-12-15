@@ -5,6 +5,7 @@
     hf-to-litertlm check out/<model>/<model>_int8.litertlm   load it on litert-lm (CPU), an echo prompt
 
 For hexgrad/Kokoro-82M, --task kokoro-tts writes the preset generator. --voice chooses a voice pack.
+For nvidia/NVIDIA-Nemotron-Parse-2.0, --task document writes separate vision, cross-cache and decoder graphs.
 For PramaLLC/BEN3, --task segmentation writes one foreground-mask .tflite graph and its CPU comparison.
 For the pinned SAM 3 image detector (facebook/sam3), the first form writes .tflite graphs, a pair comparison
 against Transformers, sam3.lock.json and convert_report.json. For text models it writes
