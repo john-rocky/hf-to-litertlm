@@ -1,0 +1,14 @@
+# Python 3.12; the litert-lm CLI build.sh's step 8 ran with (pip freeze, pip check clean): LITERT_LM=<this env>/bin/litert-lm
+absl-py==2.5.1
+click==8.5.1
+flatbuffers==25.12.19
+litert-lm-api-nightly==0.21.0.dev20261203
+litert-lm-builder-nightly==0.21.0.dev20261203
+litert-lm-nightly==0.21.0.dev20261203
+numpy==2.5.5
+prompt_toolkit==3.0.53
+protobuf==7.36.2
+questionary==2.1.1
+tomli==2.5.0
+typing_extensions==4.16.0
+wcwidth==0.9.6

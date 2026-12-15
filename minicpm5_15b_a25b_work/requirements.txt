@@ -1,0 +1,25 @@
+# Python 3.12; the environment REPRODUCE.md's MiniCPM5-15B-A2.5B entry ran build.sh in (pip freeze, pip check clean)
+absl-py==2.5.1
+ai-edge-litert==2.2.0
+anyio==4.16.0
+backports.strenum==1.2.8
+click==8.5.1
+filelock==4.3.3
+flatbuffers==25.12.19
+fsspec==2026.9.0
+h11==0.16.0
+hf-xet==1.8.2
+httpcore2==2.18.1
+httpx2==2.18.1
+huggingface_hub==2.6.0
+idna==3.21
+litert-lm-builder==0.18.0
+ml_dtypes==0.7.0
+numpy==2.5.4
+packaging==26.4
+protobuf==7.36.2
+PyYAML==6.0.4
+tomli==2.5.0
+tqdm==4.70.1
+truststore==0.10.5
+typing_extensions==4.16.0

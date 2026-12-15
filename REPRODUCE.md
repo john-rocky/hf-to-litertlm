@@ -6742,3 +6742,24 @@ The command exited 0 with `converted_pass`. The bundle declares the author's ana
 ## Kokoro-82M preset TTS and INNO enrollment
 
 Run `uv run python scripts/convert.py hexgrad/Kokoro-82M --voice af_heart --out out/kokoro`. The eight English prompts had exact token durations, 32.62–39.67 dB float32 waveform SNR and zero Whisper word edits for upstream and LiteRT. The optional Remsky route produced full enrollment packs within 3.28e-7 of upstream on two LibriTTS-R clips. [Pinned inputs, quantization, gate commands and Android runner](docs/kokoro.md)
+
+## MiniCPM5-15B-A2.5B, a GPU file made from OpenBMB's LiteRT-LM file (2026-12-08 UTC)
+
+The steps are in [`minicpm5_15b_a25b_work/`](minicpm5_15b_a25b_work/) (its README). They turn `sparse_mixed/minicpm5-sparse_mixed.litertlm` of [openbmb/MiniCPM5-15B-A2.5B-LiteRT](https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B-LiteRT) at revision `45c328c9` (8,281,677,744 B, sha256 `8f460a00…`) into `MiniCPM5-15B-A2.5B_gpu.litertlm` of [mlboydaisuke/MiniCPM5-15B-A2.5B-GPU-LiteRT](https://huggingface.co/mlboydaisuke/MiniCPM5-15B-A2.5B-GPU-LiteRT) without exporting the model again: every weight, the tokenizer and the embedder keep their bytes; the prefill / decode graph and the LlmMetadata field `max_num_tokens` change, and the container header is written anew.
+
+On Linux, from the repository root:
+
+```bash
+python3.12 -m venv venv && venv/bin/pip install -r minicpm5_15b_a25b_work/requirements.txt
+python3.12 -m venv venv-cli && venv-cli/bin/pip install -r minicpm5_15b_a25b_work/requirements-cli.txt
+PY=$PWD/venv/bin/python LITERT_LM=$PWD/venv-cli/bin/litert-lm \
+  bash minicpm5_15b_a25b_work/build.sh WORK MiniCPM5-15B-A2.5B_gpu.litertlm
+```
+
+Step 8's pack writes a random uuid and the current time into the header, so compare a build of this block with the published file by their sections: from the repository root, run `venv/bin/python scripts/section_identity.py PUBLISHED REBUILT` and check that it prints `SAME` for all four sections, since its exit status is 0 also when only LlmMetadataProto differs.
+
+The block above was run on 2026-12-09 (UTC) on a Linux x86_64 machine, in a new clone of this repository at `bd9062e` with the scripts and requirements files of `minicpm5_15b_a25b_work/` copied in. Each copied file has the same sha256 as the file of the same name committed in that folder. It made new venvs, downloaded OpenBMB's file, checked its sha256, and in step 8 `header_hashes.py` printed `HEADER_HASHES_OK`. The file it wrote had another whole-file sha256 than the published file, and each of its four sections (LlmMetadataProto, HF_Tokenizer_Zlib and both TFLiteModel sections) had the same sha256 as the published file's.
+
+The published file was built on 2026-12-08 (UTC) on a Linux x86_64 machine, with venvs made from `requirements.txt` (`PY`) and `requirements-cli.txt` (`LITERT_LM`, litert-lm-nightly 0.21.0.dev20261203), this repository at `c523ff4` with an earlier version of `minicpm5_15b_a25b_work/` copied in, and OpenBMB's file from an earlier download, which `build.sh` checked by sha256. `build.sh` without a third argument wrote it: 8,288,837,552 B, sha256 `41086ab5395b9e59e859f8a3ce38764b510e1a779fd601cca5dfd5ae17348c9d`. In step 8 it printed the metadata's diff (`< max_num_tokens: 4096`, `> max_num_tokens: 2048`), `scripts/section_identity.py` printed `DIFF` for LlmMetadataProto and `SAME` for the other three sections between step 7's file and the output, and `header_hashes.py` found the header's sha256 entry of each of the four sections equal to the section's bytes (`HEADER_HASHES_OK`).
+
+An earlier build without the metadata step, given the opening bytes of the model card's checked build (the build the model card's checks ran on: apart from its container header, the published file before `max_num_tokens` 2048 was written into its metadata) for its uuid and creation time, rebuilt that build whole, byte for byte (sha256 `d9bd244ff7dfd868b0dc9b0d445a094d8a2e141431730334addadac8288e54c9`). Against it, `scripts/section_identity.py` printed `SAME` for the published file's HF_Tokenizer_Zlib and both TFLiteModel sections (prefill / decode and embedder) and `DIFF` for its LlmMetadataProto; parsed, the published file's LlmMetadata differs from OpenBMB's only in `max_num_tokens` (4096 → 2048).
