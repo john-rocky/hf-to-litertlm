@@ -10,7 +10,7 @@
 Qwen3.5 with vision_config and vision tensors builds a fast_vlm image bundle and runs CPU text and image checks.
 --task vlm requires that route. --task text selects the decoder alone for Qwen3.5.
 --task asr (or a standalone speech recognition model_type in config.json) takes scripts/asr_route.py
-instead: a transformers ParakeetForTDT checkpoint -> one .litertlm with Speech2TextMetadata, the form of
+instead: a Parakeet, Cohere Transcribe or Whisper checkpoint -> one .litertlm with Speech2TextMetadata, the form of
 litert-torch PR #1426, gated through MediaPipe's AudioTranscriber (docs/asr-route.md).
 The pinned Granite Speech NAR route writes LiteRT graphs and a host (docs/granite-nar.md).
 
@@ -2453,7 +2453,7 @@ def convert_model(sources):
                          "to its commit sha; the lock records the sha)")
     ap.add_argument("--recipe", choices=sorted([*RECIPES, "float32", "float16", "fp16"]),
                     help="Granite Speech NAR supports float32, int8 (default) and mixed int4. "
-                         "Needle 3 text supports float32, int8 (default) and int4. "
+                         "Whisper and Needle 3 text support float32, int8 (default) and int4. "
                          "Magenta RealTime 3 float16 stores half-precision generator weights with float32 compute. "
                          "RealTime 2 uses the same storage and compute types for its checked float16 sizes. "
                          "BEN3 fp16 stores half-precision weights. "
@@ -2604,8 +2604,12 @@ def convert_model(sources):
         ap.exit(2, f"{ap.prog}: error: --recipe float16 is available for Magenta RealTime 3\n")
     if args.recipe == "fp16" and not (kokoro or (ben3 and args.model == segmentation_route.MODEL)):
         ap.exit(2, f"{ap.prog}: error: --recipe fp16 is available for BEN3 and Kokoro\n")
-    if args.recipe == "float32" and not (nar or voxcpm2 or needle3 or phonon or parler or sam3 or magenta or ben3 or kokoro or document or mmembed):
-        ap.error("--recipe float32 is available for Granite Speech NAR, VoxCPM2, Needle 3, Phonon TTS, Kokoro, Parler-TTS, SAM 3, BEN3, Mirage, Mistral Multimodal Embed, Nemotron Parse and Magenta RealTime 3")
+    # Auto-dispatch can only identify Whisper after reading the pinned Hub config.
+    check_whisper = args.recipe == "float32" and not (
+        args.task == "asr" or nar or voxcpm2 or needle3 or phonon or parler or sam3 or magenta or ben3 or kokoro
+        or document or mmembed)
+    if check_whisper and (args.task is not None or args.curated or gemma4):
+        ap.error("--recipe float32 is unavailable for the selected route")
     if voxcpm2 or phonon or parler or sam3 or magenta or ben3 or kokoro or document or mmembed:
         args.recipe = args.recipe or "float32"
     else:
@@ -2680,7 +2684,7 @@ def convert_model(sources):
         refuse(report, "gpu_composites_unsupported",
                "the GPU recipe requires the stock text decoder export",
                "run the selected route with its own recipe")
-    if (args.task in (None, "image-tagger") and args.model != pixai_route.MODEL
+    if (not check_whisper and args.task in (None, "image-tagger") and args.model != pixai_route.MODEL
             and folder.is_dir() and pixai_route.pinned_local_source(folder)):
         report["revision"] = args.revision or pixai_route.REVISION
         cfg = json.loads((folder / "config.json").read_text())
@@ -2753,6 +2757,9 @@ def convert_model(sources):
             cfg_peek = json.loads(cfg_text or "{}")
         except json.JSONDecodeError as e:
             fail(f"invalid config.json: {e}", stage="fetch", code=2)
+        if check_whisper and cfg_peek.get("model_type") != "whisper":
+            refuse(report, "unsupported_recipe", "--recipe float32 requires a supported float32 route",
+                   "drop --recipe to use this checkpoint's default")
         if args.task in (None, "forecast") and chronos3_route.supports(cfg_peek):
             if args.model in chronos3_route.PINS:
                 sys.exit(chronos3_route.run(sys.modules[__name__], args, report, api, out_dir, files))

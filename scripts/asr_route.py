@@ -7,22 +7,22 @@ it converts transformers' ParakeetForTDT checkpoints (model_type parakeet_tdt: n
 finetunes saved by transformers), NeMo .nemo-only repos of the same FastConformer + TDT family (asr/nemo_to_hf.py
 writes the transformers layout first: nvidia/parakeet-tdt-0.6b-v2), Cohere Transcribe 2 (model_type cohere_asr_v2:
 CohereLabs/cohere-transcribe-2.0 and -nano) and Cohere Transcribe 03-2026 and its finetunes (model_type cohere_asr;
-the gated Cohere repos stop at convert.py's gated check before this route). Pinned Granite Speech NAR uses
-run_nar below and writes LiteRT graphs and a host (docs/granite-nar.md). Other speech recognition types
-are refused with a reason. For the bundle route, see the field by field match with
-litert-torch PR #1426 and the measurements in docs/asr-route.md.
+the gated Cohere repos stop at convert.py's gated check before this route), and Whisper / Distil-Whisper
+(model_type whisper). Pinned Granite Speech NAR uses run_nar below and writes LiteRT graphs and a host
+(docs/granite-nar.md). Other speech recognition types are refused with a reason. For the bundle route,
+see the field by field match with litert-torch PR #1426 and the measurements in docs/asr-route.md.
 
   1. entry gate   config.json and the repo's files (convert.py's gated check has already run)
   2. fetch        the configs, tokenizer.json and the safetensors at the pinned commit, each checked against the Hub
   3. convert      asr/export_<model_type>.py in this environment (litert-torch 0.9.4, transformers 5.14.1): the
-                  encode / decode (/ decode_1) graphs, int8 weights (dynamic_wi8_afp32), PyTorch checks
+                  encode / decode (/ decode_1) graphs, int8 by default (dynamic_wi8_afp32), PyTorch checks
   4. bundle       asr/pack_speech2text.py in the asr/ environment (asr/uv.lock: litert-lm-builder 0.19.0) with the
                   header's uuid and timestamp derived from the source
   5. gate         asr/smoke.py in the asr/ environment (mediapipe 1.2.0 AudioTranscriber, CPU): --smoke = one
                   LibriSpeech clip, WER <= 0.2; otherwise 73 clips, WER <= 0.10 (litert-community's own
                   parakeet_tdt_0.6b_v3_5s_i8_stateful.litertlm scores 0.0609 on them, 2026-11-03)
 
-Writes out/<name>/<name>_int8.litertlm, <name>.lock.json, convert_report.json, asr_work/ (the .tflite files and
+Writes out/<name>/<name>_<recipe>.litertlm, <name>.lock.json, convert_report.json, asr_work/ (the .tflite files and
 the export record) and asr_gate.json. The report's status words and its check / export_seconds / gate_seconds
 fields are the LLM path's (smoke_pass, converted_pass, built, ...), so a tool that reads convert_report.json
 reads both routes the same way; the first clip is the check. Exit codes as convert.py: 0 converted and gated, 1 the gate failed, 2 refused, 3 failed.
@@ -41,14 +41,16 @@ from tempfile import TemporaryDirectory
 REPO_ROOT = Path(__file__).resolve().parent.parent
 ASR_ENV = REPO_ROOT / "asr"
 NEMO_TO_HF = ASR_ENV / "nemo_to_hf.py"  # a .nemo-only repo -> the ParakeetForTDT layout the Parakeet export reads
-EXPORTERS = {"parakeet_tdt": ASR_ENV / "export_parakeet_tdt.py",
+EXPORTERS = {"whisper": ASR_ENV / "export_whisper.py",
+             "parakeet_tdt": ASR_ENV / "export_parakeet_tdt.py",
              "cohere_asr_v2": ASR_ENV / "export_cohere_asr_v2.py",
              "cohere_asr": ASR_ENV / "export_cohere_asr.py"}
 # Each exporter's window: the export arguments the lock records. Parakeet = litert-community/parakeet-tdt-0.6b-v3's
-# 5 s stateful export; Cohere Transcribe (both types) = the Whisper runtime's 30 s window with 192 token slots (the
+# 5 s stateful export; Whisper and Cohere Transcribe (both types) = the Whisper runtime's 30 s window with 192 token slots (the
 # decoder prompt included: 6 tokens for cohere_asr_v2, 10 for cohere_asr; transformers wrote 126 for the longest
 # LibriSpeech dummy clip, 29.4 s, with cohere_asr_v2's nano).
-WINDOWS = {"parakeet_tdt": {"input_sec": 5.0, "stateful_after": 4},
+WINDOWS = {"whisper": {"input_sec": 30.0, "decode_tokens": 192},
+           "parakeet_tdt": {"input_sec": 5.0, "stateful_after": 4},
            "cohere_asr_v2": {"input_sec": 30.0, "decode_tokens": 192},
            "cohere_asr": {"input_sec": 30.0, "decode_tokens": 192}}
 # Standalone speech recognition model types this route answers for (with a refusal when unsupported).
@@ -62,7 +64,7 @@ STANDALONE_ASR = {
     "parakeet_ctc": "an encoder-only CTC graph (Speech2TextMetadata TF_LITE_AUDIO_ENCODER); this route exports "
                     "TDT only so far",
     "parakeet_rnnt": "RNN-T without durations: LiteRT-LM v0.19.0's Parakeet runtime decodes TDT logits",
-    "whisper": "Whisper's encoder-decoder graph is not exported by this route",
+    "whisper": None,
     "moonshine": "Moonshine's encoder-decoder graph is not exported by this route",
     "nemotron_asr_streaming": "a cache-aware streaming RNN-T; Speech2TextModelType has no entry for it "
                               "(nemotron_asr_stream_work/ converts it to plain .tflite graphs for a host loop)",
@@ -261,11 +263,12 @@ def run(cv, args, report, info, api, out_dir):
         cv.refuse(report, "asr_unsupported", f"{mt}: {why}",
                   "supported: model_type parakeet_tdt (transformers ParakeetForTDT, e.g. "
                   "nvidia/parakeet-tdt-0.6b-v3), cohere_asr_v2 (CohereLabs/cohere-transcribe-2.0, -nano) and "
-                  "cohere_asr (Cohere Transcribe 03-2026 and its finetunes); docs/asr-route.md lists the rest")
-    if args.recipe != "int8":
-        cv.refuse(report, "asr_recipe", f"--recipe {args.recipe}: the ASR route writes int8 weights only "
-                  "(dynamic_wi8_afp32, the form of litert-community/parakeet-tdt-0.6b-v3's i8 file)",
-                  "drop --recipe / --int4")
+                  "cohere_asr (Cohere Transcribe 03-2026 and its finetunes), whisper (Whisper, Distil-Whisper); "
+                  "docs/asr-route.md lists the rest")
+    recipes = ("int8", "float32", "int4") if mt == "whisper" else ("int8",)
+    if args.recipe not in recipes:
+        cv.refuse(report, "asr_recipe", f"--recipe {args.recipe}: {mt} supports {', '.join(recipes)}",
+                  "use the default --recipe int8")
     if nemo:
         names = [nemo]
     else:
@@ -273,6 +276,14 @@ def run(cv, args, report, info, api, out_dir):
         picked = cv.pick_source_files(files)
         weights = [f for f in picked if f.endswith(".safetensors")]
         index = "model.safetensors.index.json" if "model.safetensors.index.json" in files else None
+        if mt == "whisper":
+            # from_pretrained prefers the unsharded file. Never fetch named variants (Distil's model.fp32).
+            weights = ["model.safetensors"] if "model.safetensors" in files else []
+            if weights:
+                index = None
+            elif not index:
+                cv.refuse(report, "no_weights", "Whisper requires model.safetensors or indexed shards",
+                          "save the model with WhisperForConditionalGeneration.save_pretrained")
         if index:
             # a sharded checkpoint: the shards are the ones its index names (the exporters and from_pretrained open
             # them through the index), each fetched and hashed into the lock
@@ -342,10 +353,10 @@ def run(cv, args, report, info, api, out_dir):
     export_args = [str(export_snap), str(work)]
     for k, v in WINDOWS[mt].items():
         export_args += ["--" + k.replace("_", "-"), str(v)]
-    export_args += ["--recipe", "int8"]
+    export_args += ["--recipe", args.recipe]
     check_args = []  # not in the lock: they choose the export's own checks, not the bytes
-    if mt in ("cohere_asr_v2", "cohere_asr"):
-        # the Cohere export checks its graphs on the gate's first clip (random features give no transcript),
+    if mt in ("cohere_asr_v2", "cohere_asr", "whisper"):
+        # the export checks its graphs on the gate's first clip (random features give no transcript),
         # written as .npy in the asr/ environment (the converter's environment has no parquet reader)
         work.mkdir(parents=True, exist_ok=True)
         clip = work / "check_clip.npy"
@@ -386,10 +397,10 @@ def run(cv, args, report, info, api, out_dir):
     report["export_seconds"] = round(time.time() - t0)
 
     report["stage"] = "bundle"
-    bundle = out_dir / f"{name}_int8.litertlm"
-    header = {"uuid": str(uuid.uuid5(uuid.NAMESPACE_URL, f"{args.model}@{sha}#asr-int8#{toolchain['id']}")),
+    bundle = out_dir / f"{name}_{args.recipe}.litertlm"
+    header = {"uuid": str(uuid.uuid5(uuid.NAMESPACE_URL, f"{args.model}@{sha}#asr-{args.recipe}#{toolchain['id']}")),
               "creation_timestamp": report["decisions"]["commit_date"]}
-    pack_cmd = side_env([ASR_ENV / "pack_speech2text.py", work / "asr_model_int8.tflite", tokenizer,
+    pack_cmd = side_env([ASR_ENV / "pack_speech2text.py", work / f"asr_model_{args.recipe}.tflite", tokenizer,
                          work / "speech2text_metadata.json", bundle, "--uuid", header["uuid"],
                          "--timestamp", header["creation_timestamp"]])
     cv.write_report(report)
@@ -436,14 +447,15 @@ def run(cv, args, report, info, api, out_dir):
     # the keys scripts/verify_lock.py reads are the LLM lock's: source, recipe.id, toolchain, converter, bundle
     lock = {
         "lock_version": cv.LOCK_VERSION,
-        "command": f"{cv.COMMAND} {args.model} --revision {sha} --task asr",
+        "command": cv.lock_command(args.model, sha, "asr", args.recipe),
         "task": "asr",
         "source": {"repo": args.model, "revision": sha, "commit_date": report["decisions"]["commit_date"],
                    "files": source_files},
         "recipe": {
-            "id": "int8",
+            "id": args.recipe,
             "export": {"script": str(exporter.relative_to(REPO_ROOT)), "script_sha256": cv.sha256_file(exporter),
-                       "args": export_args[2:], "quantization_recipe": "dynamic_wi8_afp32",
+                       "args": export_args[2:],
+                       "quantization_recipe": exp.get("quantization_recipe", "dynamic_wi8_afp32"),
                        "speech2text_metadata": exp.get("speech2text_metadata")},
             "bundle_step": {"script": "asr/pack_speech2text.py",
                             "script_sha256": cv.sha256_file(ASR_ENV / "pack_speech2text.py"),
@@ -459,6 +471,9 @@ def run(cv, args, report, info, api, out_dir):
         "built_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         "host": cv.host_info(),
     }
+    if args.recipe == "int4":
+        lock["recipe"]["quantization_recipe_sha256"] = cv.sha256_file(cv.INT4_RECIPE)
+        report["decisions"]["int4_scale_floor"] = exp["decisions"]["int4_scale_floor"]
     if nemo:  # the step before the export: the .nemo archive -> the ParakeetForTDT layout
         lock["recipe"]["nemo_step"] = {"script": str(NEMO_TO_HF.relative_to(REPO_ROOT)),
                                        "script_sha256": cv.sha256_file(NEMO_TO_HF),

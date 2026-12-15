@@ -117,9 +117,9 @@ section; the check is what catches it, and REPRODUCE.md carries the correction.
 
 ## Speech recognition models
 
-A standalone speech recognition checkpoint converts with the same command. Today that is transformers'
-`ParakeetForTDT` (model_type `parakeet_tdt`): nvidia/parakeet-tdt-0.6b-v3 and finetunes saved with
-transformers. The model_type picks the route; `--task asr` names it.
+A standalone speech recognition checkpoint converts with the same command. The model type picks the
+route for Parakeet TDT, Cohere Transcribe and [Whisper and Distil-Whisper](asr-route.md#whisper-and-distil-whisper).
+You can also specify `--task asr`.
 
 ```bash
 uvx hf-to-litertlm nvidia/parakeet-tdt-0.6b-v3 --smoke               # the package from 0.1.2 on
@@ -127,7 +127,7 @@ uv run python scripts/convert.py nvidia/parakeet-tdt-0.6b-v3 --smoke  # the same
 # -> out/parakeet-tdt-0.6b-v3/parakeet-tdt-0.6b-v3_int8.litertlm (614 MB) + .lock.json + convert_report.json
 ```
 
-The file has the form of litert-torch [PR #1426](https://github.com/google-ai-edge/litert-torch/pull/1426):
+The Parakeet file has the form of litert-torch [PR #1426](https://github.com/google-ai-edge/litert-torch/pull/1426):
 a Speech2TextMetadata section, the repo's own `tokenizer.json` and one `.tflite` with the `encode` /
 `decode` / `decode_1` signatures of litert-community's
 [parakeet-tdt-0.6b-v3](https://huggingface.co/litert-community/parakeet-tdt-0.6b-v3) file. MediaPipe's
@@ -151,7 +151,7 @@ with audio_transcriber.AudioTranscriber.create_from_options(options) as transcri
 
 The check transcribes LibriSpeech clips through that task on the CPU: `--smoke` one clip, by default 73
 clips with a word error rate of at most 0.10 (on a Mac, litert-community's own file scores 0.0609 on them
-and this route's file 0.0626). The export needs no NeMo. CTC, RNN-T, Whisper, Moonshine and the streaming
+and this route's file 0.0626). The export needs no NeMo. CTC, RNN-T, Moonshine and the streaming
 Nemotron models are refused with the reason. The design, the field-by-field match with PR #1426 and the
 measurements: [docs/asr-route.md](asr-route.md). `verify <lock>` rebuilds an ASR file to the same bytes
 like any other.

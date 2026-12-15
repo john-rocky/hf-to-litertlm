@@ -7,12 +7,12 @@ below apply to Parakeet and Cohere.
 ## A standalone ASR checkpoint → one `.litertlm` with Speech2TextMetadata
 
 `scripts/convert.py` has a second route next to the LLM one. Given a standalone speech recognition
-checkpoint (today: transformers' `ParakeetForTDT`, model_type `parakeet_tdt`), it writes one `.litertlm`
+checkpoint (Whisper, Distil-Whisper, Cohere Transcribe or Parakeet TDT), it writes one `.litertlm`
 file in the form of litert-torch
 [PR #1426](https://github.com/google-ai-edge/litert-torch/pull/1426) ("Package standalone ASR models into
-.litertlm with Speech2TextMetadata", open as of 2026-11-03): a Speech2TextMetadata section, the repo's
-own `tokenizer.json` and one `.tflite` with the `encode` / `decode` / `decode_1` signatures that LiteRT-LM's
-Parakeet runtime runs. It gates the file by transcribing LibriSpeech clips through MediaPipe's
+.litertlm with Speech2TextMetadata", merged 2026-11-04 as `9770582`): a Speech2TextMetadata section, the repo's
+own tokenizer and one `.tflite` with `encode` and `decode` signatures (also `decode_1` for Parakeet TDT).
+It gates the file by transcribing LibriSpeech clips through MediaPipe's
 `AudioTranscriber` on the CPU. No NeMo: the graphs are plain PyTorch modules over the transformers checkpoint.
 Cohere Transcribe 2 (model_type `cohere_asr_v2`) takes the same route into LiteRT-LM's Whisper type
 (section [Cohere Transcribe 2](#cohere-transcribe-2-cohere_asr_v2-the-whisper-type)).
@@ -20,6 +20,7 @@ Cohere Transcribe 2 (model_type `cohere_asr_v2`) takes the same route into LiteR
 ```bash
 uv run python scripts/convert.py nvidia/parakeet-tdt-0.6b-v3 --smoke   # model_type parakeet_tdt takes the route by itself
 uv run python scripts/convert.py <org>/<parakeet-tdt finetune> --task asr
+uv run python scripts/convert.py openai/whisper-small.en --smoke
 uv run python scripts/convert.py CohereLabs/cohere-transcribe-2.0-nano  # model_type cohere_asr_v2, the Whisper type
 uv run python scripts/convert.py nvidia/parakeet-tdt-0.6b-v2         # a .nemo-only repo (NeMo's format)
 # -> out/<name>/<name>_int8.litertlm, <name>.lock.json, convert_report.json, asr_gate.json
@@ -62,7 +63,8 @@ transformers 5.14.1).
 | `cohere_asr` (Cohere Transcribe 03-2026 and its finetunes) | converted, as the Whisper type | `asr/export_cohere_asr.py` over transformers 5.14.1's own `CohereAsrForConditionalGeneration`; the gated Cohere repos (03-2026, arabic-07-2026) stop at convert.py's gated check; the section [Cohere Transcribe 03-2026](#cohere-transcribe-03-2026-cohere_asr) |
 | `parakeet_ctc` | refused | an encoder-only CTC graph (`TF_LITE_AUDIO_ENCODER`); this route exports TDT only so far |
 | `parakeet_rnnt` | refused | RNN-T without durations; the v0.19.0 Parakeet runtime decodes TDT logits |
-| `whisper`, `moonshine` | refused | their encoder-decoder graphs are not exported by this route; litert-torch's own `Whisper` and `Moonshine` wrappers (transformers models, no NeMo) get their Speech2TextMetadata in PR #1426 |
+| `whisper` | converted, as the Whisper type | [Whisper and Distil-Whisper](#whisper-and-distil-whisper), English transcription at 80 or 128 mel bins. Float32, dynamic int8 (default) and blockwise int4 |
+| `moonshine` | refused | the route has no Moonshine graph exporter |
 | `nemotron_asr_streaming`, `nemotron3_5_asr` | refused | a cache-aware streaming RNN-T: Speech2TextModelType has no entry for it; `nemotron_asr_stream_work/` converts it to plain `.tflite` graphs for a host loop |
 | any other, with `--task asr` | refused | not a standalone speech recognition type |
 | a `.nemo`-only repo (nvidia/parakeet-tdt-0.6b-v2) | converted, as `parakeet_tdt` | `asr/nemo_to_hf.py` writes the transformers layout from the archive; the section [NeMo `.nemo` repos](#nemo-nemo-repos) |
@@ -81,7 +83,7 @@ A repo without `processor_config.json` (moondream/parakeet-ultra ships `config.j
 `tokenizer.json` only) is taken with the default framing and the encoder's `num_mel_bins` as the mel bin count,
 and the report says so.
 
-## The file
+## The Parakeet TDT file
 
 Three sections, in the order PR #1426's `package_speech2text_model` writes them:
 
@@ -271,6 +273,112 @@ syllable written twice ("quilter ter", "importance importance") and a short word
 reads each clip whole, the runtime in 5 s windows; whether the windows, the runtime's 80-bin front end or the exported
 encoder makes the difference was not separated. Peak resident set 29.01 GB (28,327,848 KiB), 6:43 for the whole run
 with the archive already cached (converter 45cf0d0).
+
+## Whisper and Distil-Whisper
+
+Run these commands from a checkout. Each recipe has its own directory to keep the lock, gate and export record together.
+
+```bash
+for recipe in float32 int8 int4; do
+  uv run --frozen python scripts/convert.py openai/whisper-small.en \
+    --revision e8727524f962ee844a7319d92be39ac1bd25655a --recipe "$recipe" --out "out/small.en/$recipe"
+  uv run --frozen python scripts/convert.py distil-whisper/distil-large-v3 \
+    --revision 8d451f7dd78e428d06b6b2f4ee2b2b43f24932f5 --recipe "$recipe" --out "out/distil-v3/$recipe"
+done
+```
+
+[PR #1426](https://github.com/google-ai-edge/litert-torch/pull/1426) added standalone ASR packaging and
+`get_speech2text_metadata` for Whisper and other speech wrappers. The pinned litert-torch 0.9.4 already
+ships `WhisperEncoder` and `WhisperDecoder`. `asr/export_whisper.py` uses them with transformers'
+`WhisperForConditionalGeneration` and the route's existing 0.19.0 packer. It selects the pinned
+`model.safetensors` (or indexed shards), casts weights to float32 and uses the checkpoint's own
+`tokenizer.json`. Distil's default weights are float16. Its separate `model.fp32.safetensors` variant
+is excluded from both export and reference.
+
+Neither pinned Hub snapshot includes a standalone LICENSE. The
+[small.en card](https://huggingface.co/openai/whisper-small.en/blob/e8727524f962ee844a7319d92be39ac1bd25655a/README.md)
+lists Apache-2.0, while [OpenAI's upstream project](https://github.com/openai/whisper/blob/main/LICENSE)
+uses MIT. The [Distil-Whisper card](https://huggingface.co/distil-whisper/distil-large-v3/blob/8d451f7dd78e428d06b6b2f4ee2b2b43f24932f5/README.md)
+links its [MIT license](https://github.com/huggingface/distil-whisper/blob/main/LICENSE).
+
+The metadata selects `asr_model_type.whisper`. As in the merged PR, the runtime supplies the 30 s window
+and Whisper normalization. The exporter checks the front end (16 kHz, 400-point FFT, 160-sample hop,
+3000 frames), writes `n_mels` and resolves the English transcription prompt and stop id from the tokenizer.
+The English-only checkpoint still has language tokens in its vocabulary. Its generation config disables
+multilingual decoding, so the prompt omits language and task. Leave session language unset.
+
+| Checkpoint | Mel bins | `decode_start_token_ids` | `decode_stop_token_id` |
+|---|---:|---|---:|
+| small.en | 80 | 50257, 50362 (start, no timestamps) | 50256 |
+| distil-large-v3 | 128 | 50258, 50259, 50360, 50364 (start, en, transcribe, no timestamps) | 50257 |
+
+The `TF_LITE_ENCODER_DECODER` graph runs the same stateless loop as Cohere. `encode` takes float32
+`[1, mels, 3000]` and returns the decoder layers' alternating cross-attention keys and values as
+`[2 × layers, 1500, width]`. They are computed once per window. `decode` takes that tensor, int32
+tokens `[1, 192]` and the float32 causal mask `[1, 1, 192, 192]`, returning float32 logits
+`[1, 192, vocab_size]`. The 192 slots include the prompt. Dense speech can hit that limit.
+The gate covers single windows in English. It does not test long-form stitching, timestamps or translation.
+
+Int8 uses `dynamic_wi8_afp32`. Int4 uses blockwise-32 OCTAV with the same 2⁻¹⁴ scale floor as the
+text route. In both exports all fully connected layers (193 for small.en and 213 for Distil) use
+the requested weight precision. The embedding stays int8 in both quantized recipes. The two
+convolutions use int8 in the dynamic recipe and remain float32 in the int4 recipe.
+The exporter checks float32 logits against the
+unmodified model at the last prompt position (maximum absolute error ≤ 0.01). Quantized models have
+the same transcript gate as float32.
+
+### Comparing a build with transformers
+
+Use the verified snapshot directory recorded in the Hugging Face cache. For example, after the commands above,
+with the default Hub cache location, run the following for small.en.
+
+```bash
+uv run --frozen --with pyarrow --with soundfile python asr/compare_whisper.py \
+  ~/.cache/huggingface/hub/models--openai--whisper-small.en/snapshots/e8727524f962ee844a7319d92be39ac1bd25655a \
+  out/small.en/{float32,int8,int4}
+```
+
+This writes `comparison.json` in each run directory. It checks the source and graph hashes against the
+lock. Each row compares greedy CPU `generate` (one beam, no timestamps) and the bundle's
+`AudioTranscriber` output from `asr_gate.json` against the clip text and each other using the gate's
+normalization and word edit distance. MediaPipe does not return logits. The raw first-step comparison
+runs the exact TFLite graph from the bundle on the same transformers mel features and prompt,
+before generation-time suppression. This isolates graph differences from front-end and decoding policies.
+
+### CPU results on the English gate
+
+Measured 2026-12-15 on a shared Linux x86-64 Intel Xeon Platinum 8488C host. Each run uses the
+same 73 clips (481.035 s, 1,150 normalized words). Both transformers references contain 1,148 words.
+Against the labels, small.en made 60 errors (5.22% WER) and Distil made 51 (4.43%).
+The [per-clip results](../reports/parity/whisper_asr.tsv) give all three edit counts, denominators,
+raw first-step logit differences and timings for every clip and recipe.
+
+| Model | Recipe | Bundle bytes | Label edits (WER) | Edits vs HF | Same words as HF | Same top token | Max / mean absolute logit difference | RTF |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| small.en | float32 | 967,594,064 | 59 (5.13%) | 2 | 72/73 | 73/73 | 9.346e-05 / 1.674e-05 | 1.716 |
+| small.en | int8 | 250,764,624 | 58 (5.04%) | 8 | 69/73 | 73/73 | 2.15 / 0.3474 | 0.949 |
+| small.en | int4 | 190,006,512 | 64 (5.57%) | 37 | 55/73 | 69/73 | 8.556 / 1.285 | 0.907 |
+| distil-large-v3 | float32 | 3,025,795,264 | 51 (4.43%) | 0 | 73/73 | 73/73 | 0.0001144 / 1.821e-05 | 1.479 |
+| distil-large-v3 | int8 | 771,152,960 | 53 (4.61%) | 6 | 69/73 | 67/73 | 5.585 / 0.2099 | 0.540 |
+| distil-large-v3 | int4 | 521,834,704 | 57 (4.96%) | 24 | 60/73 | 62/73 | 6.247 / 0.4641 | 0.710 |
+
+RTF is the sum of the MediaPipe 1.2.0 CPU `transcribe` times divided by total audio duration,
+excluding creation of each fresh transcriber. The transformers CPU runs (four threads, feature
+extraction and generation) measured 0.304 for small.en and 1.714 for Distil. Jobs overlapped and
+host load varied, so these rates describe the runs only. All six bundles passed the 10% WER gate.
+The unpacked tokenizer in each bundle matched its pinned source by SHA-256.
+`scripts/verify_lock.py` rebuilt both int8 bundles byte for byte.
+
+For small.en the float32 word differences from transformers were both on the 29.4 s clip
+`1272-128104-0004`. For Distil int8, five of the six first-token differences were changes of
+capitalization and one began with punctuation. The word comparison folds case and drops punctuation.
+Use dynamic int8 by default. Small.en int4 saves another 61 MB but adds 29 edits against the
+transformers transcript compared with int8.
+
+**Linux WebGPU.** The only Vulkan adapter was Mesa llvmpipe (LLVM 20.1.2, CPU). With
+`BaseOptions.Delegate.GPU` on the first clip, all six bundles reached WebGPU graph initialization
+twice and timed out after 150 s each. There were no named refused operations, validation errors or
+shape mismatches in the logs. No hardware GPU result or phone speed was measured.
 
 ## Cohere Transcribe 2 (`cohere_asr_v2`): the Whisper type
 

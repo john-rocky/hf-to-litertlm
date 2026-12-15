@@ -252,7 +252,7 @@ The pinned base and large checkpoints export LiteRT forecasts for a single numer
 
 ## Speech recognition models
 
-The same command converts transformers' `ParakeetForTDT` checkpoints: nvidia/parakeet-tdt-0.6b-v3 and finetunes saved with transformers. MediaPipe's `AudioTranscriber` runs the file ([example](docs/convert.md#speech-recognition-models)).
+The same command converts Parakeet TDT, Cohere Transcribe and [Whisper and Distil-Whisper](docs/asr-route.md#whisper-and-distil-whisper) checkpoints. MediaPipe's `AudioTranscriber` runs the file ([example](docs/convert.md#speech-recognition-models)).
 
 [Granite Speech 4.1 NAR](docs/granite-nar.md) transcribes a clip in one parallel editing pass. Run `uv run python scripts/convert.py ibm-granite/granite-speech-4.1-2b-nar --smoke` for LiteRT graphs and a CPU host.
 
