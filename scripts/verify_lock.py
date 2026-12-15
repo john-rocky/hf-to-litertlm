@@ -169,6 +169,8 @@ def main():
         "parler-tts": "Parler-TTS",
         "vieneu-tts": "VieNeu v3 Turbo",
     }.get(lock.get("task"))
+    if lock.get("task") == "asr" and lock.get("kind") == "granite-nar":
+        artifact_family = "Granite Speech NAR"
     if artifact_family:
         expected, rebuilt = lock["artifacts"], new["artifacts"]
         result["artifacts"] = {}

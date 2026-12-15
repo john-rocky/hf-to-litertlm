@@ -4,6 +4,7 @@
     hf-to-litertlm verify out/<model>/<model>.lock.json   rebuild from the lock: MATCH = the same bytes
     hf-to-litertlm check out/<model>/<model>_int8.litertlm   load it on litert-lm (CPU), an echo prompt
 
+For ibm-granite/granite-speech-4.1-2b-nar, --task asr writes LiteRT graphs and the parallel CPU editor host.
 For openbmb/VoxCPM2, --task tts writes 48 kHz synthesis graphs with float32, int8 or int4 language models.
 For hexgrad/Kokoro-82M, --task kokoro-tts writes the preset generator. --voice chooses a voice pack.
 For Cactus-Compute/mirage, --task document writes OCR and scene graphs with a CPU runner.

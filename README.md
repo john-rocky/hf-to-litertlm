@@ -254,6 +254,8 @@ The pinned base and large checkpoints export LiteRT forecasts for a single numer
 
 The same command converts transformers' `ParakeetForTDT` checkpoints: nvidia/parakeet-tdt-0.6b-v3 and finetunes saved with transformers. MediaPipe's `AudioTranscriber` runs the file ([example](docs/convert.md#speech-recognition-models)).
 
+[Granite Speech 4.1 NAR](docs/granite-nar.md) transcribes a clip in one parallel editing pass. Run `uv run python scripts/convert.py ibm-granite/granite-speech-4.1-2b-nar --smoke` for LiteRT graphs and a CPU host.
+
 ## Text-to-speech models
 
 The same command converts Qwen3-TTS 12 Hz checkpoints (0.6B and 1.7B, Base and CustomVoice) and LoRA releases on them (cloud0day3/spero-1) to `.tflite` graphs and host tables, checked against the author's own qwen-tts output; `tts/qwen3_tts_runner.py` speaks with them ([docs/tts-route.md](docs/tts-route.md)).

@@ -1,4 +1,4 @@
-"""Streaming LiteRT writer shared by WeMM and Clipstral, plus the WeMM text graphs."""
+"""Streaming LiteRT writer shared by WeMM, Clipstral and Granite Speech NAR, plus the WeMM text graphs."""
 import flatbuffers
 import numpy as np
 from ai_edge_litert import schema_py_generated as fb
@@ -130,6 +130,8 @@ class Graph:
         return self.constants[key]
 
     def signature_io(self, inputs, output):
+        outputs = output if isinstance(output, dict) else {"embedding": output}
+
         def names(mapping):
             result = []
             for name, index in mapping.items():
@@ -139,9 +141,9 @@ class Graph:
             return result
 
         self.graph.inputs = list(inputs.values())
-        self.graph.outputs = [output]
+        self.graph.outputs = list(outputs.values())
         self.signature.inputs = names(inputs)
-        self.signature.outputs = names({"embedding": output})
+        self.signature.outputs = names(outputs)
 
     def op(self, name, inputs, shape, options=None, dtype=FLOAT, version=1, **attributes):
         op = fb.OperatorT()

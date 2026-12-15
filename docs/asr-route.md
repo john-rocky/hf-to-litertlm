@@ -1,4 +1,10 @@
-# Speech recognition route: a standalone ASR checkpoint → one `.litertlm` with Speech2TextMetadata
+# Speech recognition routes
+
+[Granite Speech 4.1 2B NAR](granite-nar.md) has its own pinned route. It writes LiteRT graphs and a
+CPU host for a CTC draft and a single bidirectional edit pass. The Speech2TextMetadata instructions
+below apply to Parakeet and Cohere.
+
+## A standalone ASR checkpoint → one `.litertlm` with Speech2TextMetadata
 
 `scripts/convert.py` has a second route next to the LLM one. Given a standalone speech recognition
 checkpoint (today: transformers' `ParakeetForTDT`, model_type `parakeet_tdt`), it writes one `.litertlm`
@@ -50,6 +56,7 @@ transformers 5.14.1).
 
 | model_type | route | why |
 |---|---|---|
+| `granite_speech_nar` | [LiteRT graphs and host](granite-nar.md) | pinned IBM checkpoint only, float32, int8 or mixed int4 |
 | `parakeet_tdt` (transformers `ParakeetForTDT`) | converted | nvidia/parakeet-tdt-0.6b-v3 and finetunes saved with transformers |
 | `cohere_asr_v2` (Cohere Transcribe 2) | converted, as the Whisper type | CohereLabs/cohere-transcribe-2.0-nano (run); -2.0 has the same model_type (not run); the section [Cohere Transcribe 2](#cohere-transcribe-2-cohere_asr_v2-the-whisper-type) |
 | `cohere_asr` (Cohere Transcribe 03-2026 and its finetunes) | converted, as the Whisper type | `asr/export_cohere_asr.py` over transformers 5.14.1's own `CohereAsrForConditionalGeneration`; the gated Cohere repos (03-2026, arabic-07-2026) stop at convert.py's gated check; the section [Cohere Transcribe 03-2026](#cohere-transcribe-03-2026-cohere_asr) |

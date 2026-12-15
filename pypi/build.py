@@ -106,7 +106,8 @@ PAYLOAD = [
       ("prompts.json", "paragraph.png", "table.png", "list.png", "formula.png")),
     # the speech recognition route (convert.py imports asr_route; asr/ is its second uv project)
     "scripts/asr_route.py", "asr/export_parakeet_tdt.py", "asr/export_cohere_asr_v2.py", "asr/nemo_to_hf.py",
-    "asr/export_cohere_asr.py",
+    "asr/export_cohere_asr.py", "scripts/granite_nar_writer.py", "asr/granite_nar.py",
+    "asr/check_granite_nar.py", "asr/granite_nar_reference.json", "docs/granite-nar.md",
     "asr/pack_speech2text.py", "asr/smoke.py",
     "asr/pyproject.toml", "asr/uv.lock",
     "scripts/gemma4_v2.py", "recipes/gemma4_v2/pyproject.toml", "recipes/gemma4_v2/uv.lock",

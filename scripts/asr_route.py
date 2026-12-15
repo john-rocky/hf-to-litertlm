@@ -1,4 +1,4 @@
-"""convert.py's speech recognition route: a standalone ASR checkpoint -> one .litertlm with Speech2TextMetadata.
+"""convert.py's speech recognition route: Speech2TextMetadata bundles and a pinned Granite NAR host.
 
     uv run python scripts/convert.py <org>/<model> --task asr [--revision SHA] [--smoke] [--check]
 
@@ -7,9 +7,10 @@ it converts transformers' ParakeetForTDT checkpoints (model_type parakeet_tdt: n
 finetunes saved by transformers), NeMo .nemo-only repos of the same FastConformer + TDT family (asr/nemo_to_hf.py
 writes the transformers layout first: nvidia/parakeet-tdt-0.6b-v2), Cohere Transcribe 2 (model_type cohere_asr_v2:
 CohereLabs/cohere-transcribe-2.0 and -nano) and Cohere Transcribe 03-2026 and its finetunes (model_type cohere_asr;
-the gated Cohere repos stop at convert.py's gated check before this route); every other speech recognition type is
-refused with its reason. Design, the field by field match with
-litert-torch PR #1426 and the measurements: docs/asr-route.md.
+the gated Cohere repos stop at convert.py's gated check before this route). Pinned Granite Speech NAR uses
+run_nar below and writes LiteRT graphs and a host (docs/granite-nar.md). Other speech recognition types
+are refused with a reason. For the bundle route, see the field by field match with
+litert-torch PR #1426 and the measurements in docs/asr-route.md.
 
   1. entry gate   config.json and the repo's files (convert.py's gated check has already run)
   2. fetch        the configs, tokenizer.json and the safetensors at the pinned commit, each checked against the Hub
@@ -35,6 +36,7 @@ import sys
 import time
 import uuid
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 ASR_ENV = REPO_ROOT / "asr"
@@ -53,6 +55,7 @@ WINDOWS = {"parakeet_tdt": {"input_sec": 5.0, "stateful_after": 4},
 # LLM-based speech recognition (qwen3_asr, granite_speech, voxtral, ...) is not here: those are audio-in
 # LLM bundles (LlmMetadata + an audio encoder), REPRODUCE.md "Qwen3-ASR-1.7B" and the other audio-in entries.
 STANDALONE_ASR = {
+    "granite_speech_nar": "only the pinned IBM checkpoint has a static writer (docs/granite-nar.md)",
     "parakeet_tdt": None,
     "cohere_asr_v2": None,
     "cohere_asr": None,
@@ -75,6 +78,113 @@ GATE_CLIPS, GATE_BAR = 73, 0.10
 # the gate's clips (asr/smoke.py checks the file's sha256): 73 LibriSpeech dev-clean utterances, CC BY 4.0
 CLIPS = {"repo": "hf-internal-testing/librispeech_asr_dummy", "revision": "5be91486e11a2d616f4ec5db8d3fd248585ac07a",
          "file": "clean/validation-00000-of-00001.parquet"}
+
+
+# This checkpoint has auto_map. Only this exact revision has a static, data-only writer.
+NAR_MODEL = "ibm-granite/granite-speech-4.1-2b-nar"
+NAR_PIN = "2a43cb08122f9ec35ecfa12f67dc7d8a242dae6d"
+NAR_SOURCE = {
+    "config.json": "d6c760e672df122eedd873adb77a318b785221b06f9fbe9db08c51a1f8302936",
+    "preprocessor_config.json": "e12be1e9d4ec5c459741328f28d9d8c00c3c688e8fe4230a6ec28df5470db8b3",
+    "model.safetensors": "a187681b05e9598028b6177bba4588a27a76b97ab6840870877d69e1770a5094",
+    "tokenizer.json": "64c10a88b2495872bd7da5a885861a1757d9c23590c40fd378546ae176d280f6",
+    "README.md": "e4b15fab1cd6619ad0d5fab77fa4f129d0f50fa090c329b05622343e62704541",
+}
+
+
+def run_nar(cv, args, report, out_dir):
+    """Pinned NAR route. Speech2TextMetadata has no session for a parallel CTC editor."""
+    from huggingface_hub import hf_hub_download, snapshot_download
+
+    command = cv.lock_command(NAR_MODEL, NAR_PIN, "asr", args.recipe)
+    report["decisions"].update(task="asr", model_type="granite_speech_nar", runtime="LiteRT CPU",
+                               max_seconds=30, encoder_block=200, editor_passes=1)
+    if args.model != NAR_MODEL or args.revision not in (None, NAR_PIN):
+        cv.refuse(report, "nar_source", "the static writer requires the pinned Granite Speech NAR source", command)
+    if args.recipe not in ("float32", "int8", "int4"):
+        cv.refuse(report, "asr_recipe", "Granite Speech NAR supports float32, int8 and mixed int4",
+                  "choose --recipe int8")
+    if args.curated or args.reference or args.source_check or args.check_script:
+        cv.refuse(report, "nar_gate", "NAR has its own LibriSpeech gate", command)
+    report["revision"] = NAR_PIN
+    names = ["config.json", "preprocessor_config.json", "README.md"] if args.check else list(NAR_SOURCE)
+    snap = Path(snapshot_download(NAR_MODEL, revision=NAR_PIN, allow_patterns=names, token=False))
+    for name in names:
+        if not (snap / name).is_file() or cv.sha256_file(snap / name) != NAR_SOURCE[name]:
+            cv.refuse(report, "nar_digest", f"missing or different pinned file {name}", command)
+    report["decisions"]["source_files"] = names
+    if args.check:
+        report.update(status="accepted", stage=None)
+        cv.write_report(report)
+        print(json.dumps(report, indent=2))
+        return 0
+
+    from granite_nar_writer import export
+    checker = ASR_ENV / "check_granite_nar.py"
+    runner = ASR_ENV / "granite_nar.py"
+    out_dir = out_dir.resolve()
+    clips, bar = (SMOKE_CLIPS, SMOKE_BAR) if args.smoke else (GATE_CLIPS, GATE_BAR)
+    with TemporaryDirectory(dir=out_dir) as tmp:
+        work = Path(tmp)
+        if not args.no_gate:
+            parquet = hf_hub_download(CLIPS["repo"], CLIPS["file"], repo_type="dataset",
+                                      revision=CLIPS["revision"], token=False)
+            cmd = side_env([checker, work / "clips", "--prepare", parquet, "--clips", clips])
+            if not cmd or subprocess.call(cmd, env=side_env_vars()):
+                cv.fail("preparing LibriSpeech clips requires uv and the asr environment", stage="fetch")
+        report["stage"] = "convert"
+        cv.write_report(report)
+        start = time.monotonic()
+        export(snap, work, args.recipe)
+        for src, dest in ((snap / "tokenizer.json", "tokenizer.json"), (snap / "README.md", "MODEL_CARD.md"),
+                          (REPO_ROOT / "LICENSE", "LICENSE"), (runner, runner.name)):
+            shutil.copyfile(src, work / dest)
+        report["export_seconds"] = round(time.monotonic() - start, 2)
+        artifacts = {p.name: dict(size=p.stat().st_size, sha256=cv.sha256_file(p))
+                     for p in sorted(work.iterdir()) if p.is_file()}
+        gate = None
+        if not args.no_gate:
+            report["stage"] = "gate"
+            cv.write_report(report)
+            start = time.monotonic()
+            rc = subprocess.call([sys.executable, checker, work / "clips", "--model", work,
+                                  "--clips", str(clips), "--bar", str(bar)])
+            if rc not in (0, 1) or not (work / "asr_gate.json").exists():
+                cv.fail(f"{checker.name} exit {rc} without a gate verdict", stage="gate")
+            result = json.loads((work / "asr_gate.json").read_text())
+            gate = {k: v for k, v in result.items() if k != "clips"}
+            gate.update(clips=clips, first=result["clips"][0], exit=rc)
+            report.update(gate=gate, gate_seconds=round(time.monotonic() - start, 2))
+            report["check"] = {"engine": gate["runtime"], "backend": "cpu", "pass": gate["pass"],
+                               "answer_head": gate["first"]["text"][:120], "seconds": gate["first"]["transcribe_s"]}
+        lock = out_dir / (NAR_MODEL.split("/")[-1] + ".lock.json")
+        scripts = [Path(__file__), REPO_ROOT / "scripts/granite_nar_writer.py", REPO_ROOT / "scripts/wemm_writer.py",
+                   runner, checker, ASR_ENV / "granite_nar_reference.json", ASR_ENV / "smoke.py", ASR_ENV / "uv.lock"]
+        hashes = {str(s.relative_to(REPO_ROOT)): cv.sha256_file(s) for s in scripts}
+        for name in artifacts:
+            (work / name).replace(out_dir / name)
+        (out_dir / "asr_gate.json").unlink(missing_ok=True)
+        if gate:
+            (work / "asr_gate.json").replace(out_dir / "asr_gate.json")
+        cv.write_lock(lock, dict(lock_version=cv.LOCK_VERSION, task="asr", kind="granite-nar", command=command,
+                                 source=dict(repo=NAR_MODEL, revision=NAR_PIN, files=NAR_SOURCE),
+                                 recipe=dict(id=args.recipe, scripts=hashes), gate=gate,
+                                 toolchain=cv.toolchain_info(), converter=cv.converter_info(), artifacts=artifacts))
+    report.update(lock=str(lock), artifacts=artifacts)
+    if gate and not gate["pass"]:
+        report["status"] = "smoke_failed" if args.smoke else "converted_gate_failed"
+        report["failure"] = cv.failure("gate", f"NAR gate failed, WER {gate['wer']} on {clips} clips",
+                                       hint="read asr_gate.json for word errors and empty transcripts",
+                                       **cv.failure_fields())
+        cv.write_report(report)
+        print(report["failure"]["line"], file=sys.stderr)
+        return 1
+    status = "smoke_pass" if args.smoke else "converted_pass"
+    report.update(stage=None, status=status if gate else "built")
+    cv.write_report(report)
+    summary = f", WER {gate['wer']:.4f}, against IBM {gate['wer_vs_ibm']:.4f}" if gate else ""
+    print(f"{report['status']} {out_dir}{summary}")
+    return 0
 
 
 def nemo_file(files):

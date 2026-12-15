@@ -12,6 +12,7 @@ Qwen3.5 with vision_config and vision tensors builds a fast_vlm image bundle and
 --task asr (or a standalone speech recognition model_type in config.json) takes scripts/asr_route.py
 instead: a transformers ParakeetForTDT checkpoint -> one .litertlm with Speech2TextMetadata, the form of
 litert-torch PR #1426, gated through MediaPipe's AudioTranscriber (docs/asr-route.md).
+The pinned Granite Speech NAR route writes LiteRT graphs and a host (docs/granite-nar.md).
 
 openbmb/VoxCPM2 uses scripts/voxcpm2_route.py (48 kHz default voice, docs/voxcpm2.md).
 --task tts (or model_type qwen3_tts / spero-tts in config.json) takes scripts/tts_route.py: a Qwen3-TTS 12 Hz
@@ -2451,7 +2452,8 @@ def convert_model(sources):
                     help="commit sha, branch or tag to convert (default: main, resolved "
                          "to its commit sha; the lock records the sha)")
     ap.add_argument("--recipe", choices=sorted([*RECIPES, "float32", "float16", "fp16"]),
-                    help="Needle 3 text supports float32, int8 (default) and int4. "
+                    help="Granite Speech NAR supports float32, int8 (default) and mixed int4. "
+                         "Needle 3 text supports float32, int8 (default) and int4. "
                          "Magenta RealTime 3 float16 stores half-precision generator weights with float32 compute. "
                          "RealTime 2 uses the same storage and compute types for its checked float16 sizes. "
                          "BEN3 fp16 stores half-precision weights. "
@@ -2528,7 +2530,7 @@ def convert_model(sources):
                          "image-tagger = the PixAI ViTDetCls float32 and dynamic-int8 tagger; "
                          "vlm = a Qwen3.5 or Granite Docling v2 fast_vlm image bundle; text = use the text route; "
                          "asr = a standalone speech "
-                         "recognition model -> a Speech2TextMetadata bundle (scripts/asr_route.py, "
+                         "recognition model -> a Speech2TextMetadata bundle or Granite NAR graphs (scripts/asr_route.py, "
                          "docs/asr-route.md); tts = VoxCPM2, Gradium Phonon English, a Qwen3-TTS checkpoint or a LoRA release on one -> "
                          ".tflite graphs and host tables (scripts/tts_route.py, docs/tts-route.md). "
                          "Without it, qwen3_5 or granite_docling with vision_config and vision tensors takes the vlm route, "
@@ -2577,6 +2579,7 @@ def convert_model(sources):
             or any(args.task == r.task and args.model != r.model for r in mrt3_route.RELEASES.values())):
         args.task = None  # Let the standard model dispatch inspect this repo.
     voxcpm2 = voxcpm2_route.selected(args.model, args.task)
+    nar = args.model == asr_route.NAR_MODEL and args.task in (None, "asr")
     needle3 = args.model == needle3_route.MODEL and args.task in (None, "text")
     if needle3 and args.revision is None:
         args.revision = needle3_route.REVISION
@@ -2601,8 +2604,8 @@ def convert_model(sources):
         ap.exit(2, f"{ap.prog}: error: --recipe float16 is available for Magenta RealTime 3\n")
     if args.recipe == "fp16" and not (kokoro or (ben3 and args.model == segmentation_route.MODEL)):
         ap.exit(2, f"{ap.prog}: error: --recipe fp16 is available for BEN3 and Kokoro\n")
-    if args.recipe == "float32" and not (voxcpm2 or needle3 or phonon or parler or sam3 or magenta or ben3 or kokoro or document or mmembed):
-        ap.error("--recipe float32 is available for VoxCPM2, Needle 3, Phonon TTS, Kokoro, Parler-TTS, SAM 3, BEN3, Mirage, Mistral Multimodal Embed, Nemotron Parse and Magenta RealTime 3")
+    if args.recipe == "float32" and not (nar or voxcpm2 or needle3 or phonon or parler or sam3 or magenta or ben3 or kokoro or document or mmembed):
+        ap.error("--recipe float32 is available for Granite Speech NAR, VoxCPM2, Needle 3, Phonon TTS, Kokoro, Parler-TTS, SAM 3, BEN3, Mirage, Mistral Multimodal Embed, Nemotron Parse and Magenta RealTime 3")
     if voxcpm2 or phonon or parler or sam3 or magenta or ben3 or kokoro or document or mmembed:
         args.recipe = args.recipe or "float32"
     else:
@@ -2649,6 +2652,8 @@ def convert_model(sources):
     write_report(report)
     # hf_xet stalls on multi-GB downloads on this host; plain HTTP is set before the import
     os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
+    if nar:
+        sys.exit(asr_route.run_nar(sys.modules[__name__], args, report, out_dir))
     if voxcpm2:
         sys.exit(voxcpm2_route.run(sys.modules[__name__], args, report, out_dir))
     if phonon:
