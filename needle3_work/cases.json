@@ -1,0 +1,93 @@
+[
+  {
+    "prompt": "<|im_start|>user\n<tools>[{\"name\":\"get_weather\",\"description\":\"Get the current weather for a city.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}}]</tools>\nWhat's the weather in Lagos?<|im_end|>\n<|im_start|>assistant\n",
+    "expected": [
+      {
+        "name": "get_weather",
+        "arguments": {
+          "city": "Lagos"
+        }
+      }
+    ]
+  },
+  {
+    "prompt": "<|im_start|>user\n<tools>[{\"name\":\"get_weather\",\"description\":\"Get the current weather for a city.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}}]</tools>\nIs it raining in Tokyo?<|im_end|>\n<|im_start|>assistant\n",
+    "expected": [
+      {
+        "name": "get_weather",
+        "arguments": {
+          "city": "Tokyo"
+        }
+      }
+    ]
+  },
+  {
+    "prompt": "<|im_start|>user\n<tools>[{\"name\":\"translate\",\"description\":\"Translate text to a language.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"},\"language\":{\"type\":\"string\"}},\"required\":[\"text\",\"language\"]}}]</tools>\nTranslate hello to Spanish.<|im_end|>\n<|im_start|>assistant\n",
+    "expected": [
+      {
+        "name": "translate",
+        "arguments": {
+          "text": "hello",
+          "language": "Spanish"
+        }
+      }
+    ]
+  },
+  {
+    "prompt": "<|im_start|>user\n<tools>[{\"name\":\"set_alarm\",\"description\":\"Set an alarm in HH:MM format.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"time\":{\"type\":\"string\"}},\"required\":[\"time\"]}}]</tools>\nSet an alarm for 07:30.<|im_end|>\n<|im_start|>assistant\n",
+    "expected": [
+      {
+        "name": "set_alarm",
+        "arguments": {
+          "time": "07:30"
+        }
+      }
+    ]
+  },
+  {
+    "prompt": "<|im_start|>user\n<tools>[{\"name\":\"find_flights\",\"description\":\"Search flights.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"origin\":{\"type\":\"string\"},\"destination\":{\"type\":\"string\"}},\"required\":[\"origin\",\"destination\"]}}]</tools>\nFind flights from Paris to Berlin.<|im_end|>\n<|im_start|>assistant\n",
+    "expected": [
+      {
+        "name": "find_flights",
+        "arguments": {
+          "origin": "Paris",
+          "destination": "Berlin"
+        }
+      }
+    ]
+  },
+  {
+    "prompt": "<|im_start|>user\n<tools>[{\"name\":\"play_song\",\"description\":\"Play a song by title.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\"}},\"required\":[\"title\"]}}]</tools>\nPlay Blue Moon.<|im_end|>\n<|im_start|>assistant\n",
+    "expected": [
+      {
+        "name": "play_song",
+        "arguments": {
+          "title": "Blue Moon"
+        }
+      }
+    ]
+  },
+  {
+    "prompt": "<|im_start|>user\n<tools>[{\"name\":\"get_order\",\"description\":\"Look up an order by ID.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"order_id\":{\"type\":\"string\"}},\"required\":[\"order_id\"]}}]</tools>\nLook up order ABC123.<|im_end|>\n<|im_start|>assistant\n",
+    "expected": [
+      {
+        "name": "get_order",
+        "arguments": {
+          "order_id": "ABC123"
+        }
+      }
+    ]
+  },
+  {
+    "prompt": "<|im_start|>user\n<tools>[{\"name\":\"send_email\",\"description\":\"Send an email.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"recipient\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"}},\"required\":[\"recipient\",\"message\"]}}]</tools>\nEmail Sam to say good morning.<|im_end|>\n<|im_start|>assistant\n",
+    "expected": [
+      {
+        "name": "send_email",
+        "arguments": {
+          "recipient": "Sam",
+          "message": "good morning"
+        }
+      }
+    ]
+  }
+]

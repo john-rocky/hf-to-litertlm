@@ -50,6 +50,7 @@ PAYLOAD = [
                                          "check.py", "reference_cpu.py", "reference.json", "ATTRIBUTION.md",
                                          "phone.cc", "prepare.py", "build_android.sh", "gpu_probe.py")),
     *(f"mirage_work/fixtures/{name}.png" for name in ("receipt", "page_en", "title_en_p448", "para_en_photo")),
+    "scripts/needle3_route.py", "scripts/needle3_writer.py", "needle3_work/cases.json",
     "nemoparse_work/graph.h", "scripts/nemoparse_route.py", "docs/nemoparse.md",
     *("nemoparse_work/" + name for name in ("graph.py", "vision.py", "decoder.py", "export.py", "run.py",
                                             "check.py", "page.py", "phone.cc", "build_android.sh", "reference.json", "ATTRIBUTION.md")),

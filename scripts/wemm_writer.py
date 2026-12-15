@@ -166,12 +166,14 @@ class Graph:
         begin = [0] * len(shape)
         begin[axis] = start
         shape[axis] = length
-        return self.op("SLICE", [x, self.const(begin, np.int32), self.const(shape, np.int32)], shape, "Slice")
+        return self.op("SLICE", [x, self.const(begin, np.int32), self.const(shape, np.int32)], shape, "Slice",
+                       dtype=self.graph.tensors[x].type)
 
     def concat(self, xs, axis):
         shape = list(self.shape(xs[0]))
         shape[axis] = sum(self.shape(x)[axis] for x in xs)
-        return self.op("CONCATENATION", xs, shape, "Concatenation", axis=axis)
+        return self.op("CONCATENATION", xs, shape, "Concatenation", axis=axis,
+                       dtype=self.graph.tensors[xs[0]].type)
 
     def matmul(self, x, y, adj_x=False, adj_y=False):
         a, b = self.shape(x), self.shape(y)

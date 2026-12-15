@@ -136,6 +136,7 @@ import mrt3_route  # noqa: E402
 import sam3_route  # noqa: E402
 import mirage_route  # noqa: E402
 import nemoparse_route  # noqa: E402
+import needle3_route  # noqa: E402
 import segmentation_route  # noqa: E402
 import pixai_route  # noqa: E402
 import vlm_route  # noqa: E402
@@ -2449,7 +2450,8 @@ def convert_model(sources):
                     help="commit sha, branch or tag to convert (default: main, resolved "
                          "to its commit sha; the lock records the sha)")
     ap.add_argument("--recipe", choices=sorted([*RECIPES, "float32", "float16", "fp16"]),
-                    help="Magenta RealTime 3 float16 stores half-precision generator weights with float32 compute. "
+                    help="Needle 3 text supports float32, int8 (default) and int4. "
+                         "Magenta RealTime 3 float16 stores half-precision generator weights with float32 compute. "
                          "RealTime 2 uses the same storage and compute types for its checked float16 sizes. "
                          "BEN3 fp16 stores half-precision weights. "
                          "VoxCPM2 defaults to float32. Its int8 and int4 recipes affect both LMs. "
@@ -2571,6 +2573,9 @@ def convert_model(sources):
             or any(args.task == r.task and args.model != r.model for r in mrt3_route.RELEASES.values())):
         args.task = None  # Let the standard model dispatch inspect this repo.
     voxcpm2 = voxcpm2_route.selected(args.model, args.task)
+    needle3 = args.model == needle3_route.MODEL and args.task in (None, "text")
+    if needle3 and args.revision is None:
+        args.revision = needle3_route.REVISION
     phonon = phonon_tts_route.selected(args.model, args.task)
     kokoro = kokoro_route.selected(args.model, args.task)
     parler = args.task == "parler-tts" or (args.task is None and args.model in parler_route.PINS)
@@ -2589,8 +2594,8 @@ def convert_model(sources):
         ap.exit(2, f"{ap.prog}: error: --recipe float16 is available for Magenta RealTime 3\n")
     if args.recipe == "fp16" and not (kokoro or (ben3 and args.model == segmentation_route.MODEL)):
         ap.exit(2, f"{ap.prog}: error: --recipe fp16 is available for BEN3 and Kokoro\n")
-    if args.recipe == "float32" and not (voxcpm2 or phonon or parler or sam3 or magenta or ben3 or kokoro or document):
-        ap.error("--recipe float32 is available for VoxCPM2, Phonon TTS, Kokoro, Parler-TTS, SAM 3, BEN3, Mirage, Nemotron Parse and Magenta RealTime 3")
+    if args.recipe == "float32" and not (voxcpm2 or needle3 or phonon or parler or sam3 or magenta or ben3 or kokoro or document):
+        ap.error("--recipe float32 is available for VoxCPM2, Needle 3, Phonon TTS, Kokoro, Parler-TTS, SAM 3, BEN3, Mirage, Nemotron Parse and Magenta RealTime 3")
     if voxcpm2 or phonon or parler or sam3 or magenta or ben3 or kokoro or document:
         args.recipe = args.recipe or "float32"
     else:
@@ -2675,7 +2680,7 @@ def convert_model(sources):
     from huggingface_hub import HfApi
     from huggingface_hub.utils import (GatedRepoError, HfHubHTTPError,
                                        RepositoryNotFoundError, RevisionNotFoundError)
-    api = HfApi()
+    api = HfApi(token=False) if needle3 else HfApi()
     try:
         info = api.model_info(args.model, revision=args.revision, files_metadata=False)
     except GatedRepoError:
@@ -2724,6 +2729,8 @@ def convert_model(sources):
                GATED_ACTION)
 
     files = {s.rfilename for s in (info.siblings or [])}
+    if needle3:
+        sys.exit(needle3_route.run(sys.modules[__name__], args, report, out_dir, files))
     cfg_peek = {}
     cfg_text = None
     if args.task in (None, "vlm", "image-tagger", "forecast", "parler-tts"):

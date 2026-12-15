@@ -24,6 +24,14 @@ uvx litert-lm@0.18.0 run \
 
 To use a published conversion in an Android app, add [hfmodels-android](https://github.com/john-rocky/hfmodels-android) with one Gradle dependency and a few lines of Kotlin ([code](docs/apps.md#android)). In an iPhone app, it loads through [swift-litert-lm](https://github.com/john-rocky/swift-litert-lm) ([code](docs/apps.md#iphone)).
 
+## Needle 3 text
+
+```bash
+uv run python scripts/convert.py Cactus-Compute/needle3 --recipe int8
+```
+
+The [Needle 3 route](docs/needle3.md) converts the pinned 121M safetensors checkpoint to a 256-token CPU bundle with its SentencePiece tokenizer. Choose float32, dynamic int8 or blockwise int4. The gate compares eight single-turn tool calls with the expected JSON. See the [CPU results and WebGPU refusals](needle3_work/RESULTS.md).
+
 ## Kokoro speech synthesis
 
 ```bash
