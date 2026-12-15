@@ -142,6 +142,7 @@ import needle3_route  # noqa: E402
 import mmembed_route  # noqa: E402
 import segmentation_route  # noqa: E402
 import pixai_route  # noqa: E402
+import voice_isolator_route  # noqa: E402
 import vlm_route  # noqa: E402
 import tts_route  # noqa: E402
 import voxcpm2_route  # noqa: E402
@@ -1083,6 +1084,8 @@ REFUSAL_STAGE = {"pleias_source": "fetch", "pleias_digest": "fetch", "pleias_pre
                  "nemoparse_precision": "fetch", "ben3_source": "fetch", "ben3_config": "fetch", "ben3_digest": "fetch",
                  "ben3_precision": "fetch", "ben3_check": "check", "ben3_dependency": "route",
                  "mrt2_source": "fetch", "mrt2_precision": "fetch", "mrt2_check": "check",
+                 "isolator_source": "fetch", "isolator_precision": "fetch", "isolator_check": "check",
+                 "isolator_int8": "check",
                  "mrt3_source": "fetch", "mrt3_precision": "fetch", "mrt3_check": "check",
                  "sam3_weights": "fetch", "sam3_source": "fetch", "sam3_precision": "fetch",
                  "sam3_check": "fetch", "sam3_local_source": "fetch", "sam3_digest": "fetch",
@@ -2519,7 +2522,7 @@ def convert_model(sources):
     ap.add_argument("--parler-max-length", type=int, choices=(parler_route.SHORT_LENGTH, parler_route.MAX_LENGTH),
                     help=f"Parler-TTS decoder positions including the codebook delay (default {parler_route.MAX_LENGTH})")
     ap.add_argument("--size", choices=("small", "base"), help="Magenta RealTime 2 checkpoint size (default small)")
-    ap.add_argument("--task", choices=("text", "asr", "vlm", "tts", "image-tagger", "forecast", "parler-tts", "kokoro-tts", "kokoro-enroll", "image-segmentation", "mrt3-codec", "mrt2-codec", "segmentation", "document", "multimodal-embed"),
+    ap.add_argument("--task", choices=("text", "asr", "vlm", "tts", "image-tagger", "voice-isolation", "forecast", "parler-tts", "kokoro-tts", "kokoro-enroll", "image-segmentation", "mrt3-codec", "mrt2-codec", "segmentation", "document", "multimodal-embed"),
                     help="multimodal-embed = pinned Mistral text and image encoders; "
                          "kokoro-enroll = INNO speaker enrollment; kokoro-tts = pinned Kokoro generator and preset voice; "
                          "document = pinned Nemotron Parse 2.0, Pleias-OCR or Mirage CPU graphs; "
@@ -2529,6 +2532,7 @@ def convert_model(sources):
                          "image-segmentation = text-prompted SAM 3 instances; "
                          "forecast = the pinned Chronos-3 numeric forecasters; "
                          "parler-tts = pinned Parler speech synthesis graphs; "
+                         "voice-isolation = pinned Inworld offline and streaming graphs (float32 by default); "
                          "image-tagger = the PixAI ViTDetCls float32 and dynamic-int8 tagger; "
                          "vlm = a Qwen3.5 or Granite Docling v2 fast_vlm image bundle; text = use the text route; "
                          "asr = a standalone speech "
@@ -2596,6 +2600,8 @@ def convert_model(sources):
     ben3 = args.task == segmentation_route.TASK or (args.task is None and args.model == segmentation_route.MODEL)
     sam3 = sam3_route.selected(args.model, args.task)
     magenta = mrt3_route.selected(args.model, args.task)
+    isolator = args.task == voice_isolator_route.TASK or (
+        args.task is None and args.model == voice_isolator_route.MODEL)
     if args.upsample and not (ben3 and args.model == segmentation_route.MODEL):
         ap.error("--upsample is available for BEN3")
     if args.upsample == "subpixel" and args.recipe not in (None, "float32"):
@@ -2608,11 +2614,11 @@ def convert_model(sources):
         ap.exit(2, f"{ap.prog}: error: --recipe fp16 is available for BEN3 and Kokoro\n")
     # Auto-dispatch can only identify Whisper after reading the pinned Hub config.
     check_whisper = args.recipe == "float32" and not (
-        args.task == "asr" or nar or voxcpm2 or needle3 or phonon or parler or sam3 or magenta or ben3 or kokoro
+        args.task == "asr" or nar or voxcpm2 or needle3 or phonon or parler or sam3 or magenta or isolator or ben3 or kokoro
         or document or mmembed)
     if check_whisper and (args.task is not None or args.curated or gemma4):
         ap.error("--recipe float32 is unavailable for the selected route")
-    if voxcpm2 or phonon or parler or sam3 or magenta or ben3 or kokoro or document or mmembed:
+    if voxcpm2 or phonon or parler or sam3 or magenta or isolator or ben3 or kokoro or document or mmembed:
         args.recipe = args.recipe or "float32"
     else:
         args.recipe = args.recipe or ("int4" if gemma4 else "int8")
@@ -2674,6 +2680,8 @@ def convert_model(sources):
         sys.exit(document_route.run(sys.modules[__name__], args, report, out_dir))
     if ben3:
         sys.exit(segmentation_route.run(sys.modules[__name__], args, report, out_dir))
+    if isolator:
+        sys.exit(voice_isolator_route.run(sys.modules[__name__], args, report, out_dir))
     if magenta:
         sys.exit(mrt3_route.run(sys.modules[__name__], args, report, out_dir))
     if sam3:

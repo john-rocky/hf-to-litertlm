@@ -1,0 +1,14 @@
+{
+  ".gitattributes": "11ad7efa24975ee4b0c3c3a38ed18737f0658a5f75a0a96787b576a78a023361",
+  "LICENSE": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+  "NOTICE": "86e7455d0804e20c3f31a84b10b9b5e39995a526dc9e4f1d210e64513c3f3e9b",
+  "README.md": "8bf3db2e54829d24b90a99cfa66cc9d4661aa6ff70851a01933f860a79a2dd20",
+  "denoiser.safetensors": "647335a6aeb4dc706b895532c209d51e0e84a4849d17b339f00d4392a050ae53",
+  "denoiser_realtime.safetensors": "76598f05523c0669e76562a8b2f31c9d395fca316e80c907ee11775e7497ae0f",
+  "docs/assets/architecture-dark.svg": "52943b803548c937e9ccc8ece7f2724e604e3b7da645dd1726233ecaef8f2c6b",
+  "docs/assets/architecture-light.svg": "860375ef90a61ddfe57dcaa0df7227ab9f992cb52497c1e0d3d213d9c2e7d5fa",
+  "docs/assets/board-dark.svg": "f04aa54be4d62ce1b0a97aba640b38ac24c69decd4f97a2910cb6eaca899a0e6",
+  "docs/assets/board-light.svg": "4df81a6c997cd96590bd511af4a4ba26848a5cb9a77b4ff11fa204d78bb40be7",
+  "docs/assets/inworld-logo-black.svg": "b537dc2bb67f42c3c47cbb7aaa520551643c3a3b383d5c52509853e8beac6f2c",
+  "docs/assets/inworld-logo-white.svg": "0f71abe7d397597f6c766f6c4776ff4fee5e844f7372d0365a4cb5eabe0d685e"
+}

@@ -161,6 +161,7 @@ def main():
         "mrt2-codec": "Magenta RealTime 2",
         "mrt3-codec": "Magenta RealTime 3",
         "image-tagger": "PixAI",
+        "voice-isolation": "Inworld Voice Isolator",
         "forecast": "Chronos-3",
         "voxcpm2-tts": "VoxCPM2 TTS",
         "phonon-tts": "Gradium Phonon TTS",

@@ -1,0 +1,34 @@
+[project]
+name = "voice-isolator-export"
+version = "0.1.0"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "ai-edge-litert==2.4.1",
+    "litert-torch==0.11.1",
+    "litert-quantizer==0.12.0",
+    "litert-converter==0.6.0",
+    "torch==2.11.0",
+    "torchaudio==2.11.0",
+    "torchao==0.17.0",
+    "numpy==2.5.5",
+    "soundfile==0.14.0",
+    "safetensors==0.8.0",
+    "huggingface-hub",
+]
+
+[tool.uv]
+package = false
+environments = [
+    "sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "sys_platform == 'darwin' and platform_machine == 'arm64'",
+]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+torch = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux'" }]
+torchaudio = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux'" }]
+torchao = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux'" }]

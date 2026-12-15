@@ -330,6 +330,16 @@ This is an independent open-source project, not affiliated with or endorsed by G
 
 Run `uv run python scripts/convert.py google/magenta-realtime-2 --task mrt2-codec --size small` to build the MIDI-conditioned generator, SpectroStream codec and MusicCoCa style graphs on Linux CPU. [RealTime 2 interface and checks](docs/mrt2.md)
 
+## Inworld Voice Isolator
+
+Export offline and stateful realtime voice isolation for 48 kHz mono speech. The command checks both float32 LiteRT graphs against the pinned PyTorch implementation, including a 10.77-second continuous stream.
+
+```sh
+uv run --frozen python scripts/convert.py inworld/voice-isolator --revision 9b0285b3fe8403aa8e2f1dbb2165a80a4294c970 --out out/voice-isolator
+```
+
+The output includes a NumPy host for framing, spectral correction and overlap-add. The offline graph uses one-second windows. The realtime graph carries attention and Mamba state in 50-frame blocks. The optional dynamic int8 recipe failed the quiet-chunk checks. [Streaming interface, checks and replay](docs/voice-isolator.md)
+
 ## Magenta RealTime 3 audio codec, style embeddings and music generator
 
 Convert the 48 kHz stereo SpectroStream encoder, quantizer and decoder to streaming float32 LiteRT graphs. The same command includes Google’s five MusicCoCa style graphs and the Depthformer music generator. Add `--recipe float16` for a roughly 4.68 GB generator with float32 arithmetic.
