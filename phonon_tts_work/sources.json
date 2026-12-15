@@ -1,0 +1,80 @@
+{
+  "phonon": {
+    "repo": "gradium/phonon-31m-en",
+    "revision": "0a1604157a6c659480e779361a61f809451d0d49",
+    "files": {
+      "LICENSE": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
+      "README.md": "1418939e28d798889abdd73a9d6916ba1d404abc86a415dca2d34001226db681",
+      "chat_template.jinja": "7dbe65d426b02c082cdbb61e7db1d58a7a1f6152328dc929d971e3ce3ad932cc",
+      "config.json": "b5d0f88353638370d94035b7d73d7d6577c0554d78f8d7ecfd40490aae39ae85",
+      "default-voice.safetensors": "dc537478eaadc1a5257fcda2e3501ab81e14c111a5d95a5838f350db2afd0f1a",
+      "generation_config.json": "ffb086e8f531b10a43bfd17a56069f90b649171a55aae98b5e9a28c8411cffc0",
+      "model.safetensors": "8a04cf833cfe69b67c2ec968b2d31244655b9accc84ade9c0ebcc176f2074607",
+      "processor_config.json": "1ba08d75f0aba95fb494e8264e65e6b3e6b0b50981e1d49f183cb70eed58cfee",
+      "tokenizer.5.0.0.json": "28161547feed30fa70e9ce6da0b791835db9c9720683d87f17e0327f01687cc5",
+      "tokenizer.json": "691a00068fa7b989f2f3e5ae5daa2d1a5bb319f2d5360deafcfb19a8bb6e7936",
+      "tokenizer.model": "82e4572006d64d483317074c22c368e87779640b6f3a9dcd07b7caae32b030ce",
+      "tokenizer_config.json": "17d12cf8dee2891506648bb1d5657e26fb165263686d0e2ef311513488d6446f"
+    }
+  },
+  "mimi": {
+    "repo": "gradium/phonon-mimi",
+    "revision": "33519be1a8e61c6fa00c6e154e2d38e76a367919",
+    "files": {
+      "README.md": "113cc30c2dc2a4cd85db7f2a2a10bd3c353b19378cfc440c75ac7f1d2195299e",
+      "config.json": "b5d77c8b310363d12a198e951cc17f94f6c8247f9b057386477d036acf2d84dd",
+      "model.safetensors": "1a31d01ce2b87704baf3333a22432e449f9be61e497f8b5e107a5d9407994bdb"
+    }
+  },
+  "whisper": {
+    "repo": "openai/whisper-small.en",
+    "revision": "e8727524f962ee844a7319d92be39ac1bd25655a",
+    "files": {
+      "added_tokens.json": "560be47bea388757f8d4cc185c5d82067426cbb6361e38016dd90ddc01ab203a",
+      "config.json": "3441094addfb2a31ef62ea117e95bd6e437bbad8e93d3697fe420a4a6d3603a5",
+      "generation_config.json": "aad4e18c0fb1d063c5b38b4080cec3c4c8cdfff95e1de4797013470654a5a72a",
+      "merges.txt": "1ce1664773c50f3e0cc8842619a93edc4624525b728b188a9e0be33b7726adc5",
+      "model.safetensors": "6014ac49b506df900f66f4aca6b0801eed7245594ace97bcaf73e0ae5b863066",
+      "normalizer.json": "bf1c507dc8724ca9cf9903640dacfb69dae2f00edee4f21ceba106a7392f26dd",
+      "preprocessor_config.json": "9b5cd03a36fbb8a627c64d98a5b5b126ead95a77720723944487311f0110b666",
+      "special_tokens_map.json": "014f8f802366ed818919550be0ad9e35907327cb9e142e8aaa102420f460bda8",
+      "tokenizer.json": "5eb60cec1e77aeeb6869a2bb5a8e01a84c3fe5d072d75369343021fe6f5310d0",
+      "tokenizer_config.json": "14f84bdf4b9ecdbd4738ddc81c17a1baedfc02bb93c6e049c951e15a1b40b70d",
+      "vocab.json": "3ba3c3109ff33976c4bd966589c11ee14fcaa1f4c9e5e154c2ed7f99d80709e7"
+    }
+  },
+  "transformers": {
+    "repo": "https://github.com/huggingface/transformers",
+    "revision": "7c10499824af65dad91c0f7e0122ab6282d5994c",
+    "version": "5.27.1",
+    "files": {
+      "src/transformers/conversion_mapping.py": "603b9847d2e582bfed8c445a1b24f9b122f79c02c13b98984fe42224cca74a4c",
+      "src/transformers/models/gradium_phonon_tts/__init__.py": "46220401bdf8d5f113102bb5fb691d4a86afeaaf87f775aa756012d6fbef11e8",
+      "src/transformers/models/gradium_phonon_tts/configuration_gradium_phonon_tts.py": "4450374d9a0dafa272f3517c0b69db07af81622fa18fbf1749bc87c106ed7dc2",
+      "src/transformers/models/gradium_phonon_tts/generation_gradium_phonon_tts.py": "65c5394001b5d72c77830967481a4e0dfbd9c84bebbac8afd55908a9209285f9",
+      "src/transformers/models/gradium_phonon_tts/modeling_gradium_phonon_tts.py": "8fe4964ab350ef07561012e92c901c5fb777dec236e02c1bef468f977288f7f4",
+      "src/transformers/models/gradium_phonon_tts/modular_gradium_phonon_tts.py": "3f91264124b9e860296adbead62e646efc2634a05bcdfbd36e450e393de87120",
+      "src/transformers/models/pocket_tts/__init__.py": "5547641ababeb09c3ba824c61a345ed210e856091cb380b4e9cfa9a560bf0801",
+      "src/transformers/models/pocket_tts/configuration_pocket_tts.py": "51889ebc8783d284646f65b2a3b2b0ff2701be3b6e2087f89669d0a3355a2ccf",
+      "src/transformers/models/pocket_tts/feature_extraction_pocket_tts.py": "b173f4fe26be83cbb600db748e08c0e7569d43e657edfec0a51e18771a29c09d",
+      "src/transformers/models/pocket_tts/generation_pocket_tts.py": "d0342829f3a27ee9e0708960ffab81674bde38332bf207b9022acc8d2e6ee86a",
+      "src/transformers/models/pocket_tts/modeling_pocket_tts.py": "3c74b6ebf8f66dd2ce759e45731e2dbc406f10ac1bde2f5d666842d18517499d",
+      "src/transformers/models/pocket_tts/modular_pocket_tts.py": "6f1da056766420e5363d7a6e31d4708e434daee8156de51330a208321d28e08b",
+      "src/transformers/models/pocket_tts/processing_pocket_tts.py": "1cd416ca51fe100adab53cdbf7735c8c68a6b639b5600507bcb891f8b2e384ce",
+      "src/transformers/models/pocket_tts_audio_tokenizer/__init__.py": "b289cbb4c71b0a97392811c4c1345647ea3db41db31e86cd6051ca992655f0a3",
+      "src/transformers/models/pocket_tts_audio_tokenizer/configuration_pocket_tts_audio_tokenizer.py": "60128b5577c232b688713fc375d93bf66eda94d181ec5bc0d3a406e93a8970e3",
+      "src/transformers/models/pocket_tts_audio_tokenizer/modeling_pocket_tts_audio_tokenizer.py": "4cda7a6545d871eec9e2cdba4fe9697908500f341b664b1e897b2fac2f8e68bc",
+      "src/transformers/models/pocket_tts_audio_tokenizer/modular_pocket_tts_audio_tokenizer.py": "317b85e6305dec6956a55b3c3bd5a8febb8243a63f7e527a60534e0457cdca4a",
+      "src/transformers/models/whisper/__init__.py": "5743d0ccaf7986ecee9a22f8507f5511444403b04a4117b252603034ed404b6a",
+      "src/transformers/models/whisper/configuration_whisper.py": "0b801baaa0bfe0cd527fc4f4712fdc5e517883e20b801eeb8aad2556c4c29b48",
+      "src/transformers/models/whisper/english_normalizer.py": "e0fc3dc9373209dbecd5881dab6a9834f76cf21d8031914c8f4fa1c3a1288461",
+      "src/transformers/models/whisper/feature_extraction_whisper.py": "dcce2e7820be059e657a9e12a60e8a55cfd37b1a82ee202ca15fc7d0934374cb",
+      "src/transformers/models/whisper/generation_whisper.py": "1c3ae6cace0ceccd4f3daac4f49de62c8b24396aef0096c7b2ab8db822c69891",
+      "src/transformers/models/whisper/modeling_whisper.py": "1844ecf05ac0f6c4f7ba9018344b5a5a5730781dbc9a39a9f663310a91373fd1",
+      "src/transformers/models/whisper/processing_whisper.py": "940603025729c0ed1f0ddfb33be37320286476c20ed5482abd806e639a0230d6",
+      "src/transformers/models/whisper/tokenization_whisper.py": "0e2bff994c654cd7e210e9b1c02ccc16a37383481046387eeb6c19a9fd3be06d",
+      "src/transformers/processing_utils.py": "83513a995da1a7c9b011157f3ecee8409bf80118dd302ab87ab3a28388b812f7",
+      "src/transformers/tokenization_utils_tokenizers.py": "0a530628f2490f2ec8aec08bea8acc6434da7f195049efe0f76940ee0258cd60"
+    }
+  }
+}

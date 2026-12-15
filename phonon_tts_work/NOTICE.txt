@@ -1,0 +1,8 @@
+Gradium Phonon 31M English, Apache License 2.0
+gradium/phonon-31m-en @ 0a1604157a6c659480e779361a61f809451d0d49
+gradium/phonon-mimi @ 33519be1a8e61c6fa00c6e154e2d38e76a367919
+
+hf-to-litertlm converted the published weights into streaming LiteRT graphs,
+projected the bundled default voice and audio BOS, and extracted the text
+embedding table. The int8 recipe also quantizes eligible weights. Phonon
+builds on Pocket TTS and Mimi by Kyutai.

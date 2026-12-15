@@ -1,0 +1,9 @@
+{
+  "repo": "https://github.com/google-ai-edge/LiteRT",
+  "revision": "e017548d4fb39670fff2d0bb19293b94ad3fcfe2",
+  "files": {
+    "litert/prebuilt/android_arm64/libLiteRt.so": "8c1eb5ab26735f566330e88fdba1a76c9a152907fb48a07167d8b0220f02e247",
+    "litert/prebuilt/linux_x86_64/libLiteRt.so": "aa222d5de27e930a963ac32694229020f101c452aff298547b4676d03036f886",
+    "litert/prebuilt/linux_x86_64/libLiteRtWebGpuAccelerator.so": "b67f193ae6eb8ad3a15349f54aba696c97d6f981c92bc2eb1096cbe9e2835b25"
+  }
+}

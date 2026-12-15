@@ -129,6 +129,7 @@ from verify_quality import DEFAULT_VERIFIER  # noqa: E402
 import asr_route  # noqa: E402
 import chronos3_route  # noqa: E402
 import parler_route  # noqa: E402
+import phonon_tts_route  # noqa: E402
 import mrt3_route  # noqa: E402
 import sam3_route  # noqa: E402
 import segmentation_route  # noqa: E402
@@ -2512,7 +2513,7 @@ def convert_model(sources):
                          "vlm = a Qwen3.5 or Granite Docling v2 fast_vlm image bundle; text = use the text route; "
                          "asr = a standalone speech "
                          "recognition model -> a Speech2TextMetadata bundle (scripts/asr_route.py, "
-                         "docs/asr-route.md); tts = a Qwen3-TTS checkpoint or a LoRA release on one -> "
+                         "docs/asr-route.md); tts = Gradium Phonon English, a Qwen3-TTS checkpoint or a LoRA release on one -> "
                          ".tflite graphs and host tables (scripts/tts_route.py, docs/tts-route.md). "
                          "Without it, qwen3_5 or granite_docling with vision_config and vision tensors takes the vlm route, "
                          "a standalone speech recognition model_type takes the asr route "
@@ -2559,6 +2560,7 @@ def convert_model(sources):
     if ((args.task == sam3_route.TASK and args.model not in sam3_route.PINS)
             or any(args.task == r.task and args.model != r.model for r in mrt3_route.RELEASES.values())):
         args.task = None  # Let the standard model dispatch inspect this repo.
+    phonon = phonon_tts_route.selected(args.model, args.task)
     parler = args.task == "parler-tts" or (args.task is None and args.model in parler_route.PINS)
     ben3 = args.task == segmentation_route.TASK or (args.task is None and args.model == segmentation_route.MODEL)
     sam3 = sam3_route.selected(args.model, args.task)
@@ -2573,9 +2575,9 @@ def convert_model(sources):
         ap.exit(2, f"{ap.prog}: error: --recipe float16 is available for Magenta RealTime 3\n")
     if args.recipe == "fp16" and not (ben3 and args.model == segmentation_route.MODEL):
         ap.exit(2, f"{ap.prog}: error: --recipe fp16 is available for BEN3\n")
-    if args.recipe == "float32" and not (parler or sam3 or magenta or ben3):
-        ap.error("--recipe float32 is available for Parler-TTS, SAM 3, BEN3 and Magenta RealTime 3")
-    if parler or sam3 or magenta or ben3:
+    if args.recipe == "float32" and not (phonon or parler or sam3 or magenta or ben3):
+        ap.error("--recipe float32 is available for Phonon TTS, Parler-TTS, SAM 3, BEN3 and Magenta RealTime 3")
+    if phonon or parler or sam3 or magenta or ben3:
         args.recipe = args.recipe or "float32"
     else:
         args.recipe = args.recipe or ("int4" if gemma4 else "int8")
@@ -2616,6 +2618,8 @@ def convert_model(sources):
     write_report(report)
     # hf_xet stalls on multi-GB downloads on this host; plain HTTP is set before the import
     os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
+    if phonon:
+        sys.exit(phonon_tts_route.run(sys.modules[__name__], args, report, out_dir))
     if ben3:
         sys.exit(segmentation_route.run(sys.modules[__name__], args, report, out_dir))
     if magenta:

@@ -1,5 +1,7 @@
 # The TTS route (`--task tts`)
 
+Gradium Phonon 31M English uses a cached flow LM and a streaming Mimi decoder. [Phonon conversion and phone host](phonon-tts.md)
+
 For description-conditioned Parler-TTS checkpoints, see the [Parler-TTS route and CPU results](parler-tts.md).
 
 ```bash
