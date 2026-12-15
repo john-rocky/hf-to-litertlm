@@ -1,4 +1,5 @@
 """Export the author's two output heads with normalization in the graph."""
+import argparse
 import json
 import sys
 from pathlib import Path
@@ -58,7 +59,7 @@ def check_rewrites(model, fixtures, output):
     output.write_text(json.dumps(rows, indent=2) + "\n")
 
 
-def export(snapshot, output, fixtures=None, proof=None):
+def export(snapshot, output, fixtures=None, proof=None, upsample="transpose"):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from ben3_work.gpu_graph import rewrite
 
@@ -76,8 +77,14 @@ def export(snapshot, output, fixtures=None, proof=None):
         with TemporaryDirectory(dir=output.parent) as scratch:
             traced = Path(scratch) / "traced.tflite"
             litert_torch.convert(model, sample_kwargs={"pixels": pixels}).export(str(traced))
-            rewrite(traced, output)
+            rewrite(traced, output, upsample=upsample)
 
 
 if __name__ == "__main__":
-    export(*map(Path, sys.argv[1:]))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("snapshot", type=Path)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("fixtures", type=Path, nargs="?")
+    parser.add_argument("proof", type=Path, nargs="?")
+    parser.add_argument("--upsample", choices=("transpose", "subpixel"), default="transpose")
+    export(**vars(parser.parse_args()))

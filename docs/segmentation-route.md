@@ -12,6 +12,16 @@ uv run --frozen --extra segmentation python scripts/convert.py PramaLLC/BEN3 \
 
 Choose `float32` (default), `fp16`, or `int8`. Use a separate output directory for each recipe. The route fetches and verifies the pinned configuration, Python source and safetensors by SHA-256. To reuse a local snapshot, set `BEN3_SNAPSHOT` to the directory containing those three files. The output includes one model, its comparison JSON, `BEN3.lock.json` and `convert_report.json`.
 
+For GPUs that produce incorrect masks at `TRANSPOSE_CONV`, build the float32 subpixel variant in its own directory.
+
+```sh
+uv run --frozen --extra segmentation python scripts/convert.py PramaLLC/BEN3 \
+  --revision 65375e59851e9ce58ca5033bfa44f4ff75aa00d5 \
+  --task segmentation --recipe float32 --upsample subpixel --out out/ben3-subpixel
+```
+
+`ben3-subpixel.tflite` uses a stride-one `CONV_2D` followed by `DEPTH_TO_SPACE` for each of the three upsamplers. The convolution uses the checkpoint weights rearranged by output pixel offset, with the learned bias repeated for each offset. The default `--upsample transpose` keeps the original operators. On LiteRT 2.2.0 CPU (XNNPACK), the subpixel and default float32 graphs had identical ranking logits and selected-alpha IoU 1.0 on all eight photos. The largest absolute difference across the 24 ordered probability maps was 1.1921e-6.
+
 The graph includes ImageNet normalization, DINOv3 ViT-B/16, DPT, the mask sigmoid and the ranking head. The author reads hidden-state entries 2, 5, 8 and 11, discards the class and four register tokens, and reconstructs four 64 × 64 grids. These entries use the hidden-state tuple’s numbering, which includes the embedding output. The unused final encoder block has no path to either output and drops out during export. The author’s Python class loads the complete checkpoint. LiteRT-Torch 0.9.4 traces the segmentation module at the fixed input size. Two equivalent substitutions remove operations flagged by the GPU check. The rotary module reads the author’s precomputed sine and cosine at the 64 × 64 grid. A spatial mean replaces adaptive 1 × 1 average pooling in the score head. Before export, every one of the 24 maps and 24 logits matched the untouched PyTorch class exactly (maximum absolute difference 0). The checked route writes the per-image maxima to an equivalence JSON file.
 
 ## Original eight-photo CPU comparison
@@ -70,7 +80,7 @@ FP16 stores 127 weight buffers at half precision and keeps the rotary position t
 
 ## Android GPU coverage
 
-The original float32 graph on a Galaxy S26 left 42 of 938 ops on CPU. The three transposed convolutions shared opcode version 4 because the mask upsampler fused a ReLU. LiteRT 2.4.2 ML Drift accepts biased version 3. The export now emits the ReLU separately, preserves the learned biases and retains the transposed convolutions. [LiteRT operator versioning](https://github.com/google-ai-edge/LiteRT/blob/v2.4.2/tflite/converter/tools/versioning/op_version.cc)
+The original float32 graph on a Galaxy S26 left 42 of 938 ops on CPU. The three transposed convolutions shared opcode version 4 because the mask upsampler fused a ReLU. LiteRT 2.4.2 ML Drift accepts biased version 3. The default export emits the ReLU separately, preserves the learned biases and retains the transposed convolutions. [LiteRT operator versioning](https://github.com/google-ai-edge/LiteRT/blob/v2.4.2/tflite/converter/tools/versioning/op_version.cc)
 
 Each of the 11 used encoder blocks keeps its attention output and MLP down projection at `[1,4101,768]` through LayerScale. This preserves the token axis through ML Drift’s conversion of linear layers to 1×1 convolutions. In the mask head, one zero column extends the 1024² refinement filter from 3×3 to 3×4. Stride-one SAME padding still has one column on the left. This selects direct convolution and avoids a 288 MiB half-precision Winograd scratch buffer.
 

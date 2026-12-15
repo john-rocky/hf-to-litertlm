@@ -31,6 +31,10 @@ def opencv_available():
 def run(cv, args, report, out):
     command = cv.lock_command(MODEL, PIN, TASK, args.recipe)
 
+    upsample = args.upsample or "transpose"
+    if upsample == "subpixel":
+        command += " --upsample subpixel"
+
     def refuse(reason, message):
         cv.refuse(report, reason, message, command)
 
@@ -70,7 +74,7 @@ def run(cv, args, report, out):
 
     report["revision"] = PIN
     report["decisions"].update(task=TASK, model_type="ben3", precision=args.recipe,
-                               check_backend="cpu", verified_source=verified)
+                               upsample=upsample, check_backend="cpu", verified_source=verified)
     if args.check:
         report.update(status="accepted", stage=None)
         cv.write_report(report)
@@ -95,12 +99,13 @@ def run(cv, args, report, out):
     with TemporaryDirectory(dir=out) as scratch:
         temp = Path(scratch)
         fixtures = temp / "fixtures"
-        artifact = temp / f"ben3-{args.recipe}.tflite"
-        full = temp / "ben3-float32.tflite"
+        full = temp / ("ben3-subpixel.tflite" if upsample == "subpixel" else "ben3-float32.tflite")
+        artifact = full if args.recipe == "float32" else temp / f"ben3-{args.recipe}.tflite"
         if not args.build_only:
             execute("reference", "check.py", "reference", snapshot, fixtures)
         proof = temp / f"ben3-{args.recipe}-equivalence.json"
-        execute("export", "export.py", snapshot, full, *([] if args.build_only else [fixtures, proof]))
+        execute("export", "export.py", snapshot, full, *([] if args.build_only else [fixtures, proof]),
+                "--upsample", upsample)
         if args.recipe != "float32":
             execute("quantize", "quantize.py", full, artifact, args.recipe)
         comparison = temp / f"ben3-{args.recipe}-comparison.json"

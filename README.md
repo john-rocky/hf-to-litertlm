@@ -320,7 +320,7 @@ The generator comparison covers the greedy step (temperature 0, top-k 1) with th
 
 ## BEN3 background removal
 
-With the `segmentation` extra installed (`uv sync --extra segmentation`), `--task segmentation` converts the pinned `PramaLLC/BEN3` generator to one 1024 × 1024 LiteRT graph with three foreground masks and their ranking logits. FP32 passed all eight CPU comparisons. FP16 retained the selected mask on 8/8 photos at 208.51 MiB. [Build command and per-photo results](docs/segmentation-route.md)
+With the `segmentation` extra installed (`uv sync --extra segmentation`), `--task segmentation` converts the pinned `PramaLLC/BEN3` generator to one 1024 × 1024 LiteRT graph with three foreground masks and their ranking logits. Use `--upsample subpixel` with float32 to replace all three transposed convolutions. FP32 passed all eight CPU comparisons. FP16 retained the selected mask on 8/8 photos at 208.51 MiB. [Build command and per-photo results](docs/segmentation-route.md)
 
 ## SAM 3 image segmentation
 

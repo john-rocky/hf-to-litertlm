@@ -2498,6 +2498,8 @@ def convert_model(sources):
     ap.add_argument("--no-gate", action="store_true",
                     help="build and lock only, no exit gate and no check "
                          "(scripts/verify_lock.py rebuilds this way)")
+    ap.add_argument("--upsample", choices=("transpose", "subpixel"),
+                    help="BEN3 upsamplers (default: transpose). Subpixel uses CONV_2D and DEPTH_TO_SPACE in float32.")
     ap.add_argument("--size", choices=("small", "base"), help="Magenta RealTime 2 checkpoint size (default small)")
     ap.add_argument("--task", choices=("text", "asr", "vlm", "tts", "image-tagger", "forecast", "parler-tts", "image-segmentation", "mrt3-codec", "mrt2-codec", "segmentation"),
                     help="segmentation = pinned BEN3 foreground masks and ranking logits; "
@@ -2561,6 +2563,10 @@ def convert_model(sources):
     ben3 = args.task == segmentation_route.TASK or (args.task is None and args.model == segmentation_route.MODEL)
     sam3 = sam3_route.selected(args.model, args.task)
     magenta = mrt3_route.selected(args.model, args.task)
+    if args.upsample and not (ben3 and args.model == segmentation_route.MODEL):
+        ap.error("--upsample is available for BEN3")
+    if args.upsample == "subpixel" and args.recipe not in (None, "float32"):
+        ap.error("--upsample subpixel requires the BEN3 float32 recipe")
     if args.size and not (magenta and args.model == mrt3_route.MRT2.model):
         ap.error("--size is available for Magenta RealTime 2")
     if args.recipe == "float16" and not magenta:

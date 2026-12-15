@@ -94,6 +94,33 @@ def test_pinned_snapshot_and_default_precision(cv2_available, tmp_path, monkeypa
     assert report["revision"] == PIN
     assert report["recipe"] == "float32"
     assert report["decisions"]["task"] == "segmentation"
+    assert report["decisions"]["upsample"] == "transpose"
+
+
+def test_subpixel_route_passes_and_records_export_option(cv2_available, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import segmentation_route
+    from verify_lock import conversion_args
+
+    (tmp_path / "config.json").write_text('{"model_type":"ben3"}')
+    monkeypatch.setenv("BEN3_SNAPSHOT", str(tmp_path))
+    monkeypatch.setattr(segmentation_route, "SOURCE_HASHES", {})
+
+    def export(argv, env):
+        _, script, snapshot, artifact, *options = argv
+        assert script.name == "export.py" and snapshot == tmp_path
+        assert options == ["--upsample", "subpixel"]
+        artifact.write_bytes(b"test export")
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(segmentation_route, "subprocess", SimpleNamespace(run=export))
+    code, report = invoke(tmp_path, MODEL, "--upsample", "subpixel", "--no-gate", check=False)
+    assert code == 0 and report["decisions"]["upsample"] == "subpixel"
+    lock = json.loads((tmp_path / "BEN3.lock.json").read_text())
+    assert list(lock["artifacts"]) == ["ben3-subpixel.tflite"]
+    assert conversion_args(lock["command"]) == [
+        MODEL, "--revision", PIN, "--task", "segmentation", "--recipe", "float32", "--upsample", "subpixel",
+    ]
 
 
 def test_refuses_changed_source(cv2_available, tmp_path, monkeypatch):
@@ -185,3 +212,50 @@ def test_gpu_export_preserves_projection_axes_and_decoder_weights(tmp_path):
         padded = result.buffers[kernel.buffer].data.view("<f4").reshape(kernel.shape)
         np.testing.assert_array_equal(padded[:, :, :3], weights)
         assert not padded[:, :, 3].any()
+
+
+@pytest.mark.parametrize(("kernel", "stride", "pad"), [(2, 2, 0), (4, 2, 1), (4, 4, 0)])
+def test_subpixel_weights_match_torch_transpose_conv(kernel, stride, pad):
+    import torch
+    from torch.nn import functional as F
+    from ben3_work.gpu_graph import fb, subpixel_weights
+
+    generator = torch.Generator().manual_seed(13)
+    with torch.no_grad():
+        layer = torch.nn.ConvTranspose2d(3, 2, kernel, stride=stride, padding=pad)
+        layer.weight.normal_(generator=generator)
+        layer.bias.normal_(generator=generator)
+        pixels = torch.randn(2, 3, 5, 7, generator=generator)
+        # LiteRT stores OHWI weights and the phase index precedes the channel.
+        weights = layer.weight.permute(1, 2, 3, 0).numpy()
+        packed = subpixel_weights(weights, stride, fb.Padding.SAME if pad else fb.Padding.VALID)
+        weight = torch.from_numpy(packed).permute(0, 3, 1, 2)
+        phases = F.conv2d(pixels, weight, layer.bias.repeat(stride**2), padding=weight.size(2) // 2)
+        n, _, h, w = phases.shape
+        channels_first = phases.reshape(n, stride**2, 2, h, w).transpose(1, 2).reshape_as(phases)
+        torch.testing.assert_close(F.pixel_shuffle(channels_first, stride), layer(pixels))
+
+
+def test_subpixel_export_has_no_transpose_conv(tmp_path):
+    import litert_torch
+    import torch
+    from ai_edge_litert.interpreter import Interpreter
+    from ben3_work.gpu_graph import rewrite
+
+    layer = torch.nn.ConvTranspose2d(2, 3, 4, stride=2, padding=1).eval()
+    pixels = torch.randn(1, 2, 3, 5, generator=torch.Generator().manual_seed(5))
+    source, dest = tmp_path / "trace.tflite", tmp_path / "subpixel.tflite"
+    litert_torch.convert(layer, sample_args=(pixels,)).export(str(source))
+    original = Interpreter(model_path=str(source))
+    assert "TRANSPOSE_CONV" in [op["op_name"] for op in original._get_ops_details()]
+
+    rewrite(source, dest, upsample="subpixel")
+    result = Interpreter(model_path=str(dest))
+    kinds = [op["op_name"] for op in result._get_ops_details()]
+    assert "TRANSPOSE_CONV" not in kinds
+    assert kinds.count("CONV_2D") == kinds.count("DEPTH_TO_SPACE") == 1
+    result.allocate_tensors()
+    result.set_tensor(result.get_input_details()[0]["index"], pixels.numpy())
+    result.invoke()
+    actual = result.get_tensor(result.get_output_details()[0]["index"])
+    torch.testing.assert_close(torch.from_numpy(actual), layer(pixels))

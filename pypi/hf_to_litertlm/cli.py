@@ -96,7 +96,7 @@ def load_payload_script(payload_dir, name):
 def routing_args(argv):
     parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False, exit_on_error=False)
     parser.add_argument("model", nargs="?")
-    for option in ("revision", "out", "recipe", "min-correct", "gate-script", "max-minutes", "task"):
+    for option in ("revision", "out", "recipe", "min-correct", "gate-script", "max-minutes", "task", "upsample"):
         parser.add_argument(f"--{option}")
     try:
         return parser.parse_known_args(argv)[0]
