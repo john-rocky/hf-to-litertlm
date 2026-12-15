@@ -10,8 +10,8 @@ code (qwen3tts_work/ holds the hand-made 0.6B scripts this generalizes):
   talker/model.tflite (+ talker/model_quantized.tflite with --recipe int8 / int4)
       the talker transformer saved as a Qwen3ForCausalLM checkpoint and exported by litert-torch in float32
       (prefill_32 and decode, the embedder outside the graph: the host adds the 16 codebook embeddings and the text
-      track), then quantized by ai-edge-quantizer with the --recipe form for every op but the output projection
-      (talker_recipe: it stays float32). Its
+      track), then quantized by ai-edge-quantizer. The output projection stays float32. The 1.7B CustomVoice
+      int4 form uses weight-only int4 and float activations for the first attention key projection. Its
       multimodal RoPE gets the same position on all three streams, so it is plain RoPE. lm_head =
       [codec_head; identity] so decode's logits also carry the last hidden state, which seeds the code predictor
       (the identity's off-diagonal is 1e-6: blockwise int4 rejects all-zero blocks).
@@ -126,19 +126,23 @@ def rope_check(tc):
     return None
 
 
-def talker_recipe(recipe):
-    """The --recipe form for every op but the output projection, which stays float32: its rows carry the codec
-    logits and the identity readout of the last hidden state, which seeds the code predictor."""
+def talker_recipe(recipe, cfg=None):
+    """Keep the joint codec-logit and hidden-state readout in float32."""
     from ai_edge_quantizer import recipe as recipe_lib
 
     rec = (copy.deepcopy(recipe_lib.dynamic_wi8_afp32()) if recipe == "int8"
            else json.loads(INT4_RECIPE.read_text()))
     # litert-torch names the decode signature's output projection decode_logits_output
     rec.append({"regex": ".*logits.*", "operation": "FULLY_CONNECTED", "algorithm_key": "no_quantize"})
+    if (recipe == "int4" and cfg and cfg.get("tts_model_type") == "custom_voice"
+            and cfg.get("tts_model_size") == "1b7"):
+        # Keep float activations at the first key projection, where the CPU paths first diverge.
+        rec.append(dict(recipe_lib.weight_only_wi4_afp32()[0], regex=r"Qwen3DecoderLayer_0/[^;]*Linear_k_proj",
+                        operation="FULLY_CONNECTED"))
     return rec
 
 
-def export_talker(llm_dir, out, recipe, cache):
+def export_talker(llm_dir, out, recipe, cache, cfg=None):
     from litert_torch.generative.export_hf.export import export
 
     out.mkdir(parents=True, exist_ok=True)
@@ -150,7 +154,7 @@ def export_talker(llm_dir, out, recipe, cache):
     if recipe != "fp32":
         from ai_edge_quantizer import quantizer
         qt = quantizer.Quantizer(str(out / "model.tflite"))
-        qt.load_quantization_recipe(talker_recipe(recipe))
+        qt.load_quantization_recipe(talker_recipe(recipe, cfg))
         qt.quantize().export_model(str(out / "model_quantized.tflite"), overwrite=True)
     files = sorted(p.name for p in out.glob("*.tflite"))
     log(f"talker files: {files}")
@@ -513,7 +517,7 @@ def main():
     write_talker_llm(src, cfg, tc, out / "talker-llm")
     rec["seconds"]["talker_ckpt"] = round(time.time() - t0, 1)
     t0 = time.time()
-    rec["talker_files"] = export_talker(out / "talker-llm", out / "talker", a.recipe, a.cache)
+    rec["talker_files"] = export_talker(out / "talker-llm", out / "talker", a.recipe, a.cache, cfg)
     rec["seconds"]["talker_export"] = round(time.time() - t0, 1)
     save()
     t0 = time.time()
