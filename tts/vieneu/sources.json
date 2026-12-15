@@ -1,0 +1,91 @@
+{
+  "model": {
+    "repo": "pnnbao-ump/VieNeu-TTS-v3-Turbo",
+    "revision": "b5daee790bf7f94da74232259b4d8388dd2b80a7",
+    "files": {
+      "LICENSE": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
+      "NOTICE": "4c0d69be0767f7b813293d99c429798086fee427eb9bc90cba70bbb65d1e02d3",
+      "README.md": "5d5bb2de661fabc0e073b3b844dc131696fac3dddd5ea882d10fd9a849108eb7",
+      "config.json": "eee8e032cb936a60312f594a8156c086173a9c0255a545bd11a448f22a7c77ae",
+      "model.safetensors": "0ea96dbb5a7618814b10fde6b5027d9589bf91208f41b8954fdf184a608e9d2c",
+      "special_tokens_map.json": "07a6a4c4c05e7489f6911d37a5dad11fb80529f9dd07269fe4a4f8a21bbc84d6",
+      "tokenizer.json": "7ed8df3a1fa39a3a35a1ab4b72f9faa35980bea0b930ba4aa82f847d21c583af",
+      "tokenizer_config.json": "2627e5edf4af46487f6956581ef9bdf74f90d1eeb7fffaeda51031aa2d1b9d86"
+    }
+  },
+  "codec": {
+    "repo": "OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano",
+    "revision": "6aa02b01e445cc585582cf0ba480bc3ea6c8dd68",
+    "files": {
+      "README.md": "83cae343211c7c482433c9758f16fc9d17046a0cd450d185b473542e87e35ef8",
+      "__init__.py": "ed0b4910a5e53b1dfc3234cfcf96e2c6890d339f9134a3dfed8481d01b3768fd",
+      "config.json": "b38892f8ba00efc18af2ad9eca999c7603f871548c2e7f99258cb1cefc70ee06",
+      "configuration_moss_audio_tokenizer.py": "b2d67dc4581e70f4b69b2d7eccefe32581d0c5192fe4d97fe1830e94a255b8aa",
+      "model-00001-of-00001.safetensors": "34d9880d805eecb21bde975202b1c256dbd0eb98c8680b9d3aeffd2bc6ac2f67",
+      "model.safetensors.index.json": "2bf639e2c37c8502b1d0d92bf616b8108cb9975d42f587487a103682575b1d6d",
+      "modeling_moss_audio_tokenizer.py": "b14af7c188944da5101adbd4aaa9c3617d66b83507f0efbd6eb416381a105930"
+    }
+  },
+  "asr": {
+    "repo": "openai/whisper-small",
+    "revision": "973afd24965f72e36ca33b3055d56a652f456b4d",
+    "files": {
+      "added_tokens.json": "9715fd2243b6f06a5858b5e32950d2853f73dd5bc201aafcf76f5082a2d8acd1",
+      "config.json": "e6a2b489da1b5aed65a8eb8d1e7466fa867ad5643a8bc138ba708bd56b2875c4",
+      "generation_config.json": "71565b8ef50d0bf7a1193ed4bbed195b94e70c18894d81bba2f1233dcec3ab53",
+      "merges.txt": "2df2990a395e35e8dfbc7511e08c12d56018d8d04691e0133e5d63b21e154dc6",
+      "model.safetensors": "1d7734884874f1a1513ed9aa760a4f8e97aaa02fd6d93a3a85d27b2ae9ca596b",
+      "normalizer.json": "bf1c507dc8724ca9cf9903640dacfb69dae2f00edee4f21ceba106a7392f26dd",
+      "preprocessor_config.json": "9b5cd03a36fbb8a627c64d98a5b5b126ead95a77720723944487311f0110b666",
+      "special_tokens_map.json": "e67ae3a0aaa99abcd9f187138e12db1f65c16a14761c50ef10eef2c174a7a691",
+      "tokenizer.json": "27fc476bfe7f17299480be2273fc0608e4d5a99aba2ab5dec5374b4482d1a566",
+      "tokenizer_config.json": "2a4c4281cf9f51ac6ccc406fdc711a087afe6530f671fa7b80953edc498275ce",
+      "vocab.json": "8f680bba319e01a653d2e8a5dbc17a9157179e0576e6ce74ce0c06356c6e24f9"
+    }
+  },
+  "sdk": {
+    "version": "3.7.1",
+    "filename": "vieneu-3.7.1-py3-none-any.whl",
+    "url": "https://files.pythonhosted.org/packages/49/c2/dd6ef01d8a3121f32d669b7105ced6a31dfe4ab35754785f7eb37d62b769/vieneu-3.7.1-py3-none-any.whl",
+    "sha256": "218f50dbf592eb69c4936d9a1094134064eeae609b5638b7364805f8c5eb7b21",
+    "preset_asset_sha256": "0e3119d663c50e04855ebbe23b558e31759d3f9cd45c66abbaebfc79dad8984a",
+    "voices": [
+      "Adam",
+      "Anh Khôi",
+      "Kim Thanh",
+      "Mai Anh",
+      "Minh Quân",
+      "Minh Triết",
+      "Minh Đức",
+      "Mạnh Dũng",
+      "Mỹ Duyên",
+      "Ngọc Huyền",
+      "Ngọc Linh",
+      "Ngọc Trân",
+      "Phạm Tuyên",
+      "Quang Sơn",
+      "Quỳnh Anh",
+      "Thanh Bình",
+      "Thái Sơn",
+      "Thùy Dung",
+      "Thục Đoan",
+      "Trúc Ly",
+      "Xuân Vĩnh",
+      "Đoan Trang",
+      "Đức Trí"
+    ]
+  },
+  "phonemizer": {
+    "project": "sea-g2p",
+    "version": "0.9.1",
+    "distributions": {
+      "sea_g2p-0.9.1-cp310-abi3-macosx_10_12_x86_64.whl": "80c1bac1c791f6d92a0f82e14bcd390dfc96538202b70bcd843c0103c9c760b2",
+      "sea_g2p-0.9.1-cp310-abi3-macosx_11_0_arm64.whl": "685c906b47d420c1e212afb1fad1bc3c36aa9f6729e3e72d2e0aa38fc78e4f44",
+      "sea_g2p-0.9.1-cp310-abi3-manylinux_2_17_aarch64.manylinux2014_aarch64.whl": "47d01f303093a287e63de9bfb067593425ef65a161c16532c41f45afbcd93fd2",
+      "sea_g2p-0.9.1-cp310-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl": "d80682d652f080e0b3c3c33096e18823f98d1238a26805792443732286d2accf",
+      "sea_g2p-0.9.1-cp310-abi3-win32.whl": "3273e36cf2ff1883b88ed53dfe24d682c30b4d3efc6fe91d53acb0ff29f2f4ba",
+      "sea_g2p-0.9.1-cp310-abi3-win_amd64.whl": "b6d7c09afb83750abe61735ad2e60f5c20b4cdfac30b1b9b1904de9f64f10c32",
+      "sea_g2p-0.9.1.tar.gz": "9ecb286442c34c96b8a2f20bf32196c168271600a8bad1cf23825d0e1b8fb3da"
+    }
+  }
+}

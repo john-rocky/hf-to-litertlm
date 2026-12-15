@@ -2516,7 +2516,7 @@ def convert_model(sources):
                          ".tflite graphs and host tables (scripts/tts_route.py, docs/tts-route.md). "
                          "Without it, qwen3_5 or granite_docling with vision_config and vision tensors takes the vlm route, "
                          "a standalone speech recognition model_type takes the asr route "
-                         "and model_type qwen3_tts / spero-tts the tts route")
+                         "and model_type qwen3_tts / spero-tts / vieneu_v3_turbo the tts route")
     ap.add_argument("--voice",
                     help="tts route: the voice to convert, for a release with one adapter per voice "
                          "(default: the first by name), or the gate's speaker of a CustomVoice "

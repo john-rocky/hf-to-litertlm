@@ -56,6 +56,10 @@ PAYLOAD = [
     "pixai_work/fixtures/reference.py", "pixai_work/fixtures/render.py",
     "pixai_work/fixtures/cat.png", "pixai_work/fixtures/cup.png", "pixai_work/fixtures/night.png",
     "pixai_work/fixtures/sailboat.png",
+    "scripts/vieneu_route.py", "tts/asr_score.py", "docs/tts-route.md",
+    *("tts/vieneu/" + f for f in ("__init__.py", "graphs.py", "codec.py", "export.py", "runner.py",
+                                  "reference.py", "score.py", "gate.py", "sources.json",
+                                  "source/pyproject.toml", "source/uv.lock")),
     "scripts/tts_route.py",  # convert.py imports it
     "scripts/source_reference.py",  # convert.py runs it (the source model's run, --source-check) and imports it
     "scripts/gpu_scalars.py", "scripts/gpt2_export.py", "scripts/lfm2_gpu.py", "scripts/neox_gpu.py",

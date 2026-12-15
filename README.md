@@ -237,6 +237,8 @@ The same command converts transformers' `ParakeetForTDT` checkpoints: nvidia/par
 
 The same command converts Qwen3-TTS 12 Hz checkpoints (0.6B and 1.7B, Base and CustomVoice) and LoRA releases on them (cloud0day3/spero-1) to `.tflite` graphs and host tables, checked against the author's own qwen-tts output; `tts/qwen3_tts_runner.py` speaks with them ([docs/tts-route.md](docs/tts-route.md)).
 
+The VieNeu v3 Turbo route exports a cached backbone in float32 and int8, an acoustic predictor and a 48 kHz MOSS decoder. Its eight-sentence Vietnamese check compares preset speech against the author’s CPU pipeline. [Commands and measurements](docs/tts-route.md#vieneu-tts-v3-turbo)
+
 ## Parler-TTS Mini
 
 The checked Mini v1.1 conversion builds five float32 LiteRT graphs and two tokenizers. Given text and a voice description, they synthesize up to 44,544 samples of mono speech at 44,100 Hz. [Graph interfaces and WAV example](docs/parler-tts.md)

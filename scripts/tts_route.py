@@ -54,6 +54,7 @@ WER_MARGIN = 0.05  # each form's corpus WER may exceed the author's audio's by t
 # model types this route answers for: None = converted; a string = the refusal's reason
 TTS_TYPES = {
     "qwen3_tts": None,
+    "vieneu_v3_turbo": None,
     "spero-tts": None,
 }
 ADAPTER_FORMATS = {"spero-lora-v1"}
@@ -204,6 +205,9 @@ def run(cv, args, report, info, api, out_dir):
     cfg = json.loads(cfg_text)
     mt = cfg.get("model_type")
     report["decisions"]["model_type"] = mt
+    if mt == "vieneu_v3_turbo":
+        import vieneu_route
+        return vieneu_route.run(cv, args, report, out_dir)
     if mt not in TTS_TYPES or TTS_TYPES[mt]:
         why = TTS_TYPES.get(mt) or ("an ONNX-only release" if any(f.endswith(".onnx") for f in files) else
                                     "pickled .pt weights" if any(f.endswith(".pt") for f in files) else

@@ -10,7 +10,7 @@ uv run python scripts/convert.py Qwen/Qwen3-TTS-12Hz-0.6B-Base --task tts # a pl
 uv run python tts/qwen3_tts_runner.py out/spero-1/spero-1-litert "Hello there." --voice spero-f1 --out hello.wav
 ```
 
-`--task tts` is taken by default when `config.json` says `model_type` `qwen3_tts` or `spero-tts`. The route is
+`--task tts` is taken by default when `config.json` says `model_type` `qwen3_tts`, `spero-tts` or `vieneu_v3_turbo`. The route is
 `scripts/tts_route.py`; its docstring lists the steps.
 
 ## What it converts
@@ -21,7 +21,7 @@ uv run python tts/qwen3_tts_runner.py out/spero-1/spero-1-litert "Hello there." 
 | `qwen3_tts`, `tts_model_type` `custom_voice` | Qwen3-TTS 12 Hz CustomVoice | the config's named speakers (`--voice`) |
 | `spero-tts` | a LoRA release on a Qwen3-TTS base (`weights/manifest.json`, format `spero-lora-v1`) | the release's x-vector per voice (`--voice`, default the first by name) |
 
-Refused with a reason: `tts_model_type` `voice_design` (it speaks from instruct text, which the host loop does not
+The Qwen3-TTS writer refuses `tts_model_type` `voice_design` (it speaks from instruct text, which the host loop does not
 build), the 25 Hz codec, ONNX-only and pickled-weights releases, every other model type.
 
 ## Why it is not a .litertlm
@@ -103,3 +103,43 @@ the residual ones and gave the author's own transcripts (corpus WER 0.0769, the 
 form's speech is judged as speech, and int4 is the route's default talker form (`--recipe int8` gives the other).
 
 `tts_gate.json` and `tts_asr.json` hold every number; `<out>/tts_work/gate_wavs/` the audio.
+
+## VieNeu-TTS v3 Turbo
+
+The pinned VieNeu route uses the root checkpoint's 12-layer Qwen3 backbone, two-layer acoustic decoder and 16 residual codebooks. SDK 3.7.1 also supports an `update/` checkpoint with one acoustic layer and a speaker projection. Select the root revision below for the two-layer model. The default voice, Minh Quân, supplies acoustic reference codes from the SDK's preset assets. [Model card and license](https://huggingface.co/pnnbao-ump/VieNeu-TTS-v3-Turbo/tree/b5daee790bf7f94da74232259b4d8388dd2b80a7)
+
+```bash
+uv sync --frozen
+uv run --frozen python scripts/convert.py pnnbao-ump/VieNeu-TTS-v3-Turbo \
+  --revision b5daee790bf7f94da74232259b4d8388dd2b80a7 --task tts --recipe int8
+uv run --frozen --project tts/vieneu/source python -m tts.vieneu.runner \
+  out/VieNeu-TTS-v3-Turbo/VieNeu-TTS-v3-Turbo-litert \
+  'Hà Nội có nhiều hồ đẹp.' --precision int8 --out hanoi.wav
+```
+
+The converter recognizes `model_type=vieneu_v3_turbo` automatically. Each conversion exports both backbone precisions. `--voice` selects an SDK preset, `--check` checks dispatch and `--smoke` exercises the first sentence. `--no-gate` builds the graphs without fetching Whisper. The normal command saves the author's CPU codes and 48 kHz WAVs in `tts_work/reference/`, both LiteRT free runs in `tts_work/wavs/`, and the measurements in `tts_gate.json` and `tts_asr.json`. The source manifest pins every model, codec and ASR file by revision and SHA-256. It also pins the author's SDK wheel. [Source manifest](../tts/vieneu/sources.json) · [Reference environment](../tts/vieneu/source/uv.lock)
+
+| Component | Graph and host contract |
+|---|---|
+| Text and voice | The SDK phonemizer calls sea-g2p 0.9.1. The host tokenizes the phones, inserts style and text markers and appends the preset reference frames. It adds the tied text and per-book embedding tables in float32. |
+| Semantic backbone | `talker/model.tflite` (float32) and `talker/model_quantized.tflite` (dynamic int8 projection weights). One row per call for prompt and generation. The host appends the K/V deltas to the 1,024-position cache. |
+| Acoustic predictor | `mtp.tflite`. Slot zero receives the backbone state and predicts the text stop token. Slot one receives the speech-start embedding. The remaining slots receive the preceding book's embedding. Each frame takes 17 calls with shared weights and its own 17-position cache. The host includes the terminating frame. |
+| MOSS decoder | `codec_0.tflite` through `codec_3.tflite`. RLFQ lookup and projection are in the first graph. The four causal transformer stages keep their full sliding-window K/V histories across four-frame chunks. The last stage averages interleaved stereo to 3,840 mono samples per frame. The host pads the final chunk and trims the PCM to the actual frame count. |
+
+The CPU comparison used top-k 1, seed 2026, the SDK's 1.2 repetition penalty over 64 frames and its phoneme-dependent frame cap. Each precision generated its own frames. A frame matches when all 16 codes equal the PyTorch frame at that index. Extra and missing frames count as mismatches. Whisper small ran on CPU with Vietnamese transcription, greedy decoding and NFC case folding. WER counts edits in whitespace-separated Vietnamese orthographic tokens after punctuation removal, preserving tone marks. [Pinned multilingual Whisper small](https://huggingface.co/openai/whisper-small/tree/973afd24965f72e36ca33b3055d56a652f456b4d)
+
+| Sentence | Float32 exact frames | Int8 exact frames | Reference WER | Float32 WER | Int8 WER |
+|---|---:|---:|---:|---:|---:|
+| Xin chào, rất vui được gặp bạn. | 29/29 | 3/30 | 0/7 | 0/7 | 1/7 |
+| Sáng nay mẹ đi chợ mua rau. | 25/25 | 0/25 | 2/7 | 2/7 | 2/7 |
+| Hà Nội có nhiều hồ đẹp. | 26/26 | 1/26 | 0/6 | 0/6 | 0/6 |
+| Bạn có muốn uống một tách trà không? | 24/24 | 1/28 | 2/8 | 2/8 | 2/8 |
+| Chiếc xe buýt dừng lại trước cổng trường. | 26/26 | 1/27 | 3/8 | 3/8 | 3/8 |
+| Ngoài trời đang mưa, em nhớ mang ô nhé. | 35/35 | 2/35 | 3/9 | 3/9 | 1/9 |
+| Chúng tôi đi bộ dọc bờ sông. | 23/23 | 4/23 | 1/7 | 1/7 | 1/7 |
+| Ngày mai cả nhà sẽ về thăm ông bà. | 26/26 | 1/27 | 1/9 | 1/9 | 1/9 |
+| **Total** | **214/214** | **13/221** | **12/61** | **12/61** | **11/61** |
+
+The float32 codec's largest per-sentence PCM RMSE against MOSS was 4.77 × 10⁻⁷ on identical codes. The gate also records per-book-token agreement, agreement with preceding reference frames fed back, waveform correlation and generated lengths.
+
+Linux LiteRT 2.4.2 WebGPU on Mesa llvmpipe (Vulkan, FP32 precision) fully delegated and invoked all seven graphs. The masks use a finite −10,000 bias, and grouped backbone attention uses rank-three batched matrix multiplies. In the first full utterance, the GPU float32 run matched all 29 CPU frames. The int8 GPU run matched 3 frames and produced 33 frames to the CPU's 30. Use the CPU int8 path to replay the int8 table above. Handset latency and memory require device measurements.

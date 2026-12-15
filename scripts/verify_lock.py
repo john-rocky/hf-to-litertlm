@@ -157,6 +157,7 @@ def main():
         "image-tagger": "PixAI",
         "forecast": "Chronos-3",
         "parler-tts": "Parler-TTS",
+        "vieneu-tts": "VieNeu v3 Turbo",
     }.get(lock.get("task"))
     if artifact_family:
         expected, rebuilt = lock["artifacts"], new["artifacts"]
