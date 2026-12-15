@@ -2491,7 +2491,10 @@ def convert_model(sources):
                     help="kill the run after this many minutes (the report names the stage)")
     ap.add_argument("--curated", action="store_true",
                     help="run this repo's hand-made recipe (recipes/curated_index.json -> "
-                         "scripts/reproduce_llm.sh) instead of the generic path; no lock")
+                         "scripts/reproduce_llm.sh) and write a replayable lock for each bundle")
+    ap.add_argument("--curated-key", help="require this shell case when replaying --curated")
+    ap.add_argument("--curated-input", action="append", default=[], metavar="REPO@SHA",
+                    help="pin an additional input of a multi-repo curated case (recorded for replay)")
     ap.add_argument("--no-gate", action="store_true",
                     help="build and lock only, no exit gate and no check "
                          "(scripts/verify_lock.py rebuilds this way)")
@@ -2517,6 +2520,10 @@ def convert_model(sources):
                          "(default: the first by name), or the gate's speaker of a CustomVoice "
                          "checkpoint")
     args = ap.parse_args()
+    if (args.curated_key or args.curated_input) and not args.curated:
+        ap.error("--curated-key and --curated-input require --curated")
+    if args.curated and Path(args.model).is_dir():
+        ap.error("--curated requires an indexed Hub ID, not an unpinned local source directory")
     args.build_only = args.no_gate
     args.check_script = args.gate_script
     if args.task == "vlm" and (args.curated or args.gate_script):
@@ -2597,7 +2604,7 @@ def convert_model(sources):
             sys.exit(3)
         if previous.get("failed_comparison") == release.failure:
             report["failed_comparison"] = release.failure
-    else:
+    elif not args.curated:
         retire_report_identities(report, keep_build_locks=args.check)
     _REPORT = report
     write_report(report)
@@ -2623,7 +2630,7 @@ def convert_model(sources):
         files = {p.name for p in folder.iterdir() if p.is_file()}
         sys.exit(pixai_route.run(sys.modules[__name__], args, report, None, out_dir, cfg, files,
                                  local_source=folder))
-    if gemma4:
+    if gemma4 and not args.curated:
         return run_gemma4(args, report, out_dir, name)
 
     # ---------------- entry gate ----------------
@@ -2660,9 +2667,11 @@ def convert_model(sources):
                    f"git clone {REPO_URL} && cd hf-to-litertlm && "
                    f"bash scripts/reproduce_llm.sh {key} (REPRODUCE.md)")
         if args.curated:
-            print(f"--curated: bash scripts/reproduce_llm.sh {key} (no lock on this path)")
-            write_report(report)
-            os.execvp("bash", ["bash", str(REPO_ROOT / "scripts" / "reproduce_llm.sh"), key])
+            import curated_build
+            try:
+                sys.exit(curated_build.run(sys.modules[__name__], args, report, api, key, out_dir))
+            except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+                fail(str(exc), stage=report["stage"])
         print(f"NOTE: this repo ships a hand-made recipe for {args.model}: "
               f"bash scripts/reproduce_llm.sh {key} (REPRODUCE.md); continuing on the "
               "generic path (--curated runs that recipe instead)")

@@ -115,8 +115,13 @@ def main():
               f"here {here['sha256'][:12]}); its guards change bytes — rebuilding anyway")
 
     try:
-        merged_voice = (lock["recipe"].get("merge") or {}).get("voice")
-        recorded_args = conversion_args(lock["command"], merged_voice=merged_voice)
+        if lock.get("kind") == "curated-build":
+            from curated_build import replay
+            recorded_args, lock_file = replay(convert, lock)
+        else:
+            merged_voice = (lock["recipe"].get("merge") or {}).get("voice")
+            recorded_args = conversion_args(lock["command"], merged_voice=merged_voice)
+            lock_file = f"{name}.lock.json"
     except (KeyError, TypeError, ValueError) as exc:
         print(f"FAIL lock command: {exc}")
         result.update(verdict="FAIL", error=f"lock command: {exc}")
@@ -132,7 +137,7 @@ def main():
     t0 = time.time()
     proc = subprocess.run(cmd)
     result["rebuild_seconds"] = round(time.time() - t0)
-    new_lock = tmp / f"{name}.lock.json"
+    new_lock = tmp / lock_file
     if proc.returncode != 0 or not new_lock.exists():
         print(f"FAIL rebuild: scripts/convert.py exit {proc.returncode} (output kept in {tmp})")
         result.update(verdict="FAIL", rebuild_dir=str(tmp))
@@ -166,6 +171,10 @@ def main():
         a, b = lock["bundle"], new["bundle"]
         result["sha256"] = {"lock": a["sha256"], "rebuild": b["sha256"]}
         matches = a["sha256"] == b["sha256"]
+        if lock.get("kind") == "curated-build":
+            matches = (matches and a["size"] == b["size"] and a["file"] == b["file"]
+                       and new.get("kind") == "curated-build"
+                       and new["source"] == lock["source"] and new["recipe"] == lock["recipe"])
         summary = f"{a['file']} {a['size']:,} B sha256 {a['sha256']}"
 
     if matches:

@@ -110,9 +110,16 @@ The default is the stock exporter with no per-architecture layer (measured on un
 model_ext and generic paths; the stock export embeds the derivative's own chat template). `recipes/curated_index.json`
 maps Hub ids that this repo ships with a hand-made recipe to their `scripts/reproduce_llm.sh` key; `convert.py` prints
 that pointer and continues on the generic path unless `--curated` is given. Hybrid families without a released
-exporter route to the pinned family recipe (the checkout command of the family recipe is printed when the installed exporter lacks the family). Curated and family outputs carry no lock yet.
+exporter route to the pinned family recipe (the checkout command of the family recipe is printed when the installed exporter lacks the family). Family builds write replayable locks.
 From the package, the family recipes (granite-4.0-h, Falcon-H1, Zamba2, Nemotron-H: `HYBRID_RECIPE` in `convert.py`)
-and `--curated` refuse before any weight file is downloaded and name the clone.
+and `--curated` require a clone.
+
+For example, `uv run python scripts/convert.py Qwen/Qwen3-1.7B --curated --out run1` verifies the
+source files at the resolved commit and runs the indexed shell case in a private directory. Each
+bundle under `run1/curated/` has an adjacent `.lock.json`. Pass any one of them to
+`uv run python scripts/verify_lock.py` to replay the case and compare that bundle. Later runs in the same
+output directory publish to `curated-2/`, `curated-3/`, and so on. The lock command pins the case
+key and every input revision, including the companion checkpoint for the two Qwen2.5-3B IDs. The case supplies the quantization settings.
 
 ## Chat template: the form the 0.18 runtime renders
 

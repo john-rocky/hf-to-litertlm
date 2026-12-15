@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Regenerate recipes/curated_index.json: Hub id -> scripts/reproduce_llm.sh key, for every key in
-that script's KEYS whose case line names a Hub repo. scripts/convert.py prints the pointer when it
+that script's KEYS that uses an in-tree curated exporter and names a Hub repo. scripts/convert.py prints the pointer when it
 is asked to convert one of these repos (and runs the recipe with --curated).
 
     python3 scripts/gen_curated_index.py          # rewrite the index
@@ -29,9 +29,13 @@ def build():
     body = text[text.index('case "$key" in'):text.index("  esac")]
     arms = list(re.finditer(r"^  ([a-z0-9][a-z0-9._-]*)\)", body, flags=re.MULTILINE))
     ids_by_key = {}
+    curated = set()
     for n, m in enumerate(arms):
         end = arms[n + 1].start() if n + 1 < len(arms) else len(body)
         code = "\n".join(line.split("#", 1)[0] for line in body[m.end():end].splitlines())
+        # Delegated bash drivers can take Hub IDs too, but own their downloads and outputs.
+        if any(driver in code for driver in ("$EXPORT ", "scripts/convert_nanbeige42.py ", "spark_work/convert_spark.py ")):
+            curated.add(m.group(1))
         ids = []
         for org, name in TOKEN.findall(code):
             if (ROOT / org).exists() or EXT.search(name) or f"{org}/{name}" in ids:
@@ -42,6 +46,8 @@ def build():
     for key in keys:
         if not ids_by_key.get(key):
             without.append(key)
+        if key not in curated:
+            continue
         for hub_id in ids_by_key.get(key, []):
             models.setdefault(hub_id, key)
     return {

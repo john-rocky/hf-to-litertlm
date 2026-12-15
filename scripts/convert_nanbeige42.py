@@ -409,6 +409,9 @@ def main():
   # kwargs and ExportableModuleConfig then defaults to 'dynamic_wi8_afp32' (int8). See
   # scripts/export_simple_template.py for the source trail (litert-torch 0.9.3 / 0.9.4).
   quant_recipe = "none" if quant.upper() in ("NONE", "FP32") else quant
+  if os.environ.get("HF2L_CURATED_UUID"):
+    from curated_build import pin_header
+    pin_header(os.path.join(out_dir, "model.litertlm"))
   export(
       model=model_id,
       output_dir=out_dir,

@@ -129,6 +129,15 @@ def verify_sections(src, dst):
   return fails
 
 
+def unpack(path, directory):
+  if os.environ.get("HF2L_CURATED_UUID"):
+    from litert_lm_builder import litertlm_builder
+    litertlm_builder.unpack(path, directory)
+  else:
+    subprocess.run([LT, "unpack", path, "--output-dir", directory, "--allow-overwrite"],
+                   check=True, stdout=subprocess.DEVNULL)
+
+
 def main():
   ap = argparse.ArgumentParser()
   ap.add_argument("src")
@@ -141,8 +150,7 @@ def main():
 
   work = tempfile.mkdtemp(prefix="chanfix_")
   try:
-    subprocess.run([LT, "unpack", args.src, "--output-dir", work, "--allow-overwrite"],
-                   check=True, stdout=subprocess.DEVNULL)
+    unpack(args.src, work)
     before = tflite_hashes(work)
     pb = os.path.join(work, "LlmMetadataProto.pbtext")
     s = open(pb).read()
@@ -158,13 +166,18 @@ def main():
     open(pb, "w").write(
         s + f'channels {{\n  channel_name: "{args.name}"\n'
             f'  start: "{esc_start}"\n  end: "{esc_end}"\n}}\n')
-    subprocess.run([LT, "pack", work, "--output", args.dst, "--allow-overwrite"],
-                   check=True, stdout=subprocess.DEVNULL)
+    if os.environ.get("HF2L_CURATED_UUID"):
+      from curated_build import pin_header
+      from litert_lm_builder import litertlm_builder
+      pin_header(args.dst)
+      litertlm_builder.pack(os.path.join(work, "model.toml"), args.dst)
+    else:
+      subprocess.run([LT, "pack", work, "--output", args.dst, "--allow-overwrite"],
+                     check=True, stdout=subprocess.DEVNULL)
 
     verify = tempfile.mkdtemp(prefix="chanverify_")
     try:
-      subprocess.run([LT, "unpack", args.dst, "--output-dir", verify, "--allow-overwrite"],
-                     check=True, stdout=subprocess.DEVNULL)
+      unpack(args.dst, verify)
       after = tflite_hashes(verify)
     finally:
       shutil.rmtree(verify, ignore_errors=True)

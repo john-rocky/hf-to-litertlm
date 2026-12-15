@@ -366,6 +366,9 @@ quant_recipe = "none" if quant.upper() in ("NONE", "FP32") else quant
 # PREFILL takes a comma-separated ladder ("1024,512,...,1"); a single value stays valid.
 # The engine picks the tightest chunk per prompt, so a sparse ladder forces padded
 # chunks — a TTFT cost for every model and a state-corruption hazard for hybrids.
+if os.environ.get("HF2L_CURATED_UUID"):
+  from curated_build import pin_header
+  pin_header(os.path.join(out_dir, "model.litertlm"))
 export(
     model=model_id,
     output_dir=out_dir,

@@ -19,12 +19,18 @@ set -euo pipefail
 # keeps or drops a reply's final punctuation mark by that order: pin the hash seed for every export below
 # (scripts/convert.py does the same). `python -I` ignores it, so the exports here do not run under -I.
 export PYTHONHASHSEED=0
-cd "$(dirname "$0")/.."
+cd "${HF2L_CURATED_WORK:-$(dirname "$0")/..}"
 PY="${PY:-$HOME/venvs/ltconv040dev/bin/python}"
 EXPORT="$PY scripts/export_simple_template.py"
 SM=src_models
 
 dl() { # dl <hf_id> <local_dir>  — download once if missing
+  if [ -n "${HF2L_CURATED_WORK:-}" ]; then
+    # The launcher has staged a verified, private directory under the literal Hub ID.
+    [ -d "$1" ] || { echo "missing pinned curated source: $1" >&2; return 1; }
+    ln -s "$PWD/$1" "$2"
+    return
+  fi
   [ -d "$2" ] || $PY -c "from huggingface_hub import snapshot_download; snapshot_download('$1', local_dir='$2')"
 }
 
