@@ -306,6 +306,70 @@ def export_mtp(model, dims, out_path, checks):
 
 
 # ---------------------------------------------------------------- codec
+def prepare_codec_for_gpu(path, part):
+    """Preserve the codec's CPU arithmetic in LiteRT GPU softmax and channel scaling."""
+    from collections import Counter
+    from tempfile import TemporaryDirectory
+
+    sys.path.insert(0, str(REPO_ROOT / "tools/gpu_graph"))
+    from gpu_graph_retrofit import OP, fb, load_tflite, write_tflite
+
+    model, data_start, size = load_tflite(path)
+    graph = model.subgraphs[0]
+    codes = [max(c.builtinCode, c.deprecatedBuiltinCode) for c in model.operatorCodes]
+    changed = False
+    if part == "A":
+        scores = {op.inputs[0] for op in graph.operators if codes[op.opcodeIndex] == OP.SOFTMAX}
+        mask_terms = {i for op in graph.operators if codes[op.opcodeIndex] == OP.ADD and op.outputs[0] in scores
+                      for i in op.inputs}
+        for op in graph.operators:
+            if codes[op.opcodeIndex] != OP.SELECT_V2 or op.outputs[0] not in mask_terms:
+                continue
+            predicate, allowed, blocked = (graph.tensors[i] for i in op.inputs)
+            if (predicate.type != fb.TensorType.BOOL or len(predicate.shape) != 4
+                    or allowed.type != fb.TensorType.FLOAT32 or blocked.type != fb.TensorType.FLOAT32
+                    or len(allowed.shape) or len(blocked.shape)):
+                continue
+            yes, no = (model.buffers[t.buffer].data for t in (allowed, blocked))
+            if yes is None or no is None or yes.view("<f4").item() != 0 or not np.isneginf(no.view("<f4").item()):
+                continue
+            # The first four keys can all be masked. Online softmax subtracts
+            # their maximum before it reaches a visible key: -inf - -inf is NaN.
+            # Keep SELECT in the graph and give only its false arm a finite value.
+            replacement = copy.copy(blocked)
+            replacement.buffer = len(model.buffers)
+            model.buffers.append(fb.BufferT(data=np.array([-10000], dtype="<f4").view(np.uint8)))
+            op.inputs[2] = len(graph.tensors)
+            graph.tensors.append(replacement)
+            changed = True
+    elif part == "B":
+        uses = Counter(i for op in graph.operators for i in op.inputs)
+        for fc, scale in zip(graph.operators, graph.operators[1:]):
+            if codes[fc.opcodeIndex] != OP.FULLY_CONNECTED or codes[scale.opcodeIndex] != OP.MUL:
+                continue
+            projected, = fc.outputs
+            if projected not in scale.inputs or uses[projected] != 1 or projected in graph.outputs:
+                continue
+            inp, out = graph.tensors[fc.inputs[0]], graph.tensors[projected]
+            scaled = graph.tensors[scale.outputs[0]]
+            # The converter flattened [1,T,C] to [T,C] for FC, then restored rank
+            # by broadcasting in MUL. LiteRT GPU maps the T axis differently at rank two.
+            if (len(inp.shape) == 3 and inp.shape[0] == 1 and len(out.shape) == 2
+                    and tuple(scaled.shape) == (1, *out.shape) and inp.shape[1] == out.shape[0]):
+                fc.builtinOptions.keepNumDims = True
+                out.shape = scaled.shape.copy()
+                if out.shapeSignature is not None:
+                    out.shapeSignature = scaled.shapeSignature
+                changed = True
+    else:
+        raise ValueError(f"unknown codec part {part}")
+    if changed:
+        with TemporaryDirectory(dir=path.parent) as tmp:
+            fixed = Path(tmp) / path.name
+            write_tflite(model, path, data_start, size, fixed)
+            fixed.replace(path)
+
+
 def export_codec(src, out, checks):
     import torch
     import litert_torch
@@ -359,6 +423,8 @@ def export_codec(src, out, checks):
     pa, pb = out / f"codec_partA_T{ta}.tflite", out / f"codec_partB_T{tb}.tflite"
     litert_torch.convert(a, (torch.zeros(1, nq, ta, dtype=torch.int32),)).export(str(pa))
     litert_torch.convert(b, (torch.zeros(1, hid.shape[1], tb),)).export(str(pb))
+    prepare_codec_for_gpu(pa, "A")
+    prepare_codec_for_gpu(pb, "B")
     ra = Interpreter(model_path=str(pa), num_threads=4).get_signature_runner()
     rb = Interpreter(model_path=str(pb), num_threads=4).get_signature_runner()
     # the runner's chunking (tts/qwen3_tts_runner.py decode) on 300 random frames against one-shot torch decode

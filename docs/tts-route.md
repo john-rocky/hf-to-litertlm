@@ -57,6 +57,11 @@ one-shot decode (correlation, the lowest of four sentences): the whole decoder i
 of left context (the 0.6B release's form) 0.970, 128 / 72 0.9992, 200 / 136 1.000000; the convnet half alone on
 one-shot hidden states, 64 / 8 1.000000. So only the transformer half needs the long window.
 
+For LiteRT 2.4.2 GPU decoding, select FP32 for both codec models. Part A selects a finite
+attention bias (−10,000) for blocked keys. Part B keeps the frame axis on the two ConvNeXt
+output projections before multiplying by the learned channel scales. Both changes preserve
+the existing graph signatures and window sizes.
+
 ## Adapter releases (spero-tts)
 
 The manifest names the base and its commit, an anchor adapter and one adapter per voice (`stack_on_anchor`), each
