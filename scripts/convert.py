@@ -128,6 +128,7 @@ from failure_line import failure, first_line  # noqa: E402
 from verify_quality import DEFAULT_VERIFIER  # noqa: E402
 import asr_route  # noqa: E402
 import chronos3_route  # noqa: E402
+import kokoro_route  # noqa: E402
 import parler_route  # noqa: E402
 import phonon_tts_route  # noqa: E402
 import mrt3_route  # noqa: E402
@@ -2502,8 +2503,9 @@ def convert_model(sources):
     ap.add_argument("--upsample", choices=("transpose", "subpixel"),
                     help="BEN3 upsamplers (default: transpose). Subpixel uses CONV_2D and DEPTH_TO_SPACE in float32.")
     ap.add_argument("--size", choices=("small", "base"), help="Magenta RealTime 2 checkpoint size (default small)")
-    ap.add_argument("--task", choices=("text", "asr", "vlm", "tts", "image-tagger", "forecast", "parler-tts", "image-segmentation", "mrt3-codec", "mrt2-codec", "segmentation"),
-                    help="segmentation = pinned BEN3 foreground masks and ranking logits; "
+    ap.add_argument("--task", choices=("text", "asr", "vlm", "tts", "image-tagger", "forecast", "parler-tts", "kokoro-tts", "kokoro-enroll", "image-segmentation", "mrt3-codec", "mrt2-codec", "segmentation"),
+                    help="kokoro-enroll = INNO speaker enrollment; kokoro-tts = pinned Kokoro generator and preset voice; "
+                         "segmentation = pinned BEN3 foreground masks and ranking logits; "
                          "mrt2-codec = pinned RealTime 2 MIDI generator, codec and style graphs; "
                          "mrt3-codec = pinned SpectroStream codec, MusicCoCa style graphs and Depthformer generator (stage 2); "
                          "image-segmentation = text-prompted SAM 3 instances; "
@@ -2519,7 +2521,7 @@ def convert_model(sources):
                          "a standalone speech recognition model_type takes the asr route "
                          "and model_type qwen3_tts / spero-tts / vieneu_v3_turbo the tts route")
     ap.add_argument("--voice",
-                    help="tts route: the voice to convert, for a release with one adapter per voice "
+                    help="Kokoro preset (default af_heart), or Qwen3-TTS voice to convert, for a release with one adapter per voice "
                          "(default: the first by name), or the gate's speaker of a CustomVoice "
                          "checkpoint")
     args = ap.parse_args()
@@ -2561,6 +2563,7 @@ def convert_model(sources):
             or any(args.task == r.task and args.model != r.model for r in mrt3_route.RELEASES.values())):
         args.task = None  # Let the standard model dispatch inspect this repo.
     phonon = phonon_tts_route.selected(args.model, args.task)
+    kokoro = kokoro_route.selected(args.model, args.task)
     parler = args.task == "parler-tts" or (args.task is None and args.model in parler_route.PINS)
     ben3 = args.task == segmentation_route.TASK or (args.task is None and args.model == segmentation_route.MODEL)
     sam3 = sam3_route.selected(args.model, args.task)
@@ -2573,11 +2576,11 @@ def convert_model(sources):
         ap.error("--size is available for Magenta RealTime 2")
     if args.recipe == "float16" and not magenta:
         ap.exit(2, f"{ap.prog}: error: --recipe float16 is available for Magenta RealTime 3\n")
-    if args.recipe == "fp16" and not (ben3 and args.model == segmentation_route.MODEL):
-        ap.exit(2, f"{ap.prog}: error: --recipe fp16 is available for BEN3\n")
-    if args.recipe == "float32" and not (phonon or parler or sam3 or magenta or ben3):
-        ap.error("--recipe float32 is available for Phonon TTS, Parler-TTS, SAM 3, BEN3 and Magenta RealTime 3")
-    if phonon or parler or sam3 or magenta or ben3:
+    if args.recipe == "fp16" and not (kokoro or (ben3 and args.model == segmentation_route.MODEL)):
+        ap.exit(2, f"{ap.prog}: error: --recipe fp16 is available for BEN3 and Kokoro\n")
+    if args.recipe == "float32" and not (phonon or parler or sam3 or magenta or ben3 or kokoro):
+        ap.error("--recipe float32 is available for Phonon TTS, Kokoro, Parler-TTS, SAM 3, BEN3 and Magenta RealTime 3")
+    if phonon or parler or sam3 or magenta or ben3 or kokoro:
         args.recipe = args.recipe or "float32"
     else:
         args.recipe = args.recipe or ("int4" if gemma4 else "int8")
@@ -2620,6 +2623,8 @@ def convert_model(sources):
     os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
     if phonon:
         sys.exit(phonon_tts_route.run(sys.modules[__name__], args, report, out_dir))
+    if kokoro:
+        sys.exit(kokoro_route.run(sys.modules[__name__], args, report, out_dir))
     if ben3:
         sys.exit(segmentation_route.run(sys.modules[__name__], args, report, out_dir))
     if magenta:

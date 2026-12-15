@@ -4,6 +4,7 @@
     hf-to-litertlm verify out/<model>/<model>.lock.json   rebuild from the lock: MATCH = the same bytes
     hf-to-litertlm check out/<model>/<model>_int8.litertlm   load it on litert-lm (CPU), an echo prompt
 
+For hexgrad/Kokoro-82M, --task kokoro-tts writes the preset generator. --voice chooses a voice pack.
 For PramaLLC/BEN3, --task segmentation writes one foreground-mask .tflite graph and its CPU comparison.
 For the pinned SAM 3 image detector (facebook/sam3), the first form writes .tflite graphs, a pair comparison
 against Transformers, sam3.lock.json and convert_report.json. For text models it writes

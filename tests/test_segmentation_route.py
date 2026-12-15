@@ -47,8 +47,8 @@ def test_missing_extra_stops_before_download(tmp_path, monkeypatch, capsys):
 
 
 @pytest.mark.parametrize(("model", "recipe", "task_args", "supported"), [
-    ("google/magenta-realtime-3", "fp16", [], "BEN3"),
-    ("other/model", "fp16", ["--task", "segmentation"], "BEN3"),
+    ("google/magenta-realtime-3", "fp16", [], "BEN3 and Kokoro"),
+    ("other/model", "fp16", ["--task", "segmentation"], "BEN3 and Kokoro"),
     (MODEL, "float16", [], "Magenta RealTime 3"),
 ])
 def test_refuses_other_models_precision(tmp_path, capsys, model, recipe, task_args, supported):

@@ -24,6 +24,15 @@ uvx litert-lm@0.18.0 run \
 
 To use a published conversion in an Android app, add [hfmodels-android](https://github.com/john-rocky/hfmodels-android) with one Gradle dependency and a few lines of Kotlin ([code](docs/apps.md#android)). In an iPhone app, it loads through [swift-litert-lm](https://github.com/john-rocky/swift-litert-lm) ([code](docs/apps.md#iphone)).
 
+## Kokoro speech synthesis
+
+```bash
+uv run python scripts/convert.py hexgrad/Kokoro-82M --voice af_heart --out out/kokoro
+uv run python kokoro_work/speak.py out/kokoro hello.wav --phonemes 'həlˈO.'
+```
+
+The route writes three variable-length LiteRT graphs and a preset voice pack. It supports float32 and smaller fp16 or int8 decoder weights. The optional INNO converter builds a voice pack from a local recording. See the [text frontend, eight-sentence comparison, enrollment and Android command](docs/kokoro.md).
+
 ## Convert a finetune
 
 ```bash

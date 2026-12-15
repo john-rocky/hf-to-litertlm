@@ -157,6 +157,8 @@ def main():
         "image-tagger": "PixAI",
         "forecast": "Chronos-3",
         "phonon-tts": "Gradium Phonon TTS",
+        "kokoro-enroll": "INNO",
+        "kokoro-tts": "Kokoro",
         "parler-tts": "Parler-TTS",
         "vieneu-tts": "VieNeu v3 Turbo",
     }.get(lock.get("task"))
