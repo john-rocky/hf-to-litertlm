@@ -248,6 +248,8 @@ The same command converts Qwen3-TTS 12 Hz checkpoints (0.6B and 1.7B, Base and C
 
 The VieNeu v3 Turbo route exports a cached backbone in float32 and int8, an acoustic predictor and a 48 kHz MOSS decoder. Its eight-sentence Vietnamese check compares preset speech against the author’s CPU pipeline. [Commands and measurements](docs/tts-route.md#vieneu-tts-v3-turbo)
 
+[VoxCPM2](docs/voxcpm2.md) synthesizes default-voice speech at 48 kHz. Run `uv run python scripts/convert.py openbmb/VoxCPM2 --task tts` for float32 or add `--recipe int8` or `--recipe int4` for smaller language models. The route includes CPU and Android runners and an eight-sentence speech comparison.
+
 Gradium Phonon 31M English exports a cached backbone, one-step flow head and streaming Mimi decoder. Both float32 and INT8 produce 24 kHz speech with the bundled default voice. [Phonon commands and comparison](docs/phonon-tts.md)
 
 ## Parler-TTS Mini

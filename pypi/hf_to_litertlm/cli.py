@@ -4,6 +4,7 @@
     hf-to-litertlm verify out/<model>/<model>.lock.json   rebuild from the lock: MATCH = the same bytes
     hf-to-litertlm check out/<model>/<model>_int8.litertlm   load it on litert-lm (CPU), an echo prompt
 
+For openbmb/VoxCPM2, --task tts writes 48 kHz synthesis graphs with float32, int8 or int4 language models.
 For hexgrad/Kokoro-82M, --task kokoro-tts writes the preset generator. --voice chooses a voice pack.
 For nvidia/NVIDIA-Nemotron-Parse-2.0, --task document writes separate vision, cross-cache and decoder graphs.
 For PramaLLC/BEN3, --task segmentation writes one foreground-mask .tflite graph and its CPU comparison.

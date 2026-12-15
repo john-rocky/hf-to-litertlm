@@ -1,0 +1,31 @@
+[project]
+name = "voxcpm2-litert"
+version = "0.1.0"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "torch==2.10.0", "torchaudio==2.10.0", "transformers==4.57.3", "voxcpm==2.0.3",
+    "safetensors==0.8.0", "ai-edge-litert==2.4.1", "flatbuffers==26.12.11",
+    "numpy==2.5.5", "soundfile==0.14.0", "librosa==1.0.1", "scipy==1.18.1",
+    "einops==0.8.2", "pydantic==2.14.4", "argbind==0.3.9", "addict==2.4.0",
+    "simplejson==4.3.0", "sortedcontainers==2.4.0",
+]
+
+[tool.uv]
+package = false
+environments = ["sys_platform == 'linux' and platform_machine == 'x86_64'"]
+
+# Use only the CPU model path. Skip upstream UI, training and denoising
+# dependencies, which include remote services and independent ASR models.
+[[tool.uv.dependency-metadata]]
+name = "voxcpm"
+version = "2.0.3"
+requires-dist = []
+
+[tool.uv.sources]
+torch = { index = "cpu" }
+torchaudio = { index = "cpu" }
+
+[[tool.uv.index]]
+name = "cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
