@@ -24,6 +24,7 @@ def entry(tmp_path, *args, model_type="whisper", weights="model.safetensors"):
     with patch("huggingface_hub.HfApi.model_info", return_value=info), \
             patch.object(convert, "hub_text", return_value=json.dumps({"model_type": model_type})), \
             patch.object(convert, "download_source") as fetch, patch.object(convert, "_REPORT", None), \
+            patch("asr_route.side_env", return_value="uv 0.0.0"), \
             patch.object(sys, "argv", ["convert.py", "test/speech", "--out", str(tmp_path), "--check", *args]), \
             pytest.raises(SystemExit) as stop:
         convert.main()
