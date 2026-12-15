@@ -1,6 +1,7 @@
 """Use the pinned exporter's Gemma 4 per-layer embedding path for a flat text checkpoint."""
 from dataclasses import replace
 from functools import partial
+import os
 from pathlib import Path
 import runpy
 from unittest import mock
@@ -50,6 +51,11 @@ def main():
     from litert_torch.generative.export_hf import export_main  # noqa: F401
     from litert_torch.generative.export_hf.core import export_lib
     from litert_torch.generative.export_hf.model_ext.gemma4 import patch  # noqa: F401
+
+    window = os.environ.get("CELLGEMMA_WINDOW_DECODE")
+    if window in ("1", "slice"):
+        from cellgemma_cpu_attention import enable_windowed_decode
+        enable_windowed_decode(use_slice=window == "slice")
 
     load = export_lib.load_model
 
