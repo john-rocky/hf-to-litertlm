@@ -55,14 +55,18 @@ adaptation for the runtime). It adds only:
   3. an exit gate — for a base checkpoint or a model with no chat template, compare eight raw-text
      continuations with the source model in float32 on CPU. Otherwise run scripts/verify_quality.py
      (8 questions, bar 6/8, or the source
-     model's own score when --reference gives its float32 answers and it is lower; a stock
-     bundle that fails it (with a known parameter count) runs the source model itself,
-     scripts/source_reference.py, up to 4B parameters: the report and the failure line carry
-     its score and the questions the bundle gets wrong that it answers right (their count when
-     more than two); the run never lowers the bar; with --source-check the source model is
+     model's own score when --reference gives its float32 answers and it is lower). A failed
+     chat check on a stock or family bundle compares the pinned, unchanged source in float32
+     when it has a chat template and transformers can load it without repo code. The report
+     and failure line give the source score and any lost correct answers, or why the comparison
+     could not run. The automatic source load for both gates and --source-check allows known
+     counts up to 4B. Above 4B through 8.5B it needs four bytes per parameter plus 6 GiB
+     available at the time of the load, using Linux MemAvailable and any tighter cgroup v2 limit.
+     Without a memory reading only known counts up to 4B are allowed. The chat comparison
+     never lowers the bar. With --source-check the source model is
      screened before the export, its replies cut short unless one starts to loop, and for a
      template that ends a turn with one special token, a source whose whole final answer
-     loops is refused unconverted), with a
+     loops is refused unconverted. The chat check uses a
      3200-token budget for <think> models so a long thought is not scored as
      degeneracy; plus a template lint that WARNS (does not block) when the
      embedded Jinja needs Python-style methods — current runtimes render
@@ -127,7 +131,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from bundle_types import export_bundle, pack_bundle  # noqa: E402
 from runtime_tokenizer import clear_tokenizer_batch_options  # noqa: E402
 from source_files import verified_tree_files  # noqa: E402
-from failure_line import failure, first_line  # noqa: E402
+from failure_line import failure, first_line, format_line  # noqa: E402
 from verify_quality import DEFAULT_VERIFIER  # noqa: E402
 import asr_route  # noqa: E402
 import chronos3_route  # noqa: E402
@@ -3086,12 +3090,16 @@ def convert_model(sources):
         template_record, template_path = prepare_template(report, export_src, out_dir)
         if template_path:
             export_kwargs["jinja_chat_template_override"] = str(template_path)
-    elif recipe and not (template or "").strip():
-        # Family recipes skip prepare_template. Check the tokenizer itself: it can hold named templates.
-        from transformers import AutoTokenizer
-        raw = AutoTokenizer.from_pretrained(export_src, revision=sha, trust_remote_code=False).chat_template
-        if raw is None or (isinstance(raw, str) and not raw.strip()):
-            report["decisions"]["template"] = {"form": "none", "absent": True}
+    elif recipe:
+        # Family recipes skip prepare_template. The source comparison still needs to know
+        # whether the tokenizer has a template, including a set of named templates.
+        raw = template
+        if not (template or "").strip():
+            from transformers import AutoTokenizer
+            raw = AutoTokenizer.from_pretrained(export_src, revision=sha, trust_remote_code=False).chat_template
+        report["decisions"]["template"] = (
+            {"form": "none", "absent": True} if raw is None or (isinstance(raw, str) and not raw.strip())
+            else {"form": "recipe"})
 
     continuation_source = None
     if uses_continuation_gate(report["decisions"]):
@@ -3108,13 +3116,15 @@ def convert_model(sources):
     # gate judges it) and runs only where a reply's end is read as the runtime reads it; a loop it does not see is
     # still named by the gate's source run.
     if args.source_check and continuation_source is not None:
-        print("source check: skipping chat questions for the raw-text continuation check (up to 4B parameters)")
+        reason = "the exit check compares raw-text continuations"
+        report["source_check"] = {"skipped": reason}
+        print(f"source check: {reason}")
     elif args.source_check and not recipe and not remote:
         screen = source_screen(args, report, out_dir, 3200 if is_think else 512,
                                plain=merged_dir is None and normalized_dir is None)
         if screen is None:
-            print("NOTE: --source-check does not apply here (a local model, an adapter merge or an edited source, no "
-                  "chat template, more than 4B parameters, or its run failed); the export goes on")
+            if reason := report["source_check"].get("skipped"):
+                print(f"NOTE: --source-check did not run ({reason}); the export goes on")
         elif not screen["applies"]:
             print("source check: does not apply (no special turn end); the export goes on")
         elif screen["loops"]:
@@ -3125,6 +3135,10 @@ def convert_model(sources):
         else:
             print(f"source check: the source model's replies to the 8 questions do not start to loop "
                   f"({screen['seconds']} s)")
+    elif args.source_check:
+        reason = "the pre-export screen applies to stock text exports"
+        report["source_check"] = {"skipped": reason}
+        print(f"source check: {reason}")
 
     # ---------------- export (stock, or family recipe) ----------------
     toolchain = toolchain_info()
@@ -3286,7 +3300,72 @@ def convert_model(sources):
                       family_source=family_source)
 
 
-SOURCE_REFERENCE_MAX_PARAMS = 4_000_000_000  # the source model in float32 on CPU: 16 GB of weights
+SOURCE_REFERENCE_UNCONDITIONAL_PARAMS = 4_000_000_000
+SOURCE_REFERENCE_MAX_PARAMS = 8_500_000_000
+GIB = 1 << 30
+
+
+def cgroup_memory_path(proc, cgroup):
+    """Find the cgroup directory and the mount root, including for a mounted subtree."""
+    mounts = []
+    for line in (proc / "self/mountinfo").read_text().splitlines():
+        fields, _, fs = line.partition(" - ")
+        if not fs.startswith("cgroup2 "):
+            continue
+        root, mount = (Path(re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), field))
+                       for field in fields.split()[3:5])
+        if cgroup.is_relative_to(root):
+            mounts.append((root, mount, cgroup.relative_to(root)))
+        elif cgroup == Path("/"):  # the process is at the root of its cgroup namespace
+            mounts.append((root, mount, Path(".")))
+    _, mount, relative = min(mounts, key=lambda entry: len(entry[0].parts))
+    return mount / relative, mount
+
+
+def available_source_memory(proc=Path("/proc")):
+    """Available bytes for a new child, or None if the host or an active limit is unreadable."""
+    try:
+        meminfo = (proc / "meminfo").read_text()
+        available = int(re.search(r"^MemAvailable:[ \t]+(\d+)[ \t]+kB$", meminfo, re.M)[1]) * 1024
+        for line in (proc / "self/cgroup").read_text().splitlines():
+            if line.startswith("0::"):
+                cgroup, mount = cgroup_memory_path(proc, Path(line[3:]))
+                for directory in (cgroup, *cgroup.parents):
+                    if not directory.is_dir():
+                        return None
+                    # The real hierarchy root and cgroups without the memory controller have no memory.max.
+                    try:
+                        limit = (directory / "memory.max").read_text().strip()
+                    except FileNotFoundError:
+                        limit = "max"
+                    if limit != "max":
+                        current = int((directory / "memory.current").read_text())
+                        stat = (directory / "memory.stat").read_text()
+                        inactive = int(re.search(r"^inactive_file[ \t]+(\d+)$", stat, re.M)[1])
+                        available = min(available, max(0, int(limit) - current + inactive))
+                    if directory == mount:
+                        break
+                break
+    except (OSError, TypeError, ValueError):
+        return None
+    return available
+
+
+def source_load_skip_reason(params, *, proc=Path("/proc")):
+    """Why the float32 source cannot be loaded now, or None when it can."""
+    if params and 0 < params <= SOURCE_REFERENCE_UNCONDITIONAL_PARAMS:
+        return None
+    available = available_source_memory(proc)
+    memory = "available memory unreadable" if available is None else f"{available / GIB:.2f} GiB available"
+    if not params or params < 0:
+        return f"parameter count unavailable (need unknown, {memory})"
+    needed = 4 * params + 6 * GIB
+    if params > SOURCE_REFERENCE_MAX_PARAMS:
+        return (f"a source with {params:,} parameters exceeds the {SOURCE_REFERENCE_MAX_PARAMS:,} ceiling "
+                f"(need {needed / GIB:.2f} GiB, {memory})")
+    if available is None or available < needed:
+        return f"{params:,} parameters need {needed / GIB:.2f} GiB, {memory}"
+    return None
 
 
 def is_local_model(model):
@@ -3295,15 +3374,23 @@ def is_local_model(model):
     return (Path(model) / "config.json").is_file()
 
 
-def source_run_applies(args, report, plain):
-    """True when the source model may be run on the 8 questions (source_reference, source_screen): a Hub model at a
-    pinned revision, not merged or edited (`plain`), with a chat template, of at most SOURCE_REFERENCE_MAX_PARAMS
-    parameters."""
+def source_run_skip_reason(args, report, plain):
+    """Why the pinned, unchanged Hub source cannot answer the chat questions here, or None."""
     d = report["decisions"]
-    params = d.get("params") or 0
+    if is_local_model(args.model):
+        return "local model"
+    if not plain:
+        return "merged or edited source"
+    if not report.get("revision"):
+        return "no pinned revision"
+    if remote := d.get("remote_recipe"):
+        return f"transformers does not register {remote['model_type']!r}; the architecture requires repo code"
     tmpl = d.get("template") or {}
-    return bool(plain and not is_local_model(args.model) and report.get("revision")
-                and tmpl.get("form") not in (None, "none") and 0 < params <= SOURCE_REFERENCE_MAX_PARAMS)
+    if not tmpl or tmpl.get("form") == "none" or tmpl.get("absent"):
+        return "no chat template"
+    if not tmpl.get("form"):  # an image-text route records its template cases, not a text form
+        return "the source run covers text models"
+    return source_load_skip_reason(d.get("params"))
 
 
 SCREEN_SOURCE = "transformers float32 CPU, greedy, scripts/source_reference.py --stop-on-degenerate"
@@ -3315,11 +3402,12 @@ def source_screen(args, report, out_dir, max_tokens, plain):
     bundle's template was proven in; each reply cut short unless it starts to loop, when it runs whole; the run
     stops at the first whole answer that loops, exit 4). Recorded as report["source_check"] and returned ({applies,
     loops, asked, stopped_at, answer, thinking_template, turn_end, file, seconds}); None when the source run does not
-    apply (source_run_applies) or the screen fails (the report then records its last error line). The file is this
+    apply or the screen fails (the report records the skip reason or last error line). The file is this
     run's own and must name this repo, revision and budget and say the screen wrote it; whether an answer loops is
     read again from its replies (strip_think, and source_reference.py's whole and answer_loops on the prompt and reply
     ids and the end ids), not from the flags stored with them, and must agree with the exit status."""
-    if not source_run_applies(args, report, plain):
+    if reason := source_run_skip_reason(args, report, plain):
+        report["source_check"] = {"skipped": reason}
         return None
     path = out_dir / f"source_check.{report['revision'][:12]}.{uuid.uuid4().hex[:12]}.json"
     form = (report["decisions"]["template"].get("basis") or {}).get("c1") or "string"
@@ -3330,7 +3418,7 @@ def source_screen(args, report, out_dir, max_tokens, plain):
     stage, report["stage"] = report.get("stage"), "generate"
     write_report(report)  # a --max-minutes kill names this stage
     t0 = time.time()
-    proc = subprocess.run(cmd, text=True, capture_output=True)
+    proc = subprocess.run(cmd, text=True, errors="replace", capture_output=True)
     sys.stdout.write(proc.stdout)
     sys.stderr.write(proc.stderr)
     report["stage"] = stage
@@ -3387,7 +3475,7 @@ def run_reference(args, report, out_dir, stem, options, description):
     print(f"the source model on {description}: " + " ".join(cmd[2:]))
     stage, report["stage"] = report.get("stage"), "generate"
     write_report(report)
-    proc = subprocess.run(cmd, text=True, capture_output=True)
+    proc = subprocess.run(cmd, text=True, errors="replace", capture_output=True)
     sys.stdout.write(proc.stdout)
     sys.stderr.write(proc.stderr)
     report["stage"] = stage
@@ -3396,15 +3484,15 @@ def run_reference(args, report, out_dir, stem, options, description):
 
 def source_reference(args, report, out_dir, max_tokens, plain, gate=None, echo_context=None):
     """The source model's own answers to the 8 questions (scripts/source_reference.py: transformers in float32 on
-    CPU, greedy, the repo's chat template in the content form the bundle's template was proven in), for a stock bundle
+    CPU, greedy, the repo's chat template in the content form the bundle's template was proven in), for a bundle
     below the bar. Recorded as report["source_reference"] and returned ({score, degenerate, empty, right, file,
-    seconds}, with a per-question comparison for a degenerate gate); None when it does not apply (a local model,
-    an adapter merge or an edited source, no chat template,
-    more than SOURCE_REFERENCE_MAX_PARAMS parameters) or its run fails (the report then records the run's last error
-    line). The file is this run's own (named by the revision and a random token) and must name this repo and
+    seconds}, with a per-question comparison for a degenerate gate); None when it cannot run or fails.
+    The report records the skip reason or the run's last error line. The file is this run's own
+    (named by the revision and a random token) and must name this repo and
     revision; the score, the questions answered right and the looping are read again from its answers (verify_quality's
     reference_score, strip_think and degenerate), not from the numbers stored with them."""
-    if not source_run_applies(args, report, plain):
+    if reason := source_run_skip_reason(args, report, plain):
+        report["source_reference"] = {"skipped": reason}
         return None
     options = ["--max-tokens", str(max_tokens)]
     if echo_context:
@@ -3494,6 +3582,15 @@ def gate_summary(gate, use_mac_verifier, gate_backend):
     return g
 
 
+def comparison_missing(args, report, what):
+    """True when a failure line must say that the source model was not compared. A refused continuation check already
+    says it; a task gate, a given reference or a verifier that ended without a result has its own comparison or its
+    own reason."""
+    reason = report["source_reference"]["skipped"]
+    return (reason not in what and "score" in (report.get("gate") or {})
+            and not (args.reference or args.gate_script))
+
+
 def gate_failure_what(g, min_correct, source=None, harness_exit="?", gate_script=None):
     """A failed continuation check or 8-question check: score, bar and degeneracy; the questions the bundle gets wrong of
     those a source_reference.py run answers right; the source model's own score when it was measured (or why its run
@@ -3512,7 +3609,7 @@ def gate_failure_what(g, min_correct, source=None, harness_exit="?", gate_script
             + (", degenerate)" if g.get("degenerate") else ")"))
     if source and "error" in source:
         what += f"; the source model's own run gave no answers: {source['error']}"
-    elif source:
+    elif source and "score" in source:
         what += f"; the source model in float32: {source['score']}/8" + (", degenerate" if source["degenerate"] else "")
         if source.get("marked"):  # no answer read from a reply with a special token inside: not a loop
             what += f", {source['marked']} replies with control tokens inside"
@@ -3549,14 +3646,14 @@ def finish_conversion(args, report, out_dir, bundle, lock, lock_path, *, recipe=
     from check_bundle import check as check_bundle, read_source_echo
     # The CLI uses the bundle's context. Only a stock lock records the cache length used by the export.
     echo_context = (lock or {}).get("recipe", {}).get("export_kwargs", {}).get("cache_length")
+    plain_source = merged_dir is None and normalized_dir is None
     needs_gate_reference = False
     eight_questions_passed = False
 
     def measure_gate_reference(with_echo=None):
         nonlocal needs_gate_reference
         needs_gate_reference = False
-        source = source_reference(args, report, out_dir, max_tokens,
-                                  plain=merged_dir is None and normalized_dir is None, gate=gate,
+        source = source_reference(args, report, out_dir, max_tokens, plain=plain_source, gate=gate,
                                   echo_context=with_echo)
         if source:
             source["lost"] = lost_answers(source["right"], gate)
@@ -3565,8 +3662,8 @@ def finish_conversion(args, report, out_dir, bundle, lock, lock_path, *, recipe=
     def source_echo(prompt):
         if not echo_context:
             return None
-        form = (report["decisions"]["template"].get("basis") or {}).get("c1") or "string"
-        match = dict(model=args.model, revision=report["revision"], context=echo_context, content_form=form)
+        form = ((decisions.get("template") or {}).get("basis") or {}).get("c1") or "string"
+        match = dict(model=args.model, revision=report.get("revision"), context=echo_context, content_form=form)
         if needs_gate_reference:
             source = measure_gate_reference(with_echo=echo_context)
             return read_source_echo(source["file"], prompt, **match) if source else None
@@ -3574,11 +3671,17 @@ def finish_conversion(args, report, out_dir, bundle, lock, lock_path, *, recipe=
             answer = read_source_echo(args.reference, prompt, **match)
             if answer is not None:
                 return answer
-        if not source_run_applies(args, report, plain=True):
+        if reason := source_run_skip_reason(args, report, plain_source):
+            report["source_echo"] = {"skipped": reason}
+            if not args.reference:
+                report.setdefault("source_reference", {"skipped": reason})
             return None
         path, proc = run_reference(args, report, out_dir, "source_echo", ["--echo-only", str(echo_context)],
                                    "the echo prompt")
         report["source_echo"] = {"file": str(path), "exit": proc.returncode}
+        # A newly eligible echo is diagnostic. It cannot turn a previously failing echo into a pass.
+        if params > SOURCE_REFERENCE_UNCONDITIONAL_PARAMS:
+            return None
         return read_source_echo(path, prompt, **match) if proc.returncode == 0 else None
 
     cli = resolve_litert_lm_cli()
@@ -3609,11 +3712,11 @@ def finish_conversion(args, report, out_dir, bundle, lock, lock_path, *, recipe=
         if gate:
             report["gate"].update({k: gate[k] for k in ("match_hf", "n") if k in gate})
         passed = proc.returncode == 0
-    elif continuation and not measured_reference and not 0 < (params or 0) <= SOURCE_REFERENCE_MAX_PARAMS:
-        size = f"{params:,} parameters" if params and params > 0 else "parameter count unavailable"
-        reason = f"continuation source size limit: {size} (automatic maximum {SOURCE_REFERENCE_MAX_PARAMS:,})"
+    elif continuation and not measured_reference and (reason := source_load_skip_reason(params)):
+        reason = f"continuation source size limit: {reason}"
         passed = False
         report["gate"] = {"kind": "continuation", "passed": False, "skipped": reason}
+        report["source_reference"] = {"skipped": reason}
     elif continuation:
         report["stage"] = "generate"
         write_report(report)
@@ -3629,6 +3732,9 @@ def finish_conversion(args, report, out_dir, bundle, lock, lock_path, *, recipe=
         passed = proc.returncode == 0 and gate.get("passed") is True
         report["gate"] = {k: v for k, v in gate.items() if k != "prompts"}
         report["gate"].update(kind="continuation", passed=passed)
+        if not gate:
+            reason = f"continuation verifier did not finish (exit {proc.returncode})"
+            report["source_reference"] = {"skipped": reason}
         if own_gate.is_file():
             own_gate.replace(gate_json)
     else:
@@ -3668,7 +3774,10 @@ def finish_conversion(args, report, out_dir, bundle, lock, lock_path, *, recipe=
         if own_gate.exists():
             own_gate.replace(gate_json)
         # If the echo also needs a comparison, ask it during the same float32 load.
-        needs_gate_reference = not passed and proc.returncode != 127 and gate and not recipe and not args.reference
+        needs_gate_reference = not passed and gate and not args.reference
+        if not passed and not gate:
+            reason = f"the 8-question verifier produced no result (exit {proc.returncode})"
+            report["source_reference"] = {"skipped": reason}
         report["gate"] = gate_summary(gate, use_mac_verifier, gate_backend)
         eight_questions_passed = bool(passed and gate and gate["of"] == 8
                                       and gate["passed"] and not gate["degenerate"])
@@ -3728,9 +3837,19 @@ def finish_conversion(args, report, out_dir, bundle, lock, lock_path, *, recipe=
         report["failure"] = checked.get("failure") and {**checked["failure"], **failure_fields()}
     elif not passed:
         g = report["gate"] or {}
-        what = gate_failure_what(g, args.min_correct, report.get("source_reference"),
+        source = report.get("source_reference") or {}
+        what = gate_failure_what(g, args.min_correct, source,
                                  proc.returncode if proc else "?", args.gate_script)
-        report["failure"] = failure("generate", what, **failure_fields())
+        failed = failure("generate", what, **failure_fields())
+        if ("score" in source and source["score"] < g.get("min_correct", args.min_correct)
+                and not source["degenerate"]):
+            if source.get("lost"):
+                failed["hint"] += ". The source model itself is below the bar in float32"
+            elif source.get("lost") == [] and not g.get("degenerate") and checked and checked["pass"]:
+                failed["hint"] = ("the source model itself is below the bar in float32 and the file keeps every "
+                                  "answer it gets right: not a conversion fault")
+            failed["line"] = format_line(failed["stage"], failed["what"], failed["hint"])
+        report["failure"] = failed
     if image_failed:
         prior = report.get("failure")
         hint = "see image_gate in convert_report.json"
@@ -3740,6 +3859,11 @@ def finish_conversion(args, report, out_dir, bundle, lock, lock_path, *, recipe=
                                         **failure_fields())
         else:
             report["failure"] = failure("generate", "image check failed", hint=hint, **failure_fields())
+    if report.get("failure") and (reason := (report.get("source_reference") or {}).get("skipped")):
+        failed = report["failure"]
+        if comparison_missing(args, report, failed["what"]):
+            failed["what"] += f"; no comparison with the source model: {reason}"
+        failed["line"] = format_line(failed["stage"], failed["what"], failed["hint"])
     if merged_dir and not args.keep_merged:
         shutil.rmtree(merged_dir, ignore_errors=True)
         print(f"removed temporary merged dir {merged_dir} (--keep-merged retains it)")

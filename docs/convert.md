@@ -72,15 +72,25 @@ One run does five things:
   never renders a leading BOS; the ExecutorMetadata section is retrofitted where the
   exporter omits it.
 - **Exit check.** Chat models with a template take the 8-question `verify_quality.py` check (bar 6/8, think-aware budget).
+  After a failed chat check without a supplied reference, stock exports and family recipes compare the 8
+  answers with the pinned, unchanged Hub source in float32 when transformers can load it without the repo's
+  code. This comparison keeps the original pass bar. The report and the FAIL line show the source score
+  and lost correct answers, or explain why the comparison could not run.
   Base checkpoints and models with no chat template take the `verify_continuation.py` check.
   A repo name ending in `-Base` (case-insensitive) identifies a base checkpoint. Use `--base` or `--no-base`
   to override that decision. The check bypasses any bundled template and compares 8 plain-text continuations
   with the source in float32 on CPU. The prompt ids and prefill counts must match, and at least 6 openings must pass.
-  The automatic check requires a known count of at most 4B parameters (16 GB of float32 weights at the limit).
-  Otherwise the converter keeps the bundle and exits 1. Run `scripts/verify_continuation.py` with the bundle
-  and pinned source on a host with enough memory. Use
+  If the continuation check cannot run, the converter keeps the bundle and exits 1.
+  Run `scripts/verify_continuation.py` with the bundle and pinned source on a host with enough memory. Use
   `--gate-script` for models the generic check cannot certify (an Arabic diacritizer answers
   no trivia). Exit 0 = converted and checked, 1 = converted but check failed, 2 = refused.
+- **Memory for the float32 source.** The automatic continuation check, chat comparison, and
+  `--source-check` pre-export screen use the same rule. A known count up to 4B parameters is allowed.
+  Above 4B through 8.5B, the source needs four bytes per parameter plus 6 GiB free at the time of the load.
+  The converter reads Linux `MemAvailable` and uses the smaller value if a cgroup v2 memory limit
+  leaves less room. It counts inactive file cache as reclaimable and checks the process's cgroup
+  and its parents. If available memory cannot be read (including on macOS), only known counts up to
+  4B are allowed. An unknown count, zero, or a count above 8.5B skips the automatic load.
 
 Routing is automatic, by `config.json` model_type. What the converter accepts, with the
 Hub derivative counts behind the coverage claim (recounted 2026-08-26 via `base_model`

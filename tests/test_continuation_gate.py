@@ -55,7 +55,7 @@ class ContinuationGate(unittest.TestCase):
                 out = Path(temp)
                 bundle, source = out / "model.litertlm", out / "snapshot"
                 report = dict(output_dir=temp, revision="pinned", bundle_bytes=0,
-                              decisions={"params": convert.SOURCE_REFERENCE_MAX_PARAMS})
+                              decisions={"params": convert.SOURCE_REFERENCE_UNCONDITIONAL_PARAMS})
                 bundle.touch()
                 gate_json = out / "gate.json"
                 gate_json.write_text('{"passed": true}')
@@ -119,7 +119,8 @@ class ContinuationGate(unittest.TestCase):
                 (out / "model.litertlm").touch()
                 lock = {"check": None}
                 (out / "gate.json").write_text('{"passed": true}')
-                with patch.object(subprocess, "run") as run, patch.object(check_bundle, "check") as echo:
+                with (patch.object(subprocess, "run") as run, patch.object(check_bundle, "check") as echo,
+                      patch.object(convert, "available_source_memory", return_value=None)):
                     with self.assertRaises(SystemExit) as stopped:
                         convert.finish_conversion(args, report, out, out / "model.litertlm", lock, out / "lock.json",
                                                   continuation_source=out / "snapshot")
@@ -134,6 +135,6 @@ class ContinuationGate(unittest.TestCase):
                 self.assertFalse((out / "gate.json").exists())
                 line = saved["failure"]["line"]
                 self.assertIn(f"FAIL generate: continuation source size limit: {why}", line)
-                self.assertIn("4,000,000,000", line)
+                self.assertIn("available memory unreadable", line)
                 self.assertIn("scripts/verify_continuation.py", line)
                 self.assertIn("enough RAM", line)

@@ -15,6 +15,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -163,7 +164,7 @@ class Applies(unittest.TestCase):
                                     for label, q, _ in QUESTIONS]}
         self.real_run = cv.subprocess.run
 
-        def fake_run(cmd, text=True, capture_output=False):
+        def fake_run(cmd, text=True, capture_output=False, errors=None):
             self.calls.append(cmd)
             Path(cmd[3]).write_text(json.dumps(self.written))
             return SimpleNamespace(returncode=0, stdout="", stderr="")
@@ -210,7 +211,7 @@ class Applies(unittest.TestCase):
         self.assertIn("names other/", r["source_reference"]["error"])
 
     def test_failed_run_recorded(self):
-        cv.subprocess.run = lambda cmd, text=True, capture_output=False: SimpleNamespace(
+        cv.subprocess.run = lambda cmd, text=True, capture_output=False, errors=None: SimpleNamespace(
             returncode=1, stdout="", stderr="Traceback ...\nValueError: unknown model_type\n")
         r = self.report()
         self.assertIsNone(cv.source_reference(self.args, r, self.out, 512, plain=True))
@@ -234,10 +235,11 @@ class Applies(unittest.TestCase):
             self.assertEqual(cv.source_reference(self.args, self.report(), self.out, 512, plain=True)["score"], 1)
 
     def test_does_not_apply(self):
-        for r, plain in ((self.report(form="none"), True), (self.report(params=8_000_000_000), True),
-                         (self.report(params=None), True), (self.report(), False)):
-            self.assertIsNone(cv.source_reference(self.args, r, self.out, 512, plain=plain))
-            self.assertNotIn("source_reference", r)
+        with patch.object(cv, "available_source_memory", return_value=None):
+            for r, plain in ((self.report(form="none"), True), (self.report(params=8_000_000_000), True),
+                             (self.report(params=None), True), (self.report(), False)):
+                self.assertIsNone(cv.source_reference(self.args, r, self.out, 512, plain=plain))
+                self.assertIn("skipped", r["source_reference"])
         local = Path(tempfile.mkdtemp())
         (local / "config.json").write_text("{}")
         self.assertIsNone(cv.source_reference(SimpleNamespace(model=str(local)), self.report(), self.out, 512, True))
@@ -271,7 +273,7 @@ class Screen(unittest.TestCase):
         flags all claiming no loop; the labels in `marked` have a special token inside."""
         ends = {"end": [7, 7, 2], "budget": [7] * 502, "cut": [7] * 128}
 
-        def run(cmd, text=True, capture_output=False):
+        def run(cmd, text=True, capture_output=False, errors=None):
             self.calls.append(cmd)
             rows = [{"label": label, "messages": [{"role": "user", "content": q + SUFFIX}], "prompt_ids": [5] * 10,
                      "decoded_text": answers[label][0], "reply_ids": ends[answers[label][1]],
@@ -366,10 +368,11 @@ class Screen(unittest.TestCase):
         self.screened({}, 0, applies=False, turn_end=None, thinking_template=True)
         self.assertFalse(self.screen()[0]["applies"])
         calls = len(self.calls)
-        for r, plain in ((self.report(form="none"), True), (self.report(params=8_000_000_000), True),
-                         (self.report(), False)):
-            self.assertIsNone(cv.source_screen(self.args, r, self.out, 512, plain=plain))
-            self.assertNotIn("source_check", r)
+        with patch.object(cv, "available_source_memory", return_value=None):
+            for r, plain in ((self.report(form="none"), True), (self.report(params=8_000_000_000), True),
+                             (self.report(), False)):
+                self.assertIsNone(cv.source_screen(self.args, r, self.out, 512, plain=plain))
+                self.assertIn("skipped", r["source_check"])
         local = Path(tempfile.mkdtemp())
         (local / "config.json").write_text("{}")
         self.assertIsNone(cv.source_screen(SimpleNamespace(model=str(local)), self.report(), self.out, 512, True))
@@ -384,7 +387,7 @@ class Screen(unittest.TestCase):
             if fields.get("applies", 0) is None:
                 real = cv.subprocess.run
 
-                def without_key(cmd, text=True, capture_output=False, real=real):
+                def without_key(cmd, text=True, capture_output=False, errors=None, real=real):
                     res = real(cmd, text, capture_output)
                     data = json.loads(Path(cmd[3]).read_text())
                     del data["applies"]
