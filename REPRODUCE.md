@@ -45,6 +45,22 @@ matching tokens in total pass an opening. Six of eight openings must pass. The p
 prefix lengths are in `gate.json`. For this revision the int8 bundle passed on eight openings and int4 on seven.
 A copy of the int8 file with the output projection shifted by one vocabulary row passed on zero.
 
+## MiniCPM5-2B int4 with two prefill lengths (2026-12-16)
+
+`MiniCPM5-2B_int4_v0200.litertlm` (1,547,124,736 bytes) combines a fresh decode graph and 128- and 1,024-token prefills with GPU composites. All three share the weights and scales from [MiniCPM5-2B_int4.litertlm](https://huggingface.co/litert-community/MiniCPM5-2B/tree/ad9c1b589c56dd3f442788ac4271d43983de6fb3), including its int8 token embedding. The tokenizer and chat template also come from that file. The declared minimum is LiteRT-LM 0.19.0.
+
+Run from the repository root on Linux x86-64 with CPython 3.12, Bash, curl, tar and sha256sum. Allow 48 GiB of RAM and 40 GiB of disk. Choose a fresh output directory.
+
+```sh
+bash scripts/rebuild_minicpm5_2b_int4_v0200.sh OUTDIR
+```
+
+The script checks every download by SHA-256. It pins `openbmb/MiniCPM5-2B` at `42433e90`, the published int4 file at `ad9c1b58`, litert-torch at `b242d058` and LiteRT-LM's MiniCPM5 metadata at `d5077e4e`. The wheel pins are in `minicpm5_work/int4_v0200/*.lock`. The export uses direct blockwise min/max quantization without a search. Its temporary values serve to check the weight pairing.
+
+Compare the five section hashes printed beside their expected values. The script stops on a mismatch.
+
+Checked on 2026-12-16 (UTC) on an AMD Ryzen 7 5800X (Linux, x86-64) with Python 3.12.3, from a fresh copy of this repository with this entry's script and an empty home directory. The command exited 0 in 12 min 23 s with a peak resident size of 29.92 GiB, and all five sections matched (LlmMetadataProto `91d7f267…`, ExecutorMetadataProto `d09429dc…`, HF_Tokenizer_Zlib `61a39298…`, TFLiteModel `90c74689…`, TFLiteWeights `522115f3…`). Each build gets a fresh UUID and creation time, so its whole-file hash changes.
+
 ## MiniCPM5-2B int8 with two prefill lengths (2026-12-16)
 
 `MiniCPM5-2B_int8_v0200.litertlm` (2,563,817,472 B, sha256 `b7e9f597…`), the second int8 file for [litert-community/MiniCPM5-2B](https://huggingface.co/litert-community/MiniCPM5-2B), keeps the decode graph, tokenizer and chat template of `MiniCPM5-2B_int8.litertlm` and replaces its prefill graph with two freshly exported ones, for 128 and 1,024 tokens, with GPU composites. All three graphs share one copy of the weights, in a TFLiteWeights section. The file declares LiteRT-LM 0.19.0 as its minimum.
