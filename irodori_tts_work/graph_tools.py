@@ -215,12 +215,22 @@ def audit(path):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("part", choices=PARTS)
+    parser.add_argument("--keep-text-factors", action="store_true",
+                        help="Keep the text rotary tables and RMSNorm scales in float32")
     args = parser.parse_args()
     from environment import OUT
     started = time.monotonic()
     path = OUT / "fp16" / (args.part + ".tflite")
     path.parent.mkdir(parents=True, exist_ok=True)
-    stats = fp16(OUT / "graphs" / path.name, path)
+    # Small errors in text conditioning can cross the duration rounding boundary.
+    # The published RF reproduction keeps the original casting policy by default.
+    preserve = ()
+    if args.keep_text_factors:
+        if args.part != "text_encoder":
+            parser.error("--keep-text-factors requires text_encoder")
+        from environment import TEXT_LEN
+        preserve = ((1, 1, TEXT_LEN, 64), (1, 1, 768), (1, 1, 512))
+    stats = fp16(OUT / "graphs" / path.name, path, preserve_shapes=preserve)
     stats.update(audit(path), bytes=path.stat().st_size, wall_seconds=time.monotonic() - started,
                  peak_rss_kib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
     if not stats["constant_bytes_by_type"].get("FLOAT16"):

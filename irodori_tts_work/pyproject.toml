@@ -1,0 +1,28 @@
+[project]
+name = "irodori-v5-small-litert"
+version = "0.1.0"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "torch==2.10.0", "torchaudio==2.10.0", "torchcodec==0.10.0",
+    "transformers==5.12.1", "safetensors==0.7.0", "tokenizers==0.22.2",
+    "litert-torch==0.11.1", "litert-converter==0.6.0", "ai-edge-litert==2.4.1",
+    "flatbuffers==26.12.11", "numpy==2.3.5", "scipy==1.17.0", "soundfile==0.13.1",
+    "peft==0.18.1", "sentencepiece==0.2.3", "librosa==0.11.0",
+    "dacvae @ git+https://github.com/facebookresearch/dacvae@414c20785fc3a28373073ea8ef7a1316eeeaca6e",
+]
+
+[tool.uv]
+package = false
+environments = [
+    "sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "sys_platform == 'darwin' and platform_machine == 'arm64'",
+]
+
+[tool.uv.sources]
+torch = [{ index = "cpu", marker = "sys_platform == 'linux'" }]
+torchaudio = [{ index = "cpu", marker = "sys_platform == 'linux'" }]
+
+[[tool.uv.index]]
+name = "cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true

@@ -143,6 +143,7 @@ import chronos3_route  # noqa: E402
 import kokoro_route  # noqa: E402
 import parler_route  # noqa: E402
 import phonon_tts_route  # noqa: E402
+import irodori_route  # noqa: E402
 import mrt3_route  # noqa: E402
 import sam3_route  # noqa: E402
 import mirage_route  # noqa: E402
@@ -1258,7 +1259,8 @@ def verify_source(report, api, model_id, revision, snap, names, cached):
     """Size and hash of every fetched file against the Hub's tree at the
     commit: an LFS file by its sha256 (the LFS oid), any other by its git blob
     sha1. Returns the lock's source.files (path, size, sha256, lfs)."""
-    tree = {f.path: f for f in api.list_repo_tree(model_id, revision=revision)
+    options = {"recursive": True} if any("/" in n for n in names) else {}
+    tree = {f.path: f for f in api.list_repo_tree(model_id, revision=revision, **options)
             if hasattr(f, "size")}
     try:
         rows = verified_tree_files(snap, revision, tree, names)
@@ -2569,7 +2571,7 @@ def convert_model(sources):
                          "Whisper and Needle 3 text support float32, int8 (default) and int4. "
                          "Magenta RealTime 3 float16 stores half-precision generator weights with float32 compute. "
                          "RealTime 2 uses the same storage and compute types for its checked float16 sizes. "
-                         "BEN3 fp16 stores half-precision weights. "
+                         "BEN3 fp16 stores half-precision weights. Irodori defaults to fp16 and supports float32. "
                          "VoxCPM2 defaults to float32. Its int8 and int4 recipes affect both LMs. "
                          "Parler-TTS defaults to float32. The stock export defaults to int8 (dynamic_wi8_afp32). "
                          "int8-wo = int8 weights "
@@ -2721,13 +2723,18 @@ def convert_model(sources):
         ap.error("--size is available for Magenta RealTime 2")
     if args.recipe == "float16" and not (magenta or trelis):
         ap.exit(2, f"{ap.prog}: error: --recipe float16 is available for Magenta RealTime 3\n")
-    if args.recipe == "fp16" and not (trelis or kokoro or (ben3 and args.model == segmentation_route.MODEL)):
+    # Defer precision checks for TTS candidates until we have inspected the header.
+    inspect_tts = args.task in (None, "tts") and not (
+        args.curated or gemma4 or magenta or voxcpm2 or phonon or parler or sam3 or isolator
+        or ben3 or kokoro or document or mmembed or overtone or needle3 or trelis)
+    if args.recipe == "fp16" and not (trelis or kokoro or (ben3 and args.model == segmentation_route.MODEL)
+                                      or inspect_tts):
         ap.exit(2, f"{ap.prog}: error: --recipe fp16 is available for BEN3 and Kokoro\n")
     # Auto-dispatch can only identify Whisper after reading the pinned Hub config.
     check_whisper = args.recipe == "float32" and not (
         args.task == "asr" or nar or trelis or voxcpm2 or needle3 or phonon or parler or sam3 or magenta or isolator
         or ben3 or kokoro or document or mmembed or overtone)
-    if check_whisper and (args.task is not None or args.curated or gemma4):
+    if check_whisper and (args.task not in (None, "tts") or args.curated or gemma4):
         ap.error("--recipe float32 is unavailable for the selected route")
     if voxcpm2 or phonon or parler or sam3 or magenta or isolator or ben3 or kokoro or document or mmembed or overtone:
         args.recipe = args.recipe or "float32"
@@ -2876,6 +2883,13 @@ def convert_model(sources):
     files = {s.rfilename for s in (info.siblings or [])}
     if needle3:
         sys.exit(needle3_route.run(sys.modules[__name__], args, report, out_dir, files))
+    # Other families also keep a tokenizer in a subdirectory. The checkpoint header decides.
+    if (inspect_tts and irodori_route.MODEL in files and any(n in files for n in irodori_route.TOKENIZER)
+            and irodori_route.candidate(args.model, sha)):
+        sys.exit(irodori_route.run(sys.modules[__name__], args, report, api, out_dir, files))
+    if args.recipe == "fp16" or (check_whisper and args.task == "tts"):
+        refuse(report, "unsupported_recipe", f"--recipe {args.recipe} requires a supported route",
+               "see scripts/convert.py --help")
     cfg_peek = {}
     cfg_text = None
     if args.task in (None, "vlm", "image-tagger", "forecast", "parler-tts"):

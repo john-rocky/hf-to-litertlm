@@ -7,6 +7,7 @@
 import argparse
 from contextlib import ExitStack
 import json
+import os
 import resource
 import time
 
@@ -22,7 +23,7 @@ import torch
 GRAPHS = OUT / "dit"
 SINGLE = GRAPHS / "single"
 BUCKETS = (250, 750, 1500)
-NAME = "dit_velocity"
+NAME = os.environ.get("IRODORI_DIT", "dit_velocity")
 
 
 def sample_inputs(frames):
@@ -54,6 +55,8 @@ def export(frames):
     module = DiTVelocityGPU(model, frames)
     module.eval().requires_grad_(False)
     inputs = sample_inputs(frames)
+    if model.delta_cond_module is not None:
+        inputs["delta_t"] = torch.ones(1, dtype=torch.float32)
     path = SINGLE / f"{NAME}_{frames}.tflite"
     with torch.no_grad():
         converted = litert_torch.convert(module, sample_kwargs=inputs)
@@ -67,7 +70,7 @@ def fp16(source, path):
     """`graph_tools.fp16`, keeping the tables that EMBEDDING_LOOKUP reads in fp32.
 
     The GPU engine refuses a lookup into a DEQUANTIZEd fp16 table ("Empty quantization
-    params"). The casting pass has no exclusion hook, so the tables are hidden from it by
+    params"). The tables are identified by operator input, so hide them from the cast by
     giving them their own type for the duration of the pass.
     """
     with ExitStack() as stack:
@@ -99,7 +102,10 @@ def fp16(source, path):
 
     graph_tools.open_model, graph_tools.write_model = hidden_open, restoring_write
     try:
-        stats = graph_tools.fp16(source, path)
+        # In the few-step samplers, also preserve the query/key and output RMSNorm
+        # scales and timestep frequencies. A small phase error can change the trajectory.
+        preserve = () if NAME == "dit_velocity" else ((1, 1, 20, 64), (1, 1, 1280), (1, 256))
+        stats = graph_tools.fp16(source, path, preserve_shapes=preserve)
     finally:
         graph_tools.open_model, graph_tools.write_model = original_open, original_write
     stats["fp32_lookup_tables_per_signature"] = 2

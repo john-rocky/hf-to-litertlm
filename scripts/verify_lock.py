@@ -174,6 +174,7 @@ def main():
         "overtone": "Overtone",
         "forecast": "Chronos-3",
         "voxcpm2-tts": "VoxCPM2 TTS",
+        "irodori-tts": "Irodori v5 Small TTS",
         "phonon-tts": "Gradium Phonon TTS",
         "kokoro-enroll": "INNO",
         "kokoro-tts": "Kokoro",

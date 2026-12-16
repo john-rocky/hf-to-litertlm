@@ -278,6 +278,18 @@ The VieNeu v3 Turbo route exports a cached backbone in float32 and int8, an acou
 
 Gradium Phonon 31M English exports a cached backbone, one-step flow head and streaming Mimi decoder. Both float32 and INT8 produce 24 kHz speech with the bundled default voice. [Phonon commands and comparison](docs/phonon-tts.md)
 
+## Irodori-TTS v5 Small
+
+| Family | Output | CPU check |
+|---|---|---|
+| [Irodori-TTS v5 Small](docs/irodori-tts.md) | Seven LiteRT graphs and a Python runner for 48 kHz Japanese speech | Eight sentences, final latents and Whisper character errors |
+
+```sh
+uv run --frozen python scripts/convert.py dena-ai/Irodori-TTS-v5-Small-PDD-4step --revision a18e2a2f21398e3b870af86110804d551a6d216c --out out/irodori
+```
+
+The command reads the checkpoint header to select rectified flow, MeanFlow or PDD. It stores most weights in fp16 by default. Use `--recipe float32` for full precision. [Supported layouts, speech check and phone fixtures](docs/irodori-tts.md)
+
 ## Parler-TTS Mini
 
 The checked Mini v1.1 conversion builds five float32 LiteRT graphs and two tokenizers. Given text and a voice description, the default 896-position decoder synthesizes up to 454,144 samples of mono speech at 44,100 Hz (10.30 s). Use `--parler-max-length 96` for the original one-second profile. [Graph interfaces and WAV example](docs/parler-tts.md)

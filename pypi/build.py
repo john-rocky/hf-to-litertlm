@@ -65,6 +65,14 @@ PAYLOAD = [
     "scripts/voxcpm2_route.py", "docs/voxcpm2.md",
     *("tts/voxcpm2/" + f for f in ("sources.json", "pyproject.toml", "uv.lock", "reference.py", "graph.py",
                                    "export.py", "vae.py", "expand_int4.py", "speak.py", "compare.py", "score.py", "phone.cc", "build.sh")),
+    "scripts/irodori_route.py", "docs/irodori-tts.md",
+    # graph_tools.py is already included by the segmentation route.
+    *("irodori_tts_work/" + f for f in (
+        "sources.json", "structure.json", "pyproject.toml", "uv.lock", "environment.py",
+        "wrappers.py", "dit_wrappers.py", "export_shared_graphs.py", "export_dit.py",
+        "export_tokenizer.py", "irodori_tts_litert.py", "irodori_pdd.py", "pdd_reference.py",
+        "reference.py", "compare_latents.py", "score_ja.py", "phone_check.sh",
+        "phone/build.sh", "phone/dit.cc", "phone/fixtures.py")),
     "scripts/phonon_tts_route.py", "docs/phonon-tts.md", "tts/asr_score.py",
     *("phonon_tts_work/" + f for f in ("sources.json", "pyproject.toml", "uv.lock", "reference.py",
                                         "export.py", "speak.py", "compare.py", "score.py", "NOTICE.txt",

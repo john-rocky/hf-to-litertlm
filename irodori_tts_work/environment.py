@@ -30,3 +30,9 @@ os.environ.update(
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+# The PDD cards replace the class before the upstream strict state-dict load.
+if os.environ.get("IRODORI_PDD_STEPS"):
+    from pdd_reference import install
+
+    install(int(os.environ["IRODORI_PDD_STEPS"]))

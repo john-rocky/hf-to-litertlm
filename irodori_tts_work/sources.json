@@ -1,0 +1,81 @@
+{
+  "upstream": {
+    "repo": "https://github.com/Aratako/Irodori-TTS.git",
+    "revision": "671c62b078acc6477662488d12da8e5814029e45",
+    "files": {
+      "LICENSE": "dfd47cc99fd79cced8e0cab04ed81f70b3d4f2f475a75746b341671bd3991c00",
+      "irodori_tts/__init__.py": "153938b2a9643459ffca8c3d29fbad781a25d8896acc3571bd546cdf17de2a7d",
+      "irodori_tts/attention.py": "54acce89d26085cef9c0981c075b7220b28779997e40ed753caa4313c097a1b2",
+      "irodori_tts/audio_io.py": "cf1542f010d9c6805520d723da0a6ebcd47a049bea83489e30b78b8e9a8816ae",
+      "irodori_tts/checkpoint.py": "fb3358441a7b6211acd1ee73ec7621bbd4be3fac982319e178eb1df09f44d1f7",
+      "irodori_tts/codec.py": "1731b2725ffefa2a694deceacb48e92452bb01dc8c39fe171e2f3688ade6e198",
+      "irodori_tts/conditions.py": "125737f685c78a971ef55172abd79ecca6cc9e5c37bf43b4d15eba7f6507e716",
+      "irodori_tts/config.py": "83e1a61db76987e406bd7132a946dfdda6c2fcfc4663c9102ba7ce6915b580b6",
+      "irodori_tts/dataset.py": "27cce5eca04f01abfa33c47edb5b90eda66e6f62e195152444d7dece6288cb8f",
+      "irodori_tts/devices.py": "30b4bf70a3f4224dedc17579d86d1aa67a6a40511b53c45d33d74474e41ca842",
+      "irodori_tts/duration_predictor.py": "9885b07fe2e1a610deff667c9d1afeac457835611d25be09208f95b31a41b357",
+      "irodori_tts/duration_units.py": "9f1dba473c666e45bf13a852c722c6efd1a50234ddae004947b478b461831b8d",
+      "irodori_tts/encoders.py": "ca530b024260ec37cdb7ba6cf9aa0452c1a40d158e15afcfe62e7e035d04de13",
+      "irodori_tts/generation.py": "b2f296157af28bc1fbd25a7e76e6f9c4bcc7d07e7ddfb8103051e7030c286c56",
+      "irodori_tts/guidance.py": "3fb738138e9ead7b5423c6fb81e93169c99a03b1cfb0c20250683c55f01ae5b7",
+      "irodori_tts/inference_runtime.py": "e4e6ecae6d6ab07f74191bd34e7a39e27ac009058ebc1fa3d2b8f0c2ead4528f",
+      "irodori_tts/initialization.py": "d70877e950e6f0234e682d96d9ae4d234e94003138525e773344d355f12c2a23",
+      "irodori_tts/layers.py": "e65777eefd49bcf1a61d6b9b07af65a819599c1748889210e2a16f78de585df1",
+      "irodori_tts/lora.py": "5cd2551db0df8ea469ebd19475cb314fd5aefc6cbb1d913381bf972135490972",
+      "irodori_tts/meanflow.py": "790abd4d107425af61ee35161e262ee3979fc44a8331ec1613f3ce57b5756ba4",
+      "irodori_tts/model.py": "eacaca4ec3190139932e700eb34997914192d251c8691b69a3fdc776967dc984",
+      "irodori_tts/optim.py": "7944cecfdc6cb4e28daf05080067fec70cfe63619822a54eecc25280adcaacbf",
+      "irodori_tts/progress.py": "a107a6c57714fbb67aee5145fbdea95595f81d419235577fdb2eb561a49f2d28",
+      "irodori_tts/quantization.py": "87d97db17686194214a46d68f11eebe4cf55df76c639eb62c3ed574d55ce8dbf",
+      "irodori_tts/reference.py": "e5598e973e9785cc52a46002f39490c7e7266ced0a898255736ab10c36a795ab",
+      "irodori_tts/request.py": "ce63a6748a72d18b35def46539eb1ac1f781a9b9dd430a6926b27178f506bb62",
+      "irodori_tts/rf.py": "8e31f624f83e039158a6eb00606979759dc3d7cbd0ce549ffd3c7b44548ce0ed",
+      "irodori_tts/speaker_inversion.py": "42d94a58e73aaacf65a3480557a7c750c428e4aa95dbc817284d3921d51fae3c",
+      "irodori_tts/text_normalization.py": "b0f0b70a3edec3951b63325f965002b1d7959b42a6a06b96dac299ea504606ec",
+      "irodori_tts/token_split.py": "22a4d284a6a2e5eaee68ac45bbf7cc7d3830d39f0fbd60f04144d5c1d503e2d1",
+      "irodori_tts/tokenizer.py": "b5acdd20c6c8532afb656a259c5968f35c1861d48a91ceef3cf63efe73968d42",
+      "irodori_tts/training/__init__.py": "0956e4bd64ce934a0e9dbf9c459ed55d61729ec544b5dd67c82dd2ec4091ca09",
+      "irodori_tts/training/checkpoint_init.py": "476e140805aa98f80021799e84801cd68c462e232d4e63539daafd1b639cceb8",
+      "irodori_tts/training/checkpoints.py": "8d08f6ee4db2e11a009dfe77486ba05849e99e962c06f103b3c4888649d27b4c",
+      "irodori_tts/training/cli.py": "a47968d28f2f40a2b2d2d007c324eadc18e8bef6f8cc51713e1bb35943b53b0e",
+      "irodori_tts/training/condition_dropout.py": "365989707204385d2834971d92d442872f48e54415f16edf5b6436feeab0d80c",
+      "irodori_tts/training/config_checks.py": "c7210b9a11dd37c77e498f501f9e3cb09a56be7077b482702f36051456907073",
+      "irodori_tts/training/data.py": "e4712edd699f14e7c35909f434884d2bc51f4aa739876e70c75d9333bf6ed210",
+      "irodori_tts/training/distributed.py": "18ea24c3932f9b7332e0c6832d76d181179f84e043e583bf4d5d61f49e5bb196",
+      "irodori_tts/training/duration_metrics.py": "2a378165650d2a5c30c11fd2109db4782984c4e569704d22f902a5fccef98904",
+      "irodori_tts/training/freezing.py": "3cc67e95dc7828c0d73595ea70c3ffb8590a11ccca4978d20392a8f30ca4aa4a",
+      "irodori_tts/training/loop.py": "dcdcee8be47e4c3d5e08588a7706c04c9c1c3642eca16741685dedcfac62af2d",
+      "irodori_tts/training/losses.py": "265886e064523c43523fb8e5b4f7019428c30a791e76a1a9c8a81e5c559d673f",
+      "irodori_tts/training/model_setup.py": "4b50b0426012993c031bc995544608a82319cf75d9fc83ea710e7ab499a71d48",
+      "irodori_tts/training/reporting.py": "cac0707a5dd1cbf7dd2813b420b2a03f94f872c411a29ef5fd006ae0508f992f",
+      "irodori_tts/training/step.py": "90273af5f5b31ffc07c0de5de83a8036f2975982acb3dd72c11be8dc13afd819",
+      "irodori_tts/training/text_assets.py": "266564f8464c1b75a56df6a0841c234ac798c258762270fb6ca6cfef14207e71",
+      "irodori_tts/training/validation.py": "fcffab6c818c6bf12d1539711559cec70e3646fca5a71906ae46ce69aa861e79",
+      "irodori_tts/watermark.py": "74f279ab190cc3d546fdff948689be90005a9b9b7774cf30c1556220fc0f183e"
+    }
+  },
+  "codec": {
+    "repo": "Aratako/Semantic-DACVAE-Japanese-32dim",
+    "revision": "47376ee24834d7a05a48ebabfe3cde29b3c5e214",
+    "files": {
+      "weights.pth": "db120339c5ee7eca1912cdf29bc612b947a0808e69c3cebfb4936b45a762c1d5"
+    }
+  },
+  "whisper": {
+    "repo": "openai/whisper-large-v3-turbo",
+    "revision": "41f01f3fe87f28c78e2fbf8b568835947dd65ed9",
+    "files": {
+      "added_tokens.json": "3c51f66c4c21f9e126970078f11ae77a78c74aee8df606ee9daba86e467108e0",
+      "config.json": "c5b526b3e3cd64cd8940dabb45e8ba726629e22d8ed389c29b552f9140daf04a",
+      "generation_config.json": "cce11bfe3aaa6ae9e072ea2637caaec8795e68d9b67e655a5af16ee509681a4c",
+      "merges.txt": "2df2990a395e35e8dfbc7511e08c12d56018d8d04691e0133e5d63b21e154dc6",
+      "model.safetensors": "542566a422ae4f3fd23f1ba11add198fca01bbf82e66e6a2857b3f608b1eb9d1",
+      "normalizer.json": "bf1c507dc8724ca9cf9903640dacfb69dae2f00edee4f21ceba106a7392f26dd",
+      "preprocessor_config.json": "7ccc62c6f2765af1f3b46c00c9b5894426835a05021c8b9c01eecb6dfb542711",
+      "special_tokens_map.json": "baea4ea09372eb4fca86b4e4346139fd73cb807d5087e9de0948e971739c3e74",
+      "tokenizer.json": "297b13372ac43916285644fb9687add3cc62ee2a1adb60da3dc25cc94c1871fd",
+      "tokenizer_config.json": "844b642c73a91359722f47b35705f7174686df33d252695d8572cf9ac03a6389",
+      "vocab.json": "e2aa043ef015641d363d8288e7c241c85e36a5c761fb303598e0710233344387"
+    }
+  }
+}

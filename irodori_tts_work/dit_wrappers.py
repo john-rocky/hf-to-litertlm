@@ -49,10 +49,13 @@ class _DiT(DiTVelocity):
 
 class DiTVelocityGPU(_DiT):
     def forward(self, x_t, t, latent_mask, text, text_mask, speaker, speaker_mask, voice, voice_mask,
-                style, style_mask, prefix, prefix_mask, prefix_positions, target_start):
+                style, style_mask, prefix, prefix_mask, prefix_positions, target_start, delta_t=None):
         from irodori_tts.conditions import Conditions
         from irodori_tts.layers import get_timestep_embedding
         cond = Conditions(text, text_mask, speaker, speaker_mask, voice, voice_mask, style,
                           style_mask, prefix, prefix_mask, prefix_positions, target_start)
         time = self.cond_module(get_timestep_embedding(t, self.cfg.timestep_embed_dim))[:, None]
+        if self.delta_cond_module is not None:
+            delta = get_timestep_embedding(delta_t, self.cfg.timestep_embed_dim)
+            time = time + self.delta_cond_module(delta)[:, None]
         return self.body(x_t, latent_mask, time, cond)
