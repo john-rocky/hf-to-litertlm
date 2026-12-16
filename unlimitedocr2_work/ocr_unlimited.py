@@ -140,11 +140,14 @@ def main():
                                            {"type": "text", "text": PROMPT}]}
     t1 = time.time()
     try:
-      conv = engine.create_conversation()
-      texts.append(stream_text(conv, message, a.max_tokens, ngram_config, sys.stdout))
-      info = conv.get_benchmark_info()
+      # Close each page's conversation before the next one and before the engine: LiteRT-LM 0.20.1 crashes on
+      # exit when the engine is destroyed while a conversation is still open.
+      with engine.create_conversation() as conv:
+        texts.append(stream_text(conv, message, a.max_tokens, ngram_config, sys.stdout))
+        info = conv.get_benchmark_info()
     except Exception as e:  # noqa: BLE001
       print(f"\nerror: page {i} ({path}): the runtime failed: {e}", file=sys.stderr)
+      engine.close()
       return 1
     n = info.last_decode_token_count
     tps = info.last_decode_tokens_per_second
@@ -154,6 +157,7 @@ def main():
     print(f"\n[page {i}/{len(pages)} {os.path.basename(path)} {size[0]}x{size[1]} -> {SIZE}x{SIZE}: {n} tokens, "
           f"{tps:.1f} tok/s, {time.time() - t1:.1f} s"
           f"{', stopped at --max-tokens: the text is cut' if stopped else ''}]", file=sys.stderr)
+  engine.close()
   sys.stdout.write("\n")
   if a.out:
     with open(a.out, "w", encoding="utf-8") as f:

@@ -5925,6 +5925,38 @@ Run as written on 2026-11-04 from a clean tree of this repository with these fil
 - **Decoding.** The bundle sets no sampler; LiteRT-LM 0.19.0 then samples top-p with k = 1 on the CPU and the GPU (`runtime/engine/engine_settings.cc`), the most likely token at each step. Every check below, and `ocr_unlimited.py`, also set `NoRepeatNgramConfig(no_repeat_ngram_size=35, window_size=128)`, the original model's n-gram setting for one page (its README).
 - Checks (one process per picture, LiteRT-LM 0.19.0 Python API, judged by `score_uocr.py` against R = the original model in fp32 on the original pictures, base mode, its own DASH attention and page2d positions, greedy, without the n-gram rule (`uocr_oracle.py`)), on the 19 cases of `build_set.py`: 14 regions, 4 pages and one 3-page document of baidu/MarathonDocBench read one page per request (the Xiaomi-OCR-0 test set of `xiaomiocr_work/make_set.py` and that document). On the Mac M4 Max the file with decoder and vision encoder on the GPU passes 18 of 19 cases, on the CPU 17 of 19. The GPU miss (the calligraphy sample) and one of the CPU misses (the handwritten formula) begin at a token where R's own top two tokens are 0.0556 and 0.0075 logit apart and the file took the second (`near_tie.py`); at the other CPU miss (the calligraphy sample) they are 0.1451 apart. NPU on the Galaxy S26: the Qualcomm compiler plugin refused the decoder's 24 KV-cache update ops (DynamicUpdateSlice) in a test of the 4,096-slot form of this decoder, which has the same ops; there is no NPU row.
 
+### The 0.20.1 file (`Unlimited-OCR-2_int8_litert-lm-0.20.1.litertlm`, 2026-12-16)
+
+The same model with the routed experts of each mixture-of-experts layer of the decoder as LiteRT's `moe` custom op, which takes the router's top-6 choices for each token: 11 `moe` ops in the `decode` signature and 10 in `prefill_280` (the prefill signature, as in the all-experts file `Unlimited-OCR-2_int8.litertlm`, leaves out the last layer's feed-forward). The routed expert weights are int8 with one scale per expert and output row. The decoder graph and decoder weights are the two new sections; the other seven sections are byte-equal to those of the published all-experts file.
+
+Tested with LiteRT-LM 0.20.1. With LiteRT-LM 0.19.0 (Linux x86-64, CPU) the file stopped at its first request: the runtime reported its `moe` op as a stub. 0.20.0 was not tried.
+
+One command, from the repository root on Linux x86-64 with `uv` and `curl`, into an empty output directory:
+
+```bash
+bash scripts/ship_unlimited_ocr_2_moeop.sh        # -> out/unlimitedocr2_moeop/Unlimited-OCR-2_int8_litert-lm-0.20.1.litertlm
+```
+
+It fetches the checkpoint at revision `04809669` and the published all-experts file, checks them against the hashes the Hub lists, installs the tools it names at the versions below (their other dependencies are resolved by `uv`), exports and quantizes the decoder, packs the file, reads it back with LiteRT-LM 0.20.1, and prints the SHA-256 of every section (also written to `sections.json`).
+
+- Python 3.12 and PyTorch 2.13.0+cpu.
+- Decoder export and the quantization of the other fully connected layers: litert-torch 0.9.3, litert-converter 0.4.0, ai-edge-litert 2.2.0, ai-edge-quantizer 0.8.0, torchao 0.17.0, sentencepiece 0.2.3.
+- Expert quantization, packing and readback: litert-quantizer 0.12.0, litert-lm-builder 0.20.1, litert-lm 0.20.1 (the same environment has litert-torch 0.11.1 and ai-edge-litert 2.4.1).
+
+| Section (`sections.json`) | Bytes | SHA-256 |
+|---|---|---|
+| `LlmMetadata` | 651 | `0ce550a562ad15b879010afb2a5f7f74d8c9d9bf1fcf0a2925cee7f77b2ab190` |
+| `HF_Tokenizer` | 2,077,331 | `98a3e7deaa5143d360e62a11b196e61f036f7436323515a0ec9bd58366f6951c` |
+| `TFLiteModel:embedder` | 1,553,216 | `a4063acdd4241081ae23b928154d478eabbeab2106206687c9dc5c71b6e15a28` |
+| `TFLiteModel:prefill_decode` | 2,436,950,416 | `05fd8629e850e14210561f19aac414699cac51e0d039438a525f881e0b6c8260` |
+| `TFLiteModel:vision_encoder` | 813,520,304 | `47471b978185923679e7c8c2246b0d12c96ab2c1eec124f04081735ffa25ad1b` |
+| `TFLiteModel:vision_adapter` | 5,260,816 | `6e92be0336610961060d8662451f9a0f4bfb4a221164d5d5166195a5d1d1a4c8` |
+| `ExecutorMetadata` | 1,581 | `8017579424585b543afcdff0b7abdc82b4030197bd1efea41bc960ff5ed483c7` |
+| `TFLiteWeights:embedder` | 165,478,400 | `ba94a7a914eaf8bdecdd6ad1c9330c38dd474017f703c0b74f0bd86ff7da1f88` |
+| `TFLiteWeights:prefill_decode` | 366,936,064 | `436e52f2becbdde42ef01b4287b72a588982391b39b433f4adbaef6a5a243f0b` |
+
+The published 0.20.1 file is 3,791,863,808 B, SHA-256 `e5bc5d1fb4729ecdc08472dec1e2e8cecd752806a69801e152bf5906714f93dc`, and its nine sections have the SHA-256 values in the table. A run of the command above on 2026-12-16 gave a file of the same size with the same nine section hashes; the whole-file SHA-256 differs from build to build (that run: `7fc9fcde…`).
+
 ## Mage-VL-Cowork — a GUI agent VLM as a fast_vlm file that reads one 1920 × 1088 screenshot: the 24-layer ViT in 255-row attention chunks, the Qwen3-4B decoder int4 with an exact fp16 rotary path (2026-11-04)
 
 One command rebuilds the two files of [litert-community/Mage-VL-Cowork](https://huggingface.co/litert-community/Mage-VL-Cowork) from [microsoft/Mage-VL-Cowork](https://huggingface.co/microsoft/Mage-VL-Cowork) at revision `6fbe7f91`: `scripts/ship_mage_vl_cowork.sh` (key `mage-vl-cowork` of `scripts/reproduce_vlm.sh`).
