@@ -33,6 +33,10 @@ import litert_lm_builder as litertlm_builder
 from google.protobuf import text_format
 from litert_lm_builder.runtime.proto import llm_metadata_pb2
 from litert_lm_builder.runtime.proto import llm_model_type_pb2
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+from bundle_types import build_bundle, model_type
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -110,9 +114,9 @@ def main():
         rel = paths[kind]
         p = os.path.join(ROOT, rel)
         inputs[kind] = dict(path=rel, bytes=os.path.getsize(p), sha256=sha256_file(p), prefer_activation_type=act)
-        b.add_tflite_model(p, getattr(litertlm_builder.TfLiteModelType, kind), prefer_activation_type=act)
+        b.add_tflite_model(p, model_type(kind), prefer_activation_type=act)
     with open(out_path, 'wb') as f:
-        b.build(f)
+        build_bundle(b, f)
     rec = dict(status='DONE', output=os.path.relpath(out_path, ROOT), bytes=os.path.getsize(out_path), sha256=sha256_file(out_path),
                builder=__import__('importlib.metadata').metadata.version('litert-lm-builder'), inputs=inputs,
                tokenizer=dict(path=SNAPSHOT_TOKENIZER, sha256=sha256_file(os.path.join(ROOT, SNAPSHOT_TOKENIZER))),

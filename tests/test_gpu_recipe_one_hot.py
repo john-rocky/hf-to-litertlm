@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 import flatbuffers
 from ai_edge_litert import schema_py_generated as fb
-from litert_lm_builder import LitertLmFileBuilder, TfLiteModelType
+from litert_lm_builder import LitertLmFileBuilder
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import gpu_recipe
@@ -39,9 +39,9 @@ def write_bundle(directory, dtype):
     graph_path.write_bytes(buf.Output())
     bundle = directory / "model.litertlm"
     builder = LitertLmFileBuilder()
-    builder.add_tflite_model(str(graph_path), TfLiteModelType.PREFILL_DECODE)
+    builder.add_tflite_model(str(graph_path), "prefill_decode")
     with bundle.open("wb") as f:
-        builder.build(f)
+        builder.build(f, weights_in_model_graph=True)
     return bundle
 
 

@@ -1,12 +1,15 @@
 """Aurora2 hashed n-gram embeddings and LittleBit checkpoint reader."""
 import json
+import sys
+from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import numpy as np
 import torch
 from torch.nn import functional as F
 
 from aurora2_5_work.aurora_model import Aurora, parameter
-from litert_torch.backend.experimental.torch_tfl._ops import tfl_gather
+from tfl_ops import tfl_gather
 
 
 class Aurora2(Aurora):

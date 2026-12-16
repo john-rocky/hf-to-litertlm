@@ -25,6 +25,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from inline_weights import builder_flags
 
 sys.path.insert(0, os.path.dirname(__file__))
 
@@ -101,9 +105,7 @@ def build_recipe(kind, algo="minmax"):
     outliers (smaller scales) and empirically recovers most of the min-max
     int4 GSM8K gap; int8 tensors stay min-max.
     """
-    from ai_edge_quantizer import recipe_manager
-    from ai_edge_quantizer import qtyping
-    from ai_edge_quantizer.algorithm_manager import AlgorithmName
+    from quantizer_compat import AlgorithmName, qtyping, recipe_manager
 
     G = qtyping.QuantGranularity
     OP = qtyping.TFLOperationName
@@ -143,13 +145,13 @@ def build_recipe(kind, algo="minmax"):
 
 
 def apply_quant(in_litertlm, out_litertlm, kind, algo="minmax"):
-    from ai_edge_quantizer import quantizer
+    from quantizer_compat import Quantizer
 
     tmp = tempfile.mkdtemp(prefix="mc5q_")
     parts = extract_sections(in_litertlm, tmp)
     print("sections:", {k: os.path.basename(v) for k, v in parts.items()})
 
-    qt = quantizer.Quantizer(parts["tflite"], build_recipe(kind, algo))
+    qt = Quantizer(parts["tflite"], build_recipe(kind, algo))
     if qt.need_calibration:
         raise SystemExit("recipe unexpectedly needs calibration")
     res = qt.quantize()
@@ -181,6 +183,7 @@ def apply_quant(in_litertlm, out_litertlm, kind, algo="minmax"):
         *tok_args,
         "tflite_model", "--path", parts["tflite"], "--model_type", "prefill_decode",
         "output", "--path", out_abs,
+        *builder_flags('litert-lm-builder'),
     ]
     print("+", " ".join(cmd))
     subprocess.run(cmd, check=True)

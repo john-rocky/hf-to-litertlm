@@ -11,6 +11,10 @@ set), HF_HUB_CACHE = a cache that holds the pinned snapshot (fetch_pinned.py) an
 imported, so the log shows the pinned checkout was used."""
 import os
 import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from inline_weights import inline_export_flags
 
 model, outdir = sys.argv[1], sys.argv[2]
 assert os.environ.get("PYTHONHASHSEED") == "0", "run with PYTHONHASHSEED=0 (and without python -I)"
@@ -29,7 +33,7 @@ argv = [
 print("argv", argv, flush=True)
 from litert_torch.cli import main  # noqa: E402
 
-sys.argv = argv
+sys.argv = argv + inline_export_flags()
 rc = main()
 print("DONE (float export):", os.path.join(outdir, "model.litertlm"), "rc", rc, flush=True)
 sys.exit(rc or 0)

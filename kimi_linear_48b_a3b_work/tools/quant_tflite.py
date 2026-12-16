@@ -10,6 +10,9 @@ import mmap
 import os
 import sys
 import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -22,7 +25,7 @@ def main():
   spec = importlib.util.spec_from_file_location("quant_common", os.path.join(HERE, "quant_common.py"))
   qc = importlib.util.module_from_spec(spec)
   spec.loader.exec_module(qc)
-  from litert_quantizer import quantizer as quantizer_lib
+  from quantizer_compat import quantizer as quantizer_lib
   recipe = json.load(open(rp))
   stats = {}
   t0 = time.time()

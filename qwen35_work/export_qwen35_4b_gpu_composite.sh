@@ -150,7 +150,8 @@ if step 6; then
   T=$(ls "$WORK"/swap/*TFLiteModel*.tflite)
   [ "$(echo "$T" | wc -l | tr -d ' ')" = 1 ] || { echo "expected one TFLiteModel .tflite in the unpacked bundle: $T"; exit 1; }
   run cp "$WORK/model_int4.tflite" "$T"
-  run "${PACK_CLI[@]}" pack "$WORK/swap" --output "$WORK/raw_int4.litertlm" < /dev/null
+  inline=$("$V/bin/python" "$Q/../scripts/inline_weights.py" pack "${PACK_CLI[@]}")
+  run "${PACK_CLI[@]}" pack "$WORK/swap" --output "$WORK/raw_int4.litertlm" ${inline:+"$inline"} < /dev/null
   [ -s "$WORK/raw_int4.litertlm" ] || { echo "step 6: pack wrote no file"; exit 1; }
   rm -rf "$WORK/swap"
   finished 6
@@ -162,7 +163,9 @@ finish() { # finish RAW NAME
   run cp "$Q/qwen35_4b_gpu_composite.pbtext" "$d/unpacked/LlmMetadataProto.pbtext"
   run "$V/bin/python" -I -c "import struct, sys, zlib; d = open(sys.argv[1], 'rb').read(); open(sys.argv[2], 'wb').write(struct.pack('<Q', len(d)) + zlib.compress(d, 6))" \
     "$WORK/model/tokenizer.json" "$d/unpacked/Section2_HF_Tokenizer_Zlib.zlib"
-  run "${PACK_CLI[@]}" pack "$d/unpacked" --output "$d/step1.litertlm" < /dev/null
+  local inline
+  inline=$("$V/bin/python" "$Q/../scripts/inline_weights.py" pack "${PACK_CLI[@]}")
+  run "${PACK_CLI[@]}" pack "$d/unpacked" --output "$d/step1.litertlm" ${inline:+"$inline"} < /dev/null
   printf '#!/bin/sh\nexec %s "$@"\n' "${PACK_CLI[*]}" > "$d/packer.sh"; chmod +x "$d/packer.sh"
   run env PATH="$RT/bin:$PATH" "$RT/bin/python" "$R/scripts/set_activation_type.py" "$d/step1.litertlm" "$d/step2.litertlm" --type fp32 --litert-lm "$d/packer.sh"
   run env XR_PY="$V/bin/python" XR_LITERT_LM="$RT/bin/litert-lm" XR_BUILDER="$RT/bin/litert-lm-builder" XR_PEEK="$RT/bin/litert-lm-peek" \

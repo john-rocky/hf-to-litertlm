@@ -3,9 +3,9 @@
 export (the `_int4-mlp` file: attention int8, MLP gate / up int4 blockwise-32 OCTAV, MLP down int8, lm_head int8), in one
 process:
 
-1. The 2^-14 floor on blockwise int4 scales, identical to spark_work/x26_export_clamped.py: ai_edge_quantizer's tensor_zp_scale_from_min_max wrapped so a blockwise 4-bit
+1. The 2^-14 floor on blockwise int4 scales, identical to spark_work/x26_export_clamped.py: the quantizer's tensor_zp_scale_from_min_max wrapped so a blockwise 4-bit
    symmetric request returns max(scale, 2^-14); every floored tensor logged, `CLAMP_TOTAL` printed at exit.
-2. A recipe registered as `ai_edge_quantizer.recipe.Q17` (export_lib resolves the name through recipe_lib.__dict__):
+2. A recipe registered as `recipe.Q17` (export_lib resolves the name through recipe_lib.__dict__):
    rule 1 = dynamic_wi8_afp32's rule (regex .*, every op: int8 channelwise, min-max) = the int8 file's base; then one rule
    per int4 group of Q17_PLAN = the BOCTAV4 rule of scripts/export_simple_template.py (int4 BLOCKWISE_32, OCTAV) with
    operation FULLY_CONNECTED and that group's scope regex from spark_work/x26_q17_groups.py (checked on every FC of the
@@ -25,23 +25,25 @@ import json
 import os
 import runpy
 import sys
+from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPT = os.path.join(HERE, "convert_spark.py")
 
 import transformers  # noqa: E402,F401  (the export script's first import; keep the order)
 from litert_torch.generative.export_hf.core import export_lib  # noqa: E402,F401
 import numpy as np  # noqa: E402
-from ai_edge_quantizer.algorithms.uniform_quantize import uniform_quantize_tensor as _u  # noqa: E402
-import ai_edge_quantizer.recipe as _aqr  # noqa: E402
+from quantizer_compat import uniform_quantize_tensor as _u  # noqa: E402
+from quantizer_compat import recipe as _aqr  # noqa: E402
 
 _FLOOR = np.float32(2.0 ** -14)
 _orig = _u.tensor_zp_scale_from_min_max
 _stats = {"tensors": 0, "scales": 0}
 
 
-def _clamped(min_value, max_value, num_bits, symmetric, granularity, clipping_values=None):
-  zp, scale = _orig(min_value, max_value, num_bits, symmetric, granularity, clipping_values)
+def _clamped(min_value, max_value, num_bits, symmetric, granularity, clipping_values=None, **kwargs):
+  zp, scale = _orig(min_value, max_value, num_bits, symmetric, granularity, clipping_values, **kwargs)
   if _u.is_blockwise(granularity) and num_bits == 4:
     if not symmetric:
       raise ValueError("q17_export: asymmetric blockwise int4 is not covered by this floor")

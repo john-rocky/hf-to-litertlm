@@ -12,11 +12,13 @@ import json
 import os
 import sys
 import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 
 
 def build(ops):
-    from ai_edge_quantizer import recipe_manager, qtyping
-    from ai_edge_quantizer.algorithm_manager import AlgorithmName
+    from quantizer_compat import AlgorithmName, qtyping, recipe_manager
     G, OP = qtyping.QuantGranularity, qtyping.TFLOperationName
     rm = recipe_manager.RecipeManager()
     for name in ops:
@@ -36,7 +38,7 @@ def main():
         raise SystemExit(f"refusing to overwrite {a.out}")
     ops = [o for o in a.ops.split(",") if o]
     recipe = build(ops)
-    from ai_edge_quantizer import quantizer
+    from quantizer_compat import quantizer
     t0 = time.time()
     qt = quantizer.Quantizer(a.inp, recipe)
     if qt.need_calibration:

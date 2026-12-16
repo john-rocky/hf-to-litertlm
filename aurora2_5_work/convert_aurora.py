@@ -16,7 +16,8 @@ from suppress_logits import suppress_logits
 
 
 def pack(snapshot, graph, shapes, cache, gen, template, tmp, output, add_start, *, gpu=False):
-    from litert_lm_builder import LitertLmFileBuilder, TfLiteModelType
+    from bundle_types import build_bundle, model_type
+    from litert_lm_builder import LitertLmFileBuilder
     from litert_lm_builder.runtime.proto import executor_metadata_pb2 as em, llm_metadata_pb2
 
     md = llm_metadata_pb2.LlmMetadata(max_num_tokens=cache)
@@ -63,9 +64,9 @@ def pack(snapshot, graph, shapes, cache, gen, template, tmp, output, add_start, 
     builder.add_llm_metadata(str(tmp / "llm.pb"))
     builder.add_executor_metadata(str(tmp / "executor.pb"))
     builder.add_hf_tokenizer(str(snapshot / "tokenizer.json"))
-    builder.add_tflite_model(str(graph), TfLiteModelType.PREFILL_DECODE, prefer_activation_type="fp32")
+    builder.add_tflite_model(str(graph), model_type("prefill_decode"), prefer_activation_type="fp32")
     with output.open("wb") as f:
-        builder.build(f)
+        build_bundle(builder, f)
 
 
 def main():

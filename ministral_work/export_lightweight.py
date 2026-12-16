@@ -32,6 +32,10 @@ import sys
 #     import chain succeeds; the REAL csgraph / sparse.linalg then load. No-op on a clean
 #     scipy (e.g. .venv 1.17). Mirrors scripts/probe_convert.py. ---
 import types as _types  # noqa: E402
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from inline_weights import inline_export_options
 
 
 class _StubLeaf:
@@ -375,6 +379,7 @@ quant_recipe = "none" if quant.upper() in ("NONE", "FP32") else quant
 # The engine picks the tightest chunk per prompt, so a sparse ladder forces padded
 # chunks — a TTFT cost for every model and a state-corruption hazard for hybrids.
 export(
+    **inline_export_options(),
     model=model_id,
     output_dir=out_dir,
     prefill_lengths=[

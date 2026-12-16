@@ -27,7 +27,7 @@ def export(source, dest, variant, recipe_id):
     litert_torch.convert(model.net.eval(), sample_args=args).export(str(path))
     print(path.name, path.stat().st_size, flush=True)
     if recipe_id == "int8":
-        from litert_quantizer import quantizer, recipe
+        from scripts.quantizer_compat import quantizer, recipe
 
         candidate = dest / f"overtone-{variant}-int8.tflite"
         q = quantizer.Quantizer(str(path), recipe.dynamic_wi8_afp32())

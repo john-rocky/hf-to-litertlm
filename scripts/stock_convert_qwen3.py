@@ -1,6 +1,6 @@
-"""Pure OFFICIAL litert-torch conversion of Qwen3-1.7B — no monkeypatches.
+"""Stock Qwen3-1.7B export with the converter’s compatibility settings.
 int4 = blockwise-128 + OCTAV via recipe.json (the only non-default choice)."""
-from litert_torch.generative.export_hf.export import export
+from bundle_types import export_bundle as export
 export(
     model="src_models/qwen3-1.7b",
     output_dir="out/qwen3-1.7b-stock",

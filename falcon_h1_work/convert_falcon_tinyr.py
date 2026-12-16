@@ -56,6 +56,11 @@ import subprocess
 import sys
 import tempfile
 import zlib
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from inline_weights import builder_flags
+from checkout_export import run_cli
 
 src = sys.argv[1] if len(sys.argv) > 1 else "src/Falcon-H1-Tiny-R-0.6B"
 outdir = sys.argv[2] if len(sys.argv) > 2 else "out_tinyr"
@@ -96,9 +101,7 @@ sys.argv = [
     "--quantization_recipe", "",
     "--externalize_embedder", "True",
 ]
-from litert_torch.cli import main  # noqa: E402
-
-rc = main()
+rc = run_cli(sys.argv)
 if rc:
   sys.exit(rc)
 
@@ -116,13 +119,13 @@ tokz = os.path.join(dump, "Section1_HF_Tokenizer_Zlib.zlib")
 for p in (dec, emb, meta, tokz):
   assert os.path.exists(p), p
 
-from ai_edge_quantizer import quantizer, recipe_manager, qtyping  # noqa: E402
+from quantizer_compat import Quantizer, recipe_manager, qtyping  # noqa: E402
 
 rm = recipe_manager.RecipeManager()
 rm.add_dynamic_config(regex=".*",
                       operation_name=qtyping.TFLOperationName.FULLY_CONNECTED,
                       num_bits=8)
-qt = quantizer.Quantizer(dec, rm.get_quantization_recipe())
+qt = Quantizer(dec, rm.get_quantization_recipe())
 assert not qt.need_calibration
 dec_q = os.path.join(dump, "decoder_wi8f.tflite")
 qt.quantize().export_model(dec_q)
@@ -138,7 +141,7 @@ subprocess.run(["litert-lm-builder",
                 "tflite_model", "--path", dec_q, "--model_type", "prefill_decode",
                 "--prefer_activation_type", "fp32",
                 "tflite_model", "--path", emb, "--model_type", "embedder",
-                "output", "--path", packed], check=True)
+                "output", "--path", packed, *builder_flags('litert-lm-builder')], check=True)
 
 # --- 4. executor metadata (hybrid state binding) + thought channel ---
 with_meta = os.path.join(outdir, "model_wi8f_ext_meta.litertlm")

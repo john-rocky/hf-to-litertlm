@@ -80,7 +80,7 @@ def check_expert_fcs(path, cfg):
 
 
 def expert_quantizer(path, *, qat_embedding):
-    from ai_edge_quantizer import qtyping, quantizer
+    from litert_quantizer import qtyping, quantizer
 
     recipe = Path(__file__).resolve().parents[1] / "recipes/aurora2_int4_experts.json"
     qt = quantizer.Quantizer(path)
@@ -94,10 +94,12 @@ def expert_quantizer(path, *, qat_embedding):
 
 def quantize_experts(path, output, cfg, *, qat_embedding=False):
     from convert import install_int4_scale_floor
+    from quant_recipes import legacy_quantization
 
     report = {"decisions": {}}
     install_int4_scale_floor(report)
     qt = expert_quantizer(path, qat_embedding=qat_embedding)
-    qt.quantize(serialize_to_path=str(output))
+    with legacy_quantization():
+        qt.quantize(serialize_to_path=str(output))
     check_expert_fcs(output, cfg)
     return report["decisions"]["int4_scale_floor"]

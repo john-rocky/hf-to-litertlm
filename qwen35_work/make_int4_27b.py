@@ -37,6 +37,10 @@ import sys
 import time
 
 import numpy as np
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from inline_weights import builder_flags
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -158,7 +162,7 @@ def main():
     # 3. pack
     packed = os.path.join(work, "packed.litertlm")
     run([BUILDER, "llm_metadata", "--path", pbtext, "hf_tokenizer", "--path", tok,
-         "tflite_model", "--path", qpath, "--model_type", "prefill_decode", "output", "--path", packed], log)
+         "tflite_model", "--path", qpath, "--model_type", "prefill_decode", "output", "--path", packed, *builder_flags(BUILDER)], log)
     if not os.path.exists(packed) or os.path.getsize(packed) == 0:
         raise SystemExit("pack wrote nothing")
     if os.environ.get("KEEP_TFLITE") == "1":  # e.g. for a decode-walk check of the quantized graph (= the bundle's TFLite section)

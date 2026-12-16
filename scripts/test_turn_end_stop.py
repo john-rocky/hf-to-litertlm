@@ -12,6 +12,7 @@ from tokenizers import Tokenizer, models
 from transformers import PreTrainedTokenizerFast
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from bundle_types import build_bundle
 from convert import ensure_turn_end_stop
 
 
@@ -31,7 +32,7 @@ class TurnEndStop(unittest.TestCase):
         path = self.root / "metadata.pbtext"
         path.write_text(proto)
         with self.bundle.open("wb") as stream:
-            LitertLmFileBuilder().add_llm_metadata(str(path)).build(stream)
+            build_bundle(LitertLmFileBuilder().add_llm_metadata(str(path)), stream)
 
     def guard(self):
         report = {"decisions": {}}

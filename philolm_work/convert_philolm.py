@@ -26,6 +26,7 @@ import time
 import torch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(os.path.dirname(HERE), "scripts"))
 _spec = importlib.util.spec_from_file_location("philolm_ext", os.path.join(HERE, "philolm_ext.py"))
 pe = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(pe)
@@ -62,6 +63,7 @@ def export_tflite(model, prefill, cache, out_path):
 
 
 def bundle(snap, cfg, model, tflite, cache, out_path, act="fp32"):
+  from bundle_types import build_bundle, model_type
   import litert_lm_builder as lb
   from google.protobuf import text_format
   from litert_lm_builder.runtime.proto import executor_metadata_pb2 as em
@@ -113,9 +115,9 @@ def bundle(snap, cfg, model, tflite, cache, out_path, act="fp32"):
   bld.add_llm_metadata(md_path)
   bld.add_executor_metadata(ex_path)
   bld.add_hf_tokenizer(tok)
-  bld.add_tflite_model(tflite, lb.TfLiteModelType.PREFILL_DECODE, prefer_activation_type=act)
+  bld.add_tflite_model(tflite, model_type("prefill_decode"), prefer_activation_type=act)
   with open(out_path, "wb") as f:
-    bld.build(f)
+    build_bundle(bld, f)
   return {"llm_metadata_text": text_format.MessageToString(md),
           "executor_metadata_text": text_format.MessageToString(ex), "state_buffers": layout,
           "tokenizer_sha256": sha256(tok)}
@@ -140,7 +142,9 @@ def main():
   tfl = fp32
   if a.recipe == "int8":
     from litert_torch.generative.export_hf.core import export_lib
-    tfl = export_lib.quantize_model(fp32, "dynamic_wi8_afp32")
+    from quant_recipes import legacy_quantization
+    with legacy_quantization():
+      tfl = export_lib.quantize_model(fp32, "dynamic_wi8_afp32")
   out = os.path.join(a.out, f"{a.name}_{a.recipe}.litertlm")
   info = bundle(a.snap, cfg, model, tfl, a.cache, out)
   rec = {"snapshot": os.path.abspath(a.snap), "bundle": out, "bytes": os.path.getsize(out),

@@ -4,8 +4,9 @@ import math
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import torch
-from litert_torch.backend.experimental.torch_tfl._ops import tfl_gather, tfl_topk_v2
+from tfl_ops import tfl_gather, tfl_topk_v2
 from safetensors import safe_open
 from torch import nn
 from torch.nn import functional as F

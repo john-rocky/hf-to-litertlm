@@ -9,7 +9,7 @@ hides the w / 0 payload the quantizer writes for it. With the minimum in place t
 (= 0 for |w| < 2^-15). NVIDIA-Nemotron-Nano-9B-v2's int4 build floors 66,388 scales; the scan of the result shows none zero or
 subnormal.
 
-How: ai_edge_quantizer.algorithms.uniform_quantize.uniform_quantize_tensor.tensor_zp_scale_from_min_max is wrapped (every caller in
+How: uniform_quantize_tensor.tensor_zp_scale_from_min_max is wrapped (every caller in
 0.8.0 calls it through the module attribute); for a BLOCKWISE granularity and num_bits 4 the returned scale is max(scale, 2^-14).
 The original computes the block scale, rounds it through bfloat16 -> float16 and returns it in float32; flooring after that conversion
 is exact (2^-14 is representable in both formats and the conversion is monotone). Channelwise / int8 scales are untouched.
@@ -19,17 +19,19 @@ import atexit
 import os
 import runpy
 import sys
+from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import numpy as np
-from ai_edge_quantizer.algorithms.uniform_quantize import uniform_quantize_tensor as uqt
+from quantizer_compat import uniform_quantize_tensor as uqt
 
 SCALE_MIN = np.float32(2.0 ** -14)
 _orig = uqt.tensor_zp_scale_from_min_max
 _count = {"calls": 0, "blockwise_int4_calls": 0, "clamped_scales": 0, "zero_or_subnormal_before": 0}
 
 
-def _clamped(min_value, max_value, num_bits, symmetric, granularity, clipping_values=None):
-    zp, scale = _orig(min_value, max_value, num_bits, symmetric, granularity, clipping_values)
+def _clamped(min_value, max_value, num_bits, symmetric, granularity, clipping_values=None, **kwargs):
+    zp, scale = _orig(min_value, max_value, num_bits, symmetric, granularity, clipping_values, **kwargs)
     _count["calls"] += 1
     if uqt.is_blockwise(granularity) and num_bits == 4:
         _count["blockwise_int4_calls"] += 1

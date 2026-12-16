@@ -24,6 +24,10 @@ replaces the whole LlmMetadata afterwards.
 """
 import os
 import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from inline_weights import inline_export_flags
 
 REPO = "LiquidAI/LFM2-2.6B"
 PINNED = "36ed799f7024ef169ba92ffe184821835e15cc66"
@@ -61,5 +65,5 @@ print(f"HF_HUB_CACHE={os.environ['HF_HUB_CACHE']} HF_HUB_OFFLINE=1 revision={PIN
 
 from litert_torch.cli import main
 
-sys.argv = argv
+sys.argv = argv + inline_export_flags()
 sys.exit(main())

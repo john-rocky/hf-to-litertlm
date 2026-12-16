@@ -42,7 +42,8 @@ if [ "$FOLD" = 1 ]; then
     --cache_length=$CACHE_LEN \
     --quantization_recipe=""
 else
-  litert-torch export_hf "$SRC" "$OUT/fp" \
+  inline=$(python "$WORK/../scripts/inline_weights.py" export_hf)
+  litert-torch export_hf ${inline:+"$inline"} "$SRC" "$OUT/fp" \
     --experimental_lightweight_conversion \
     --litert_lm_llm_metadata_override="$META" \
     --cache_length=$CACHE_LEN \
@@ -62,6 +63,7 @@ import subprocess, sys, tempfile
 out, key, meta, recipe, algo = sys.argv[1:6]
 sys.path.insert(0, out.rsplit('/', 1)[0])
 from quantize_litertlm import extract_sections
+from inline_weights import builder_flags
 name = f"{key.replace('.', '_').replace('/', '_')}_{recipe}_{algo}"
 parts = extract_sections(f"{out}/{name}.litertlm", tempfile.mkdtemp())
 subprocess.run([
@@ -70,6 +72,7 @@ subprocess.run([
     "sp_tokenizer", "--path", f"{out}/tokenizer_fixed.spiece",
     "tflite_model", "--path", parts["tflite"], "--model_type", "prefill_decode",
     "output", "--path", f"{out}/{name}.litertlm",
+    *builder_flags("litert-lm-builder"),
 ], check=True)
 print("rebundled with fixed SP tokenizer:", f"{out}/{name}.litertlm")
 PYEOF

@@ -36,6 +36,9 @@ import os
 import re
 import sys
 import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 
 FP16 = {"num_bits": 16, "symmetric": True, "granularity": "TENSORWISE", "dtype": "FLOAT"}
 INT8 = {"num_bits": 8, "symmetric": True, "granularity": "CHANNELWISE", "dtype": "INT"}
@@ -203,7 +206,7 @@ def fc_weight_dtypes(path, classes, signature="decode"):
 
 
 def quantize(src, recipe, dst):
-  from ai_edge_quantizer import quantizer as quantizer_lib
+  from quantizer_compat import quantizer as quantizer_lib
   t0 = time.time()
   qt = quantizer_lib.Quantizer(src)
   qt.load_quantization_recipe(recipe)

@@ -16,7 +16,10 @@ runtime/testdata/test_embedding.litertlm, verified by running on 0.17.0):
 """
 import collections
 import os
+import sys
+from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import numpy as np
 import torch
 import torch.nn as nn
@@ -69,11 +72,11 @@ def op_report(path, tag):
 
 
 def quantize(src, dst, recipe_fn):
-    from ai_edge_quantizer import quantizer, recipe_manager
+    from quantizer_compat import Quantizer, recipe_manager
 
     rm = recipe_manager.RecipeManager()
     recipe_fn(rm)
-    qt = quantizer.Quantizer(src, rm.get_quantization_recipe())
+    qt = Quantizer(src, rm.get_quantization_recipe())
     assert not qt.need_calibration
     if os.path.exists(dst):
         os.remove(dst)

@@ -24,10 +24,11 @@ def op_hist(p):
 
 def quantize_int8(src, dst):
   import os
-  from ai_edge_quantizer import quantizer
-  import ai_edge_quantizer.recipe as r
-  q = quantizer.Quantizer(src, r.dynamic_wi8_afp32())
-  q.quantize().export_model(dst)
+  import sys
+  from pathlib import Path
+  sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+  from quantizer_compat import quantize_dynamic_int8
+  quantize_dynamic_int8(src, dst)
   return round(os.path.getsize(dst) / 1e6, 1)
 
 

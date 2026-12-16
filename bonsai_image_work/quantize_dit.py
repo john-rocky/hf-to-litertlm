@@ -2,10 +2,13 @@
 everything else (modulation / embedders / time embed / proj_out, all NON-ternary)
 -> int8 channelwise, mirroring the shipped LLM recipe's treatment of lm_head."""
 import os, sys, time
-from ai_edge_quantizer import quantizer, recipe_manager
-from ai_edge_quantizer.algorithm_manager import AlgorithmName
-from ai_edge_quantizer.qtyping import QuantGranularity as G
-from ai_edge_quantizer.qtyping import TFLOperationName as OP
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from quantizer_compat import AlgorithmName, Quantizer, qtyping, recipe_manager
+
+G = qtyping.QuantGranularity
+OP = qtyping.TFLOperationName
 
 SRC = sys.argv[1] if len(sys.argv) > 1 else "dit_fp32.tflite"
 BLOCK = int(os.environ.get("BLOCK", "32"))
@@ -21,7 +24,7 @@ rm.add_dynamic_config(regex=".*TransformerBlock_.*", operation_name=OP.FULLY_CON
                       algorithm_key=AlgorithmName.MIN_MAX_UNIFORM_QUANT)
 
 t0 = time.time()
-qt = quantizer.Quantizer(SRC, rm.get_quantization_recipe())
+qt = Quantizer(SRC, rm.get_quantization_recipe())
 res = qt.quantize()
 print(f"quantize OK in {time.time()-t0:.0f}s", flush=True)
 res.export_model(OUT)

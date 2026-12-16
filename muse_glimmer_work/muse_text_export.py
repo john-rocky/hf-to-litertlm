@@ -14,6 +14,10 @@ import importlib.util
 import os
 import sys
 import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from inline_weights import inline_export_options
 
 
 def load_wrapper():
@@ -77,6 +81,7 @@ def main():
 
     t0 = time.time()
     export_lib.export(
+        **inline_export_options(),
         model=os.path.abspath(a.text_dir),
         output_dir=os.path.abspath(a.out_dir),
         task="text_generation",

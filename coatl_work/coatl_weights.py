@@ -6,8 +6,8 @@ import sys
 import flatbuffers
 import numpy as np
 from ai_edge_litert import schema_py_generated as fb
-from ai_edge_quantizer import qtyping
-from ai_edge_quantizer.algorithms.uniform_quantize import uniform_quantize_tensor as uq
+from litert_quantizer import qtyping
+from litert_quantizer.algorithms.uniform_quantize import uniform_quantize_tensor as uq
 from safetensors import safe_open
 import torch
 

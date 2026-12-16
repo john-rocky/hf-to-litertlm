@@ -15,6 +15,10 @@ The vendor chat template embedded here does not parse on litert-lm's minijinja; 
 whole LlmMetadata afterwards.
 """
 import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from inline_weights import inline_export_flags
 
 outdir = sys.argv[1] if len(sys.argv) > 1 else "out_350m"
 fp = "--fp" in sys.argv
@@ -40,5 +44,5 @@ print("versions:", ", ".join(
 
 from litert_torch.cli import main
 
-sys.argv = argv
+sys.argv = argv + inline_export_flags()
 sys.exit(main())

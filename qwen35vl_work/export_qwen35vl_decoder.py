@@ -21,7 +21,9 @@ import json
 import os
 import sys
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "minicpm5_work"))
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "scripts"))
+sys.path.insert(0, os.path.join(ROOT, "minicpm5_work"))
 from quantize_minicpm5 import build_recipe  # noqa: E402
 
 def find_tflites(d):
@@ -47,19 +49,10 @@ def quant_wi8fc(src, dst):
   matching FULLY_CONNECTED ops float on top of that - the same lever as qwen35_work/convert_qwen35_hybrid.py: the GatedDeltaNet decay/gate
   heads could not take the CPU backend's run-time int8 activation quantization (2026-10-11 2B, 2026-10-12 0.8B); the shipped VL files carry
   'Linear_in_proj_(a|b);'. The scope a regex is matched against is the op's output tensor name + ';' (anchor with ';', not '$')."""
-  from ai_edge_quantizer import quantizer
-  recipe = build_recipe("wi8fc")
+  from quantizer_compat import Quantizer
   float_fc = [rx for rx in os.environ.get("QWEN35_FLOAT_FC_REGEX", "").split(";;") if rx]
-  if float_fc:
-    from ai_edge_quantizer import qtyping, recipe_manager
-    from ai_edge_quantizer.algorithm_manager import AlgorithmName
-    rm = recipe_manager.RecipeManager()
-    rm.load_quantization_recipe(recipe)
-    for rx in float_fc:
-      rm.add_quantization_config(regex=rx, operation_name=qtyping.TFLOperationName.FULLY_CONNECTED,
-                                 algorithm_key=AlgorithmName.NO_QUANTIZE, op_config=None)
-    recipe = rm.get_quantization_recipe()
-  q = quantizer.Quantizer(src, recipe)
+  recipe = build_recipe("wi8fc", float_fc_regexes=float_fc)
+  q = Quantizer(src, recipe)
   q.quantize().export_model(dst)
   return round(os.path.getsize(dst) / 1e6, 1)
 
@@ -73,7 +66,8 @@ def main():
       "PREFILL", "1024,512,256,128,64,32,16,8,4,2,1").split(",")]
 
   if os.environ.get("SKIP_EXPORT") != "1":
-    from litert_torch.generative.export_hf.export import export
+    from quantizer_compat import checkout_export
+    export = checkout_export()
 
     export(
         model=MODEL,

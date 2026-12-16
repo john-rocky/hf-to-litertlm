@@ -25,6 +25,10 @@ import sys
 import tempfile
 import zlib
 import os
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from bundle_types import inline_pack_flags
 
 
 def fix(src, dst, litert_lm="litert-lm"):
@@ -49,7 +53,7 @@ def fix(src, dst, litert_lm="litert-lm"):
         t["decoder"]["decoders"] = kept
         out = json.dumps(t, ensure_ascii=False).encode()
         open(tok_path, "wb").write(struct.pack("<Q", len(out)) + zlib.compress(out, 9))
-        subprocess.run([litert_lm, "pack", up, "--output", dst],
+        subprocess.run([litert_lm, "pack", up, "--output", dst, *inline_pack_flags(litert_lm)],
                        check=True, capture_output=True)
     print(f"OK: {dst} (decoder: {[d['type'] for d in kept]})")
 

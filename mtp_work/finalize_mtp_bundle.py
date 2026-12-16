@@ -25,6 +25,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from bundle_types import inline_pack_flags
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
@@ -83,7 +87,7 @@ def main():
 
         packed = os.path.join(td, "packed.litertlm")
         toml = os.path.join(unpack, "model.toml")
-        subprocess.run([CLI, "pack", toml, "--output", packed], check=True)
+        subprocess.run([CLI, "pack", toml, "--output", packed, *inline_pack_flags(CLI)], check=True)
 
         meta_script = os.path.join(REPO, "scripts", "add_executor_metadata.py")
         if os.path.exists(dst):

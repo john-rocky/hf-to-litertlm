@@ -95,12 +95,14 @@ def main():
     if args.prepare_only:
         return
     assert not (output / 'model.litertlm').exists(), 'Use --float-bundle in the build step to reuse an export.'
-    env = dict(os.environ, PYTHONPATH=str(checkout), QWEN35_PREFILL_LADDER='1024,256,64,16,4,1',
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join([str(checkout), str(REPO / "scripts")]), QWEN35_PREFILL_LADDER='1024,256,64,16,4,1',
                HF_HUB_DISABLE_XET='1', HF_HOME=str(output.parent / 'cache/hf'),
                TORCH_HOME=str(output.parent / 'cache/torch'), PYTHONDONTWRITEBYTECODE='1')
     # The same CLI entry point and arguments as the existing hybrid rail, without
     # executing its later generic-template or int8-only steps.
-    command = [args.python, '-B', '-c', 'from litert_torch.cli import main; raise SystemExit(main())',
+    entry = ('import sys; from litert_torch.cli import main; from inline_weights import inline_export_flags; '
+             'sys.argv.extend(inline_export_flags()); raise SystemExit(main())')
+    command = [args.python, '-B', '-c', entry,
                'export_hf', '--model', str(model), '--output_dir', str(output),
                '--prefill_lengths', '1024,256,64,16,4,1', '--cache_length', '4096',
                '--quantization_recipe', '']

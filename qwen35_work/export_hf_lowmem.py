@@ -25,6 +25,9 @@ import json
 import os
 import sys
 import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
 _LOG = open(os.environ.get("Q35_EVENT_LOG", "export_hf_lowmem_events.jsonl"), "a", buffering=1)
 _T0 = time.time()
@@ -143,9 +146,9 @@ def _quant_override(recipe_ref):
     from litert_torch.generative.export_hf.core import quantization as qz
 
     def quantize_model(model_path, quantization_recipe):
-        from litert_quantizer import quantizer as quantizer_lib
-        from litert_quantizer import recipe as recipe_lib
-        from litert_quantizer.algorithms.uniform_quantize import uniform_quantize_tensor as u
+        from quantizer_compat import quantizer as quantizer_lib
+        from quantizer_compat import recipe as recipe_lib
+        from quantizer_compat import uniform_quantize_tensor as u
         if recipe_ref.endswith(".json"):
             recipe = json.load(open(recipe_ref))
         elif recipe_ref in getattr(qz, "_LOCAL_QUANTIZATION_RECIPES", {}):

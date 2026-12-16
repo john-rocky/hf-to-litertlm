@@ -34,9 +34,10 @@ if [ ! -s "$META" ]; then
 fi
 echo "$PBTEXT_SHA256  $META" | shasum -a 256 -c -
 "$PY" -c 'import litert_torch; print("litert_torch", getattr(litert_torch, "__version__", "?"))'
+inline=$("$PY" scripts/inline_weights.py export_hf)
 set -x
 "$(dirname "$(command -v "$PY")")/litert-torch" export_hf \
-  --model="$SRC" \
+  ${inline:+"$inline"} --model="$SRC" \
   --litert_lm_llm_metadata_override="$PWD/$META" \
   --quantization_recipe="$RECIPE" \
   --use_bool_mask=True \

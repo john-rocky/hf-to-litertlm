@@ -13,7 +13,7 @@ the converted artifact + logs documenting that runtime limitation.
 import os
 import sys
 
-from litert_torch.generative.export_hf.export import export
+from bundle_types import export_bundle as export
 
 model_id = sys.argv[1]
 out_dir = sys.argv[2]

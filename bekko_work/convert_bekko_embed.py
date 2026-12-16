@@ -63,7 +63,10 @@ import argparse
 import collections
 import json
 import os
+import sys
+from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import numpy as np
 import torch
 import torch.nn as nn
@@ -302,7 +305,7 @@ def main():
     results = {"model": args.model, "params_m": n_params / 1e6, "sigs": {}}
     smoke(fp32, "fp32", emb, seq_lens, results, "fp32_cos")
 
-    from ai_edge_quantizer import quantizer, recipe_manager, qtyping
+    from quantizer_compat import Quantizer, recipe_manager, qtyping
 
     G = qtyping.QuantGranularity
     OP = qtyping.TFLOperationName
@@ -314,7 +317,7 @@ def main():
         regex=".*", operation_name=OP.EMBEDDING_LOOKUP, num_bits=8,
         granularity=G.CHANNELWISE,
     )
-    qt = quantizer.Quantizer(fp32, rm.get_quantization_recipe())
+    qt = Quantizer(fp32, rm.get_quantization_recipe())
     assert not qt.need_calibration
     qt.quantize().export_model(wi8)
     print(f"wi8fc: {os.path.getsize(wi8)/1e6:.1f} MB")
@@ -326,7 +329,7 @@ def main():
         regex=".*", operation_name=OP.EMBEDDING_LOOKUP, num_bits=8,
         granularity=G.CHANNELWISE,
     )
-    qte = quantizer.Quantizer(fp32, rme.get_quantization_recipe())
+    qte = Quantizer(fp32, rme.get_quantization_recipe())
     assert not qte.need_calibration
     qte.quantize().export_model(emb8)
     print(f"embt8: {os.path.getsize(emb8)/1e6:.1f} MB")
@@ -345,7 +348,7 @@ def main():
                 compute_precision=qtyping.ComputePrecision.FLOAT,
             ),
         )
-        qt16 = quantizer.Quantizer(fp32, rm16.get_quantization_recipe())
+        qt16 = Quantizer(fp32, rm16.get_quantization_recipe())
         qt16.quantize().export_model(fp16)
         print(f"fp16: {os.path.getsize(fp16)/1e6:.1f} MB")
         smoke(fp16, "fp16", emb, seq_lens, results, "fp16_cos")

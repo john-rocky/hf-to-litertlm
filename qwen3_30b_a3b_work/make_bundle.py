@@ -22,6 +22,10 @@ import importlib.util
 import json
 import os
 import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from bundle_types import build_bundle
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TOK_SHA = "aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4"
@@ -89,7 +93,7 @@ def main():
     b.add_hf_tokenizer(a.tokenizer)
     b.add_tflite_model(a.tflite, "prefill_decode", prefer_activation_type=(None if a.act == "none" else a.act))
     with open(a.out, "wb") as f:
-        b.build(f)
+        build_bundle(b, f)
     rec = {"bundle": os.path.abspath(a.out), "bytes": os.path.getsize(a.out), "tflite": os.path.abspath(a.tflite),
            "tflite_sha256": sha256(a.tflite), "tokenizer": os.path.abspath(a.tokenizer), "tokenizer_sha256": tok_sha,
            "pbtext": os.path.abspath(a.pbtext), "pbtext_sha256": sha256(a.pbtext),

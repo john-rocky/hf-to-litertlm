@@ -23,6 +23,11 @@ import re
 import litert_lm_builder as litertlm_builder
 from litert_lm_builder.runtime.proto import llm_metadata_pb2
 from litert_lm_builder.runtime.proto import llm_model_type_pb2
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from bundle_types import build_bundle, model_type
 
 PROMPT = ("You are a helpful assistant that transcribes audio input into text output. "
           "Please transcribe the following audios streamingly with these keys: speaker, content\n")
@@ -116,12 +121,12 @@ def main():
     b.add_system_metadata(litertlm_builder.Metadata(key="Authors", value="", dtype=litertlm_builder.DType.STRING))
     b.add_llm_metadata(md_path)
     b.add_hf_tokenizer(tok_path)
-    b.add_tflite_model(embedder, litertlm_builder.TfLiteModelType.EMBEDDER)
-    b.add_tflite_model(prefill_decode, litertlm_builder.TfLiteModelType.PREFILL_DECODE)
-    b.add_tflite_model(enc, litertlm_builder.TfLiteModelType.AUDIO_ENCODER_HW)
+    b.add_tflite_model(embedder, model_type("embedder"))
+    b.add_tflite_model(prefill_decode, model_type("prefill_decode"))
+    b.add_tflite_model(enc, model_type("audio_encoder_hw"))
     out_path = os.path.join(out, os.environ.get("OUT_NAME", "VibeVoice-ASR-Streaming-1.5B.litertlm"))
     with open(out_path, "wb") as f:
-        b.build(f)
+        build_bundle(b, f)
     print("BUNDLE_DONE", out_path, round(os.path.getsize(out_path) / 1e6, 1), "MB")
     print(json.dumps({"embedder": embedder, "prefill_decode": prefill_decode, "audio_encoder": enc,
                       "window_frames": t_frames, "stop": [ids[TCE], ids["<|endoftext|>"]]}))

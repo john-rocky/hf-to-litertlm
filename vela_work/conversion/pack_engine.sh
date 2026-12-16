@@ -18,11 +18,12 @@ bos_token { token_ids { ids: 2 } }
 eos_token { token_ids { ids: 1 } }
 TXT
 rm -f "$BUNDLE"
+inline=$("$PY" ../scripts/inline_weights.py output "$PY" -m litert_lm_builder.litertlm_builder_cli)
 "$PY" -m litert_lm_builder.litertlm_builder_cli \
   embedding_metadata --path "$TP" \
   tflite_model --path "$EMB" --model_type embedder \
   tflite_model --path "$ENC" --model_type text_encoder \
   hf_tokenizer --path hf/tokenizer.json \
-  output --path "$BUNDLE"
+  output --path "$BUNDLE" ${inline:+"$inline"}
 ls -la "$BUNDLE"
 shasum -a 256 "$BUNDLE"

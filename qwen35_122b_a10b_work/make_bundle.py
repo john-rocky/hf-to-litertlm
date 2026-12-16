@@ -38,6 +38,10 @@ import io
 import json
 import os
 import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from bundle_types import build_bundle
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TOK_SHA = "5f9e4d4901a92b997e463c1f46055088b6cca5ca61a6522d1b9f64c4bb81cb42"
@@ -127,7 +131,7 @@ def main():
     if a.plan_offset:
         seen = []
         sec.data_writer = lambda stream: seen.append(stream.tell())
-        b.build(io.BytesIO())
+        build_bundle(b, io.BytesIO())
         assert len(seen) == 1 and seen[0] % 16384 == 0, seen
         print("TFLITE_OFFSET", seen[0])
         return 0
@@ -144,11 +148,11 @@ def main():
             stream.seek(end)
         sec.data_writer = in_place
         with open(a.out, "r+b") as f:
-            b.build(f)
+            build_bundle(b, f)
         assert os.path.getsize(a.out) == end, (os.path.getsize(a.out), end)
     else:
         with open(a.out, "wb") as f:
-            b.build(f)
+            build_bundle(b, f)
     rec = {"bundle": os.path.abspath(a.out), "bytes": os.path.getsize(a.out),
            "tflite": (f"in place from byte {a.tflite_offset}" if a.head_only else os.path.abspath(a.tflite)),
            "tflite_sha256": None if a.head_only else sha256(a.tflite),

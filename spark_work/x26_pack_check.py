@@ -16,6 +16,10 @@ import re
 import shutil
 import subprocess
 import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from bundle_types import inline_pack_flags
 
 sys.dont_write_bytecode = True
 TOOL = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tools", "gpu_graph", "gpu_graph_retrofit.py")
@@ -55,7 +59,7 @@ rec["tflite_in_sha256"] = sha256(a.tflite)
 shutil.copyfile(a.tflite, pd)
 if os.path.exists(a.dst):
   os.remove(a.dst)
-p = subprocess.run([a.cli, "pack", toml_path, "--output", a.dst], stdin=subprocess.DEVNULL, capture_output=True, text=True)
+p = subprocess.run([a.cli, "pack", toml_path, "--output", a.dst, *inline_pack_flags(a.cli)], stdin=subprocess.DEVNULL, capture_output=True, text=True)
 rec["pack_rc"] = p.returncode
 rec["pack_out"] = (p.stdout + p.stderr)[-2000:]
 if p.returncode != 0 or not os.path.exists(a.dst):
@@ -64,10 +68,9 @@ if p.returncode != 0 or not os.path.exists(a.dst):
 A, B = T.bundle_sections(a.src), T.bundle_sections(a.dst)
 ok = len(A) == len(B)
 rows = []
-norm = lambda d: {k: (v.lower().replace("tf_lite_", "") if k == "model_type" else v) for k, v in d.items()}
 for x, y in zip(A, B):
   is_pd = x["type"] == "TFLiteModel" and x["items"].get("model_type", "").lower().endswith("prefill_decode")
-  same_items = norm(x["items"]) == norm(y["items"])
+  same_items = T.section_items_match(x, y)
   same_bytes = x["sha256"] == y["sha256"]
   ok = ok and same_items and (is_pd or same_bytes)
   rows.append({"type": x["type"], "items_src": x["items"], "items_dst": y["items"], "bytes_src": x["bytes"],

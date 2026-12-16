@@ -35,6 +35,10 @@ import os, sys
 import litert_lm_builder as litertlm_builder
 from litert_lm_builder.runtime.proto import llm_metadata_pb2
 from litert_lm_builder.runtime.proto import llm_model_type_pb2
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from bundle_types import build_bundle, model_type
 
 DEC = os.environ.get("DEC", "out/magevlcowork/work/decoder")
 VIS = os.environ.get("VIS", "out/magevlcowork/work/vision")
@@ -169,15 +173,15 @@ def main():
   else:
     b.add_hf_tokenizer(hf)
     print("added HF tokenizer:", hf)
-  b.add_tflite_model(embedder, litertlm_builder.TfLiteModelType.EMBEDDER)
-  b.add_tflite_model(prefill_decode, litertlm_builder.TfLiteModelType.PREFILL_DECODE,
+  b.add_tflite_model(embedder, model_type("embedder"))
+  b.add_tflite_model(prefill_decode, model_type("prefill_decode"),
                      prefer_activation_type=os.environ.get("DEC_ACT") or None)
-  b.add_tflite_model(vision_encoder, litertlm_builder.TfLiteModelType.VISION_ENCODER)
-  b.add_tflite_model(vision_adapter, litertlm_builder.TfLiteModelType.VISION_ADAPTER)
+  b.add_tflite_model(vision_encoder, model_type("vision_encoder"))
+  b.add_tflite_model(vision_adapter, model_type("vision_adapter"))
 
   out_path = os.path.join(OUT, os.environ.get("OUT_NAME", "Mage-VL-Cowork.litertlm"))
   with open(out_path, "wb") as f:
-    b.build(f)
+    build_bundle(b, f)
   for name, path in (("tokenizer_json", hf), ("embedder", embedder), ("prefill_decode", prefill_decode),
                      ("vision_encoder", vision_encoder), ("vision_adapter", vision_adapter), ("llm_metadata", md_path)):
     print(f"SECTION_INPUT {name} {os.path.getsize(path)} {sha256(path)} {path}")

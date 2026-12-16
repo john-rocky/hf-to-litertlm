@@ -102,7 +102,8 @@ run "${PACK_CLI[@]}" unpack "$WORK/raw/model.litertlm" --output-dir "$U" < /dev/
 run cp "$Q/qwen35_08b_gpu_composite.pbtext" "$U/LlmMetadataProto.pbtext"
 run "$V/bin/python" -I -c "import struct, sys, zlib; d = open(sys.argv[1], 'rb').read(); open(sys.argv[2], 'wb').write(struct.pack('<Q', len(d)) + zlib.compress(d, 6))" \
   "$WORK/model/tokenizer.json" "$U/Section2_HF_Tokenizer_Zlib.zlib"
-run "${PACK_CLI[@]}" pack "$U" --output "$WORK/model.litertlm" < /dev/null
+inline=$("$V/bin/python" "$Q/../scripts/inline_weights.py" pack "${PACK_CLI[@]}")
+run "${PACK_CLI[@]}" pack "$U" --output "$WORK/model.litertlm" ${inline:+"$inline"} < /dev/null
 rm -rf "$U"
 shasum -a 256 "$WORK/model.litertlm"
 check_sections "$WORK/model.litertlm" "$V/bin/python"

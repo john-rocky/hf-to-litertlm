@@ -37,8 +37,10 @@ histogram printout is the check.
 """
 import os
 import sys
-
 import types
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
 
 class _D:
@@ -266,7 +268,7 @@ def main():
               f"{np.corrcoef(r0.ravel(), g0.ravel())[0,1]:.8f}")
 
     print(f"[{KIND}] quantizing wi8fc ...")
-    from ai_edge_quantizer import quantizer, recipe_manager, qtyping
+    from quantizer_compat import Quantizer, recipe_manager, qtyping
 
     rm = recipe_manager.RecipeManager()
     rm.add_dynamic_config(regex=".*",
@@ -276,7 +278,7 @@ def main():
                           operation_name=qtyping.TFLOperationName.EMBEDDING_LOOKUP,
                           num_bits=8,
                           granularity=qtyping.QuantGranularity.CHANNELWISE)
-    qt = quantizer.Quantizer(FP32, rm.get_quantization_recipe())
+    qt = Quantizer(FP32, rm.get_quantization_recipe())
     assert not qt.need_calibration
     qt.quantize().export_model(WI8)
     print(f"[{KIND}] wi8fc: {os.path.getsize(WI8)/1e6:.1f} MB")

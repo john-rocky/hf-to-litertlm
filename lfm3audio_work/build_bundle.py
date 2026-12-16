@@ -24,6 +24,11 @@ import json
 import os
 import struct
 import zlib
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from bundle_types import build_bundle, model_type
 
 BOS, IM_END, TEXT_END = 124894, 124900, 125014
 AUDIO_RX = "(<\\|audio\\|>)"
@@ -111,10 +116,10 @@ def main():
   b.add_executor_metadata(exec_md)
   b.add_hf_tokenizer(tokenizer)
   for kind in ("PREFILL_DECODE", "EMBEDDER", "AUDIO_ENCODER_HW"):
-    b.add_tflite_model(inputs[kind], getattr(lb.TfLiteModelType, kind))
+    b.add_tflite_model(inputs[kind], model_type(kind))
   part = a.out + ".part"
   with open(part, "wb") as f:
-    b.build(f)
+    build_bundle(b, f)
   os.rename(part, a.out)
   os.remove(md_path)
   secs = sections(a.out)

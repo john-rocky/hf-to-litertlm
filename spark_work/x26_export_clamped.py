@@ -4,7 +4,7 @@ floor of 2^-14 on blockwise int4 scales (a block scale that underflows fp16 to z
 the floor is a no-op where the scales are normal, as on both Spark-X2.6 int4 exports: CLAMP_TOTAL 0).
 
 The patch: wrap
-ai_edge_quantizer.algorithms.uniform_quantize.uniform_quantize_tensor.tensor_zp_scale_from_min_max (every caller looks it
+uniform_quantize_tensor.tensor_zp_scale_from_min_max (every caller looks it
 up as a module attribute at call time) so a blockwise 4-bit symmetric request returns max(scale, 2^-14); channelwise / int8
 requests pass through. Each floored tensor is logged and `CLAMP_TOTAL tensors=<n> scales=<k>` is printed at exit. Then
 spark_work/convert_spark.py runs in this process via runpy (it sets NO_START_TOKEN / USE_JINJA / CACHE / PREFILL and runs
@@ -17,22 +17,24 @@ import atexit
 import os
 import runpy
 import sys
+from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPT = os.path.join(HERE, "convert_spark.py")
 
 import transformers  # noqa: E402,F401  (the export script's first import; keep the order)
 from litert_torch.generative.export_hf.core import export_lib  # noqa: E402,F401
 import numpy as np  # noqa: E402
-from ai_edge_quantizer.algorithms.uniform_quantize import uniform_quantize_tensor as _u  # noqa: E402
+from quantizer_compat import uniform_quantize_tensor as _u  # noqa: E402
 
 _FLOOR = np.float32(2.0 ** -14)
 _orig = _u.tensor_zp_scale_from_min_max
 _stats = {"tensors": 0, "scales": 0}
 
 
-def _clamped(min_value, max_value, num_bits, symmetric, granularity, clipping_values=None):
-  zp, scale = _orig(min_value, max_value, num_bits, symmetric, granularity, clipping_values)
+def _clamped(min_value, max_value, num_bits, symmetric, granularity, clipping_values=None, **kwargs):
+  zp, scale = _orig(min_value, max_value, num_bits, symmetric, granularity, clipping_values, **kwargs)
   if _u.is_blockwise(granularity) and num_bits == 4:
     if not symmetric:
       raise ValueError("x26_export_clamped: asymmetric blockwise int4 is not covered by this floor")

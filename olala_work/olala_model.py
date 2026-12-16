@@ -1,10 +1,12 @@
 """Batch-one Olala inference with fixed-shape recurrent and attention caches."""
 import json
 import math
+import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import torch
-from litert_torch.backend.experimental.torch_tfl._ops import tfl_embedding_lookup, tfl_gather, tfl_topk_v2
+from tfl_ops import tfl_embedding_lookup, tfl_gather, tfl_topk_v2
 from litert_torch.generative.custom_ops.dynamic_update_slice import dynamic_update_slice
 from safetensors import safe_open
 from torch import nn

@@ -18,6 +18,10 @@ import hashlib
 import json
 import os
 import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from bundle_types import build_bundle
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -69,7 +73,7 @@ def main():
     b.add_tflite_model(a.emb, "embedder")
     b.add_tflite_model(a.venc, "vision_encoder", prefer_activation_type=a.venc_act or None)
     with open(a.out, "wb") as f:
-        b.build(f)
+        build_bundle(b, f)
     rec = {"out": a.out, "bytes": os.path.getsize(a.out), "decode": a.decode, "emb": a.emb, "venc": a.venc,
            "dec_act": a.dec_act, "venc_act": a.venc_act, "max_tokens": a.max_tokens,
            "jinja_sha256": hashlib.sha256(jinja.encode()).hexdigest()}

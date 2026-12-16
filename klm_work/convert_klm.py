@@ -118,6 +118,7 @@ def bundle(snap, cfg, model, tflite, cache, template, out_path, act="fp32", *, s
 
 
 def _pack(snap, cfg, model, tflite, cache, template, out_path, act, start_token, gpu):
+  from bundle_types import build_bundle, model_type
   import litert_lm_builder as lb
   from google.protobuf import text_format
   from litert_lm_builder.runtime.proto import executor_metadata_pb2 as em
@@ -192,9 +193,9 @@ def _pack(snap, cfg, model, tflite, cache, template, out_path, act, start_token,
   bld.add_llm_metadata(md_path)
   bld.add_executor_metadata(ex_path)
   bld.add_hf_tokenizer(tok)
-  bld.add_tflite_model(tflite, lb.TfLiteModelType.PREFILL_DECODE, prefer_activation_type=act)
+  bld.add_tflite_model(tflite, model_type("prefill_decode"), prefer_activation_type=act)
   with open(out_path, "wb") as f:
-    bld.build(f)
+    build_bundle(bld, f)
   return {"tflite": tflite, "tflite_sha256": sha256(tflite),
           "llm_metadata_text": text_format.MessageToString(shown),
           "executor_metadata_text": text_format.MessageToString(ex), "state_buffers": layout,
@@ -278,7 +279,9 @@ def convert(a, prefill, weight_recipe):
   elif weight_recipe != "fp32":
     from litert_torch.generative.export_hf.core import export_lib
     recipe_path = {"int4": INT4_RECIPE, "gpu": GPU_RECIPE}[weight_recipe]
-    tfl = export_lib.quantize_model(fp32, recipe_path)
+    from quant_recipes import legacy_quantization
+    with legacy_quantization():
+      tfl = export_lib.quantize_model(fp32, recipe_path)
     quantization = os.path.basename(recipe_path).removesuffix(".json")
   out = os.path.join(a.out, f"{a.name}_{a.recipe}.litertlm")
   info = bundle(a.snap, cfg, model, tfl, a.cache, template, out, gpu=weight_recipe == "gpu")

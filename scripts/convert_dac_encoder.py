@@ -15,23 +15,11 @@ import numpy as np
 import torch
 import litert_torch
 from ai_edge_litert.interpreter import Interpreter
+from quantizer_compat import fp16_recipe
 from transformers.models.dac.modeling_dac import DacModel
 
 BANNED = {"GATHER", "GATHER_ND", "TOPK_V2", "GELU", "ERF", "WHERE", "SELECT", "SELECT_V2",
           "BROADCAST_TO", "POW", "TRANSPOSE_CONV", "CAST", "EMBEDDING_LOOKUP"}
-
-
-def fp16_recipe():
-    from ai_edge_quantizer import recipe_manager
-    from ai_edge_quantizer.recipe import AlgorithmName, qtyping
-    rm = recipe_manager.RecipeManager()
-    oc = qtyping.OpQuantizationConfig(
-        weight_tensor_config=qtyping.TensorQuantizationConfig(
-            num_bits=16, dtype=qtyping.TensorDataType.FLOAT),
-        compute_precision=qtyping.ComputePrecision.FLOAT)
-    rm.add_quantization_config(regex=".*", operation_name=qtyping.TFLOperationName.ALL_SUPPORTED,
-                               op_config=oc, algorithm_key=AlgorithmName.FLOAT_CASTING)
-    return rm.get_quantization_recipe()
 
 
 def op_report(path):
@@ -64,7 +52,7 @@ def main():
     got = itp.get_tensor(outs[0]["index"])
     print(f"  >>> parity tflite vs eager: corr={float(np.corrcoef(ref.flatten(), got.flatten())[0,1]):.6f}")
 
-    from ai_edge_quantizer import quantizer
+    from quantizer_compat import quantizer
     fp16 = f"{out_dir}/dac_16khz_encoder_fp16.tflite"
     if os.path.exists(fp16):
         os.remove(fp16)

@@ -30,6 +30,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+from bundle_types import inline_pack_flags
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 import add_thought_channel as atc  # noqa: E402
@@ -98,7 +102,7 @@ def main():
       return 2
     md.prompt_templates.model.prefix = new_prefix
     open(pb, "w").write(text_format.MessageToString(md))
-    subprocess.run([LT, "pack", work, "--output", args.dst, "--allow-overwrite"],
+    subprocess.run([LT, "pack", work, "--output", args.dst, "--allow-overwrite", *inline_pack_flags(LT)],
                    check=True, stdout=subprocess.DEVNULL)
 
     verify = tempfile.mkdtemp(prefix="prefixverify_")

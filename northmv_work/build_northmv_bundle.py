@@ -20,6 +20,11 @@ import os
 import litert_lm_builder as litertlm_builder
 from litert_lm_builder.runtime.proto import llm_metadata_pb2
 from litert_lm_builder.runtime.proto import llm_model_type_pb2
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from bundle_types import build_bundle, model_type
 
 DEC = os.environ.get("DEC", "out/northmv-decoder")
 VIS = os.environ.get("VIS", "out/northmv-vision")
@@ -135,21 +140,21 @@ def main():
     hf = hf_tokenizer()
     b.add_hf_tokenizer(hf)
     print("added HF tokenizer:", hf)
-  b.add_tflite_model(embedder, litertlm_builder.TfLiteModelType.EMBEDDER)
+  b.add_tflite_model(embedder, model_type("embedder"))
   # DEC_ACT: prefer_activation_type declared on the decoder section. The Cohere decoder
   # develops register-scale activations at the 256 image-token positions; Mali-CL fp16
   # (fp16 accumulation, unlike Apple Metal) overflows there and the model answers as if
   # blind (echoes the question). fp32_fp16 = mixed precision fixes it while keeping most
   # of the fp16 speed; measured on Pixel 8a (northmv_work/FINDINGS.md).
   dec_act = os.environ.get("DEC_ACT", "fp32_fp16")
-  b.add_tflite_model(prefill_decode, litertlm_builder.TfLiteModelType.PREFILL_DECODE,
+  b.add_tflite_model(prefill_decode, model_type("prefill_decode"),
                      prefer_activation_type=dec_act or None)
-  b.add_tflite_model(vision_encoder, litertlm_builder.TfLiteModelType.VISION_ENCODER)
-  b.add_tflite_model(vision_adapter, litertlm_builder.TfLiteModelType.VISION_ADAPTER)
+  b.add_tflite_model(vision_encoder, model_type("vision_encoder"))
+  b.add_tflite_model(vision_adapter, model_type("vision_adapter"))
 
   out_path = os.path.join(OUT, os.environ.get("OUT_NAME", "North-Micro-Vision-Instruct.litertlm"))
   with open(out_path, "wb") as f:
-    b.build(f)
+    build_bundle(b, f)
   print("BUNDLE_DONE", out_path, round(os.path.getsize(out_path) / 1e6, 1), "MB")
 
 

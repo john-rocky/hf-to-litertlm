@@ -3,8 +3,8 @@
 constant, an ADD of a position table, two axis-0 STRIDED_SLICEs and a FULLY_CONNECTED. The plain rewrite repeats five
 names on it (two `<name>/r4` and r4_begin / r4_end / r4_strides). With --unique-names: no name repeats, the file is the
 one tfl_unique_names.py writes from the plain rewrite (byte for byte), tfl_same_fn.py reports SAME_FN
-against the plain rewrite, the CPU output equals the input graph's, and ai-edge-quantizer takes the file where it refuses the plain
-rewrite (that check is skipped when ai_edge_quantizer does not import).
+against the plain rewrite, the CPU output equals the input graph's, and the selected quantizer takes the unique-name file
+and refuses the plain rewrite.
 
     python tools/gpu_graph/test_tfl_rank4_names.py
 """
@@ -22,6 +22,14 @@ import numpy as np
 from ai_edge_litert import schema_py_generated as s
 
 HERE = pathlib.Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parents[1] / "scripts"))
+
+try:
+    import quantizer_compat
+except ModuleNotFoundError as exc:
+    if exc.name != "ai_edge_quantizer":
+        raise
+    quantizer_compat = None
 
 
 def tool(name, *args):
@@ -176,7 +184,7 @@ class UniqueNames(unittest.TestCase):
         y_new, _ = run_cpu(str(self.uniq), 0)
         self.assertEqual(float(np.abs(y_src - y_new).max()), 0.0)
 
-    @unittest.skipUnless(importlib.util.find_spec("ai_edge_quantizer"), "ai_edge_quantizer not installed")
+    @unittest.skipIf(quantizer_compat is None, "no quantizer package installed")
     def test_quantizer_takes_unique_refuses_plain(self):
         d = pathlib.Path(self.tmp.name)
         ok = tool("tfl_int8_weights.py", self.uniq, d / "uniq_i8.tflite")

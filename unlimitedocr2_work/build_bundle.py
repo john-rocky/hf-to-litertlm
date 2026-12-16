@@ -20,6 +20,11 @@ import os
 import litert_lm_builder as lb
 from google.protobuf import text_format
 from litert_lm_builder.runtime.proto import llm_metadata_pb2
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from bundle_types import build_bundle
 
 
 def main():
@@ -74,7 +79,7 @@ def main():
   if a.executor:
     b.add_executor_metadata(a.executor)
   with open(a.out, "wb") as f:
-    b.build(f)
+    build_bundle(b, f)
   os.remove(md_path)
   print("BUNDLE_DONE", a.out, os.path.getsize(a.out), flush=True)
   print(text_format.MessageToString(md)[:3000])

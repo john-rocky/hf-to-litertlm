@@ -29,6 +29,10 @@ import sys
 import time
 
 import numpy as np
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from bundle_types import build_bundle, model_type
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
@@ -137,10 +141,10 @@ def main():
         b.add_executor_metadata(em)
     b.add_hf_tokenizer(a.tokenizer_json)
     kw = {"prefer_activation_type": a.act} if a.act in ("fp32", "fp16") else {}
-    b.add_tflite_model(qpath, lb.TfLiteModelType.PREFILL_DECODE, **kw)
+    b.add_tflite_model(qpath, model_type("prefill_decode"), **kw)
     tmp = final + ".partial"
     with open(tmp, "wb") as f:
-        b.build(f)
+        build_bundle(b, f)
     os.replace(tmp, final)
     rec["steps"]["pack"] = {"s": round(time.time() - t1, 1)}
     rec["final"] = final

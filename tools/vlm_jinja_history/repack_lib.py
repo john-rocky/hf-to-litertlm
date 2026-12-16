@@ -16,6 +16,9 @@ from litert_lm_builder import litertlm_core
 from litert_lm_builder import litertlm_header_schema_py_generated as schema
 from litert_lm_builder.runtime.proto import llm_metadata_pb2
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+from bundle_types import inline_pack_flags
+
 LLM = os.environ.get("LITERT_LM_CLI", "litert-lm")  # the litert-lm CLI (pip install litert-lm-builder)
 HDR_BEGIN = litertlm_core.HEADER_BEGIN_BYTE_OFFSET
 HDR_END_LOC = litertlm_core.HEADER_END_LOCATION_BYTE_OFFSET
@@ -54,7 +57,7 @@ def repack(src, dst, jinja=None, drop_start_token=False, system_prefix=None):
         dst.parent.mkdir(parents=True, exist_ok=True)
         if dst.exists():
             dst.unlink()
-        subprocess.run([LLM, "pack", str(work / "u"), "--output", str(dst)],
+        subprocess.run([LLM, "pack", str(work / "u"), "--output", str(dst), *inline_pack_flags(LLM)],
                        check=True, capture_output=True)
         return {"notes": notes, "pbtext_before": before_text, "pbtext_after": after_text}
     finally:

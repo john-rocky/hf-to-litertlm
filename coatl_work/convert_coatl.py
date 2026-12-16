@@ -38,6 +38,7 @@ def export_graph(model, prefill, cache, path):
 
 
 def pack(snapshot, shapes, graph, cache, template, tokenizer, tmp, output, *, gpu=False):
+    from bundle_types import build_bundle, model_type
     import litert_lm_builder as lb
     from litert_lm_builder.runtime.proto import executor_metadata_pb2 as em, llm_metadata_pb2, sampler_params_pb2
     gen = json.loads((snapshot / "generation_config.json").read_text())
@@ -79,9 +80,9 @@ def pack(snapshot, shapes, graph, cache, template, tokenizer, tmp, output, *, gp
     builder.add_llm_metadata(str(tmp / "llm.pb"))
     builder.add_executor_metadata(str(tmp / "executor.pb"))
     builder.add_hf_tokenizer(str(tokenizer))
-    builder.add_tflite_model(str(graph), lb.TfLiteModelType.PREFILL_DECODE, prefer_activation_type="fp32")
+    builder.add_tflite_model(str(graph), model_type("prefill_decode"), prefer_activation_type="fp32")
     with output.open("wb") as f:
-        builder.build(f)
+        build_bundle(builder, f)
 
 
 def verify_tokenizer(bundle, tokenizer):

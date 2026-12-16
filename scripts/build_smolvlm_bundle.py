@@ -6,6 +6,7 @@ image wrapped by <fake_token_around_image><global-img>...<fake_token_around_imag
 """
 import os
 
+from bundle_types import build_bundle, model_type
 import litert_lm_builder as litertlm_builder
 from litert_lm_builder.runtime.proto import llm_metadata_pb2
 from litert_lm_builder.runtime.proto import llm_model_type_pb2
@@ -91,14 +92,14 @@ def pack_fast_vlm(out_path, md_path, embedder, prefill_decode, vision_encoder, v
     b.add_sentencepiece_tokenizer(str(tokenizer))
   else:
     b.add_hf_tokenizer(str(tokenizer))
-  for path, kind in [(embedder, "EMBEDDER"), (prefill_decode, "PREFILL_DECODE"),
-                     (vision_encoder, "VISION_ENCODER"), (vision_adapter, "VISION_ADAPTER")]:
+  for path, kind in [(embedder, "embedder"), (prefill_decode, "prefill_decode"),
+                     (vision_encoder, "vision_encoder"), (vision_adapter, "vision_adapter")]:
     options = {}
-    if kind == "PREFILL_DECODE" and decoder_activation is not None:
+    if kind == "prefill_decode" and decoder_activation is not None:
       options["prefer_activation_type"] = decoder_activation
-    b.add_tflite_model(str(path), getattr(litertlm_builder.TfLiteModelType, kind), **options)
+    b.add_tflite_model(str(path), model_type(kind), **options)
   with open(out_path, "wb") as f:
-    b.build(f)
+    build_bundle(b, f)
   print("BUNDLE_DONE", out_path, round(os.path.getsize(out_path) / 1e6, 1), "MB")
 
 

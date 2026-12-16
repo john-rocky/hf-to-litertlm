@@ -126,7 +126,7 @@ def run(cv, args, report, out):
             names.extend(candidates)
         names.append("hann.npy")
         artifacts = {n: dict(size=(work / n).stat().st_size, sha256=cv.sha256_file(work / n)) for n in names}
-        scripts = [Path(__file__).resolve(), ROOT / "mrt3_work/phone/ordinals.py", *(WORK / n for n in (
+        scripts = [Path(__file__).resolve(), ROOT / "scripts/quantizer_compat.py", ROOT / "mrt3_work/phone/ordinals.py", *(WORK / n for n in (
             "host.py", "fft.py", "export.py", "check.py", "source-sha256.json", "pyproject.toml", "uv.lock"))]
         recipe = "float32" if refused else args.recipe
         lock = work / "overtone.lock.json"

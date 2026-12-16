@@ -22,6 +22,10 @@ import hashlib
 import json
 import os
 import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from bundle_types import build_bundle
 
 TOK_SHA = "c6021eb6847e682f89aa52d5eb6e8c7d902a23acfc8137e25211cf84828f1592"  # Hub LFS sha256 at bf77c317
 JINJA_SHA = "f335297cdef3f420ed210cbf35a56dc9f974ff8926bb2c029c1a5a5f9571d281"  # the 4B bundle's embedded template
@@ -128,7 +132,7 @@ def main():
     if os.path.exists(out):
         os.remove(out)
     with open(out, "wb") as f:
-        b.build(f)
+        build_bundle(b, f)
     rec = {"bundle": out, "bytes": os.path.getsize(out), "tflite": os.path.abspath(a.tflite),
            "tflite_sha256": sha256(a.tflite), "tokenizer": a.tokenizer, "tokenizer_sha256": tok_sha,
            "signatures": sigs, "states": buffers, "cache": cache, "prefer_activation_type": a.act,

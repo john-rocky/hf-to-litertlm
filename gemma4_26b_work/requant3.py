@@ -7,12 +7,16 @@ from collections import Counter
 import json
 import mmap
 from pathlib import Path
+import sys
 
 import numpy as np
-from litert_quantizer.algorithms.uniform_quantize import uniform_quantize_tensor as uniform
-from litert_quantizer.transformations import quantize_tensor, transformation_utils
-from litert_quantizer.transformations.quantize_tensor import qtyping, _get_multi_axis_block_shape
 from litert_torch.generative.export_hf.core import quantization
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from quantizer_compat import qtyping, quantizer, quantizer_module, uniform_quantize_tensor as uniform
+
+quantize_tensor = quantizer_module("transformations.quantize_tensor")
+transformation_utils = quantizer_module("transformations.transformation_utils")
 
 totals = Counter(floor_calls=0, floor_raised=0, multi_axis_tensors=0, multi_axis_values=0,
                  quantized_files=0)
@@ -59,7 +63,7 @@ def _perform_multi_axis_quantization(
   assert quant_params.quantized_dimensions is not None
   tensor = transformation_input.subgraph.tensors[transformation_input.tensor_id]
   tensor_shape = [int(dim) for dim in tensor.shape]
-  block_shape = _get_multi_axis_block_shape(
+  block_shape = quantize_tensor._get_multi_axis_block_shape(
       tensor_shape, quant_params.quantized_dimensions, quant_params.block_size
   )
   scale = quant_params.scale.astype(np.float32)
@@ -116,18 +120,18 @@ def main():
     recipe = quantization._LOCAL_QUANTIZATION_RECIPES["dynamic_wi4b32_moe_afp32"]()
     if args.form == "G":
         custom, = (entry for entry in recipe
-                   if entry["operation"] == quantization.recipe_lib.TFLOperationName.CUSTOM_OP)
+                   if entry["operation"] == qtyping.TFLOperationName.CUSTOM_OP)
         weight = custom["op_config"]["weight_tensor_config"]
-        assert weight["granularity"] == quantization.qtyping.QuantGranularity.BLOCKWISE_32
-        weight["granularity"] = quantization.qtyping.QuantGranularity.BLOCKWISE_64
+        assert weight["granularity"] == qtyping.QuantGranularity.BLOCKWISE_32
+        weight["granularity"] = qtyping.QuantGranularity.BLOCKWISE_64
     if args.form in ("H", "I"):
-        b64 = quantization.qtyping.QuantGranularity.BLOCKWISE_64
-        b128 = quantization.qtyping.QuantGranularity.BLOCKWISE_128
+        b64 = qtyping.QuantGranularity.BLOCKWISE_64
+        b128 = qtyping.QuantGranularity.BLOCKWISE_128
         assert len(recipe) == 2, recipe
         for entry in recipe:
             weight = entry["op_config"]["weight_tensor_config"]
-            assert weight["granularity"] == quantization.qtyping.QuantGranularity.BLOCKWISE_32
-            experts = entry["operation"] == quantization.recipe_lib.TFLOperationName.CUSTOM_OP
+            assert weight["granularity"] == qtyping.QuantGranularity.BLOCKWISE_32
+            experts = entry["operation"] == qtyping.TFLOperationName.CUSTOM_OP
             weight["granularity"] = b128 if (args.form == "I" and not experts) else b64
         if args.form == "I":
             # A later entry that matches wins. The shared MLP's down_proj has input width 2112 = 64 x 33, so it stays
@@ -135,7 +139,7 @@ def main():
             default, = (entry for entry in recipe if entry["operation"] == "*")
             down = json.loads(json.dumps(default))
             down["regex"] = r"FusedGemma4TextMLP_mlp/torch\.nn\.modules\.linear\.Linear_down_proj"
-            down["operation"] = quantization.recipe_lib.TFLOperationName.FULLY_CONNECTED
+            down["operation"] = qtyping.TFLOperationName.FULLY_CONNECTED
             down["op_config"]["weight_tensor_config"]["granularity"] = b64
             recipe.append(down)
     if args.form == "R8":
@@ -143,15 +147,15 @@ def main():
         default, = (entry for entry in recipe if entry["operation"] == "*")
         router = json.loads(json.dumps(default))
         router["regex"] = r"Gemma4TextRouter_router/torch\.nn\.modules\.linear\.Linear_proj"
-        router["operation"] = quantization.recipe_lib.TFLOperationName.FULLY_CONNECTED
+        router["operation"] = qtyping.TFLOperationName.FULLY_CONNECTED
         weight = router["op_config"]["weight_tensor_config"]
         weight["num_bits"] = 8
-        weight["granularity"] = quantization.qtyping.QuantGranularity.CHANNELWISE
+        weight["granularity"] = qtyping.QuantGranularity.CHANNELWISE
         recipe.append(router)
     print("RECIPE", json.dumps(recipe, default=str), flush=True)
     with args.source.open("rb") as src:
         mapping = mmap.mmap(src.fileno(), 0, access=mmap.ACCESS_READ)
-    qt = quantization.quantizer_lib.Quantizer(memoryview(mapping))
+    qt = quantizer.Quantizer(memoryview(mapping))
     qt.load_quantization_recipe(recipe)
     qt.quantize(serialize_to_path=str(args.output))
     totals["quantized_files"] += 1

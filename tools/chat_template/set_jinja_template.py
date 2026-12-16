@@ -9,6 +9,11 @@ nothing but jinja_prompt_template.
     python set_jinja_template.py in.litertlm out.litertlm chat_template.jinja [--litert-lm PATH]
 """
 import argparse, hashlib, os, shutil, subprocess, sys, tempfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+from bundle_types import inline_pack_flags
+
 from google.protobuf import text_format
 from litert_lm_builder import litertlm_core
 from litert_lm_builder import litertlm_header_schema_py_generated as schema
@@ -64,7 +69,7 @@ def main():
     if os.path.exists(a.dst):
       os.remove(a.dst)  # `pack` exits 0 without writing when the output exists
     toml = os.path.join(unpack, "model.toml")
-    subprocess.run([a.litert_lm, "pack", toml if os.path.exists(toml) else unpack, "--output", a.dst], check=True, stdout=subprocess.DEVNULL)
+    subprocess.run([a.litert_lm, "pack", toml if os.path.exists(toml) else unpack, "--output", a.dst, *inline_pack_flags(a.litert_lm)], check=True, stdout=subprocess.DEVNULL)
   finally:
     shutil.rmtree(work, ignore_errors=True)
   # verify

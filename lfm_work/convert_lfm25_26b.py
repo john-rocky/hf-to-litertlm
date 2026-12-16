@@ -41,6 +41,10 @@ litert-lm >= 0.14 to run (>= 0.15 needs the executor-metadata step above).
 import os
 import sys
 from importlib.metadata import version
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from inline_weights import inline_export_flags
 
 lt_ver = tuple(int(x) for x in version("litert-torch").split(".")[:3])
 assert lt_ver >= (0, 9, 2), "needs litert-torch >= 0.9.2 (upstream ShortConv pad fix)"
@@ -86,5 +90,5 @@ if fp:
 
 from litert_torch.cli import main
 
-sys.argv = argv
+sys.argv = argv + inline_export_flags()
 sys.exit(main())

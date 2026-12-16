@@ -66,8 +66,9 @@ class NullGuard(unittest.TestCase):
                 "normalizer": {"type": "Sequence", "normalizers": []}, "decoder": None}
         with tempfile.TemporaryDirectory() as d:
             p = self.write(d, data)
-            with self.assertRaises(AttributeError):   # what litert-torch 0.9.4 does on its own
-                self.orig(p)
+            original = Path(p).read_bytes()
+            self.orig(p)  # 0.11.1 handles a null pre-tokenizer itself.
+            self.assertEqual(Path(p).read_bytes(), original)
             self.export_lib._maybe_patch_tokenizer(p)
             self.assertEqual(json.loads(Path(p).read_text()), data)
         self.assertIn("tokenizer_patch", self.report["decisions"])

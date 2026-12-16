@@ -3,7 +3,7 @@ import mmap
 import re
 
 from ai_edge_litert import schema_py_generated as fb
-from ai_edge_quantizer import quantizer, recipe
+from quantizer_compat import legacy_quantization, quantizer, recipe
 
 QUANTIZATION = "dynamic_wi8_afp32 with single-output FC weights in float32"
 
@@ -31,5 +31,6 @@ def quantize(graph, output, *, float_lookup_tables=False):
         # The quantizer matches the output tensor name followed by a semicolon.
         scopes = "|".join(re.escape(name) for name in sorted(names))
         rules.append(dict(regex=f"^(?:{scopes});$", operation="FULLY_CONNECTED", algorithm_key="no_quantize"))
-    qt = quantizer.Quantizer(graph, rules)
-    qt.quantize(serialize_to_path=str(output))
+    with legacy_quantization():
+        qt = quantizer.Quantizer(graph, rules)
+        qt.quantize(serialize_to_path=str(output))

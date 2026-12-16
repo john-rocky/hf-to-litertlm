@@ -59,7 +59,8 @@ def export_graph(snapshot, prefill, cache, output, gpu):
 
 
 def pack(snapshot, graph_path, shapes, cache, template, tmp, output, *, olala_chat, tokenizer_eos, turn_end_ids=()):
-    from litert_lm_builder import LitertLmFileBuilder, TfLiteModelType
+    from bundle_types import build_bundle, model_type
+    from litert_lm_builder import LitertLmFileBuilder
     from litert_lm_builder.runtime.proto import executor_metadata_pb2 as em, llm_metadata_pb2
 
     gen = json.loads((snapshot / "generation_config.json").read_text())
@@ -99,13 +100,13 @@ def pack(snapshot, graph_path, shapes, cache, template, tmp, output, *, olala_ch
     builder.add_llm_metadata(str(tmp / "llm.pb"))
     builder.add_executor_metadata(str(tmp / "executor.pb"))
     builder.add_hf_tokenizer(str(snapshot / "tokenizer.json"))
-    builder.add_tflite_model(str(graph_path), TfLiteModelType.PREFILL_DECODE, prefer_activation_type="fp32")
+    builder.add_tflite_model(str(graph_path), model_type("prefill_decode"), prefer_activation_type="fp32")
     with output.open("wb") as f:
-        builder.build(f)
+        build_bundle(builder, f)
 
 
 def main():
-    from ai_edge_quantizer import quantizer, recipe
+    from litert_quantizer import quantizer, recipe
     from transformers import AutoTokenizer
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("snapshot", type=Path)
@@ -151,8 +152,10 @@ def main():
         with ProcessPoolExecutor(max_workers=1, mp_context=multiprocessing.get_context("spawn")) as worker:
             shapes = worker.submit(export_graph, a.snapshot, a.prefill, a.cache, tmp / "model.tflite",
                                    a.recipe == "gpu").result()
-        qt = quantizer.Quantizer(tmp / "model.tflite", recipe.dynamic_wi8_afp32())
-        qt.quantize(serialize_to_path=str(tmp / "quantized.tflite"))
+        from quant_recipes import legacy_quantization
+        with legacy_quantization():
+            qt = quantizer.Quantizer(tmp / "model.tflite", recipe.dynamic_wi8_afp32())
+            qt.quantize(serialize_to_path=str(tmp / "quantized.tflite"))
         del qt
         (tmp / "model.tflite").unlink()
         pack(a.snapshot, tmp / "quantized.tflite", shapes, a.cache, template, tmp, tmp / bundle.name,

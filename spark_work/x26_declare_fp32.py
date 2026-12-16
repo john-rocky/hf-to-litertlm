@@ -18,6 +18,10 @@ import re
 import shutil
 import subprocess
 import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from bundle_types import inline_pack_flags
 
 sys.dont_write_bytecode = True
 CLI = os.environ.get("LITERT_LM_CLI", "litert-lm")
@@ -46,7 +50,7 @@ blocks[hits[0]] = ('\nadditional_metadata = [\n  { key = "prefer_activation_type
 open(toml_path, "w").write("[[section]]".join(blocks))
 if os.path.exists(dst):
   os.remove(dst)
-p = subprocess.run([CLI, "pack", toml_path, "--output", dst], stdin=subprocess.DEVNULL, capture_output=True, text=True)
+p = subprocess.run([CLI, "pack", toml_path, "--output", dst, *inline_pack_flags(CLI)], stdin=subprocess.DEVNULL, capture_output=True, text=True)
 if p.returncode != 0 or not os.path.exists(dst):
   sys.exit(f"pack failed: {p.stdout[-500:]} {p.stderr[-500:]}")
 shutil.rmtree(work, ignore_errors=True)
@@ -55,7 +59,7 @@ rows, ok = [], len(A) == len(B)
 for a, b in zip(A, B):
   is_pd = a["type"] == "TFLiteModel" and a["items"].get("model_type", "").lower().endswith("prefill_decode")
   want = dict(a["items"], prefer_activation_type="fp32") if is_pd else a["items"]
-  good = a["sha256"] == b["sha256"] and b["items"] == want
+  good = a["sha256"] == b["sha256"] and T.section_items_match(dict(a, items=want), b)
   ok = ok and good
   rows.append({"type": a["type"], "items_src": a["items"], "items_dst": b["items"], "sha256": a["sha256"],
                "same_bytes": a["sha256"] == b["sha256"], "ok": good})

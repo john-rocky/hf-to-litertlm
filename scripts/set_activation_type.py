@@ -19,8 +19,8 @@ Needs the `litert-lm` CLI (>= 0.15, for `unpack`/`pack`) on PATH, and Python 3.1
 Three CLI traps this script absorbs (the first two measured with litert-lm 0.17.1,
 2026-09-28; the third with 0.17.0 and 0.19.0, 2026-11-01):
   * `litert-lm unpack` of an older bundle writes `model_type = "TF_LITE_PREFILL_DECODE"`,
-    which the same version's `pack` rejects ("'tf_lite_tf_lite_prefill_decode' is not a
-    valid TfLiteModelType") -- the name is normalized to the tf-free form here.
+    which the same version's `pack` prefixes again and rejects. Use the bare
+    model type "prefill_decode", also accepted by 0.20.1.
   * `litert-lm pack` prints "Error packing model: ..." and still exits 0, so the output
     file is checked for existence instead of trusting the exit code.
   * `litert-lm unpack` of a bundle that already declares the item writes it as an entry
@@ -39,6 +39,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from bundle_types import inline_pack_flags, pack_bundle
 
 try:
   import tomllib
@@ -151,12 +154,20 @@ def main():
     # `litert-lm pack` exits 0 without writing when the output already exists.
     if os.path.exists(args.dst):
       os.remove(args.dst)
-    p = run_cli([args.litert_lm, "pack", toml_path, "--output", args.dst])
-    # `litert-lm pack` exits 0 on "Error packing model"; the file is the proof.
-    if not os.path.exists(args.dst) or os.path.getsize(args.dst) == 0:
-      sys.stdout.write(p.stdout)
-      sys.stderr.write(p.stderr)
-      raise SystemExit(f"FAILED: {args.dst} was not written (see pack output above)")
+    # Newer CLIs externalize weights by default. Preserve the input sections
+    # byte for byte, including any external weight sections already present.
+    if any(s["type"] == "TFLiteWeights" for s in want_sections):
+      # Even with inline weights the 0.20 CLI upgrades min_runtime_version.
+      # Rebuild locally so the original metadata survives the same byte check.
+      pack_bundle(toml_path, args.dst)
+    else:
+      p = run_cli([args.litert_lm, "pack", toml_path, "--output", args.dst,
+                   *inline_pack_flags(args.litert_lm)])
+      # The CLI exits 0 on "Error packing model". Check the file itself.
+      if not os.path.exists(args.dst) or os.path.getsize(args.dst) == 0:
+        sys.stdout.write(p.stdout)
+        sys.stderr.write(p.stderr)
+        raise SystemExit(f"FAILED: {args.dst} was not written (see pack output above)")
     shutil.rmtree(unpack)
 
     # Read the packed file back with the same CLI.

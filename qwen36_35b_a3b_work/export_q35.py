@@ -22,6 +22,10 @@ import os
 import resource
 import sys
 import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from inline_weights import inline_export_options
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 EXT = os.path.join(HERE, "q35moe_ext.py")
@@ -92,7 +96,7 @@ def main():
 
     llb._build_litert_lm_file = _no_bundle  # pylint: disable=protected-access
   t0 = time.time()
-  export_lib.export(**kw)
+  export_lib.export(**inline_export_options(), **kw)
   for need in ("model.tflite", "executor_metadata.pb", "llm_metadata.pb"):
     if not os.path.exists(os.path.join(out, need)):
       raise SystemExit(f"missing {need} in {out}")

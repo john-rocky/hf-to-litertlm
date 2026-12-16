@@ -22,6 +22,9 @@ import os
 import shutil
 import sys
 import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
 
 def sha(path):
@@ -34,13 +37,13 @@ def sha(path):
 
 def install_int4_floor():
   import numpy as np  # pylint: disable=g-import-not-at-top
-  from ai_edge_quantizer.algorithms.uniform_quantize import uniform_quantize_tensor as u  # pylint: disable=g-import-not-at-top
+  from quantizer_compat import uniform_quantize_tensor as u
   floor = np.float32(2.0 ** -14)
   orig = u.tensor_zp_scale_from_min_max
   stats = {"tensors": 0, "scales": 0, "blockwise_calls": 0}
 
-  def clamped(min_value, max_value, num_bits, symmetric, granularity, clipping_values=None):
-    zp, scale = orig(min_value, max_value, num_bits, symmetric, granularity, clipping_values)
+  def clamped(min_value, max_value, num_bits, symmetric, granularity, clipping_values=None, **kwargs):
+    zp, scale = orig(min_value, max_value, num_bits, symmetric, granularity, clipping_values, **kwargs)
     if u.is_blockwise(granularity) and num_bits == 4:
       if not symmetric:
         raise ValueError("quantize_dory: asymmetric blockwise int4 is not covered by the floor")
@@ -68,7 +71,8 @@ def main(argv):
     raise SystemExit(__doc__)
   if "--int4-floor" in flags:
     install_int4_floor()
-  from litert_torch.generative.export_hf.core import export_lib  # pylint: disable=g-import-not-at-top
+  from quantizer_compat import legacy_quantization
+  from litert_torch.generative.export_hf.core import export_lib
   from litert_lm_builder.runtime.proto import llm_metadata_pb2  # pylint: disable=g-import-not-at-top
   os.makedirs(out, exist_ok=True)
   for name in ("llm_metadata.pb", "executor_metadata.pb"):
@@ -88,7 +92,8 @@ def main(argv):
       os.remove(link)
     os.symlink(src, link)          # quantize_model writes <path>_quantized.tflite next to the path it is given
     t0 = time.time()
-    q = export_lib.maybe_quantize_model(link, recipe)
+    with legacy_quantization():
+      q = export_lib.maybe_quantize_model(link, recipe)
     os.remove(link)
     want = os.path.join(out, f"{stem}_quantized.tflite")
     if os.path.abspath(q) != os.path.abspath(want):

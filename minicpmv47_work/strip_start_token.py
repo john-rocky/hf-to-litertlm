@@ -28,6 +28,11 @@ import os
 import shutil
 import re
 import subprocess
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from bundle_types import inline_pack_flags
 
 
 def strip_block(pbtext, field="start_token"):
@@ -84,7 +89,7 @@ def main():
   toml_path = os.path.join(unpack, "model.toml")
   if os.path.exists(args.dst):  # `litert-lm pack` exits 0 without writing otherwise
     os.remove(args.dst)
-  subprocess.run([args.litert_lm, "pack", toml_path, "--output", args.dst],
+  subprocess.run([args.litert_lm, "pack", toml_path, "--output", args.dst, *inline_pack_flags(args.litert_lm)],
                  check=True)
   print(f"OK: {args.dst} ({args.field} removed)")
 

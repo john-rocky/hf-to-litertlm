@@ -40,6 +40,7 @@ import re
 import sys
 import time
 
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import numpy as np
 
@@ -157,7 +158,7 @@ def torch_labels(M, reader, table32n, x, n):
 def table_cast(src, dst):
     """FLOAT_CASTING (float16 weights, explicit DEQUANTIZE) of the table FCs only (the FCs with >= 20,000 outputs)."""
     import mmap
-    from ai_edge_quantizer import quantizer
+    from quantizer_compat import quantizer
     from ai_edge_litert import schema_py_generated as schema
     cfg = {"weight_tensor_config": {"num_bits": 16, "dtype": "FLOAT"}, "compute_precision": "FLOAT",
            "explicit_dequantize": True}

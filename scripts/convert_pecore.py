@@ -283,23 +283,11 @@ def main():
 
     # ---- fp16 FLOAT_CASTING ----
     print("quantizing fp16 (FLOAT_CASTING) ...")
-    from ai_edge_quantizer import quantizer, recipe_manager
-    from ai_edge_quantizer.recipe import AlgorithmName, qtyping
-    rm = recipe_manager.RecipeManager()
-    rm.add_quantization_config(
-        regex=".*",
-        operation_name=qtyping.TFLOperationName.ALL_SUPPORTED,
-        op_config=qtyping.OpQuantizationConfig(
-            weight_tensor_config=qtyping.TensorQuantizationConfig(
-                num_bits=16, dtype=qtyping.TensorDataType.FLOAT),
-            compute_precision=qtyping.ComputePrecision.FLOAT,
-        ),
-        algorithm_key=AlgorithmName.FLOAT_CASTING,
-    )
+    from quantizer_compat import fp16_recipe, quantizer
     if os.path.exists(FP16):
         os.remove(FP16)
     qt = quantizer.Quantizer(float_model=FP32)
-    qt.load_quantization_recipe(rm.get_quantization_recipe())
+    qt.load_quantization_recipe(fp16_recipe())
     qt.quantize().export_model(FP16)
 
     s32, s16 = os.path.getsize(FP32) / 1e6, os.path.getsize(FP16) / 1e6

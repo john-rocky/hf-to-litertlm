@@ -4,9 +4,11 @@
   sections_check.py --orig ORIG.litertlm --new NEW.litertlm --results results.tsv
                     [--added-executor-metadata EXEC.pbtext] --out sections.md [--json sections.json]
 
-Reads both container headers with litert_lm_builder's header schema (the reader litertlm_peek uses), hashes every
-section's raw bytes [begin, end) and checks:
-  1. every non-TFLite section of ORIG is in NEW with the same raw bytes and items, in the same order; with
+Reads both container headers with litert_lm_builder's header schema (the reader litertlm_peek uses) and hashes
+every section's raw bytes [begin, end). A section may have one sha256 item, last in its item list and matching
+its payload. The comparison checks:
+  1. every non-TFLite section of ORIG is in NEW in the same order, allowing verified section checksums
+     and the external-weight runtime floor as the only changes to items and raw bytes. With
      --added-executor-metadata, NEW may carry one ExecutorMetadataProto section ORIG does not have, right after
      ORIG's LlmMetadataProto section (or first when there is none), whose bytes equal that pbtext serialized;
   2. section order: NEW = ORIG's sequence (plus the added section), then TFLiteWeights sections in the results
@@ -22,11 +24,16 @@ import csv
 import hashlib
 import json
 import os
+from pathlib import Path
 import struct
 import sys
 
+from google.protobuf.message import DecodeError
 from litert_lm_builder import litertlm_core, litertlm_peek
 from litert_lm_builder import litertlm_header_schema_py_generated as H
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "scripts"))
+from section_checks import same_section_items
 
 TFLITE = ("TFLiteModel", "TFLiteWeights")
 ADDED_TYPE = "ExecutorMetadataProto"
@@ -118,6 +125,29 @@ def expected_added_bytes(pbtext):
     return msg.SerializeToString()
 
 
+def matches_runtime_floor(path, source, destination):
+    """Predict the exact bytes builder 0.20.1 writes from the original proto."""
+    if source["type"] == "LlmMetadataProto":
+        from litert_lm_builder.runtime.proto.llm_metadata_pb2 import LlmMetadata as Metadata
+    elif source["type"] == "EmbeddingMetadataProto":
+        from litert_lm_builder.runtime.proto.embedding_metadata_pb2 import EmbeddingMetadata as Metadata
+    else:
+        return False
+    from litert_lm_builder import litertlm_builder
+
+    with open(path, "rb") as stream:
+        stream.seek(source["begin"])
+        try:
+            metadata = Metadata.FromString(stream.read(source["bytes"]))
+        except DecodeError:
+            return False
+    floor = "0.19.0"
+    if metadata.min_runtime_version and not litertlm_builder._version_less_than(metadata.min_runtime_version, floor):
+        return False
+    metadata.min_runtime_version = floor
+    return hashlib.sha256(metadata.SerializeToString()).hexdigest() == destination["sha"]
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--orig", required=True)
@@ -164,32 +194,50 @@ def main():
     L += ["", "## Every section", "",
           "| file | section | data type | model_type | items | begin | end | bytes | raw sha256 |",
           "|---|---:|---|---|---|---:|---:|---:|---|"]
+    invalid_checksums = set()
     for lab, F in (("ORIG", I), ("NEW", X)):
         for s in F["secs"]:
             L.append(f"| {lab} | {s['i']} | {s['type']} | {s['model_type'] or '—'} | {items_s(s['items'])} | "
                      f"{s['begin']:,} | {s['end']:,} | {s['bytes']:,} | `{s['sha']}` |")
+            items = s["items"]
+            if any(item["key"] == "sha256" for item in items[:-1]):
+                error = "sha256 must appear at most once, as the final item"
+            elif items and items[-1]["key"] == "sha256" and items[-1]["value"] != s["sha"]:
+                error = "Wrong section hash"
+            else:
+                continue
+            invalid_checksums.add((lab, s["i"]))
+            why.append(f"{lab} section {s['i']} ({s['type']}): {error}")
     L += ["", "## Non-TFLite sections, paired in order", "",
-          "| ORIG section | NEW section | data type | ORIG bytes | NEW bytes | raw sha256 equal | items equal |",
+          "| ORIG section | NEW section | data type | ORIG bytes | NEW bytes | payload check | items check |",
           "|---:|---:|---|---:|---:|---|---|"]
     n_ok = 0
+    has_weights = any(s["type"] == "TFLiteWeights" for s in X["secs"])
     for k in range(max(len(In), len(Xn))):
         x = In[k] if k < len(In) else None
         y = Xn[k] if k < len(Xn) else None
         if x and y:
-            eq = x["sha"] == y["sha"] and x["type"] == y["type"]
-            ieq = x["items"] == y["items"]
-            n_ok += eq and ieq
+            payload = None
+            if x["type"] == y["type"]:
+                if x["sha"] == y["sha"]:
+                    payload = "identical"
+                elif has_weights and matches_runtime_floor(a.orig, x, y):
+                    payload = "min_runtime_version raised to 0.19.0"
+            ieq = (("ORIG", x["i"]) not in invalid_checksums
+                   and ("NEW", y["i"]) not in invalid_checksums
+                   and same_section_items(x["items"], y["items"], x["sha"], y["sha"]))
+            n_ok += payload is not None and ieq
             L.append(f"| {x['i']} | {y['i']} | {x['type']}{'' if x['type'] == y['type'] else ' / ' + y['type']} "
-                     f"| {x['bytes']:,} | {y['bytes']:,} | {'YES' if eq else '**NO**'} | {'YES' if ieq else '**NO**'} |")
+                     f"| {x['bytes']:,} | {y['bytes']:,} | {payload or '**NO**'} | {'YES' if ieq else '**NO**'} |")
         else:
             z = x or y
             L.append(f"| {x['i'] if x else '—'} | {y['i'] if y else '—'} | {z['type']} | {num(x['bytes'] if x else None)} "
                      f"| {num(y['bytes'] if y else None)} | **unpaired** | — |")
     if added:
         L.append(f"| — | {added['i']} | {ADDED_TYPE} (added) | — | {added['bytes']:,} | = `{os.path.relpath(a.added_executor_metadata, rel)}` serialized | — |")
-    L += ["", f"- non-TFLite sections: ORIG {len(In)}, NEW {len(Xn)}{' + 1 added' if added else ''}; identical pairs {n_ok}"]
+    L += ["", f"- non-TFLite sections: ORIG {len(In)}, NEW {len(Xn)}{' + 1 added' if added else ''}; verified pairs {n_ok}"]
     if not (len(In) == len(Xn) == n_ok):
-        why.append(f"non-TFLite sections identical {n_ok} of ORIG {len(In)} / NEW {len(Xn)}")
+        why.append(f"non-TFLite sections verified {n_ok} of ORIG {len(In)} / NEW {len(Xn)}")
 
     # 2. order
     iseq = [(s["type"], mt_norm(s["model_type"])) for s in I["secs"]]

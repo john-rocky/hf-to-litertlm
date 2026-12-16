@@ -90,7 +90,8 @@ def main():
             L.append(f"| {s['i']} | {s['type']} | {s['model_type'] or '—'} | {s['bytes']:,} | `{s['sha']}` | "
                      f"{'section ' + str(same) if same is not None else ('added' if s['i'] == sec.get('added') else 'new bytes')} |")
         L += ["", f"- sections_check: **{sec['verdict']}**" + (f" — {'; '.join(sec['reasons'])}" if sec["reasons"] else
-              " (non-TFLite sections raw-identical, original order kept, TFLiteWeights at the end in results order, "
+              " (non-TFLite sections verified allowing checksums and the 0.19.0 runtime floor, "
+              "original order kept, TFLiteWeights at the end in results order, "
               "every TFLite section = the file its results row names)"), ""]
     if brk:
         L += ["## TFLite sections", "",

@@ -16,6 +16,10 @@ import sys
 from litert_torch.generative.export_hf import export_main  # the export's own import order first
 import numpy as np
 from ai_edge_quantizer.algorithms.uniform_quantize import uniform_quantize_tensor as _u
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from inline_weights import inline_export_flags
 
 _FLOOR = np.float32(2.0 ** -14)
 _orig = _u.tensor_zp_scale_from_min_max
@@ -43,5 +47,5 @@ atexit.register(lambda: print(f"CLAMP_TOTAL calls={_stats['calls']} tensors={_st
                               f"scales={_stats['scales']}", flush=True))
 print("PATCHED uniform_quantize_tensor.tensor_zp_scale_from_min_max: blockwise int4 scales floored at 2^-14", flush=True)
 
-sys.argv = ["litert_torch.generative.export_hf"] + sys.argv[1:]
+sys.argv = ["litert_torch.generative.export_hf"] + sys.argv[1:] + inline_export_flags()
 export_main.main(None)

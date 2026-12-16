@@ -9,6 +9,9 @@ from litert_lm_builder.runtime.proto import llm_metadata_pb2
 from common import ROOT, write_json, file_fact
 from identity_template import IDENTITY
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+from inline_weights import inline_flags
+
 
 def main():
     ap = argparse.ArgumentParser()
@@ -36,7 +39,7 @@ def main():
     meta.jinja_prompt_template = IDENTITY
     assert meta == parsed, 'Metadata changed beyond the template'
     path.write_text(updated)
-    subprocess.run([sys.executable, '-B', cli, 'pack', str(unpack / 'model.toml'), '--output', str(dst)], check=True)
+    subprocess.run([sys.executable, '-B', cli, 'pack', str(unpack / 'model.toml'), '--output', str(dst), *inline_flags([sys.executable, "-B", cli])], check=True)
     assert dst.is_file()
     write_json(f'results/{dst.stem}_template_repack.json', dict(
         status='PASS', source=str(Path(args.src).relative_to(ROOT)), bundle=file_fact(dst),

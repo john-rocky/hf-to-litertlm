@@ -22,12 +22,12 @@ def bounded_layer_norm(module, x):
 
 
 def bounded_attention(query, key, value, *, mask, scale, param_tensor, is_global,
-                      head_size, k_ts_idx, v_ts_idx, sdpa_use_composite, **kwargs):
+                      head_size, k_ts_idx, v_ts_idx, use_sdpa_composite, **kwargs):
     from litert_torch.generative.export_hf.experimental.composites.runtime_batched_matmul import runtime_bmm
 
     # Pythia's pre-mask QK scores can exceed 65504 even after the usual
     # 1/sqrt(head_size) scale. Keep them in 1/32 units until they are centered.
-    if mask.dtype != torch.bool or (k_ts_idx, v_ts_idx) != (2, 3) or sdpa_use_composite:
+    if mask.dtype != torch.bool or (k_ts_idx, v_ts_idx) != (2, 3) or use_sdpa_composite:
         raise ValueError("GPT-NeoX GPU attention requires a boolean mask and transposed runtime matmuls")
     scores = runtime_bmm(query * (scale / 32), key, param_tensor, is_global=is_global)
     peak = torch.where(mask, scores, -65504.).amax(-1, keepdim=True)

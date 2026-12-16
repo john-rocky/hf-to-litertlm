@@ -32,11 +32,10 @@ PYEOF
 
 echo "### 5. quantize vision int8"
 $PY - <<PYEOF 2>&1 | tail -3
-from ai_edge_quantizer import quantizer
-import ai_edge_quantizer.recipe as r
+from scripts.quantizer_compat import quantize_dynamic_int8
 import os
 for name in ["vision_encoder","vision_adapter"]:
-    quantizer.Quantizer(f"$VISO/{name}.tflite", r.dynamic_wi8_afp32()).quantize().export_model(f"$VISO/{name}_int8.tflite")
+    quantize_dynamic_int8(f"$VISO/{name}.tflite", f"$VISO/{name}_int8.tflite")
     print(name,"int8",round(os.path.getsize(f"$VISO/{name}_int8.tflite")/1e6,1),"MB")
 PYEOF
 

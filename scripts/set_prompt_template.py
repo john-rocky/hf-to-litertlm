@@ -10,6 +10,8 @@ Also the fix for a template whose history render depends on the turn's position 
 fails on litert-lm 0.18.0): tools/chat_template_prefix/README.md, templates/nemotron3nano_history.jinja.
 """
 import argparse, os, subprocess, sys, tempfile
+from bundle_types import inline_pack_flags
+
 from google.protobuf import text_format
 from litert_lm_builder.runtime.proto import llm_metadata_pb2
 
@@ -40,7 +42,7 @@ def main():
     print(f"jinja_prompt_template: {len(old)} -> {len(meta.jinja_prompt_template)} chars; channels={len(meta.channels)}")
     if os.path.exists(a.dst):
       os.remove(a.dst)
-    run_cli([a.litert_lm, "pack", os.path.join(unpack, "model.toml"), "--output", a.dst], "Successfully packed")
+    run_cli([a.litert_lm, "pack", os.path.join(unpack, "model.toml"), "--output", a.dst, *inline_pack_flags(a.litert_lm)], "Successfully packed")
   print("wrote", a.dst, os.path.getsize(a.dst))
 
 

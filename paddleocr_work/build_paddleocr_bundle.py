@@ -21,6 +21,11 @@ import os
 import litert_lm_builder as litertlm_builder
 from litert_lm_builder.runtime.proto import llm_metadata_pb2
 from litert_lm_builder.runtime.proto import llm_model_type_pb2
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from bundle_types import build_bundle, model_type
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -135,13 +140,13 @@ def main():
   b.add_llm_metadata(md_path)
   b.add_sentencepiece_tokenizer(sp_path)
   print("added SP tokenizer:", sp_path)
-  b.add_tflite_model(embedder, litertlm_builder.TfLiteModelType.EMBEDDER)
-  b.add_tflite_model(prefill_decode, litertlm_builder.TfLiteModelType.PREFILL_DECODE)
-  b.add_tflite_model(vision_encoder, litertlm_builder.TfLiteModelType.VISION_ENCODER)
-  b.add_tflite_model(vision_adapter, litertlm_builder.TfLiteModelType.VISION_ADAPTER)
+  b.add_tflite_model(embedder, model_type("embedder"))
+  b.add_tflite_model(prefill_decode, model_type("prefill_decode"))
+  b.add_tflite_model(vision_encoder, model_type("vision_encoder"))
+  b.add_tflite_model(vision_adapter, model_type("vision_adapter"))
   out_path = os.path.join(OUT, os.environ.get("OUT_NAME", "PaddleOCR-VL-1.6.litertlm"))
   with open(out_path, "wb") as f:
-    b.build(f)
+    build_bundle(b, f)
   print("BUNDLE_DONE", out_path, round(os.path.getsize(out_path) / 1e6, 1), "MB")
 
 

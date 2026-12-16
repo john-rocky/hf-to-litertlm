@@ -108,7 +108,7 @@ reproduce() {
   qwen25-3b)           # 2-step: dequantize the official GPTQ-int4 ckpt (fp32clip lands the grid on
                        # the +/-7 levels), then BMIX4_128 min-max re-derives those scales exactly.
                        # (The original ship used recipes/gptqrec_int4_block128.json + GPTQREC_GCD_FIX,
-                       # but current ai_edge_quantizer rejects blockwise dequant-recovery; BMIX4_128 is
+                       # but some quantizer releases reject blockwise dequant-recovery; BMIX4_128 is
                        # the version-robust path the ingest script's own docstring recommends.)
     [ -d $SM/qwen25-3b-gptq-dequant ] || $PY scripts/ingest_gptq_dequant.py Qwen/Qwen2.5-3B-Instruct-GPTQ-Int4 Qwen/Qwen2.5-3B-Instruct $SM/qwen25-3b-gptq-dequant fp32clip
     CACHE=4096 $EXPORT $SM/qwen25-3b-gptq-dequant out/$key templates/chatml_simple.jinja BMIX4_128 ;;  # personal-namespace only (NC license)

@@ -16,7 +16,7 @@ If you want an open model in an Android or iPhone app, look for it in the [list 
 On a Mac, before it goes on a phone (needs [uv](https://docs.astral.sh/uv/)):
 
 ```bash
-uvx litert-lm@0.18.0 run \
+uvx litert-lm@0.20.1 run \
   --from-huggingface-repo=litert-community/LFM2.5-1.2B-Instruct \
   LFM2.5-1.2B-Instruct_int4_gpu.litertlm \
   --prompt="What is 17 + 25? Answer briefly."

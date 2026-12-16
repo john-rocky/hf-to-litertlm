@@ -1,7 +1,11 @@
 """Aurora2's 31-bit n-gram hash using int32 arithmetic and small XOR lookups."""
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import torch
-from litert_torch.backend.experimental.torch_tfl._ops import custom_op_with_fake, tfl_gather
-from litert_torch.backend.experimental.torch_tfl._lowerings import _tfl_div_lowering, lower
+
+from tfl_ops import custom_op_with_fake, tfl_gather, torch_tfl
 
 
 @custom_op_with_fake("aurora::int_div")
@@ -11,7 +15,7 @@ def int_div(x: torch.Tensor, divisor: torch.Tensor) -> torch.Tensor:
 
 # aten.div with truncation normally lowers through float32. Keep the TFLite
 # result type int32 as well as both operands.
-lower(torch.ops.aurora.int_div.default)(_tfl_div_lowering)
+torch_tfl._lowerings.lower(torch.ops.aurora.int_div.default)(torch_tfl._lowerings._tfl_div_lowering)
 
 
 def quotient(x, shift):

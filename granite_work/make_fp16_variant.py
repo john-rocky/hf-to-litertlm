@@ -14,6 +14,10 @@ Usage: python make_fp16_variant.py in_fp32.litertlm out_fp16.litertlm [--drop-st
 Needs the `litert-lm` CLI and ai-edge-quantizer installed.
 """
 import glob, os, shutil, subprocess, sys, tempfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from bundle_types import inline_pack_flags
 
 LITERT_LM = shutil.which("litert-lm") or sys.exit("litert-lm CLI not on PATH (pip install litert-lm)")
 src, dst = sys.argv[1], sys.argv[2]
@@ -37,7 +41,7 @@ matches = glob.glob(os.path.join(unpack, "Section*_TFLiteModel_*.tflite"))
 if len(matches) != 1:
     sys.exit(f"expected exactly one TFLiteModel section, found {matches}")
 tfl = matches[0]
-from ai_edge_quantizer import quantizer, recipe_manager, qtyping
+from quantizer_compat import Quantizer, recipe_manager, qtyping
 
 rm = recipe_manager.RecipeManager()
 for op in (qtyping.TFLOperationName.FULLY_CONNECTED,
@@ -52,7 +56,7 @@ for op in (qtyping.TFLOperationName.FULLY_CONNECTED,
             compute_precision=qtyping.ComputePrecision.FLOAT,
         ),
     )
-qt = quantizer.Quantizer(tfl, rm.get_quantization_recipe())
+qt = Quantizer(tfl, rm.get_quantization_recipe())
 if qt.need_calibration:
     raise SystemExit("float casting unexpectedly needs calibration")
 res = qt.quantize()
@@ -62,6 +66,6 @@ os.replace(fp16_tfl, tfl)
 
 if os.path.exists(dst):
     os.remove(dst)  # `litert-lm pack` silently no-ops when the output exists
-subprocess.run([LITERT_LM, "pack", unpack, "--output", dst], check=True)
+subprocess.run([LITERT_LM, "pack", unpack, "--output", dst, *inline_pack_flags(LITERT_LM)], check=True)
 shutil.rmtree(work)
 print("OK", dst, os.path.getsize(dst))

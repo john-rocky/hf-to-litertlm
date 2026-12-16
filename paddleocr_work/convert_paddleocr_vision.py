@@ -25,7 +25,9 @@ import json
 import os
 import sys
 import traceback
+from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import litert_torch  # noqa: F401  (must import before transformers submodules)
 import numpy as np
 import torch
@@ -71,10 +73,8 @@ def tfl_run(p, x):
 
 
 def _quantize_int8(src, dst):
-  from ai_edge_quantizer import quantizer
-  import ai_edge_quantizer.recipe as r
-  q = quantizer.Quantizer(src, r.dynamic_wi8_afp32())
-  q.quantize().export_model(dst)
+  from quantizer_compat import quantize_dynamic_int8
+  quantize_dynamic_int8(src, dst)
   return round(os.path.getsize(dst) / 1e6, 1)
 
 

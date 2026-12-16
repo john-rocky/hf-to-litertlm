@@ -9,6 +9,9 @@ import tempfile
 from runtime_helpers import HERE, REPO, ROOT, save_json
 from export_float import sha256
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from bundle_types import inline_pack_flags
+
 
 def rewrite_metadata(directory, template):
     from google.protobuf import json_format, text_format
@@ -56,6 +59,10 @@ def verify_bundle(path, template):
     return {'file': path.name, 'size_bytes': path.stat().st_size, 'sha256': sha256(path),
             'stop_ids': ids, 'sampler': sampler, 'channels': channels, 'sections': sections,
             'checks': checks, 'verdict': 'PASS'}
+
+
+def pack_command(packager, unpacked, destination):
+    return [packager, 'pack', unpacked / 'model.toml', '--output', destination, *inline_pack_flags(packager)]
 
 
 def main():
@@ -127,7 +134,7 @@ def main():
             run([packager, 'unpack', quant, '--output-dir', unpacked], 'unpack_' + variant, child_env)
             save_json(results / ('metadata_' + variant + '.json'), rewrite_metadata(unpacked, template))
             repacked, executor = work / 'template.litertlm', work / 'executor.litertlm'
-            run([packager, 'pack', unpacked / 'model.toml', '--output', repacked], 'pack_' + variant, child_env)
+            run(pack_command(packager, unpacked, repacked), 'pack_' + variant, child_env)
             run([a.python, '-B', REPO / 'scripts/add_executor_metadata.py', repacked, executor,
                  '--litert-lm', packager, '--python', a.python], 'executor_' + variant, child_env)
             run([a.python, '-B', REPO / 'scripts/set_activation_type.py', executor, final,

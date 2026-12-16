@@ -15,6 +15,11 @@ import time
 
 import litert_torch
 from litert_torch.generative.export_hf import export as export_lib
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from inline_weights import inline_export_options
 
 
 def main():
@@ -32,7 +37,7 @@ def main():
     print("litert_torch", litert_torch.__file__, flush=True)
     print("EXPORT_ARGS", json.dumps({"model": args.model, "output_dir": args.out, **kwargs}), flush=True)
     t0 = time.time()
-    export_lib.export(model=args.model, output_dir=args.out, **kwargs)
+    export_lib.export(**inline_export_options(), model=args.model, output_dir=args.out, **kwargs)
     path = os.path.join(args.out, "model.litertlm")
     print("EXPORT_DONE", path, os.path.getsize(path), "bytes", round(time.time() - t0, 1), "s", flush=True)
 

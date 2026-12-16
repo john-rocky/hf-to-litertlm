@@ -21,7 +21,7 @@ os.makedirs(out_dir, exist_ok=True)
 res = {"model": model_id, "name": name, "quant": quant, "ok": False,
        "stage": None, "error_type": None, "error_head": None, "failing_op": None}
 try:
-    from litert_torch.generative.export_hf.export import export
+    from bundle_types import export_bundle as export
     res["stage"] = "export-call"
     export(model=model_id, output_dir=out_dir,
            prefill_lengths=[int(os.environ.get("PREFILL", "128"))],

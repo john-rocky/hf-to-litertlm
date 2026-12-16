@@ -23,6 +23,10 @@ import hashlib
 import json
 import os
 import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+from bundle_types import build_bundle
 
 K = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 STOP_ID, PAD_ID = 163586, 163839
@@ -173,7 +177,7 @@ def main():
     consumed = consuming_copy(a.tflite, lbb._copy_file_to_stream)  # pylint: disable=protected-access
     lbb._copy_file_to_stream = consumed["copy"]  # pylint: disable=protected-access
   with open(out, "wb") as f:
-    bld.build(f)
+    build_bundle(bld, f)
   if consumed is not None:
     st = consumed["state"]
     if not st.get("used") or st["sha256"] != tfl_sha:

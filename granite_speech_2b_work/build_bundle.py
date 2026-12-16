@@ -42,6 +42,9 @@ import sys
 import zlib
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from bundle_types import build_bundle
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import common as C  # noqa: E402
 
@@ -267,7 +270,7 @@ def main():
     b.add_tflite_model(str(prefill_decode), "prefill_decode", prefer_activation_type=args.prefer_act)
     b.add_tflite_model(str(enc), "audio_encoder_hw")
     with open(out, "wb") as f:
-        b.build(f)
+        build_bundle(b, f)
     from importlib.metadata import version
     rep["litert_lm_builder"] = version("litert-lm-builder")
     rep["bundle"] = out.name

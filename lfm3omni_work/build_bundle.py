@@ -26,6 +26,10 @@ import json
 import pathlib
 import sys
 import zlib
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from bundle_types import build_bundle, model_type
 
 R = pathlib.Path(__file__).resolve().parents[1]
 CACHE = 4096
@@ -127,10 +131,10 @@ def main():
   b.add_executor_metadata(str(em_path))
   b.add_hf_tokenizer(str(hf / "tokenizer.json"))
   for kind, p in kinds:
-    b.add_tflite_model(str(p), getattr(lb.TfLiteModelType, kind), prefer_activation_type=None)
+    b.add_tflite_model(str(p), model_type(kind), prefer_activation_type=None)
   part = out.with_name(out.name + ".part")
   with open(part, "wb") as f:
-    b.build(f)
+    build_bundle(b, f)
   part.rename(out)
   # read back
   sec = load_by_path("bundle_sections", R / "nemotron_bolt_work" / "sections.py")

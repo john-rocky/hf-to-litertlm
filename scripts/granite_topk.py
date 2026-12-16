@@ -1,7 +1,7 @@
 """Fixed-shape replay of the pinned CPU topk selection for small expert banks."""
 import torch
 from torch import nn
-from litert_torch.backend.experimental.torch_tfl._ops import tfl_gather, tfl_topk_v2
+from tfl_ops import tfl_gather, tfl_topk_v2
 
 
 def heap_moves(k, top):

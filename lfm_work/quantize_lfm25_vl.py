@@ -23,6 +23,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from bundle_types import inline_pack_flags
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(REPO, "minicpm_work"))
@@ -72,8 +76,8 @@ def main():
           round(os.path.getsize(pd_path) / 1e6), "MB")
 
     if args.recipe != "none":
-        from ai_edge_quantizer import quantizer
-        qt = quantizer.Quantizer(pd_path, build_recipe(args.recipe, args.algo))
+        from quantizer_compat import Quantizer
+        qt = Quantizer(pd_path, build_recipe(args.recipe, args.algo))
         if qt.need_calibration:
             raise SystemExit("recipe unexpectedly needs calibration")
         result = qt.quantize()
@@ -92,7 +96,7 @@ def main():
         if emb:
             emb_path = os.path.join(unpack, emb[0])
             before = os.path.getsize(emb_path)
-            qt = quantizer.Quantizer(emb_path, build_recipe("wi8"))
+            qt = Quantizer(emb_path, build_recipe("wi8"))
             result = qt.quantize()
             qpath = os.path.join(td, "embedder_quant.tflite")
             result.export_model(qpath)
@@ -117,7 +121,7 @@ def main():
     if os.path.exists(args.dst):
         os.remove(args.dst)
     subprocess.run([args.litert_lm, "pack", toml_path, "--output",
-                    os.path.abspath(args.dst)], check=True)
+                    os.path.abspath(args.dst), *inline_pack_flags(args.litert_lm)], check=True)
     print("wrote", args.dst, round(os.path.getsize(args.dst) / 1e6), "MB")
     shutil.rmtree(td)
 

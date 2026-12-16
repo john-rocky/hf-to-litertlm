@@ -217,6 +217,7 @@ def pack(root, out, recipe, pin_metadata):
                         "bos_token { token_ids { ids: 1 } }\neos_token { token_ids { ids: 2 } }\n")
     # Same contract as embedding_engine_work/pack_granite_embedding_r2.sh.
     # Pin the metadata in this process so verify_lock gets identical bytes.
+    from bundle_types import build_bundle, model_type
     from litert_lm_builder import litertlm_builder as lb
     from mmembed_route import MODEL, PIN
 
@@ -224,8 +225,8 @@ def pack(root, out, recipe, pin_metadata):
     pin_metadata(str(uuid.uuid5(uuid.NAMESPACE_URL, identity)), "2026-12-01T16:42:58+00:00")
     builder = lb.LitertLmFileBuilder()
     builder.add_embedding_metadata(str(metadata))
-    builder.add_tflite_model(str(out / "embedder.tflite"), lb.TfLiteModelType.EMBEDDER)
-    builder.add_tflite_model(str(out / "encoder.tflite"), lb.TfLiteModelType.TEXT_ENCODER)
+    builder.add_tflite_model(str(out / "embedder.tflite"), model_type("embedder"))
+    builder.add_tflite_model(str(out / "encoder.tflite"), model_type("text_encoder"))
     builder.add_hf_tokenizer(str(root / "tokenizer.json"))
     with (out / "text.litertlm").open("wb") as f:
-        builder.build(f)
+        build_bundle(builder, f)

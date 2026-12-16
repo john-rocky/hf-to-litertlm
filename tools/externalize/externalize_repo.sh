@@ -366,7 +366,9 @@ if [ $SHA_ITEM = 1 ]; then
   log "sha256 item: $(grep -E '^(set|section|TFLiteModel blocks) ' "$LG/sha256_item_set.log" | tr '\n' ' ')"
 fi
 OUT=$B/$BASE
-run "$LG/pack.log" $TIMEL "$BUILDER" toml --path "$PACK_TOML" output --path "$OUT" || fail 1 "pack failed ($LG/pack.log)"
+# Placement was decided above, including floats and small filters kept inline.
+inline=$("$PY" "$LIB/../../../scripts/inline_weights.py" output "$BUILDER") || fail 1 "cannot determine builder weight options"
+run "$LG/pack.log" $TIMEL "$BUILDER" toml --path "$PACK_TOML" output --path "$OUT" ${inline:+"$inline"} || fail 1 "pack failed ($LG/pack.log)"
 grep -q 'successfully created' "$LG/pack.log" && [ -s "$OUT" ] || fail 1 "pack printed no success line ($LG/pack.log)"
 run "$RP/peek_new.txt" "$PEEK" --litertlm_file "$OUT" || fail 1 "peek of the output failed ($RP/peek_new.txt)"
 if pytool "$LG/verify_peek.log" litert.tools.externalize_litertlm_sections verify-peek --peek "$RP/peek_new.txt" \

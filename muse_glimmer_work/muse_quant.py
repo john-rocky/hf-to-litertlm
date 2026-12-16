@@ -16,14 +16,17 @@ import json
 import os
 import sys
 import time
+from pathlib import Path
 
 import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
 MUSE_LM_HEAD = r"(decode_logits_output|Linear_lm_head|ForCausalLM_model;)"
 
 
 def clamp_patch(stats):
-    from ai_edge_quantizer.algorithms.uniform_quantize import uniform_quantize_tensor as u
+    from quantizer_compat import uniform_quantize_tensor as u
     import inspect
     floor = np.float32(2.0 ** -14)
     orig = u.tensor_zp_scale_from_min_max
@@ -51,8 +54,7 @@ def clamp_patch(stats):
 
 
 def build(kind, lm_head_regex):
-    from ai_edge_quantizer import recipe_manager, qtyping
-    from ai_edge_quantizer.algorithm_manager import AlgorithmName
+    from quantizer_compat import AlgorithmName, qtyping, recipe_manager
     G, OP = qtyping.QuantGranularity, qtyping.TFLOperationName
     rm = recipe_manager.RecipeManager()
     if kind in ("wi4b128_wi8", "wi4b32_wi8"):
@@ -84,9 +86,9 @@ def main():
     stats = {"tensors": 0, "scales": 0, "blockwise_int4_calls": 0}
     clamp_patch(stats)
     recipe = build(a.kind, a.lm_head_regex)
-    from ai_edge_quantizer import quantizer
+    from quantizer_compat import Quantizer
     t0 = time.time()
-    qt = quantizer.Quantizer(a.inp, recipe)
+    qt = Quantizer(a.inp, recipe)
     if qt.need_calibration:
         raise SystemExit("recipe unexpectedly needs calibration")
     qt.quantize(serialize_to_path=a.out)

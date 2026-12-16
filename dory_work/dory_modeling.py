@@ -497,8 +497,8 @@ def install_export_hooks(strip_start_token):
 
   orig_exec = lrt_meta.get_executor_metadata_builder
 
-  def exec_builder(model_config):
-    base = orig_exec(model_config)
+  def exec_builder(model_config, *args, **kwargs):
+    base = orig_exec(model_config, *args, **kwargs)
     if base is None or getattr(model_config, "model_type", None) != "dory":
       return base
 

@@ -28,6 +28,11 @@ import os
 import shutil
 import subprocess
 import time
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from bundle_types import inline_pack_flags
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 OUT = os.path.join(HERE, "out")
@@ -128,7 +133,7 @@ def main():
         out = os.path.join(OUT, "export", args.arm, "model.litertlm")
         os.makedirs(os.path.dirname(out), exist_ok=True)
         t0 = time.time()
-        subprocess.run([PACK, "pack", dst, "--output", out, "--allow-overwrite"], check=True)
+        subprocess.run([PACK, "pack", dst, "--output", out, "--allow-overwrite", *inline_pack_flags(PACK)], check=True)
         info["bundle"] = {"path": out, "bytes": os.path.getsize(out), "sha256": sha256(out),
                           "pack_seconds": round(time.time() - t0, 1)}
     with open(os.path.join(dst, "arm.json"), "w") as f:

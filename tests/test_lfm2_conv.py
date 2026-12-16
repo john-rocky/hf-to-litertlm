@@ -22,7 +22,7 @@ class StockLfm2Conv(unittest.TestCase):
             torch.manual_seed(0)
             layer = Lfm2ShortConv(config, 0)
             tokens = torch.randn(1, 6, 8)
-        state = torch.zeros(1, 8, 2)
+        state = torch.zeros(1, 2, 8)
         cache = SimpleNamespace(layers=[SimpleNamespace(conv_states=state)])
         expected = layer(tokens, cache, torch.arange(6))
         expected_state = cache.layers[0].conv_states
@@ -39,6 +39,21 @@ class StockLfm2Conv(unittest.TestCase):
                 actual = layer(x, cache, positions, valid_mask=torch.ones_like(positions, dtype=torch.bool))
                 torch.testing.assert_close(actual[:, :end - start], expected[:, start:end])
         torch.testing.assert_close(cache.layers[0].conv_states, expected_state)
+
+    @torch.no_grad()
+    def test_cpu_padded_prefill_discards_nan_padding(self):
+        config = Lfm2Config(hidden_size=8, num_hidden_layers=1, layer_types=["conv"], conv_L_cache=3)
+        with torch.random.fork_rng(devices=[]):
+            layer = Lfm2ShortConv(config, 0)
+        state = torch.zeros(1, 8, 2)
+        cache = SimpleNamespace(layers=[SimpleNamespace(conv_states=state)])
+        tokens = torch.ones(1, 4, 8)
+        tokens[:, 2:] = float("nan")
+        positions = torch.tensor([0, 1, 0, 0])
+        with stock_lfm2_conv({"model_type": "lfm2"}):
+            layer(tokens, cache, positions, valid_mask=torch.ones_like(positions, dtype=torch.bool))
+        b, _, x = layer.in_proj(tokens[:, :2]).transpose(1, 2).chunk(3, dim=1)
+        torch.testing.assert_close(cache.layers[0].conv_states, b * x)
 
     @torch.no_grad()
     def test_exported_prefill_and_decode_padding(self):
@@ -60,7 +75,7 @@ class StockLfm2Conv(unittest.TestCase):
         module = ShortConv().eval()
         for length in (1, 4, 8):
             name = "decode" if length == 1 else f"prefill_{length}"
-            conv.add_signature(name, module, (torch.ones(1, length, 8), torch.ones(1, 8, 2),
+            conv.add_signature(name, module, (torch.ones(1, length, 8), torch.ones(1, 2, 8),
                                                torch.arange(length, dtype=torch.int32)))
         with stock_lfm2_conv({"model_type": "lfm2"}):
             model = fb.Model.GetRootAs(conv.convert(strict_export=False, lightweight_conversion=True).model_content())
@@ -76,7 +91,7 @@ class StockLfm2Conv(unittest.TestCase):
                         self.assertIn(shape, ((3, 2), (4, 2)))
 
     def test_quantized_decoder_operands(self):
-        from ai_edge_quantizer.utils import tfl_flatbuffer_utils as fb_utils
+        from litert_quantizer.utils import tfl_flatbuffer_utils as fb_utils
         from ai_edge_litert import schema_py_generated as fb
         from litert_torch.generative.export_hf.core import litert_lm_builder
         from litert_torch.generative.export_hf.export import export
@@ -99,6 +114,12 @@ class StockLfm2Conv(unittest.TestCase):
                 self.assertEqual({s.signatureKey for s in model.signatureDefs}, {b"prefill_4", b"decode"})
                 for sig in model.signatureDefs:
                     graph = model.subgraphs[sig.subgraphIndex]
+                    if recipe == "int8":
+                        filters = [graph.tensors[op.inputs[1]] for op in graph.operators
+                                   if model.operatorCodes[op.opcodeIndex].builtinCode == fb.BuiltinOperator.DEPTHWISE_CONV_2D]
+                        self.assertEqual([w.type for w in filters], [fb.TensorType.INT8])
+                        self.assertEqual([list(graph.tensors[arg.tensorIndex].shape) for arg in sig.inputs
+                                          if arg.name.startswith(b"kv_cache_c_")], [[1, 64, 2]])
                     reductions = []
                     for op in graph.operators:
                         for index in (*op.inputs, *op.outputs):
@@ -123,7 +144,7 @@ class StockLfm2Conv(unittest.TestCase):
                     package.assert_called_once()
 
     def test_quantizer_reader_scope(self):
-        from ai_edge_quantizer.utils import tfl_flatbuffer_utils
+        from litert_quantizer.utils import tfl_flatbuffer_utils
 
         reader = tfl_flatbuffer_utils.read_model
         with stock_lfm2_conv({"model_type": "lfm2"}, int4=True):

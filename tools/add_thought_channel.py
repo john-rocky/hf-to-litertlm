@@ -29,6 +29,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from bundle_types import inline_pack_flags, pack_bundle
 
 LT = os.environ.get("LITERT_LM_BIN", "litert-lm")
 
@@ -168,11 +172,10 @@ def main():
             f'  start: "{esc_start}"\n  end: "{esc_end}"\n}}\n')
     if os.environ.get("HF2L_CURATED_UUID"):
       from curated_build import pin_header
-      from litert_lm_builder import litertlm_builder
       pin_header(args.dst)
-      litertlm_builder.pack(os.path.join(work, "model.toml"), args.dst)
+      pack_bundle(os.path.join(work, "model.toml"), args.dst)
     else:
-      subprocess.run([LT, "pack", work, "--output", args.dst, "--allow-overwrite"],
+      subprocess.run([LT, "pack", work, "--output", args.dst, "--allow-overwrite", *inline_pack_flags(LT)],
                      check=True, stdout=subprocess.DEVNULL)
 
     verify = tempfile.mkdtemp(prefix="chanverify_")

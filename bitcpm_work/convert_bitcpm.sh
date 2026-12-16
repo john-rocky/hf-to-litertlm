@@ -43,6 +43,7 @@ import subprocess, sys, tempfile, os
 work = sys.argv[1]
 sys.path.insert(0, os.path.join(work, "..", "minicpm_work"))
 from quantize_litertlm import extract_sections
+from inline_weights import builder_flags
 parts = extract_sections(f"{work}/bitcpm-cann-1b_wi4b32_wi8_minmax.litertlm",
                          tempfile.mkdtemp(prefix="bitcpm_"))
 subprocess.run([
@@ -51,6 +52,7 @@ subprocess.run([
     "sp_tokenizer", "--path", f"{work}/tokenizer_fixed.spiece",
     "tflite_model", "--path", parts["tflite"], "--model_type", "prefill_decode",
     "output", "--path", f"{work}/bitcpm-cann-1b_wi4b32_wi8.litertlm",
+    *builder_flags("litert-lm-builder"),
 ], check=True)
 print("final:", f"{work}/bitcpm-cann-1b_wi4b32_wi8.litertlm")
 PYEOF

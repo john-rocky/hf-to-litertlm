@@ -158,7 +158,7 @@ if os.environ.get("FORCE_SPM"):
 
 # Custom quant recipes by NAME (same set as export_simple_template.py).
 import copy  # noqa: E402
-import ai_edge_quantizer.recipe as _aqr  # noqa: E402
+from quantizer_compat import recipe as _aqr  # noqa: E402
 
 _I4 = _aqr.dynamic_wi4_afp32()[0]
 _I8 = copy.deepcopy(_I4)
@@ -403,7 +403,7 @@ def main():
   _nb_assert_simple_variant(cfg)
   install_nanbeige_loop_patches(model_id)
 
-  from litert_torch.generative.export_hf.export import export  # noqa: E402
+  from quantizer_compat import export_bundle as export  # noqa: E402
 
   # "NONE" / "FP32" must reach export() as the STRING "none": export() drops None-valued
   # kwargs and ExportableModuleConfig then defaults to 'dynamic_wi8_afp32' (int8). See

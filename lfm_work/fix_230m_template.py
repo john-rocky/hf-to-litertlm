@@ -18,7 +18,10 @@ import sys
 import tempfile
 from pathlib import Path
 
-from litert_lm_builder import pack_litertlm_file, unpack_litertlm_file
+from litert_lm_builder import unpack_litertlm_file
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from bundle_types import pack_bundle
 
 STMT = re.compile(r"\{%-?\s*(?:end)?generation\s*-?%\}")
 # minijinja has no map .get method ("unknown method: map has no method named
@@ -54,7 +57,7 @@ def main(src, dst):
         pb.write_text(text)
         if dst.exists():
             dst.unlink()  # litert-lm pack exits 0 without writing when the output exists
-        pack_litertlm_file(str(Path(td) / "model.toml"), str(dst))
+        pack_bundle(str(Path(td) / "model.toml"), str(dst))
     print(f"wrote {dst} ({dst.stat().st_size} B) from {src.name} ({src.stat().st_size} B)")
 
 if __name__ == "__main__":

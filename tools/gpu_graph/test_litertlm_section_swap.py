@@ -21,6 +21,9 @@ import sys
 import tempfile
 import unittest
 
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / "scripts"))
+from bundle_types import build_bundle
+
 import litert_lm_builder.litertlm_builder as lbm
 from litert_lm_builder import litertlm_core
 from litert_lm_builder import litertlm_header_schema_py_generated as schema
@@ -51,7 +54,7 @@ def write_old(path, parts):
         b._sections.append(lbm._SectionObject(metadata=md, data_type=dtype,
                                               data_writer=(lambda s, d=data: s.write(d)), source_path=None))
     with open(path, "wb") as f:
-        b.build(f)
+        build_bundle(b, f)
 
 
 def sections(path):

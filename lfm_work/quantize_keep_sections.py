@@ -45,6 +45,10 @@ from litert_lm_builder import litertlm_core, litertlm_peek
 from litert_lm_builder import litertlm_header_schema_py_generated as schema
 from litert_lm_builder.runtime.proto import executor_metadata_pb2, llm_metadata_pb2
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from inline_weights import inline_flags
+from section_checks import same_section_items
+
 MIRROR_TOOL = str(Path(__file__).resolve().parent.parent / "minicpm_work" / "quantize_litertlm.py")
 DEFAULT_CLI = os.environ.get("LITERT_LM", "litert-lm")
 CHUNK = 4 << 20
@@ -176,7 +180,7 @@ def main():
         shutil.move(str(qpath), str(tfl_file))
         if (unpacked / "model.toml").read_bytes() != toml_before:
             raise RuntimeError("model.toml changed")
-        run("pack", ["pack", str(unpacked), "--output", str(dst)])
+        run("pack", ["pack", str(unpacked), "--output", str(dst), *inline_flags(cli)])
 
         sb = sections(dst)
         fails = []
@@ -187,7 +191,8 @@ def main():
         rows = []
         for a, b in zip(sa, sb):
             row = {"index": a["index"], "type": a["type"], "source_bytes": a["bytes"], "output_bytes": b["bytes"],
-                   "items_unchanged": a["items"] == b["items"], "output_sha256": section_sha(dst, b)}
+                   "output_sha256": section_sha(dst, b)}
+            row["items_unchanged"] = same_section_items(a["items"], b["items"], section_sha(src, a), row["output_sha256"])
             if a["type"] == "LlmMetadataProto":
                 ma, mb = llm_metadata_pb2.LlmMetadata(), llm_metadata_pb2.LlmMetadata()
                 ma.ParseFromString(read(src, a)); mb.ParseFromString(read(dst, b))

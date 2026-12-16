@@ -27,12 +27,15 @@ def export_graph(model, prefill, cache, path):
 
 
 def quantize(path, output):
-    from ai_edge_quantizer import quantizer, recipe
-    qt = quantizer.Quantizer(path, recipe.dynamic_wi8_afp32())
-    qt.quantize(serialize_to_path=str(output))
+    from litert_quantizer import quantizer, recipe
+    from quant_recipes import legacy_quantization
+    with legacy_quantization():
+        qt = quantizer.Quantizer(path, recipe.dynamic_wi8_afp32())
+        qt.quantize(serialize_to_path=str(output))
 
 
 def pack(snapshot, shapes, graph, cache, template, tmp, output):
+    from bundle_types import build_bundle, model_type
     import litert_lm_builder as lb
     from litert_lm_builder.runtime.proto import executor_metadata_pb2 as em, llm_metadata_pb2, sampler_params_pb2
     gen = json.loads((snapshot / "generation_config.json").read_text())
@@ -72,9 +75,9 @@ def pack(snapshot, shapes, graph, cache, template, tmp, output):
     builder.add_llm_metadata(str(tmp / "llm.pb"))
     builder.add_executor_metadata(str(tmp / "executor.pb"))
     builder.add_hf_tokenizer(str(snapshot / "tokenizer.json"))
-    builder.add_tflite_model(str(graph), lb.TfLiteModelType.PREFILL_DECODE, prefer_activation_type="fp32")
+    builder.add_tflite_model(str(graph), model_type("prefill_decode"), prefer_activation_type="fp32")
     with output.open("wb") as f:
-        builder.build(f)
+        build_bundle(builder, f)
 
 
 def verify_tokenizer(bundle, tokenizer):

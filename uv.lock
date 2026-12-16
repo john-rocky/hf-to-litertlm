@@ -36,7 +36,7 @@ wheels = [
 
 [[package]]
 name = "ai-edge-litert"
-version = "2.2.0"
+version = "2.4.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "backports-strenum" },
@@ -48,42 +48,27 @@ dependencies = [
     { name = "typing-extensions" },
 ]
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/1f/09/778399be516866419e3de6257e4f7ab6b8563b2fc204b6353f2361a8b025/ai_edge_litert-2.2.0-cp312-cp312-macosx_12_0_arm64.whl", hash = "sha256:90fe45c8a0557e15b873f685e33ecaa2302782a8cb09a1ca754d536d5fa30945", size = 10835492, upload-time = "2026-08-12T19:03:33.631Z" },
-    { url = "https://files.pythonhosted.org/packages/4f/ef/be6341bb3cc935e47a521ea1a173a022d1680d309545579a12dbc739df40/ai_edge_litert-2.2.0-cp312-cp312-manylinux_2_27_aarch64.whl", hash = "sha256:6d3fe2047461fbdd251425960be7a3674dbbf707bd019a01ffe6eb43cc653434", size = 14052423, upload-time = "2026-08-12T18:47:18.261Z" },
-    { url = "https://files.pythonhosted.org/packages/fa/bc/c4788c401cbe1bb082cb09220b1e35ae8a8f89451b494f4e151a8c93bf4f/ai_edge_litert-2.2.0-cp312-cp312-manylinux_2_27_x86_64.whl", hash = "sha256:4e151f07229b2f714f9b34ea42a9cacffc98953b1f6e832adee4479f6b81f50a", size = 21258447, upload-time = "2026-08-13T02:13:57.891Z" },
-    { url = "https://files.pythonhosted.org/packages/32/81/818bc82bad14f176c2ac6a42e28750a87aa7b3732ebcc2c94a617de2f26b/ai_edge_litert-2.2.0-cp312-cp312-win_amd64.whl", hash = "sha256:86815ff3378ac9fa4bb5548bcede1be7d050bd59a8ebaf1c056b7aef69fedcee", size = 17914562, upload-time = "2026-08-12T21:19:44.442Z" },
-    { url = "https://files.pythonhosted.org/packages/e4/0a/48556b8277b48fc6e73834a0d81bcaac4351b5d8fa605cdb5938ab0c6eb3/ai_edge_litert-2.2.0-cp313-cp313-macosx_12_0_arm64.whl", hash = "sha256:3e5dc4295834abef9e701d484c2d3f7817b536f185ed1a18a649739b48f73c55", size = 10837082, upload-time = "2026-08-12T19:03:35.329Z" },
-    { url = "https://files.pythonhosted.org/packages/8b/bf/b4c13e12705a316b03d957484dd3e8e2f2b3ea8738f44631a37ee1763c22/ai_edge_litert-2.2.0-cp313-cp313-manylinux_2_27_aarch64.whl", hash = "sha256:37da7ff26c5c9a3312f1a19d9190cd7d2270aeb65b3ee55a05e1047c5244bdae", size = 14052083, upload-time = "2026-08-12T18:47:20.047Z" },
-    { url = "https://files.pythonhosted.org/packages/38/ab/5dc29f748a835410274d6742cc9cff6af9d296331ac00f45076cdf10c87b/ai_edge_litert-2.2.0-cp313-cp313-manylinux_2_27_x86_64.whl", hash = "sha256:46f56a73e3bd6203345110c5d58e59bee2e54e207d40c569a556c9aa41418c0a", size = 21258280, upload-time = "2026-08-13T02:14:00.078Z" },
-    { url = "https://files.pythonhosted.org/packages/1a/b5/7673dda5cc2614002be8aeb4db24141f483f5607d66845c0477ecf072a7a/ai_edge_litert-2.2.0-cp313-cp313-win_amd64.whl", hash = "sha256:eee8339fcda461f312cabb371d2b8a50229fe6313c4cb05c6095a0aa80be4b2a", size = 17914607, upload-time = "2026-08-12T21:19:46.294Z" },
-    { url = "https://files.pythonhosted.org/packages/98/f6/51133dd85940790290203b968ee6375b36e3821937412001d69651c7407f/ai_edge_litert-2.2.0-cp314-cp314-macosx_12_0_arm64.whl", hash = "sha256:638f068248c348343d3bdaa39f8303c2712f096da30b9ada7e763f1cbb0f6021", size = 10836609, upload-time = "2026-08-12T19:03:36.985Z" },
-    { url = "https://files.pythonhosted.org/packages/d9/c7/2a4a62fd21035cfe6349314ee5cf8627cfed41acb76bbb77d30a766de60a/ai_edge_litert-2.2.0-cp314-cp314-manylinux_2_27_aarch64.whl", hash = "sha256:c22bc1f493dd373458b755f15b5c5ba191490b0784c878a418ea485d730e73e5", size = 14053050, upload-time = "2026-08-12T18:47:21.836Z" },
-    { url = "https://files.pythonhosted.org/packages/5d/6e/2ca896b7eb9fd193426cf53f3fe92abd0dc0532b16799b2042c401785737/ai_edge_litert-2.2.0-cp314-cp314-manylinux_2_27_x86_64.whl", hash = "sha256:359dc296220194bb13802c1633e99caf879b01e0c3807e1a7707850ba7029688", size = 21258828, upload-time = "2026-08-13T02:14:02.15Z" },
-    { url = "https://files.pythonhosted.org/packages/3c/33/1e7b4ac36d983aa6153b10f1e8686d7f6ff47bda1216d6d8f047a19f3cc6/ai_edge_litert-2.2.0-cp314-cp314-win_amd64.whl", hash = "sha256:4e5e35da364495fdf0abefd6ef32d299133619df4cbab757941b0462066e93bc", size = 18547369, upload-time = "2026-08-12T21:19:48.197Z" },
+    { url = "https://files.pythonhosted.org/packages/1f/e4/b83d6f2d557be7d09210be22898208436c15313b1aecaa2e56c3b893c168/ai_edge_litert-2.4.1-cp312-cp312-macosx_12_0_arm64.whl", hash = "sha256:ab3a03ad5feff9e8a033c804db196376a4ae3b3f019043915f4ac3ed7a4ea90c", size = 10072291, upload-time = "2026-11-26T06:54:30.693Z" },
+    { url = "https://files.pythonhosted.org/packages/c5/cd/d2ce2c64fefb4bdd0fad2c4fe86562bc447ffd58103aaf5ff9dd6fe17b2b/ai_edge_litert-2.4.1-cp312-cp312-manylinux_2_27_aarch64.whl", hash = "sha256:27e7758ff1f233a38f45919bd1f628f6ff34ca43b4ff9e513f31a0e7f114f2e6", size = 16583673, upload-time = "2026-11-26T06:46:19.892Z" },
+    { url = "https://files.pythonhosted.org/packages/13/ff/bdd273a77e059c5d7181a980b9af4bb888922d3552b24c8d41d1ab190379/ai_edge_litert-2.4.1-cp312-cp312-manylinux_2_27_x86_64.whl", hash = "sha256:45c2ca46719a26dd4ead7910362053567c29ad86ec4152efcb97eb066477a1bc", size = 21128424, upload-time = "2026-11-26T06:39:52.649Z" },
+    { url = "https://files.pythonhosted.org/packages/bb/53/935f366b42e83d6d97bb197665a1ddedd46ca15555b034157721581da1cd/ai_edge_litert-2.4.1-cp312-cp312-win_amd64.whl", hash = "sha256:cab6c09659209de4726177f54b09c633a6c739e3f10ae881917eca703b9aac7f", size = 18604109, upload-time = "2026-11-26T06:38:56.987Z" },
+    { url = "https://files.pythonhosted.org/packages/3c/41/70231da305194260fc2418c07546ab177ef14a8aee5f5eb59679886549b9/ai_edge_litert-2.4.1-cp312-cp312-win_arm64.whl", hash = "sha256:14c422f3977a5da7d93dedf82c141d85f0ed828a4ec6e73834fec86e37b6d615", size = 9522323, upload-time = "2026-11-26T06:38:59.133Z" },
+    { url = "https://files.pythonhosted.org/packages/60/01/feb49ddebcd2e608ad6ac199ade6ecdda6884207cb2d08b3627351f24258/ai_edge_litert-2.4.1-cp313-cp313-macosx_12_0_arm64.whl", hash = "sha256:63a78c9eadfb582068f942ded69033253cb3c1ae760aa841aaf6a8f57a6b917a", size = 10073070, upload-time = "2026-11-26T06:54:32.774Z" },
+    { url = "https://files.pythonhosted.org/packages/5e/c7/1de30cfbb3d2ad14b06e2446b4a77b15ac94c9a6d3930f7275536fed9ab4/ai_edge_litert-2.4.1-cp313-cp313-manylinux_2_27_aarch64.whl", hash = "sha256:ba60ba4983693f8b987dd265bc79c08c38f8212cfb79334d5ed4ca425054a7c0", size = 16583955, upload-time = "2026-11-26T06:46:22.166Z" },
+    { url = "https://files.pythonhosted.org/packages/48/15/f5b5cb18ce424912bbab2c31312130d44dcedf75636b2985dd7a6f0401a9/ai_edge_litert-2.4.1-cp313-cp313-manylinux_2_27_x86_64.whl", hash = "sha256:2cc6f0f2bb17e45c169c074d9e20a76b2c9f537ac3c865a995ef169a711d45b8", size = 21128416, upload-time = "2026-11-26T06:39:54.813Z" },
+    { url = "https://files.pythonhosted.org/packages/d4/e2/32d72b0323ea360dc98e8bac38928392c4f9695554fd582dcb7ddb6066e8/ai_edge_litert-2.4.1-cp313-cp313-win_amd64.whl", hash = "sha256:09d047e1e7ee249cc4a02186284868f8945e6c78f5b9ffe90f029e593ab63d21", size = 18604359, upload-time = "2026-11-26T06:39:00.904Z" },
+    { url = "https://files.pythonhosted.org/packages/37/1d/aff216d52d5f0b9643afad35747081012c58f9a5f7e17134947bb507cd86/ai_edge_litert-2.4.1-cp313-cp313-win_arm64.whl", hash = "sha256:7c795bea004c0e9894d256f5022a1ef6d6f8974ce0179d919b11491fc7c9764e", size = 9522259, upload-time = "2026-11-26T06:39:02.685Z" },
+    { url = "https://files.pythonhosted.org/packages/33/d2/2b5e0142f06553c28791ed5b06c4c9468acb197d07c315de4e1f76e66572/ai_edge_litert-2.4.1-cp314-cp314-macosx_12_0_arm64.whl", hash = "sha256:1c3c9300efe43ad7ea27341650b209f1182471990aed32d69d85323d9467a9ba", size = 10072050, upload-time = "2026-11-26T06:54:34.535Z" },
+    { url = "https://files.pythonhosted.org/packages/a9/c7/659d5d45b4484b2cbc6489e48e884936da62655c0452417c1dbde5bf45f3/ai_edge_litert-2.4.1-cp314-cp314-manylinux_2_27_aarch64.whl", hash = "sha256:cf7e5c9f319be60e60211107be5d91ae9a4a29f1c438030febdac232dd169caf", size = 16584398, upload-time = "2026-11-26T06:46:24.198Z" },
+    { url = "https://files.pythonhosted.org/packages/d1/ad/5b879afbca7b2999adb51ca4a18f68c0c9b2cef1425ae55bbcb91f5f48e9/ai_edge_litert-2.4.1-cp314-cp314-manylinux_2_27_x86_64.whl", hash = "sha256:19716ebfd236841370fd150039d1a4e704699ce415e87f3449c4c12627edd67c", size = 21128640, upload-time = "2026-11-26T06:39:56.876Z" },
+    { url = "https://files.pythonhosted.org/packages/b1/ce/b917720028395e8634ecb9fd537c5fb4f5c2fedc621686245aaa39c9f824/ai_edge_litert-2.4.1-cp314-cp314-win_amd64.whl", hash = "sha256:26a2c868ca96c67cde4164b4b08626a959535ce7b1989f516bff540d0e03c90c", size = 19265743, upload-time = "2026-11-26T06:39:04.712Z" },
+    { url = "https://files.pythonhosted.org/packages/fe/5d/aab0b35e80bd11a231d334a8ebd0acc115367cffd470c7637a27066e2979/ai_edge_litert-2.4.1-cp314-cp314-win_arm64.whl", hash = "sha256:b0e696fb7f794ccbf066dce0db126bcdebc765132f52b2ef18203a345fe35bba", size = 9854697, upload-time = "2026-11-26T06:39:06.568Z" },
 ]
 
 [package.optional-dependencies]
 model-utils = [
     { name = "lark" },
     { name = "xdsl" },
-]
-
-[[package]]
-name = "ai-edge-quantizer"
-version = "0.9.0"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "absl-py" },
-    { name = "ai-edge-litert" },
-    { name = "immutabledict" },
-    { name = "litert-lm-builder" },
-    { name = "ml-dtypes" },
-    { name = "numpy" },
-    { name = "scipy" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/40/98/79a3fb4fb9f3896bcfdbc828401da1f07b7d512fe7e12c38c283a8b09335/ai_edge_quantizer-0.9.0.tar.gz", hash = "sha256:d5d293bb73eec3929f99eea1d24691f55801e576a7adf58093cb09d6402f7610", size = 248979, upload-time = "2026-08-20T18:35:55.364Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/61/df/049fa56854029a92178ddaab6ba49c8f6ebc46a213566e80b5a4c491f948/ai_edge_quantizer-0.9.0-py3-none-any.whl", hash = "sha256:93a7d05882c7a4e0e17ccd1da0eeaa4177d62d2db3c889a8c5be4213f9ee9a77", size = 459461, upload-time = "2026-08-20T18:35:53.979Z" },
 ]
 
 [[package]]
@@ -460,9 +445,9 @@ requires-dist = [
     { name = "fire" },
     { name = "huggingface-hub" },
     { name = "jinja2" },
-    { name = "litert-lm", specifier = "==0.18.0" },
-    { name = "litert-lm-builder", specifier = "==0.18.0" },
-    { name = "litert-torch", specifier = "==0.9.4" },
+    { name = "litert-lm", specifier = "==0.20.1" },
+    { name = "litert-lm-builder", specifier = "==0.20.1" },
+    { name = "litert-torch", specifier = "==0.11.1" },
     { name = "minijinja", specifier = "==2.14.0" },
     { name = "opencv-python-headless", marker = "extra == 'segmentation'", specifier = "==5.1.0.95" },
     { name = "peft" },
@@ -710,7 +695,7 @@ wheels = [
 
 [[package]]
 name = "litert-converter"
-version = "0.4.0"
+version = "0.6.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "backports-strenum" },
@@ -724,17 +709,17 @@ dependencies = [
     { name = "xdsl" },
 ]
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/de/db/253999934e7c658e6d63e94a292158c7a17947d6c40d5afd5e7fe897214f/litert_converter-0.4.0-cp312-cp312-macosx_12_0_arm64.whl", hash = "sha256:a9413d35221abf73e691e98e2996fec61b1b8eb9d19276532750822d32b580a1", size = 62147517, upload-time = "2026-08-21T18:37:38.92Z" },
-    { url = "https://files.pythonhosted.org/packages/3b/6b/286ac47ca63b1d9e1f55a9db5cd3f3741a673f63382cd5d4103c398831c9/litert_converter-0.4.0-cp312-cp312-manylinux_2_27_x86_64.whl", hash = "sha256:3a0b50693c304eda1e7a6b41385ac0081eb531702d7cba8bcadc1921e4334a6a", size = 69771915, upload-time = "2026-08-21T17:08:58.348Z" },
-    { url = "https://files.pythonhosted.org/packages/82/94/c2c2fefe5eb57360bd4a948dda0a10ef95ac3216006648cf99de9082e478/litert_converter-0.4.0-cp313-cp313-macosx_12_0_arm64.whl", hash = "sha256:32943c9aa04c44ff6d1205522a0007116bea574cb5f9e5722ba14f3059e1b7ab", size = 62148244, upload-time = "2026-08-21T18:37:41.935Z" },
-    { url = "https://files.pythonhosted.org/packages/1e/8a/368edc37786f12673ad043e83ffb94acaa24d3f68ecb669f18a759c06f3f/litert_converter-0.4.0-cp313-cp313-manylinux_2_27_x86_64.whl", hash = "sha256:f3a9485b095960938f8e048decbe32bf25753c496d5685c3aae9a8f5d2c773e2", size = 69772679, upload-time = "2026-08-21T17:09:02.033Z" },
-    { url = "https://files.pythonhosted.org/packages/05/d6/5a491a37432d81d02bc9fba7ddbca4dcf3bd110597418d84e7c0fb0df528/litert_converter-0.4.0-cp314-cp314-macosx_12_0_arm64.whl", hash = "sha256:0ed37ad74ed03660292a3d92ab29aabb734c5f7fc9a8c7cf985dc8ba9cfe1244", size = 62145377, upload-time = "2026-08-21T18:37:45.202Z" },
-    { url = "https://files.pythonhosted.org/packages/0a/a2/d8e326283146ef0fe73b358f33a978d40dcb5361f798ab4706f774f17d87/litert_converter-0.4.0-cp314-cp314-manylinux_2_27_x86_64.whl", hash = "sha256:7a7069f74a9eb9f887c82100813956f6e6c7a3c9bb638f8b773511d147233e69", size = 69773330, upload-time = "2026-08-21T17:09:05.448Z" },
+    { url = "https://files.pythonhosted.org/packages/22/21/4166b6e9fa5349af1729f580c5598331b66f20bd69fabc9a40173f892af8/litert_converter-0.6.0-cp312-cp312-macosx_12_0_arm64.whl", hash = "sha256:60c999ce084b036fe3e128b707a6fd520a57afd90cd20fe305d589e300653df9", size = 63192220, upload-time = "2026-12-05T01:39:29.806Z" },
+    { url = "https://files.pythonhosted.org/packages/95/3c/bb3de4d4a84513f99a169e865f4c6e7724a2768dc15e88381801dbc9fa27/litert_converter-0.6.0-cp312-cp312-manylinux_2_27_x86_64.whl", hash = "sha256:ea2716c1f1f8e7f099cebabda9004a154738cb3f20d1604594d5ca0faa5f88bb", size = 70576534, upload-time = "2026-12-05T00:03:30.89Z" },
+    { url = "https://files.pythonhosted.org/packages/99/b8/0cad7499ab93bb3135f4433c8890b19059671310cc510525b58c0bf4bf67/litert_converter-0.6.0-cp313-cp313-macosx_12_0_arm64.whl", hash = "sha256:3854d70ebe5fa8b489782cb0b65e69b687d712a08df08e1407c1998fe72ed788", size = 63192403, upload-time = "2026-12-05T01:39:33.75Z" },
+    { url = "https://files.pythonhosted.org/packages/dd/5f/fb40d206620e2843d32a09c92f900fb1a638b2e77bcff9561679bdaa15b8/litert_converter-0.6.0-cp313-cp313-manylinux_2_27_x86_64.whl", hash = "sha256:9dd277d5db0b90f9e7eef4aaccecd641a7c9c710d5903fd4d1e3fce3d719686f", size = 70576086, upload-time = "2026-12-05T00:03:34.375Z" },
+    { url = "https://files.pythonhosted.org/packages/3b/cf/434972934505ce3b4e19292ee714f2e058245c25b0a7076808eabff822b4/litert_converter-0.6.0-cp314-cp314-macosx_12_0_arm64.whl", hash = "sha256:3edc3c190b6a445f6c128f0c300bf56407f04d1712909fd061e6ccbd37e1bfa6", size = 63188657, upload-time = "2026-12-05T01:39:36.355Z" },
+    { url = "https://files.pythonhosted.org/packages/e4/9f/208e25c03a6077332b560c2932e982dc5f019dddc9c9cac076dccc91a7c2/litert_converter-0.6.0-cp314-cp314-manylinux_2_27_x86_64.whl", hash = "sha256:719ec22fccf88d74bcc3d3f5286a4cbb2d6cd27b0356f9124599ead0305d46d1", size = 70576722, upload-time = "2026-12-05T00:03:37.598Z" },
 ]
 
 [[package]]
 name = "litert-lm"
-version = "0.18.0"
+version = "0.20.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "click" },
@@ -745,50 +730,70 @@ dependencies = [
     { name = "typing-extensions" },
 ]
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/7d/47/d873e8f53be07fc6c9e412234adcb6345d6356abbd7a8f115c473d32207d/litert_lm-0.18.0-py3-none-any.whl", hash = "sha256:fa22fb54598aa8593bce29c5816fa40eb1d00d2dc56e689a00019b4ad7a6da12", size = 97305, upload-time = "2026-10-06T16:08:54.621Z" },
+    { url = "https://files.pythonhosted.org/packages/f9/7d/db9415ac0c5b8ad6ebbad2855fd87513b4f14b2064213af526851908828c/litert_lm-0.20.1-py3-none-any.whl", hash = "sha256:a6000dfd69c18c3fbcd2030ea9870eaa45f4748ea33bd5c6c61f5f201fac3473", size = 104028, upload-time = "2026-12-03T02:57:37.848Z" },
 ]
 
 [[package]]
 name = "litert-lm-api"
-version = "0.18.0"
+version = "0.20.1"
 source = { registry = "https://pypi.org/simple" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/e2/2c/487f022101b4079b8b229e820483dd5a657d3efe8e3568dcde2ef935418b/litert_lm_api-0.18.0-py3-none-android_23_arm64_v8a.whl", hash = "sha256:a045af401dc199c35b1f44c29e8899cecbf2712a8194c9e35489ab5e2a95d47d", size = 14243327, upload-time = "2026-10-06T16:08:33.836Z" },
-    { url = "https://files.pythonhosted.org/packages/4a/9c/7c4bc445dfe07eff06f16ca870a062fb66c123d89b5742ef8561b2701888/litert_lm_api-0.18.0-py3-none-android_23_x86_64.whl", hash = "sha256:db5268c5eb8e60f5a7cdecea310f8084426ae174fdbe8efe2991c47f54d74889", size = 15331120, upload-time = "2026-10-06T16:08:36.295Z" },
-    { url = "https://files.pythonhosted.org/packages/cc/df/147e5fa60cf8964bdcbc022cbd38502f91ea415bf82bed2c9335fcf9be9d/litert_lm_api-0.18.0-py3-none-macosx_12_0_arm64.whl", hash = "sha256:9fd0c55835e469a035c1b75cde4797b26292963c2c36d9fcdfceb965ffa08a37", size = 21430649, upload-time = "2026-10-06T16:08:39.508Z" },
-    { url = "https://files.pythonhosted.org/packages/cf/f2/60707ac6860248e5f3601926c7cfe44794db350b60c1f14cb6e7e8874ae4/litert_lm_api-0.18.0-py3-none-manylinux_2_27_aarch64.whl", hash = "sha256:d066db0c2bcd832b2b9cf8532b5fff385f7cff8562a1b482f8da0b51f810c47c", size = 46425934, upload-time = "2026-10-06T16:08:43.299Z" },
-    { url = "https://files.pythonhosted.org/packages/c9/8f/eb7a5203be1d48440c6b8d6e6382c3f744dd6d338fe400555718b4d695a1/litert_lm_api-0.18.0-py3-none-manylinux_2_27_x86_64.whl", hash = "sha256:b64e2cf6d7dcb90ff094b74af595cc5d53faa07e0889f967d15df8d3e696b53c", size = 47051760, upload-time = "2026-10-06T16:08:47.306Z" },
-    { url = "https://files.pythonhosted.org/packages/2e/a4/842c858a90aac25a2ae6e4744197b22764a38fb35e45b15cf9c3b7570656/litert_lm_api-0.18.0-py3-none-win_amd64.whl", hash = "sha256:eb02dc5d0fc6a894a664cfcc63e3aaf3100973ba2c9a6a7eebf4df8749a01038", size = 26403380, upload-time = "2026-10-06T16:08:51.434Z" },
+    { url = "https://files.pythonhosted.org/packages/44/c6/e9f7460c0ca8b20e808a330385c58b6544bf3d0a8a13a146d8ea597960e7/litert_lm_api-0.20.1-py3-none-android_23_arm64_v8a.whl", hash = "sha256:32aea3a8712bd9a8a00895d27f7ffd5c6a0689d5a4e55bb97badc71f0a001357", size = 7852079, upload-time = "2026-12-03T02:57:39.002Z" },
+    { url = "https://files.pythonhosted.org/packages/3d/1e/c4b47d9ce702ab88fc3ae7cf03ce03cc07a91f2f7a49e59b4bc98dec523e/litert_lm_api-0.20.1-py3-none-android_23_x86_64.whl", hash = "sha256:76c5550d9a066076361ffbc21f60b3cba83288a6f1c57ca1c72063c0b565909b", size = 8827943, upload-time = "2026-12-03T02:57:41.083Z" },
+    { url = "https://files.pythonhosted.org/packages/14/62/8f3d2e5c4b98c99f1bb944f920e87357ca0c4d57122d5a631df4785be31e/litert_lm_api-0.20.1-py3-none-macosx_12_0_arm64.whl", hash = "sha256:96ed0e54b12fdde888aad2fa4894fcf7a6de292d09f796d84ace025ab7f6876e", size = 15295368, upload-time = "2026-12-03T02:57:43.182Z" },
+    { url = "https://files.pythonhosted.org/packages/2c/d6/943162bb5e2e822f135bb8a43257df7cb550ae502dfac6b30cc151b81ca8/litert_lm_api-0.20.1-py3-none-manylinux_2_27_aarch64.whl", hash = "sha256:2317eec0e06b8520e4d17310a109c405cf34ebf3af42ff4d46eb3b76c99b95e1", size = 27698086, upload-time = "2026-12-03T02:57:46.012Z" },
+    { url = "https://files.pythonhosted.org/packages/7a/b0/69594fa624a639dee809399a21083b5f7e84c50d7a29ea60898f4abaaa69/litert_lm_api-0.20.1-py3-none-manylinux_2_27_x86_64.whl", hash = "sha256:223592766f7ad3495bcdafa3a02fe339b0af6541d2d1bf9ff22dbded63eeea60", size = 28672297, upload-time = "2026-12-03T02:57:48.785Z" },
+    { url = "https://files.pythonhosted.org/packages/24/5d/24b50a599dd4e3eda6417bcbfce7484daa8f82aeb84472bbb014c05e9f34/litert_lm_api-0.20.1-py3-none-win_amd64.whl", hash = "sha256:beac943e792079065eced3e6852a3bcc9dcb66503e2c98cc4f62e53a3bd73acf", size = 27898713, upload-time = "2026-12-03T02:57:51.944Z" },
 ]
 
 [[package]]
 name = "litert-lm-builder"
-version = "0.18.0"
+version = "0.20.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "absl-py" },
     { name = "flatbuffers" },
+    { name = "numpy" },
     { name = "protobuf" },
     { name = "tomli" },
 ]
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/3c/c6/7edea6f665610b9a0c33d9de005ac619a4a96d60e7a07a7f0fe0b86a6846/litert_lm_builder-0.18.0-py3-none-any.whl", hash = "sha256:77a0969bcab6a89a32861887fc45bb6cc6683ac64e2b43fc84fd4074c8879903", size = 41228, upload-time = "2026-10-06T16:08:53.337Z" },
+    { url = "https://files.pythonhosted.org/packages/5d/96/57e534a7b0d4d08e301cc57ee4597135f83b9f4d7a8a349a4946800828ee/litert_lm_builder-0.20.1-py3-none-any.whl", hash = "sha256:94f8eae6aa9f9468b7b9d050e05ee8f90ca723fc131d55a66d321f355ba134b3", size = 123770, upload-time = "2026-12-03T02:57:53.614Z" },
+]
+
+[[package]]
+name = "litert-quantizer"
+version = "0.12.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "absl-py" },
+    { name = "ai-edge-litert" },
+    { name = "immutabledict" },
+    { name = "litert-lm-builder" },
+    { name = "ml-dtypes" },
+    { name = "numpy" },
+    { name = "scipy" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/33/e1/f6e8b4749c0ee3522abd6c2fd1f35059dcdee8dd05a54e052ea41a18e2fd/litert_quantizer-0.12.0.tar.gz", hash = "sha256:c866d7a2f71e6870c57ce1c07bc2181ce5cd839c822f5a0dea2c0dc7ad310d8a", size = 337153, upload-time = "2026-12-04T02:12:32.343Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/d4/84/3c53da6c4f6ce54f45997bdab1f08058baae1827cb6f3801711517f286a5/litert_quantizer-0.12.0-py3-none-any.whl", hash = "sha256:3a4d702ed7054af4d6a5db597fa44b2115e7bceadf4a7c1bf8fa72846f5cbf86", size = 551802, upload-time = "2026-12-04T02:12:31.23Z" },
 ]
 
 [[package]]
 name = "litert-torch"
-version = "0.9.4"
+version = "0.11.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "absl-py" },
     { name = "ai-edge-litert", extra = ["model-utils"] },
-    { name = "ai-edge-quantizer" },
     { name = "fire" },
+    { name = "huggingface-hub" },
     { name = "jax" },
     { name = "jaxtyping" },
     { name = "kagglehub" },
     { name = "litert-converter" },
     { name = "litert-lm-builder" },
+    { name = "litert-quantizer" },
     { name = "multipledispatch" },
     { name = "numpy" },
     { name = "pillow" },
@@ -800,9 +805,10 @@ dependencies = [
     { name = "torch" },
     { name = "torchao" },
     { name = "transformers" },
+    { name = "typer" },
 ]
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/90/80/eb67060eebc9fb95986983bb24895a5a7598a1ab57fa1f2a4e2cfb52a25b/litert_torch-0.9.4-py3-none-any.whl", hash = "sha256:e338b9ddd71ed5fa6002525a386e22f0cec441da6deb5f9a45e73c97d91b6353", size = 807293, upload-time = "2026-08-24T16:01:12.052Z" },
+    { url = "https://files.pythonhosted.org/packages/c2/f9/341bdc56c0333aa45807ab0a3ed3964230ab7f7ea88b5ff9835a5776119d/litert_torch-0.11.1-py3-none-any.whl", hash = "sha256:9069c77628c2ec6f8bd1e4661be4efbcf02195b1206669751a5298bc0631d5b9", size = 1547845, upload-time = "2026-12-11T18:22:09.313Z" },
 ]
 
 [[package]]

@@ -47,8 +47,8 @@ def quant_fp16(src, dst):
   # WF16 float_casting JSON recipe (the export_internvl_decoder.py pattern —
   # the recipe_manager dynamic-config route silently no-ops for float_casting).
   import copy
-  from ai_edge_quantizer import quantizer
-  import ai_edge_quantizer.recipe as r
+  sys.path.insert(0, os.path.join(ROOT, "scripts"))
+  from quantizer_compat import Quantizer, recipe as r
   base = copy.deepcopy(r.dynamic_wi8_afp32()[0])
   base["algorithm_key"] = "float_casting"
   base["op_config"]["weight_tensor_config"] = {
@@ -61,7 +61,7 @@ def quant_fp16(src, dst):
     rr = copy.deepcopy(base)
     rr["operation"] = op
     recipes.append(rr)
-  q = quantizer.Quantizer(src, recipes)
+  q = Quantizer(src, recipes)
   q.quantize().export_model(dst)
   return round(os.path.getsize(dst) / 1e6, 1)
 

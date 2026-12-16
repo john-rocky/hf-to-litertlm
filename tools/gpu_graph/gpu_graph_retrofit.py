@@ -65,6 +65,11 @@ import subprocess
 import sys
 import tempfile
 
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+from bundle_types import inline_pack_flags
+
 import flatbuffers
 import numpy as np
 from ai_edge_litert import schema_py_generated as fb
@@ -941,6 +946,20 @@ def linear_attention_states(unpack_dir):
   return {"state_buffers": states, "linear_attention_state": linear}
 
 
+def section_items_match(src, dst):
+  """Allow a builder-generated digest while retaining all source keys."""
+  def normalized(items):
+    return {k: (v.lower().removeprefix("tf_lite_") if k == "model_type" else v)
+            for k, v in items.items()}
+
+  expected = normalized(src["items"])
+  if "sha256" in dst["items"]:
+    if dst["items"]["sha256"] != dst["sha256"]:
+      raise RuntimeError("wrong section hash")
+    expected["sha256"] = dst["sha256"]
+  return expected == normalized(dst["items"])
+
+
 def retrofit_bundle(src, dst, work, state_check=False, allow_linear_attention_state=False, **kw):
   """state_check (set by main): report the ExecutorMetadata state buffers and refuse a linear-attention one
   unless allow_linear_attention_state. prefill_bucket_clone.py / shape_variant.py call this without it."""
@@ -967,7 +986,7 @@ def retrofit_bundle(src, dst, work, state_check=False, allow_linear_attention_st
   os.replace(new_tfl, tfl)
   if os.path.exists(dst):
     os.remove(dst)
-  run_cli(["pack", toml_path, "--output", dst])
+  run_cli(["pack", toml_path, "--output", dst, *inline_pack_flags(LITERT_LM_CLI)])
   if not os.path.exists(dst) or os.path.getsize(dst) == 0:
     raise RuntimeError(f"pack wrote nothing: {dst}")
   A, B = bundle_sections(src), bundle_sections(dst)
@@ -979,8 +998,7 @@ def retrofit_bundle(src, dst, work, state_check=False, allow_linear_attention_st
     row = {"type": a["type"], "items_src": a["items"], "items_dst": b["items"], "bytes_src": a["bytes"],
            "bytes_dst": b["bytes"], "sha256_src": a["sha256"], "sha256_dst": b["sha256"],
            "begin_src": a["begin"], "begin_dst": b["begin"], "replaced": is_pd}
-    norm = lambda d: {k: (v.lower().replace("tf_lite_", "") if k == "model_type" else v) for k, v in d.items()}
-    if norm(a["items"]) != norm(b["items"]):
+    if a["type"] != b["type"] or not section_items_match(a, b):
       raise RuntimeError(f"section items changed: {a['items']} -> {b['items']}")
     if not is_pd and a["sha256"] != b["sha256"]:
       raise RuntimeError(f"section {a['type']} {a['items']} changed")

@@ -3,7 +3,7 @@
 Status: implemented 2026-10-19 in `scripts/convert.py`, `scripts/verify_lock.py`, `scripts/check_bundle.py`,
 `scripts/chat_template_dual.py`, `scripts/failure_line.py` + `scripts/failure_hints.json`, `scripts/verify_refs.sh`,
 `pyproject.toml` + `uv.lock`, `locks/refs/`. Three things the first draft of this page did not have: the export runs under a fixed
-`PYTHONHASHSEED`, a template the 0.18 runtime cannot render the way transformers does is edited (`.get` → indexing, the dual form) under a byte-for-byte proof, and the 8-question chat check runs on
+`PYTHONHASHSEED`, a template the runtime cannot render the way transformers does is edited (`.get` → indexing, the dual form) under a byte-for-byte proof, and the 8-question chat check runs on
 the pinned litert-lm CLI (sections below).
 
 ## The command
@@ -12,7 +12,7 @@ the pinned litert-lm CLI (sections below).
 uv sync                                              # pinned toolchain into .venv (uv.lock)
 uv run python scripts/convert.py <org>/<model>       # -> out/<model>/<model>_<recipe>.litertlm + <model>.lock.json + convert_report.json
 uv run python scripts/verify_lock.py out/<model>/<model>.lock.json   # rebuild into a temp dir, compare sha256: MATCH / DIFF (per section)
-uv run python scripts/check_bundle.py out/<model>/*.litertlm           # litert-lm 0.18.0 CPU: load + one echo prompt -> PASS / FAIL
+uv run python scripts/check_bundle.py out/<model>/*.litertlm           # litert-lm 0.20.1 CPU: load + one echo prompt -> PASS / FAIL
 ```
 
 From PyPI: the package carries these scripts with this `pyproject.toml` and `uv.lock` from one commit.
@@ -49,11 +49,12 @@ provides the lock’s engine check as well.
 | `command` | the command with the resolved revision, task and recipe (`uv run python scripts/convert.py <org>/<model> --revision <sha> --task text --recipe int8\|int4`, or `hf-to-litertlm …` from the package) | `convert.py` |
 | `converter`, `built_at`, `host` | informational only — `convert.py`'s sha256 and the repo commit (`verify_lock.py` warns when it differs), date, platform; in a lock the package wrote, `repo_commit` is null and `package` = `hf-to-litertlm <version>` | `sha256`, `git` or the package version, `platform` |
 
-**Same command, same bytes.** `litert_lm_builder` writes a fresh `uuid4` and `now()` into every bundle header
-(`litertlm_builder.populate_system_metadata`, 0.18.0), so two honest runs can never be byte-identical by default.
+**Same command, same bytes.** By default, `litertlm_builder.populate_system_metadata` in 0.20.1 writes a fresh
+UUID and timestamp into each bundle header. Setting `SOURCE_DATE_EPOCH` fixes the timestamp but still leaves
+the UUID random unless the caller supplies it.
 `convert.py` replaces that function in its own process: `uuid` = `uuid5(NAMESPACE_URL, "<repo>@<revision>#<recipe.id>#<toolchain.id>")`,
 `creation_timestamp` = the source revision's commit date (UTC ISO 8601). Everything else in the pipeline (torch export on CPU,
-the converter, ai-edge-quantizer, the tokenizer conversion) is expected to be deterministic; `verify_lock.py` is the test,
+the converter, litert-quantizer, the tokenizer conversion) is expected to be deterministic; `verify_lock.py` is the test,
 and a DIFF names the section that moved.
 
 The first test moved one section. Two builds of Qwen3-1.7B with the uuid and timestamp pinned differed in LlmMetadata
@@ -121,11 +122,11 @@ bundle under `run1/curated/` has an adjacent `.lock.json`. Pass any one of them 
 output directory publish to `curated-2/`, `curated-3/`, and so on. The lock command pins the case
 key and every input revision, including the companion checkpoint for the two Qwen2.5-3B IDs. The case supplies the quantization settings.
 
-## Chat template: the form the 0.18 runtime renders
+## Chat template compatibility
 
-litert-lm 0.18.0 renders the chat template with minijinja on native values: every message `content` is a list of text
+The original checks used litert-lm 0.18.0, which renders the chat template with minijinja on native values: every message `content` is a list of text
 parts, never a string ([tools/chat_template_parts/README.md](../tools/chat_template_parts/README.md)), and a map has no
-Python methods. The stock export embeds the model's own template, written for transformers, and on the pinned runtime:
+Python methods. The stock export embeds the model's own template, written for transformers, and the checks on 0.18.0 found these problems.
 
 - Qwen3-1.7B's sets `content = ''` when the content is not a string: the runtime's own render of a user turn
   (`Conversation.render_message_to_string`) came back as `<|im_start|>user\n<|im_end|>\n<|im_start|>assistant\n`, the
@@ -188,11 +189,15 @@ bash scripts/verify_refs.sh        # the three reference models, twice each: new
 `locks/refs/CHANGELOG.md` gets one row per reference model and toolchain: same bytes / changed bytes against the previous
 toolchain, the rebuild (MATCH / DIFF), check PASS / FAIL, 17 + 25 (information), the compat shims applied, seconds and
 peak RSS of both builds. A new toolchain becomes the pinned one when all three references pass; old lock files are
-never deleted (they are the record of what a toolchain produced). One shim rides on the pinned pair: litert-torch
-0.9.4's gemma4 metadata builder sets `use_template_for_fc_format`, which litert-lm-builder 0.18.0's `Gemma4` message no
-longer has, so every gemma4 export of the pair dies at packaging (google-ai-edge/litert-torch#1329, fixed on main by
-#1241); `convert.py` skips that one assignment only when both hold, as main does, and records it in `recipe.compat`. The
-CHANGELOG's compat column shows when a raise has made it a no-op. A second shim rides on the pinned transformers: Gemma 4
+never deleted (they are the record of what a toolchain produced).
+
+The pinned pair is litert-torch 0.11.1 and litert-lm-builder 0.20.1. The Gemma 4 compatibility shim in
+`convert.py` is inactive on this pair. The 0.9.4 exporter assigned `use_template_for_fc_format` to the
+builder 0.18.0 `Gemma4` message, which lacked that field (google-ai-edge/litert-torch#1329).
+`builder_compat` skips the assignment only when it finds both conditions. The 0.11.1 exporter has
+removed the assignment (#1241), so this shim adds no entry to `recipe.compat`.
+
+The separate transformers shim still applies to some checkpoints. Gemma 4
 configs written by newer transformers (5.17.0 for rizhsh/gemma-4-E2B-patent-claim-revision) give the full-attention
 layers' head size as `text_config.per_layer_config` and name the vision tower's rotary `axial`; 5.14.1 stops on the
 first while it validates the config (`AmbiguousGlobalPerLayerAttributeError`) and has no rotary of the second name
@@ -205,3 +210,14 @@ carry only the first shim. The reference models: `Qwen/Qwen3-1.7B`
 
 A batch of models can be run the same way: `--smoke` exits non-zero with the failure line, and
 `convert_report.json["failure"]` carries stage, op, seconds and toolchain for a table.
+
+### litert-torch 0.11.1 / litert-lm-builder 0.20.1: what changed in the files
+
+- The builder writes container version 1.9.0 instead of 1.7.0 and adds a SHA-256 checksum to every section. Older readers may need an update.
+- When a repack already includes `TFLiteWeights`, builder 0.20.1 raises an unset or older `min_runtime_version` in LLM or embedding metadata to `0.19.0`. Newer versions stay unchanged. Even with `--weights-in-model-graph=true`, those external weights still need a runtime that can read them. The flag prevents moving additional weights.
+- LFM2 GPU files store convolution history as `[batch, history, channels]`. The GPU operation needs that order for direct state access. CPU files keep `[batch, channels, history]`.
+- For padded LFM2 CPU prefill, the converter selects the last valid convolution history by index. Version 0.9.4 used a one-hot matrix multiplication. A NaN in discarded history could propagate through a zero multiplier in the old graph.
+- When the stock exporter builds metadata from the source, 0.11.1 sorts stop tokens before serialization (IDs first, then strings, each in lexical order). Version 0.9.4 used Python set order. The order can affect which overlapping stop matches and whether a reply keeps its final punctuation.
+- The same source-metadata path strips `{% generation %}` and `{% endgeneration %}` markers from embedded Jinja and changes simple `.get("key")` calls to `["key"]` (also for single quotes). The template bytes can differ from the checkpoint.
+- The LFM2 GPU fallback graph multiplies and adds each filter tap separately. Its floating-point results can differ slightly.
+- The compiler can emit different operations and tensor bytes. The pinned toolchain also contributes to the bundle UUID, so expect different file hashes when comparing locks across versions.

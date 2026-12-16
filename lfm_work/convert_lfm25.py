@@ -37,6 +37,10 @@ tight chunks. Requires litert-torch >= 0.9.1 and litert-lm >= 0.14 to run.
 import os
 import sys
 from importlib.metadata import version
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from inline_weights import inline_export_flags
 
 
 def _ver(pkg):
@@ -119,5 +123,5 @@ if fp:
 
 from litert_torch.cli import main
 
-sys.argv = argv
+sys.argv = argv + inline_export_flags()
 sys.exit(main())

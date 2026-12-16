@@ -7,28 +7,11 @@ dynamic-range favors CPU/XNNPACK, not the ML Drift GPU path).
 """
 import sys, os
 import numpy as np
-from ai_edge_quantizer import quantizer, recipe_manager
-from ai_edge_quantizer.recipe import AlgorithmName, qtyping
+from quantizer_compat import fp16_recipe, quantizer
 from ai_edge_litert.interpreter import Interpreter
 
 IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
 IMAGENET_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)
-
-
-def fp16_recipe():
-    rm = recipe_manager.RecipeManager()
-    op_config = qtyping.OpQuantizationConfig(
-        weight_tensor_config=qtyping.TensorQuantizationConfig(
-            num_bits=16, dtype=qtyping.TensorDataType.FLOAT),
-        compute_precision=qtyping.ComputePrecision.FLOAT,
-    )
-    rm.add_quantization_config(
-        regex=".*",
-        operation_name=qtyping.TFLOperationName.ALL_SUPPORTED,
-        op_config=op_config,
-        algorithm_key=AlgorithmName.FLOAT_CASTING,
-    )
-    return rm.get_quantization_recipe()
 
 
 def run(tfl, norm_hwc):

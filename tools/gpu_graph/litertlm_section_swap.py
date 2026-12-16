@@ -26,15 +26,13 @@ model_type, items, begin, end, size, sha256).
 --clone (NEW on the same APFS volume as OLD, the replaced sections last in OLD): NEW starts as an APFS clone of OLD
 (`cp -c`, no data copied) and only the header and the sections from the first replaced section on are written; the
 sections before it keep OLD's blocks, so NEW takes about the new sections' bytes of extra disk instead of a whole file.
-Each kept section must land at OLD's own offset (checked while writing: the builder's layout is sequential with block
-alignment, so equal header size and equal earlier sections give equal offsets); padding the clone would otherwise
-carry over (between the header and the first section, between and after the new sections) is zeroed and the file is
-cut to its new length.
+If a new header moves any kept section, the tool falls back to copying the sections from OLD.
+Padding left by the clone is zeroed and the file is cut to its new length.
 Refusals (exit 1 with a message, NEW not written): NEW exists; a --section without a name or a file, a name given
 twice, a file that does not exist; OLD is not a .litertlm file; OLD has none of the named sections; a name that does
 not match exactly one TFLiteModel section; --clone when a kept section comes after a replaced one; an --ids-from FILE
 without both values, or one that ends before its header does.
-Needs litert-lm-builder 0.19.0: in 0.16.1, _SectionObject has no source_path and the tool stops with a TypeError.
+Needs litert-lm-builder 0.19.0 or newer: in 0.16.1, _SectionObject has no source_path and the tool stops with a TypeError.
 """
 import argparse
 import hashlib
@@ -42,6 +40,10 @@ import json
 import os
 import sys
 import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+from bundle_types import build_bundle
 
 import litert_lm_builder.litertlm_builder as lbm
 from litert_lm_builder import litertlm_core
@@ -135,11 +137,15 @@ def file_writer(path):
     return range_writer(path, 0, os.path.getsize(path))
 
 
+class CloneLayoutChanged(Exception):
+    """A kept section moved, e.g. because checksums grew the header by one block."""
+
+
 def skip_writer(begin, size):
     """--clone: the section's bytes are already in place (cloned from OLD); only check the offset and move on"""
     def w(stream):
         if stream.tell() != begin:
-            raise RuntimeError(f"clone layout mismatch: the builder put a kept section at {stream.tell()}, OLD has it at {begin}")
+            raise CloneLayoutChanged
         stream.seek(begin + size)
     return w
 
@@ -154,6 +160,40 @@ def zero_range(f, a, b):
         n = min(len(z), left)
         f.write(z[:n])
         left -= n
+
+
+def write_bundle(builder, tmp, old, kept, clone):
+    """Try to keep the cloned prefix in place. Return whether the clone was used."""
+    if clone:
+        import subprocess
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        subprocess.run(["cp", "-c", old, tmp], check=True)
+        prefix = builder._sections[:len(kept)]
+        writers = [section.data_writer for section in prefix]
+        for section, obj in zip(prefix, kept):
+            section.data_writer = skip_writer(obj.beginOffset, obj.endOffset - obj.beginOffset)
+        try:
+            with open(tmp, "r+b") as f:
+                build_bundle(builder, f)
+                f.flush()
+                sections = list(read_header(tmp).sectionMetadata.objects)
+                f.seek(litertlm_core.HEADER_END_LOCATION_BYTE_OFFSET)
+                header_end = int.from_bytes(f.read(8), "little")
+                zero_range(f, header_end, sections[0].beginOffset)
+                for x, y in zip(sections, sections[1:]):
+                    zero_range(f, x.endOffset, y.beginOffset)
+                f.truncate(sections[-1].endOffset)
+            return True
+        except CloneLayoutChanged:
+            print("Kept section moved, copying from the original bundle", flush=True)
+        finally:
+            for section, writer in zip(prefix, writers):
+                section.data_writer = writer
+    # Truncate any partial clone. Every range writer reads from the untouched OLD.
+    with open(tmp, "wb") as f:
+        build_bundle(builder, f)
+    return False
 
 
 def main():
@@ -209,9 +249,6 @@ def main():
             src = new[mt]
             writer = file_writer(src)
             plan.append((i, mt, "new", src))
-        elif a.clone:
-            writer = skip_writer(o.beginOffset, o.endOffset - o.beginOffset)
-            plan.append((i, mt, "old (clone, kept in place)", f"{o.beginOffset}-{o.endOffset}"))
         else:
             writer = range_writer(a.old, o.beginOffset, o.endOffset)
             plan.append((i, mt, "old", f"{o.beginOffset}-{o.endOffset}"))
@@ -222,29 +259,7 @@ def main():
     for p in plan:
         print("section", *p, flush=True)
     tmp = a.out + ".partial"
-    if a.clone:
-        import subprocess
-        if os.path.exists(tmp):
-            os.remove(tmp)
-        subprocess.run(["cp", "-c", a.old, tmp], check=True)  # APFS clone: no data copied
-        with open(tmp, "r+b") as f:
-            b.build(f)
-            f.flush()  # the header is read back through another handle below: push the buffered writes to the OS first
-            # zero what the clone would carry over: header tail .. first section, and the gaps among / after the new
-            # sections; then cut the file at the end of the last section
-            nm = read_header(tmp)
-            so = list(nm.sectionMetadata.objects)
-            loc = litertlm_core.HEADER_END_LOCATION_BYTE_OFFSET
-            f.seek(loc)
-            hdr_end = int.from_bytes(f.read(8), "little")
-            zero_range(f, hdr_end, so[0].beginOffset)
-            for x, y in zip(so[first_vision - 1:], so[first_vision:]):
-                zero_range(f, x.endOffset, y.beginOffset)
-            f.flush()
-            f.truncate(so[-1].endOffset)
-    else:
-        with open(tmp, "wb") as f:
-            b.build(f)
+    a.clone = write_bundle(b, tmp, a.old, objs[:first_vision], a.clone)
     os.replace(tmp, a.out)
     t_write = time.time() - t0
     print(f"WROTE {a.out} {os.path.getsize(a.out)} B in {t_write:.1f} s", flush=True)
@@ -254,7 +269,11 @@ def main():
     ok = len(old_rows) == len(out_rows)
     checks = []
     for s, o in zip(old_rows, out_rows):
-        if s["type"] != o["type"] or s["items"] != o["items"]:
+        # Builder 0.20 writes a fresh digest for every section, including replacements.
+        expected = dict(s["items"])
+        if "sha256" in o["items"]:
+            expected["sha256"] = o["sha256"]
+        if s["type"] != o["type"] or expected != o["items"]:
             ok = False
             checks.append([s["index"], "items/type differ", s["items"], o["items"]])
             continue

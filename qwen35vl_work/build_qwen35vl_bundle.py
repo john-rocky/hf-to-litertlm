@@ -101,6 +101,8 @@ def find_tflite(d, *keywords):
 
 
 def main():
+  sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+  from bundle_types import build_bundle, model_type
   import litert_lm_builder as litertlm_builder
   from litert_lm_builder.runtime.proto import llm_metadata_pb2
   from litert_lm_builder.runtime.proto import llm_model_type_pb2
@@ -184,21 +186,21 @@ def main():
   if args.locked_header:
     b.add_executor_metadata(str(executor_path))
   b.add_hf_tokenizer(hf_tok)
-  b.add_tflite_model(embedder, litertlm_builder.TfLiteModelType.EMBEDDER)
+  b.add_tflite_model(embedder, model_type("embedder"))
   # DEC_ACT: the gated-delta decoder needs fp32 activations on GPU (the 8/12
   # text GPU update shipped _int8_fp32act; fp16 paths mis-wire / overflow).
   dec_act = os.environ.get("DEC_ACT", "fp32")
-  b.add_tflite_model(prefill_decode, litertlm_builder.TfLiteModelType.PREFILL_DECODE,
+  b.add_tflite_model(prefill_decode, model_type("prefill_decode"),
                      prefer_activation_type=dec_act or None)
   # VENC_ACT: only when set is the declaration passed (the default call is unchanged).
   venc_act = os.environ.get("VENC_ACT", "")
   venc_kw = {"prefer_activation_type": venc_act} if venc_act else {}
-  b.add_tflite_model(vision_encoder, litertlm_builder.TfLiteModelType.VISION_ENCODER, **venc_kw)
-  b.add_tflite_model(vision_adapter, litertlm_builder.TfLiteModelType.VISION_ADAPTER)
+  b.add_tflite_model(vision_encoder, model_type("vision_encoder"), **venc_kw)
+  b.add_tflite_model(vision_adapter, model_type("vision_adapter"))
 
   out_path = os.path.join(OUT, os.environ.get("OUT_NAME", "Qwen3.5-2B-VL.litertlm"))
   with open(out_path, "wb") as f:
-    b.build(f)
+    build_bundle(b, f)
   print("BUNDLE_DONE", out_path, round(os.path.getsize(out_path) / 1e6, 1), "MB")
   print(json.dumps({"stop": [eot_id, imend_id], "dec_act": dec_act}))
 

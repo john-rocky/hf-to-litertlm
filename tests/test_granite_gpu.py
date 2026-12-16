@@ -159,9 +159,9 @@ class GraniteGPU(unittest.TestCase):
             native = Interpreter(model_path=str(src), num_threads=1).get_signature_runner("decode")(x=rows.numpy())
             with granite_gpu_export(**options):
                 builder = lb.LitertLmFileBuilder()
-                builder.add_tflite_model(str(src), lb.TfLiteModelType.PREFILL_DECODE)
+                builder.add_tflite_model(str(src), "prefill_decode")
                 with dst.open("wb") as output:
-                    builder.build(output)
+                    builder.build(output, weights_in_model_graph=True)
             data = dst.read_bytes()
             section, = (s for _, s, _ in model_sections(data) if is_decoder_section(s))
             model = fb.Model.GetRootAsModel(data, section.BeginOffset())

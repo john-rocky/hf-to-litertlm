@@ -131,7 +131,7 @@ def main():
 
     smoke("fp32", P("embedder_fp32.tflite"), P("encoder_fp32.tflite"))
 
-    from ai_edge_quantizer import qtyping
+    from quantizer_compat import qtyping
     G, OP = qtyping.QuantGranularity, qtyping.TFLOperationName
     print("quantizing wi8fc ...")
     quantize(P("encoder_fp32.tflite"), P("encoder_wi8fc.tflite"),

@@ -46,6 +46,9 @@ from litert_lm_builder import litertlm_core, litertlm_peek
 from litert_lm_builder import litertlm_header_schema_py_generated as schema
 from litert_lm_builder.runtime.proto import executor_metadata_pb2, llm_metadata_pb2
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from inline_weights import inline_flags
+
 COMMIT = "86a7e6d098c3a6578208fc8538228fa704ca2e8b"
 RAW = f"https://raw.githubusercontent.com/google-ai-edge/LiteRT-LM/{COMMIT}/models/lfm2/"
 PBTEXT_SHA256 = "6640540f0ceb7b8bc6ebdde798834fc1f79f359de669ddfc482bc6b019176b91"
@@ -139,7 +142,7 @@ def main():
         for name, argv in (("unpack", ["unpack", str(src), "--output-dir", str(unpacked)]), ("pack", None)):
             if name == "pack":
                 (unpacked / "LlmMetadataProto.pbtext").write_text(edited)
-                argv = ["pack", str(unpacked), "--output", str(dst)]
+                argv = ["pack", str(unpacked), "--output", str(dst), *inline_flags(cli)]
             p = subprocess.run([*cli, *argv], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=1800)
             text = p.stdout + p.stderr
             # the 0.18.0 CLI can print an error and still exit 0: require its success line

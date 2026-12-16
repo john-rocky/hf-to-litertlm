@@ -40,8 +40,11 @@ Layers (modeling_klm.py names):
 """
 import math
 import os
+import sys
+from pathlib import Path
 
-from litert_torch.backend.experimental.torch_tfl._ops import tfl_gather
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from tfl_ops import tfl_gather
 from litert_torch.generative.custom_ops import dynamic_update_slice as tfl_dus
 import torch
 from torch import nn

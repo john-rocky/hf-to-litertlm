@@ -11,9 +11,13 @@ import hashlib
 import json
 import mmap
 import os
+import sys
 import time
+from pathlib import Path
 
 import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
 
 def main():
@@ -25,8 +29,8 @@ def main():
     a = ap.parse_args()
     if os.path.exists(a.out):
         raise SystemExit(f"refusing to overwrite {a.out}")
-    from litert_quantizer import quantizer as quantizer_lib
-    from litert_quantizer.algorithms.uniform_quantize import uniform_quantize_tensor as u
+    from quantizer_compat import quantizer as quantizer_lib
+    from quantizer_compat import uniform_quantize_tensor as u
     recipe_bytes = open(a.recipe, "rb").read()
     recipe = json.loads(recipe_bytes)
     orig = u.tensor_zp_scale_from_min_max

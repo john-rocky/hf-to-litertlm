@@ -25,6 +25,10 @@ import subprocess
 import sys
 import tempfile
 import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from bundle_types import inline_pack_flags
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 Q = os.path.join(ROOT, "qwen35_work")
@@ -96,7 +100,7 @@ def main():
     rec["stops_from_export"], rec["stops_added"] = had, added
     print("stops from the export:", had, "added:", added, flush=True)
     open(pp, "w").write(new)
-    sh(["litert-lm", "pack", unpack, "--output", tmpl, "--allow-overwrite"], rec, "pack")
+    sh(["litert-lm", "pack", unpack, "--output", tmpl, "--allow-overwrite", *inline_pack_flags('litert-lm')], rec, "pack")
     drop(q, unpack)
     exec_meta = [sys.executable, os.path.join(ROOT, "scripts", "add_executor_metadata.py"), tmpl, meta]
     if os.environ.get("EXEC_META_LITERT_LM"):

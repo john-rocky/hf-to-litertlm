@@ -54,8 +54,8 @@ def rl_value_gate_scopes(graph):
 
 
 def quantize(graph, output, recipe):
-    from ai_edge_quantizer import quantizer, recipe_manager
-    from ai_edge_quantizer.qtyping import TFLOperationName
+    from litert_quantizer import quantizer, recipe_manager
+    from litert_quantizer.qtyping import TFLOperationName
 
     # Exclude the output head: it shares the token lookup's float32 table.
     recipes = recipe_manager.RecipeManager()
@@ -74,6 +74,7 @@ def quantize(graph, output, recipe):
 
 
 def pack(snapshot, graph, shapes, cache, template, tmp, bundle):
+    from bundle_types import build_bundle, model_type
     import litert_lm_builder as lb
     from litert_lm_builder.runtime.proto import executor_metadata_pb2 as em, llm_metadata_pb2
 
@@ -105,9 +106,9 @@ def pack(snapshot, graph, shapes, cache, template, tmp, bundle):
     builder.add_llm_metadata(str(tmp / "llm.pb"))
     builder.add_executor_metadata(str(tmp / "executor.pb"))
     builder.add_hf_tokenizer(str(snapshot / "tokenizer.json"))
-    builder.add_tflite_model(str(graph), lb.TfLiteModelType.PREFILL_DECODE, prefer_activation_type="fp32")
+    builder.add_tflite_model(str(graph), model_type("prefill_decode"), prefer_activation_type="fp32")
     with bundle.open("wb") as f:
-        builder.build(f)
+        build_bundle(builder, f)
 
 
 def main():

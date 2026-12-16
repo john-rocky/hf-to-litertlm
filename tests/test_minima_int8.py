@@ -73,11 +73,11 @@ class MinimaInt8(unittest.TestCase):
 
             def pack(snapshot, cfg, model, graph, cache, template, output, **kwargs):
                 shutil.copyfile(graph, spark)
-                from litert_lm_builder import LitertLmFileBuilder, TfLiteModelType
+                from litert_lm_builder import LitertLmFileBuilder
                 builder = LitertLmFileBuilder()
-                builder.add_tflite_model(graph, TfLiteModelType.PREFILL_DECODE)
+                builder.add_tflite_model(graph, "prefill_decode")
                 with open(output, "wb") as f:
-                    builder.build(f)
+                    builder.build(f, weights_in_model_graph=True)
                 return {"tflite": str(graph)}
 
             with patch.object(sys, "argv", args), \

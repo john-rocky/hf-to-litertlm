@@ -12,14 +12,17 @@ import mmap
 import os
 import sys
 import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
 import numpy as np
 
 
 def main():
   src, out, rp = sys.argv[1], sys.argv[2], sys.argv[3]
-  from litert_quantizer import quantizer as quantizer_lib
-  from litert_quantizer.algorithms.uniform_quantize import uniform_quantize_tensor as u
+  from quantizer_compat import quantizer as quantizer_lib
+  from quantizer_compat import uniform_quantize_tensor as u
   recipe = json.load(open(rp))
   orig = u.tensor_zp_scale_from_min_max
   floor = np.float32(2.0 ** -14)

@@ -26,6 +26,11 @@ import dataclasses
 import json
 import os
 import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from inline_weights import inline_export_flags
+from bundle_types import build_bundle
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 model_dir, outdir = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
@@ -58,7 +63,7 @@ _orig_package = _llb.package_model
 _REC = {}
 
 
-def _record_build(self, stream):
+def _record_build(self, stream, **kwargs):
     _REC["sections"] = [{"data_type": str(getattr(x, "data_type", None)),
                          "metadata": [[str(m.key), str(m.value)] for m in getattr(x, "metadata", [])]}
                         for x in self._sections]
@@ -69,11 +74,12 @@ def _package(source_model_artifacts, export_config, exported_model_artifacts):
     keep = os.environ.get("Q32_PACKAGE_BYTES") == "1"
     orig_build = _lb.LitertLmFileBuilder.build
 
-    def _build_and_record(self, stream):
+    def _build_and_record(self, stream, **kwargs):
         _REC["sections"] = [{"data_type": str(getattr(x, "data_type", None)),
                              "metadata": [[str(m.key), str(m.value)] for m in getattr(x, "metadata", [])]}
                             for x in self._sections]
-        return orig_build(self, stream)
+        # Call the original bound method, bypassing the recording wrapper.
+        return build_bundle(types.SimpleNamespace(build=orig_build.__get__(self)), stream)
 
     _lb.LitertLmFileBuilder.build = _build_and_record if keep else _record_build
     try:
@@ -268,6 +274,7 @@ from litert_torch.cli import main  # noqa: E402
 import importlib.metadata as _md  # noqa: E402
 
 os.makedirs(outdir, exist_ok=True)
+argv.extend(inline_export_flags())
 json.dump({"argv": argv, "plain": PLAIN, "env": {k: os.environ.get(k) for k in (
     "RESOURCE_CONSTANT_NUMEL_THRESHOLD", "Q32_CACHE", "Q32_PACKAGE_BYTES", "Q32_PLAIN", "Q32_CATVIEW", "Q32_PREFUSED",
     "Q32_PREFUSED_FIRST", "HF_HUB_OFFLINE", "TMPDIR")},

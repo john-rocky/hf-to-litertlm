@@ -37,6 +37,10 @@ import os
 import re
 import subprocess
 import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from bundle_types import inline_pack_flags
 
 fp = os.path.abspath(sys.argv[1])
 outdir = os.path.abspath(sys.argv[2])
@@ -114,7 +118,7 @@ if "ids: 248046" not in pbtext_new:
         1)
 open(pbtext_path, "w").write(pbtext_new)
 subprocess.run(["litert-lm", "pack", unpack_dir,
-                "--output", tmpl, "--allow-overwrite"], check=True)
+                "--output", tmpl, "--allow-overwrite", *inline_pack_flags('litert-lm')], check=True)
 _drop(wi4, unpack_dir)  # disk: make_int4_4b.py removes wi4 at the end and keeps unpack_dir
 
 # 3. ExecutorMetadata section (litert-lm >= 0.15 binds the 48 state buffers).

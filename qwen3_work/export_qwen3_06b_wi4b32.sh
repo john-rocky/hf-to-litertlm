@@ -52,7 +52,7 @@ set -x
   --quantization_recipe=dynamic_wi4b32_afp32 --prefill_lengths=128,1024 --cache_length=32768 \
   --enable_gpu_dynamic_cache=True --apply_gpu_composites=True --use_bool_mask=True \
   --fuse_qkv=True --fuse_gate_up=True --use_swiglu_composite=True --use_rope_composite=True \
-  --bundle_litert_lm=True --litert_lm_llm_metadata_override="$META"
+  --externalize_weights=False --prefill_logits=True --bundle_litert_lm=True --litert_lm_llm_metadata_override="$META"
 set +x
 ls -la "$OUT"/model.litertlm
 shasum -a 256 "$OUT"/model.litertlm

@@ -62,7 +62,7 @@ def gpu_layer_norm_weights(config):
 def ernie_gpu_row_scales():
     from unittest.mock import patch
     import numpy as np
-    from ai_edge_quantizer.algorithms.uniform_quantize import octav
+    from litert_quantizer.algorithms.uniform_quantize import octav
 
     guess = octav._guess_clipping_with_octav
 
@@ -593,7 +593,8 @@ def export_checked(export, source, out_dir, kwargs, report, refuse, *, config, g
               gpu_rotary_embedding(config), gpu_layer_norm_weights(config),
               gpu_llm_metadata(prepare_graph=prepare_graph, source_vocab_size=vocab_size,
                                tokenizer_head_size=vocab_size if granite or direct_int8 else None)):
-            export(model=str(source), output_dir=tmp, **kwargs)
+            from bundle_types import export_bundle
+            export_bundle(exporter=export, model=str(source), output_dir=tmp, **kwargs)
         bundle = Path(tmp) / "model.litertlm"
         try:
             check_graph_limits(bundle, model_type=model_type)

@@ -35,6 +35,10 @@ import os
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from bundle_types import inline_pack_flags
 
 
 def read_state_buffers(py, tflite_path):
@@ -137,7 +141,7 @@ def main():
         # the fresh repair.
         if os.path.exists(args.dst):
             os.remove(args.dst)
-        subprocess.run([args.litert_lm, "pack", toml_path, "--output", args.dst],
+        subprocess.run([args.litert_lm, "pack", toml_path, "--output", args.dst, *inline_pack_flags(args.litert_lm)],
                        check=True)
     n = len(buffers)
     print(f"OK: {args.dst} ({n} state buffers: "

@@ -31,6 +31,10 @@ fp32 activations afterwards: ../scripts/set_activation_type.py.
 import os
 import subprocess
 import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from checkout_export import run_cli
 
 model = sys.argv[1] if len(sys.argv) > 1 else "nvidia/Nemotron-H-4B-Instruct-128K"
 outdir = sys.argv[2] if len(sys.argv) > 2 else "out_nemotron_4b"
@@ -52,10 +56,7 @@ argv = [
     "--use_jinja_template", "True",
     "--quantization_recipe", "",
 ]
-from litert_torch.cli import main  # noqa: E402  (after PYTHONPATH is set by caller)
-
-sys.argv = argv
-rc = main()
+rc = run_cli(argv)
 if rc:
     sys.exit(rc)
 

@@ -31,6 +31,10 @@ family (8-question gate 5/8 vs 6/8 on the 350m), the same rule as the LFM2.5 con
 import os
 import subprocess
 import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from checkout_export import run_cli
 
 model = sys.argv[1] if len(sys.argv) > 1 else "ibm-granite/granite-4.0-h-1b"
 outdir = sys.argv[2] if len(sys.argv) > 2 else "out_granite4h"
@@ -53,10 +57,7 @@ argv = [
     "--use_jinja_template", "True",
     "--quantization_recipe", "",
 ]
-from litert_torch.cli import main  # noqa: E402  (after PYTHONPATH is set by caller)
-
-sys.argv = argv
-rc = main()
+rc = run_cli(argv)
 if rc:
     sys.exit(rc)
 

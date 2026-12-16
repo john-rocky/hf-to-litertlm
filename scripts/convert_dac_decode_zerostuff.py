@@ -19,6 +19,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 import litert_torch
 from ai_edge_litert.interpreter import Interpreter
+from quantizer_compat import fp16_recipe
 from transformers.models.dac.modeling_dac import DacModel
 
 BANNED = {"GATHER", "GATHER_ND", "TOPK_V2", "GELU", "ERF", "WHERE", "SELECT", "SELECT_V2",
@@ -56,19 +57,6 @@ def swap_convtranspose(decoder, lengths):
             for q in path:
                 parent = getattr(parent, q)
             setattr(parent, last, ZeroStuffConvT1d(mod, lengths[name]))
-
-
-def fp16_recipe():
-    from ai_edge_quantizer import recipe_manager
-    from ai_edge_quantizer.recipe import AlgorithmName, qtyping
-    rm = recipe_manager.RecipeManager()
-    oc = qtyping.OpQuantizationConfig(
-        weight_tensor_config=qtyping.TensorQuantizationConfig(
-            num_bits=16, dtype=qtyping.TensorDataType.FLOAT),
-        compute_precision=qtyping.ComputePrecision.FLOAT)
-    rm.add_quantization_config(regex=".*", operation_name=qtyping.TFLOperationName.ALL_SUPPORTED,
-                               op_config=oc, algorithm_key=AlgorithmName.FLOAT_CASTING)
-    return rm.get_quantization_recipe()
 
 
 def op_report(path):
@@ -135,7 +123,7 @@ def main():
     got = itp.get_tensor(outs[0]["index"])
     print(f"  >>> parity tflite vs eager: corr={float(np.corrcoef(ref2.flatten(), got.flatten())[0,1]):.6f}")
 
-    from ai_edge_quantizer import quantizer
+    from quantizer_compat import quantizer
     fp16 = f"{out_dir}/dac_16khz_decode_zs_fp16.tflite"
     if os.path.exists(fp16):
         os.remove(fp16)

@@ -23,6 +23,7 @@ TEMPLATE = (
 
 
 def pack(graph, tokenizer, bundle, cache):
+    from bundle_types import build_bundle, model_type
     import litert_lm_builder as lb
     from litert_lm_builder.runtime.proto.llm_metadata_pb2 import LlmMetadata
 
@@ -37,9 +38,9 @@ def pack(graph, tokenizer, bundle, cache):
     builder = lb.LitertLmFileBuilder()
     builder.add_llm_metadata(str(metadata))
     builder.add_sentencepiece_tokenizer(str(tokenizer))
-    builder.add_tflite_model(str(graph), lb.TfLiteModelType.PREFILL_DECODE, prefer_activation_type="fp32")
+    builder.add_tflite_model(str(graph), model_type("prefill_decode"), prefer_activation_type="fp32")
     with bundle.open("wb") as stream:
-        builder.build(stream)
+        build_bundle(builder, stream)
 
 
 def calls(text):

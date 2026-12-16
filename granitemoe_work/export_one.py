@@ -27,6 +27,10 @@ import os
 import sys
 import time
 import traceback
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from inline_weights import inline_export_options
 
 STACK = ["setup"]
 
@@ -133,7 +137,7 @@ def main():
       kw["jinja_chat_template_override"] = os.path.abspath(a.jinja_override)
       res["jinja_override"] = kw["jinja_chat_template_override"]
     STACK[:] = ["export"]
-    export_mod.export(**kw)
+    export_mod.export(**inline_export_options(), **kw)
     res["ok"] = True
     res["stage"] = "done"
   except BaseException as e:  # noqa: BLE001

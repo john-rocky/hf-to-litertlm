@@ -25,6 +25,7 @@ import shutil
 import shlex
 import struct
 import subprocess
+import sys
 import tempfile
 import time
 import traceback
@@ -37,6 +38,10 @@ from litert_lm_builder import litertlm_core
 from litert_lm_builder import litertlm_header_schema_py_generated as schema
 from litert_lm_builder import litertlm_peek
 from litert_lm_builder.runtime.proto import llm_metadata_pb2, executor_metadata_pb2, embedding_metadata_pb2
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+from bundle_types import inline_pack_flags
+from section_checks import same_section_items
 
 ROOT = Path.cwd()
 CHUNK = 4 << 20
@@ -158,7 +163,7 @@ def verify_sections(src, dst, template, artifacts):
         kind = sa['type']
         row = {'index':sa['index'], 'type':kind, 'original_bytes':sa['bytes'], 'new_bytes':sb['bytes'],
                'original_sha256':ha, 'new_sha256':hb, 'raw_bytes_identical':same,
-               'section_metadata_unchanged':sa['metadata'] == sb['metadata']}
+               'section_metadata_unchanged':same_section_items(sa['metadata'], sb['metadata'], ha, hb)}
         if kind in PROTO_CLASSES:
             old = PROTO_CLASSES[kind](); new = PROTO_CLASSES[kind]()
             old.ParseFromString(read_section(src,sa)); new.ParseFromString(read_section(dst,sb))
@@ -300,7 +305,7 @@ def main():
         record['pbtext_edit'] = edit_pbtext(pbtext,template,artifacts)
         (artifacts/'model.toml').write_bytes((unpack/'model.toml').read_bytes())
         record['timings_seconds']['edit_and_parse_back'] = time.monotonic()-begin
-        run('pack',['pack',str(unpack),'--output',str(dst)])
+        run('pack',['pack',str(unpack),'--output',str(dst),*inline_pack_flags(cli)])
         if not dst.is_file():
             raise RuntimeError('Pack produced no output bundle')
         begin = time.monotonic()

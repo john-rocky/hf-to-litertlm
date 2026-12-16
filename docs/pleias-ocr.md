@@ -29,7 +29,7 @@ configuration tables, the layout embedding table, the host package and the model
 card. Keep them together. This command uses an isolated runtime without PyTorch.
 
 ```sh
-uv run --no-project --python 3.12 --with ai-edge-litert==2.2.0 --with numpy==2.5.4 --with pillow==13.0.0 --with opencv-python-headless==5.1.0.95 --with onnxruntime==1.24.4 python out/pleias/engine.py page.jpg
+uv run --no-project --python 3.12 --with ai-edge-litert==2.4.1 --with numpy==2.5.4 --with pillow==13.0.0 --with opencv-python-headless==5.1.0.95 --with onnxruntime==1.24.4 python out/pleias/engine.py page.jpg
 ```
 
 The runner prints Markdown. For structured results, import `engine` from the

@@ -16,24 +16,11 @@ import numpy as np
 import torch
 import litert_torch
 from ai_edge_litert.interpreter import Interpreter
+from quantizer_compat import fp16_recipe
 from transformers.models.dac.modeling_dac import DacModel
 
 BANNED = {"GATHER", "GATHER_ND", "TOPK_V2", "GELU", "ERF", "WHERE",
           "SELECT", "SELECT_V2", "BROADCAST_TO", "POW", "NON_MAX_SUPPRESSION_V5"}
-
-
-def fp16_recipe():
-    from ai_edge_quantizer import recipe_manager
-    from ai_edge_quantizer.recipe import AlgorithmName, qtyping
-    rm = recipe_manager.RecipeManager()
-    op_config = qtyping.OpQuantizationConfig(
-        weight_tensor_config=qtyping.TensorQuantizationConfig(
-            num_bits=16, dtype=qtyping.TensorDataType.FLOAT),
-        compute_precision=qtyping.ComputePrecision.FLOAT,
-    )
-    rm.add_quantization_config(regex=".*", operation_name=qtyping.TFLOperationName.ALL_SUPPORTED,
-                               op_config=op_config, algorithm_key=AlgorithmName.FLOAT_CASTING)
-    return rm.get_quantization_recipe()
 
 
 def op_report(path):
@@ -85,7 +72,7 @@ def main():
     print(f"  >>> parity FP32 vs eager: corr={corr:.6f} max|diff|={np.abs(ref-got).max():.2e}")
 
     # FP16
-    from ai_edge_quantizer import quantizer
+    from quantizer_compat import quantizer
     fp16 = f"{out_dir}/dac_16khz_decode_fp16.tflite"
     if os.path.exists(fp16):
         os.remove(fp16)

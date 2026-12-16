@@ -54,7 +54,8 @@ open(sys.argv[2], "w").write(pb)
 print("wrote", sys.argv[2], "(minijinja-safe)")
 PYEOF
 
-litert-torch export_hf "$SNAP" "$WORK/out_fp" \
+inline=$(python "$WORK/../scripts/inline_weights.py" export_hf)
+litert-torch export_hf ${inline:+"$inline"} "$SNAP" "$WORK/out_fp" \
   --experimental_lightweight_conversion \
   --litert_lm_llm_metadata_override="$WORK/bonsai17_LlmMetaProto.pbtext" \
   --cache_length=$CACHE_LEN \

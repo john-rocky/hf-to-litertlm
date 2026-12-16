@@ -33,7 +33,7 @@ except Exception as e:  # noqa: BLE001
 res = {"name": "tiny-olmoe", "ok": False, "stage": None, "error_type": None,
        "error_head": None, "failing_op": None}
 try:
-    from litert_torch.generative.export_hf.export import export
+    from bundle_types import export_bundle as export
     res["stage"] = "export-call"
     export(model=src_dir, output_dir=out_dir,
            prefill_lengths=[128], cache_length=1024,

@@ -33,6 +33,9 @@ import json
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+from bundle_types import build_bundle, model_type
+
 K = Path(__file__).resolve().parents[1]
 _spec = importlib.util.spec_from_file_location("wv_dims", Path(__file__).resolve().parent / "wv_dims.py")
 DIMS = importlib.util.module_from_spec(_spec)
@@ -144,9 +147,9 @@ def build(a):
     for kind, rel, act in sections:
         p = K / rel
         inputs[kind] = {"path": rel, "bytes": p.stat().st_size, "sha256": sha256_file(p), "prefer_activation_type": act}
-        b.add_tflite_model(str(p), getattr(lb.TfLiteModelType, kind), prefer_activation_type=act)
+        b.add_tflite_model(str(p), model_type(kind), prefer_activation_type=act)
     with open(out_path, "wb") as f:
-        b.build(f)
+        build_bundle(b, f)
     rec = {"status": "DONE", "output": str(out_path.relative_to(K)), "bytes": out_path.stat().st_size,
            "sha256": sha256_file(out_path), "builder": imd.version("litert-lm-builder"), "inputs": inputs,
            "tokenizer": {"path": str(TOKENIZER), "sha256": TOKENIZER_SHA256},

@@ -1,6 +1,6 @@
 """Per-layer int4 sensitivity scan (lever #2) — data-free rescue targeting.
 
-Fake-quantizes weights with the exact ai_edge_quantizer BMIX4 form (blockwise-32,
+Fake-quantizes weights with the exact litert_quantizer BMIX4 form (blockwise-32,
 symmetric, NARROW range [-7,7], min-max scale = absmax/7 per block along the
 contracting dim) and measures logit KL vs the fp reference on a small prompt set.
 

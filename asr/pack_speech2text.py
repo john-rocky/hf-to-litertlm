@@ -22,6 +22,10 @@ import sys
 from google.protobuf import json_format
 from litert_lm_builder import litertlm_builder as lb
 from litert_lm_builder.runtime.proto import speech2text_metadata_pb2 as s2t
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from bundle_types import build_bundle
 
 MODEL_TYPES = {"encoder_decoder": s2t.Speech2TextMetadata.TF_LITE_ENCODER_DECODER,
                "audio_encoder": s2t.Speech2TextMetadata.TF_LITE_AUDIO_ENCODER}
@@ -65,7 +69,7 @@ def main():
         b.add_sentencepiece_tokenizer(a.tokenizer)
     b.add_tflite_model(a.tflite, MODEL_TYPES[a.model_type])
     with open(a.out, "wb") as f:
-        b.build(f)
+        build_bundle(b, f)
 
     h = hashlib.sha256()
     with open(a.out, "rb") as f:

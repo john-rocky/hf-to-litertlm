@@ -77,7 +77,9 @@ PY
   # every signature's cache length rewritten (shapes and the constants that carry it); weight buffers checked byte for byte
   $PYT -B tools/gpu_graph/cache_variant.py "$t" "$w/c2048.tflite" --cache 2048 --report "${out%.litertlm}.variant.json"
   mv "$w/c2048.tflite" "$t"
-  "$CLI" pack "$w/unpack" --output "$out" --allow-overwrite < /dev/null > /dev/null
+  local inline
+  inline=$("$PYT" scripts/inline_weights.py pack "$CLI")
+  "$CLI" pack "$w/unpack" --output "$out" --allow-overwrite ${inline:+"$inline"} < /dev/null > /dev/null
   [ -s "$out" ] || { echo "pack wrote no $out" >&2; exit 2; }
   rm -rf "$w"
 }

@@ -10,6 +10,10 @@ import hashlib
 import os
 import sys
 import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from bundle_types import build_bundle, model_type
 
 
 def sha(path):
@@ -33,11 +37,11 @@ def main(d, tokenizer, path):
   b.add_llm_metadata(meta_t)
   b.add_executor_metadata(executor)
   b.add_hf_tokenizer(tokenizer)
-  b.add_tflite_model(model, lb.TfLiteModelType.PREFILL_DECODE, prefer_activation_type=None)
-  b.add_tflite_model(emb, lb.TfLiteModelType.EMBEDDER)
+  b.add_tflite_model(model, model_type("prefill_decode"), prefer_activation_type=None)
+  b.add_tflite_model(emb, model_type("embedder"))
   t0 = time.time()
   with open(path + ".part", "wb") as fh:
-    b.build(fh)
+    build_bundle(b, fh)
   os.rename(path + ".part", path)
   print(f"PACKED {path} {os.path.getsize(path)} B sha256 {sha(path)} ({time.time() - t0:.1f} s)", flush=True)
   return 0

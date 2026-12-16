@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import call, patch
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import convert
@@ -80,7 +80,7 @@ class PinnedWeightDispatch(unittest.TestCase):
             self.assertEqual(image_run.called, image)
             self.assertEqual([c.args[1] for c in read_file.call_args_list], list(documents))
             self.assertCountEqual(read_header.call_args_list,
-                                  [call("test/qwen", f, revision=self.revision) for f in headers or {}])
+                                  [unittest.mock.call("test/qwen", f, revision=self.revision) for f in headers or {}])
             download.assert_not_called()
             return json.loads((Path(out) / "convert_report.json").read_text())
 

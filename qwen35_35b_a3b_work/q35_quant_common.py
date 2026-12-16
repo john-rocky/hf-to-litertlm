@@ -12,15 +12,19 @@ expert_quant_params(w, bits, block): the quantizer's own parameters for one MoE 
 inputs, the min-max scale, uniform_quantize). Returns UniformQuantParams with quantized_data.
 """
 import contextlib
+from pathlib import Path
+import sys
 
 import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
 FLOOR = np.float32(2.0 ** -14)
 
 
 @contextlib.contextmanager
 def floored_blockwise_scales(stats):
-  from litert_quantizer.algorithms.uniform_quantize import uniform_quantize_tensor as u
+  from quantizer_compat import uniform_quantize_tensor as u
   orig = u.tensor_zp_scale_from_min_max
 
   def floored(min_value, max_value, num_bits, symmetric, granularity, *a, **k):
@@ -45,15 +49,16 @@ def floored_blockwise_scales(stats):
 
 
 def expert_weight_config(bits, block):
-  from litert_quantizer import qtyping
+  from quantizer_compat import qtyping
   return qtyping.TensorQuantizationConfig(
       num_bits=bits, symmetric=True, granularity=qtyping.QuantGranularity(f"BLOCKWISE_{block}"),
       dtype=qtyping.TensorDataType.INT, quantized_dimensions=(0, 1))
 
 
 def expert_quant_params(w, bits, block):
-  from litert_quantizer import qtyping
-  from litert_quantizer.algorithms.uniform_quantize import naive_min_max_quantize as nmm
+  from quantizer_compat import qtyping, quantizer_module
+
+  nmm = quantizer_module("algorithms.uniform_quantize.naive_min_max_quantize")
   cfg = expert_weight_config(bits, block)
   op_info = qtyping.OpInfo(
       op=None, op_name=qtyping.TFLOperationName.CUSTOM_OP, subgraph_op_index=0,

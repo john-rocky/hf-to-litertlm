@@ -47,6 +47,7 @@ def granite_gpu_export(exact_topk=None):
     """
     if exact_topk is None:
         exact_topk = os.environ.get(EXACT_TOPK_ENV) == "1"
+    from bundle_types import is_llm_decoder
     from litert_lm_builder import litertlm_builder as lm
     from litert_torch.generative.export_hf.core import export_lib
     from transformers.models.granitemoe.modeling_granitemoe import GraniteMoeMoE
@@ -64,7 +65,7 @@ def granite_gpu_export(exact_topk=None):
     add_model = lm.LitertLmFileBuilder.add_tflite_model
 
     def add_granite_model(builder, tflite_model_path, model_type, **kwargs):
-        if model_type == lm.TfLiteModelType.PREFILL_DECODE:
+        if is_llm_decoder(model_type):
             if exact_topk:
                 from pathlib import Path
                 from granite_topk import rewrite_router_indices

@@ -27,13 +27,12 @@ except Exception as e: print("SP FAILED (will use HF):", type(e).__name__, str(e
 PYEOF
 echo "### 5. quantize vision int8"
 $PY - <<PYEOF 2>&1 | tail -3
-from ai_edge_quantizer import quantizer
-import ai_edge_quantizer.recipe as r
+from scripts.quantizer_compat import quantize_dynamic_int8
 import os
 for name in ["vision_encoder","vision_adapter"]:
     o=f"$VISO/{name}_int8.tflite"
     if os.path.exists(o): os.remove(o)
-    quantizer.Quantizer(f"$VISO/{name}.tflite", r.dynamic_wi8_afp32()).quantize().export_model(o)
+    quantize_dynamic_int8(f"$VISO/{name}.tflite", o)
     print(name,"int8",round(os.path.getsize(o)/1e6,1),"MB")
 PYEOF
 echo "### 6. build fast_vlm bundle (image 384)"

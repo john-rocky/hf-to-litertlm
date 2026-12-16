@@ -1,10 +1,15 @@
 """Export the predictor's vocabulary argmax directly as a LiteRT INT32 index."""
 
+import sys
+from pathlib import Path
+
 import jax
 import jax.numpy as jnp
 import torch
 from litert_torch.backend import jax_bridge, lowerings
-from litert_torch.backend.experimental import torch_tfl  # noqa: F401 (register tfl.gather)
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from tfl_ops import torch_tfl  # noqa: F401 (register tfl.gather)
 
 
 @torch.library.custom_op("qwen3_tts::book_argmax", mutates_args=())

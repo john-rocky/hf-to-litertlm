@@ -48,6 +48,10 @@ import time
 import numpy as np
 import torch
 from torch.nn import functional as F
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from bundle_types import inline_pack_flags
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 OUT = os.path.join(HERE, "out")
@@ -346,7 +350,7 @@ def pack(src, enc_fp16, name, kv, prompt):
     out = os.path.join(OUT, "export", name, "model.litertlm")
     os.makedirs(os.path.dirname(out), exist_ok=True)
     t0 = time.time()
-    subprocess.run([LITERT_LM, "pack", dst, "--output", out, "--allow-overwrite"], check=True)
+    subprocess.run([LITERT_LM, "pack", dst, "--output", out, "--allow-overwrite", *inline_pack_flags(LITERT_LM)], check=True)
     pack_s = time.time() - t0
     chk = os.path.join(OUT, "unpack", name + "_check")
     if os.path.exists(chk):

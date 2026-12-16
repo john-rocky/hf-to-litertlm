@@ -25,6 +25,10 @@ MTP_BUNDLE=1 to also build model.litertlm in the output dir.
 """
 import os
 import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from inline_weights import inline_export_options
 
 model = sys.argv[1] if len(sys.argv) > 1 else "Qwen/Qwen3.5-0.8B"
 outdir = sys.argv[2] if len(sys.argv) > 2 else "mtp_work/out_qwen35_mtp"
@@ -37,6 +41,7 @@ bundle = os.environ.get("MTP_BUNDLE", "0") == "1"
 from litert_torch.generative.export_hf import export as export_mod  # noqa: E402
 
 export_mod.export(
+    **inline_export_options(),
     model=model,
     output_dir=outdir,
     prefill_lengths=ladder,

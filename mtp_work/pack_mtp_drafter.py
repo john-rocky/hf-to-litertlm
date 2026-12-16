@@ -20,6 +20,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from bundle_types import inline_pack_flags
 
 CLI = os.path.expanduser("~/venvs/lt0160run/bin/litert-lm")
 
@@ -61,7 +65,7 @@ def main():
         if os.path.exists(dst):
             os.remove(dst)
         subprocess.run([CLI, "pack", os.path.join(unpack, "model.toml"),
-                        "--output", dst], check=True)
+                        "--output", dst, *inline_pack_flags(CLI)], check=True)
 
     with tempfile.TemporaryDirectory(prefix="mtpv_") as td:
         u = os.path.join(td, "u")

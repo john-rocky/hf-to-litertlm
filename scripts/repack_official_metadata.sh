@@ -12,7 +12,8 @@ set -euo pipefail
 REPO=${1:?hf repo, e.g. litert-community/Qwen3-4B}; FILE=${2:?file name}; FAMILY=${3:?minicpm5 | qwen3 | qwen2_5}; HUB=${4:?hub commit of the original}
 MAXTOK=${5:-}; LM=${6:-4a363c0728d4461eaf05c4d87250ef3e90deb035}
 ROOT=$(cd "$(dirname "$0")/.." && pwd); WORK=$ROOT/out/repack/work_${FILE%.litertlm}; OFF=$ROOT/out/repack/official_$LM; OUT=$ROOT/out/repack
-litert-lm() { uvx --from litert-lm==0.18.0 litert-lm "$@"; }
+CLI=(uvx --from litert-lm==0.18.0 litert-lm)
+litert-lm() { "${CLI[@]}" "$@"; }
 litert-lm --version
 mkdir -p "$OFF/$FAMILY" "$WORK/src" "$OUT"
 curl -fsSL -o "$OFF/$FAMILY/LlmMetadataProto.pbtext" "https://raw.githubusercontent.com/google-ai-edge/LiteRT-LM/$LM/models/$FAMILY/LlmMetadataProto.pbtext"
@@ -25,7 +26,8 @@ grep '^max_num_tokens' "$WORK/work/LlmMetadataProto.pbtext" || echo "max_num_tok
 cp "$OFF/$FAMILY/LlmMetadataProto.pbtext" "$WORK/work/LlmMetadataProto.pbtext"
 if [ -n "$MAXTOK" ]; then perl -pi -e "s/^max_num_tokens: \d+\$/max_num_tokens: $MAXTOK/" "$WORK/work/LlmMetadataProto.pbtext"; fi
 grep '^max_num_tokens' "$WORK/work/LlmMetadataProto.pbtext"
-litert-lm pack "$WORK/work" --chat-template "$OFF/$FAMILY/chat_template.jinja" --output "$OUT/$FILE"
+inline=$(python3 "$ROOT/scripts/inline_weights.py" pack "${CLI[@]}")
+litert-lm pack "$WORK/work" ${inline:+"$inline"} --chat-template "$OFF/$FAMILY/chat_template.jinja" --output "$OUT/$FILE"
 litert-lm unpack "$OUT/$FILE" --output-dir "$WORK/chk" --chat-template "$WORK/chk.jinja" && diff "$WORK/chk.jinja" "$OFF/$FAMILY/chat_template.jinja"
 # every section other than LlmMetadata must be byte-identical (the 0.18.0 packer lower-cases a section label, so compare by content, not by name)
 python3 - "$WORK/work" "$WORK/chk" <<'PY'

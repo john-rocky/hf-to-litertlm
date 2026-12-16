@@ -49,8 +49,8 @@ def main(checkpoint, out, orders_path, num_taps):
             back_large_weights(model, mapped_dir)
         return artifacts
 
-    install_classes(width, (1 + num_taps) * width)
     with ExitStack() as stack:
+        stack.callback(install_classes(width, (1 + num_taps) * width))
         stack.enter_context(patch.object(export_lib, "load_model", load_granite))
         if width == 2048:
             mapped_dir = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="docling-weights-")))
@@ -60,7 +60,9 @@ def main(checkpoint, out, orders_path, num_taps):
             stack.enter_context(patch.object(Converter, "convert", convert))
         export(model=str(checkpoint), output_dir=str(out), quantization_recipe="", externalize_embedder=True,
                single_token_embedder=True, cache_length=4096, prefill_lengths=list(map(int, PREFILL.split(","))),
-               bundle_litert_lm=False, keep_temporary_files=True, use_jinja_template=False, use_rope_composite=False,
+               # GPU defaults round the KV length up to 4099 and fuse projections before grouping.
+               apply_gpu_composites=False, prefill_logits=False, use_rope_composite=False,
+               bundle_litert_lm=False, keep_temporary_files=True, use_jinja_template=False,
                experimental_lightweight_conversion=width == 2048)
     embedder, decoder = find_tflites(out)
     # Keep the large intermediate off the output volume when TMPDIR is separate.

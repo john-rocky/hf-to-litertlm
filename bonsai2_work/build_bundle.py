@@ -14,6 +14,10 @@ Usage: build_bundle.py <model.tflite> <tokenizer.json> <template.jinja> <out.lit
 Run with a venv that has ai-edge-quantizer + litert-lm(-builder) >= 0.15 on PATH (ltconv040dev).
 """
 import argparse, os, shutil, subprocess, sys, tempfile, time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from inline_weights import builder_flags
 
 ap = argparse.ArgumentParser()
 ap.add_argument("tflite"); ap.add_argument("tokenizer"); ap.add_argument("template"); ap.add_argument("out")
@@ -71,7 +75,7 @@ pbp = os.path.join(tmp, "LlmMetadataProto.pbtext"); open(pbp, "w").write(pb)
 # 3. pack
 packed = os.path.join(tmp, "packed.litertlm")
 subprocess.run(["litert-lm-builder", "llm_metadata", "--path", pbp, "hf_tokenizer", "--path", a.tokenizer,
-                "tflite_model", "--path", qtfl, "--model_type", "prefill_decode", "output", "--path", packed], check=True)
+                "tflite_model", "--path", qtfl, "--model_type", "prefill_decode", "output", "--path", packed, *builder_flags('litert-lm-builder')], check=True)
 os.remove(qtfl)
 # 4. zero scales
 fixed = os.path.join(tmp, "fixed.litertlm")

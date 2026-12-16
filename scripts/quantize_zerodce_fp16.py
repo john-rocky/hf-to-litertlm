@@ -5,25 +5,8 @@ FLOAT_CASTING) — GPU-native fp16, matches the MiDaS/U2Net sample convention.
 """
 import sys, os
 import numpy as np
-from ai_edge_quantizer import quantizer, recipe_manager
-from ai_edge_quantizer.recipe import AlgorithmName, qtyping
+from quantizer_compat import fp16_recipe, quantizer
 from ai_edge_litert.interpreter import Interpreter
-
-
-def fp16_recipe():
-    rm = recipe_manager.RecipeManager()
-    op_config = qtyping.OpQuantizationConfig(
-        weight_tensor_config=qtyping.TensorQuantizationConfig(
-            num_bits=16, dtype=qtyping.TensorDataType.FLOAT),
-        compute_precision=qtyping.ComputePrecision.FLOAT,
-    )
-    rm.add_quantization_config(
-        regex=".*",
-        operation_name=qtyping.TFLOperationName.ALL_SUPPORTED,
-        op_config=op_config,
-        algorithm_key=AlgorithmName.FLOAT_CASTING,
-    )
-    return rm.get_quantization_recipe()
 
 
 def run(tfl, hwc):

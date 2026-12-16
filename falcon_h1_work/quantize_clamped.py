@@ -9,7 +9,7 @@ blockwise int4 FC only when every scale is std::isnormal, so the CPU path refuse
 saturated payload the quantizer writes for it. With the scale raised to 2^-14 it is normal and the payload is the nearest integer
 of w / 2^-14 (= 0 for |w| < 2^-15).
 
-How: ai_edge_quantizer.algorithms.uniform_quantize.uniform_quantize_tensor.tensor_zp_scale_from_min_max is wrapped (every caller in
+How: uniform_quantize_tensor.tensor_zp_scale_from_min_max is wrapped (every caller in
 0.8.0 — naive_min_max_quantize, octav, gptq — calls it through the module attribute); for a BLOCKWISE granularity and num_bits 4 the
 returned scale is max(scale, 2^-14). The original computes the block scale, converts it bfloat16 -> float16 and returns it in
 float32; taking the max after that conversion equals taking it before (2^-14 is exact in both formats and the conversion is
@@ -20,17 +20,19 @@ import atexit
 import os
 import runpy
 import sys
+from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import numpy as np
-from ai_edge_quantizer.algorithms.uniform_quantize import uniform_quantize_tensor as uqt
+from quantizer_compat import uniform_quantize_tensor as uqt
 
 MIN_SCALE = np.float32(2.0 ** -14)
 _orig = uqt.tensor_zp_scale_from_min_max
 _count = {"calls": 0, "blockwise_int4_calls": 0, "clamped_scales": 0, "zero_or_subnormal_before": 0}
 
 
-def _clamped(min_value, max_value, num_bits, symmetric, granularity, clipping_values=None):
-    zp, scale = _orig(min_value, max_value, num_bits, symmetric, granularity, clipping_values)
+def _clamped(min_value, max_value, num_bits, symmetric, granularity, clipping_values=None, **kwargs):
+    zp, scale = _orig(min_value, max_value, num_bits, symmetric, granularity, clipping_values, **kwargs)
     _count["calls"] += 1
     if uqt.is_blockwise(granularity) and num_bits == 4:
         _count["blockwise_int4_calls"] += 1

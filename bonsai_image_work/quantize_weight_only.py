@@ -12,11 +12,13 @@ Usage: quantize_weight_only.py <src.tflite> <out.tflite> <bits> <block|0=channel
 import os
 import sys
 import time
+from pathlib import Path
 
-from ai_edge_quantizer import quantizer, recipe_manager
-from ai_edge_quantizer.algorithm_manager import AlgorithmName
-from ai_edge_quantizer.qtyping import QuantGranularity as G
-from ai_edge_quantizer.qtyping import TFLOperationName as OP
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from quantizer_compat import AlgorithmName, Quantizer, qtyping, recipe_manager
+
+G = qtyping.QuantGranularity
+OP = qtyping.TFLOperationName
 
 src, out, bits, block = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
 regex = sys.argv[5] if len(sys.argv) > 5 else ".*"
@@ -30,6 +32,6 @@ rm.add_weight_only_config(regex=".*", operation_name=OP.EMBEDDING_LOOKUP,
                           num_bits=8, granularity=G.CHANNELWISE)
 
 t0 = time.time()
-quantizer.Quantizer(src, rm.get_quantization_recipe()).quantize().export_model(out)
+Quantizer(src, rm.get_quantization_recipe()).quantize().export_model(out)
 print(f"weight-only int{bits}/{'cw' if block == 0 else f'b{block}'} "
       f"{time.time()-t0:.0f}s -> {os.path.getsize(out)/2**30:.3f} GiB", flush=True)

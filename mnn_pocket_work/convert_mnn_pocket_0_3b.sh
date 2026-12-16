@@ -94,7 +94,8 @@ for step in "${STEPS[@]}"; do
       work=$OUT/work_int8
       rm -rf "$work"; mkdir -p "$work"
       run "$PY" -c 'import importlib.metadata as m; print(" ".join(f"{p}=={m.version(p)}" for p in ("litert-torch", "ai-edge-quantizer", "ai-edge-litert", "litert-converter", "litert-lm-builder", "torch", "transformers")))'
-      run env PYTHONPATH="$OUT/tfstub" "$PY" -m litert_torch.generative.export_hf \
+      inline=$(PYTHONPATH="$OUT/tfstub" "$PY" "$R/scripts/inline_weights.py" export_hf)
+      run env PYTHONPATH="$OUT/tfstub" "$PY" -m litert_torch.generative.export_hf ${inline:+"$inline"} \
         --model="$SNAP" --output_dir="$work" \
         --quantization_recipe=dynamic_wi8_afp32 --prefill_lengths=128,1024 --cache_length="$KV" \
         --enable_gpu_dynamic_cache=False --apply_gpu_composites=True --use_bool_mask=True \

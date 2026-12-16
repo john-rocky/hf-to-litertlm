@@ -1,9 +1,12 @@
 """Static Quark decoder. State names and the mask follow the LiteRT-LM prefill/decode API."""
 import json
 import math
+import sys
+from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import torch
-from litert_torch.backend.experimental.torch_tfl._ops import tfl_gather
+from tfl_ops import tfl_gather
 from litert_torch.generative.custom_ops.dynamic_update_slice import dynamic_update_slice
 from safetensors.torch import load_file
 from torch import nn

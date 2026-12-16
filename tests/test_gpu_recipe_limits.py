@@ -76,14 +76,14 @@ def model(op, shape, signature, composite=None, expose_body=False, operand_types
 def bundle(directory, op, shape, signature, *, decoder_op=fb.BuiltinOperator.ADD, decoder_options=None, **kwargs):
     builder = lm.LitertLmFileBuilder()
     decoder = {"shape": [1], "signature": [], **(decoder_options or {})}
-    for kind, data in ((lm.TfLiteModelType.PREFILL_DECODE, model(decoder_op, **decoder)),
-                       (lm.TfLiteModelType.EMBEDDER, model(op, shape, signature, **kwargs))):
-        path = directory / f"{kind.value}.tflite"
+    for kind, data in (("prefill_decode", model(decoder_op, **decoder)),
+                       ("embedder", model(op, shape, signature, **kwargs))):
+        path = directory / f"{kind}.tflite"
         path.write_bytes(data)
         builder.add_tflite_model(str(path), kind)
     result = directory / "model.litertlm"
     with result.open("wb") as f:
-        builder.build(f)
+        builder.build(f, weights_in_model_graph=True)
     return result
 
 
@@ -285,7 +285,7 @@ class GpuRecipeLimits(unittest.TestCase):
     def test_longer_signature_does_not_change_rank(self):
         with tempfile.TemporaryDirectory() as tmp:
             check_graph_limits(bundle(Path(tmp), fb.BuiltinOperator.ADD, [1], [-1] * 6, expose_body=True))
-            embedder = Path(tmp) / f"{lm.TfLiteModelType.EMBEDDER.value}.tflite"
+            embedder = Path(tmp) / "embedder.tflite"
             interpreter = Interpreter(model_path=str(embedder), num_threads=1)
             run = interpreter.get_signature_runner("decode")
             details = run.get_input_details()["x"]
@@ -322,10 +322,10 @@ class GpuRecipeLimits(unittest.TestCase):
                 graph = stage / "new-sidecar.tflite"
                 write_logits_graph(graph)
                 builder = lm.LitertLmFileBuilder()
-                builder.add_tflite_model(str(graph), lm.TfLiteModelType.PREFILL_DECODE)
+                builder.add_tflite_model(str(graph), "prefill_decode")
                 bundle = stage / final.name
                 with bundle.open("wb") as f:
-                    builder.build(f)
+                    builder.build(f, weights_in_model_graph=True)
                 (stage / record.name).write_text(json.dumps({"version": "new", "bundle": str(bundle)}))
                 return bundle
 
@@ -357,8 +357,8 @@ class GpuRecipeLimits(unittest.TestCase):
             out = Path(tmp)
             final = out / "sample_gpu.litertlm"
             final.write_bytes(b"previous bundle")
-            for section, name in ((lm.TfLiteModelType.EMBEDDER, b"logits"),
-                                  (lm.TfLiteModelType.PREFILL_DECODE, b"state")):
+            for section, name in (("embedder", b"logits"),
+                                  ("prefill_decode", b"state")):
                 def writer(report, rc, model, revision, stage, *args):
                     graph = stage / "decoder.tflite"
                     write_logits_graph(graph, output_name=name)
@@ -366,7 +366,7 @@ class GpuRecipeLimits(unittest.TestCase):
                     builder.add_tflite_model(str(graph), section)
                     bundle = stage / final.name
                     with bundle.open("wb") as f:
-                        builder.build(f)
+                        builder.build(f, weights_in_model_graph=True)
                     return bundle
                 with patch.object(convert, "run_remote_writer", writer), self.assertRaises(SystemExit):
                     convert.convert_via_remote_recipe({"output_dir": tmp, "decisions": {}},

@@ -48,6 +48,10 @@ from litert_lm_builder import litertlm_header_schema_py_generated as schema
 from litert_lm_builder import litertlm_peek
 from litert_lm_builder.runtime.proto import embedding_metadata_pb2, executor_metadata_pb2, llm_metadata_pb2
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from inline_weights import inline_flags
+from section_checks import same_section_items
+
 CHUNK = 4 << 20
 DEFAULT_CLI = 'uvx --from litert-lm==0.18.0 litert-lm'
 PROTO_CLASSES = {'LlmMetadataProto': llm_metadata_pb2.LlmMetadata,
@@ -358,7 +362,7 @@ def main():
         save()
 
         # 3. Pack.
-        run('pack', ['pack', str(unpacked), '--output', str(dst)])
+        run('pack', ['pack', str(unpacked), '--output', str(dst), *inline_flags(cli)])
         if not dst.is_file():
             raise RuntimeError('pack wrote no output bundle')
         record['checks']['model_toml_untouched_by_edit'] = toml_path.read_bytes() == toml_before
@@ -381,7 +385,7 @@ def main():
                 row = {'index': sa['index'], 'type': kind, 'original_bytes': sa['bytes'], 'new_bytes': sb['bytes'],
                        'original_sha256': ha, 'new_sha256': hb, 'raw_bytes_identical': same,
                        'section_metadata': sa['metadata'],
-                       'section_metadata_unchanged': sa['metadata'] == sb['metadata']}
+                       'section_metadata_unchanged': same_section_items(sa['metadata'], sb['metadata'], ha, hb)}
                 if kind == 'LlmMetadataProto':
                     new_bin = read_section(dst, sb)
                     (evidence / 'new.LlmMetadataProto.bin').write_bytes(new_bin)

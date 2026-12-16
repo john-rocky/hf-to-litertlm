@@ -21,6 +21,7 @@ import torch
 import torch.nn as nn
 import litert_torch
 from ai_edge_litert.interpreter import Interpreter
+from quantizer_compat import fp16_recipe
 from torchvision.models.detection import (
     ssdlite320_mobilenet_v3_large, SSDLite320_MobileNet_V3_Large_Weights)
 
@@ -48,25 +49,6 @@ class SSDRaw4D(nn.Module):
             outs.append(ch[i](f))   # [N, A*91, H, W]
             outs.append(rh[i](f))   # [N, A*4,  H, W]
         return tuple(outs)
-
-
-def fp16_recipe():
-    """The known-good FLOAT_CASTING fp16 recipe (same path as MiDaS/U2Net/ZeroDCE)."""
-    from ai_edge_quantizer import recipe_manager
-    from ai_edge_quantizer.recipe import AlgorithmName, qtyping
-    rm = recipe_manager.RecipeManager()
-    op_config = qtyping.OpQuantizationConfig(
-        weight_tensor_config=qtyping.TensorQuantizationConfig(
-            num_bits=16, dtype=qtyping.TensorDataType.FLOAT),
-        compute_precision=qtyping.ComputePrecision.FLOAT,
-    )
-    rm.add_quantization_config(
-        regex=".*",
-        operation_name=qtyping.TFLOperationName.ALL_SUPPORTED,
-        op_config=op_config,
-        algorithm_key=AlgorithmName.FLOAT_CASTING,
-    )
-    return rm.get_quantization_recipe()
 
 
 def op_report(path):
@@ -118,7 +100,7 @@ def main():
     print(f"  >>> FP32 parity: {len(c32)}/{len(ref)} matched, min corr={round(min(c32), 6)}")
 
     # FP16 (float_casting) — the GPU-deployment recipe (same as all shipped samples)
-    from ai_edge_quantizer import quantizer
+    from quantizer_compat import quantizer
     fp16 = f"{out_dir}/ssdlite_320_4dtap_clean_fp16.tflite"
     if os.path.exists(fp16):
         os.remove(fp16)

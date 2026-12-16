@@ -23,6 +23,10 @@ import hashlib
 import json
 import os
 import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from bundle_types import build_bundle
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 # tokenizer.json of Qwen/Qwen3.5-35B-A3B at revision 59d61f3ce65a6d9863b86d2e96597125219dc754 (the Hub's LFS sha256)
@@ -156,7 +160,7 @@ def main():
     consumed = consuming_copy(a.tflite, lbb._copy_file_to_stream)  # pylint: disable=protected-access
     lbb._copy_file_to_stream = consumed["copy"]  # pylint: disable=protected-access
   with open(a.out, "wb") as f:
-    b.build(f)
+    build_bundle(b, f)
   if consumed is not None:
     st = consumed["state"]
     if not st.get("used") or st["sha256"] != tfl_sha:

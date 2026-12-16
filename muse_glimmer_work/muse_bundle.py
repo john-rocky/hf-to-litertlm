@@ -21,6 +21,10 @@ import hashlib
 import json
 import os
 import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from bundle_types import build_bundle
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SOFT = "<image_soft_token>"
@@ -110,7 +114,7 @@ def main():
     b.add_tflite_model(parts["vision_adapter"], "vision_adapter", prefer_activation_type=a.vis_act or None)
     out = os.path.join(a.out_dir, name)
     with open(out, "wb") as f:
-        b.build(f)
+        build_bundle(b, f)
     rec = {"bundle": out, "bytes": os.path.getsize(out), "g": a.g, "max_tokens": a.max_tokens, "dec_act": a.dec_act, "vis_act": a.vis_act,
            "sections": {k: {"path": v, "bytes": os.path.getsize(v)} for k, v in parts.items()},
            "tokenizer_sha256": sha256(a.tok), "jinja_sha256": hashlib.sha256(jinja.encode()).hexdigest(),

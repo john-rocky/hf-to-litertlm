@@ -37,6 +37,10 @@ import sys
 import litert_lm_builder as litertlm_builder
 from litert_lm_builder.runtime.proto import llm_metadata_pb2
 from litert_lm_builder.runtime.proto import llm_model_type_pb2
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from bundle_types import build_bundle, model_type
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -242,13 +246,13 @@ def main():
     b.add_system_metadata(litertlm_builder.Metadata(key="Authors", value="", dtype=litertlm_builder.DType.STRING))
     b.add_llm_metadata(md_path)
     b.add_hf_tokenizer(args.tok)
-    b.add_tflite_model(embedder, litertlm_builder.TfLiteModelType.EMBEDDER)
-    b.add_tflite_model(prefill_decode, litertlm_builder.TfLiteModelType.PREFILL_DECODE,
+    b.add_tflite_model(embedder, model_type("embedder"))
+    b.add_tflite_model(prefill_decode, model_type("prefill_decode"),
                        prefer_activation_type=args.prefer_act)
-    b.add_tflite_model(args.enc, litertlm_builder.TfLiteModelType.AUDIO_ENCODER_HW)
+    b.add_tflite_model(args.enc, model_type("audio_encoder_hw"))
     out_path = os.path.join(args.out_dir, args.out_name)
     with open(out_path, "wb") as f:
-        b.build(f)
+        build_bundle(b, f)
     from importlib.metadata import version
     rep["litert_lm_builder"] = version("litert-lm-builder")
     rep["prefill_decode_prefer_activation_type"] = args.prefer_act

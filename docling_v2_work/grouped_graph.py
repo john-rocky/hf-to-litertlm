@@ -5,14 +5,15 @@ import re
 import numpy as np
 from ai_edge_litert import schema_py_generated as fb
 from ai_edge_litert.tools import flatbuffer_utils
-from ai_edge_quantizer.model_modifier import ModelModifier, _PackedBufferData
+from litert_quantizer.model_modifier import ModelModifier, _PackedBufferData
 
 from docling_v2_work.quantization import GROUP_WIDTH
 
 
 def order_key(output_name):
     name = output_name.decode()
-    if "Linear_lm_head" in name:
+    # When the head feeds the signature directly, the converter uses its output name.
+    if "Linear_lm_head" in name or name == "decode_logits_output":
         return "lm_head"
     layer = re.search(r"GraniteDecoderLayer_(\d+)/", name)
     projections = re.findall(r"Linear_(q_proj|k_proj|v_proj|o_proj|gate_proj|up_proj|down_proj)", name)

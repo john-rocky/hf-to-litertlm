@@ -26,6 +26,9 @@ import os
 import resource
 import sys
 import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
 import numpy as np
 
@@ -38,7 +41,9 @@ SLOT_NAMES = ("gate", "ff1", "lin")
 
 def placeholder_sites(model):
   """{(layer, slot): [(subgraph index, tensor index)]} from the moe ops' placeholder constants."""
-  from litert_quantizer.utils import tfl_flatbuffer_utils as tfu
+  from quantizer_compat import quantizer_module
+
+  tfu = quantizer_module("utils.tfl_flatbuffer_utils")
   sites = {}
   for si, sg in enumerate(model.subgraphs):
     for op in sg.operators:
@@ -91,10 +96,12 @@ def main():
   ap.add_argument("--block", type=int, default=32)
   a = ap.parse_args()
   import torch
-  from litert_quantizer import model_modifier as mm_lib
-  from litert_quantizer.transformations import quantize_tensor as qt_lib
-  from litert_quantizer.transformations import transformation_utils as tu
-  from litert_quantizer.utils import tfl_flatbuffer_utils as tfu
+  from quantizer_compat import quantizer_module
+
+  mm_lib = quantizer_module("model_modifier")
+  qt_lib = quantizer_module("transformations.quantize_tensor")
+  tu = quantizer_module("transformations.transformation_utils")
+  tfu = quantizer_module("utils.tfl_flatbuffer_utils")
   from q35moe_ext_layout import ohwi_from_checkpoint  # pylint: disable=g-import-not-at-top  (this directory, on sys.path above)
 
   t0 = time.time()

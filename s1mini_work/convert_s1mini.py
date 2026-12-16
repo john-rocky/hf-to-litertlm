@@ -22,7 +22,7 @@ byte-for-byte (10/10 task cases, CPU and GPU — gate_normalize.py). int4-b32
 was measured and rejected: it drops commas and discourse words, and decodes
 SLOWER than int8 at this size; punctuation fidelity is this model's job.
 
-Env: litert-torch==0.9.3, litert-lm-builder>=0.15, transformers>=4.51, torch.
+Use the repository's pinned environment (uv.lock).
 
     python s1mini_work/convert_s1mini.py [out_dir]
 """
@@ -33,6 +33,9 @@ import tempfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent / "scripts"))
+from bundle_types import export_bundle, pack_bundle
+
 MODEL_ID = "superwhisper/s1-mini"
 REVISION = "ae016a2cc6e42d0298932503b0874f048a947f40"  # main, 2026-08-25; no v1 tag on the Hub yet
 STOP_IDS = (151645, 151643)  # <|im_end|>, <|endoftext|> (generation_config eos list)
@@ -53,10 +56,13 @@ def main():
     (src / "tokenizer_config.json").write_text(
         json.dumps(tc, indent=2, ensure_ascii=False))
 
-    from litert_torch.generative.export_hf.export import export
-    export(
+    export_bundle(
         model=str(src),
         output_dir=str(out_dir),
+        # Qwen3 defaults to int4 and canonical metadata on 0.11.1. The string
+        # "none" disables that override, whereas export() drops Python None.
+        quantization_recipe="dynamic_wi8_afp32",
+        litert_lm_llm_metadata_override="none",
         cache_length=4096,
         # Full ladder: the card recommends inputs up to ~1000 tokens, so the
         # 1024 signature earns its place. At 0.6B the signature RAM cost is small.
@@ -65,7 +71,7 @@ def main():
     bundle = out_dir / "model.litertlm"
 
     # Drop composite token_str stops; keep/ensure the two real stop ids.
-    from litert_lm_builder import pack_litertlm_file, unpack_litertlm_file
+    from litert_lm_builder import unpack_litertlm_file
     with tempfile.TemporaryDirectory(dir=bundle.parent) as td:
         unpack_litertlm_file(str(bundle), td)
         pb = Path(td) / "LlmMetadataProto.pbtext"
@@ -76,7 +82,7 @@ def main():
                 text += "stop_tokens {\n  token_ids {\n    ids: %d\n  }\n}\n" % tid
         pb.write_text(text)
         fixed = bundle.parent / (bundle.name + ".fix")
-        pack_litertlm_file(str(Path(td) / "model.toml"), str(fixed))
+        pack_bundle(str(Path(td) / "model.toml"), str(fixed))
         fixed.replace(bundle)
 
     print(f"DONE {bundle} ({bundle.stat().st_size:,} B)")

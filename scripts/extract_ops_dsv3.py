@@ -25,7 +25,7 @@ model = sys.argv[1]
 out_dir = sys.argv[2]
 os.makedirs(out_dir, exist_ok=True)
 
-from litert_torch.generative.export_hf.export import export
+from bundle_types import export_bundle as export
 export(
     model=model, output_dir=out_dir,
     prefill_lengths=[int(os.environ.get("PREFILL", "32"))],

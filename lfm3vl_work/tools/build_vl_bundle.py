@@ -24,6 +24,10 @@ import os
 import shutil
 import sys
 import tempfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+from bundle_types import build_bundle, model_type
 
 TOKENIZER_SHA256 = "a39eed58008cbcbc09e5b629b81338a654269c64cd13348aaa6090f4db75c7e7"
 BOS, EOS = 124894, 124900
@@ -125,10 +129,10 @@ def build(a):
     for kind, p, act in sections:
       inputs[kind] = {"path": f"{a.decoder_bundle}:{os.path.basename(p)}" if p.startswith(dump) else p,
                       "bytes": os.path.getsize(p), "sha256": sha256_file(p), "prefer_activation_type": act}
-      b.add_tflite_model(p, getattr(lb.TfLiteModelType, kind), prefer_activation_type=act)
+      b.add_tflite_model(p, model_type(kind), prefer_activation_type=act)
     b.add_executor_metadata(exec_md)
     with open(out_path, "wb") as f:
-      b.build(f)
+      build_bundle(b, f)
     rec = {"status": "DONE", "output": out_path, "bytes": os.path.getsize(out_path),
            "sha256": sha256_file(out_path), "builder": imd.version("litert-lm-builder"), "model_type": a.model_type,
            "g": a.g, "inputs": inputs, "decoder_bundle": a.decoder_bundle,

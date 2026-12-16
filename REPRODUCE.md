@@ -169,6 +169,8 @@ Checked on 2026-11-03 on an Apple M4 Max (128 GB, macOS 27.0), from this reposit
 
 ## Metadata re-packs (2026-10)
 
+The manual `litert-lm pack` commands here and below use the historical CLI versions. With 0.20.1, append `--weights-in-model-graph=true` to each pack command to keep the original weight placement. This also prevents a second externalization pass on files that already contain TFLiteWeights.
+
 From 2026-10-13 to 2026-10-15, 28 published `.litertlm` files were re-packed with the litert-lm 0.18.0 CLI, each from the file at the Hub commit in the table below. In 26 files only LlmMetadata changed (the model type, the chat template or a thought channel), in 2 only the tokenizer section; every other section is byte-identical to the file it was built from. Each repo's model card says what changed for its users.
 
 The blocks after the table are the commands the files were built with. Run them from the repository root in bash or zsh, with `REPO`, `FILE` and `SRC` set from a row of the table and `WORK` an empty directory for that file, after this start:
@@ -4088,6 +4090,8 @@ pip install "litert-torch==0.9.3" "litert-lm-builder>=0.15" "transformers>=4.51"
 python s1mini_work/convert_s1mini.py            # download (pinned rev) + export + stop-token fix
 python s1mini_work/gate_normalize.py out/s1-mini-int8/model.litertlm --backend cpu
 ```
+
+The published file was built with the commit before this change. On the raised stack, use the current pins in `uv.lock` and run `uv run --frozen python s1mini_work/convert_s1mini.py`.
 
 **The model needs `enable_thinking=False`, and no runtime will ever pass it.** S1-mini keeps Qwen3's template, whose default renders the thinking-mode prompt; the card warns that form usually yields no usable output, and the trained form is the `enable_thinking=False` render (assistant turn opens with an empty `<think>` scaffold). A LiteRT-LM engine applies the embedded template with no such kwarg — so the verbatim vendor template ships a broken model. The fix is resolved at export time: `s1mini_bundle.jinja` hardcodes the non-thinking render, and also bakes in the exact system prompt the card requires (clients that can't send a system message — most simple chat UIs — get the trained format anyway; clients that send the card's wording lose nothing, duplicates are dropped). Render equivalence to the vendor template with `enable_thinking=False` was verified 12/12 before export, and a follow-up turn's render is a string-extension of the previous turn plus reply, so KV reuse stays valid.
 

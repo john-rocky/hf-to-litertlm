@@ -42,6 +42,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from checkout_export import run_cli
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -101,13 +105,10 @@ argv = [
     "--experimental_lightweight_conversion=True",
 ]
 if not os.environ.get("SKIP_EXPORT"):
-    from litert_torch.cli import main  # noqa: E402  (after PYTHONPATH is set by the caller)
-
     log_cmd(["python", os.path.abspath(__file__)] + sys.argv[1:],
             f"RESOURCE_CONSTANT_NUMEL_THRESHOLD={os.environ['RESOURCE_CONSTANT_NUMEL_THRESHOLD']} STOP_AFTER_EXPORT=1")
     print("export argv:", " ".join(shlex.quote(x) for x in argv[2:]), flush=True)
-    sys.argv = argv
-    rc = main()
+    rc = run_cli(argv)
     if rc:
         sys.exit(rc)
 if os.environ.get("STOP_AFTER_EXPORT"):

@@ -16,6 +16,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from inline_weights import builder_flags
 
 sys.path.insert(0, os.path.dirname(__file__))
 
@@ -107,9 +111,7 @@ def build_recipe(kind, algo="minmax", float_fc_regexes=()):
     CPU while the GPU (float activations) answered; keeping those 36 FCs float
     (+3.4 MB) fixed it.
     """
-    from ai_edge_quantizer import recipe_manager
-    from ai_edge_quantizer import qtyping
-    from ai_edge_quantizer.algorithm_manager import AlgorithmName
+    from quantizer_compat import AlgorithmName, qtyping, recipe_manager
 
     G = qtyping.QuantGranularity
     OP = qtyping.TFLOperationName
@@ -156,13 +158,13 @@ def build_recipe(kind, algo="minmax", float_fc_regexes=()):
 
 
 def apply_quant(in_litertlm, out_litertlm, kind, algo="minmax", float_fc_regexes=()):
-    from ai_edge_quantizer import quantizer
+    from quantizer_compat import Quantizer
 
     tmp = tempfile.mkdtemp(prefix="mc5q_")
     parts = extract_sections(in_litertlm, tmp)
     print("sections:", {k: os.path.basename(v) for k, v in parts.items()})
 
-    qt = quantizer.Quantizer(parts["tflite"], build_recipe(kind, algo, float_fc_regexes))
+    qt = Quantizer(parts["tflite"], build_recipe(kind, algo, float_fc_regexes))
     if qt.need_calibration:
         raise SystemExit("recipe unexpectedly needs calibration")
     res = qt.quantize()
@@ -196,6 +198,7 @@ def apply_quant(in_litertlm, out_litertlm, kind, algo="minmax", float_fc_regexes
         *tok_args,
         "tflite_model", "--path", parts["tflite"], "--model_type", "prefill_decode",
         "output", "--path", out_abs,
+        *builder_flags(builder),
     ]
     print("+", " ".join(cmd))
     subprocess.run(cmd, check=True)

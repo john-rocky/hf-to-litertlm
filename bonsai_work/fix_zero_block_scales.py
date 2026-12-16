@@ -20,6 +20,10 @@ import sys
 import tempfile
 
 import numpy as np
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from inline_weights import builder_flags
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                 "..", "minicpm_work"))
@@ -91,6 +95,7 @@ def main():
         *tok_args,
         "tflite_model", "--path", parts["tflite"], "--model_type", "prefill_decode",
         "output", "--path", os.path.abspath(dst),
+        *builder_flags('litert-lm-builder'),
     ], check=True)
     print("wrote", dst, os.path.getsize(dst) / 1e6, "MB")
 

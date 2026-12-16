@@ -44,7 +44,9 @@ memory limits — treat fp16 as desktop-only.
 import os
 import sys
 import types
+from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 # macOS/prebuilt-scipy guard: scipy >= 1.18 pulls _propack eagerly through the
 # sparse.csgraph import chain (the converter's layout pass uses
 # csgraph.maximum_flow, which itself is unaffected). Stub the propack module so
@@ -204,8 +206,7 @@ def main():
           f"corr {np.corrcoef(ref.ravel(), got.ravel())[0,1]:.8f}")
 
     # ---- wi8fc (FC int8 DRQ + embedding int8 cw, convs float) + fp16 --------
-    from ai_edge_quantizer import quantizer, recipe_manager, qtyping
-    from ai_edge_quantizer.algorithm_manager import AlgorithmName
+    from quantizer_compat import AlgorithmName, Quantizer, qtyping, recipe_manager
 
     print("quantizing wi8fc ...")
     rm = recipe_manager.RecipeManager()
@@ -214,7 +215,7 @@ def main():
         regex=".*", operation_name=qtyping.TFLOperationName.EMBEDDING_LOOKUP,
         num_bits=8, granularity=qtyping.QuantGranularity.CHANNELWISE,
     )
-    qt = quantizer.Quantizer(FP32, rm.get_quantization_recipe())
+    qt = Quantizer(FP32, rm.get_quantization_recipe())
     assert not qt.need_calibration
     qt.quantize().export_model(WI8)
     print(f"wi8fc: {os.path.getsize(WI8)/1e6:.1f} MB")
@@ -230,7 +231,7 @@ def main():
         ),
         algorithm_key=AlgorithmName.FLOAT_CASTING,
     )
-    qt = quantizer.Quantizer(FP32, rm.get_quantization_recipe())
+    qt = Quantizer(FP32, rm.get_quantization_recipe())
     qt.quantize().export_model(FP16)
     print(f"fp16: {os.path.getsize(FP16)/1e6:.1f} MB")
 

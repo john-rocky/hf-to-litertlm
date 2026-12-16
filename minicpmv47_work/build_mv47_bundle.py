@@ -36,6 +36,11 @@ Modes:
 import argparse
 import json
 import os
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from bundle_types import build_bundle, model_type
 
 IMAGE_SIZE = 448
 MAX_TOKENS = 4096
@@ -276,16 +281,16 @@ def build(a):
       key="Authors", value="", dtype=litertlm_builder.DType.STRING))
   b.add_llm_metadata(md_path)
   b.add_hf_tokenizer(a.tok)
-  b.add_tflite_model(embedder, litertlm_builder.TfLiteModelType.EMBEDDER)
+  b.add_tflite_model(embedder, model_type("embedder"))
   # The gated-delta decoder needs fp32 activations on GPU (family rule; r1 FINAL carries it too).
-  b.add_tflite_model(prefill_decode, litertlm_builder.TfLiteModelType.PREFILL_DECODE,
+  b.add_tflite_model(prefill_decode, model_type("prefill_decode"),
                      prefer_activation_type=a.dec_act or None)
-  b.add_tflite_model(vision_encoder, litertlm_builder.TfLiteModelType.VISION_ENCODER)
-  b.add_tflite_model(vision_adapter, litertlm_builder.TfLiteModelType.VISION_ADAPTER)
+  b.add_tflite_model(vision_encoder, model_type("vision_encoder"))
+  b.add_tflite_model(vision_adapter, model_type("vision_adapter"))
 
   out_path = os.path.join(a.out_dir, a.out_name)
   with open(out_path, "wb") as f:
-    b.build(f)
+    build_bundle(b, f)
   print("BUNDLE_DONE", out_path, os.path.getsize(out_path), "B")
   print(json.dumps({"stop": [eot_id, imend_id], "dec_act": a.dec_act, "image": IMAGE_SIZE,
                     "venc": a.venc, "vadp": a.vadp}))

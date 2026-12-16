@@ -66,8 +66,9 @@ import json
 import os
 import string
 import sys
+from pathlib import Path
 
-
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import numpy as np
 import torch
 import torch.nn as nn
@@ -398,14 +399,14 @@ def main():
     check_variant(fp32, "fp32", enc, seq_lens, results)
 
     print("quantizing wi8fc ...")
-    from ai_edge_quantizer import quantizer, recipe_manager, qtyping
+    from quantizer_compat import Quantizer, recipe_manager, qtyping
 
     G, OP = qtyping.QuantGranularity, qtyping.TFLOperationName
     rm = recipe_manager.RecipeManager()
     rm.add_dynamic_config(regex=".*", operation_name=OP.FULLY_CONNECTED, num_bits=8)
     rm.add_dynamic_config(regex=".*", operation_name=OP.EMBEDDING_LOOKUP,
                           num_bits=8, granularity=G.CHANNELWISE)
-    qt = quantizer.Quantizer(fp32, rm.get_quantization_recipe())
+    qt = Quantizer(fp32, rm.get_quantization_recipe())
     assert not qt.need_calibration
     qt.quantize().export_model(wi8)
     print(f"wi8fc: {os.path.getsize(wi8)/1e6:.1f} MB")
@@ -421,7 +422,7 @@ def main():
                 weight_tensor_config=qtyping.TensorQuantizationConfig(
                     num_bits=16, dtype=qtyping.TensorDataType.FLOAT),
                 compute_precision=qtyping.ComputePrecision.FLOAT))
-        quantizer.Quantizer(fp32, rm16.get_quantization_recipe()) \
+        Quantizer(fp32, rm16.get_quantization_recipe()) \
             .quantize().export_model(fp16)
         print(f"fp16: {os.path.getsize(fp16)/1e6:.1f} MB")
         check_variant(fp16, "fp16", enc, seq_lens, results)

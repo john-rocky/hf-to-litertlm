@@ -78,6 +78,7 @@ class Qwen2Gpu(unittest.TestCase):
                 if name.endswith("_proj.bias"):
                     bias.detach().normal_()
                     biases.add(bias.detach().numpy().tobytes())
+            net.generation_config.do_sample = True
             net.generation_config.suppress_tokens = [4]
             net.save_pretrained(source)
             vocab = {"<pad>": 0, "<s>": 1, "</s>": 2, "<unk>": 3, "unused": 4, "yes": 5}
@@ -92,7 +93,10 @@ class Qwen2Gpu(unittest.TestCase):
             export_checked(export, source, Path(tmp), dict(cache_length=16, prefill_lengths=[4],
                            **stock_gpu_options("qwen2")), report, refuse, config=cfg.to_dict())
             bundle = Path(tmp) / "model.litertlm"
-            self.assertFalse(packed_llm_metadata(bundle).HasField("suppress_tokens"))
+            metadata = packed_llm_metadata(bundle)
+            self.assertFalse(metadata.HasField("sampler_params"))
+            self.assertFalse(metadata.HasField("suppress_tokens"))
+            self.assertEqual(metadata.max_num_tokens, 16)
             data = bundle.read_bytes()
 
         (_, section, model), = model_sections(data)
@@ -107,6 +111,11 @@ class Qwen2Gpu(unittest.TestCase):
                 return data[start:start + buf.Size()]
             return buf.DataAsNumpy().tobytes()
 
+        prefill, = (s for i in range(model.SignatureDefsLength())
+                    if (s := model.SignatureDefs(i)).SignatureKey() == b"prefill_4")
+        outputs = [prefill.Outputs(i).Name() for i in range(prefill.OutputsLength())]
+        self.assertTrue(outputs)
+        self.assertTrue(all(name.startswith(b"kv_cache_") for name in outputs), outputs)
         sig, = (s for i in range(model.SignatureDefsLength()) if (s := model.SignatureDefs(i)).SignatureKey() == b"decode")
         graph = model.Subgraphs(sig.SubgraphIndex())
         ops = [graph.Operators(i) for i in range(graph.OperatorsLength())]

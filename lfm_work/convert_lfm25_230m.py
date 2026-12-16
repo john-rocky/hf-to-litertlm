@@ -10,6 +10,10 @@ through fix_230m_template.py afterwards, and 0.9.3 bundling omits the
 ExecutorMetadata section (lfm_work/add_executor_metadata.py retrofits).
 """
 import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from inline_weights import inline_export_flags
 
 outdir = sys.argv[1] if len(sys.argv) > 1 else "out_230m"
 fp = "--fp" in sys.argv
@@ -28,5 +32,5 @@ if fp:
 
 from litert_torch.cli import main
 
-sys.argv = argv
+sys.argv = argv + inline_export_flags()
 sys.exit(main())

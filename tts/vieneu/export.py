@@ -60,11 +60,9 @@ def export(model, codec, sdk, out, voice="Minh Quân", cache=1024):
     convert(bb, bb.inputs(cache), path)
     convert(pred, pred.inputs(cfg["n_vq"] + 1), out / "mtp.tflite")
     meta["codec"] = export_codec(codec, out)
-    from ai_edge_quantizer import quantizer, recipe
+    from scripts.quantizer_compat import quantize_dynamic_int8
 
-    qt = quantizer.Quantizer(str(path))
-    qt.load_quantization_recipe(recipe.dynamic_wi8_afp32())
-    qt.quantize().export_model(str(path.with_name("model_quantized.tflite")), overwrite=True)
+    quantize_dynamic_int8(str(path), str(path.with_name("model_quantized.tflite")), overwrite=True)
     (out / "vieneu.json").write_text(json.dumps(meta, indent=2))
 
 

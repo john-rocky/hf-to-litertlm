@@ -16,14 +16,14 @@ instead (FILE = a .litertlm, or its first bytes through the end of its header, e
 of the same sections can be compared with the published file byte for byte.
 Writes OUT.llm_metadata.pb (the serialized metadata the bundle holds) and OUT.build.json (paths and sha256).
 
---stream (added 2026-11-10 for the 77 GB gpt-oss-120b graph on a shared USB HDD): the same bytes in one pass. The
+--stream (added 2026-11-10 for the 77 GB gpt-oss-120b graph on a shared USB HDD): the same bytes with a streaming copy. The
 TFLiteModel section is the last one, so everything before it (header, LlmMetadata, tokenizer, the zero padding up to
-its 16 KiB-aligned begin) depends on the tflite's size only. The builder runs once into memory with the tflite
+its 16 KiB-aligned begin) depends on the tflite's size and, on 0.20.1, its digest. The builder runs once into memory with the tflite
 section's writer replaced by a seek over its size (BytesIO zero-fills a gap as the file's hole reads as zeros); the
 bytes before the section's begin offset are the head. Then OUT = head + the tflite, copied in --copy-mib pieces and
 hashed on the way (tflite_sha256 and bundle_sha256 of the record come from that pass). The builder itself copies in
 1 MiB pieces (os.sendfile fails on macOS for a file target, then shutil.copyfileobj) and the record reads the tflite
-and OUT once more each: four passes over the HDD instead of two.
+and OUT once more each. Builder 0.20.1 also reads the graph to compute the header digest, even for --head-only.
 """
 import argparse
 import hashlib
@@ -32,6 +32,10 @@ import io
 import json
 import os
 import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+from bundle_types import build_bundle
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TOK_SHA = "0614fe83cadab421296e664e1f48f4261fa8fef6e03e63bb75c20f38e37d07d3"
@@ -105,7 +109,7 @@ def main():
     stream = None
     if not a.stream:
         with open(a.out, "wb") as f:
-            b.build(f)
+            build_bundle(b, f)
         tfl_sha, out_sha = sha256(a.tflite), sha256(a.out)
     else:
         size = os.path.getsize(a.tflite)
@@ -119,8 +123,21 @@ def main():
             f.seek(begin[0] + size)
 
         sec.data_writer = seek_over
-        mem = io.BytesIO()
-        b.build(mem)
+
+        class Header(io.BytesIO):
+            # Builder 0.20 reads each section back to hash it. Serve the
+            # skipped range from the source without materializing it in RAM.
+            def read(self, size=-1):
+                if begin and self.tell() >= begin[0]:
+                    graph.seek(self.tell() - begin[0])
+                    data = graph.read(size)
+                    self.seek(len(data), io.SEEK_CUR)
+                    return data
+                return super().read(size)
+
+        mem = Header()
+        with open(a.tflite, "rb") as graph:
+            build_bundle(b, mem)
         written = mem.getvalue()
         if len(begin) != 1 or len(written) > begin[0]:
             raise SystemExit(f"--stream: tflite begin {begin}, head bytes written {len(written)}")

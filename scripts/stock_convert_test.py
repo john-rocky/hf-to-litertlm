@@ -1,6 +1,6 @@
-"""Pure OFFICIAL litert-torch conversion — NO monkeypatches, NO custom code.
+"""Stock Falcon3 export with the converter’s compatibility settings.
 
-Proves Falcon3-3B converts to a working .litertlm with the stock tool alone:
+Proves Falcon3-3B converts to a working .litertlm with the stock model implementation:
   - graph: stock from_pretrained -> export
   - tokenizer: stock (HF tokenizer)
   - chat template: stock default (use_jinja_template=True -> raw jinja embedded)
@@ -9,7 +9,7 @@ Proves Falcon3-3B converts to a working .litertlm with the stock tool alone:
 
   python scripts/stock_convert_test.py
 """
-from litert_torch.generative.export_hf.export import export
+from bundle_types import export_bundle as export
 
 export(
     model="src_models/falcon3-3b",

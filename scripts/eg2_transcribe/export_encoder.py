@@ -50,6 +50,7 @@ import os
 import sys
 import time
 
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import numpy as np
 import litert_torch  # noqa: F401  (before transformers: it registers its torch ops)
@@ -228,7 +229,7 @@ def cmd_kmap(a):
 
 def cmd_export(a):
     from litert_torch._convert import interface as converter_utils
-    from ai_edge_quantizer import quantizer
+    from quantizer_compat import quantizer
     torch.manual_seed(0)
     t0 = time.time()
     os.makedirs(a.out, exist_ok=True)

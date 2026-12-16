@@ -94,7 +94,7 @@ adaptation for the runtime). It adds only:
      (prepare_template, check_runtime_template, scripts/chat_template_dual.py).
   7. one toolchain-skew shim — litert-torch 0.9.4 writes a Gemma4 metadata
      field litert-lm-builder 0.18.0 dropped; the one assignment is skipped
-     when both are installed, as litert-torch main does (builder_compat).
+     when both are installed. 0.11.1 no longer assigns it (builder_compat).
   8. remote-code families with a static writer in this repo (scripts/remote_code.py
      RECIPES; klm -> klm_work/, raon1_nano -> raon_work/, coatl -> coatl_work/): the recipe reads the repo's config,
      tokenizer and safetensors, never its Python, and the bundle gates on CPU. Each
@@ -124,6 +124,7 @@ import uuid
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from bundle_types import export_bundle, pack_bundle  # noqa: E402
 from runtime_tokenizer import clear_tokenizer_batch_options  # noqa: E402
 from source_files import verified_tree_files  # noqa: E402
 from failure_line import failure, first_line  # noqa: E402
@@ -173,7 +174,7 @@ LOCK_VERSION = 1
 
 # --recipe -> the export's quantization_recipe. int8 is the export's own default
 # (dynamic_wi8_afp32); int4 is the proven blockwise-32 OCTAV recipe file. int8-wo is
-# ai-edge-quantizer's weight_only_wi8_afp32: the same channelwise int8 weights, dequantized to
+# litert-quantizer's weight_only_wi8_afp32: the same channelwise int8 weights, dequantized to
 # float32 before each layer, so no activation is quantized. It is for a model whose greedy text
 # leaves the float32 source's under dynamic int8 at a token the source picks by a clear margin
 # (a dynamic int8 graph moved such a winner by 0.25 logits; the weight-only graph kept it).
@@ -184,7 +185,14 @@ QUANT_NAMES = {"int8": "default_int8", "int8-wo": "weight_only_int8", "int4": "i
                "gpu": "fp16_gpu"}
 # The export's defaults (litert-torch 0.9.4 ExportableModuleConfig), passed explicitly so the
 # lock pins them even if a later release moves a default.
-EXPORT_DEFAULTS = {"prefill_lengths": [128], "cache_length": 4096}
+# Use the source tokenizer and generation config. A 0.11 family metadata
+# override bypasses build_llm_metadata, including the GPU suppression hook.
+# A zero token override keeps the actual cache length. None would be
+# discarded by export(), restoring its unconditional 4096-token override.
+SOURCE_METADATA = {"litert_lm_llm_metadata_override": None, "use_jinja_template": True,
+                   "llm_metadata_max_num_tokens_override": 0}
+EXPORT_DEFAULTS = {**SOURCE_METADATA, "prefill_lengths": [128], "cache_length": 4096,
+                   "externalize_weights": False, "apply_gpu_composites": False, "prefill_logits": False}
 # Top-level files the stock export reads besides the weights (configs, tokenizer, template).
 SOURCE_SUFFIXES = (".json", ".txt", ".model", ".jinja", ".tiktoken")
 # The decisions of the post-export guards; they change bytes, so the lock carries them.
@@ -448,21 +456,24 @@ HYBRID_EXEC_RETROFIT = {"lfm2"}
 
 
 def stock_gpu_options(model_type):
+    # 0.11 enables extra fusions, dynamic cache lengths and external weights
+    # with GPU composites. Keep the fixed shapes and projection boundaries
+    # used by the per-op recipes and the decoder checks.
+    options = dict(**SOURCE_METADATA, apply_gpu_composites=True, externalize_weights=False,
+                   prefill_logits=False, enable_gpu_dynamic_cache=False, use_sdpa_composite=False,
+                   use_rope_composite=False, fuse_qkv=False, fuse_gate_up=False,
+                   use_bool_mask=model_type in {"qwen2", "lfm2", "gpt_neox", "granitemoe"})
     if model_type in {"phi", "qwen2", "lfm2", "gpt_neox", "gpt2"}:
         # This recipe targets only FULLY_CONNECTED and EMBEDDING_LOOKUP weights.
-        options = dict(apply_gpu_composites=True,
-                       quantization_recipe=str(REPO_ROOT / "recipes" / "lfm25_int8_linears_only.json"))
-        if model_type in {"qwen2", "lfm2", "gpt_neox"}:
-            options["use_bool_mask"] = True
-        return options
-    if model_type == "granitemoe":
-        return dict(apply_gpu_composites=True, externalize_embedder=True,
-                    quantization_recipe=str(REPO_ROOT / "recipes" / "granite_moe_gpu.json"), use_bool_mask=True)
-    if model_type == "ernie4_5":
+        options["quantization_recipe"] = str(REPO_ROOT / "recipes" / "lfm25_int8_linears_only.json")
+    elif model_type == "granitemoe":
+        options.update(externalize_embedder=True,
+                       quantization_recipe=str(REPO_ROOT / "recipes" / "granite_moe_gpu.json"))
+    elif model_type == "ernie4_5":
         # Use OCTAV row scales for the projections and both copies of the vocabulary table.
-        return dict(apply_gpu_composites=True, externalize_embedder=True,
-                    quantization_recipe=str(REPO_ROOT / "recipes" / "ernie_gpu_int8.json"))
-    return dict(apply_gpu_composites=True)
+        options.update(externalize_embedder=True,
+                       quantization_recipe=str(REPO_ROOT / "recipes" / "ernie_gpu_int8.json"))
+    return options
 
 
 def check_gpu_family(report, cfg):
@@ -517,7 +528,7 @@ def ensure_thought_channel(bundle, report):
     """Declare the reasoning the packaged template has already opened for the model."""
     import tempfile
     from google.protobuf import text_format
-    from litert_lm_builder import pack_litertlm_file, unpack_litertlm_file
+    from litert_lm_builder import unpack_litertlm_file
 
     from chat_template_dual import messages, render_native
     from check_bundle import THINKING_MARKERS
@@ -557,7 +568,7 @@ def ensure_thought_channel(bundle, report):
         toml = unpack_litertlm_file(str(bundle), td)
         (Path(td) / "LlmMetadataProto.pbtext").write_text(text_format.MessageToString(meta))
         fixed = Path(td) / "fixed.litertlm"
-        pack_litertlm_file(toml, str(fixed))
+        pack_bundle(toml, str(fixed))
         fixed.replace(bundle)
     reason = f"generation prompt ends in {start} and the packaged template contains {end}"
     report["decisions"]["thought_channel"] = {**channel, "reason": reason}
@@ -568,7 +579,7 @@ def ensure_turn_end_stop(bundle, tokenizer_src, report):
     """Keep the bundle's existing stop sequences and add any single-token stops the source uses."""
     import tempfile
     from google.protobuf import text_format
-    from litert_lm_builder import pack_litertlm_file, unpack_litertlm_file
+    from litert_lm_builder import unpack_litertlm_file
     from litert_lm_builder.runtime.proto.llm_metadata_pb2 import LlmMetadata
     from transformers import AutoTokenizer
     from transformers.utils import cached_file
@@ -607,7 +618,7 @@ def ensure_turn_end_stop(bundle, tokenizer_src, report):
             meta.stop_tokens.add().token_ids.ids.append(token_id)
         pb.write_text(text_format.MessageToString(meta))
         fixed = Path(td) / "fixed.litertlm"
-        pack_litertlm_file(toml, str(fixed))
+        pack_bundle(toml, str(fixed))
         fixed.replace(bundle)
     report["decisions"]["stop_tokens_added"] = missing
     print(f"stop-token guard: added source stop ids {missing} to the bundle's stop_tokens")
@@ -624,7 +635,7 @@ def in_gemma4_env():
 
 def resolve_litert_lm_cli():
     """A litert-lm >= 0.15 CLI: $LITERT_LM_CLI, else the pinned environment's
-    own CLI when convert.py runs in it (litert-lm 0.18.0 from uv.lock), else
+    own CLI when convert.py runs in it (litert-lm 0.20.1 from uv.lock), else
     the ~/venvs/lt0160run default, else `litert-lm` on PATH (last — which() can
     surface a pyenv shim that exits 127, so the known venv wins)."""
     pinned_cli = Path(sys.executable).parent / "litert-lm"
@@ -914,7 +925,7 @@ def drop_start_token_in_process(bundle):
         pb.write_text(text[i + 1:].lstrip("\n"))
         dropped = bundle.parent / (bundle.name + ".nobos")
         dropped.unlink(missing_ok=True)
-        litertlm_builder.pack(toml, str(dropped))
+        pack_bundle(toml, str(dropped))
         dropped.replace(bundle)
     return True
 
@@ -1383,9 +1394,8 @@ def converter_info():
 # metadata builder sets llm_model_type.gemma4.use_template_for_fc_format (0.9.4
 # export_hf/model_ext/gemma4/metadata_builder.py l.54), 0.18.0's Gemma4 message dropped the field
 # (0.16.1 and 0.17.1 carry it), and every gemma4 export of the pair dies at the packaging step
-# (AttributeError, measured 2026-10-19; google-ai-edge/litert-torch#1329). litert-torch main deleted
-# the line (#1241), so the shim goes away with the next release: after raising the toolchain,
-# scripts/verify_refs.sh shows it doing nothing (recipe.compat empty in the gemma-4 lock).
+# (AttributeError, measured 2026-10-19; google-ai-edge/litert-torch#1329). litert-torch 0.11.1 no longer
+# assigns it (#1241), so the shim does nothing with builder 0.20.1.
 GEMMA4_FC_LINE = "  llm_metadata.llm_model_type.gemma4.use_template_for_fc_format = True\n"
 
 
@@ -1783,7 +1793,27 @@ def stock_lfm2_conv(config, *, int4=False, gpu=False, tracker=None):
                 from lfm2_gpu import short_conv
                 return short_conv(self, hidden_states, layer, cache_position, valid_mask)
             # LiteRT-LM 0.18 can retain the previous Session's state at step zero.
-            layer.conv_states = torch.where(cache_position[0] == 0, 0.0, layer.conv_states)
+            state = torch.where(cache_position[0] == 0, 0.0, layer.conv_states)
+            # CPU keeps the 0.9 channels-first signature. Direct calls with
+            # a 0.11 cache also work, with history on axis 1.
+            channels_last = state.shape[1] != self.conv.in_channels
+            if channels_last:
+                state = state.transpose(1, 2)
+            projected = self.in_proj(hidden_states * valid_mask.reshape(1, -1, 1))
+            b, c, x = projected.transpose(1, 2).chunk(3, dim=1)
+            padded = torch.cat((state, b * x), dim=2)
+            # A static filter lets the dynamic int8 recipe quantize this
+            # depthwise conv. The GPU composite takes the filter as an input.
+            y = self.conv(padded) * c
+            history = state.shape[2]
+            if hidden_states.shape[1] == 1:
+                next_state = padded[:, :, -history:]
+            else:
+                count = valid_mask.float().sum().reshape(1).int()
+                indices = count + torch.arange(history, device=padded.device, dtype=torch.int32)
+                next_state = torch.index_select(padded, 2, indices)
+            layer.conv_states = next_state.transpose(1, 2) if channels_last else next_state
+            return self.out_proj(y.transpose(1, 2))
         return forward(self, hidden_states, past_key_values, cache_position, attention_mask, valid_mask)
 
     with ExitStack() as stack:
@@ -1798,6 +1828,19 @@ def stock_lfm2_conv(config, *, int4=False, gpu=False, tracker=None):
                 stack.enter_context(patch.object(prefill, "forward", prefill_with_activation(prefill.forward)))
             from litert_torch.generative.export_hf.experimental.composites import sdpa
             stack.enter_context(patch.object(sdpa, "MASK_FILL_VALUE", -65504.0))
+        else:
+            from litert_torch.generative.export_hf.core.exportable_module import LiteRTExportableModuleForDecoderOnlyLM
+
+            sample = LiteRTExportableModuleForDecoderOnlyLM.get_sample_kv_cache
+
+            def cpu_cache(self, model_config):
+                inputs, shapes = sample(self, model_config)
+                for layer in inputs["kv_cache"].layers:
+                    if getattr(layer, "layer_type", None) == "conv":
+                        layer.conv_states = layer.conv_states.transpose(1, 2).contiguous()
+                return inputs, shapes
+
+            stack.enter_context(patch.object(LiteRTExportableModuleForDecoderOnlyLM, "get_sample_kv_cache", cpu_cache))
         yield partial(export_lfm2, tracker=tracker, gpu=gpu)
 
 
@@ -1805,7 +1848,7 @@ def export_lfm2(*, model, output_dir, tracker, gpu, **options):
     """Run the stock text tasks with scalar promotion on the decoder artifact."""
     from dataclasses import fields, replace
     from tempfile import TemporaryDirectory
-    from ai_edge_quantizer import quantizer, recipe as recipes
+    from litert_quantizer import quantizer, recipe as recipes
     from litert_torch.generative.export_hf import export_utils
     from litert_torch.generative.export_hf.core import export_lib, litert_lm_builder
     from litert_torch.generative.export_hf.core.exportable_module_config import ExportableModuleConfig
@@ -1825,9 +1868,8 @@ def export_lfm2(*, model, output_dir, tracker, gpu, **options):
         decoder = qt._float_model
         graphs = {sig.subgraphIndex for sig in decoder.signatureDefs}
         if gpu:
-            from lfm2_gpu import fold_short_conv_filters, remove_prefill_activation
+            from lfm2_gpu import remove_prefill_activation
             remove_prefill_activation(decoder)
-            fold_short_conv_filters(decoder)
             graphs.update({
                 op.builtinOptions2.decompositionSubgraphIndex
                 for index in graphs for op in decoder.subgraphs[index].operators
@@ -1911,11 +1953,12 @@ def stock_mla_cache(config):
         batch, heads, length, width = query.shape
         sdpa = attention.scaled_dot_product_attention_transposed
         options = {}
-        if kwargs.get("apply_gpu_composites") or kwargs.get("sdpa_use_composite"):
+        use_sdpa = kwargs.get("use_sdpa_composite", False) or kwargs.get("sdpa_use_composite", False)
+        if kwargs.get("apply_gpu_composites") or use_sdpa:
             sdpa = attention.gpu_sdpa.scaled_dot_product_attention_transposed
             options = dict(param_tensor=kwargs.get("param_tensor"),
                            is_global=kwargs.get("is_global", not getattr(module, "is_sliding", False)),
-                           sdpa_use_composite=kwargs.get("sdpa_use_composite", False))
+                           use_sdpa_composite=use_sdpa)
         encoded = sdpa(query.reshape(1, batch * heads, length, width), key, value, head_size=width,
                        k_ts_idx=kwargs["k_ts_idx"], v_ts_idx=kwargs["v_ts_idx"], mask=attention_mask,
                        scale=scaling, softcap=softcap, **options)
@@ -1943,7 +1986,7 @@ def granite_int32_router(config):
 
     import torch
     from unittest.mock import patch
-    from litert_torch.backend.experimental.torch_tfl._ops import tfl_topk_v2
+    from tfl_ops import tfl_topk_v2
     from transformers.models.granitemoe.modeling_granitemoe import GraniteMoeTopKRouter
 
     def forward(router, hidden_states):
@@ -2081,7 +2124,7 @@ def install_tokenizer_null_guard(report):
 
 def install_int4_scale_floor(report):
     """int4 only: floor every blockwise 4-bit symmetric scale at 2^-14 before the weights are
-    quantized with it. ai-edge-quantizer can return a zero or subnormal fp16 block scale for a
+    quantized with it. litert-quantizer can return a zero or subnormal fp16 block scale for a
     block of near-zero weights; XNNPACK prepares a blockwise int4 FULLY_CONNECTED layer only when
     every scale is a normal float (std::isnormal), so one such block stops the CPU engine
     ("scale 0.000000 at channel N"), and a zero scale also hides a w/0 payload. Which model gets
@@ -2090,15 +2133,15 @@ def install_int4_scale_floor(report):
     call time, so replacing the attribute is enough. Channelwise and int8 requests pass through.
     The counts go to convert_report.json decisions.int4_scale_floor."""
     import numpy as np
-    from ai_edge_quantizer.algorithms.uniform_quantize import uniform_quantize_tensor as uq
+    from litert_quantizer.algorithms.uniform_quantize import uniform_quantize_tensor as uq
 
     floor = np.float32(2.0 ** -14)
     stats = {"floor": "2^-14", "tensors": 0, "scales": 0}
     report["decisions"]["int4_scale_floor"] = stats
     orig = uq.tensor_zp_scale_from_min_max
 
-    def floored(min_value, max_value, num_bits, symmetric, granularity, clipping_values=None):
-        zp, scale = orig(min_value, max_value, num_bits, symmetric, granularity, clipping_values)
+    def floored(min_value, max_value, num_bits, symmetric, granularity, clipping_values=None, signed=True):
+        zp, scale = orig(min_value, max_value, num_bits, symmetric, granularity, clipping_values, signed=signed)
         if uq.is_blockwise(granularity) and num_bits == 4:
             if not symmetric:
                 raise ValueError("int4 scale floor: asymmetric blockwise int4 is not covered")
@@ -3153,7 +3196,8 @@ def convert_model(sources):
                             stock_export.enter_context(gpu_rotary_embedding(src_cfg))
                         stock_export.enter_context(stock_qwen35_session_state(src_cfg))
                         stock_export.enter_context(granite_int32_router(src_cfg))
-                        (lfm_export or export)(model=str(export_src), output_dir=str(out_dir), **export_kwargs)
+                        export_bundle(exporter=lfm_export or export, model=str(export_src),
+                                      output_dir=str(out_dir), **export_kwargs)
         except Exception as e:  # noqa: BLE001 — every failure becomes one FAIL line
             import traceback
             tb = traceback.format_exc()
@@ -3907,11 +3951,11 @@ def check_runtime_template(report, bundle, export_src, record):
 
 def recipe_sha256(recipe):
     """sha256 of the quantization recipe the export resolves: the file's bytes
-    for a .json recipe, else the canonical JSON of ai_edge_quantizer's named
+    for a .json recipe, else the canonical JSON of litert_quantizer's named
     recipe (the export calls recipe_lib.<name>())."""
     if recipe.endswith(".json"):
         return sha256_file(recipe)
-    from ai_edge_quantizer import recipe as recipe_lib
+    from litert_quantizer import recipe as recipe_lib
     canon = json.dumps(getattr(recipe_lib, recipe)(), sort_keys=True, default=str)
     return hashlib.sha256(canon.encode()).hexdigest()
 

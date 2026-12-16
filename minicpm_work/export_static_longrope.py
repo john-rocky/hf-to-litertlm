@@ -14,6 +14,10 @@ import sys
 
 import torch
 from transformers.models.llama.modeling_llama import LlamaRotaryEmbedding
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from inline_weights import inline_export_flags
 
 # forward is wrapped as @torch.no_grad -> @dynamic_rope_update -> forward;
 # unwrap fully (both layers), keep no_grad.
@@ -25,5 +29,5 @@ LlamaRotaryEmbedding.forward = torch.no_grad()(_f)
 
 from litert_torch.cli import main
 
-sys.argv = [sys.argv[0], "export_hf"] + sys.argv[1:]
+sys.argv = [sys.argv[0], "export_hf"] + sys.argv[1:] + inline_export_flags()
 main()

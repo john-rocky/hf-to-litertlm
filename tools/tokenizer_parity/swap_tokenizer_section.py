@@ -8,6 +8,11 @@ or in LITERT_LM_CLI, and litert-lm-builder for the section check.
 import hashlib, os, re, shutil, subprocess, sys, tempfile
 from litert_lm_builder import litertlm_core
 from litert_lm_builder import litertlm_header_schema_py_generated as schema
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+from bundle_types import inline_pack_flags
+
 CLI = os.environ.get("LITERT_LM_CLI", "litert-lm")
 
 
@@ -36,7 +41,7 @@ def main(src, tok_json, dst):
         new = re.sub(r'section_type = "(SP_Tokenizer|HF_Tokenizer)"\ndata_path = "[^"]+"', 'section_type = "HF_Tokenizer"\ndata_path = "tokenizer.json"', toml)
         assert new != toml and new.count('data_path = "tokenizer.json"') == 1, "tokenizer section not found in model.toml"
         open(os.path.join(u, "model.toml"), "w").write(new)
-        subprocess.run([CLI, "pack", u, "--output", dst, "--allow-overwrite"], check=True)
+        subprocess.run([CLI, "pack", u, "--output", dst, "--allow-overwrite", *inline_pack_flags(CLI)], check=True)
     finally:
         shutil.rmtree(work, ignore_errors=True)
     A, B = sections(src), sections(dst)

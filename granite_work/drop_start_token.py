@@ -13,6 +13,11 @@ Needs the `litert-lm` CLI (pip install litert-lm) on PATH.
 """
 import os, shutil, subprocess, sys, tempfile
 
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from bundle_types import inline_pack_flags
+
 LITERT_LM = shutil.which("litert-lm") or sys.exit("litert-lm CLI not on PATH (pip install litert-lm)")
 src, dst = sys.argv[1], sys.argv[2]
 
@@ -28,6 +33,6 @@ open(meta, "w").write(s.split("}\n", 1)[1])
 
 if os.path.exists(dst):
     os.remove(dst)  # `litert-lm pack` silently no-ops when the output exists
-subprocess.run([LITERT_LM, "pack", unpack, "--output", dst], check=True)
+subprocess.run([LITERT_LM, "pack", unpack, "--output", dst, *inline_pack_flags(LITERT_LM)], check=True)
 shutil.rmtree(work)
 print("OK", dst, os.path.getsize(dst))

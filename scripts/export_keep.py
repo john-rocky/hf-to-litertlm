@@ -23,7 +23,7 @@ model=sys.argv[1]; out=sys.argv[2]
 prefill=int(sys.argv[3]) if len(sys.argv)>3 else 16
 cache=int(sys.argv[4]) if len(sys.argv)>4 else 64
 os.makedirs(out, exist_ok=True)
-from litert_torch.generative.export_hf.export import export
+from bundle_types import export_bundle as export
 export(model=model, output_dir=out, prefill_lengths=[prefill], cache_length=cache,
        quantization_recipe="dynamic_wi8_afp32", trust_remote_code=True, keep_temporary_files=True)
 print("EXPORT_DONE", out)

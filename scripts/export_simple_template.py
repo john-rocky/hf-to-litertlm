@@ -182,7 +182,8 @@ if os.environ.get("FORCE_SPM"):
 # recipe_lib.__dict__[name]()). int4 default + keep the vocab embedding/lm_head
 # (EMBEDDING_LOOKUP — the int4-killer for small models) at int8.
 import copy  # noqa: E402
-import ai_edge_quantizer.recipe as _aqr  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from quantizer_compat import export_bundle as export, legacy as _legacy_quantizer, recipe as _aqr  # noqa: E402
 
 _I4 = _aqr.dynamic_wi4_afp32()[0]
 _I8 = copy.deepcopy(_I4)
@@ -250,8 +251,6 @@ _BO4_128 = copy.deepcopy(_O4)
 _BO4_128["op_config"]["weight_tensor_config"]["granularity"] = "BLOCKWISE_128"
 _aqr.BOCTAV4_128 = lambda: _mk_alg(_BO4_128, ["EMBEDDING_LOOKUP"])
 
-from litert_torch.generative.export_hf.export import export  # noqa: E402
-
 # GPTQREC_GCD_FIX=1: dequantized_weight_recovery derives each block's scale as the
 # min positive diff of the levels PRESENT in that block — underdetermined when all
 # present levels share a common divisor (e.g. {0,±2,±4} → 2s, or a 2-level block
@@ -264,17 +263,16 @@ from litert_torch.generative.export_hf.export import export  # noqa: E402
 # quotients are exactly representable.)
 if os.environ.get("GPTQREC_GCD_FIX"):
   import numpy as _np  # noqa: E402
-  from ai_edge_quantizer.algorithms.uniform_quantize import (  # noqa: E402
-      dequantized_weight_recovery as _dwr,
-  )
-  from ai_edge_quantizer.algorithms.utils import common_utils as _dwr_cu  # noqa: E402
+  from quantizer_compat import recovery_modules  # noqa: E402
+  _dwr, _dwr_cu = recovery_modules()
 
   _orig_get_zp_scale = _dwr.get_zp_scale_from_dequantized_symmetric_weights
 
   def _gcd_fixed_get_zp_scale(dequant_vals, quantized_dimension=None, block_size=0,
-                              min_scale=1e-9):
+                              min_scale=1e-9, num_bits=None):
+    scale_options = {} if _legacy_quantizer else {"num_bits": num_bits}
     zp, scales = _orig_get_zp_scale(dequant_vals, quantized_dimension, block_size,
-                                    min_scale)
+                                    min_scale, **scale_options)
     if block_size and quantized_dimension is not None:
       blocks = _dwr_cu.reshape_to_blocks(dequant_vals, quantized_dimension,
                                          block_size).astype(_np.float64)

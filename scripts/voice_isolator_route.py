@@ -154,7 +154,7 @@ def run(cv, args, report, out):
                     refuse("int8", f"Dynamic int8 missed the audio limits: {failures}")
             if rc or failures or any(r["passed"] is not True for r in rows.values()):
                 cv.fail(f"Waveform check failed. See {report['comparison']}", stage="check", code=1)
-        scripts = [Path(__file__).resolve(), *WORK.glob("*.py"), WORK / "source-sha256.json",
+        scripts = [Path(__file__).resolve(), ROOT / "scripts/quantizer_compat.py", *WORK.glob("*.py"), WORK / "source-sha256.json",
                    WORK / "pyproject.toml", WORK / "uv.lock"]
         lock = dest / "voice-isolator.lock.json"
         cv.write_lock(lock, dict(

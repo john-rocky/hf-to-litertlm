@@ -16,6 +16,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+from inline_weights import inline_flags
 
 sys.path.insert(0, os.path.dirname(__file__))
 
@@ -223,6 +227,7 @@ def apply_quant(in_litertlm, out_litertlm, kind, algo="minmax"):
         *tok_args,
         "tflite_model", "--path", parts["tflite"], "--model_type", "prefill_decode",
         "output", "--path", out_abs,
+        *inline_flags([sys.executable, "-B", builder], "output"),
     ]
     print("+", " ".join(cmd))
     subprocess.run(cmd, check=True)

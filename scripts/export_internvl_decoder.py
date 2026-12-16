@@ -13,8 +13,9 @@ int8 embedding (the parity recipe used by the 5 prior dense ships).
 """
 import sys, os, copy
 
-# Import litert_torch FIRST (recipe lib + converter) before any model submodule.
-import ai_edge_quantizer.recipe as _aqr  # noqa: E402
+# The MageVL launcher also runs this file via runpy.
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from quantizer_compat import export_bundle as export, recipe as _aqr  # noqa: E402
 
 LLM = sys.argv[1] if len(sys.argv) > 1 else "src_models/internvl3-2b-llm"
 OUT = sys.argv[2] if len(sys.argv) > 2 else "out/internvl-decoder"
@@ -64,8 +65,6 @@ _F16["op_config"]["weight_tensor_config"] = {
 _F16["op_config"]["compute_precision"] = "FLOAT"
 _F16["op_config"]["explicit_dequantize"] = False
 _aqr.WF16 = lambda: [_F16]
-
-from litert_torch.generative.export_hf.export import export  # noqa: E402
 
 CACHE = int(os.environ.get("CACHE", "2048"))
 PREFILL = [int(x) for x in os.environ.get("PREFILL", "128,512").split(",")]

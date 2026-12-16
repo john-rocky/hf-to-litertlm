@@ -51,7 +51,8 @@ import struct, zlib
 data = Path("model/tokenizer.json").read_bytes()
 Path("unpacked/Section2_HF_Tokenizer_Zlib.zlib").write_bytes(struct.pack("<Q", len(data)) + zlib.compress(data, 6))
 PY
-"${PACK_CLI[@]}" pack "$WORK/unpacked" --output "$WORK/model.litertlm" </dev/null
+inline=$("$V/bin/python" "$Q/../scripts/inline_weights.py" pack "${PACK_CLI[@]}")
+"${PACK_CLI[@]}" pack "$WORK/unpacked" --output "$WORK/model.litertlm" ${inline:+"$inline"} </dev/null
 test -s model.litertlm
 printf '#!/bin/sh\nexec %s "$@"\n' "${PACK_CLI[*]}" > packer.sh
 chmod +x packer.sh

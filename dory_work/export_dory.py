@@ -24,6 +24,7 @@ import math
 import os
 import sys
 import time
+from unittest.mock import patch
 
 import torch
 import torch.nn.functional as F
@@ -45,10 +46,10 @@ def main(model_dir, out_dir, shift_json, prefill):
   lengths = [int(x) for x in prefill.split(",") if x]
   import litert_lm_builder as lb  # pylint: disable=g-import-not-at-top
 
-  def skip_build(self, fh):  # pylint: disable=unused-argument
+  def skip_build(self, fh, **kwargs):  # pylint: disable=unused-argument
+    # 0.11 passes weight placement options even for this discarded float bundle.
     print(f"NO_BUNDLE: LitertLmFileBuilder.build skipped ({getattr(fh, 'name', fh)})", flush=True)
 
-  lb.LitertLmFileBuilder.build = skip_build
   dm = load_dory_modeling()
   shifts = {k: int(v) for k, v in json.load(open(shift_json))["shift"].items() if int(v) > 0}
   if not shifts:
@@ -79,21 +80,28 @@ def main(model_dir, out_dir, shift_json, prefill):
   dm.DoryBlock.__init__ = block_init
   dm.DoryMLP.forward = mlp_forward
   cache_impl = dm.install_export_hooks(strip_start_token=True)
-  from litert_torch.generative.export_hf.export import export  # pylint: disable=g-import-not-at-top
+  sys.path.insert(0, os.path.join(HERE, "..", "scripts"))
+  from inline_weights import inline_export_options
+  if inline_export_options():
+    # Keep the original fixed cache and unfused graph for the later GPU retrofit.
+    from bundle_types import export_bundle as export
+  else:
+    from litert_torch.generative.export_hf.export import export
 
   t0 = time.time()
-  export(
-      model=model_dir,
-      output_dir=out_dir,
-      prefill_lengths=lengths,
-      cache_length=2048,
-      quantization_recipe="none",
-      cache_implementation=cache_impl,
-      tokenizer_path_override=os.path.join(model_dir, "tokenizer.json"),
-      jinja_chat_template_override=os.path.join(model_dir, "chat_template.jinja"),
-      externalize_embedder=True,
-      keep_temporary_files=True,
-  )
+  with patch.object(lb.LitertLmFileBuilder, 'build', skip_build):
+    export(
+        model=model_dir,
+        output_dir=out_dir,
+        prefill_lengths=lengths,
+        cache_length=2048,
+        quantization_recipe="none",
+        cache_implementation=cache_impl,
+        tokenizer_path_override=os.path.join(model_dir, "tokenizer.json"),
+        jinja_chat_template_override=os.path.join(model_dir, "chat_template.jinja"),
+        externalize_embedder=True,
+        keep_temporary_files=True,
+    )
   if seen != shifts:
     raise SystemExit(f"export_dory: rewritten blocks {seen} != requested {shifts}")
   out = os.path.join(out_dir, "model.litertlm")

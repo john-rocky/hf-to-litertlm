@@ -29,6 +29,11 @@ import transformers
 
 from . import extension
 from . import loader
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+from inline_weights import inline_export_options
 
 
 def export_lfm3(
@@ -72,6 +77,7 @@ def export_lfm3(
     return artifacts
 
   with mock.patch.object(export_lib, "load_model", _load_model):
+    export_kwargs.update(inline_export_options())
     return export_hf.export(
         model=code_dir,
         output_dir=output_dir,

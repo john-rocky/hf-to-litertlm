@@ -5,7 +5,6 @@ import csv
 import hashlib
 from dataclasses import dataclass
 import json
-import os
 from pathlib import Path
 import re
 import shutil
@@ -238,9 +237,17 @@ def pack(root, out, embedder, encoder, kind, bundle):
             meta += f"{key}_token {{ token_ids {{ {fields} }} }}\n"
     path = out / "embedding_metadata.textproto"
     path.write_text(meta)
-    subprocess.run(["bash", str(ENGINE / "pack_granite_embedding_r2.sh"), str(out),
-                    str(embedder), str(encoder), str(tokenizer), str(bundle),
-                    str(path)], check=True, env={**os.environ, "BUILDER_PY": sys.executable})
+    # The historical shell packer requires builder <0.19.2 for inline weights.
+    from bundle_types import build_bundle, model_type
+    from litert_lm_builder import LitertLmFileBuilder
+
+    builder = LitertLmFileBuilder()
+    builder.add_embedding_metadata(str(path))
+    builder.add_tflite_model(str(embedder), model_type("embedder"))
+    builder.add_tflite_model(str(encoder), model_type("text_encoder"))
+    builder.add_hf_tokenizer(str(tokenizer))
+    with bundle.open("wb") as stream:
+        build_bundle(builder, stream)
     from litert_lm_builder.litertlm_peek import read_litertlm_header
     from litert_lm_builder.litertlm_header_schema_py_generated import AnySectionDataType
     sections = read_litertlm_header(str(bundle), sys.stdout).SectionMetadata()
@@ -418,7 +425,7 @@ def convert_transformer(root, out, spec, lengths):
     table = model.get_input_embeddings()
     if sparse:
         from litert_torch import fx_infra
-        from litert_torch.backend.experimental import torch_tfl
+        from tfl_ops import torch_tfl
         # Use LiteRT TOPK_V2. The default JAX lowering leaves STABLEHLO_SORT,
         # which the CPU interpreter cannot execute.
         op = torch.ops.aten.topk.default
@@ -459,7 +466,7 @@ def quantize_pair(root, out, spec):
     if spec["kind"] == "wemm":
         export_wemm(root, out, spec["lengths"], "int8")
         return
-    from ai_edge_quantizer import qtyping
+    from litert_quantizer import qtyping
     from embedding_engine_common import quantize
 
     if spec["kind"] == "splade":
@@ -1051,7 +1058,7 @@ def export_selector(out, spec, model, form):
                       for s, i, m in samples(spec["lengths"])]
         export(Selector(model, spec["max_sentences"]), signatures, out / "plain-fp32.tflite")
     else:
-        from ai_edge_quantizer import qtyping
+        from litert_quantizer import qtyping
         from embedding_engine_common import quantize
 
         def recipe(manager):

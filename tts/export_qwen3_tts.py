@@ -10,7 +10,7 @@ code (qwen3tts_work/ holds the hand-made 0.6B scripts this generalizes):
   talker/model.tflite (+ talker/model_quantized.tflite with --recipe int8 / int4)
       the talker transformer saved as a Qwen3ForCausalLM checkpoint and exported by litert-torch in float32
       (prefill_32 and decode, the embedder outside the graph: the host adds the 16 codebook embeddings and the text
-      track), then quantized by ai-edge-quantizer. The output projection stays float32. The 1.7B CustomVoice
+      track), then quantized by the LiteRT quantizer. The output projection stays float32. The 1.7B CustomVoice
       int4 form uses weight-only int4 and float activations for the first attention key projection. Its
       multimodal RoPE gets the same position on all three streams, so it is plain RoPE. lm_head =
       [codec_head; identity] so decode's logits also carry the last hidden state, which seeds the code predictor
@@ -40,6 +40,7 @@ from pathlib import Path
 import numpy as np
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT / "scripts"))
 INT4_RECIPE = REPO_ROOT / "recipes" / "qwen3_int4_block32_octav.json"  # convert.py's --recipe int4 file
 # The codec's two halves take different windows (measured on 199-frame greedy runs of Qwen3-TTS-12Hz-0.6B-Base,
 # chunked vs one-shot decode, the lowest correlation of four sentences): the whole decoder in one window of 64
@@ -128,7 +129,7 @@ def rope_check(tc):
 
 def talker_recipe(recipe, cfg=None):
     """Keep the joint codec-logit and hidden-state readout in float32."""
-    from ai_edge_quantizer import recipe as recipe_lib
+    from quantizer_compat import recipe as recipe_lib
 
     rec = (copy.deepcopy(recipe_lib.dynamic_wi8_afp32()) if recipe == "int8"
            else json.loads(INT4_RECIPE.read_text()))
@@ -143,7 +144,7 @@ def talker_recipe(recipe, cfg=None):
 
 
 def export_talker(llm_dir, out, recipe, cache, cfg=None):
-    from litert_torch.generative.export_hf.export import export
+    from quantizer_compat import export_bundle as export
 
     out.mkdir(parents=True, exist_ok=True)
     export(model=str(llm_dir), output_dir=str(out), quantization_recipe=None, externalize_embedder=True,
@@ -152,8 +153,8 @@ def export_talker(llm_dir, out, recipe, cache, cfg=None):
     for p in out.glob("embedder*.tflite"):
         p.unlink()  # the host keeps the codec embedding table itself
     if recipe != "fp32":
-        from ai_edge_quantizer import quantizer
-        qt = quantizer.Quantizer(str(out / "model.tflite"))
+        from quantizer_compat import Quantizer
+        qt = Quantizer(str(out / "model.tflite"))
         qt.load_quantization_recipe(talker_recipe(recipe, cfg))
         qt.quantize().export_model(str(out / "model_quantized.tflite"), overwrite=True)
     files = sorted(p.name for p in out.glob("*.tflite"))

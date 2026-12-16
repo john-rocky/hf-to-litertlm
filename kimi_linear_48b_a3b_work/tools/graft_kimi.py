@@ -30,6 +30,9 @@ import os
 import resource
 import sys
 import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 
 import numpy as np
 
@@ -39,7 +42,9 @@ SLOTS = (("gate", "w1"), ("ff1", "w3"), ("lin", "w2"))
 
 def placeholder_sites(model):
   """{(layer, slot): [(subgraph index, tensor index)]} from the moe ops' placeholder constants."""
-  from litert_quantizer.utils import tfl_flatbuffer_utils as tfu
+  from quantizer_compat import quantizer_module
+
+  tfu = quantizer_module("utils.tfl_flatbuffer_utils")
   sites = {}
   for si, sg in enumerate(model.subgraphs):
     for op in sg.operators:
@@ -131,10 +136,12 @@ def main():
   a = ap.parse_args()
   import importlib.util
   import torch
-  from litert_quantizer import model_modifier as mm_lib
-  from litert_quantizer.transformations import quantize_tensor as qt_lib
-  from litert_quantizer.transformations import transformation_utils as tu
-  from litert_quantizer.utils import tfl_flatbuffer_utils as tfu
+  from quantizer_compat import quantizer_module
+
+  mm_lib = quantizer_module("model_modifier")
+  qt_lib = quantizer_module("transformations.quantize_tensor")
+  tu = quantizer_module("transformations.transformation_utils")
+  tfu = quantizer_module("utils.tfl_flatbuffer_utils")
   spec = importlib.util.spec_from_file_location("quant_common", os.path.join(HERE, "quant_common.py"))
   qc = importlib.util.module_from_spec(spec)
   spec.loader.exec_module(qc)

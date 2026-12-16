@@ -20,10 +20,12 @@ import numpy as np
 from safetensors import safe_open
 import torch
 from torch import nn
-from litert_quantizer.algorithms.uniform_quantize import uniform_quantize_tensor as uniform
 from litert_torch.backend import inline_consts
 from litert_torch.generative.export_hf.core import export_lib, quantization
 from litert_torch.generative.layers import moe
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from quantizer_compat import quantizer, recipe as recipes, uniform_quantize_tensor as uniform
 
 run = Path.cwd()
 cut = any(a.startswith('--model=') and Path(a.split('=', 1)[1]).name == 'ckpt-six-layers' for a in sys.argv)
@@ -93,7 +95,7 @@ def quantize_model(model_path, quantization_recipe):
     elif quantization_recipe in quantization._LOCAL_QUANTIZATION_RECIPES:
         recipe = quantization._LOCAL_QUANTIZATION_RECIPES[quantization_recipe]()
     else:
-        recipe = vars(quantization.recipe_lib)[quantization_recipe]()
+        recipe = vars(recipes)[quantization_recipe]()
     log('QUANTIZE_BEGIN', model_path, os.path.getsize(model_path), '->', out)
     # The stock pipeline unlinks the float intermediate. Preserve full-run files
     # without changing the exporter configuration or copying their data.
@@ -108,7 +110,7 @@ def quantize_model(model_path, quantization_recipe):
             os._exit(0)
     with open(model_path, 'rb') as src:
         mapping = mmap.mmap(src.fileno(), 0, access=mmap.ACCESS_READ)
-    qt = quantization.quantizer_lib.Quantizer(memoryview(mapping))
+    qt = quantizer.Quantizer(memoryview(mapping))
     qt.load_quantization_recipe(recipe)
     qt.quantize(serialize_to_path=out)
     totals['quantized_files'] += 1

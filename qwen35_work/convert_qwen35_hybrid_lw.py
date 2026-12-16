@@ -60,6 +60,11 @@ import os
 import re
 import subprocess
 import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from bundle_types import inline_pack_flags
+from checkout_export import run_cli
 
 model = sys.argv[1] if len(sys.argv) > 1 else "Qwen/Qwen3.5-0.8B"
 outdir = sys.argv[2] if len(sys.argv) > 2 else "out_qwen35"
@@ -109,11 +114,8 @@ argv = [
     "--experimental_lightweight_conversion=True",
 ]
 if not os.environ.get("SKIP_EXPORT"):  # SKIP_EXPORT=1 = steps 2-4 on an existing float export
-    from litert_torch.cli import main  # noqa: E402  (after PYTHONPATH is set by caller)
-
     print("RESOURCE_CONSTANT_NUMEL_THRESHOLD =", os.environ["RESOURCE_CONSTANT_NUMEL_THRESHOLD"], flush=True)
-    sys.argv = argv
-    rc = main()
+    rc = run_cli(argv)
     if rc:
         sys.exit(rc)
 if os.environ.get("STOP_AFTER_EXPORT"):
@@ -162,7 +164,7 @@ if "ids: 248046" not in pbtext_new:
         1)
 open(pbtext_path, "w").write(pbtext_new)
 subprocess.run(["litert-lm", "pack", unpack_dir,
-                "--output", tmpl, "--allow-overwrite"], check=True)
+                "--output", tmpl, "--allow-overwrite", *inline_pack_flags('litert-lm')], check=True)
 _drop(wi8fc, unpack_dir)  # disk: step 4 reads only tmpl
 
 # 4. Append the ExecutorMetadata section litert-lm >= 0.15 binds states with.

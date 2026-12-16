@@ -23,6 +23,10 @@ import subprocess
 import sys
 import tempfile
 import tomllib
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from bundle_types import inline_pack_flags
 
 ITEM = "prefer_activation_type"
 VOLATILE = {"uuid", "creation_timestamp"}
@@ -106,7 +110,7 @@ def main():
     open(tp, "w").write(toml)
     if os.path.exists(a.dst):
       os.remove(a.dst)
-    p = run([a.litert_lm, "pack", tp, "--output", a.dst])
+    p = run([a.litert_lm, "pack", tp, "--output", a.dst, *inline_pack_flags(a.litert_lm)])
     if not os.path.exists(a.dst) or os.path.getsize(a.dst) == 0:
       raise SystemExit(f"FAILED: pack wrote nothing: {p.stdout[-500:]} {p.stderr[-500:]}")
     shutil.rmtree(unpack)
