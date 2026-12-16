@@ -8,9 +8,10 @@ symbolically through the ops with the Propagation of prefill_bucket_clone.py, se
 every tensor shape, RESHAPE shape constant and SLICE size constant that carries C is rewritten for the new length (the
 propagation never replaces a number because it equals C: Muse's 32 heads x 128 = 4096 = its exported C). Each subgraph
 is replaced by its rewritten copy at the same index; SignatureDefs keep their keys, IO names and tensor indices; the
-weight buffers (external region) are copied verbatim and checked byte for byte. A graph with STABLEHLO_COMPOSITE ops, a
-constant whose size along C is not 1 (an arange over the cache) or a fixed SLICE window of the C dim larger than the
-new length stops the tool.
+weight buffers (external region) are copied verbatim and checked byte for byte. The tool stops on a composite other
+than a cache-independent odml.rms_norm call, on a constant whose size along C is not 1 other than the list of
+cache positions 0..C-1 (rebuilt for the new length), and on a fixed SLICE window of the C dim larger than the new
+length.
 """
 import argparse
 import json
@@ -74,8 +75,9 @@ def variant(src, dst, C1, dry_run=False):
     M = PB.Model(model, src)
     for si, sg in enumerate(model.subgraphs):
         for op in sg.operators:
-            if M.opcode(op) == PB.OP.STABLEHLO_COMPOSITE:
-                raise PB.CloneError(f"subgraph {si} has STABLEHLO_COMPOSITE ops (decompositions are not handled here)")
+            if (M.opcode(op) == PB.OP.STABLEHLO_COMPOSITE
+                    and name_of(getattr(op.builtinOptions2, "name", None)) != "odml.rms_norm"):
+                raise PB.CloneError(f"subgraph {si} has a STABLEHLO_COMPOSITE other than odml.rms_norm")
     keys = [name_of(s.signatureKey) for s in model.signatureDefs]
     dec = model.signatureDefs[keys.index("decode")]
     C0 = next(PB.shp(model.subgraphs[dec.subgraphIndex], tm.tensorIndex)[2] for tm in dec.inputs
@@ -104,6 +106,18 @@ def variant(src, dst, C1, dry_run=False):
             if not n.startswith("kv_cache_") and st is not None:
                 raise PB.CloneError(f"{key}: output {n} carries C {st}")
             outs[n] = st
+        # Keep the source graph's RMSNorm calls and their decomposition subgraph indices unchanged.
+        # Cloner would append a decomposition for each, invalid for in-place replacement.
+        for oi, op in enumerate(sg.operators):
+            if M.opcode(op) != PB.OP.STABLEHLO_COMPOSITE:
+                continue
+            child = prop.children.get(oi)
+            if (child is None or child.children or child.rewrites or any(v is not None for v in child.st.values())
+                    or any(prop.st.get(t) is not None for t in op.inputs + op.outputs)):
+                raise PB.CloneError(f"{key} op {oi}: RMSNorm not proven cache independent")
+        if prop.children:
+            rep.setdefault("unchanged_rms_norm", {})[key] = len(prop.children)
+            prop.children.clear()
         ni, crep = cl.clone_sg(prop, C1, lambda s: s)
         if ni != len(model.subgraphs) - 1:
             raise PB.CloneError("the copy did not land at the end")

@@ -45,6 +45,20 @@ matching tokens in total pass an opening. Six of eight openings must pass. The p
 prefix lengths are in `gate.json`. For this revision the int8 bundle passed on eight openings and int4 on seven.
 A copy of the int8 file with the output projection shifted by one vocabulary row passed on zero.
 
+## MiniTranslator-2B int8 with GPU composites for LiteRT-LM 0.20 (2026-12-16)
+
+[`MiniTranslator-2B_int8_v0200.litertlm`](https://huggingface.co/litert-community/MiniTranslator-2B/blob/a982b947b9c24f5102d0a1e8340a7be5dd545efd/MiniTranslator-2B_int8_v0200.litertlm) (2,559,770,624 B, sha256 `a84c192e…`) comes from the original int8 bundle at `34c3c72b04`. The script below, written for this input only, shortens the KV cache to 2,048 tokens, adds `prefill_1024` alongside `prefill_128` and rewrites the cache updates and attention products as GPU composites. In LlmMetadata it sets `max_num_tokens` to 2048 and `llm_model_type` to `minicpm5`. The weights, tokenizer and executor metadata keep their original bytes.
+
+Run from the repository root on Linux x86-64 with Bash, uv, GNU time and sha256sum. The script creates a temporary Python 3.12 environment and checks the download's sha256.
+
+```sh
+bash scripts/rebuild_minitranslator_2b_v0200.sh litert-community/MiniTranslator-2B \
+  34c3c72b04354aa9de57c47843cf67771c8d7871 MiniTranslator-2B_int8.litertlm \
+  MiniTranslator-2B_int8_v0200.litertlm
+```
+
+`scripts/section_identity.py` with the published file and the output printed `SAME` for all five sections (LlmMetadataProto `ac67faeb…`, ExecutorMetadataProto `6f11f611…`, HF_Tokenizer_Zlib `61a39298…`, TFLiteModel `90e39e92…`, TFLiteWeights `3970ee52…`). Only the header's UUID and creation timestamp differ, so the whole-file sha256 the script prints is not `a84c192e…`.
+
 ## Qwen3.5-9B with GPU composites (2026-11-14)
 
 `Qwen3.5-9B_mixed_int4_gpu_composite_v0190.litertlm` (6,024,806,400 B, sha256 `3a2d4029…`) and `Qwen3.5-9B_int8_gpu_composite_v0190.litertlm` (9,168,551,936 B, sha256 `d3c27243…`) on [litert-community/Qwen3.5-9B](https://huggingface.co/litert-community/Qwen3.5-9B) are that model's files for the GPU on LiteRT-LM 0.19.x. They are made the way the [Qwen3.5-4B files below](#qwen35-4b-with-gpu-composites-2026-11-14) are, from `Qwen/Qwen3.5-9B` at `c2022362`. One float export gives both.
