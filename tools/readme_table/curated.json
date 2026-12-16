@@ -192,7 +192,7 @@
   "MiniCPM5-15B-A2.5B-GPU": {
     "task": "chat, Mac GPU",
     "group": 1,
-    "recipe": "REPRODUCE.md#minicpm5-15b-a25b-a-gpu-file-made-from-openbmbs-litert-lm-file-2026-12-08-utc"
+    "recipe": "REPRODUCE.md#minicpm5-15b-a25b-gpu-files-made-from-openbmbs-litert-lm-file-2026-12-08-and-2026-12-15-utc"
   },
   "Ministral-3-3B-Instruct-2512": {
     "task": "chat",
