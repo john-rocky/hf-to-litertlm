@@ -102,3 +102,35 @@ class LockCommand(unittest.TestCase):
         for command in (" ".join(args), shlex.join(args)):
             with self.subTest(command=command):
                 self.replay(f"{convert.PACKAGE_COMMAND} {command}", args, recipe={"id": "int4"})
+
+    def rebuild_verdict(self, status, code):
+        lock = {"command": convert.lock_command(self.repo, self.revision, "text", "int8"),
+                "source": {"repo": self.repo, "revision": self.revision}, "recipe": {"id": "int8"},
+                "converter": {"sha256": "test"}, "toolchain": {}}
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "qwen.lock.json"
+            result = Path(temp) / "verify.json"
+            path.write_text(json.dumps(lock))
+
+            def rebuild(argv):
+                if status is not None:
+                    out = Path(argv[argv.index("--out") + 1])
+                    (out / "convert_report.json").write_text(json.dumps({"status": status}))
+                return SimpleNamespace(returncode=code)
+
+            with patch.object(sys, "argv", ["verify_lock.py", str(path), "--json", str(result)]), \
+                    patch.object(convert, "OUT_ROOT", Path(temp)), \
+                    patch.object(convert, "toolchain_info", return_value={}), \
+                    patch.object(convert, "converter_info", return_value=lock["converter"]), \
+                    patch.object(verify_lock.subprocess, "run", side_effect=rebuild):
+                exit_code = verify_lock.main()
+            return exit_code, json.loads(result.read_text())["verdict"]
+
+    def test_rate_limit_during_rebuild_preserves_exit_75(self):
+        self.assertEqual(self.rebuild_verdict("rate_limited", 75), (75, "rate_limited"))
+
+    def test_rebuild_verdict_comes_from_the_report(self):
+        for status, code, expected in (("failed", 75, (1, "FAIL")), (None, 75, (1, "FAIL")),
+                                       ("rate_limited", 3, (75, "rate_limited"))):
+            with self.subTest(status=status, code=code):
+                self.assertEqual(self.rebuild_verdict(status, code), expected)

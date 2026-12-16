@@ -44,6 +44,8 @@ import sys
 import time
 from pathlib import Path
 
+from hub_retry import check_child, run_child
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 TTS_ENV = REPO_ROOT / "tts"
 EXPORTER = TTS_ENV / "export_qwen3_tts.py"
@@ -98,6 +100,27 @@ def side_env(cmd):
 
 def side_env_vars():
     return {k: v for k, v in os.environ.items() if k not in ("VIRTUAL_ENV", "UV_PROJECT_ENVIRONMENT")}
+
+
+def score_asr(wav_dir, texts, output):
+    from huggingface_hub import snapshot_download, try_to_load_from_cache
+
+    cmd = [ASR_SCORE, wav_dir, texts, "--json", output]
+    # The older TTS environment has no wait for a rate limit, so the main Hub client fetches Whisper and the scorer stays offline.
+    env = dict(side_env_vars(), HF_HUB_OFFLINE="1")
+    whisper = json.loads((TTS_ENV / "voxcpm2" / "sources.json").read_text())["whisper"]
+    cached = [try_to_load_from_cache(whisper["repo"], name, revision=whisper["revision"]) for name in whisper["files"]]
+    if all(isinstance(path, str) for path in cached):
+        cmd += ["--snapshot", str(Path(cached[0]).parent)]
+    else:
+        try:
+            cmd += ["--snapshot", snapshot_download(whisper["repo"], revision=whisper["revision"],
+                                                    allow_patterns=list(whisper["files"]))]
+        except Exception as exc:
+            print(f"Whisper scorer snapshot: {type(exc).__name__}: {exc}", file=sys.stderr)
+    proc = run_child(side_env(cmd), env=env)
+    check_child(proc)
+    return proc.returncode
 
 
 def sha256_file(p):
@@ -189,7 +212,7 @@ def merge_lora(base_dir, adapters, dst):
 
 def run(cv, args, report, info, api, out_dir):
     """The route after convert.py's fetch of the repo info and its gated check. Returns the exit code."""
-    from huggingface_hub import hf_hub_download, snapshot_download
+    from huggingface_hub import hf_hub_download
 
     report["decisions"]["task"] = "tts"
     sha = report["revision"]
@@ -415,14 +438,12 @@ def run(cv, args, report, info, api, out_dir):
         cv.write_report(report)
         asr_json = out_dir / "tts_asr.json"
         asr_json.unlink(missing_ok=True)
-        p = subprocess.run(side_env([ASR_SCORE, wav_dir, work / "gate_texts.json", "--json", asr_json]),
-                           env=side_env_vars(), stderr=subprocess.PIPE, text=True)
-        sys.stderr.write(p.stderr[-2000:])
+        asr_exit = score_asr(wav_dir, work / "gate_texts.json", asr_json)
         asr = json.loads(asr_json.read_text()) if asr_json.exists() else {}
         wers = {f: d["wer"] for f, d in (asr.get("forms") or {}).items()}
         ref_wer = wers.get("ref")
         gate["asr"] = {"model": (asr.get("asr") or {}).get("model"), "wer": wers, "bar": f"ref + {WER_MARGIN}"}
-        asr_ok = p.returncode == 0 and ref_wer is not None and all(
+        asr_ok = asr_exit == 0 and ref_wer is not None and all(
             wers.get(f) is not None and wers[f] <= ref_wer + WER_MARGIN for f in gate["forms"])
         gate["asr"]["pass"] = asr_ok
         gate["pass"] = gate["pass"] and asr_ok

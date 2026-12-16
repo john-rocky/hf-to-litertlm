@@ -205,7 +205,22 @@ the flatbuffer conversion, `quantize_model` and the packaging). The op is taken 
 hint, and a row is added only with a measured case (hybrid model_type without model_ext → the family recipe or
 litert-torch main; a data-dependent guard in torch.export; a 429 from the Hub), else a refusal's own action, else a
 model request on this repository with the failure line. `convert_report.json["failure"]` also carries the seconds and
-the toolchain id. Exit codes: 2 = refused or stopped before any download, 3 = any later failure (a file whose hash differs from the Hub's included), 1 = gate or check.
+the toolchain id.
+
+| Exit code | Meaning |
+| --- | --- |
+| 0 | Conversion completed successfully |
+| 1 | Gate or check failed |
+| 2 | Refused or stopped before download |
+| 3 | Conversion failed, including source checksum mismatches and timeouts |
+| 75 | The Hub still returned HTTP 429 after two waits. The report status is `rate_limited`. Run the same command again later. |
+
+On HTTP 429, the converter waits and resends the original read, including any redirects. This applies when the
+original or final host is a Hub host, or the final host ends in `.hf.co` or `.huggingface.co`. The delay comes from
+`Retry-After` (seconds or an HTTP date), then the Hub's `RateLimit` reset, or 300 seconds by default. Each wait is
+between 1 and 330 seconds, with two waits per read even across the Hub client's own retries (for example, on HTTP
+503). Those retries can add their own backoff. `--max-minutes` includes all waits. If the source-reference file
+listing returns 429, a usable cached snapshot skips the waits for that listing.
 
 ## Raising the toolchain (the only direction)
 

@@ -5,6 +5,7 @@ import io
 import json
 from pathlib import Path
 
+from hub_retry import run_cli
 from source_reference import encode_text, fetch, load_model, rebuilt_sentencepiece, reply, stop_ids
 
 OPENINGS = (
@@ -186,4 +187,4 @@ def main():
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(run_cli(main))

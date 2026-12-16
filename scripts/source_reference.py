@@ -51,6 +51,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from check_bundle import PROMPT as ECHO_PROMPT  # noqa: E402
+from hub_retry import HubRateLimit, on_first_limit, run_cli  # noqa: E402
 from verify_quality import QUESTIONS, SUFFIX, THOUGHT_TAGS, answer_ok, degenerate, strip_think  # noqa: E402
 
 RETRY_TOKENS = 1200  # verify_quality.py: an empty final answer is asked again with this many more tokens
@@ -242,29 +243,68 @@ def top_level(names, index=None):
 def fetch(model, revision):
     """The snapshot directory with the files top_level picks; from the local cache alone when the Hub cannot be
     reached (convert.py has fetched the same revision before it runs this)."""
-    from huggingface_hub import HfApi, snapshot_download
-    try:
-        names = HfApi().list_repo_files(model, revision=revision)
-        local = False
-    except Exception:  # noqa: BLE001 — an outage or rate limit: the converter's own download is in the cache
-        names = None
-        local = True
+    from huggingface_hub import HfApi, get_cached_repo_tree, snapshot_download
+    from huggingface_hub.errors import CachedRepoTreeNotFoundError
 
     def get(patterns):
-        if local:
-            return Path(snapshot_download(model, revision=revision, local_files_only=True))
         return Path(snapshot_download(model, revision=revision, allow_patterns=[literal(n) for n in patterns]))
 
-    if names is None:
-        snap = get(None)
-        names = [p.name for p in snap.iterdir() if p.is_file()]
+    def cached():
+        # The Hub may know about unrelated files that were never downloaded.
+        return Path(snapshot_download(model, revision=revision, local_files_only=True,
+                                      allow_patterns=["config.json"]))
+
+    def weight_shards(snap, names, weight="model.safetensors"):
+        idx = snap / (weight + ".index.json")
+        if weight not in names and idx.is_file():
+            return sorted(set((json.loads(idx.read_text()).get("weight_map") or {}).values()))
+        return []
+
+    def complete_cache():
+        try:
+            snap = cached()
+            files = {p.name for p in snap.iterdir() if p.is_file()}
+            try:
+                names = {entry.path for entry in get_cached_repo_tree(model, revision=revision)}
+            except CachedRepoTreeNotFoundError:
+                names = files
+            shards = weight_shards(snap, names)
+            needed = set(top_level(names, shards)) | set(shards)
+            has_weights = "model.safetensors" in files or bool(shards)
+            if not has_weights:
+                bin_shards = weight_shards(snap, names, "pytorch_model.bin")
+                needed.update(bin_shards)
+                has_weights = "pytorch_model.bin" in files or bool(bin_shards)
+            if not all((snap / name).is_file() for name in needed):
+                return None
+        except Exception:  # The listing's rate limit takes precedence over a cache miss.
+            return None
+        has_tokenizer = (any(name in {"tokenizer.json", "vocab.txt"} or name.endswith((".model", ".tiktoken"))
+                             for name in files) or {"vocab.json", "merges.txt"}.issubset(files))
+        return snap if "config.json" in files and has_weights and has_tokenizer else None
+
+    class CachedSource(Exception):
+        pass
+
+    def try_cache():
+        if (snap := complete_cache()) is not None:
+            raise CachedSource(snap)
+
+    try:
+        with on_first_limit(try_cache):
+            names = HfApi().list_repo_files(model, revision=revision)
+    except CachedSource as hit:
+        return hit.args[0]
+    except HubRateLimit:
+        if (snap := complete_cache()) is not None:
+            return snap
+        raise
+    except Exception:  # An outage or offline mode can use the converter's cached snapshot.
+        return cached()
+
     first = [n for n in top_level(names) if not n.endswith(".safetensors")]
     snap = get(first)
-    idx = snap / "model.safetensors.index.json"
-    index = None
-    if "model.safetensors" not in names and idx.exists():  # the index matters only without the single file
-        index = sorted(set((json.loads(idx.read_text()).get("weight_map") or {}).values()))
-    return get(top_level(names, index))
+    return get(top_level(names, weight_shards(snap, names)))
 
 
 SCREEN_TOKENS = 128  # maximum new tokens in the initial probe
@@ -519,4 +559,4 @@ def run_reference(a, snap, cfg):
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(run_cli(main))

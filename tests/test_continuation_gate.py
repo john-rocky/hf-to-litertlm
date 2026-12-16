@@ -216,7 +216,7 @@ class ContinuationGate(unittest.TestCase):
                 gate_json = out / "gate.json"
                 gate_json.write_text('{"passed": true}')
 
-                def run(cmd):
+                def run(cmd, **kwargs):
                     self.assertEqual(Path(cmd[1]).name, "verify_continuation.py")
                     self.assertEqual(cmd[2:-1], [str(bundle), str(source), "--revision", "pinned", "--json"])
                     if writes_result:
@@ -253,7 +253,7 @@ class ContinuationGate(unittest.TestCase):
                           decisions=dict(params=6_773_124_144, remote_recipe={"model_type": "olala"},
                                          reference=reference))
 
-            def run(cmd):
+            def run(cmd, **kwargs):
                 self.assertEqual(Path(cmd[1]).name, "verify_continuation.py")
                 self.assertEqual(cmd[-2:], ["--reference", str(convert.REPO_ROOT / reference)])
                 Path(cmd[cmd.index("--json") + 1]).write_text('{"passed": true}')

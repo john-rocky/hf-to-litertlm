@@ -14,7 +14,7 @@
    header's uuid / creation_timestamp of both files; the rebuilt file is kept for a closer look
    (tools/tfl_compare/ compares two TFLite sections).
 
-Exit 0 = MATCH, 1 = DIFF or FAIL.
+Exit 0 = MATCH, 1 = DIFF or FAIL, 75 = rate limited during rebuild.
 """
 import argparse
 import json
@@ -28,6 +28,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import convert  # noqa: E402  (toolchain_info, converter_info, REPO_ROOT, OUT_ROOT)
+from hub_retry import EXIT_CODE as RATE_LIMIT_EXIT  # noqa: E402
 
 
 def toolchain_diffs(want, have):
@@ -141,6 +142,14 @@ def main():
     t0 = time.time()
     proc = subprocess.run(cmd)
     result["rebuild_seconds"] = round(time.time() - t0)
+    try:
+        rebuild_report = json.loads((tmp / "convert_report.json").read_text())
+    except (OSError, ValueError):
+        rebuild_report = None
+    if isinstance(rebuild_report, dict) and rebuild_report.get("status") == "rate_limited":
+        result.update(verdict="rate_limited", rebuild_dir=str(tmp))
+        _write(args.json, result)
+        return RATE_LIMIT_EXIT
     new_lock = tmp / lock_file
     if proc.returncode != 0 or not new_lock.exists():
         print(f"FAIL rebuild: scripts/convert.py exit {proc.returncode} (output kept in {tmp})")

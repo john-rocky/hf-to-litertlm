@@ -6,7 +6,8 @@ import shutil
 import subprocess
 import tarfile
 from tempfile import TemporaryDirectory
-from urllib.request import urlopen
+
+from hub_retry import urlopen
 
 ROOT = Path(__file__).resolve().parents[1]
 WORK = ROOT / "voice_isolator_work"

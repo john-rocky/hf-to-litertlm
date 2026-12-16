@@ -164,7 +164,7 @@ class Applies(unittest.TestCase):
                                     for label, q, _ in QUESTIONS]}
         self.real_run = cv.subprocess.run
 
-        def fake_run(cmd, text=True, capture_output=False, errors=None):
+        def fake_run(cmd, **kwargs):
             self.calls.append(cmd)
             Path(cmd[3]).write_text(json.dumps(self.written))
             return SimpleNamespace(returncode=0, stdout="", stderr="")
@@ -211,7 +211,7 @@ class Applies(unittest.TestCase):
         self.assertIn("names other/", r["source_reference"]["error"])
 
     def test_failed_run_recorded(self):
-        cv.subprocess.run = lambda cmd, text=True, capture_output=False, errors=None: SimpleNamespace(
+        cv.subprocess.run = lambda cmd, **kwargs: SimpleNamespace(
             returncode=1, stdout="", stderr="Traceback ...\nValueError: unknown model_type\n")
         r = self.report()
         self.assertIsNone(cv.source_reference(self.args, r, self.out, 512, plain=True))
@@ -273,7 +273,7 @@ class Screen(unittest.TestCase):
         flags all claiming no loop; the labels in `marked` have a special token inside."""
         ends = {"end": [7, 7, 2], "budget": [7] * 502, "cut": [7] * 128}
 
-        def run(cmd, text=True, capture_output=False, errors=None):
+        def run(cmd, **kwargs):
             self.calls.append(cmd)
             rows = [{"label": label, "messages": [{"role": "user", "content": q + SUFFIX}], "prompt_ids": [5] * 10,
                      "decoded_text": answers[label][0], "reply_ids": ends[answers[label][1]],
@@ -387,8 +387,8 @@ class Screen(unittest.TestCase):
             if fields.get("applies", 0) is None:
                 real = cv.subprocess.run
 
-                def without_key(cmd, text=True, capture_output=False, errors=None, real=real):
-                    res = real(cmd, text, capture_output)
+                def without_key(cmd, real=real, **kwargs):
+                    res = real(cmd, **kwargs)
                     data = json.loads(Path(cmd[3]).read_text())
                     del data["applies"]
                     Path(cmd[3]).write_text(json.dumps(data))

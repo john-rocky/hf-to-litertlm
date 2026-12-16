@@ -7,7 +7,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from urllib.request import urlopen
+from hub_retry import urlopen
 
 ROOT = Path(__file__).resolve().parents[1]
 WORK = ROOT / "tts/vieneu"

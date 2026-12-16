@@ -108,7 +108,8 @@ adaptation for the runtime). It adds only:
 
 Exit codes: 0 = converted and gate passed, 1 = converted but gate (or check) failed,
 2 = stopped at the entry gate (fetch / gate stage; refusals also print their JSON),
-3 = failed in the pipeline (load / trace / convert / quantize / bundle, or past --max-minutes).
+3 = failed in the pipeline (load / trace / convert / quantize / bundle, or past --max-minutes),
+75 = Hub rate limit persisted after two waits.
 Every run writes <out>/convert_report.json with the decisions taken.
 """
 import argparse
@@ -134,6 +135,7 @@ from chat_turns import (check_in_child as check_chat_turns, failure_message as c
 from runtime_tokenizer import clear_tokenizer_batch_options  # noqa: E402
 from source_files import verified_tree_files  # noqa: E402
 from failure_line import failure, first_line, format_line  # noqa: E402
+import hub_retry  # noqa: E402
 from verify_quality import DEFAULT_VERIFIER  # noqa: E402
 import asr_route  # noqa: E402
 import trelis_stream_route  # noqa: E402
@@ -2532,8 +2534,26 @@ def uses_continuation_gate(decisions):
 
 
 def main():
-    with ExitStack() as sources:
-        return convert_model(sources)
+    try:
+        with ExitStack() as sources:
+            return convert_model(sources)
+    except hub_retry.HubRateLimit as exc:
+        what = str(exc)
+        line = format_line("fetch", what, hub_retry.HINT)
+        if _REPORT is not None:
+            _REPORT.update(status="rate_limited", stage="fetch", failure={
+                "stage": "fetch", "what": what, "op": None, "hint": hub_retry.HINT,
+                "line": line, **failure_fields()})
+            write_report(_REPORT)
+        if not exc.reported:
+            print(line, file=sys.stderr)
+        sys.exit(hub_retry.EXIT_CODE)
+
+
+def cleanup_source(path, description, report):
+    if report["status"] != "built":  # A successful --no-gate run keeps its source as before.
+        shutil.rmtree(path, ignore_errors=True)
+        print(f"removed temporary {description} dir {path} (--keep-merged retains it)")
 
 
 def convert_model(sources):
@@ -2755,6 +2775,7 @@ def convert_model(sources):
     write_report(report)
     # hf_xet stalls on multi-GB downloads on this host; plain HTTP is set before the import
     os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
+    hub_retry.install()
     if trelis:
         sys.exit(trelis_stream_route.run(sys.modules[__name__], args, report, out_dir))
     if overtone:
@@ -2913,6 +2934,8 @@ def convert_model(sources):
         if not args.check:
             merged_dir = download_and_merge_adapter(report, args.model, base_id, out_dir,
                                                     sha, base_info.sha)
+            if not args.keep_merged:
+                sources.callback(cleanup_source, merged_dir, "merged", report)
     elif not any(f.endswith(".safetensors") or f.endswith(".bin") for f in files):
         refuse(report, "no_weights",
                "no safetensors/bin weight files in the repo",
@@ -2954,11 +2977,15 @@ def convert_model(sources):
         if cfg.get("model_type") == "zamba2":
             zamba2_preport_guard(report, cfg)
         normalized_dir = normalize_static_alpha_rope(report, args.model, cfg, out_dir, sha, check=args.check)
+        if normalized_dir and not args.keep_merged:
+            sources.callback(cleanup_source, normalized_dir, "source", report)
         if cfg.get("model_type") == "qwen3_vl":
             if args.check:
                 report["decisions"]["vlm_text_extraction"] = "would_extract_qwen3_text"
             else:
                 normalized_dir = extract_qwen3vl_text(report, args.model, cfg, out_dir, sha)
+                if normalized_dir and not args.keep_merged:
+                    sources.callback(cleanup_source, normalized_dir, "source", report)
 
     # ---------------- opt-ins ----------------
     params = getattr(getattr(base_info or info, "safetensors", None), "total", None)
@@ -3461,9 +3488,9 @@ def source_screen(args, report, out_dir, max_tokens, plain):
     stage, report["stage"] = report.get("stage"), "generate"
     write_report(report)  # a --max-minutes kill names this stage
     t0 = time.time()
-    proc = subprocess.run(cmd, text=True, errors="replace", capture_output=True)
+    proc = hub_retry.run_child(cmd, capture_stdout=True)
     sys.stdout.write(proc.stdout)
-    sys.stderr.write(proc.stderr)
+    hub_retry.check_child(proc)
     report["stage"] = stage
     err = data = None
     looping = []
@@ -3518,9 +3545,9 @@ def run_reference(args, report, out_dir, stem, options, description):
     print(f"the source model on {description}: " + " ".join(cmd[2:]))
     stage, report["stage"] = report.get("stage"), "generate"
     write_report(report)
-    proc = subprocess.run(cmd, text=True, errors="replace", capture_output=True)
+    proc = hub_retry.run_child(cmd, capture_stdout=True)
     sys.stdout.write(proc.stdout)
-    sys.stderr.write(proc.stderr)
+    hub_retry.check_child(proc)
     report["stage"] = stage
     return path, proc
 
@@ -3771,7 +3798,12 @@ def finish_conversion(args, report, out_dir, bundle, lock, lock_path, *, recipe=
             # remote code is not loaded here: the recipe's continuations measured from the author's code
             cmd += ["--reference", str(Path(args.reference).resolve())]
         print("exit gate: raw-text continuations against the float32 source (CPU, greedy)", flush=True)
-        proc = subprocess.run(cmd)
+        try:
+            proc = hub_retry.run_child(cmd)
+            hub_retry.check_child(proc)
+        except hub_retry.HubRateLimit:
+            own_gate.unlink(missing_ok=True)
+            raise
         gate = json.loads(own_gate.read_text()) if own_gate.is_file() else {}
         passed = proc.returncode == 0 and gate.get("passed") is True
         report["gate"] = {k: v for k, v in gate.items() if k != "prompts"}
@@ -3930,12 +3962,6 @@ def finish_conversion(args, report, out_dir, bundle, lock, lock_path, *, recipe=
         if comparison_missing(args, report, failed["what"]):
             failed["what"] += f"; no comparison with the source model: {reason}"
         failed["line"] = format_line(failed["stage"], failed["what"], failed["hint"])
-    if merged_dir and not args.keep_merged:
-        shutil.rmtree(merged_dir, ignore_errors=True)
-        print(f"removed temporary merged dir {merged_dir} (--keep-merged retains it)")
-    if normalized_dir and not args.keep_merged:
-        shutil.rmtree(normalized_dir, ignore_errors=True)
-        print(f"removed temporary source dir {normalized_dir} (--keep-merged retains it)")
     digest = report["bundle_sha256"] = sha256_file(bundle)
     tmp = None
     lock_note = ""

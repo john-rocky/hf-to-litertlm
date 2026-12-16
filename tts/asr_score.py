@@ -1,6 +1,6 @@
 """The TTS gate's intelligibility score: Whisper transcribes the author's audio and the LiteRT audio of the same texts.
 
-    uv run --frozen --project tts python tts/asr_score.py <wav dir> <texts json> --json asr.json
+    uv run --frozen --project tts python tts/asr_score.py <wav dir> <texts json> --json asr.json [--snapshot DIR]
 
 <wav dir> holds ref_<i>_s<seed>.wav (the author's qwen-tts output, sampled) and <form>_<i>_s<seed>.wav
 (tts/gate_qwen3_tts.py's sampled runs of each talker form). A quantized talker does not repeat the float model's
@@ -37,6 +37,7 @@ def main():
     ap.add_argument("wav_dir")
     ap.add_argument("texts")
     ap.add_argument("--json", required=True)
+    ap.add_argument("--snapshot", help="local snapshot of the pinned Whisper scorer")
     a = ap.parse_args()
     import librosa
     import soundfile as sf
@@ -44,7 +45,8 @@ def main():
     from transformers import pipeline
 
     torch.set_num_threads(8)
-    asr = pipeline("automatic-speech-recognition", model=ASR[0], revision=ASR[1], device="cpu")
+    source = {"model": a.snapshot} if a.snapshot else {"model": ASR[0], "revision": ASR[1]}
+    asr = pipeline("automatic-speech-recognition", **source, device="cpu")
     texts = json.loads(Path(a.texts).read_text())
     wd = Path(a.wav_dir)
     files = {}  # form -> [(text index, path)], from <form>_<i>[_s<seed>].wav

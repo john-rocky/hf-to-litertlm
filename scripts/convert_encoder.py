@@ -18,6 +18,8 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from hub_retry import run_cli
+
 ROOT = Path(__file__).resolve().parents[1]
 ENGINE = ROOT / "embedding_engine_work"
 sys.path.insert(0, str(ENGINE))
@@ -1276,4 +1278,4 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(run_cli(main))

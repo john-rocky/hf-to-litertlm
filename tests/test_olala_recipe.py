@@ -48,6 +48,7 @@ class OlalaRecipe(unittest.TestCase):
             argv = ["convert.py", model, "--revision", revision, "--recipe", "gpu", "--out", str(out)]
             with (
                 patch.dict(sys.modules, {"huggingface_hub": hub, "huggingface_hub.utils": hub_utils}),
+                patch.object(convert.hub_retry, "install"),
                 patch.object(sys, "argv", argv),
                 patch.object(convert, "hub_text", side_effect=lambda _model, name, _rev: files[name]),
                 patch.object(convert, "native_model_type", return_value=False),

@@ -11,6 +11,7 @@ import uuid
 from pathlib import Path
 
 from chat_turns import check_conversation, failure_message, packed_llm_metadata
+from hub_retry import check_child, run_child
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "qwen35vl_work"
@@ -223,7 +224,7 @@ def run(cv, args, report, info, api, out_dir, cfg):
     cv.verify_source(report, api, args.model, sha, snap, metadata, cached)
     stage("template")
     sys.path.insert(0, str(SCRIPTS))
-    from fixtures import ARCHIVE, IMAGES
+    from fixtures import IMAGES
     from vision_ops import op_hist
 
     try:
@@ -256,10 +257,14 @@ def run(cv, args, report, info, api, out_dir, cfg):
                  "TEXT_REFERENCE POS1D PYTHONPATH").split()  # only the decoder export gets PYTHONPATH
     base_env = {k: v for k, v in os.environ.items() if k not in overrides}
 
-    def command(argv, *, check=True, raise_error=False, **env):
+    def command(argv, *, check=True, raise_error=False, hub_read=False, **env):
         line = " ".join(map(str, argv))
         print("+", line, flush=True)
-        rc = subprocess.run(argv, env={**base_env, **env}).returncode
+        run = run_child if hub_read else subprocess.run
+        proc = run(argv, env={**base_env, **env})
+        if hub_read:
+            check_child(proc)
+        rc = proc.returncode
         if rc and check:
             if raise_error:
                 raise subprocess.CalledProcessError(rc, line)
@@ -291,7 +296,7 @@ def run(cv, args, report, info, api, out_dir, cfg):
             command(fetch)
         command([*git, "checkout", "--detach", TORCH_REV])
         command([*git, "apply", PATCH])
-        command([sys.executable, SCRIPTS / "fixtures.py", fixtures])
+        command([sys.executable, SCRIPTS / "fixtures.py", fixtures], hub_read=True)
 
         fixture_hashes = {name: cv.sha256_file(fixtures / name) for name in IMAGES}
         stage("convert")

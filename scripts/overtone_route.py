@@ -7,7 +7,8 @@ import subprocess
 import sys
 import tarfile
 from tempfile import TemporaryDirectory
-from urllib.request import urlopen
+
+from hub_retry import urlopen
 
 ROOT = Path(__file__).resolve().parents[1]
 WORK = ROOT / "overtone_work"

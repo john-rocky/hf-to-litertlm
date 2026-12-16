@@ -26,7 +26,10 @@ import os
 import re
 import sys
 import time
-import urllib.request
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from hub_retry import run_cli, urlopen  # noqa: E402
 
 DUMMY = ("https://huggingface.co/datasets/hf-internal-testing/librispeech_asr_dummy/resolve/"
          "5be91486e11a2d616f4ec5db8d3fd248585ac07a/clean/validation-00000-of-00001.parquet")
@@ -65,7 +68,7 @@ def dummy_clips(cache, n, parquet=None):
         os.makedirs(cache, exist_ok=True)
         path = os.path.join(cache, "librispeech_asr_dummy_clean_validation.parquet")
     if not (os.path.exists(path) and hashlib.sha256(open(path, "rb").read()).hexdigest() == DUMMY_SHA256):
-        with urllib.request.urlopen(DUMMY, timeout=120) as r:
+        with urlopen(DUMMY, timeout=120) as r:
             data = r.read()
         if hashlib.sha256(data).hexdigest() != DUMMY_SHA256:
             raise RuntimeError("the LibriSpeech dummy parquet does not match its pinned sha256")
@@ -169,7 +172,7 @@ def main():
 
 if __name__ == "__main__":
     try:
-        sys.exit(main())
+        sys.exit(run_cli(main, install_http=False))
     except Exception as e:  # noqa: BLE001 — one FAIL line, like scripts/convert.py
         print(f"FAIL smoke: [{STEP[0]}] {type(e).__name__}: {str(e).splitlines()[0] if str(e) else ''}",
               file=sys.stderr)

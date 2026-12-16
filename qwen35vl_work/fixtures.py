@@ -37,4 +37,7 @@ if __name__ == "__main__":
     import sys
     from pathlib import Path
 
-    prepare(Path(sys.argv[1]))
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+    from hub_retry import run_cli
+
+    sys.exit(run_cli(prepare, Path(sys.argv[1])))

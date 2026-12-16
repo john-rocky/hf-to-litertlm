@@ -27,6 +27,7 @@ PAYLOAD = [
     "scripts/convert.py", "scripts/source_files.py", "scripts/verify_lock.py", "scripts/curated_build.py", "scripts/check_bundle.py",
     "scripts/verify_quality.py", "scripts/litert_lm_cli_verifier.py", "scripts/verify_continuation.py",
     "scripts/chat_template_dual.py", "scripts/chat_turns.py", "scripts/failure_line.py", "scripts/failure_hints.json",
+    "scripts/hub_retry.py",
     "scripts/chronos3_route.py", "chronos3_work/export.py", "chronos3_work/check.py", "chronos3_work/forecast.py",
     "chronos3_work/fixtures/reference.py", "chronos3_work/fixtures/series.csv", "tools/gpu_graph/fc_int8.py",
     "scripts/mrt3_route.py", "docs/mrt3.md", "docs/mrt2.md",

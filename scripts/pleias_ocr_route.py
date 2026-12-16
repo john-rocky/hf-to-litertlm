@@ -6,7 +6,8 @@ import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
-from urllib.request import urlopen
+
+from hub_retry import urlopen
 
 ROOT = Path(__file__).resolve().parents[1]
 WORK = ROOT / "pleias_ocr_work"
