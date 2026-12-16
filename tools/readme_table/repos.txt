@@ -120,3 +120,4 @@ litert-community/Kimi-Linear-48B-A3B-Instruct
 litert-community/KLM-1.6-Chat
 mlboydaisuke/qwen3_asr_1.7b_ko-LiteRT
 mlboydaisuke/MiniCPM5-15B-A2.5B-GPU-LiteRT
+litert-community/MiniTranslator-2B

@@ -289,6 +289,11 @@
     "group": 3,
     "recipe": "REPRODUCE.md#qwen35-gateddeltanet--attention-hybrid--first-qwen35-in-litert-form"
   },
+  "MiniTranslator-2B": {
+    "task": "translation, Chinese, English and 20 more languages",
+    "group": 2,
+    "recipe": "REPRODUCE.md#minitranslator-2b-int8-with-gpu-composites-for-litert-lm-020-2026-12-16"
+  },
   "Qwen3.5-2B": {
     "task": "chat; separate image file",
     "group": 3,
