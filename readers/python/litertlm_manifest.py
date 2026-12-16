@@ -158,6 +158,7 @@ def fetch_manifest(repo: str, revision: str = "main", timeout: float = 30.0) -> 
         with urllib.request.urlopen(url, timeout=timeout) as res:
             text = res.read().decode("utf-8")
     except urllib.error.HTTPError as err:
+        err.close()
         raise ValueError(f"no litertlm_manifest.json at {url} (HTTP {err.code})") from err
     m = parse_manifest(text)
     # A copied manifest can still name its origin; downloads belong to the fetch source.

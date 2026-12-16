@@ -6,7 +6,7 @@ Three dependency-free readers for [`litertlm_manifest.json`](../manifest/SCHEMA.
 |---|---|---|
 | `litertlm-manifest` (TypeScript) | [`ts/`](ts/) | 0.2.3 source; `npm test` (25 tests, including shipped manifests) |
 | `litertlm_manifest` (Dart) | [`dart/`](dart/) | 0.2.3 source; `dart test` (22 tests against the same fixtures, Dart 3.13) |
-| `litertlm_manifest` (Python) | [`python/`](python/) | source only; `python3 -m unittest` (25 tests against the same fixtures, tested on Python 3.14, written for 3.10+, standard library only) |
+| `litertlm_manifest` (Python) | [`python/`](python/) | source only; `python3 -m unittest` (25 tests against the same fixtures, tested on Python 3.10–3.14, standard library only) |
 
 Distribution is through this repository's source. As of 2026-09-08, neither reference package name is published on npm or pub.dev; the version fields identify the source, not a registry release. See each package README for local installation and its changelog for the changes in this source version.
 
