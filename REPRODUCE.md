@@ -45,6 +45,22 @@ matching tokens in total pass an opening. Six of eight openings must pass. The p
 prefix lengths are in `gate.json`. For this revision the int8 bundle passed on eight openings and int4 on seven.
 A copy of the int8 file with the output projection shifted by one vocabulary row passed on zero.
 
+## MiniCPM5-2B int8 with two prefill lengths (2026-12-16)
+
+`MiniCPM5-2B_int8_v0200.litertlm` (2,563,817,472 B, sha256 `b7e9f597…`), the second int8 file for [litert-community/MiniCPM5-2B](https://huggingface.co/litert-community/MiniCPM5-2B), keeps the decode graph, tokenizer and chat template of `MiniCPM5-2B_int8.litertlm` and replaces its prefill graph with two freshly exported ones, for 128 and 1,024 tokens, with GPU composites. All three graphs share one copy of the weights, in a TFLiteWeights section. The file declares LiteRT-LM 0.19.0 as its minimum.
+
+Run on Linux x86-64 from the repository root with CPython 3.12, Bash, curl, tar and sha256sum. Allow 48 GiB of RAM and 40 GiB of disk, and choose a fresh output directory.
+
+```sh
+bash scripts/rebuild_minicpm5_2b_int8_v0200.sh OUTDIR
+```
+
+The script downloads these inputs at fixed revisions and checks their sha256: `openbmb/MiniCPM5-2B` at `42433e90`, the published `MiniCPM5-2B_int8.litertlm` at `ad9c1b58`, litert-torch at `b242d058`, LiteRT's external-weight tool at `8761012b`, and LiteRT-LM's `models/minicpm5` metadata at `d5077e4e`. The Python packages come from `minicpm5_work/int8_v0200/*.lock`.
+
+It prints the sha256 of every section beside the expected value and stops if one differs. The header's UUID and creation time are new in each build, so the whole-file sha256 differs from `b7e9f597…`.
+
+Checked on 2026-12-16 (UTC) on an AMD Ryzen 7 5800X (Linux, x86-64) with Python 3.12.3, from a fresh copy of this repository with this entry's script and an empty home directory. The command exited 0 in 14 min 23 s with a peak resident size of 29.74 GiB. All five sections matched (LlmMetadataProto `28ece1ef…`, ExecutorMetadataProto `8203acde…`, HF_Tokenizer_Zlib `61a39298…`, TFLiteModel `1d40ac50…`, TFLiteWeights `8c7b943e…`).
+
 ## MiniTranslator-2B int8 with GPU composites for LiteRT-LM 0.20 (2026-12-16)
 
 [`MiniTranslator-2B_int8_v0200.litertlm`](https://huggingface.co/litert-community/MiniTranslator-2B/blob/a982b947b9c24f5102d0a1e8340a7be5dd545efd/MiniTranslator-2B_int8_v0200.litertlm) (2,559,770,624 B, sha256 `a84c192e…`) comes from the original int8 bundle at `34c3c72b04`. The script below, written for this input only, shortens the KV cache to 2,048 tokens, adds `prefill_1024` alongside `prefill_128` and rewrites the cache updates and attention products as GPU composites. In LlmMetadata it sets `max_num_tokens` to 2048 and `llm_model_type` to `minicpm5`. The weights, tokenizer and executor metadata keep their original bytes.
