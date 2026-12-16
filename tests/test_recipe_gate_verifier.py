@@ -51,6 +51,7 @@ class RecipeGateVerifier(unittest.TestCase):
                 patch.object(convert, "DEFAULT_VERIFIER", self.mac_verifier), \
                 patch.object(convert, "resolve_litert_lm_cli", return_value=self.cli), \
                 patch.object(convert, "converter_info", return_value={"repo_commit": "commit"}), \
+                patch.object(convert, "check_chat_turns", return_value={"passed": True, "turns": [{}, {}, {}]}), \
                 patch.object(subprocess, "run", side_effect=run_gate) as run, \
                 patch.object(check_bundle, "check", return_value=check), \
                 self.assertRaises(SystemExit) as stopped:

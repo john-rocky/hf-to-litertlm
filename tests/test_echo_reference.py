@@ -55,6 +55,7 @@ class EchoReference(unittest.TestCase):
                 return subprocess.CompletedProcess(cmd, returncode, text, "error loading" if returncode else "")
 
             with patch.object(check_bundle, "resolve_cli", return_value="test-cli"), \
+                    patch.object(convert, "check_chat_turns", return_value={"passed": True, "turns": [{}, {}, {}]}), \
                     patch.object(subprocess, "run", side_effect=run), self.assertRaises(SystemExit) as stopped:
                 lock = {"recipe": {"export_kwargs": {"cache_length": 4096}}}
                 convert.finish_conversion(args, report, out, bundle, lock, out / "lock.json")

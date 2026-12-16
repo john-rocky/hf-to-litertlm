@@ -115,7 +115,6 @@ import argparse
 from contextlib import ExitStack, contextmanager
 import datetime
 import hashlib
-import io
 import json
 import os
 import re
@@ -129,6 +128,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from bundle_types import export_bundle, pack_bundle  # noqa: E402
+from chat_turns import TIMEOUT as CHAT_TURN_TIMEOUT  # noqa: E402
+from chat_turns import (check_in_child as check_chat_turns, failure_message as chat_turn_failure,
+                        packed_llm_metadata, skipped as skip_chat_turns)  # noqa: E402
 from runtime_tokenizer import clear_tokenizer_batch_options  # noqa: E402
 from source_files import verified_tree_files  # noqa: E402
 from failure_line import failure, first_line, format_line  # noqa: E402
@@ -510,22 +512,6 @@ def hybrid_gate_backend(report, cfg):
                "litert-torch.git' (measured 2026-08-24 @ 8379afb)")
     report["decisions"]["gate_backend"] = "cpu"
     return "cpu"
-
-
-def packed_llm_metadata(bundle):
-    """Read only the metadata section, even for a multi-GB bundle."""
-    from litert_lm_builder.litertlm_header_schema_py_generated import AnySectionDataType
-    from litert_lm_builder.litertlm_peek import read_litertlm_header
-    from litert_lm_builder.runtime.proto.llm_metadata_pb2 import LlmMetadata
-
-    sections = read_litertlm_header(str(bundle), io.StringIO()).SectionMetadata()
-    for i in range(sections.ObjectsLength()):
-        section = sections.Objects(i)
-        if section.DataType() == AnySectionDataType.LlmMetadataProto:
-            with bundle.open("rb") as f:
-                f.seek(section.BeginOffset())
-                return LlmMetadata.FromString(f.read(section.EndOffset() - section.BeginOffset()))
-    return None
 
 
 def ensure_thought_channel(bundle, report):
@@ -3633,6 +3619,7 @@ def finish_conversion(args, report, out_dir, bundle, lock, lock_path, *, recipe=
                       gate_backend=None, is_think=False, merged_dir=None, normalized_dir=None,
                       continuation_source=None, family_source=None):
     if args.no_gate:
+        report.setdefault("chat_turns", skip_chat_turns("--no-gate"))
         report["status"] = "built"
         report["stage"] = None
         if family_source:
@@ -3810,6 +3797,24 @@ def finish_conversion(args, report, out_dir, bundle, lock, lock_path, *, recipe=
             if "source_echo" in checked:
                 lock["check"]["source_echo"] = checked["source_echo"]
 
+    if "chat_turns" not in report:
+        task = decisions.get("task") or (lock or {}).get("task") or getattr(args, "task", None) or "text"
+        if task != "text":
+            report["chat_turns"] = skip_chat_turns(f"task {task} does not use the text chat check")
+        elif args.smoke:
+            report["chat_turns"] = skip_chat_turns("--smoke")
+        elif not passed or report.get("image_gate", {}).get("passed") is False:
+            report["chat_turns"] = skip_chat_turns("an earlier gate failed")
+        elif not checked["pass"]:
+            report["chat_turns"] = skip_chat_turns("the echo check failed")
+        else:
+            report["stage"] = "generate"
+            write_report(report)
+            report["chat_turns"] = check_chat_turns(bundle, errors_only=continuation)
+            if report["chat_turns"].get("skipped"):
+                print(f"three-turn chat: not completed: {report['chat_turns']['skipped']}")
+    chat = report["chat_turns"]
+    chat_failed = chat["passed"] is False
     gate_field = {"gate": {"file": gate_json.name, "sha256": sha256_file(gate_json)}} if gate_json.is_file() else {}
     if lock is not None and (report["check"] is not None or gate_field):
         lock.update(gate_field)
@@ -3822,7 +3827,7 @@ def finish_conversion(args, report, out_dir, bundle, lock, lock_path, *, recipe=
         report["status"] = "smoke_pass" if passed else "smoke_failed"
     elif not passed or not report.get("image_gate", {}).get("passed", True):
         report["status"] = "converted_gate_failed"
-    elif not checked["pass"]:
+    elif not checked["pass"] or chat_failed:
         report["status"] = "converted_check_failed"
     else:
         report["status"] = "converted_pass"
@@ -3835,6 +3840,10 @@ def finish_conversion(args, report, out_dir, bundle, lock, lock_path, *, recipe=
             **failure_fields())
     elif args.smoke or (passed and not checked["pass"]):
         report["failure"] = checked.get("failure") and {**checked["failure"], **failure_fields()}
+    elif passed and chat_failed:
+        what, hint = chat_turn_failure(chat)
+        report["failure"] = {"stage": "generate", "what": what, "op": None, "hint": hint,
+                             "line": format_line("generate", what, hint), **failure_fields()}
     elif not passed:
         g = report["gate"] or {}
         source = report.get("source_reference") or {}
@@ -3950,8 +3959,8 @@ def prepare_template(report, export_src, out_dir):
             pass
     proof, final = prove(tmpl, tokenizer=tok, start_token=start_token)
     record = {k: proof.get(k) for k in ("form", "edits", "original_sha256", "final_sha256", "classes",
-                                        "basis", "cases", "oracle", "macro", "macro_sha256", "fields")}
-    report["decisions"]["template"] = {k: record[k] for k in ("form", "edits", "classes", "basis")}
+                                        "basis", "cases", "oracle", "macro", "macro_sha256", "fields", "history")}
+    report["decisions"]["template"] = {k: record[k] for k in ("form", "edits", "classes", "basis", "history")}
     if proof.get("fields"):
         report["decisions"]["template"]["fields"] = proof["fields"]
         print(f"chat template: transformers' render needs {sorted(proof['fields'])}, which the runtime does not "
@@ -3971,8 +3980,10 @@ def prepare_template(report, export_src, out_dir):
     path = out_dir / "chat_template.bundle.jinja"
     out_dir.mkdir(parents=True, exist_ok=True)
     path.write_text(final)
+    comparison = ("c3 keeps the assistant think block" if record["history"].get("kept_think_block")
+                  else "the edited template renders transformers' prompt byte for byte")
     print(f"chat template: {record['form']} ({record['edits']}; the original on the runtime: "
-          f"{proof['classes']}; the edited template renders transformers' prompt byte for byte, "
+          f"{proof['classes']}; {comparison}, "
           f"basis {proof['basis']}) -> {path.name}")
     return record, path
 
@@ -3998,7 +4009,10 @@ def read_runtime_renders(bundle, vlm_image=None):
     cmd = [sys.executable, str(REPO_ROOT / "scripts/chat_template_dual.py"), "--runtime-render", str(bundle)]
     if vlm_image:
         cmd += ["--vlm-image", str(vlm_image)]
-    proc = subprocess.run(cmd, capture_output=True, text=True)
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=CHAT_TURN_TIMEOUT if vlm_image else None)
+    except subprocess.TimeoutExpired:
+        fail(f"packed image bundle checks timed out after {CHAT_TURN_TIMEOUT} seconds", stage="engine-load")
     if proc.returncode != 0:
         err = (proc.stderr or proc.stdout).strip().splitlines()
         fail("runtime render failed: " + runtime_error_line(err, proc.returncode),
@@ -4016,36 +4030,47 @@ def check_runtime_template(report, bundle, export_src, record):
     after the history. Anything else stops the run."""
     import jinja2
     from transformers import AutoTokenizer
-    from chat_template_dual import RUNTIME_CASES, cases
+    from chat_template_dual import ANS, RUNTIME_CASES, THINK_BLOCK, cases, reference_messages
     tok = AutoTokenizer.from_pretrained(str(export_src))
+    before = datetime.datetime.now(datetime.timezone.utc)
     got = read_runtime_renders(bundle)
+    after = datetime.datetime.now(datetime.timezone.utc)
+    # The engine may read the UTC or the local clock, and a run can span midnight on either.
+    clocks = [{}]
+    if "strftime_now" in (single_template(tok.chat_template)[0] or ""):
+        days = {t.date(): t for now in (before, after) for t in (now, now.astimezone())}
+        clocks = [{"strftime_now": t.strftime} for t in days.values()]
     start = tok.bos_token if report["decisions"].get("start_token") == "kept_matches_reference" else ""
+    edits = record.get("edits") or {}
+    block = (record.get("history") or {}).get("kept_think_block")
     result = {}
     for name, turns, _ in cases(""):
         if name not in RUNTIME_CASES:
             continue
         form = record["basis"].get(name, "string")
-        # the message keys the proof set to "" (record["fields"]): the runtime renders them empty
-        msgs = [{"role": r, "content": t if form == "string" else [{"type": "text", "text": t}],
-                 **(record.get("fields") or {})} for r, t in turns]
-        full = tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
-        if got[name] and start + got[name] == full:
-            result[name] = form
-            continue
-        # the history is rendered only for the increment form: some templates (Qwen3.5's small VLMs) raise
-        # "No user query found in messages" on a prefix without a user turn; then only the whole match counts
-        hist = ""
-        if len(msgs) > 1:
+        msgs = reference_messages(turns, form, record.get("fields"), edits.get("from_value"))
+        for clock in clocks:
+            full = tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True, **clock)
+            expected = {full: form}
+            if name == "c3" and block and THINK_BLOCK.fullmatch(block) and full.count(ANS) == 1:
+                expected = {full.replace(ANS, block + ANS): form + " with kept think block"}
+            if got[name] and start + got[name] in expected:
+                result[name] = expected[start + got[name]]
+                break
+            # Some templates reject a history without a user. Only the whole match counts then.
+            if len(msgs) < 2 or not got[name]:
+                continue
             try:
-                hist = tok.apply_chat_template(msgs[:-1], tokenize=False, add_generation_prompt=False)
+                hist = tok.apply_chat_template(msgs[:-1], tokenize=False, add_generation_prompt=False, **clock)
             except jinja2.exceptions.TemplateError as e:
                 print(f"chat template: {name}: the history alone does not render ({e}); whole match only")
-        if got[name] and hist and full.startswith(hist) and got[name] == full[len(hist):]:
-            result[name] = form + " increment"
+                continue
+            if hist and hist + got[name] in expected:
+                result[name] = expected[hist + got[name]] + " increment"
+                break
         else:
             fail(f"the runtime's prompt for {name} is not what transformers renders ({form} "
                  f"basis): {got[name][:120]!r}", stage="template")
-    edits = record.get("edits") or {}
     literal_tokens = [name for name in ("eos", "bos") if edits.get(f"{name}_literal")]
     if literal_tokens or report["decisions"].get("tokenizer_bundle"):
         # the eos string is now text in the prompt, or the bundle carries tokenizer.json in place of tokenizer.model:
@@ -4069,7 +4094,7 @@ def check_runtime_template(report, bundle, export_src, record):
         else:
             result["prompt_ids"] = "equal"
     report["decisions"]["template_runtime"] = result
-    print(f"chat template: the runtime's prompt equals transformers' render ({result})")
+    print(f"chat template: verified the runtime prompts against transformers ({result})")
     return result
 
 

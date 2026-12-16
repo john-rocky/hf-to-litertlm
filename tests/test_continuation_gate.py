@@ -68,7 +68,8 @@ class ContinuationGate(unittest.TestCase):
                     return subprocess.CompletedProcess(cmd, 0)
 
                 lock = {}
-                with patch.object(subprocess, "run", side_effect=run), patch.object(check_bundle, "check") as echo:
+                with patch.object(subprocess, "run", side_effect=run), patch.object(check_bundle, "check") as echo, \
+                        patch.object(convert, "check_chat_turns", return_value=convert.skip_chat_turns("no template")):
                     with self.assertRaises(SystemExit) as stopped:
                         convert.finish_conversion(args, report, out, bundle, lock, out / "lock.json",
                                                   continuation_source=source)
@@ -101,6 +102,7 @@ class ContinuationGate(unittest.TestCase):
                 return subprocess.CompletedProcess(cmd, 0)
 
             with patch.object(convert, "converter_info", return_value={"repo_commit": "commit"}), \
+                    patch.object(convert, "check_chat_turns", return_value=convert.skip_chat_turns("no template")), \
                     patch.object(subprocess, "run", side_effect=run) as verifier, self.assertRaises(SystemExit) as stopped:
                 convert.finish_conversion(args, report, out, out / "model.litertlm", None, None,
                                           continuation_source=out / "snapshot")

@@ -9,8 +9,42 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "qwen35vl_work"))
 import convert
 import vlm_route
+from build_qwen35vl_bundle import JINJA, M_PRE, M_SUF, THINK, U_PRE, U_SUF, session_templates
+
+
+class SessionTemplates(unittest.TestCase):
+    header = M_PRE.removesuffix(THINK)
+    closed = THINK.rstrip("\n")
+
+    def template(self, generation, history):
+        before, delimiter, gen = JINJA.partition("{%- if add_generation_prompt %}")
+        return before.replace(M_PRE, self.header + history) + delimiter + gen.replace(M_PRE, self.header + generation)
+
+    def test_plain_and_two_newline_forms_still_match(self):
+        for suffix in ("", THINK):
+            with self.subTest(suffix=suffix):
+                wrappers = session_templates(self.template(suffix, suffix))
+                self.assertEqual(wrappers["user"], (U_PRE, U_SUF))
+                self.assertEqual(wrappers["model"], (self.header + suffix, M_SUF))
+
+    def test_closed_block_keeps_exact_generation_spacing(self):
+        for n in (0, 1, 2, 4):
+            with self.subTest(newlines=n):
+                generation = self.closed + "\n" * n
+                wrappers = session_templates(self.template(generation, THINK))
+                self.assertEqual(wrappers["model"], (self.header + generation, M_SUF))
+        wrappers = session_templates(self.template(self.closed + "\n", ""))
+        self.assertEqual(wrappers["model"], (self.header + self.closed + "\n", M_SUF))
+
+    def test_other_assistant_content_is_refused_in_both_places(self):
+        for bad in ("<think>\n", "<think>\nReasoning\n</think>\n", self.closed + "\nExtra", "extra"):
+            for generation, history in ((bad, THINK), (THINK, bad)):
+                with self.subTest(generation=generation, history=history):
+                    with self.assertRaisesRegex(ValueError, "Session ChatML prefixes and suffixes"):
+                        session_templates(self.template(generation, history))
 
 
 class VlmRoute(unittest.TestCase):

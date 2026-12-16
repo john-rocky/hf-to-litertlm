@@ -10,6 +10,8 @@ import time
 import uuid
 from pathlib import Path
 
+from chat_turns import check_conversation, failure_message, packed_llm_metadata
+
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "qwen35vl_work"
 TORCH_REPO = "https://github.com/john-rocky/litert-torch"
@@ -139,7 +141,7 @@ def prepare_vlm_template(snapshot):
         raise ValueError("neither the image processor nor the tokenizer has a default chat template")
     if processor.tokenizer.get_chat_template() != source:
         raise ValueError("the tokenizer and processor have different default chat templates")
-    proof, template = prove(source)
+    proof, template = prove(source, history=False)
     if not proof["pass"]:
         raise ValueError(proof["reason"])
     template = template.replace(SOURCE_IMAGE, RUNTIME_IMAGE)
@@ -174,19 +176,9 @@ def packed_renders(bundle, image):
                 with engine.create_conversation(messages=chat[:-1] or None) as conv:
                     rendered[name] = conv.render_message_to_string(chat[-1])
 
-        live = []
-        sampler = litert_lm.SamplerConfig(top_k=1)
-        with engine.create_conversation(max_output_tokens=64, sampler_config=sampler) as conv:
-            for question in ("What is two plus two?", "What is three plus three?"):
-                prompt = conv.render_message_to_string(question)
-                turn = {"question": question, "render": prompt, "answer": ""}
-                live.append(turn)
-                try:
-                    turn["answer"] = str(conv.send_message(question))
-                except RuntimeError as exc:
-                    turn["error"] = str(exc)
-                    break
-    return {**rendered, "live_two_turn": live}
+        metadata = packed_llm_metadata(Path(bundle))
+        live = check_conversation(engine, metadata.max_num_tokens if metadata else None)
+    return {**rendered, "live_three_turn": live}
 
 
 def run(cv, args, report, info, api, out_dir, cfg):
@@ -365,15 +357,15 @@ def run(cv, args, report, info, api, out_dir, cfg):
         cv.write_lock(lock_path, lock)
         report.update(bundle=str(bundle), bundle_bytes=ident["size"], lock=str(lock_path))
         rendered = cv.read_runtime_renders(bundle, fixtures / next(iter(IMAGES)))
-        live = rendered.pop("live_two_turn")
-        decisions["live_two_turn"] = live
+        live = report["chat_turns"] = rendered.pop("live_three_turn")
         decisions["template_runtime"] = rendered
         for name, (_, generate) in template_cases().items():
             if generate and rendered.get(name) != cases[name]["bundle"]:
                 cv.fail(f"packed bundle prompt differs for {name}", stage="bundle",
                         hint="compare decisions.template_runtime with decisions.template")
-        if len(live) != 2 or not all(t["question"] in t["render"] and t["answer"].strip() for t in live):
-            cv.fail("packed bundle failed the live two-turn text check", stage="bundle")
+        if live["passed"] is False:
+            what, hint = failure_message(live)
+            cv.fail(what, stage="generate", hint=hint)
         if not args.no_gate and not args.smoke:
             stage("generate")
             image_start = time.monotonic()

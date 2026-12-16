@@ -143,6 +143,9 @@ def test_hybrid(family, options, hub, bundle, tmp_path, monkeypatch):
             shutil.copyfile(bundle, out / (src.name + "_int8.litertlm"))
         elif cmd[1] == "fixture-check":
             return SimpleNamespace(returncode=0)
+        elif Path(cmd[1]).name == "chat_turns.py":
+            result = {"passed": True, "turns": [{}, {}, {}]}
+            return subprocess.CompletedProcess(cmd, 0, json.dumps(result), "")
         elif recipe.get("drop_start_token") and cmd[1] == str(convert.REPO_ROOT / recipe["drop_start_token"]):
             shutil.copyfile(cmd[2], cmd[3])
         else:

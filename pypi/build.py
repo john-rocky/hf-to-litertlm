@@ -26,7 +26,7 @@ PAYLOAD = [
     ".python-version", "pyproject.toml", "uv.lock", "LICENSE",
     "scripts/convert.py", "scripts/source_files.py", "scripts/verify_lock.py", "scripts/curated_build.py", "scripts/check_bundle.py",
     "scripts/verify_quality.py", "scripts/litert_lm_cli_verifier.py", "scripts/verify_continuation.py",
-    "scripts/chat_template_dual.py", "scripts/failure_line.py", "scripts/failure_hints.json",
+    "scripts/chat_template_dual.py", "scripts/chat_turns.py", "scripts/failure_line.py", "scripts/failure_hints.json",
     "scripts/chronos3_route.py", "chronos3_work/export.py", "chronos3_work/check.py", "chronos3_work/forecast.py",
     "chronos3_work/fixtures/reference.py", "chronos3_work/fixtures/series.csv", "tools/gpu_graph/fc_int8.py",
     "scripts/mrt3_route.py", "docs/mrt3.md", "docs/mrt2.md",
@@ -104,7 +104,7 @@ PAYLOAD = [
     "scripts/bundle_types.py", "scripts/inline_weights.py", "scripts/quant_recipes.py", "scripts/tfl_ops.py",
     "scripts/granite_gpu.py", "scripts/granite_topk.py", "recipes/fp16_gpu.json", "recipes/granite_moe_gpu.json",
     "recipes/lfm25_int8_linears_only.json", "recipes/ernie_gpu_int8.json",
-    "scripts/section_identity.py", "tools/chat_template_prefix/desk_render.py",
+    "scripts/section_identity.py", "tools/chat_template_prefix/desk_render.py", "tools/chat_template_prefix/examples/conv_three_turns.json",
     "scripts/remote_code.py",  # convert.py imports it (the remote-code family recipes need a clone)
     "recipes/qwen3_int4_block32_octav.json", "recipes/curated_index.json",
     "lfm_work/add_executor_metadata.py", "granite_work/drop_start_token.py",

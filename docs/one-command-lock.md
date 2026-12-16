@@ -33,6 +33,36 @@ For base checkpoints and models with no chat template, `scripts/verify_continuat
 source model in float32. Its prompt ids, prefill counts and reply prefixes are in `gate.json`. This run
 provides the lock’s engine check as well.
 
+## Live chat check
+
+After the exit gate and echo check pass, the converter opens one CPU conversation in a
+separate LiteRT-LM Python process and sends three questions to the packed Jinja template.
+This also runs after a passing `--gate-script`. Each turn must render its question and
+return text or channel content. The report records the expected answer alongside the reply.
+A reply can reach the output token cap and still pass. After a base model passes the
+continuation check, the live conversation only checks for runtime errors.
+
+`convert_report.json` records the exact prompt increments, reply text, channels, elapsed
+time and errors under `chat_turns`. The text check is skipped with a reason for
+`--smoke`, `--no-gate`, bundles without Jinja, and other tasks. Qwen3.5 image bundles run
+the same three turns during packed prompt validation.
+
+Run the check on an existing bundle.
+
+```sh
+uv run python scripts/chat_turns.py MODEL.litertlm --json chat-turns.json
+```
+
+The check defaults to 512 output tokens per turn. `--max-output-tokens` changes this cap.
+When the bundle declares a context limit, the check reserves 96 tokens for the three
+prompts and their wrappers, then divides the remaining budget among the three replies
+with a minimum of one output token per turn. The report records both the requested and
+effective caps. If LiteRT-LM still reports a full context, the report records where it
+ran out of room. The converter gives the child process 900 seconds.
+
+[Chat template prefix checks](../tools/chat_template_prefix/README.md) cover the
+runtime error about a new render failing to start with the previous render.
+
 ## The lock (`<model>.lock.json`)
 
 | key | what it pins | source |

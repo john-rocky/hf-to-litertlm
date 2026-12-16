@@ -46,10 +46,11 @@ class BundleIdentity(unittest.TestCase):
         self.start()
         args = SimpleNamespace(no_gate=False, smoke=False, gate_script="task_gate.py", min_correct=6)
         report = dict(model=self.source["repo"], revision=self.source["revision"], output_dir=str(self.out),
-                      bundle=str(self.bundle), bundle_bytes=self.export_size)
+                      bundle=str(self.bundle), bundle_bytes=self.export_size, status="started")
         if lock is not None:
             report["lock"] = str(self.path)
         with patch.object(convert, "resolve_litert_lm_cli", return_value="litert-lm"), \
+                patch.object(convert, "check_chat_turns", return_value={"passed": True, "turns": [{}, {}, {}]}), \
                 patch.object(convert.subprocess, "run", return_value=SimpleNamespace(returncode=gate_exit)), \
                 patch.object(convert, "converter_info", return_value=self.converter), \
                 patch.object(check_bundle, "check", return_value=self.check), self.assertRaises(SystemExit) as stopped:

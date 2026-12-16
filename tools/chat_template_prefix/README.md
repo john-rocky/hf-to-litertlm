@@ -24,6 +24,22 @@ From litert-lm 0.18.0 the runtime hands the template each reply's reasoning as `
 
 A keyword search does not decide it: some templates compute `last_query_index` and never use it, and some render the reasoning on every turn, which is position-independent and passes. Render the template.
 
+## Before a text export
+
+Run the same proof as the converter on a standalone Jinja file with
+
+```
+python scripts/chat_template_dual.py input.jinja --out candidate.jinja --json proof.json
+```
+
+The command exits 1 on failure. Check the proof before using the output. The converter also supplies the source tokenizer and its special tokens. It stops before export if the proof fails. The image route checks its own history separately.
+
+After comparing the prompts, the proof runs messages 2 and 3 on MiniJinja with `enable_thinking` unset, true and false. It uses runtime parts with and without a thought (`rt`), and parts with a thought inside the reply text (`i`). Only a reply carrying a thought channel triggers the refill check. In `history.failures`, `rt/on/unset/3 refill` means that the third message failed during refill after a reply with a thought and no explicit thinking setting.
+
+For a failing table, the converter tries constant values for one or two tests in the parsed template. It prefers the form of an older reply that keeps every proof prompt byte-identical. It also compares a system and user message followed by a tool call and result when the template has a tool branch. Only the assistant's think block may change in that comparison. The lock records the original failing cells, the accepted edit and the tool comparison in `history`.
+
+If no exact edit passes, the converter can keep thoughts on all turns. In that case `history.kept_think_block` holds the exact block inserted immediately before the older assistant reply in c3. The post-export comparison permits only that insertion there. If neither form works, inspect the first failing cell with the table below.
+
 ## Check a bundle on the desk
 
 Install the renderers once: `pip install jinja2 minijinja==2.14.0` (checked with Python 3.14.6, Jinja2 3.1.6 and minijinja 2.14.0). The commands run from the repository root.

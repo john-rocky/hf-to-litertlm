@@ -30,6 +30,7 @@ declares prefer_activation_type on the VISION_ENCODER section, e.g. fp16.
 import argparse
 import json
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -81,10 +82,13 @@ def session_templates(template):
   model = single.removeprefix(plain)
   explicit = messages([("system", system)], "parts") + chat
   history = chat + messages([("assistant", answer)], "parts")
+  header = M_PRE.removesuffix(THINK)
+  assistant = re.escape(header) + r"(?:<think>\n\n</think>\n*)?"
+  history_pattern = re.escape(plain) + assistant + re.escape(answer + M_SUF)
   if (not marker or single != plain + model or not prefix.endswith(U_PRE) or suffix != U_SUF
-      or model not in (M_PRE, M_PRE.removesuffix(THINK))
+      or not re.fullmatch(assistant, model)
       or render_native(template, explicit, True) != S_PRE + system + S_SUF + U_PRE + user + U_SUF + model
-      or render_native(template, history, False) != plain + model + answer + M_SUF):
+      or not re.fullmatch(history_pattern, render_native(template, history, False))):
     raise ValueError("single-turn template does not match the Session ChatML prefixes and suffixes")
   # A Session has no conditional default system message. Include the source's
   # implicit preamble in its user prefix so a single user query gets it too.

@@ -15,7 +15,7 @@ or prints the list. The converter tries these edits when a render differs:
   2. the dual form: LiteRT-LM's `format_content` macro prepended and every direct content read
      (`message.content`, `message['content']`, `messages[0].content`) routed through it;
   3. inline the tokenizer's EOS when needed, and its BOS if turns repeat it after the start;
-  4. give an absent tools list the same zero length as in transformers.
+  4. handle absent tools, string methods and alternate message keys.
 
     uv run python scripts/chat_template_dual.py <template.jinja> [--out final.jinja] [--json proof.json]
 
@@ -28,8 +28,9 @@ template-file check has no tokenizer and uses empty BOS and EOS), on c1 user,
 c2 system + user, c3 user / assistant / user, c4 user with enable_thinking true and false (when the
 template reads it). A template that renders parts itself (its parts render keeps every text) is
 compared parts with parts; a template that needs the dual form is compared with the string render.
-form = unchanged / generation / get / dual / eos / tools / bos and their joins; pass = every case
-byte-identical. Exit 0 = pass, 1 = not. A template whose transformers render raises on a key the chat does not
+The final template must also pass the three-turn prefix checks. A kept think block before
+the c3 reply is the only permitted prompt difference, recorded in history. Exit 0 = pass,
+1 = not. A template whose transformers render raises on a key the chat does not
 carry (fields: {"title": ""}) is compared with transformers' render with that key "" on every message, the way
 the runtime, which does not send it, renders it (empty_fields).
 
@@ -41,6 +42,7 @@ compile cache) of c1-c3 as JSON, for scripts/convert.py to compare with the same
 import argparse
 import hashlib
 import importlib.metadata
+import itertools
 import json
 import re
 import sys
@@ -84,7 +86,7 @@ def sha(text):
     return hashlib.sha256(text.encode()).hexdigest()
 
 
-def edit_expressions(source, pattern, replace):
+def edit_expressions(source, pattern, replace, *, statements_only=False):
     """Apply `replace` to the matches of `pattern` inside {{ }} / {% %} only, never inside a
     comment, a string literal or the text between tags. Returns (text, count)."""
     token = re.compile(pattern + "|" + QUOTED)
@@ -96,6 +98,12 @@ def edit_expressions(source, pattern, replace):
             break
         a = pos + start.start()
         pieces.append(source[pos:a])
+        raw = re.match(r"\{%-?\s*raw\s*-?%\}", source[a:])
+        if raw:
+            end = re.search(r"\{%-?\s*endraw\s*-?%\}", source[a:])
+            pos = a + end.end() if end else len(source)
+            pieces.append(source[a:pos])
+            continue
         opener = source[a:a + 2]
         closer = {"{{": "}}", "{%": "%}", "{#": "#}"}[opener]
         quote, escaped, b = None, False, a + 2
@@ -122,7 +130,8 @@ def edit_expressions(source, pattern, replace):
             count += 1
             return replace(match)
 
-        pieces.append(opener + (body if opener == "{#" else token.sub(sub, body)) + source[b:b + 2])
+        skip = opener == "{#" or (statements_only and opener != "{%")
+        pieces.append(opener + (body if skip else token.sub(sub, body)) + source[b:b + 2])
         pos = b + 2
     return "".join(pieces), count
 
@@ -135,8 +144,8 @@ def neutralize_generation(source):
     with the same `-` on each side: it renders nothing, as the marker does in transformers, and trims the same
     whitespace. Returns (template, count)."""
     def repl(m):
-        return "{%" + m.group(1) + (" endif " if m.group(2) else " if true ") + m.group(3) + "%}"
-    return GENERATION.subn(repl, source)
+        return m.group(1) + (" endif " if m.group(2) else " if true ") + m.group(3)
+    return edit_expressions(source, r"^(-?)\s*(end)?generation\s*(-?)$", repl, statements_only=True)
 
 
 def rewrite_get(source):
@@ -186,6 +195,36 @@ def wrap_content_reads(source):
     return FORMAT_CONTENT + "\n" + body, n
 
 
+def rewrite_message_keys(source):
+    """Translate only a chat that uses from/value exclusively."""
+    import jinja2
+    from jinja2 import nodes
+    if "from" not in source or "value" not in source:
+        return source, 0
+    try:
+        tree = jinja2.Environment(extensions=["jinja2.ext.loopcontrols"]).parse(neutralize_generation(source)[0])
+    except jinja2.TemplateError:
+        return source, 0
+    keys = {n.attr for n in tree.find_all(nodes.Getattr)}
+    keys.update(n.arg.value for n in tree.find_all(nodes.Getitem) if isinstance(n.arg, nodes.Const))
+    keys.update(n.args[0].value for n in tree.find_all(nodes.Call) if isinstance(n.node, nodes.Getattr)
+                and n.node.attr == "get" and n.args and isinstance(n.args[0], nodes.Const))
+    if keys & {"role", "content"} or not {"from", "value"} <= keys:
+        return source, 0
+    names = sorted(loop_vars(source) | {"message"})
+    access = (r"(?<![\w.])(?P<obj>messages\[\s*-?\d+\s*\]|" + "|".join(map(re.escape, names)) +
+              r""")(?:\.(?P<attr>from|value)\b|\[\s*['"](?P<key>from|value)['"]\s*\])""")
+    seen = set()
+
+    def replace(m):
+        key = m["attr"] or m["key"]
+        seen.add(key)
+        return m["obj"] + ("['role']" if key == "from" else "['content']")
+
+    edited, count = edit_expressions(source, access, replace)
+    return (edited, count) if len(seen) == 2 else (source, 0)
+
+
 def cases(source):
     c = [("c1", [("user", Q)], {}),
          ("c2", [("system", SYS), ("user", Q)], {}),
@@ -200,6 +239,15 @@ def messages(turns, form, fields=None):
     """The chat of a case; `fields` = extra keys on every message (the reference's empty message fields, below)."""
     return [{"role": r, "content": t if form == "string" else [{"type": "text", "text": t}], **(fields or {})}
             for r, t in turns]
+
+
+def reference_messages(turns, form, fields, from_value):
+    chat = messages(turns, form, fields)
+    if from_value:
+        for m in chat:
+            m["from"] = m.pop("role")
+            m["value"] = m.pop("content")
+    return chat
 
 
 def literal(value):
@@ -240,12 +288,17 @@ def runtime_render(source, turns, form, extra):
     return _result(lambda: render_native(source, messages(turns, form), True, extra))
 
 
-def reference_render(source, turns, form, extra, fields=None, tokenizer=None, *, eos_token=""):
+def reference_render(source, turns, form, extra, fields=None, tokenizer=None, *, eos_token="",
+                     fixed_time=False, from_value=False):
     """Use the same tokenizer and template as the post-export reference when one is available."""
     from transformers.utils.chat_template_utils import render_jinja_template
 
+    if fixed_time and "strftime_now" in source:
+        import desk_render
+        extra = {**extra, "strftime_now": desk_render._strftime_now}
+
     def go():
-        chat = messages(turns, form, fields)
+        chat = reference_messages(turns, form, fields, from_value)
         if tokenizer is not None:
             return tokenizer.apply_chat_template(chat, chat_template=source, tokenize=False,
                                                  add_generation_prompt=True, **extra)
@@ -283,7 +336,7 @@ def classify(turns, ref, got):
 MISSING_FIELD = re.compile(r"'dict object' has no attribute '([A-Za-z_]\w*)'")
 
 
-def empty_fields(source, all_cases, tokenizer=None):
+def empty_fields(source, all_cases, tokenizer=None, **reference_options):
     """{key: ""} for the keys transformers names in a "'dict object' has no attribute" error on the cases' chat
     (NousResearch/Genstruct-7B reads message['title'].strip() on every message, 2026-12-09): transformers raises on
     a chat of role / content only, so no runtime form could match it. The runtime does not send such a key and
@@ -298,7 +351,7 @@ def empty_fields(source, all_cases, tokenizer=None):
     for _ in range(4):
         names = set()
         for _, t, x in all_cases:
-            r = reference_render(source, t, "string", x, fields, tokenizer)
+            r = reference_render(source, t, "string", x, fields, tokenizer, **reference_options)
             m = None if r["ok"] else MISSING_FIELD.search(r["error"])
             if m and m.group(1) not in ("role", "content"):
                 names.add(m.group(1))
@@ -334,7 +387,8 @@ def replace_eos_variable(text, eos):
     return replace_token_variable(text, "eos_token", eos)
 
 
-def inline_eos_token(final, original, eos, basis, sp_bundle=False, fields=None, *, tokenizer=None, start_token=""):
+def inline_eos_token(final, original, eos, basis, sp_bundle=False, fields=None, *, tokenizer=None, start_token="",
+                     **reference_options):
     """Keep a literal EOS only if a runtime case needs it, all renders match, and history still extends.
     A raw SentencePiece tokenizer may split the literal control symbol. The converter uses the HF
     tokenizer for this edit and verifies its prompt IDs on the bundled engine.
@@ -348,7 +402,7 @@ def inline_eos_token(final, original, eos, basis, sp_bundle=False, fields=None, 
     needed = False
     for n, t, x in all_cases:
         form = basis[n]
-        want = reference_render(original, t, form, x, fields, tokenizer, eos_token=eos)
+        want = reference_render(original, t, form, x, fields, tokenizer, eos_token=eos, **reference_options)
         if not prompt_matches(want, runtime_render(edited, t, "parts", x), start_token):
             return final, 0
         if form == "string" and not prompt_matches(want, runtime_render(edited, t, "string", x), start_token):
@@ -381,7 +435,248 @@ def preserves_history_prefix(original, edited, all_cases):
     return True
 
 
-def prove(source, *, tokenizer=None, start_token=""):
+def history_failures(text):
+    """Report only checks the engine runs, including inline thoughts in text parts."""
+    import desk_render as dr
+    turns = json.loads((ROOT / "tools/chat_template_prefix/examples/conv_three_turns.json").read_text())
+    try:
+        renderer = dr.Renderer(text, "minijinja")
+    except Exception as e:
+        return [f"render: {str(e).splitlines()[0]}"]
+    failed = []
+    for kind, forms in (("off", ("rt",)), ("on", ("rt", "i"))):
+        for row in dr.three_turn_table(renderer, turns[kind], forms):
+            cell = f"{row['form']}/{kind}/{row['enable_thinking']}/{row['step'] + 1}"
+            if "error" in row:
+                failed.append(cell + ": " + row["error"].splitlines()[0])
+            elif not row["step_check"]["pass"]:
+                failed.append(cell + " step")
+            elif row["refill_check"]["runtime_runs_it"] and not row["refill_check"]["pass"]:
+                failed.append(cell + " refill")
+    return failed
+
+
+POSITION = (r"(?<![\w.])(?:loop\.index0\s*(?:[<>]=?|==|!=)\s*(?:\w+\.)?last_(?:query|assistant|user)_(?:index|idx)"
+            r"|loop\.last|add_generation_prompt|preserve_thinking|truncate_history_thinking)\b")
+
+
+LAST_LOOP = re.compile(r"\{%-?\s*endfor\s*-?%\}(?!.*\{%-?\s*endfor\b)", re.DOTALL)
+
+
+def guard_generation_prompt(text):
+    """A template that never reads add_generation_prompt opens the assistant turn after its last message even when only
+    the history is rendered. Put that tail under the flag."""
+    end = LAST_LOOP.search(text)
+    if "add_generation_prompt" in text or end is None:
+        return None
+    tail = text[end.end():]
+    if "{%" in tail or not tail.strip():
+        return None
+    return text[:end.end()] + "{% if add_generation_prompt %}" + tail + "{% endif %}"
+
+
+def history_candidates(text):
+    """Number the sites before parsing so two tests on the same line can be edited independently."""
+    import jinja2
+    from jinja2 import nodes
+
+    guarded = guard_generation_prompt(text)
+    if guarded:
+        yield guarded, ["assistant opening after the last message -> only with add_generation_prompt"]
+    sites = {}
+    prefix = "_history_test_"
+    while prefix in text:
+        prefix += "_"
+
+    def mark(m):
+        name = prefix + str(len(sites))
+        sites[name] = m[0]
+        return name
+
+    marked, _ = edit_expressions(text, POSITION, mark)
+    try:
+        tree = jinja2.Environment(extensions=["jinja2.ext.loopcontrols"]).parse(neutralize_generation(marked)[0])
+    except jinja2.TemplateError:
+        return
+    eligible = {}
+    for node in tree.find_all((nodes.If, nodes.CondExpr, nodes.Assign)):
+        test = node.node if isinstance(node, nodes.Assign) else node.test
+        for name in [test, *test.find_all(nodes.Name)]:
+            if not isinstance(name, nodes.Name) or name.name not in sites:
+                continue
+            expr = sites[name.name]
+            if expr == "add_generation_prompt" and not any(
+                    c.value == "</think>" for c in node.find_all(nodes.Const)):
+                continue
+            older = expr in ("add_generation_prompt", "truncate_history_thinking") or "<" in expr
+            eligible[name.name] = ("true", "false") if older else ("false", "true")
+
+    # Prefer position tests over changing a switch. Try one site before pairs.
+    keys = sorted(eligible, key=lambda k: sites[k].endswith("_thinking"))
+    for size in (1, 2):
+        for group in itertools.combinations(keys, size):
+            for values in itertools.product(*(eligible[k] for k in group)):
+                changes = dict(zip(group, values))
+                order = iter(sites)
+
+                def replace(m):
+                    return changes.get(next(order), m[0])
+
+                edited, _ = edit_expressions(text, POSITION, replace)
+                yield edited, [f"{sites[k]} -> {v}" for k, v in changes.items()]
+
+
+THINK_BLOCK = re.compile(r"<think>[^<>]*</think>\n*")
+TOOL_THOUGHT = "THOUGHT_AUDIT_314"
+TOOL_BLOCK = re.compile(r"<think>\n*(?:" + TOOL_THOUGHT + r")?\n*</think>\n*|"
+                        r"<\|channel>thought\n" + TOOL_THOUGHT + r"\n<channel\|>")
+
+
+def kept_block(want, got, start):
+    """The c3 exception is one insertion immediately before the known reply."""
+    if not want["ok"] or not got["ok"] or want["text"].count(ANS) != 1:
+        return None
+    head, _, tail = want["text"].partition(ANS)
+    full = start + got["text"]
+    block = full[len(head):len(full) - len(ANS + tail)]
+    if THINK_BLOCK.fullmatch(block) and full == head + block + ANS + tail:
+        return block
+    return None
+
+
+def keeps_thought(text):
+    """A blank c3 block alone does not prove a real thought survives."""
+    import desk_render as dr
+    chat = [dr.user_msg(Q), dr.assistant_msg(ANS, TOOL_THOUGHT), dr.user_msg(Q2)]
+    reply = re.compile(r"<think>\s*" + TOOL_THOUGHT + r"\s*</think>\s*" + re.escape(ANS))
+    for turns, generate in ((chat[:-1], False), (chat, True)):
+        rendered = _result(lambda: render_native(text, turns, generate))
+        if not rendered["ok"] or not reply.search(rendered["text"]):
+            return False
+    return True
+
+
+def tool_difference(before, after):
+    """Allow only the assistant's thought, including its delimiters, to change."""
+    if before == after:
+        return "equal"
+
+    def variants(prompt):
+        yield prompt
+        for block in TOOL_BLOCK.finditer(prompt):
+            left, right = prompt[:block.start()], prompt[block.end():]
+            if Q in left and (right.startswith(ANS) or right.startswith("<|tool_call>")):
+                yield left + right
+
+    if set(variants(before)).intersection(variants(after)):
+        return "assistant think block only"
+    return None
+
+
+def tool_prompts(text, *, reference=False):
+    """Exercise the call and its result after the last user, with a real tool definition."""
+    import desk_render as dr
+    tools = [{"type": "function", "function": {
+        "name": "lookup", "description": "Look up a key.",
+        "parameters": {"type": "object", "properties": {"key": {"type": "string"}}, "required": ["key"]}}}]
+    prompts = []
+    for thought in (None, TOOL_THOUGHT):
+        chat = messages([("system", SYS), ("user", Q)], "parts")
+        reply = dr.assistant_msg(ANS, thought)
+        reply["tool_calls"] = [{"id": "call_01", "type": "function",
+                                "function": {"name": "lookup", "arguments": {"key": "ARG_AUDIT"}}}]
+        chat.extend([reply, {"role": "tool", "name": "lookup", "tool_call_id": "call_01",
+                             "content": dr.parts("RESULT_AUDIT")}])
+        for _, value in dr.THINKING:
+            extra = {"tools": tools, **dr.extra_for(value)}
+            if reference:
+                from transformers.utils.chat_template_utils import render_jinja_template
+                out = render_jinja_template(conversations=[chat], chat_template=text, add_generation_prompt=True,
+                                            bos_token="", eos_token="", strftime_now=dr._strftime_now, **extra)
+                prompts.append((out[0] if isinstance(out, tuple) else out)[0])
+            else:
+                prompts.append(render_native(text, chat, True, extra))
+    return prompts
+
+
+def tool_baseline(text):
+    """If the tool branch itself needs a port, first prove it against the unedited Jinja."""
+    import jinja2
+    from jinja2 import nodes
+    tree = jinja2.Environment(extensions=["jinja2.ext.loopcontrols"]).parse(neutralize_generation(text)[0])
+    if not (any(n.name == "tools" for n in tree.find_all(nodes.Name))
+            or any(n.attr == "tool_calls" for n in tree.find_all(nodes.Getattr))
+            or any(n.value in ("tool", "tool_calls", "tool_response") for n in tree.find_all(nodes.Const))):
+        return text, [], {}
+    try:
+        return text, tool_prompts(text), {}
+    except Exception:
+        # tojson already uses ensure_ascii=False. split returns an iterator without a length.
+        base, defaults = edit_expressions(text, r"\|\s*tojson\(\s*ensure_ascii\s*=\s*(?:False|false)\s*\)",
+                                         lambda m: "| tojson")
+        base, lists = edit_expressions(base, r"\.split\((?:" + QUOTED + r")\)(?=\s*-?$)",
+                                      lambda m: m[0] + " | list")
+        if base == text:
+            raise
+        prompts = tool_prompts(base)
+        if prompts != tool_prompts(text, reference=True):
+            raise ValueError("tool prompts differ from transformers")
+        edits = {"tojson_default": defaults, "split_list": lists}
+        return base, prompts, {k: v for k, v in edits.items() if v}
+
+
+def check_history(final, checked, record, form, matches):
+    failed = history_failures(final)
+    history = record["history"] = {"pass": not failed, "failures": failed, "edit": None}
+    if not failed:
+        return final, checked
+
+    def reject():
+        record["pass"] = False
+        record["reason"] = "the second message of a chat would fail on the runtime: " + failed[0]
+        return final, checked
+
+    try:
+        base, baseline, tool_edits = tool_baseline(final)
+    except Exception as e:
+        history["tool_error"] = str(e).splitlines()[0]
+        return reject()
+    fallback = None
+    for candidate, edit in history_candidates(base):
+        if history_failures(candidate):
+            continue
+        trial = matches(candidate)
+        if any(not case["equal"] and not case.get("kept_think_block") for case in trial.values()):
+            continue
+        details = {"edit": edit, "pass": True, "failures": [], "original_failures": failed}
+        if baseline:
+            try:
+                differences = [tool_difference(a, b) for a, b in zip(baseline, tool_prompts(candidate))]
+            except Exception:
+                continue
+            if None in differences:
+                continue
+            details["tools"] = "equal" if all(d == "equal" for d in differences) else "assistant think block only"
+        block = trial["c3"].get("kept_think_block")
+        if block:
+            details["kept_think_block"] = block
+            if fallback is None and keeps_thought(candidate):
+                fallback = candidate, trial, details
+            continue
+        break
+    else:
+        if fallback is None:
+            return reject()
+        candidate, trial, details = fallback
+
+    history.update(details)
+    record["edits"].update(tool_edits)
+    record["edits"]["history"] = history["edit"]
+    form.append("history")
+    return candidate, trial
+
+
+def prove(source, *, tokenizer=None, start_token="", history=True):
     """(record, final template). record: form, edits, per-case classes, basis and hashes, pass."""
     oracle = "tokenizer.apply_chat_template" if tokenizer is not None else "render_jinja_template"
     record = {"original_sha256": sha(source), "form": None, "edits": {}, "final_sha256": None,
@@ -389,9 +684,16 @@ def prove(source, *, tokenizer=None, start_token=""):
               "classes": {}, "basis": {}, "cases": {}, "pass": False, "reason": None,
               "unwrapped": None, "fields": {}}
     all_cases = cases(source)
-    fields = empty_fields(source, all_cases, tokenizer)
+    form, final = [], source
+    if history:
+        final, n = rewrite_message_keys(source)
+        if n:
+            form.append("keys")
+            record["edits"]["from_value"] = n
+    options = {"fixed_time": history, "from_value": "keys" in form}
+    fields = empty_fields(source, all_cases, tokenizer, **options)
     record["fields"] = fields
-    ref = {n: {f: reference_render(source, t, f, x, fields, tokenizer) for f in ("string", "parts")}
+    ref = {n: {f: reference_render(source, t, f, x, fields, tokenizer, **options) for f in ("string", "parts")}
            for n, t, x in all_cases}
     record["classes"] = {n: classify(t, ref[n]["string"], runtime_render(source, t, "parts", x))
                          for n, t, x in all_cases}
@@ -400,7 +702,7 @@ def prove(source, *, tokenizer=None, start_token=""):
     basis = {n: ("string" if same(ref[n]["string"], ref[n]["parts"]) or not retains(t, ref[n]["parts"])
                  else "parts") for n, t, x in all_cases}
 
-    def matches(text, start=start_token, *, strings=False):
+    def matches(text, start=start_token, *, strings=False, allow_kept=False):
         out = {}
         for n, t, x in all_cases:
             got_p = runtime_render(text, t, "parts", x)
@@ -411,15 +713,18 @@ def prove(source, *, tokenizer=None, start_token=""):
                 got_s = runtime_render(text, t, "string", x)
                 out[n]["runtime_string"] = _h(got_s)
                 out[n]["equal"] &= prompt_matches(ref[n]["string"], got_s, start)
+            if allow_kept and n == "c3" and not out[n]["equal"]:
+                block = kept_block(want, got_p, start)
+                if block and (not strings or kept_block(ref[n]["string"], got_s, start) == block):
+                    out[n]["kept_think_block"] = block
         return out
 
     def try_eos(text, start=start_token):
         if tokenizer is None:
             return text, 0
         return inline_eos_token(text, source, tokenizer.eos_token, basis, fields=fields,
-                                tokenizer=tokenizer, start_token=start)
+                                tokenizer=tokenizer, start_token=start, **options)
 
-    form, final = [], source
     checked = matches(final)
     if not all(c["equal"] for c in checked.values()) and GENERATION.search(final):
         final, n = neutralize_generation(final)
@@ -455,6 +760,22 @@ def prove(source, *, tokenizer=None, start_token=""):
             record["edits"]["tools_length_default"] = n
             final, n_eos = try_eos(guarded)
             checked = matches(final, strings="dual" in form)
+    if history and not all(c["equal"] for c in checked.values()):
+        # Try the new ports only after the existing forms have failed.
+        adapted, methods = edit_expressions(final, r"\.(title|lower|upper|capitalize)\(\s*\)",
+                                             lambda m: " | " + m[1])
+        # Keep absent tools undefined. The runtime's none test rejects an explicit null.
+        adapted, absent = edit_expressions(adapted, r"^(-?\s*set\s+tools\s*=\s*)none(?=\s*-?$)",
+                                            lambda m: m[1] + "tools", statements_only=True)
+        if methods or absent:
+            if methods:
+                form.append("filters")
+                record["edits"]["string_filters"] = methods
+            if absent:
+                form.append("tools")
+                record["edits"]["tools_undefined"] = absent
+            final, n_eos = try_eos(adapted)
+            checked = matches(final, strings="dual" in form)
     if not all(c["equal"] for c in checked.values()) and tokenizer is not None:
         # Metadata can supply only the initial BOS. Some templates write another BOS
         # before each turn and the assistant prompt. Put every occurrence in the render.
@@ -472,12 +793,15 @@ def prove(source, *, tokenizer=None, start_token=""):
         form.append("eos")
     record["oracle"] = (f"minijinja {importlib.metadata.version('minijinja')} (runtime settings, "
                        f"literal messages, start_token={start_token!r}) against transformers {oracle}")
+    record["pass"] = all(c["equal"] for c in checked.values())
+    if record["pass"] and history:
+        final, checked = check_history(final, checked, record, form,
+                                       lambda text: matches(text, start_token, strings="dual" in form, allow_kept=True))
     record["form"] = "+".join(form) or "unchanged"
     record["basis"] = {n: c["basis"] for n, c in checked.items()}
     record["cases"] = checked
     record["final_sha256"] = sha(final)
-    record["pass"] = all(c["equal"] for c in checked.values())
-    if not record["pass"]:
+    if not record["pass"] and not record["reason"]:
         bad = [n for n, c in checked.items() if not c["equal"]]
         unwrapped = [m.group(0) for m in ANY_ACCESS.finditer(final)
                      if not final[max(0, m.start() - 15):m.start()].endswith("format_content(")]

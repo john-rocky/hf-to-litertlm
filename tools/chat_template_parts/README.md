@@ -50,7 +50,16 @@ Two more forms that `FAIL template: the runtime's render differs from transforme
 | `syntax error: unknown statement generation` in every case (LiquidAI LFM2.5-2.6B-Base, LFM2.5-230M-Base, 2026-12-08) | transformers' assistant-mask markers `{%- generation %}` / `{%- endgeneration %}`; the runtime's rewrite removes only the exact `{% generation %}` form | `neutralize_generation` (on main from 2026-12-08): each marker becomes `if true` / `endif` with the same whitespace control |
 | transformers raises `'dict object' has no attribute 'title'`, the runtime renders the key empty (NousResearch/Genstruct-7B, 2026-12-09) | the template reads a message key besides role and content on every message (`message['title'].strip()`), which the runtime does not send | `empty_fields`: the reference is transformers' render with each such key `""` on every message (`fields` in the proof and in the convert report); renders still have to be byte-identical |
 
-The other template rule is about the history rather than the message, and litert-lm 0.17 and 0.18 both enforce it: every assistant turn must render the same way wherever it sits in the conversation, or the second message (or the third, after a reply that carried a thought) fails — see [../chat_template_prefix/](../chat_template_prefix/).
+## Comparing the text template
+
+`scripts/chat_template_dual.py` also handles these differences when proving a text template.
+
+- For a message schema that reads both `from` and `value` and neither `role` nor `content`, the reference gets the original keys. The runtime template reads `role` and `content`.
+- Argument-free `title`, `upper`, `lower` and `capitalize` calls can use filters. The role names give the same result. Unicode casing can differ for other strings, so the prompt comparisons still apply.
+- The desk proof passes the same fixed UTC clock to Transformers and MiniJinja for `strftime_now`. The bundled template still uses the real clock. If the engine run crosses midnight, each prompt must match a full reference render or its exact increment for one of the two dates.
+- The runtime tests an absent value as `none`. A template that assigns `none` to missing tools can keep the value undefined instead. A tool branch can also omit the redundant `tojson(ensure_ascii=False)` argument and materialize a split iterator as a list. The proof checks those tool edits against the original tool prompts.
+
+The [three-turn check](../chat_template_prefix/) then verifies that the next prompt extends the history, including replies with inline thoughts.
 
 ## A second turn: where the newline after `<|im_end|>` goes
 
