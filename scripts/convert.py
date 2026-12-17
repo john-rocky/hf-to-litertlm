@@ -140,6 +140,7 @@ from failure_line import failure, first_line, format_line  # noqa: E402
 import hub_retry  # noqa: E402
 from verify_quality import DEFAULT_VERIFIER  # noqa: E402
 import asr_route  # noqa: E402
+import inkling2_route  # noqa: E402
 import trelis_stream_route  # noqa: E402
 import chronos3_route  # noqa: E402
 import kokoro_route  # noqa: E402
@@ -2266,7 +2267,7 @@ def curated_key(model_id):
         return None
 
 
-def vet_adapter_base(report, model_id, files, api, revision):
+def vet_adapter_base(report, model_id, files, api, revision, *, inkling_revision=None):
     """Vetting half of the adapter path: resolve the base from
     adapter_config.json and refuse what stock export could not convert
     honestly (gated / remote-code / pre-quantized BASE). Downloads no weights —
@@ -2288,7 +2289,10 @@ def vet_adapter_base(report, model_id, files, api, revision):
                "point at a repo with adapter weights or full PyTorch weights")
 
     try:
-        base_info = api.model_info(base_id, files_metadata=False)
+        options = {}
+        if base_id in inkling2_route.BASES:
+            options["revision"] = inkling_revision or json.loads(ac_text).get("revision")
+        base_info = api.model_info(base_id, files_metadata=False, **options)
     except GatedRepoError:
         refuse(report, "adapter_base_gated",
                f"base model {base_id} is gated — its weights are not openly downloadable",
@@ -2307,6 +2311,8 @@ def vet_adapter_base(report, model_id, files, api, revision):
     if not base_cfg_text:
         fail(f"could not fetch base config.json for {base_id}", stage="fetch")
     base_cfg = json.loads(base_cfg_text)
+    if base_cfg.get("model_type") == inkling2_route.TYPE:
+        return base_id, base_info, base_cfg, None  # The loop route vets and unpacks before merging.
     if (base_cfg.get("model_type") in remote_code.RECIPES
             and not native_model_type(base_cfg.get("model_type"))):
         refuse(report, "remote_code",
@@ -2629,6 +2635,7 @@ def convert_model(sources):
                     help="before the export, screen the source model in float32 on the 8 questions "
                          "(scripts/source_reference.py --stop-on-degenerate) and refuse it, unconverted, when an "
                          "answer loops: its bundle would fail the check as its source does")
+    ap.add_argument("--inkling-base-revision", help="pin the base commit of an Inkling 2 LoRA")
     ap.add_argument("--keep-merged", action="store_true",
                     help="keep the temporary merged dir of an adapter conversion")
     ap.add_argument("--gate-script",
@@ -2932,6 +2939,8 @@ def convert_model(sources):
         refuse(report, "unsupported_recipe", f"--recipe {args.recipe} requires a supported route",
                "see scripts/convert.py --help")
     if peek:
+        if args.task == "vlm" and cfg_peek.get("model_type") == inkling2_route.TYPE:
+            inkling2_route.refuse(sys.modules[__name__], report, "recipe", "Inkling 2 exports text only")
         if check_whisper and cfg_peek.get("model_type") != "whisper":
             refuse(report, "unsupported_recipe", "--recipe float32 requires a supported float32 route",
                    "drop --recipe to use this checkpoint's default")
@@ -2975,8 +2984,12 @@ def convert_model(sources):
     merged_dir = base_info = gate_backend = normalized_dir = remote = None
     is_adapter = "adapter_config.json" in files
     if is_adapter:
+        options = {"inkling_revision": args.inkling_base_revision} if args.inkling_base_revision else {}
         base_id, base_info, base_cfg, gate_backend = vet_adapter_base(
-            report, args.model, files, api, sha)
+            report, args.model, files, api, sha, **options)
+        if base_cfg.get("model_type") == inkling2_route.TYPE:
+            sys.exit(inkling2_route.run(sys.modules[__name__], args, report, info, api, out_dir,
+                                        base_cfg, files, base=(base_id, base_info)))
         if gpu:
             check_gpu_family(report, base_cfg)
         if not args.check:
@@ -2997,6 +3010,8 @@ def convert_model(sources):
         if not cfg_text:
             fail("could not fetch config.json", stage="fetch", code=2)
         cfg = json.loads(cfg_text)
+        if cfg.get("model_type") == inkling2_route.TYPE:
+            sys.exit(inkling2_route.run(sys.modules[__name__], args, report, info, api, out_dir, cfg, files))
         remote_template = None
         if (cfg.get("model_type") in remote_code.RECIPES
                 and not native_model_type(cfg.get("model_type"))):

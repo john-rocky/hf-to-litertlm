@@ -132,6 +132,11 @@ PAYLOAD = [
     "docling_v2_work/ATTRIBUTION.md", "docling_v2_work/LICENSE",
     *(f"docling_v2_work/fixtures/{name}" for name in
       ("prompts.json", "paragraph.png", "table.png", "list.png", "formula.png")),
+    "scripts/inkling2_route.py", "docs/inkling2-route.md",
+    *("inkling2/" + name for name in (
+        "pyproject.toml", "uv.lock", "reference/pyproject.toml", "reference/uv.lock",
+        "prompts.json", "recipes/int4.json", "recipes/int8.json", "reference_model.py",
+        "export_model.py", "mapped.py", "experts.py", "trim_mapping.c", "trim_mapping.py", "evaluate.py", "merge.py", "lora_layout.py")),
     # the speech recognition route (convert.py imports asr_route; asr/ is its second uv project)
     "scripts/trelis_stream_route.py", "docs/trelis-stream.md",
     *("trelis_stream_work/" + name for name in ("export.py", "fixed.py", "host.py", "tables.py", "check.py",

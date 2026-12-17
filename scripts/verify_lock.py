@@ -75,7 +75,7 @@ def _shell_args(command):
         raise ValueError("expected a model after the converter command")
     options = set()
     allowed = {"--revision", "--task", "--recipe", "--voice", "--granite-topk", "--size", "--upsample",
-               "--parler-max-length"}
+               "--parler-max-length", "--inkling-base-revision"}
     for flag, value in zip(args[1::2], args[2::2], strict=True):
         if flag not in allowed or flag in options or value.startswith("-"):
             raise ValueError(f"invalid recorded option {flag}")
@@ -202,6 +202,8 @@ def main():
         a, b = lock["bundle"], new["bundle"]
         result["sha256"] = {"lock": a["sha256"], "rebuild": b["sha256"]}
         matches = a["sha256"] == b["sha256"]
+        if lock.get("kind") == "inkling2_loop":
+            matches = matches and new["source"] == lock["source"] and new["recipe"] == lock["recipe"]
         if lock.get("kind") == "curated-build":
             matches = (matches and a["size"] == b["size"] and a["file"] == b["file"]
                        and new.get("kind") == "curated-build"
