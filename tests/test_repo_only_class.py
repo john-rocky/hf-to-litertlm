@@ -18,7 +18,9 @@ class RepoOnlyClass(unittest.TestCase):
                 (dict(bitnet, auto_map={"AutoModelForCausalLM": "modeling_bitnet.X"}), code, None),
                 (bitnet, ["src/modeling_bit-net.py"], "BitnetForCausalLM"),
                 (dict(llama, architectures=["logging"]), code, "logging"),  # a transformers module, not a class
-                (dict(llama, architectures=[None]), code, None),
+                (dict(llama, architectures=[None]), code, None), (dict(llama, architectures=1), code, None),
+                (dict(llama, architectures=["", "BitnetForCausalLM"]), code, "BitnetForCausalLM"),
+                (dict(llama, architectures=["LlamaForCausalLM", "LegacyLlamaForCausalLM"]), code, None),
                 (llama, code, None), (dict(model_type="llama"), code, None)):
             with self.subTest(cfg=cfg, files=files):
                 self.assertEqual(convert.repo_only_class(cfg, files), want)

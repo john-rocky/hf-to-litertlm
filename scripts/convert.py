@@ -259,8 +259,11 @@ def repo_only_class(cfg, files):
     import transformers
     if cfg.get("auto_map") or not any(re.search(r"(^|/)modeling_[^/]+\.py$", f) for f in files):
         return None
-    return next((a for a in cfg.get("architectures") or []
-                 if isinstance(a, str) and not isinstance(getattr(transformers, a, None), type)), None)
+    names = cfg.get("architectures")
+    names = [a for a in names if a and isinstance(a, str)] if isinstance(names, list) else []
+    if any(isinstance(getattr(transformers, a, None), type) for a in names):  # an alias beside a library class
+        return None
+    return names[0] if names else None
 
 
 # Hybrid families NO released litert-torch converts at all — the wheels ship
