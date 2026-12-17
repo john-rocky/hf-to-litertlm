@@ -244,13 +244,15 @@ def verifier_timeout(max_tokens):
     return max(600, 120 + max_tokens // 3)
 
 
-def run_verifier(verifier, model, prompt, max_tokens, backend=None):
+def run_verifier(verifier, model, prompt, max_tokens, backend=None, *, max_output_tokens=None):
     """Run litert-mac-verify; return (output_text, decode_tok_s). Raises on failure."""
     cmd = [str(verifier), str(model), prompt, "--max-tokens", str(max_tokens)]
     if Path(verifier).suffix == ".py":
         cmd.insert(0, sys.executable)
     if backend:
         cmd += ["--backend", backend]
+    if max_output_tokens is not None:
+        cmd += ["--max-output-tokens", str(max_output_tokens)]
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=verifier_timeout(max_tokens))
     except OSError as e:
@@ -258,6 +260,10 @@ def run_verifier(verifier, model, prompt, max_tokens, backend=None):
     combined = proc.stdout + "\n" + proc.stderr
     if proc.returncode == 127:
         raise VerifierStartupError(f"verifier or litert-lm command could not start (exit 127)\n{combined[-1500:]}")
+    if max_output_tokens is not None:
+        if proc.returncode:
+            raise RuntimeError(f"verifier exited {proc.returncode}\n{combined[-1500:]}")
+        return json.loads(proc.stdout)["text"], None
     m = re.search(r"^OUTPUT: \[(.*)\]$", combined, re.MULTILINE)
     if not m:
         raise RuntimeError(

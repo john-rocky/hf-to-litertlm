@@ -115,7 +115,7 @@ Exit codes: 0 = converted and gate passed, 1 = converted but gate (or check) fai
 Every run writes <out>/convert_report.json with the decisions taken.
 """
 import argparse
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
 import datetime
 import hashlib
 import json
@@ -2230,22 +2230,58 @@ def install_int4_scale_floor(report):
     uq.tensor_zp_scale_from_min_max = floored
 
 
-def run_capped(args, out_dir):
+def run_capped(args, out_dir, *, bundle_stem=None):
     """--max-minutes: rerun this command as a child and kill its process group
     at the cap. The child keeps convert_report.json's `stage` current, so a kill
     still names the stage it was in."""
     import signal
     env = dict(os.environ, **{CAPPED_CHILD_ENV: "1"})
+    retrofit = getattr(args, "gpu_form", "off") == "retrofit"
+    if retrofit:
+        path = out_dir / "convert_report.json"
+
+        def report_stamp():
+            with suppress(OSError):
+                stat = path.stat()
+                return stat.st_ino, stat.st_mtime_ns
+
+        previous = report_stamp() if bundle_stem is not None else None
     t0 = time.time()
     proc = subprocess.Popen([sys.executable, *sys.argv], env=env, start_new_session=True)
     try:
-        return proc.wait(timeout=args.max_minutes * 60)
+        code = proc.wait(timeout=args.max_minutes * 60)
     except subprocess.TimeoutExpired:
         os.killpg(proc.pid, signal.SIGKILL)
         proc.wait()
-    path = out_dir / "convert_report.json"
+        code = None
+    else:
+        if not retrofit:
+            return code
+    if retrofit:
+        previous_report = previous is not None and previous == report_stamp()
+        if code is not None:
+            # Give the plain conversion its original deadline. Run the optional
+            # check after the child has completed its reports and locks.
+            try:
+                if previous_report:
+                    raise ValueError("conversion did not publish a report")
+                report = json.loads(path.read_text())
+                if not isinstance(report, dict):
+                    raise ValueError("expected a conversion report object")
+            except (OSError, ValueError) as exc:
+                with suppress(Exception, SystemExit):
+                    from gpu_form import clear_gpu_form
+                    clear_gpu_form(out_dir, bundle_stem)
+                print_gpu_form(gpu_form_failure(exc))
+            else:
+                finish_gpu_form_report(args, report, bundle_stem=bundle_stem, exit_code=code)
+            return code
+    else:
+        path = out_dir / "convert_report.json"
     report = (json.loads(path.read_text()) if path.exists()
               else {"model": args.model, "decisions": {}})
+    if retrofit:
+        report.pop("gpu_form", None)
     report["output_dir"] = str(out_dir)
     report["status"] = "failed"
     report["failure"] = failure(report.get("stage") or "fetch",
@@ -2254,7 +2290,13 @@ def run_capped(args, out_dir):
                                 toolchain=(report.get("toolchain") or {}).get("id"))
     retire_report_identities(report, keep_build_locks=getattr(args, "check", False))
     write_report(report)
-    print(report["failure"]["line"], file=sys.stderr)
+    if retrofit:
+        with suppress(OSError, ValueError):
+            print(report["failure"]["line"], file=sys.stderr)
+        bundle = out_dir / f"{bundle_stem}.litertlm" if previous_report else None
+        finish_gpu_form_report(args, report, bundle=bundle, bundle_stem=bundle_stem, exit_code=3)
+    else:
+        print(report["failure"]["line"], file=sys.stderr)
     return 3
 
 
@@ -2571,21 +2613,24 @@ def uses_continuation_gate(decisions):
     return decisions["base_model"]["detected"] or template.get("absent", False)
 
 
-def main():
-    try:
-        with ExitStack() as sources:
-            return convert_model(sources)
-    except hub_retry.HubRateLimit as exc:
-        what = str(exc)
-        line = format_line("fetch", what, hub_retry.HINT)
-        if _REPORT is not None:
-            _REPORT.update(status="rate_limited", stage="fetch", failure={
-                "stage": "fetch", "what": what, "op": None, "hint": hub_retry.HINT,
-                "line": line, **failure_fields()})
-            write_report(_REPORT)
-        if not exc.reported:
-            print(line, file=sys.stderr)
-        sys.exit(hub_retry.EXIT_CODE)
+def main(*, gpu_forms=None):
+    # The CLI keeps the optional callbacks pending through its final failure handler.
+    with (ExitStack() if gpu_forms is None else nullcontext(gpu_forms)) as gpu_forms:
+        try:
+            with ExitStack() as sources:
+                sources.gpu_forms = gpu_forms
+                return convert_model(sources)
+        except hub_retry.HubRateLimit as exc:
+            what = str(exc)
+            line = format_line("fetch", what, hub_retry.HINT)
+            if _REPORT is not None:
+                _REPORT.update(status="rate_limited", stage="fetch", failure={
+                    "stage": "fetch", "what": what, "op": None, "hint": hub_retry.HINT,
+                    "line": line, **failure_fields()})
+                write_report(_REPORT)
+            if not exc.reported:
+                print(line, file=sys.stderr)
+            sys.exit(hub_retry.EXIT_CODE)
 
 
 def cleanup_source(path, description, report):
@@ -2664,6 +2709,8 @@ def convert_model(sources):
     ap.add_argument("--no-gate", action="store_true",
                     help="build and lock only, no exit gate and no check "
                          "(scripts/verify_lock.py rebuilds this way)")
+    ap.add_argument("--gpu-form", choices=("off", "retrofit"), default="off",
+                    help="also make and verify a GPU composite bundle after an int8/int4 text conversion passes")
     ap.add_argument("--upsample", choices=("transpose", "subpixel"),
                     help="BEN3 upsamplers (default: transpose). Subpixel uses CONV_2D and DEPTH_TO_SPACE in float32.")
     ap.add_argument("--parler-max-length", type=int, choices=(parler_route.SHORT_LENGTH, parler_route.MAX_LENGTH),
@@ -2792,7 +2839,12 @@ def convert_model(sources):
     out_dir = Path(args.out) if args.out else OUT_ROOT / name
     if args.smoke and args.max_minutes is None:
         args.max_minutes = 45
+    retrofit = args.gpu_form == "retrofit"
+    if retrofit:
+        bundle_stem = f"{name}_{args.recipe}"
     if args.max_minutes and not os.environ.get(CAPPED_CHILD_ENV):
+        if retrofit:
+            sys.exit(run_capped(args, out_dir, bundle_stem=bundle_stem))
         sys.exit(run_capped(args, out_dir))
     report = {
         "model": args.model,
@@ -2816,6 +2868,13 @@ def convert_model(sources):
     elif not args.curated:
         retire_report_identities(report, keep_build_locks=args.check)
     _REPORT = report
+    if retrofit and not os.environ.get(CAPPED_CHILD_ENV):
+        def finish_gpu_form_on_exit(_type, exc, _tb):
+            if "gpu_form" not in report:
+                code = exc.code if isinstance(exc, SystemExit) else int(exc is not None)
+                finish_gpu_form_report(args, report, bundle_stem=bundle_stem, exit_code=code)
+
+        getattr(sources, "gpu_forms", sources).push(finish_gpu_form_on_exit)
     write_report(report)
     # hf_xet stalls on multi-GB downloads on this host; plain HTTP is set before the import
     os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
@@ -3768,6 +3827,65 @@ def gate_failure_what(g, min_correct, source=None, harness_exit="?", gate_script
     return what
 
 
+def gpu_form_skip_reason(args, report):
+    for mode in ("check", "smoke", "no_gate", "curated"):
+        if getattr(args, mode, False):
+            return f"--{mode.replace('_', '-')}"
+    decisions = report.get("decisions") or {}
+    task = decisions.get("task") or getattr(args, "task", None)
+    if task and task != "text":
+        return f"task {task}"
+    if decisions.get("route") == "gemma4_v2":
+        return "route gemma4_v2"
+    if args.recipe not in ("int8", "int4"):
+        return f"recipe {args.recipe}"
+    if report["status"] != "converted_pass":
+        return f"conversion status {report['status']}"
+    if decisions.get("task") != "text":
+        return "the text route was not selected"
+    return None
+
+
+def print_gpu_form(result):
+    detail = result.get("file") or result.get("reason") or ""
+    try:
+        print(f"gpu_form: {result['status']} {' '.join(detail.splitlines())}", flush=True)
+    except (OSError, ValueError):
+        # Discard any buffered output so Python's shutdown flush preserves the exit code.
+        with suppress(AttributeError, OSError, ValueError), open(os.devnull, "w") as sink:
+            os.dup2(sink.fileno(), sys.stdout.fileno())
+
+
+def gpu_form_failure(exc):
+    return {"status": "failed", "reason": str(exc) or type(exc).__name__}
+
+
+def finish_gpu_form_report(args, report, *, bundle=None, bundle_stem=None, gate=None, exit_code=0):
+    try:
+        from gpu_form import clear_gpu_form, make_gpu_form
+
+        out_dir = Path(report["output_dir"])
+        if bundle is None and isinstance(report.get("bundle"), str):
+            bundle = Path(report["bundle"])
+        reason = gpu_form_skip_reason(args, report)
+        if exit_code or reason or bundle is None:
+            clear_gpu_form(out_dir, bundle.stem if bundle is not None else bundle_stem)
+            result = {"status": "not_applicable", "reason": reason or (
+                f"conversion exited {exit_code}" if exit_code else "no bundle from the text conversion")}
+        else:
+            result = make_gpu_form(bundle, out_dir, dict(report, gate=gate) if gate is not None else report)
+    except (Exception, SystemExit) as exc:
+        result = gpu_form_failure(exc)
+    report["gpu_form"] = result
+    try:
+        write_report(report)
+    except (Exception, SystemExit) as exc:
+        report["gpu_form"] = gpu_form_failure(exc)
+        with suppress(Exception, SystemExit):
+            write_report(report)
+    print_gpu_form(report["gpu_form"])
+
+
 def finish_conversion(args, report, out_dir, bundle, lock, lock_path, *, recipe=None,
                       gate_backend=None, is_think=False, merged_dir=None, normalized_dir=None,
                       continuation_source=None, family_source=None):
@@ -3825,6 +3943,9 @@ def finish_conversion(args, report, out_dir, bundle, lock, lock_path, *, recipe=
         return read_source_echo(path, prompt, **match) if proc.returncode == 0 else None
 
     cli = resolve_litert_lm_cli()
+    retrofit = getattr(args, "gpu_form", "off") == "retrofit" and not os.environ.get(CAPPED_CHILD_ENV)
+    if retrofit:
+        gate = None
     gate_json = out_dir / "gate.json"
     gate_json.unlink(missing_ok=True)  # a gate that ends without writing it must not be read as an earlier run's
     t0 = time.time()
@@ -4075,7 +4196,10 @@ def finish_conversion(args, report, out_dir, bundle, lock, lock_path, *, recipe=
             tmp.unlink(missing_ok=True)
             report.pop("lock", None)
         raise
-    sys.exit(0 if report["status"] in ("converted_pass", "smoke_pass") else 1)
+    code = 0 if report["status"] in ("converted_pass", "smoke_pass") else 1
+    if retrofit:
+        finish_gpu_form_report(args, report, bundle=bundle, gate=gate, exit_code=code)
+    sys.exit(code)
 
 
 def prepare_template(report, export_src, out_dir):
@@ -4348,11 +4472,12 @@ if __name__ == "__main__":
     if os.environ.get("PYTHONHASHSEED") != HASH_SEED:
         os.execve(sys.executable, [sys.executable, *sys.argv],
                   dict(os.environ, PYTHONHASHSEED=HASH_SEED))
-    try:
-        main()
-    except Exception as e:  # noqa: BLE001 — anything not already a FAIL line becomes one
-        import traceback
-        tb = traceback.format_exc()
-        sys.stderr.write(tb)
-        fail(f"{type(e).__name__}: {e}", stage=(_REPORT or {}).get("stage") or "fetch",
-             context=tb)
+    with ExitStack() as gpu_forms:
+        try:
+            main(gpu_forms=gpu_forms)
+        except Exception as e:  # noqa: BLE001 — anything not already a FAIL line becomes one
+            import traceback
+            tb = traceback.format_exc()
+            sys.stderr.write(tb)
+            fail(f"{type(e).__name__}: {e}", stage=(_REPORT or {}).get("stage") or "fetch",
+                 context=tb)

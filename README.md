@@ -66,6 +66,8 @@ The [Inkling 2 Mini route](docs/inkling2-route.md) selects `inkling2_loop` check
 
 A Gemma 4 E2B finetune saved in a local folder (merged weights or a LoRA adapter) converts on Linux x86-64: `uvx hf-to-litertlm <folder>` ([details](pypi/README.md)). It needs at least 22 GiB of available memory, and a container with a 24 GiB limit worked.
 
+Add `--gpu-form retrofit` to a gated int8 or int4 text conversion to also write `<bundle-stem>_composites.litertlm`, `gpu_form.json` and `gpu_form_retrofit.json` under the output directory’s `gpu_form/` subfolder. The report’s `gpu_form` entry identifies the composite bundle with `dir` set to `gpu_form` and `file` set to the basename. The converter checks that the original weight buffers match byte for byte, all eight greedy CPU answers are non-empty and match at up to 256 new tokens, and the graph has cache-update composites and a `param_tensor` input in every prefill and decode signature. The GPU path requires LiteRT-LM 0.19.0 or newer. The plain bundle stays in place and determines the conversion result.
+
 [LiteRT CLI](https://github.com/google-ai-edge/LiteRT-CLI#7-run-and-benchmark-a-generative-llm-model-using-litert-lm-cli) also takes a repo id: after `pip install -U litert-cli-nightly`, `litert lm run <org>/<model>` converts the checkpoint once with the stock exporter, caches the `.litertlm` file and runs it.
 
 ## Converted models

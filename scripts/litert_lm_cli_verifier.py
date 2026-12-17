@@ -10,6 +10,7 @@ thought of a thinking model), as litert-mac-verify's response carried no thought
 verify_quality.py scores that line as before.
 The CLI is $LITERT_LM_CLI, else the litert-lm next to this interpreter, else litert-lm on PATH.
 """
+import json
 import os
 import shutil
 import subprocess
@@ -22,24 +23,39 @@ from check_bundle import strip_channels  # noqa: E402
 
 def main(argv):
     positional, max_tokens, backend = [], 256, "cpu"
+    max_output_tokens = None
     i = 0
     while i < len(argv):
         if argv[i] in ("--max-tokens", "-n") and i + 1 < len(argv):
             max_tokens = int(argv[i + 1]); i += 2
         elif argv[i] == "--backend" and i + 1 < len(argv):
             backend = argv[i + 1]; i += 2
+        elif argv[i] == "--max-output-tokens" and i + 1 < len(argv):
+            max_output_tokens = int(argv[i + 1])
+            i += 2
         else:
             positional.append(argv[i]); i += 1
     if len(positional) != 2:
         print(__doc__, file=sys.stderr)
         return 2
+    model, prompt = positional
+    if max_output_tokens is not None:
+        # The CLI's --max-num-tokens sizes the entire context. Use its runtime
+        # API for a separate decode limit, with the same templated string message.
+        import litert_lm
+
+        with litert_lm.Engine(model, backend=litert_lm.Backend.CPU(), cache_dir=":nocache") as engine:
+            with engine.create_conversation(sampler_config=litert_lm.SamplerConfig(top_k=1),
+                                            max_output_tokens=max_output_tokens) as conversation:
+                reply = conversation.send_message(prompt)
+        print(json.dumps({"text": str(reply)}))
+        return 0
     here = Path(sys.executable).parent / "litert-lm"
     cli = (os.environ.get("LITERT_LM_CLI") or (str(here) if here.exists() else None)
            or shutil.which("litert-lm"))
     if not cli:
         print("FAILED: litert-lm CLI not found", file=sys.stderr)
         return 127
-    model, prompt = positional
     try:
         proc = subprocess.run(
             [cli, "run", model, "--prompt", prompt, "--backend", backend,
