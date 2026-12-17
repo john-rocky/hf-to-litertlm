@@ -228,7 +228,7 @@ def test_phone_comparison(tmp_path, values, rc, passed):
     check = tmp_path / "check"
     check.mkdir()
     np.save(check / "dit_250.reference.npy", np.array([1, -1], np.float32))
-    np.array(values, np.float32).tofile(tmp_path / "output.bin")
+    np.array(values, np.float32).tofile(tmp_path / "output.f32")
     assert score(tmp_path, tmp_path, "fp16", "cpu", f"rc={rc}") == int(not passed)
     report = json.loads((check / "phone_fp16_cpu.json").read_text())
     assert report["passed"] is passed

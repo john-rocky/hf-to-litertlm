@@ -22,7 +22,7 @@ def prepare(out, scratch, variant):
 
 def score(out, scratch, variant, backend, rc):
     check = out / "check"
-    path = scratch / "output.bin"
+    path = scratch / "output.f32"
     ref = np.load(check / "dit_250.reference.npy").astype(np.float64).ravel()
     row = dict(passed=False, cosine=None, max_abs_error=None)
     if path.exists() and path.stat().st_size == ref.size * 4:

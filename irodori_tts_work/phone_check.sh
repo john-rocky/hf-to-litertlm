@@ -43,8 +43,8 @@ run_device() {
     { [[ $backend == cpu ]] || "${device[@]}" push "$libs/libLiteRtClGlAccelerator.so" "$remote/libs/"; } &&
     "${device[@]}" push "$scratch/fx" "$remote/" &&
     "${device[@]}" push "$model" "$remote/m.tflite" &&
-    "${device[@]}" shell "cd $remote && chmod 755 dit && LD_LIBRARY_PATH=$remote/libs timeout 900 ./dit $backend $remote/libs m.tflite fx output.bin" &&
-    "${device[@]}" pull "$remote/output.bin" "$scratch/output.bin"
+    "${device[@]}" shell "cd $remote && chmod 755 dit && LD_LIBRARY_PATH=$remote/libs timeout 900 ./dit $backend $remote/libs m.tflite fx output.f32" &&
+    "${device[@]}" pull "$remote/output.f32" "$scratch/output.f32"
 }
 rc=0
 run_device </dev/null >"$logs/run.txt" 2>&1 || rc=$?
