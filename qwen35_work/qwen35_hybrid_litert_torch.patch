@@ -862,11 +862,11 @@ index 00000000..827950aa
 +      # continuation chunk whose unused tail is filled with zeros.
 +      cache = kwargs.get("past_key_values")
 +      if cache is not None:
-+        start = p[:, :1] == 0
++        keep = torch.clamp(p[:, :1].to(torch.float32), max=1.0)
 +        for layer in cache.layers:
 +          if isinstance(layer, LiteRTLMLinearAttentionCacheLayer):
-+            layer.conv_states = torch.where(start[:, :, None], 0.0, layer.conv_states[0])
-+            layer.recurrent_states = torch.where(start[:, :, None, None], 0.0, layer.recurrent_states[0])
++            layer.conv_states = layer.conv_states[0] * keep[:, :, None]
++            layer.recurrent_states = layer.recurrent_states[0] * keep[:, :, None, None]
 +      v0 = torch.ones_like(p[:, :1], dtype=torch.float32)
 +      v1 = (p[:, 1:] > p[:, :-1]).to(torch.float32)
 +      valid = torch.cat([v0, v1], dim=1)
