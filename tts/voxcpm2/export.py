@@ -80,35 +80,44 @@ class Transformer(Graph):
             rows.extend([k, v])
             k = self.cat(1, self.cut(cache, 0, offset, 2), k)
             v = self.cat(1, self.cut(cache, 0, offset + 2, 2), v)
-        q = self.mul(q, self.constant([128**-0.5]))
-        scores = self.op(
-            "BATCH_MATMUL", [q, k], [batch * 2, 8 * n, self.shape(k)[1]], "BatchMatMul", adjY=True
-        )
-        if history:
-            scores = self.add(scores, mask)
-        probs = self.op("SOFTMAX", [scores], self.shape(scores), "Softmax", beta=1.0)
-        context = self.op("BATCH_MATMUL", [probs, v], self.shape(q), "BatchMatMul")
+        context = self.attend(q, k, v, mask if history else None)
         h = self.transpose(self.reshape(context, batch, 16, n, 128), 0, 2, 1, 3)
         return self.fc(self.reshape(h, batch, n, 2048), p + "o_proj")
 
+    def attend(self, q, k, v, mask):
+        q = self.mul(q, self.constant([128**-0.5]))
+        scores = self.op(
+            "BATCH_MATMUL", [q, k], self.shape(q)[:-1] + [self.shape(k)[1]], "BatchMatMul", adjY=True
+        )
+        if mask is not None:
+            scores = self.add(scores, mask)
+        probs = self.op("SOFTMAX", [scores], self.shape(scores), "Softmax", beta=1.0)
+        return self.op("BATCH_MATMUL", [probs, v], self.shape(q), "BatchMatMul")
+
+    def rounded(self, x):
+        """VoxCPM2 keeps float32 activations. Caramel rounds at these boundaries."""
+        return x
+
     def layer(self, x, p, rope, history=None):
         h = self.norm(x, p + "input_layernorm")
-        x = self.add(x, self.attention(h, p + "self_attn.", rope, history))
+        x = self.rounded(self.add(x, self.attention(h, p + "self_attn.", rope, history)))
         h = self.norm(x, p + "post_attention_layernorm")
         gate = self.silu(self.fc(h, p + "mlp.gate_proj"))
-        return self.add(x, self.fc(self.mul(gate, self.fc(h, p + "mlp.up_proj")), p + "mlp.down_proj"))
+        product = self.rounded(self.mul(gate, self.fc(h, p + "mlp.up_proj")))
+        return self.rounded(self.add(x, self.fc(product, p + "mlp.down_proj")))
 
-    def cached(self, out, p, start, depth):
+    def cached(self, out, p, start, depth, capacity=CAPACITY):
+        count = min(4, depth - start)
         x = self.input("row", 1, 1, 2048)
-        cache = self.input("cache", 16, CAPACITY - 1, 128)
-        mask = self.input("mask", 1, 1, CAPACITY)
+        cache = self.input("cache", 4 * count, capacity - 1, 128)
+        mask = self.input("mask", 1, 1, capacity)
         rope = None
         if p == "base_lm":
             rope = self.input("cos", 64), self.input("sin", 64)
         rows = []
-        for i in range(4):
+        for i in range(count):
             x = self.layer(x, f"{p}.layers.{start + i}.", rope, (cache, mask, 4 * i, rows))
-        if start + 4 == depth:
+        if start + count == depth:
             x = self.norm(x, p + ".norm")
             if p == "residual_lm":
                 self.bits = None
@@ -119,9 +128,9 @@ class Transformer(Graph):
         x = self.input("hidden", 1, 1, 2048)
         row = self.input("row", 1, 1, 2048)
         audio = self.input("audio", 1)
-        code = self.unary("TANH", self.fc(x, "fsq_layer.in_proj"))
-        code = self.unary("ROUND", self.mul(code, self.constant([9])))
-        fsq = self.fc(self.binary("DIV", code, self.constant([9])), "fsq_layer.out_proj")
+        code = self.rounded(self.unary("TANH", self.fc(x, "fsq_layer.in_proj")))
+        code = self.unary("ROUND", self.rounded(self.mul(code, self.constant([9]))))
+        fsq = self.fc(self.rounded(self.binary("DIV", code, self.constant([9]))), "fsq_layer.out_proj")
         text = self.binary("SUB", self.constant([1]), audio)
         h = self.add(self.mul(x, text), self.mul(fsq, audio))
         residual = self.fc(self.cat(-1, h, self.mul(row, audio)), "fusion_concat_proj")

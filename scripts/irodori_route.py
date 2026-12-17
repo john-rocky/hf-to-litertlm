@@ -16,11 +16,11 @@ TOKENIZER = ["tokenizer/tokenizer.json", "tokenizer/tokenizer_config.json"]
 DIT = {"rf": "dit_velocity.tflite", "meanflow": "dit_meanflow.tflite", "pdd": "dit_pdd.tflite"}
 
 
-def read_header(repo, revision):
+def read_header(repo, revision, filename=MODEL):
     from huggingface_hub import hf_hub_url
     from huggingface_hub.utils import get_session
 
-    url = hf_hub_url(repo, MODEL, revision=revision)
+    url = hf_hub_url(repo, filename, revision=revision)
 
     def read(start, size):
         end = start + size - 1
@@ -30,15 +30,15 @@ def read_header(repo, revision):
             if response.status_code != 206 or not response.headers.get("content-range", "").startswith(
                 f"bytes {start}-{end}/"
             ):
-                raise ValueError(f"{MODEL}: server did not honor the header range request")
+                raise ValueError(f"{filename}: server did not honor the header range request")
             data = response.read()
             if len(data) != size:
-                raise ValueError(f"{MODEL}: short header read")
+                raise ValueError(f"{filename}: short header read")
             return data
 
     size = int.from_bytes(read(0, 8), "little")
     if not 2 <= size <= 16 * 1024**2:
-        raise ValueError(f"{MODEL}: invalid header length {size}")
+        raise ValueError(f"{filename}: invalid header length {size}")
     return json.loads(read(8, size))
 
 

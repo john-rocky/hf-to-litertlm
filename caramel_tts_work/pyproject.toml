@@ -1,0 +1,27 @@
+[project]
+name = "caramel-2-litert"
+version = "0.1.0"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "mlx[cpu]==0.32.5; sys_platform == 'linux'",
+    "mlx==0.32.5; sys_platform == 'darwin'",
+    "tokenizers==0.22.2", "numpy==2.2.6", "scipy==1.15.3",
+    "soundfile==0.13.1", "pyloudnorm==0.2.0", "huggingface-hub==0.36.2",
+    "torch==2.10.0", "transformers==4.57.3", "safetensors==0.8.0",
+    "ai-edge-litert==2.4.1", "flatbuffers==26.12.11",
+]
+
+[tool.uv]
+package = false
+environments = [
+    "sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "sys_platform == 'darwin' and platform_machine == 'arm64'",
+]
+
+[tool.uv.sources]
+torch = [{ index = "cpu", marker = "sys_platform == 'linux'" }]
+
+[[tool.uv.index]]
+name = "cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true

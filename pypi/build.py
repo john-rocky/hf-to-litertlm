@@ -65,6 +65,11 @@ PAYLOAD = [
     "scripts/voxcpm2_route.py", "docs/voxcpm2.md",
     *("tts/voxcpm2/" + f for f in ("sources.json", "pyproject.toml", "uv.lock", "reference.py", "graph.py",
                                    "export.py", "vae.py", "expand_int4.py", "speak.py", "compare.py", "score.py", "phone.cc", "build.sh")),
+    "scripts/caramel_route.py", "docs/caramel-tts.md",
+    *("caramel_tts_work/" + f for f in (
+        "sources.json", "structure.json", "pyproject.toml", "uv.lock", "sentences.json", "LICENSE", "NOTICE",
+        "export.py", "caramel_litert.py", "reference.py", "compare_latents.py", "score.py",
+        "phone_check.sh", "phone.py")),
     "scripts/irodori_route.py", "docs/irodori-tts.md",
     # graph_tools.py is already included by the segmentation route.
     *("irodori_tts_work/" + f for f in (

@@ -25,7 +25,18 @@ def upsample(g, x, history, w, b):
 
 def export_vae(model, out):
     weights = torch.load(model / "audiovae.pth", map_location="cpu", weights_only=True)["state_dict"]
-    g = Graph()
+
+    def param(key):
+        return weights["decoder." + key].numpy()
+
+    def kernel(p):
+        v, scale = (weights["decoder." + p + "." + s] for s in ("weight_v", "weight_g"))
+        return torch._weight_norm(v, scale, 0).numpy(), param(p + ".bias")
+
+    return build_vae(Graph(), out, param, kernel)
+
+
+def build_vae(g, out, param, kernel, bucket=None):
     frame = g.input("frame", 1, 4, 64)
     # One flat state tensor packs every causal input tail in execution order.
     channels = [1024, 512, 256, 128, 64, 32]
@@ -44,13 +55,6 @@ def export_vae(model, out):
         # Keep part of the old tail too when this chunk is shorter than n.
         tails.append(g.reshape(g.cut(full, 2, length, n), span))
         return full
-
-    def param(key):
-        return weights["decoder." + key].numpy()
-
-    def kernel(p):
-        v, scale = (weights["decoder." + p + "." + s] for s in ("weight_v", "weight_g"))
-        return torch._weight_norm(v, scale, 0).numpy(), param(p + ".bias")
 
     def snake(x, p):
         a = param(p + ".alpha").reshape(-1)
@@ -80,7 +84,8 @@ def export_vae(model, out):
         )
 
     x = conv(conv(g.reshape(frame, 1, 1, 4, 64), "model.0"), "model.1")
-    bucket = int(np.searchsorted(param("sr_bin_boundaries"), 48000))
+    if bucket is None:
+        bucket = int(np.searchsorted(param("sr_bin_boundaries"), 48000))
     for i in range(2, 8):
         sr = f"sr_cond_model.{i}."
         scale, bias = (g.constant(param(sr + k + "_embed.weight")[bucket]) for k in ("scale", "bias"))

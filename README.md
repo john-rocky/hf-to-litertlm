@@ -282,6 +282,18 @@ The VieNeu v3 Turbo route exports a cached backbone in float32 and int8, an acou
 
 Gradium Phonon 31M English exports a cached backbone, one-step flow head and streaming Mimi decoder. Both float32 and INT8 produce 24 kHz speech with the bundled default voice. [Phonon commands and comparison](docs/phonon-tts.md)
 
+## Caramel-2
+
+| Family | Output | CPU check |
+|---|---|---|
+| [Caramel-2](docs/caramel-tts.md) | Nine LiteRT graphs and a Python runner for two English voices at 48 kHz | Eight sentences, patch counts, final latents and Whisper word errors |
+
+```sh
+uv run --frozen python scripts/convert.py naklecha/caramel-2 --revision c9d3330b16626cbbf49339387c67386326aed792 --out out/caramel
+```
+
+[Cloudy](https://cloudy.so) (Cloudy Softwares Inc.) distilled Caramel-2 from OpenBMB's VoxCPM2. Keep the Apache-2.0 LICENSE and NOTICE with every copy and credit Cloudy. The command defaults to fp16 weights and also accepts `--recipe float32`. On Linux CPU, both recipes matched all 147 reference patches. Whisper counted six edits in 71 words for each recipe and for the reference. [Runner and CPU measurements](docs/caramel-tts.md)
+
 ## Irodori-TTS v5 Small
 
 | Family | Output | CPU check |

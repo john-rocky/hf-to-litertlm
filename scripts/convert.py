@@ -15,6 +15,7 @@ litert-torch PR #1426, gated through MediaPipe's AudioTranscriber (docs/asr-rout
 Qwen3-ASR uses an audio-in LLM bundle checked against transformers on CPU.
 The pinned Granite Speech NAR route writes LiteRT graphs and a host (docs/granite-nar.md).
 
+Caramel-2 uses scripts/caramel_route.py (two 48 kHz voices, docs/caramel-tts.md).
 openbmb/VoxCPM2 uses scripts/voxcpm2_route.py (48 kHz default voice, docs/voxcpm2.md).
 --task tts (or model_type qwen3_tts / spero-tts in config.json) takes scripts/tts_route.py: a Qwen3-TTS 12 Hz
 checkpoint, or a LoRA release on one, -> the talker / code predictor / codec .tflite files and host tables that
@@ -144,6 +145,7 @@ import chronos3_route  # noqa: E402
 import kokoro_route  # noqa: E402
 import parler_route  # noqa: E402
 import phonon_tts_route  # noqa: E402
+import caramel_route  # noqa: E402
 import irodori_route  # noqa: E402
 import mrt3_route  # noqa: E402
 import sam3_route  # noqa: E402
@@ -2599,7 +2601,7 @@ def convert_model(sources):
                          "Whisper and Needle 3 text support float32, int8 (default) and int4. "
                          "Magenta RealTime 3 float16 stores half-precision generator weights with float32 compute. "
                          "RealTime 2 uses the same storage and compute types for its checked float16 sizes. "
-                         "BEN3 fp16 stores half-precision weights. Irodori defaults to fp16 and supports float32. "
+                         "BEN3 fp16 stores half-precision weights. Irodori and Caramel-2 default to fp16 and support float32. "
                          "VoxCPM2 defaults to float32. Its int8 and int4 recipes affect both LMs. "
                          "Parler-TTS defaults to float32. The stock export defaults to int8 (dynamic_wi8_afp32). "
                          "int8-wo = int8 weights "
@@ -2915,17 +2917,21 @@ def convert_model(sources):
     if (inspect_tts and irodori_route.MODEL in files and any(n in files for n in irodori_route.TOKENIZER)
             and irodori_route.candidate(args.model, sha)):
         sys.exit(irodori_route.run(sys.modules[__name__], args, report, api, out_dir, files))
-    if args.recipe == "fp16" or (check_whisper and args.task == "tts"):
-        refuse(report, "unsupported_recipe", f"--recipe {args.recipe} requires a supported route",
-               "see scripts/convert.py --help")
     cfg_peek = {}
     cfg_text = None
-    if args.task in (None, "vlm", "image-tagger", "forecast", "parler-tts"):
+    peek = args.task in (None, "vlm", "image-tagger", "forecast", "parler-tts")
+    if peek or (inspect_tts and "config.json" in files):
         cfg_text = hub_text(args.model, "config.json", sha)
         try:
             cfg_peek = json.loads(cfg_text or "{}")
         except json.JSONDecodeError as e:
             fail(f"invalid config.json: {e}", stage="fetch", code=2)
+        if inspect_tts and caramel_route.candidate(cfg_peek):
+            sys.exit(caramel_route.run(sys.modules[__name__], args, report, api, out_dir, files, cfg_peek))
+    if args.recipe == "fp16" or (check_whisper and args.task == "tts"):
+        refuse(report, "unsupported_recipe", f"--recipe {args.recipe} requires a supported route",
+               "see scripts/convert.py --help")
+    if peek:
         if check_whisper and cfg_peek.get("model_type") != "whisper":
             refuse(report, "unsupported_recipe", "--recipe float32 requires a supported float32 route",
                    "drop --recipe to use this checkpoint's default")

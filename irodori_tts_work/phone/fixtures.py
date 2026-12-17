@@ -20,10 +20,10 @@ def prepare(out, scratch, variant):
     print(model)
 
 
-def score(out, scratch, variant, backend, rc):
+def score(out, scratch, variant, backend, rc, graph="dit_250"):
     check = out / "check"
     path = scratch / "output.f32"
-    ref = np.load(check / "dit_250.reference.npy").astype(np.float64).ravel()
+    ref = np.load(check / f"{graph}.reference.npy").astype(np.float64).ravel()
     row = dict(passed=False, cosine=None, max_abs_error=None)
     if path.exists() and path.stat().st_size == ref.size * 4:
         got = np.fromfile(path, dtype=np.float32).astype(np.float64)
@@ -33,7 +33,7 @@ def score(out, scratch, variant, backend, rc):
             row.update(cosine=cosine, max_abs_error=float(np.max(np.abs(ref - got))),
                        passed=cosine is not None and cosine >= 0.999)
     passed = rc == "rc=0" and row["passed"]
-    result = dict(backend=backend, variant=variant, runner=rc, passed=passed, images={"dit_250": row})
+    result = dict(backend=backend, variant=variant, runner=rc, passed=passed, images={graph: row})
     (check / f"phone_{variant}_{backend}.json").write_text(json.dumps(result, indent=2) + "\n")
     print(json.dumps(result))
     return 0 if passed else 1

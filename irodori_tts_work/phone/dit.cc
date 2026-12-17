@@ -1,4 +1,4 @@
-// One synchronous evaluation of frames_250 with named raw input files.
+// One synchronous evaluation of a single-output signature with named raw input files.
 #include <fstream>
 #include <iostream>
 #include <stdexcept>
@@ -30,10 +30,12 @@ static size_t bytes(const LiteRtRankedTensorType& type) {
 }
 
 int main(int argc, char** argv) try {
-  if (argc != 6) {
-    std::cerr << "dit cpu|gpu LIBDIR MODEL INPUT_DIR OUTPUT\n";
+  if (argc != 6 && argc != 8) {
+    std::cerr << "dit cpu|gpu LIBDIR MODEL INPUT_DIR OUTPUT [SIGNATURE SUFFIX]\n";
     return 2;
   }
+  std::string wanted = argc == 8 ? argv[6] : "frames_250";
+  std::string suffix = argc == 8 ? argv[7] : ".bin";
   bool gpu = std::string(argv[1]) == "gpu";
   if (!gpu && std::string(argv[1]) != "cpu") return 2;
   LiteRtEnvOption dir{};
@@ -53,9 +55,9 @@ int main(int argc, char** argv) try {
     const char* key;
     RT(LiteRtGetModelSignature(model, index, &signature));
     RT(LiteRtGetSignatureKey(signature, &key));
-    if (std::string(key) == "frames_250") break;
+    if (std::string(key) == wanted) break;
   }
-  if (index == count) throw std::runtime_error("Missing frames_250 signature");
+  if (index == count) throw std::runtime_error("Missing signature " + wanted);
   RT(LiteRtCreateOptions(&options));
   RT(LiteRtSetOptionsHardwareAccelerators(
       options, gpu ? kLiteRtHwAcceleratorGpu : kLiteRtHwAcceleratorCpu));
@@ -85,7 +87,7 @@ int main(int argc, char** argv) try {
     RT(LiteRtGetRankedTensorType(tensor, &type));
     RT(LiteRtGetCompiledModelInputBufferRequirements(compiled, index, i, &req));
     RT(LiteRtCreateManagedTensorBufferFromRequirements(env, &type, req, &inputs[i]));
-    std::ifstream stream(std::string(argv[4]) + "/" + name + ".bin", std::ios::binary);
+    std::ifstream stream(std::string(argv[4]) + "/" + name + suffix, std::ios::binary);
     RT(LiteRtLockTensorBuffer(inputs[i], &data, kLiteRtTensorBufferLockModeWrite));
     if (!stream.read(static_cast<char*>(data), bytes(type)) || stream.peek() != EOF)
       throw std::runtime_error(std::string("Missing or wrong-sized input ") + name);
