@@ -224,7 +224,7 @@ def run(cv, args, report, info, api, out_dir, cfg):
     cv.verify_source(report, api, args.model, sha, snap, metadata, cached)
     stage("template")
     sys.path.insert(0, str(SCRIPTS))
-    from fixtures import IMAGES
+    from fixtures import ARCHIVE, IMAGES
     from vision_ops import op_hist
 
     try:
