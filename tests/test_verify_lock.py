@@ -126,6 +126,36 @@ class LockCommand(unittest.TestCase):
                 exit_code = verify_lock.main()
             return exit_code, json.loads(result.read_text())["verdict"]
 
+    def test_a_lock_named_by_recipe_is_found_in_the_rebuild(self):
+        import contextlib
+        import io
+
+        lock = {"command": convert.lock_command(self.repo, self.revision, "vlm", "int4"),
+                "source": {"repo": self.repo, "revision": self.revision}, "recipe": {"id": "int4"},
+                "converter": {"sha256": "test"}, "toolchain": {}}
+        for inside, found in ((True, True), (False, False)):
+            with self.subTest(inside=inside), tempfile.TemporaryDirectory() as temp, \
+                    tempfile.TemporaryDirectory() as elsewhere:
+                path = Path(temp) / "qwen-VL_int4.lock.json"
+                path.write_text(json.dumps(lock))
+
+                def rebuild(argv):
+                    out = Path(argv[argv.index("--out") + 1])
+                    named = (out if inside else Path(elsewhere)) / "qwen-VL_int4.lock.json"
+                    named.write_text(json.dumps(lock))
+                    (out / "convert_report.json").write_text(json.dumps({"status": "converted_pass", "lock": str(named)}))
+                    return SimpleNamespace(returncode=0)
+
+                shown = io.StringIO()
+                with patch.object(sys, "argv", ["verify_lock.py", str(path), "--json", str(Path(temp) / "v.json")]), \
+                        patch.object(convert, "OUT_ROOT", Path(temp)), \
+                        patch.object(convert, "toolchain_info", return_value={}), \
+                        patch.object(convert, "converter_info", return_value=lock["converter"]), \
+                        patch.object(verify_lock.subprocess, "run", side_effect=rebuild), \
+                        contextlib.redirect_stdout(shown), contextlib.suppress(Exception, SystemExit):
+                    verify_lock.main()
+                self.assertEqual("FAIL rebuild" not in shown.getvalue(), found, shown.getvalue()[-300:])
+
     def test_rate_limit_during_rebuild_preserves_exit_75(self):
         self.assertEqual(self.rebuild_verdict("rate_limited", 75), (75, "rate_limited"))
 

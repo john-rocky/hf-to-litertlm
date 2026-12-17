@@ -151,6 +151,9 @@ def main():
         _write(args.json, result)
         return RATE_LIMIT_EXIT
     new_lock = tmp / lock_file
+    named = Path(str((rebuild_report or {}).get("lock") or ""))
+    if not new_lock.exists() and named.name.endswith(".lock.json") and named.parent == tmp:
+        new_lock = named  # a route that names its lock by recipe (an int4 image bundle beside an int8 one)
     if proc.returncode != 0 or not new_lock.exists():
         print(f"FAIL rebuild: scripts/convert.py exit {proc.returncode} (output kept in {tmp})")
         result.update(verdict="FAIL", rebuild_dir=str(tmp))
