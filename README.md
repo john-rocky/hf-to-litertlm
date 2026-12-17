@@ -318,6 +318,20 @@ Int8 is unavailable because its decoder already picks a different first token fo
 
 Indic requires approved Hub access (HTTP 401) and was not checked.
 
+## Decode speed ceiling
+
+`scripts/roofline.py` gives an estimated decode ceiling for a `.litertlm` or `.tflite` file on a device: memory bandwidth divided by the weight bytes counted for one decode token. Given a measured decode speed, it also prints that speed as a share of the ceiling. Standard library only.
+
+```sh
+python scripts/roofline.py model.litertlm --device pixel8a --decode-tok-s TOKENS_PER_SECOND
+```
+
+Replace `model.litertlm` with your file and `TOKENS_PER_SECOND` with the decode speed you measured on that device, or leave `--decode-tok-s` out.
+
+The count is the constant tensors that the operators of the `decode` signature read, each buffer once. A buffer is left out only when every use of it is the table input of a gather or embedding lookup; a buffer any other operator reads counts once. KV cache, activations and prefill are not counted, and the estimate does not model how a CPU, GPU or NPU backend runs its kernels beyond memory bandwidth and these constant bytes. The device presets (`s26`, `pixel8a`, `pixel11pro`) are bandwidth figures from memory speed and bus width; each preset's sources are in the script, and `--bandwidth-gbps` takes your own figure. `--json` prints JSON.
+
+It stops with an error when a `.tflite` has no signature named exactly `decode`, when a `.litertlm` does not hold exactly one TFLite section with that signature, or when the count is zero.
+
 ## Reproduce a published model
 
 ```bash
