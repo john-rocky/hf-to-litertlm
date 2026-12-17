@@ -80,6 +80,34 @@ class VlmRoute(unittest.TestCase):
             self.assertEqual(report["refusal"]["reason"], "vlm_recipe")
 
 
+class DecoderRecipe(unittest.TestCase):
+    def reach(self, family, recipe):
+        """Run the route up to its choice of source files: the refusal's text, or None when the recipe passed."""
+        def refuse(report, reason, detail, action):
+            raise RuntimeError(f"{reason}: {detail}; {action}")
+
+        class Reached(Exception):
+            pass
+
+        cv = SimpleNamespace(refuse=refuse, pick_source_files=unittest.mock.Mock(side_effect=Reached))
+        with tempfile.TemporaryDirectory() as out:
+            try:
+                vlm_route.run(cv, SimpleNamespace(recipe=recipe), {"revision": "a" * 40, "decisions": {}},
+                              SimpleNamespace(siblings=[]), None, Path(out),
+                              {"model_type": family, "vision_config": {"depth": 12}})
+            except Reached:
+                return None
+            except RuntimeError as e:
+                return str(e)
+
+    def test_int4_is_for_the_qwen_route_only(self):
+        self.assertIsNone(self.reach("qwen3_5", "int8"))
+        self.assertIsNone(self.reach("qwen3_5", "int4"))
+        self.assertIsNone(self.reach("granite_docling", "int8"))
+        self.assertIn("vlm_recipe", self.reach("granite_docling", "int4"))
+        self.assertIn("use --recipe int8 or int4", self.reach("qwen3_5", "gpu"))
+
+
 class PinnedWeightDispatch(unittest.TestCase):
     revision = "a" * 40
     shard = "model-00001-of-00001.safetensors"

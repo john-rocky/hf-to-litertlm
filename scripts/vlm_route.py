@@ -22,6 +22,11 @@ ENCODER = "vision_encoder_fp16.tflite"
 ADAPTER = "vision_adapter_int8.tflite"
 PREFILL = "1024,256,64,16,4,1"
 FLOAT_FC = "Linear_in_proj_(a|b);"
+# --recipe -> (build_recipe form, int4 algorithm, decisions.quantization) of the language decoder. Both keep the token
+# table, the output head and the vision files in the same form.
+DECODER_RECIPES = {"int8": ("wi8fc", "minmax", "decoder int8; fp16 vision encoder, int8 vision adapter"),
+                   "int4": ("wi4b32_wi8", "octav", "decoder linears int4 block 32 (OCTAV), token table and output head int8; "
+                                                   "fp16 vision encoder, int8 vision adapter")}
 
 
 def supports(cfg):
@@ -194,8 +199,11 @@ def run(cv, args, report, info, api, out_dir, cfg):
                   "use a supported image-text checkpoint or select --task text")
     if cfg.get("quantization_config") or cfg.get("text_config", {}).get("quantization_config"):
         cv.refuse(report, "pre_quantized", "the decoder needs float weights", "use the full-precision source repo")
-    if args.recipe != "int8":
-        cv.refuse(report, "vlm_recipe", "the image route exports an int8 decoder", "use --recipe int8")
+    # Granite Docling has its own grouped int8 decoder.
+    recipes = DECODER_RECIPES if cfg["model_type"] == "qwen3_5" else ("int8",)
+    if args.recipe not in recipes:
+        cv.refuse(report, "vlm_recipe", f"the image route exports an {' or '.join(recipes)} decoder for "
+                                        f"{cfg['model_type']}", "use --recipe " + " or ".join(recipes))
     names = cv.pick_source_files({s.rfilename for s in info.siblings or []})
     if "tokenizer.json" not in names or not any(n.endswith(".safetensors") for n in names):
         cv.refuse(report, "vlm_source", "missing tokenizer.json or safetensors", "use a full image-text checkpoint")
@@ -207,8 +215,9 @@ def run(cv, args, report, info, api, out_dir, cfg):
              "9 image/prompt pairs vs sequential-position float32 reference, other photos and black image"]
     if args.smoke:
         gates = ["text smoke"]
-    decisions.update(route="fast_vlm", source_files=names, image_size=512, vision_encoder=ENCODER,
-                     vision_adapter=ADAPTER, decoder_activation="fp32", prefill=PREFILL, cache=4096,
+    decoder_form, decoder_algo, quantization = DECODER_RECIPES[args.recipe]
+    decisions.update(route="fast_vlm", quantization=quantization, source_files=names, image_size=512,
+                     vision_encoder=ENCODER, vision_adapter=ADAPTER, decoder_activation="fp32", prefill=PREFILL, cache=4096,
                      float_fc_regex=FLOAT_FC, decoder_exporter=f"{TORCH_REPO}@{TORCH_REV}",
                      decoder_patch=str(PATCH.relative_to(ROOT)), gate_backend="cpu",
                      template_check="compare source prompts with MiniJinja under runtime settings and check assistant history prefixes",
@@ -254,7 +263,8 @@ def run(cv, args, report, info, api, out_dir, cfg):
     # Use the recipe defaults regardless of the calling shell.
     overrides = ("IMG_H IMG_W IMAGE_SIZE IMAGE_H IMAGE_W IMG_RENDER BARRIER FP16SAFE NBLOCKS CALIB_FILES "
                  "LN_SCALES SKIP_EXPORT EMB DECODE VENC_ACT N_NEW FIXTURE_FILES PROMPTS_FILE ORACLE_DEVICE "
-                 "TEXT_REFERENCE POS1D PYTHONPATH").split()  # only the decoder export gets PYTHONPATH
+                 "TEXT_REFERENCE POS1D QWEN35_DECODER_RECIPE QWEN35_INT4_ALGO "
+                 "PYTHONPATH").split()  # only the decoder export gets PYTHONPATH
     base_env = {k: v for k, v in os.environ.items() if k not in overrides}
 
     def command(argv, *, check=True, raise_error=False, hub_read=False, **env):
@@ -279,9 +289,9 @@ def run(cv, args, report, info, api, out_dir, cfg):
     files = cv.verify_source(report, api, args.model, sha, snap, names, cached)
     tc = cv.toolchain_info()
     report["toolchain"] = {k: tc[k] for k in ("id", "python", "pinned_env", "uv_lock_sha256")}
-    bundle = out_dir / f"{args.model.split('/')[-1]}-VL_int8.litertlm"
+    bundle = out_dir / f"{args.model.split('/')[-1]}-VL_{args.recipe}.litertlm"
     commit_date = decisions["commit_date"]
-    header_uuid = str(uuid.uuid5(uuid.NAMESPACE_URL, f"{args.model}@{sha}#vlm-int8#{tc['id']}"))
+    header_uuid = str(uuid.uuid5(uuid.NAMESPACE_URL, f"{args.model}@{sha}#vlm-{args.recipe}#{tc['id']}"))
     with tempfile.TemporaryDirectory(dir=out_dir, prefix="vlm-") as temp:
         work = Path(temp)
         fixtures = work / "fixtures"
@@ -323,7 +333,8 @@ def run(cv, args, report, info, api, out_dir, cfg):
         vision["sha256"] = {p.name: cv.sha256_file(p) for p in sorted(vis.glob("*.tflite"))}
         cv.write_report(report)
         command([sys.executable, SCRIPTS / "export_qwen35vl_decoder.py", snap, dec],
-                PREFILL=PREFILL, CACHE="4096", QWEN35_FLOAT_FC_REGEX=FLOAT_FC, PYTHONPATH=str(checkout))
+                PREFILL=PREFILL, CACHE="4096", QWEN35_FLOAT_FC_REGEX=FLOAT_FC,
+                QWEN35_DECODER_RECIPE=decoder_form, QWEN35_INT4_ALGO=decoder_algo, PYTHONPATH=str(checkout))
         report["export_seconds"] = round(time.monotonic() - start)
         stage("bundle")
         template_path = work / "chat_template.bundle.jinja"
@@ -348,7 +359,8 @@ def run(cv, args, report, info, api, out_dir, cfg):
             "lock_version": cv.LOCK_VERSION, "task": "vlm",
             "command": cv.lock_command(args.model, sha, "vlm", args.recipe),
             "source": {"repo": args.model, "revision": sha, "commit_date": commit_date, "files": files},
-            "recipe": {"id": "int8", "export_kwargs": {"cache_length": 4096, "prefill_lengths": PREFILL,
+            "recipe": {"id": args.recipe, "decoder": {"form": decoder_form, "algorithm": decoder_algo},
+                       "export_kwargs": {"cache_length": 4096, "prefill_lengths": PREFILL,
                        "externalize_embedder": True, "single_token_embedder": True},
                        "image_size": 512, "encoder": ENCODER, "adapter": ADAPTER, "decoder_activation": "fp32",
                        "float_fc_regex": FLOAT_FC, "exporter": decisions["decoder_exporter"],

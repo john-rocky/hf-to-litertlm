@@ -44,17 +44,22 @@ def find_tflites(d):
   return emb, dec
 
 
-def quant_wi8fc(src, dst):
-  """wi8fc (int8 dynamic FULLY_CONNECTED + int8 EMBEDDING_LOOKUP). QWEN35_FLOAT_FC_REGEX (optional, ';;'-separated regexes) keeps the
+def quant_decoder(src, dst, form="wi8fc", algo="minmax"):
+  """form, of build_recipe: wi8fc (int8 dynamic FULLY_CONNECTED + int8 EMBEDDING_LOOKUP) or wi4b32_wi8 (int4 block-32
+  FULLY_CONNECTED by algo, minmax | octav; int8 output head and EMBEDDING_LOOKUP). QWEN35_FLOAT_FC_REGEX (optional, ';;'-separated regexes) keeps the
   matching FULLY_CONNECTED ops float on top of that - the same lever as qwen35_work/convert_qwen35_hybrid.py: the GatedDeltaNet decay/gate
   heads could not take the CPU backend's run-time int8 activation quantization (2026-10-11 2B, 2026-10-12 0.8B); the shipped VL files carry
   'Linear_in_proj_(a|b);'. The scope a regex is matched against is the op's output tensor name + ';' (anchor with ';', not '$')."""
   from quantizer_compat import Quantizer
   float_fc = [rx for rx in os.environ.get("QWEN35_FLOAT_FC_REGEX", "").split(";;") if rx]
-  recipe = build_recipe("wi8fc", float_fc_regexes=float_fc)
+  recipe = build_recipe(form, algo=algo, float_fc_regexes=float_fc)
   q = Quantizer(src, recipe)
   q.quantize().export_model(dst)
   return round(os.path.getsize(dst) / 1e6, 1)
+
+
+def quant_wi8fc(src, dst):
+  return quant_decoder(src, dst)
 
 
 def main():
@@ -89,8 +94,12 @@ def main():
   print("embedder:", emb, "\nprefill_decode:", dec)
 
   res = {"embedder": emb, "prefill_decode": dec}
-  res["emb_wi8_mb"] = quant_wi8fc(emb, os.path.join(OUT, "embedder_wi8.tflite"))
-  res["dec_wi8_mb"] = quant_wi8fc(dec, os.path.join(OUT, "prefill_decode_wi8.tflite"))
+  form = os.environ.get("QWEN35_DECODER_RECIPE", "wi8fc")
+  algo = os.environ.get("QWEN35_INT4_ALGO", "minmax")
+  res["decoder_recipe"] = [form, algo]
+  # the _wi8 names are what build_qwen35vl_bundle.py reads; with wi4b32_wi8 the decoder's linears are int4
+  res["emb_wi8_mb"] = quant_decoder(emb, os.path.join(OUT, "embedder_wi8.tflite"), form, algo)
+  res["dec_wi8_mb"] = quant_decoder(dec, os.path.join(OUT, "prefill_decode_wi8.tflite"), form, algo)
   print("QUANT_DONE", json.dumps(res))
   with open(os.path.join(OUT, "export_result.json"), "w") as f:
     json.dump(res, f, indent=2)

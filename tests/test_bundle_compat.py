@@ -1,4 +1,5 @@
 """Regression checks for graph and metadata preservation on repack."""
+import re
 import sys
 import tomllib
 from pathlib import Path
@@ -292,6 +293,40 @@ def test_docling_quantizers(tmp_path, monkeypatch):
         fn(str(src), str(dst))
         graph = fb.ModelT.InitFromObj(fb.Model.GetRootAsModel(dst.read_bytes(), 0))
         assert any(t.type == expected and list(t.shape) == [32, 32] for t in graph.subgraphs[0].tensors)
+
+
+def test_image_decoder_int4_keeps_the_head_int8(tmp_path, monkeypatch):
+    from qwen35vl_work.export_qwen35vl_decoder import quant_decoder
+    from vlm_route import DECODER_RECIPES
+
+    def weight_types(path):
+        graph = fb.ModelT.InitFromObj(fb.Model.GetRootAsModel(Path(path).read_bytes(), 0))
+        out = {}
+        for sub in graph.subgraphs:
+            for op in sub.operators:
+                if graph.operatorCodes[op.opcodeIndex].builtinCode == fb.BuiltinOperator.FULLY_CONNECTED:
+                    out[sub.tensors[op.outputs[0]].name.decode()] = sub.tensors[op.inputs[1]].type
+        return out
+
+    src = decoder(tmp_path)
+    names = weight_types(src)
+    assert names and set(names.values()) == {fb.TensorType.FLOAT32}
+    monkeypatch.delenv("QWEN35_FLOAT_FC_REGEX", raising=False)
+    for recipe, expected in (("int8", fb.TensorType.INT8), ("int4", fb.TensorType.INT4)):
+        form, algo, _ = DECODER_RECIPES[recipe]
+        dst = tmp_path / f"{recipe}.tflite"
+        quant_decoder(str(src), str(dst), form, algo)
+        assert set(weight_types(dst).values()) == {expected}
+    name = next(iter(names))
+    monkeypatch.setattr("quantize_minicpm5.LM_HEAD_REGEX", re.escape(name))
+    dst.unlink()
+    quant_decoder(str(src), str(dst), *DECODER_RECIPES["int4"][:2])
+    assert weight_types(dst)[name] == fb.TensorType.INT8
+    monkeypatch.setattr("quantize_minicpm5.LM_HEAD_REGEX", "nothing")
+    monkeypatch.setenv("QWEN35_FLOAT_FC_REGEX", re.escape(name + ";"))
+    dst.unlink()
+    quant_decoder(str(src), str(dst), *DECODER_RECIPES["int4"][:2])
+    assert weight_types(dst)[name] == fb.TensorType.FLOAT32
 
 
 def tiny_checkpoint(path, model_cls, config_cls, **options):
