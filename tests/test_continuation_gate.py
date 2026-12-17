@@ -15,6 +15,8 @@ import check_bundle
 import source_reference as sr
 import verify_continuation as vc
 
+PARAGRAPH = dict(tokens=9, perplexity=8.0, bits_per_byte=1.0, max_bits_per_byte=2.0, unreadable=False)
+
 
 class SentencePieceGate(unittest.TestCase):
     PROMPT = "def fibonacci(n):\n    if n <= 1:"
@@ -72,6 +74,7 @@ class SentencePieceGate(unittest.TestCase):
         with patch.object(vc, "OPENINGS", (self.PROMPT,)), patch.object(vc, "MIN_PROMPTS", 1), \
                 patch.object(litert_lm, "Engine", return_value=nullcontext(engine)), \
                 patch.object(vc, "packs_sentencepiece", return_value=True), \
+                patch.object(vc.source_text, "measure", return_value=PARAGRAPH), \
                 patch.object(vc, "load_model", return_value=model) as load:
             for ref in (None, reference):
                 for bad_ids, bad_count in ((False, False), (True, False), (False, True)):
@@ -88,6 +91,7 @@ class SentencePieceGate(unittest.TestCase):
                             result = vc.check("test.litertlm", self.snap, ref)
                         self.assertEqual(load.call_count, int(ref is None))
                         self.assertEqual(result["score"], 1)
+                        self.assertEqual(result.get("source_paragraph"), None if ref else PARAGRAPH)
                         self.assertEqual(result["inputs_match"], not (bad_ids or bad_count))
                         self.assertEqual(result["passed"], not (bad_ids or bad_count))
                         checks = result["prompts"][0]["checks"]
@@ -154,7 +158,7 @@ class SentencePieceGate(unittest.TestCase):
         seen, rows = [], [dict(input_match=True, matched=True) for _ in vc.OPENINGS]
         with patch.object(litert_lm, "Engine", return_value=nullcontext(SimpleNamespace(bos_token_id=None))), \
                 patch.object(vc, "generate", return_value={}), patch.object(vc, "check_prompt"), \
-                patch.object(vc, "references", side_effect=lambda snap, tok, start, sp: seen.append(sp) or (rows, [])):
+                patch.object(vc, "references", side_effect=lambda snap, tok, start, sp: seen.append(sp) or (rows, [], PARAGRAPH)):
             for packed in (False, True):
                 with patch.object(vc, "packs_sentencepiece", return_value=packed):
                     vc.check("test.litertlm", self.snap)

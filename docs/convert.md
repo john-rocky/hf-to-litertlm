@@ -80,6 +80,15 @@ One run does five things:
   A repo name ending in `-Base` (case-insensitive) identifies a base checkpoint. Use `--base` or `--no-base`
   to override that decision. The check bypasses any bundled template and compares 8 plain-text continuations
   with the source in float32 on CPU. The prompt ids and prefill counts must match, and at least 6 openings must pass.
+  The same run scores the source model on one fixed English paragraph. Above 2.75 bits per byte the report says
+  `source_unreadable: true`: the bundle can match its source and still write nonsense. The status and exit code do not
+  change. The line is about halfway between the highest working model and the lowest broken one of 25 measured.
+  Small English and multilingual models score 1.02 (Qwen3-0.6B-Base), 1.04 (SmolLM2-135M) and up to 1.34 (pythia-70m), code models
+  up to 1.82 (phi-1), and models trained on other languages up to 2.35 (rinna/japanese-gpt2-medium). KorshZero-0.33B,
+  which writes word salad in float32, scores 3.19. bitnet_b1_58-3B loaded without its repo's code scores 4.21.
+  These runs put the tokenizer's start token first when it has one. The check uses the start token of the bundle;
+  without one SmolLM2-135M scores 1.03 and KorshZero-0.33B 3.25.
+  A model that predicts text well but loops in its own replies stays under the line.
   If the continuation check cannot run, the converter keeps the bundle and exits 1.
   Run `scripts/verify_continuation.py` with the bundle and pinned source on a host with enough memory. Use
   `--gate-script` for models the generic check cannot certify (an Arabic diacritizer answers

@@ -251,6 +251,18 @@ def native_model_type(model_type):
     return model_type in CONFIG_MAPPING_NAMES
 
 
+def repo_only_class(cfg, files):
+    """The model class the config names when only the repo's own modeling file can hold it and no auto_map says so.
+    transformers then builds the model_type's class in silence: 1bitLLM/bitnet_b1_58-3B (BitnetForCausalLM on
+    model_type llama, weights rounded to -1/0/1 in forward) loaded as a plain Llama writes nonsense, and a bundle
+    of it agrees with that source on every check. An auto_map repo has its own rules."""
+    import transformers
+    if cfg.get("auto_map") or not any(re.search(r"(^|/)modeling_[^/]+\.py$", f) for f in files):
+        return None
+    return next((a for a in cfg.get("architectures") or []
+                 if isinstance(a, str) and not isinstance(getattr(transformers, a, None), type)), None)
+
+
 # Hybrid families NO released litert-torch converts at all — the wheels ship
 # no Mamba2 cache layer (0.9.4: zero mamba support; measured 2026-08-25 on a
 # granite-4.0-h-350m finetune: the generic path maps the mamba layers to the
@@ -2301,6 +2313,11 @@ def vet_adapter_base(report, model_id, files, api, revision):
                    f"model_type {base_cfg.get('model_type')!r} is not in transformers — "
                    "the architecture lives in repo code",
                    "not converted: remote-code architectures are out of scope for the stock exporter")
+    elif own_class := repo_only_class(base_cfg, [s.rfilename for s in base_info.siblings or []]):
+        refuse(report, "remote_code",
+               f"base {base_id} names the class {own_class}, which is not in transformers: model_type "
+               f"{base_cfg.get('model_type')!r} would load without the repo's modeling code",
+               "not converted: remote-code architectures are out of scope for the stock exporter")
     if base_cfg.get("quantization_config"):
         refuse(report, "pre_quantized",
                f"base {base_id} is already quantized "
@@ -2982,6 +2999,11 @@ def convert_model(sources):
                        f"{cfg.get('model_type')!r} is not in transformers — the architecture "
                        "lives in repo code",
                        "not converted: remote-code architectures are out of scope for the stock exporter")
+        elif own_class := repo_only_class(cfg, files):
+            refuse(report, "remote_code",
+                   f"config.json names the class {own_class}, which is not in transformers: model_type "
+                   f"{cfg.get('model_type')!r} would load without the repo's modeling code",
+                   "not converted: remote-code architectures are out of scope for the stock exporter")
         if cfg.get("quantization_config"):
             refuse(report, "pre_quantized",
                    f"weights are already quantized ({cfg['quantization_config'].get('quant_method', '?')})",
@@ -3823,6 +3845,8 @@ def finish_conversion(args, report, out_dir, bundle, lock, lock_path, *, recipe=
         passed = proc.returncode == 0 and gate.get("passed") is True
         report["gate"] = {k: v for k, v in gate.items() if k != "prompts"}
         report["gate"].update(kind="continuation", passed=passed)
+        if "unreadable" in (gate.get("source_paragraph") or {}):  # a faithful copy of a source that writes nonsense still passes the check
+            report["source_unreadable"] = gate["source_paragraph"]["unreadable"]
         if not gate:
             reason = f"continuation verifier did not finish (exit {proc.returncode})"
             report["source_reference"] = {"skipped": reason}

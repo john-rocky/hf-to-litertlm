@@ -25,7 +25,7 @@ REPO = HERE.parent
 PAYLOAD = [
     ".python-version", "pyproject.toml", "uv.lock", "LICENSE",
     "scripts/convert.py", "scripts/source_files.py", "scripts/verify_lock.py", "scripts/curated_build.py", "scripts/check_bundle.py",
-    "scripts/verify_quality.py", "scripts/litert_lm_cli_verifier.py", "scripts/verify_continuation.py",
+    "scripts/verify_quality.py", "scripts/litert_lm_cli_verifier.py", "scripts/verify_continuation.py", "scripts/source_text.py",
     "scripts/chat_template_dual.py", "scripts/chat_turns.py", "scripts/failure_line.py", "scripts/failure_hints.json",
     "scripts/hub_retry.py",
     "scripts/chronos3_route.py", "chronos3_work/export.py", "chronos3_work/check.py", "chronos3_work/forecast.py",

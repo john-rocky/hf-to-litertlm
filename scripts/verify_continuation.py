@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 
 from hub_retry import run_cli
+import source_text
 from source_reference import encode_text, fetch, load_model, rebuilt_sentencepiece, reply, stop_ids
 
 OPENINGS = (
@@ -57,7 +58,11 @@ def references(snap, tok, start, sp=None):
         new, text, _ = reply(model, tok, ids, len(ids) + NEW_TOKENS, stop, "")
         rows.append(dict(prompt=prompt, source_prompt_ids=ids, source_generated_ids=new,
                          source_text=text))
-    return rows, stop
+    try:
+        paragraph = source_text.measure(model, tok, start, sp)
+    except Exception as e:  # a context shorter than the paragraph, say: the score is extra, the check goes on
+        paragraph = dict(error=ascii(f"{type(e).__name__}: {e}"[:300]))
+    return rows, stop, paragraph
 
 
 def packs_sentencepiece(bundle):
@@ -150,8 +155,9 @@ def check(bundle, snap, reference=None):
         start = [token] if bundle_start is not None and token is not None else []
     if reference:
         rows, stop = measured(reference, tok, start, sp)
+        paragraph = None  # the source model is not loaded here
     else:
-        rows, stop = references(snap, tok, start, sp)  # CPU models are loaded one at a time
+        rows, stop, paragraph = references(snap, tok, start, sp)  # CPU models are loaded one at a time
     with Engine(str(bundle), **options) as engine:
         for row, actual in zip(rows, raw, strict=True):
             check_prompt(engine, tok, row, stop, start, actual, sp)
@@ -164,6 +170,13 @@ def check(bundle, snap, reference=None):
                   new_tokens=NEW_TOKENS, offsets=OFFSETS, prefix_cap=PREFIX_CAP, min_credit=MIN_CREDIT,
                   min_prompts=MIN_PROMPTS, score=score, of=len(rows), inputs_match=inputs_match, passed=passed,
                   prompts=rows)
+    if paragraph:
+        result["source_paragraph"] = paragraph
+        print("source model on a fixed English paragraph: " + (
+            f"not scored ({paragraph['error']})" if "error" in paragraph else
+            f"perplexity {paragraph['perplexity']}, {paragraph['bits_per_byte']} bits per byte "
+            f"(line {paragraph['max_bits_per_byte']})"
+            + (": it does not predict readable text" if paragraph["unreadable"] else "")), flush=True)
     if reference:
         result["measured_reference"] = str(reference)
     return result
