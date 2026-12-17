@@ -153,6 +153,7 @@ import irodori_route  # noqa: E402
 import mrt3_route  # noqa: E402
 import sam3_route  # noqa: E402
 import mirage_route  # noqa: E402
+import paddleocr_vl_route  # noqa: E402
 import pleias_ocr_route  # noqa: E402
 import nemoparse_route  # noqa: E402
 import needle3_route  # noqa: E402
@@ -3027,6 +3028,8 @@ def convert_model(sources):
             fail(f"invalid config.json: {e}", stage="fetch", code=2)
         if inspect_tts and caramel_route.candidate(cfg_peek):
             sys.exit(caramel_route.run(sys.modules[__name__], args, report, api, out_dir, files, cfg_peek))
+        if args.task is None and isinstance(cfg_peek, dict) and cfg_peek.get("model_type") == paddleocr_vl_route.ROUTE:
+            sys.exit(paddleocr_vl_route.run(sys.modules[__name__], args, report, info, api, out_dir, cfg_peek, files))
     if args.recipe == "fp16" or (check_whisper and args.task == "tts"):
         refuse(report, "unsupported_recipe", f"--recipe {args.recipe} requires a supported route",
                "see scripts/convert.py --help")

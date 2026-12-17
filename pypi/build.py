@@ -112,6 +112,12 @@ PAYLOAD = [
                            "reference_qwen3_tts.py", "qwen3_tts_runner.py", "pyproject.toml", "uv.lock")),
     *("qwen3tts_work/qtok12/" + f for f in ("__init__.py", "configuration_qwen3_tts_tokenizer_v2.py",
                                            "modeling_qwen3_tts_tokenizer_v2.py")),
+    "scripts/paddleocr_vl_route.py", "scripts/paddleocr_vl_export.py", "scripts/ocr_check.py",
+    "docs/paddleocr-vl.md", "ocr_pages/render.py", "ocr_pages/pages.json", "ocr_pages/ATTRIBUTION.md",
+    "ocr_pages/phone_check.sh", "ocr_pages/phone_check.py", "ocr_pages/page.c", "ocr_pages/build_reader.sh",
+    *(f"ocr_pages/{name}.png" for name in (
+        "paragraph", "table", "notice", "label", "meeting", "dense", "photo", "chinese", "vietnamese",
+        "japanese", "korean", "hindi", "nepali", "bengali", "thai", "arabic", "russian")),
     "scripts/pleias_ocr_route.py",
     *("pleias_ocr_work/" + f for f in ("source.json", "export.py", "engine.py", "shapes.py", "check.py")),
     "scripts/source_reference.py",  # convert.py runs it (the source model's run, --source-check) and imports it

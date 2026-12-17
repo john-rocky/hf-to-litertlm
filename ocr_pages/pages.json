@@ -1,0 +1,243 @@
+[
+  {
+    "file": "paragraph.png",
+    "sha256": "5ab880c0bcf21236f4c1f49d1f0a9ba5137eb1d014a07fe300ed833c6a613159",
+    "language": "en",
+    "prompt": "OCR:",
+    "units": [
+      "The creek was low on Friday morning.",
+      "We walked upstream to the old bridge",
+      "and counted six herons on the bank.",
+      "Two more birds arrived just after noon.",
+      "We marked each sighting on the map",
+      "and left a copy at the ranger station.",
+      "Next week we will survey the marsh",
+      "and compare our notes with the team",
+      "that visited the lake last spring."
+    ]
+  },
+  {
+    "file": "table.png",
+    "sha256": "f11dadc2e322b05a839ee48f58f489bcdd64cfaeb171802f4fcff491f648fb80",
+    "language": "en",
+    "prompt": "OCR:",
+    "units": [
+      "Station",
+      "Morning",
+      "Evening",
+      "Harbor",
+      "1540",
+      "1390",
+      "Central",
+      "2675",
+      "2830",
+      "Garden",
+      "1200",
+      "1615",
+      "Summit",
+      "1080",
+      "1245"
+    ]
+  },
+  {
+    "file": "notice.png",
+    "sha256": "baa0815dda7a124df13aadf48417ac91c04bc521429b7d58a99deabfb7d62fc5",
+    "language": "en",
+    "prompt": "OCR:",
+    "units": [
+      "Library hours",
+      "Monday to Friday",
+      "Open from nine to six",
+      "Closed on holidays"
+    ]
+  },
+  {
+    "file": "label.png",
+    "sha256": "2aafb606d5337c4983eb4ad3ead46e8dacc2d457c99bb95558cc448828cc8a31",
+    "language": "en",
+    "prompt": "OCR:",
+    "units": [
+      "RIVER GLASS",
+      "Box number 4278",
+      "Handle with care",
+      "Keep upright"
+    ]
+  },
+  {
+    "file": "meeting.png",
+    "sha256": "63809f064941d49a1f7123f75efb366e8d2d300a6de1e1662e3dfc627f5b309e",
+    "language": "en",
+    "prompt": "OCR:",
+    "units": [
+      "Meeting notes",
+      "Tuesday afternoon",
+      "The group reviewed the budget.",
+      "Mira will order the lights.",
+      "Alex will reserve the hall.",
+      "Next meeting on June 12"
+    ]
+  },
+  {
+    "file": "dense.png",
+    "sha256": "f4378c9ca2e0d90a496e9fe0be739b5a2f4d192058991d3474d0d147864ab4af",
+    "language": "en",
+    "prompt": "OCR:",
+    "units": [
+      "Field guide to the community seed exchange",
+      "The exchange opens in March and runs until the first frost.",
+      "Visitors can borrow seeds from the library on Market Street.",
+      "Take a paper envelope from the drawer beside the window.",
+      "Choose one variety and copy its name onto your envelope.",
+      "Write down the date and the number of seeds you collect.",
+      "Leave the rest in the jar and close the lid before you go.",
+      "Plant the seeds in a sunny corner of your garden in April.",
+      "Water them in the morning and keep the soil slightly damp.",
+      "Keep a record of the first leaves and the first flowers.",
+      "If a plant grows well, save a few seeds for next season.",
+      "Wait until the pods are dry before gathering your sample.",
+      "Spread the seeds on a clean towel away from direct light.",
+      "Check for moisture twice a week and discard damaged seeds.",
+      "Pack each variety separately and mark the year of harvest.",
+      "Bring the envelopes to the autumn fair in the town square.",
+      "Our volunteers will sort the packets and update the list.",
+      "A printed copy will be available in the library in January."
+    ]
+  },
+  {
+    "file": "photo.png",
+    "sha256": "5b03e24726fe5e34c67a0e0deabca314ebf450d3d827da55cce1995400649aca",
+    "language": "en",
+    "prompt": "OCR:",
+    "units": [
+      "The creek was low on Friday morning.",
+      "We walked upstream to the old bridge",
+      "and counted six herons on the bank.",
+      "Two more birds arrived just after noon.",
+      "We marked each sighting on the map",
+      "and left a copy at the ranger station.",
+      "Next week we will survey the marsh",
+      "and compare our notes with the team",
+      "that visited the lake last spring."
+    ]
+  },
+  {
+    "file": "chinese.png",
+    "sha256": "1c60bfa272da7699c58bb91fe101fb81daf9cb1c8b5a6ea08db3ad20f524224d",
+    "language": "zh",
+    "prompt": "OCR:",
+    "units": [
+      "社区图书馆通知",
+      "本周六上午九点开门",
+      "儿童读书会在二楼举行",
+      "请带上自己的借书证"
+    ]
+  },
+  {
+    "file": "vietnamese.png",
+    "sha256": "550e50bb7b05ea404d59f40a739199cbcd53837207c1f93e6dd3ed3864d69728",
+    "language": "vi",
+    "prompt": "OCR:",
+    "units": [
+      "Thông báo của thư viện",
+      "Phòng đọc mở cửa lúc tám giờ",
+      "Vui lòng giữ trật tự",
+      "Trả sách trước thứ sáu"
+    ]
+  },
+  {
+    "file": "japanese.png",
+    "sha256": "14204a475bedc7a5b968cc3c077a0945d0232a0f92c5ff53ae4a164e6b214a49",
+    "language": "ja",
+    "prompt": "OCR:",
+    "units": [
+      "春の読書会",
+      "土曜日の午後に集まります",
+      "好きな本を一冊持って",
+      "図書館に来てください"
+    ]
+  },
+  {
+    "file": "korean.png",
+    "sha256": "3d606673e219b2a8c8bd618b01a1f2c6ecdc5a889abcd70cb20095ac8ee24238",
+    "language": "ko",
+    "prompt": "OCR:",
+    "units": [
+      "도서관 이용 안내",
+      "토요일 오전에 문을 엽니다",
+      "책은 이층에서 빌려 주세요",
+      "감사합니다"
+    ]
+  },
+  {
+    "file": "hindi.png",
+    "sha256": "1cc2a8ce6ae86a00385040eaee57f1e705d768baea19f50881545c42a0319a28",
+    "language": "hi",
+    "prompt": "OCR:",
+    "units": [
+      "पुस्तकालय की सूचना",
+      "शनिवार को सुबह दस बजे",
+      "बच्चों की कहानी सभा होगी।",
+      "अपनी पसंद की किताब लाएँ।"
+    ]
+  },
+  {
+    "file": "nepali.png",
+    "sha256": "25801db43de4e66ec5a83b99de12ef36d200a4f729ba63862c3d89d486940277",
+    "language": "ne",
+    "prompt": "OCR:",
+    "units": [
+      "सार्वजनिक पुस्तकालय",
+      "शनिबार बिहान दस बजे",
+      "बालबालिकाको कथा सभा हुनेछ।",
+      "आफ्नो मनपर्ने किताब ल्याउनुहोस्।"
+    ]
+  },
+  {
+    "file": "bengali.png",
+    "sha256": "3e774491378ba98121552dca2d77a648d53220efb4d5d617901b9bb08c40712e",
+    "language": "bn",
+    "prompt": "OCR:",
+    "units": [
+      "পাঠাগারের বিজ্ঞপ্তি",
+      "শনিবার সকাল দশটায়",
+      "শিশুদের গল্পের আসর বসবে।",
+      "সঙ্গে প্রিয় বই নিয়ে আসুন।"
+    ]
+  },
+  {
+    "file": "thai.png",
+    "sha256": "fe7e5eba1dc4bc15b01703f1e7f56d2ef3d025a9e72a09f6963e330e29ed1f23",
+    "language": "th",
+    "prompt": "OCR:",
+    "units": [
+      "ประกาศจากห้องสมุด",
+      "วันเสาร์เปิดเวลาเก้าโมงเช้า",
+      "กรุณาคืนหนังสือที่เคาน์เตอร์",
+      "ขอบคุณที่ใช้บริการ"
+    ]
+  },
+  {
+    "file": "arabic.png",
+    "sha256": "d160dcd210da59b7787e7f58b58b37e976b504c1f7398dae4b90ab539678a978",
+    "language": "ar",
+    "prompt": "OCR:",
+    "units": [
+      "إعلان المكتبة العامة",
+      "يفتح باب المكتبة صباح السبت",
+      "تبدأ ساعة القراءة عند الظهر",
+      "يرجى إحضار كتابك المفضل"
+    ]
+  },
+  {
+    "file": "russian.png",
+    "sha256": "ae99eb27d5964736df366aeeb5c7b6b8dbe8c4b3ca1e1611b266651b60d32394",
+    "language": "ru",
+    "prompt": "OCR:",
+    "units": [
+      "Городская библиотека",
+      "В субботу мы открыты",
+      "с девяти часов утра",
+      "Ждём вас в читальном зале"
+    ]
+  }
+]

@@ -415,6 +415,14 @@ uv run python scripts/convert.py google/magenta-realtime-3 --revision d432ee581d
 
 The generator comparison covers the greedy step (temperature 0, top-k 1) with the measured conditioning, including every step’s logits and a continuation from the returned state. The upstream default sampler (temperature 1.3, top-k 40) samples differently by design. The converted weights carry Google’s attribution and CC BY 4.0 licence notice. [Streaming interface, per-clip results and licences](docs/mrt3.md)
 
+## PaddleOCR-VL page images
+
+The conversion command supports Linux x86-64 and macOS arm64, the two platforms with `litert-converter` wheels in the root `uv.lock`. The measured runs used Linux x86-64 CPU.
+
+Run `uv run --frozen python scripts/convert.py PaddlePaddle/PaddleOCR-VL-1.8 --revision 104b2c073daf3dd0fa96d2f1eca46c5002f0e6f5 --out out/page` or supply a compatible finetune. The converter builds one fast_vlm file for a single 560×560 page and checks `OCR:` on every page against the float32 source on CPU. Only `OCR:` replies contribute to readability and pooled edits and characters.
+
+Both engines also run `Table Recognition:` on the table page. This extra check can only fail a conversion. Detection ignores code fences. Any HTML table tag, any OTSL cell tag or two pipe rows anywhere (including separators) trigger the check. So do two records with the same delimiter (comma, tab or semicolon) and the same field count of at least two. The detector checks adjacent lines separately and parses CSV records across the whole reply and within each blank-line-separated block, including quoted fields that span lines. The bundle must independently meet the page limit and kept-units rule on the complete raw replies to that prompt. If the original lacks this structure, `table_probes` records both replies and a reason without affecting the score. Errors or crashes on either side always fail. See [PaddleOCR-VL](docs/paddleocr-vl.md) for the accepted layouts, page limits, lock replay and optional three-page Android check.
+
 ## Pleias-OCR document recognition
 
 ```sh

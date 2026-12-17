@@ -63,7 +63,7 @@ def conversion_args(command, *, merged_voice=None):
     return args + ([f"--voice={voice}"] if voice.startswith("-") else ["--voice", voice])
 
 
-def _shell_args(command):
+def _shell_args(command, *, default_text=True):
     words = shlex.split(command)
     for launcher in (convert.REPO_COMMAND.split(), [convert.PACKAGE_COMMAND]):
         if words[:len(launcher)] == launcher:
@@ -82,7 +82,7 @@ def _shell_args(command):
         options.add(flag)
     if "--revision" not in options:
         raise ValueError("missing pinned revision")
-    if "--task" not in options:
+    if default_text and "--task" not in options:
         # Older stock text locks predate automatic image routing.
         args += ["--task", "text"]
     return args
@@ -121,6 +121,15 @@ def main():
         if lock.get("kind") == "curated-build":
             from curated_build import replay
             recorded_args, lock_file = replay(convert, lock)
+        elif lock.get("kind") == "paddleocr_vl":
+            recorded_args = _shell_args(lock["command"], default_text=False)
+            # Older Paddle locks predate config-only dispatch.
+            if "--task" in recorded_args:
+                i = recorded_args.index("--task")
+                if recorded_args[i + 1] != "document":
+                    raise ValueError("unexpected task for PaddleOCR-VL")
+                del recorded_args[i:i + 2]
+            lock_file = f"{name}.lock.json"
         else:
             merged_voice = (lock["recipe"].get("merge") or {}).get("voice")
             recorded_args = conversion_args(lock["command"], merged_voice=merged_voice)
@@ -192,6 +201,8 @@ def main():
         artifact_family = "Granite Speech NAR"
     if lock.get("task") == "asr" and lock.get("kind") == "trelis-stream":
         artifact_family = "Trelis streaming ASR"
+    if lock.get("kind") == "paddleocr_vl":
+        artifact_family = None
     if artifact_family:
         expected, rebuilt = lock["artifacts"], new["artifacts"]
         result["artifacts"] = {}
