@@ -753,6 +753,13 @@ def convert_via_recipe(report, recipe, export_src, out_dir, checkout):
     bundle = out_dir / (Path(export_src).name + "_int8.litertlm")
     if not bundle.exists():
         fail(f"recipe converter finished without producing {bundle.name}", stage="bundle")
+    # the recipe scripts leave their float export and the int8 file before its metadata section beside the
+    # bundle; the queue and the publish step take the one .litertlm a run leaves, so both go once the bundle is
+    # written (measured 2026-12-17: granite-4.0-1b left three, 6.5 GB of them stage files, and was not taken)
+    for stage in ("model.litertlm", "model_wi8fc.litertlm"):
+        left = out_dir / stage
+        if left != bundle and left.is_file() and not left.is_symlink():
+            left.unlink()
     if recipe.get("drop_start_token"):
         dropped = bundle.parent / (bundle.name + ".nobos")
         proc = subprocess.run(
