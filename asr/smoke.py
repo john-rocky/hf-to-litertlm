@@ -92,6 +92,8 @@ def main():
     ap.add_argument("--save-clip", metavar="OUT_NPY",
                     help="only write the first clip of --parquet as float32 .npy (and OUT_NPY.json: id, sample "
                          "rate, transcript), for an export's own checks in the converter's environment")
+    ap.add_argument("--paired", type=Path, metavar="NPZ",
+                    help="save the same mono samples for the original model and defer the verdict to the paired gate")
     ap.add_argument("--clips", type=int, default=1)
     ap.add_argument("--wav")
     ap.add_argument("--ref")
@@ -132,6 +134,11 @@ def main():
         clips = list(dummy_clips(a.cache, a.clips, a.parquet))
     rep = {"bundle": os.path.abspath(a.bundle), "runtime": f"mediapipe {md.version('mediapipe')} AudioTranscriber, CPU",
            "bar": a.bar, "clips": []}
+    if a.paired:
+        if len(clips) != a.clips or len({c[0] for c in clips}) != a.clips or any(c[2] != 16000 for c in clips):
+            raise ValueError(f"expected {a.clips} distinct 16 kHz clips")
+        clips = [(cid, x.mean(axis=1) if x.ndim > 1 else x, sr, ref) for cid, x, sr, ref in clips]
+        np.savez(a.paired, **{cid: x for cid, x, _, _ in clips})
     tot_e = tot_w = 0
     all_text = True
     for cid, x, sr, ref in clips:
@@ -161,13 +168,16 @@ def main():
         print(f"{cid} ({row['seconds']} s): {text!r}" + (f"  [{row.get('edits')}/{row.get('ref_words')} edits]"
                                                          if ref else ""), flush=True)
     rep["wer"] = round(tot_e / tot_w, 4) if tot_w else None
-    rep["pass"] = bool(all_text and (rep["wer"] is None or rep["wer"] <= a.bar))
-    print(f"{'PASS' if rep['pass'] else 'FAIL'}: {len(clips)} clip(s), WER {rep['wer']} (bar {a.bar})", flush=True)
+    if a.paired:
+        rep.update(bar=None, comparison="not_compared")
+    else:
+        rep["pass"] = bool(all_text and (rep["wer"] is None or rep["wer"] <= a.bar))
+        print(f"{'PASS' if rep['pass'] else 'FAIL'}: {len(clips)} clip(s), WER {rep['wer']} (bar {a.bar})", flush=True)
     STEP[0] = "report"
     if a.json:
         with open(a.json, "w") as f:
             json.dump(rep, f, indent=1, ensure_ascii=False)
-    return 0 if rep["pass"] else 1
+    return 0 if a.paired or rep["pass"] else 1
 
 
 if __name__ == "__main__":

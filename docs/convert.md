@@ -168,9 +168,10 @@ with audio_transcriber.AudioTranscriber.create_from_options(options) as transcri
     print(transcriber.transcribe(audio, end_of_stream=True).text)
 ```
 
-The check transcribes LibriSpeech clips through that task on the CPU: `--smoke` one clip, by default 73
-clips with a word error rate of at most 0.10 (on a Mac, litert-community's own file scores 0.0609 on them
-and this route's file 0.0626). The export needs no NeMo. CTC, RNN-T, Moonshine and the streaming
+The CPU check compares the bundle and the original float32 model on 73 English LibriSpeech
+clips (one with `--smoke`). Bundle WER must be at most original WER plus 0.01. The
+[paired check](asr-route.md#comparing-speech2textmetadata-bundles-with-their-checkpoints)
+also checks individual clips and the quality of the original. The export needs no NeMo. CTC, RNN-T, Moonshine and the streaming
 Nemotron models are refused with the reason. The design, the field-by-field match with PR #1426 and the
 measurements: [docs/asr-route.md](asr-route.md). `verify <lock>` rebuilds an ASR file to the same bytes
 like any other.

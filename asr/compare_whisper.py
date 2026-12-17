@@ -15,7 +15,7 @@ import numpy as np
 from smoke import dummy_clips, edits, words
 
 
-def reference(snapshot, clips):
+def reference(snapshot, clips, prompt=None):
     import torch
     from tokenizers import Tokenizer
     from transformers import WhisperFeatureExtractor, WhisperForConditionalGeneration
@@ -25,14 +25,18 @@ def reference(snapshot, clips):
         snapshot, dtype=torch.float32, local_files_only=True, use_safetensors=True).eval()
     fe = WhisperFeatureExtractor.from_pretrained(snapshot, local_files_only=True)
     tokenizer = Tokenizer.from_file(str(snapshot / "tokenizer.json"))
+    # English-only Whisper rejects both controls. Multilingual Whisper would otherwise detect a language.
+    controls = dict(language="en", task="transcribe") if prompt and len(prompt) == 4 else {}
     with torch.no_grad():
         for cid, samples, sr, label in clips:
             start = time.perf_counter()
             inputs = fe(samples, sampling_rate=sr, return_tensors="pt", return_attention_mask=True)
             out = model.generate(**inputs, do_sample=False, num_beams=1, return_timestamps=False,
-                                 return_dict_in_generate=True, output_logits=True)
+                                 return_dict_in_generate=True, output_logits=True, **controls)
             elapsed = time.perf_counter() - start
             ids = out.sequences[0].tolist()
+            if prompt and ids[:len(prompt)] != prompt:
+                raise ValueError(f"{cid} has a different transformers prompt")
             text = tokenizer.decode(ids, skip_special_tokens=True)
             row = dict(id=cid, reference=label, hf=text, samples=len(samples), hf_ids=ids,
                        reference_s=elapsed, hf_edits=edits(words(label), words(text)), hf_words=len(words(text)))

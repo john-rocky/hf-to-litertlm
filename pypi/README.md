@@ -7,7 +7,7 @@ the lock file it writes gives the same bytes.
 ```bash
 uvx hf-to-litertlm <org>/<model>                              # -> out/<model>/: <model>_int8.litertlm, <model>.lock.json, convert_report.json
 uvx hf-to-litertlm verify out/<model>/<model>.lock.json       # rebuild from the lock: MATCH = the same bytes
-uvx hf-to-litertlm check out/<model>/<model>_int8.litertlm    # litert-lm 0.18.0, CPU: load + an echo prompt -> PASS / FAIL
+uvx hf-to-litertlm check out/<model>/<model>_int8.litertlm    # litert-lm 0.20.1, CPU: load + an echo prompt -> PASS / FAIL
 uvx hf-to-litertlm nvidia/parakeet-tdt-0.6b-v3 --smoke        # speech recognition: a Speech2TextMetadata .litertlm (from 0.1.2)
 uvx hf-to-litertlm ./my-finetune                              # Gemma 4 E2B finetune in a local folder, Linux x86-64 (from 0.1.3)
 ```
@@ -18,7 +18,7 @@ and gives the same `hf-to-litertlm` command. `hf-to-litertlm <org>/<model>` is t
 gemma-4-E2B-it took 7 minutes and 64 GB
 ([locks/refs/CHANGELOG.md](https://github.com/john-rocky/hf-to-litertlm/blob/main/locks/refs/CHANGELOG.md)).
 
-- **Toolchain for `hf-to-litertlm <org>/<model>`.** litert-torch 0.9.4, litert-lm-builder 0.18.0, litert-lm 0.18.0, torch 2.13.0 and
+- **Toolchain for `hf-to-litertlm <org>/<model>`.** litert-torch 0.11.1, litert-lm-builder 0.20.1, litert-lm 0.20.1, torch 2.13.0 and
   transformers 5.14.1, and every other package at the version in the repository's `uv.lock`. The package
   carries the converter scripts with that `pyproject.toml` and `uv.lock` and runs them with
   `uv run --frozen --project ~/.cache/hf-to-litertlm/<version>/`, which gives the environment `uv sync`
@@ -43,15 +43,17 @@ gemma-4-E2B-it took 7 minutes and 64 GB
   source model in float32 on CPU. Refused with a JSON reason, among others: repos gated behind an access request,
   architectures that need the repo's own Python code, pre-quantized weights, repos without full weights.
   A LoRA / PEFT adapter repo is merged into its base and then exported (that route writes no lock yet).
-- **A chat template litert-lm 0.18 can render.** litert-lm 0.18 renders chat templates on native values:
+- **A chat template LiteRT-LM can render.** LiteRT-LM renders chat templates on native values:
   a map has no Python methods, and a message's content is a list of text parts. When the model's template
   does not render the way transformers renders it, the converter edits it (`.get` → indexing, the parts
   → one string) and keeps the edit only if the prompt renders byte-identical to transformers on three
   test conversations (four when the template reads `enable_thinking`). The lock records the edits.
-- **One line when it fails:** `FAIL <stage>: <op or first error line> -> next: <hint>`. Exit codes of
-  `hf-to-litertlm <org>/<model>`: 0 = converted and passed the gate, 1 = the gate or the check failed,
-  2 = refused or stopped before any weight file is downloaded, 3 = any later failure; `verify` exits 0
-  on MATCH, `check` exits 0 on PASS.
+- **One line when it fails.** `FAIL <stage>: <op or first error line> -> next: <hint>`. Exit 0 means
+  the requested mode succeeded. For Speech2Text, `converted_pass` means the full comparison passed,
+  `smoke_pass` means `--smoke` passed, `built` means `--no-gate` finished the build and `accepted`
+  means `--check` passed entry checks. Exit 1 means the gate or check failed, exit 2 means the converter
+  refused or stopped before downloading weights, and exit 3 means a later operational failure, including
+  failure to run the original model. `verify` exits 0 on MATCH. The `check` subcommand exits 0 on PASS.
 
 Rebuilt byte for byte from their locks in a clone, on macOS arm64: `Qwen/Qwen3-1.7B`,
 `HuggingFaceTB/SmolLM2-1.7B-Instruct` and `google/gemma-4-E2B-it` (gate 8/8, 7/8 and 8/8). From this
@@ -59,18 +61,23 @@ package, `Qwen/Qwen3-1.7B` converted to the bytes that its lock in
 [`locks/refs/`](https://github.com/john-rocky/hf-to-litertlm/tree/main/locks/refs) records (gate 8/8),
 and a clone rebuilt the package's lock to the same bytes.
 
-**Speech recognition (from 0.1.2).** A standalone speech recognition checkpoint converts with the same
-command. Today that is transformers' `ParakeetForTDT` (model_type `parakeet_tdt`: nvidia/parakeet-tdt-0.6b-v3
-and finetunes saved with transformers); the model_type picks the route, and `--task asr` names it. The output
-is one `.litertlm` in the form of litert-torch
-[PR #1426](https://github.com/google-ai-edge/litert-torch/pull/1426): a Speech2TextMetadata section, the
-repo's own `tokenizer.json` and one `.tflite` with the `encode` / `decode` / `decode_1` signatures.
-MediaPipe 1.2.0's `AudioTranscriber` runs it; the `litert-lm` 0.19.0 Python package and CLI have no
-speech-to-text API. The gate transcribes LibriSpeech clips on the CPU (`--smoke`: one clip; by default 73
-clips, word error rate at most 0.10). The first such run also installs a second environment for the bundle
-writer and the gate (litert-lm-builder 0.19.0, mediapipe 1.2.0). CTC, RNN-T, Whisper, Moonshine and the
-streaming Nemotron models are refused with the reason. Details:
-[docs/asr-route.md](https://github.com/john-rocky/hf-to-litertlm/blob/main/docs/asr-route.md).
+**Speech recognition (from 0.1.2).** The standalone route accepts Parakeet TDT (`parakeet_tdt`),
+Whisper and Distil-Whisper (`whisper`), and Cohere Transcribe (`cohere_asr` and `cohere_asr_v2`).
+The `model_type` picks the route, and `--task asr` names it. The output is one `.litertlm` with
+Speech2TextMetadata, the checkpoint's own tokenizer and one `.tflite` with `encode` and `decode`
+signatures. Parakeet TDT also has `decode_1`. The Whisper route transcribes in English and supports
+float32, dynamic int8 (default) and blockwise int4. The route refuses Parakeet CTC, Parakeet RNN-T,
+Moonshine and streaming Nemotron with a reason.
+
+The check runs the bundle on CPU with MediaPipe 1.2.0 `AudioTranscriber` and compares it with a
+float32 CPU run of the original checkpoint on the same 73 pinned English LibriSpeech recordings.
+`--smoke` uses the first recording. The bundle may make at most one additional word error per 100
+reference words. The original must have at most 30% WER overall, and each original and bundle
+transcript must contain words. The bundle may exceed 50% WER on a clip only when the original does
+too. The packer and MediaPipe use the separate
+`asr/uv.lock` environment, which pins litert-lm-builder 0.19.0 and mediapipe 1.2.0. The original uses
+the root lock for Whisper and the on-demand reference environment for Parakeet and Cohere.
+[Speech recognition route documentation](https://github.com/john-rocky/hf-to-litertlm/blob/main/docs/asr-route.md)
 
 **Gemma 4 E2B finetunes in a local folder (from 0.1.3).** `uvx hf-to-litertlm ./my-finetune` converts the Gemma 4 E2B finetune in `./my-finetune` to `out/my-finetune/my-finetune_int4.litertlm` and writes no lock file. It needs Linux x86-64 and at least 22 GiB of available memory (a container with a 24 GiB limit worked). The folder holds merged weights that are not quantized, with their tokenizer and chat template, or a LoRA adapter whose `adapter_config.json` names, by Hugging Face id, a base that is not quantized. The converter stops with one line that says what to do next, before any weight file is downloaded: on any other platform, with less memory, with a folder that holds another Gemma 4 size or another model, or with an adapter whose `adapter_config.json` does not name its base. The `.litertlm` file is text only, with a 2,048-token KV cache. It carries the folder's tokenizer unchanged. The chat template is edited only as far as LiteRT-LM's renderer needs (for the templates tested here, `.get(...)` written as indexing) and checked on test conversations against the prompts that transformers renders from the original template. A template the converter cannot fix this way stops the conversion. An adapter folder that lacks a tokenizer or a chat template takes each missing one from the base. The converter then asks the file the same eight questions as `hf-to-litertlm <org>/<model>` does (litert-lm 0.19.2, CPU, pass = 6 of 8).
 

@@ -1,0 +1,14 @@
+[project]
+name = "speech2text-reference"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = ["torch==2.13.0", "jinja2", "sentencepiece"]
+
+[project.optional-dependencies]
+# The 5.14.1 Parakeet and Cohere feature extractors require librosa.
+audio = ["transformers==5.14.1", "librosa==0.11.0"]
+cohere-v2 = ["transformers==5.27.1"]
+
+[tool.uv]
+package = false
+conflicts = [[{ extra = "audio" }, { extra = "cohere-v2" }]]

@@ -14,13 +14,12 @@ see the field by field match with litert-torch PR #1426 and the measurements in 
 
   1. entry gate   config.json and the repo's files (convert.py's gated check has already run)
   2. fetch        the configs, tokenizer.json and the safetensors at the pinned commit, each checked against the Hub
-  3. convert      asr/export_<model_type>.py in this environment (litert-torch 0.9.4, transformers 5.14.1): the
+  3. convert      asr/export_<model_type>.py in this environment (litert-torch 0.11.1, transformers 5.14.1): the
                   encode / decode (/ decode_1) graphs, int8 by default (dynamic_wi8_afp32), PyTorch checks
   4. bundle       asr/pack_speech2text.py in the asr/ environment (asr/uv.lock: litert-lm-builder 0.19.0) with the
                   header's uuid and timestamp derived from the source
-  5. gate         asr/smoke.py in the asr/ environment (mediapipe 1.2.0 AudioTranscriber, CPU): --smoke = one
-                  LibriSpeech clip, WER <= 0.2; otherwise 73 clips, WER <= 0.10 (litert-community's own
-                  parakeet_tdt_0.6b_v3_5s_i8_stateful.litertlm scores 0.0609 on them, 2026-11-03)
+  5. gate         compare MediaPipe AudioTranscriber with the original on the same English LibriSpeech audio
+                  (73 clips, one for --smoke). Both run on CPU. See paired_asr.py for the decision.
 
 Writes out/<name>/<name>_<recipe>.litertlm, <name>.lock.json, convert_report.json, asr_work/ (the .tflite files and
 the export record) and asr_gate.json. The report's status words and its check / export_seconds / gate_seconds
@@ -73,6 +72,10 @@ STANDALONE_ASR = {
 }
 SOURCE_FILES = ("config.json", "generation_config.json", "processor_config.json", "preprocessor_config.json",
                 "tokenizer.json", "tokenizer_config.json")
+ORIGINAL_ENV = {"whisper": "root", "parakeet_tdt": "audio", "cohere_asr": "audio", "cohere_asr_v2": "cohere-v2"}
+V2_PROCESSOR = {"chat_template.jinja", "alignment_tokenizer/tokenizer.json",
+                "alignment_tokenizer/tokenizer_config.json"}
+# Only Granite NAR uses the absolute bars.
 SMOKE_CLIPS, SMOKE_BAR = 1, 0.2
 # asr/smoke.py steps (its FAIL line) that fail outside the bundle: the run fails at that stage, with no gate verdict
 SMOKE_INFRA = {"args": "gate", "imports": "engine-load", "clips": "fetch", "report": "gate"}
@@ -230,6 +233,81 @@ def side_env_vars():
     return {k: v for k, v in os.environ.items() if k not in ("VIRTUAL_ENV", "UV_PROJECT_ENVIRONMENT")}
 
 
+def run_original(mt, snapshot, metadata, work):
+    """Use only the verified checkpoint and the same audio as AudioTranscriber."""
+    extra = ORIGINAL_ENV[mt]
+    env = side_env_vars()
+    if extra == "root":
+        cmd = [sys.executable]
+    else:
+        project = ASR_ENV / "reference"
+        # Concurrent conversions must not switch transformers under a running process.
+        env["UV_PROJECT_ENVIRONMENT"] = str(project / ".venv" / extra)
+        cmd = [os.environ.get("UV") or shutil.which("uv"), "run", "--frozen", "--project", project,
+               "--extra", extra, "python"]
+    p = subprocess.run([*cmd, ASR_ENV / "original.py", mt, snapshot, metadata, work],
+                       env=env, stderr=subprocess.PIPE, text=True)
+    sys.stderr.write(p.stderr[-4000:])
+    if p.returncode:
+        last = (p.stderr.strip().splitlines() or [""])[-1]
+        raise RuntimeError(f"original.py exit {p.returncode}: {last}")
+    return json.loads((work / "original.json").read_text())
+
+
+def score_bundle(data, source, count):
+    """Keep the original smoke report fields, recomputing every score from the paired texts."""
+    from paired_asr import score
+
+    rows = data["clips"]
+    ids = [r["id"] for r in source["clips"]]
+    if len(ids) != count or len(set(ids)) != count or ids != [r["id"] for r in rows]:
+        raise ValueError(f"expected {count} matching clips from the original and the bundle")
+    for row, ref in zip(rows, source["clips"], strict=True):
+        row.update(original=ref["original"], original_s=ref["original_s"], litert=row["text"])
+    en = score(rows, ids, "en", chat=False)
+    empty_originals = [dict(id=row["id"], reason=f"original transcript has no words for clip {row['id']}")
+                       for row in rows if row["original_units"] == 0]
+    if empty_originals:
+        en["failures"] = empty_originals + en["failures"]
+        en["pass"] = False
+    for row in rows:
+        row.update(edits=row["litert_edits"], ref_words=row["units"])
+    data.update(comparison="compared", languages={"en": en}, wer=round(en["litert_rate"], 4),
+                bar=round(en["original_rate"] + 0.01, 4), original={k: v for k, v in source.items() if k != "clips"})
+    data["pass"] = en["pass"]
+
+
+def paired_gate(mt, snapshot, metadata, bundle, clips, parquet, gate_json, *, verified_files):
+    with TemporaryDirectory(dir=gate_json.parent) as tmp:
+        work = Path(tmp)
+        p = subprocess.run(side_env([ASR_ENV / "smoke.py", bundle, "--clips", clips, "--parquet", parquet,
+                                     "--json", work / "bundle.json", "--paired", work / "audio.npz"]),
+                           env=side_env_vars(), stderr=subprocess.PIPE, text=True)
+        sys.stderr.write(p.stderr[-4000:])
+        if p.returncode:
+            line = next((x for x in reversed(p.stderr.splitlines()) if x.startswith("FAIL smoke:")), "")
+            return {"pass": False, "comparison": "not_compared"}, p.returncode, line
+        data = json.loads((work / "bundle.json").read_text())
+        try:
+            original_snapshot = snapshot
+            if verified_files is not None:
+                # Keep extra files in the shared Hub snapshot out of transformers' file lookup.
+                original_snapshot = work / "source"
+                original_snapshot.mkdir()
+                for file in verified_files:
+                    name = file["path"]
+                    link = original_snapshot / name
+                    link.parent.mkdir(parents=True, exist_ok=True)
+                    link.symlink_to((snapshot / name).resolve(strict=True))
+            source = run_original(mt, original_snapshot, metadata, work)
+            score_bundle(data, source, clips)
+        except Exception as exc:  # Keep the bundle, its transcripts and a replayable lock on reference failure.
+            data.update(comparison="not_compared", error=f"{type(exc).__name__}: {exc}", bar=None)
+            data["pass"] = False
+        gate_json.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+        return data, 3 if "error" in data else int(not data["pass"]), ""
+
+
 def run(cv, args, report, info, api, out_dir):
     """The route after convert.py's fetch of the repo info and its gated check. Returns the exit code."""
     report["decisions"]["task"] = "asr"
@@ -304,6 +382,9 @@ def run(cv, args, report, info, api, out_dir):
             cv.refuse(report, "asr_no_tokenizer", "no tokenizer.json (the bundle carries the repo's own file)",
                       "point at a repo that ships tokenizer.json")
         names = sorted(set(weights) | {f for f in picked if f in SOURCE_FILES} | ({index} if index else set()))
+    report["decisions"]["original_environment"] = None if args.no_gate else ORIGINAL_ENV[mt]
+    processor_files = files & V2_PROCESSOR if mt == "cohere_asr_v2" and not args.no_gate else set()
+    names = sorted(set(names) | processor_files)
     report["decisions"]["source_files"] = names
     report["decisions"]["params"] = getattr(getattr(info, "safetensors", None), "total", None)
     report["decisions"]["window"] = dict(WINDOWS[mt])
@@ -316,6 +397,8 @@ def run(cv, args, report, info, api, out_dir):
         print(json.dumps(report, indent=2))
         return 0
 
+    gate_json = out_dir / "asr_gate.json"
+    gate_json.unlink(missing_ok=True)
     if not args.no_gate:
         # the gate's runtime must load before the export spends its minutes: MediaPipe's Linux library links
         # libEGL / libGLESv2 and its OpenCV libGL, which a headless server may lack (scripts/failure_hints.json
@@ -423,25 +506,29 @@ def run(cv, args, report, info, api, out_dir):
     gate = None
     if not args.no_gate:
         report["stage"] = "gate"
-        clips, bar = (SMOKE_CLIPS, SMOKE_BAR) if args.smoke else (GATE_CLIPS, GATE_BAR)
-        gate_json = out_dir / "asr_gate.json"
-        gate_json.unlink(missing_ok=True)
+        clips = SMOKE_CLIPS if args.smoke else GATE_CLIPS
         cv.write_report(report)
         try:
             parquet = clip_file()
         except Exception as e:  # noqa: BLE001 — one FAIL line
             cv.fail(f"the gate's clips ({CLIPS['repo']}): {type(e).__name__}: {str(e)[:200]}", stage="fetch")
         t0 = time.time()
-        p = subprocess.run(side_env([ASR_ENV / "smoke.py", bundle, "--clips", clips, "--bar", bar,
-                                     "--parquet", parquet, "--json", gate_json]),
-                           env=side_env_vars(), stderr=subprocess.PIPE, text=True)
-        sys.stderr.write(p.stderr[-4000:])
-        rc = p.returncode
-        smoke_fail = next((x for x in reversed(p.stderr.splitlines()) if x.startswith("FAIL smoke:")), "")
-        g = json.loads(gate_json.read_text()) if gate_json.exists() else {}
+        # NeMo already uses a fresh local checkpoint derived from the verified archive.
+        g, rc, smoke_fail = paired_gate(mt, export_snap, work / "speech2text_metadata.json", bundle, clips,
+                                        parquet, gate_json, verified_files=None if nemo else source_files)
         first = (g.get("clips") or [{}])[0]
-        gate = {"kind": "smoke" if args.smoke else "gate", "runtime": g.get("runtime"), "clips": clips, "bar": bar,
-                "wer": g.get("wer"), "pass": bool(g.get("pass")) and rc == 0, "exit": rc, "first": first}
+        gate = {k: g.get(k) for k in ("runtime", "bar", "wer", "pass", "comparison")}
+        gate.update(kind="smoke" if args.smoke else "gate", clips=clips, exit=rc, first=first)
+        if "languages" in g:
+            gate.update(languages=g["languages"], original=g["original"])
+        if ORIGINAL_ENV[mt] != "root":
+            gate["original_uv_lock_sha256"] = cv.sha256_file(ASR_ENV / "reference" / "uv.lock")
+        if processor_files:
+            # Verification rebuilds with --no-gate and only needs the original export inputs.
+            gate["processor_files"] = [f for f in source_files if f["path"] in processor_files]
+            source_files = [f for f in source_files if f["path"] not in processor_files]
+        if "error" in g:
+            gate["error"] = g["error"]
         report["gate"] = gate
         report["gate_seconds"] = round(time.time() - t0)
         report["check"] = {"engine": g.get("runtime"), "backend": "cpu", "seconds": first.get("transcribe_s"),
@@ -484,6 +571,9 @@ def run(cv, args, report, info, api, out_dir):
                                        "nemo_sha256": (report.get("nemo") or {}).get("nemo_sha256")}
     cv.write_lock(out_dir / f"{name}.lock.json", lock)
     report["lock"] = str(out_dir / f"{name}.lock.json")
+    if gate and "error" in gate:
+        cv.fail(f"no comparison with the original: {gate['error']}", stage="gate",
+                hint="check the original model and processor in the reported environment; the lock is written")
     step = re.match(r"FAIL smoke: \[(\w+)\]", smoke_fail) if gate is not None else None
     step = step.group(1) if step else None
     if gate is not None and not gate["pass"] and gate["wer"] is None and step in SMOKE_INFRA:
@@ -492,14 +582,12 @@ def run(cv, args, report, info, api, out_dir):
                 context=smoke_fail, hint="the FAIL smoke line names the error; the bundle and its lock are written")
     if gate is not None and not gate["pass"]:
         report["status"] = "smoke_failed" if args.smoke else "converted_gate_failed"
-        if gate["wer"] is not None and gate["wer"] <= gate["bar"]:  # under the bar, but a clip came back empty
-            report["failure"] = cv.failure("gate", f"a clip gave no text (WER {gate['wer']} <= {gate['bar']} on "
-                                           f"{gate['clips']} clip(s))",
-                                           hint="read asr_gate.json: the clip whose text is empty",
-                                           **cv.failure_fields())
-        elif gate["wer"] is not None:  # the runtime transcribed, the words are wrong: a verdict, not an op
-            report["failure"] = cv.failure("gate", f"WER {gate['wer']} > {gate['bar']} on {gate['clips']} clip(s)",
-                                           hint="read asr_gate.json: each clip's text against its transcript",
+        if gate["comparison"] == "compared":
+            en = gate["languages"]["en"]
+            reason = en["failures"][0]["reason"] if en["failures"] else "WER increase above 0.01"
+            report["failure"] = cv.failure("gate", f"{reason} (bundle {en['litert_edits']}, original "
+                                           f"{en['original_edits']} edits in {en['units']} words)",
+                                           hint="read asr_gate.json for both transcripts and per-clip edits",
                                            **cv.failure_fields())
         else:  # the bundle did not load ([engine]) or a transcription raised ([transcribe])
             report["failure"] = cv.failure("gate" if step == "transcribe" else "engine-load",

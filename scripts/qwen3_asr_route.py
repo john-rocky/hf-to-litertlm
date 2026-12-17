@@ -219,6 +219,7 @@ def run(cv, args, report, cfg, files, info, api, out_dir):
         (work / "model.litertlm").replace(bundle)
         gate_json.unlink(missing_ok=True)
         scripts = [Path(__file__), EXPORT, GATE, CLIPS, PINS, ASR / "smoke.py", ASR / "uv.lock",
+                   ROOT / "scripts/paired_asr.py",
                    ROOT / "scripts/quant_recipes.py", *[ROOT / "qwen3_asr17_work" / f for f in
                    ("common.py", "export_bundle.py", "templates.py", "encoder_window.py")]]
         recipe = dict(id=args.recipe, export=dict(WINDOW, task="automatic_speech_recognition",

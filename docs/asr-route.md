@@ -2,7 +2,7 @@
 
 [Granite Speech 4.1 2B NAR](granite-nar.md) has its own pinned route. It writes LiteRT graphs and a
 CPU host for a CTC draft and a single bidirectional edit pass. The Speech2TextMetadata instructions
-below apply to Parakeet and Cohere.
+below apply to Whisper, Parakeet and Cohere.
 
 ## Qwen3-ASR audio bundles
 
@@ -107,12 +107,45 @@ OpenCV, which links `libGL.so.1`; a headless server may not have them (Debian/Ub
 `sudo apt-get install -y libegl1 libgles2 libgl1`). Before the export, the route
 checks that the library loads (`asr/smoke.py --preflight`) and names the packages when it does not.
 
-`--check` runs the entry gate only; `--smoke` gates on one clip (word error rate ≤ 0.2), the default
-gate on 73 clips (≤ 0.10); `--no-gate` builds and locks only. The clips come through the Hugging Face cache
-(`hf-internal-testing/librispeech_asr_dummy` at `5be91486`, sha256-checked). Exit codes and the report's
-status words are convert.py's: 0 converted and gated (`smoke_pass`, `converted_pass`, `built`), 1 the gate
-failed (`smoke_failed`, `converted_gate_failed`), 2 refused, 3 failed. `scripts/verify_lock.py` rebuilds
-from the lock (it passes `--task asr`) and compares the bytes.
+### Comparing Speech2TextMetadata bundles with their checkpoints
+
+The default check uses all 73 English LibriSpeech recordings. `--smoke` applies the same rules to
+the first recording. `--check` stops after entry checks and `--no-gate` builds and locks only.
+`scripts/verify_lock.py` replays the build with `--no-gate` and compares bytes. It needs no
+reference environment.
+
+`asr/smoke.py` verifies the pinned LibriSpeech dummy parquet, runs a fresh CPU AudioTranscriber
+for each recording and saves the same unpadded mono float32 samples for `asr/original.py`.
+The original runs on CPU in float32, greedy with one beam, on each whole recording. Windowing
+errors in the runtime count against the bundle. The reference checks the decoder prefix against
+the packed prompt.
+
+| Checkpoint | Original | Environment |
+|---|---|---|
+| Whisper | No timestamps. Force English transcription on multilingual checkpoints. English-only checkpoints omit both extra tokens. | Root transformers 5.14.1 |
+| Parakeet TDT | Start on the blank, preserve repeated tokens. A NeMo import uses its mapped transformers checkpoint and SentencePiece tokenizer. Native transformers cannot reproduce NeMo local attention. | `asr/reference`, extra `audio`, transformers 5.14.1 with librosa |
+| Cohere Transcribe | `processor(audio, language="en", sampling_rate=16000)` | Same as Parakeet |
+| Cohere Transcribe 2 | `processor.apply_transcription_request(audio, language="en")` with the repo's chat template and alignment tokenizer | `asr/reference`, extra `cohere-v2`, transformers 5.27.1 |
+
+The route installs only the selected extra from the reference lock, on demand. The export
+still uses the root lock. The bundle and AudioTranscriber use `asr/uv.lock`.
+
+`scripts/paired_asr.py` scores the two texts with the [Qwen3-ASR rules](#paired-cpu-check).
+The bundle may make at most one extra word error per hundred reference words across the set.
+It must retain text wherever the original has text. A clip may exceed 50% WER only if the
+original also exceeds 50%. The original must have at most 30% WER overall. All comparisons
+use integer counts. A missing or duplicate recording prevents a verdict.
+
+`asr_gate.json` keeps `wer`, `bar` (original WER plus 0.01), `pass` and `clips`. Each clip
+has the label (`reference`), original text (`original`), bundle text (`text` and `litert`),
+edits against the label and `vs_original` edits between the two. `languages.en` includes the
+unrounded rates, identical word sequences (`identical`), literal matches (`exact_text`) and failures.
+
+Only a full pass yields `converted_pass`. A one-clip pass yields `smoke_pass` and a build alone
+yields `built` (all exit 0). A failed comparison retains the lock and transcripts and exits 1
+(`converted_gate_failed` or `smoke_failed`). Refusals exit 2. If the original cannot run, the
+report says `failed` with `gate.comparison` set to `not_compared` and exits 3.
+Historical measurements below used the previous absolute WER limits.
 
 ## Which runtime reads the file (checked 2026-11-03)
 
@@ -121,13 +154,11 @@ from the lock (it passes `--task asr`) and compares the bytes.
 | MediaPipe `AudioTranscriber`, pip `mediapipe` 1.2.0 (PyPI 2026-10-27; macOS arm64, Linux, Windows wheels), CPU | yes | run on a Mac (M4 Max): litert-community's own `parakeet_tdt_0.6b_v3_5s_i8_stateful.litertlm` and this route's file, the same clips (table below). The same task exists for Android (`com.google.mediapipe:tasks-audio`), iOS / macOS and Web per that model card; not run here |
 | LiteRT-LM v0.19.0 `OmniEngine` / `omni_runner` (C++, built from source) | yes, by the source | `omni/omni_registry.cc` merges the file's Speech2TextMetadata into the session; `omni/speech2text/parakeet_tdt.cc` registers `parakeet-tdt-0.6b-v3`, `parakeet-tdt` and two int8 names. It picks the model by `--model_name` or by a registered name inside the file name, so this route names the file `<repo name>_int8.litertlm` (`parakeet-tdt-0.6b-v3_int8.litertlm`). Not built or run here |
 | `litert-lm` 0.19.0 (pip: Python API and the `litert-lm` CLI) | no | `python/litert_lm/` at v0.19.0 and at main (2026-11-03) has no speech-to-text entry point |
-| litert-lm-builder 0.18.0 (this repo's pinned writer) | cannot write it | 0.18.0 has no `add_speech2text_metadata` and no Speech2TextMetadata proto; 0.19.0 (PyPI 2026-10-28) has both |
+| litert-lm-builder 0.18.0 (historical) | cannot write it | 0.18.0 has no `add_speech2text_metadata` and no Speech2TextMetadata proto; 0.19.0 (PyPI 2026-10-28) has both |
 
-So the file needs no LiteRT-LM 0.20.0: MediaPipe 1.2.0 runs it today, and the LiteRT-LM 0.19.0 C++
-engine reads its sections. Only the writer is newer than this repo's pin, which is why the bundle and gate
-steps run in their own locked environment (`asr/pyproject.toml`, `asr/uv.lock`: litert-lm-builder 0.19.0,
-mediapipe 1.2.0) while the export runs in the root `uv.lock` (litert-torch 0.9.4, torch 2.13.0,
-transformers 5.14.1).
+The packer retains litert-lm-builder 0.19.0 for byte-compatible replay. The root lock now
+provides litert-lm and litert-lm-builder 0.20.1, litert-torch 0.11.1, torch 2.13.0 and
+transformers 5.14.1.
 
 ## What the route accepts
 
@@ -165,7 +196,7 @@ Three sections, in the order PR #1426's `package_speech2text_model` writes them:
 
 | # | section | content |
 |---|---|---|
-| 0 | `Speech2TextMetadataProto` (value 11; litert-lm-builder 0.18.0's schema names the same value `AsrMetadataProto`, the name in the lock's section list) | `asr_model_type { parakeet {} }`, `input_milliseconds: 5000`, `log_mel_spectrogram_config { n_frames: 500 }` (and `n_mels` when the encoder's mel bin count is not 128), `decode_statefully_after: 4` (and `decode_start_token_ids: [<blank>]` when the blank is not 8192) |
+| 0 | `Speech2TextMetadataProto` (value 11; litert-lm-builder 0.18.0's schema names the same value `AsrMetadataProto`) | `asr_model_type { parakeet {} }`, `input_milliseconds: 5000`, `log_mel_spectrogram_config { n_frames: 500 }` (and `n_mels` when the encoder's mel bin count is not 128), `decode_statefully_after: 4` (and `decode_start_token_ids: [<blank>]` when the blank is not 8192) |
 | 1 | `HF_Tokenizer_Zlib` | the repo's `tokenizer.json` at the pinned commit |
 | 2 | `TFLiteModel`, `model_type: tf_lite_encoder_decoder` | the graphs below, int8 weights |
 
@@ -364,7 +395,7 @@ done
 ```
 
 [PR #1426](https://github.com/google-ai-edge/litert-torch/pull/1426) added standalone ASR packaging and
-`get_speech2text_metadata` for Whisper and other speech wrappers. The pinned litert-torch 0.9.4 already
+`get_speech2text_metadata` for Whisper and other speech wrappers. The pinned litert-torch 0.11.1
 ships `WhisperEncoder` and `WhisperDecoder`. `asr/export_whisper.py` uses them with transformers'
 `WhisperForConditionalGeneration` and the route's existing 0.19.0 packer. It selects the pinned
 `model.safetensors` (or indexed shards), casts weights to float32 and uses the checkpoint's own
@@ -403,7 +434,7 @@ The exporter checks float32 logits against the
 unmodified model at the last prompt position (maximum absolute error ≤ 0.01). Quantized models have
 the same transcript gate as float32.
 
-### Comparing a build with transformers
+### Optional Whisper logit comparison
 
 Use the verified snapshot directory recorded in the Hugging Face cache. For example, after the commands above,
 with the default Hub cache location, run the following for small.en.
