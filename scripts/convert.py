@@ -2069,6 +2069,57 @@ def install_tokenizer_json_for_added(report):
     export_lib.export_tokenizer = guarded
 
 
+def install_sentencepiece_metadata_token_ids(report):
+    """Store known special-token IDs when the packed SentencePiece model would read a different sequence."""
+    from litert_torch.generative.export_hf.core import litert_lm_builder
+    build_metadata = litert_lm_builder.build_llm_metadata
+
+    def guarded(source_model_artifacts, export_config, chat_templates, exported_model_artifacts, *a, **k):
+        metadata = build_metadata(
+            source_model_artifacts, export_config, chat_templates, exported_model_artifacts, *a, **k)
+        # package_model runs after export_tokenizer and uses this path, including any override.
+        path = export_config.tokenizer_path_override or getattr(exported_model_artifacts, "tokenizer_model_path", None)
+        if not path or str(path).endswith(".json"):
+            return metadata
+
+        import sentencepiece as spm
+        processor = spm.SentencePieceProcessor(model_file=str(path))
+        tok = source_model_artifacts.tokenizer
+        changes = []
+
+        def use_id(field, entry, token_id):
+            if not entry.HasField("token_str") or not isinstance(token_id, int) or isinstance(token_id, bool):
+                return
+            text = entry.token_str
+            piece_id = processor.piece_to_id(text)
+            # LiteRT-LM's TokenToId treats even the literal unknown piece as a miss.
+            ids = [piece_id] if piece_id != processor.unk_id() else processor.encode(text, out_type=int)
+            if ids == [token_id]:
+                return
+            entry.token_ids.ids.append(token_id)  # Setting this oneof arm clears token_str.
+            changes.append({"field": field, "text": text, "id": token_id})
+
+        use_id("pad_token", metadata.pad_token, getattr(tok, "pad_token_id", None))
+        if metadata.start_token.token_str == getattr(tok, "bos_token", None):
+            use_id("start_token", metadata.start_token, getattr(tok, "bos_token_id", None))
+        # The exporter also emits textual assistant suffixes and punctuation-prefixed stop sequences.
+        special_tokens = getattr(tok, "all_special_tokens", ())
+        texts = {entry.token_str for entry in metadata.stop_tokens if entry.HasField("token_str")}
+        for entry in metadata.stop_tokens:
+            if entry.HasField("token_str"):
+                if entry.token_str == getattr(tok, "eos_token", None):
+                    use_id("stop_tokens", entry, getattr(tok, "eos_token_id", None))
+                elif entry.token_str in special_tokens and not any(
+                        text and text != entry.token_str and entry.token_str.endswith(text) for text in texts):
+                    use_id("stop_tokens", entry, tok.convert_tokens_to_ids(entry.token_str))
+        if changes:
+            report["decisions"]["sentencepiece_metadata_token_ids"] = changes
+            print(f"tokenizer: stored SentencePiece metadata token IDs {changes}")
+        return metadata
+
+    litert_lm_builder.build_llm_metadata = guarded
+
+
 def install_tokenizer_null_guard(report):
     """litert-torch 0.9.4's export_tokenizer saves the HF tokenizer.json and then runs _maybe_patch_tokenizer, which
     reads data.get('pre_tokenizer', {}).get('type'). A tokenizer.json that holds "pre_tokenizer": null (a Llama-style
@@ -3175,6 +3226,7 @@ def convert_model(sources):
             install_moe_sequential(report, src_cfg)
         install_tokenizer_null_guard(report)
         install_tokenizer_json_for_added(report)
+        install_sentencepiece_metadata_token_ids(report)
         if args.int4:
             install_int4_scale_floor(report)
         report["stage"] = "load"

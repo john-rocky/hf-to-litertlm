@@ -92,6 +92,13 @@
       "source": "Julz1918/qwen3.5-0.8b-reasoning @09c57607e1af6ac7d24491423a50a53c978cf2bf, int8 on litert-lm 0.18.0 CPU: with no channels, the echo returned **Pineapple**</analysis><MESSAGE>Pineapple</MESSAGE>. Declaring thought with the analysis markers separated the answer (2026-12-10). REPRODUCE.md block F: tools/add_thought_channel.py with the bare <think> and </think> markers returned the reasoning on the thought channel on litert-lm 0.18.0."
     },
     {
+      "id": "echo_lost",
+      "stages": ["generate"],
+      "match": "from the prompt, which the source model repeats in float32",
+      "hint": "the user's text reaches the model (the 8 questions pass); the conversion changed this answer. Compare both replies in convert_report.json (check.echo_replies), then convert with a finer recipe",
+      "source": "Qwen/Qwen2-Math-1.5B-Instruct @19bd485b6474f7263545b4d5a1c29d78bcbf3a4f, int8 on litert-lm 0.20.1 CPU: 6/8 questions passed and the echo named another word, while the float32 source named pineapple (2026-12-17)"
+    },
+    {
       "id": "echo_missing",
       "stages": [
         "generate"

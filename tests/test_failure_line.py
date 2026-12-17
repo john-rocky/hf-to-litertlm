@@ -18,6 +18,8 @@ EXAMPLES = {
     "data_dependent_guard": "GuardOnDataDependentSymNode: Eq(u0, 1)",
     "template_unwrapped": "the runtime's render differs from transformers' in c1, c2, c3",
     "echo_missing": "the answer does not carry 'pineapple' from the prompt: 'Fruit'",
+    "echo_lost": "the answer does not carry 'pineapple' from the prompt, which the source model repeats in float32: "
+                 "'Repeat pi\u00f1ata.'",
     "source_loops": "8-question check 1/8 (bar 6/8, degenerate); the source model in float32: 1/8, degenerate",
     "lost_source_answers": "8-question check 5/8 (bar 6/8); the source model in float32: 5/8; "
                            "wrong on 17+25=42 the source model answers right",

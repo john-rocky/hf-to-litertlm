@@ -96,6 +96,9 @@ def run_prompt(cli, bundle, prompt, timeout):
     return proc, strip_think(strip_channels(proc.stdout)), round(time.time() - t0, 1)
 
 
+RUNTIME_ERROR = "An error occurred"  # what the runtime can return as an answer with exit 0
+
+
 def head(text):
     return " ".join(text.split())[:80]
 
@@ -173,6 +176,9 @@ def check(bundle, prompt=PROMPT, expect=EXPECT, timeout=900, *, source_echo=None
                                   and (carries_word or not source_carries_word))
         if not result["pass"]:
             reason = "degenerate answer" if loops else f"the answer does not carry {expect!r} from the prompt"
+            if (gate_passed and not loops and result.get("source_echo", {}).get("carries_word")
+                    and result["answer_head"] != RUNTIME_ERROR):
+                reason += ", which the source model repeats in float32"
             result["failure"] = failure("generate", f"{reason}: {result['answer_head']!r}")
     q, want = ARITHMETIC
     aproc, aanswer, aseconds = run_prompt(cli, bundle, q, timeout)

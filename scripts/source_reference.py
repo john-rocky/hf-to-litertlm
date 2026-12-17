@@ -159,6 +159,55 @@ def stop_ids(gen, cfg, tok_eos, turn_end=None):
     return sorted({int(e) for e in ids if e is not None})
 
 
+# Single-spaced text on which a rebuilt tokenizer and its SentencePiece model must agree.
+SPACING_PROBES = ("if it rains", "the rain had stopped by noon", "x")
+
+
+def rebuilt_sentencepiece(snap, tok):
+    """The native model behind a fast tokenizer rebuilt from this snapshot's SentencePiece BPE file, or None when the
+    two differ by more than the merge order in runs of spaces (add_prefix_space: false in tokenizer_config.json)."""
+    path = snap / "tokenizer.model"
+    vocab_file = getattr(tok, "vocab_file", None)
+    if ((snap / "tokenizer.json").exists() or not path.is_file() or not getattr(tok, "is_fast", False)
+            or not vocab_file or Path(vocab_file).resolve() != path.resolve()):
+        return None
+
+    from tokenizers.models import BPE
+    from transformers.tokenization_utils_base import get_fast_tokenizer_file
+
+    fast_files = tok.init_kwargs.get("fast_tokenizer_files", [])
+    backend = getattr(tok, "backend_tokenizer", None)
+    if (snap / get_fast_tokenizer_file(fast_files)).is_file() or not isinstance(getattr(backend, "model", None), BPE):
+        return None
+
+    try:
+        from sentencepiece import SentencePieceProcessor, sentencepiece_model_pb2
+        sp = SentencePieceProcessor(model_file=str(path))
+    except (ImportError, RuntimeError):  # Transformers also accepts tiktoken files named tokenizer.model.
+        return None
+    proto = sentencepiece_model_pb2.ModelProto.FromString(sp.serialized_model_proto())
+    if proto.trainer_spec.model_type != sentencepiece_model_pb2.TrainerSpec.BPE:
+        return None
+    vocab = backend.get_vocab(with_added_tokens=False)
+    if len(vocab) != len(proto.pieces) or any(vocab.get(p.piece) != i for i, p in enumerate(proto.pieces)):
+        return None
+    if any(sp.encode(text) != tok.encode(text, add_special_tokens=False) for text in SPACING_PROBES):
+        return None
+    return sp
+
+
+def encode_text(tok, text, sp=None):
+    """Encode plain text without automatic BOS/EOS, preserving Transformers' added-token handling."""
+    ids = tok.encode(text, add_special_tokens=False)
+    if sp is None:
+        return ids
+    added = tok.added_tokens_decoder
+    # The IDs also catch normalized spellings. SentencePiece may split even a literal BOS or EOS into pieces.
+    if added.keys() & set(ids) or any(token.content in text for token in added.values()):
+        return ids
+    return sp.encode(text)
+
+
 def marked_token_ids(tok):
     """Control tokens that invalidate a reply. The gate handles exact thought tags in the decoded text."""
     added = tok.added_tokens_decoder
@@ -290,6 +339,8 @@ def reply(model, tok, ids, budget, stop, opened, watch=False):
 
 
 def prompt_ids(tok, shown):
+    # Chat exports can keep a metadata BOS or pack the HF tokenizer for literal markers. The snapshot
+    # alone does not tell us which tokenizer the bundle uses for the rest of a rendered chat prompt.
     ids = tok.apply_chat_template(shown, add_generation_prompt=True, tokenize=True, return_dict=False)
     return list(ids["input_ids"] if isinstance(ids, Mapping) else ids)
 

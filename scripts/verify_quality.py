@@ -92,6 +92,9 @@ def larger_claims(answer, big, small):
     says_larger() reads (lowercased, see _plain)."""
     t = _plain(answer)
     num = {big: _number(big), small: _number(small)}
+    A, B = num[big], num[small]
+    pair = rf"\b(?:between|of|among|out\s+of)\s+(?:{A}\s+and\s+{B}|{B}\s+and\s+{A})"
+    pair_spans = [m.span() for m in re.finditer(pair, t)]
     up = r"(?:larger|lager|bigger|greater|higher|more\s+than)"
     down = r"(?:smaller|lesser|less|lower)"
     # between a number and its verb: same sentence, no other number outside parentheses, no new clause
@@ -99,6 +102,8 @@ def larger_claims(answer, big, small):
     gap = (r"(?:(?!\b(?:because|since|while|but|whereas|although|though)\b)[^.?!\n<>。\d(]"
            r"|\([^()\n]{0,30}\)){0,40}?")
     verb = r"(?:(?:is|was|are)(?:n't)?|'s|would be|will be|remains)"
+    whole = r"(?![ \t]*(?:[×x/]|\\?(?:cdot|times)|divided by)[ \t]*\d)"  # "0.9 × 0.1" names another number
+    choice = rf"(?:\s+{pair})?\s*(?:is(?:n't)?|:|=|would be)\s*(?:not\s+)?(?:the\s+)?"
     claims = []
     for x, y in ((big, small), (small, big)):
         X, Y = num[x], num[y]
@@ -106,16 +111,16 @@ def larger_claims(answer, big, small):
             (rf"{X}{gap}\b{verb}\s+((?:\w+\s+){{0,2}}?){up}\b", x, y),
             (rf"{X}\s+{up}\s+than\b", x, None),
             (rf"{X}\s*\(\s*(?:the\s+)?{up}\s*\)", x, None),
-            (rf"(?<!which is )(?<!which one is )\b{up}(?:\s+\w+){{0,2}}?\s*(?:is|:|=|would be)"
-             rf"\s*(?:the\s+)?{X}(?!\s*(?:or|and|vs\.?|versus)\b)", x, None),
+            (rf"(?<!which is )(?<!which one is )\b{up}(?:\s+\w+){{0,2}}?{choice}"
+             rf"{X}{whole}(?!\s*(?:or|and|vs\.?|versus)\b)", x, y),
             (rf"\banswer\s*(?:is|:|=|would be)\s*(?:the\s+)?(?:number\s+)?{X}(?!\s*(?:or|and|vs\.?|versus)\b)", x, None),
             (rf"{X}\s*(?:>|≥|>=)\s*{Y}", x, None),
             (rf"{X}\s*(?:<|≤|<=)\s*{Y}", y, None),
             (rf"{X}{gap}\b{verb}\s+((?:\w+\s+){{0,2}}?){down}\b", y, x),
             (rf"{X}\s+{down}\s+than\b", y, None),
             (rf"{X}\s*\(\s*(?:the\s+)?{down}\s*\)", y, None),
-            (rf"(?<!which is )\b(?:smaller|lesser)(?:\s+\w+){{0,2}}?\s*(?:is|:|=)\s*(?:the\s+)?{X}"
-             rf"(?!\s*(?:or|and|vs\.?|versus)\b)", y, None),
+            (rf"(?<!which is )\b(?:smaller|lesser)(?:\s+\w+){{0,2}}?{choice}{X}{whole}"
+             rf"(?!\s*(?:or|and|vs\.?|versus)\b)", y, x),
             (rf"{X}\s*(?:の方|のほう|方)?\s*(?:が|は)\s*(?:より)?(?:大き|おおき)", x, None),
             (rf"{X}\s*(?:は|が)\s*{Y}\s*より(?:も)?\s*(?:大き|おおき)", x, None),
             (rf"{X}\s*(?:の方|のほう|方)?\s*(?:が|は)\s*(?:より)?(?:小さ|ちいさ)", y, None),
@@ -124,6 +129,8 @@ def larger_claims(answer, big, small):
         )
         for rx, winner, if_not in rules:
             for m in re.finditer(rx, t):
+                if not m.group(0).endswith(")") and any(start <= m.start() < end for start, end in pair_spans):
+                    continue  # the operands of an explicit pair start no claim, except "0.11 (smaller)"
                 negated = if_not is not None and re.search(r"\bnot\b|n't", m.group(0))
                 claims.append((m.start(), if_not if negated else winner))
     return sorted(claims)
@@ -132,7 +139,8 @@ def larger_claims(answer, big, small):
 def says_larger(answer, big, small):
     """True when the answer says `big` is the larger of the two numbers. The last claim decides:
     "A is larger / bigger / greater / higher / more than [B]", "A > B", "B < A", "the larger (one / number)
-    is A", "the answer is A" (a boxed result too), "A (larger)", "B is smaller / less / lower", "B (smaller)",
+    is A" (optionally with an explicit pair), "the answer is A" (a boxed result too), "A (larger)",
+    "B is smaller / less / lower", "B (smaller)",
     "the smaller is B", a "not" in such a claim turns it over, and the Japanese "A の方が大きい" /
     "A は B より大きい" / "B の方が小さい". An answer without a claim counts when it names only `big`
     ("0.9", "**0.9**"); naming both numbers without a claim is not an answer."""

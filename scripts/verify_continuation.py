@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Check a base model's raw-text continuations against its float32 source on CPU."""
 import argparse
+import io
 import json
 from pathlib import Path
 
-from source_reference import fetch, load_model, reply, stop_ids
+from source_reference import encode_text, fetch, load_model, rebuilt_sentencepiece, reply, stop_ids
 
 OPENINGS = (
     "Photosynthesis is the process by which",
@@ -34,16 +35,16 @@ def common_prefix(left, right):
     return min(len(left), len(right))
 
 
-def reply_tokens(tok, text):
+def reply_tokens(tok, text, sp=None):
     # The Session API returns text. Compare both decoded replies in the same canonical tokenization.
     # SentencePiece can encode a leading newline as an empty dummy prefix followed by the newline.
-    ids = tok.encode(text, add_special_tokens=False) if text else []
+    ids = encode_text(tok, text, sp) if text else []
     if ids and not tok.decode(ids[:1]):
         ids = ids[1:]
     return ids
 
 
-def references(snap, tok, start):
+def references(snap, tok, start, sp=None):
     cfg = json.loads((snap / "config.json").read_text())
     path = snap / "generation_config.json"
     gen = json.loads(path.read_text()) if path.is_file() else {}
@@ -51,11 +52,22 @@ def references(snap, tok, start):
     model = load_model(snap, stop, gen.get("pad_token_id", tok.pad_token_id))
     rows = []
     for prompt in OPENINGS:
-        ids = start + tok.encode(prompt, add_special_tokens=False)
+        ids = start + encode_text(tok, prompt, sp)
         new, text, _ = reply(model, tok, ids, len(ids) + NEW_TOKENS, stop, "")
         rows.append(dict(prompt=prompt, source_prompt_ids=ids, source_generated_ids=new,
                          source_text=text))
     return rows, stop
+
+
+def packs_sentencepiece(bundle):
+    """True when the bundle holds a SentencePiece model. The exporter packs tokenizer.json instead when the model file
+    lacks an added token in use, and the runtime then encodes as Transformers does."""
+    from litert_lm_builder.litertlm_header_schema_py_generated import AnySectionDataType
+    from litert_lm_builder.litertlm_peek import read_litertlm_header
+
+    sections = read_litertlm_header(str(bundle), io.StringIO()).SectionMetadata()
+    return any(sections.Objects(i).DataType() == AnySectionDataType.SP_Tokenizer
+               for i in range(sections.ObjectsLength()))
 
 
 def generate(engine, text, budget):
@@ -72,33 +84,33 @@ def generate(engine, text, budget):
     return dict(text=text, bundle_prompt_ids=bundle_ids, prefilled=count, bundle_text=actual)
 
 
-def compare(result, tok, ids, expected):
-    source_tokens = reply_tokens(tok, expected)
-    bundle_tokens = reply_tokens(tok, result["bundle_text"])
+def compare(result, tok, ids, expected, sp=None):
+    source_tokens = reply_tokens(tok, expected, sp)
+    bundle_tokens = reply_tokens(tok, result["bundle_text"], sp)
     return dict(**result, source_prompt_ids=ids, source_text=expected, source_reply_ids=source_tokens,
                 bundle_reply_ids=bundle_tokens, common_prefix=common_prefix(source_tokens, bundle_tokens),
                 input_match=ids == result["bundle_prompt_ids"] and len(ids) == result["prefilled"])
 
 
-def check_prompt(engine, tok, row, stop, start, raw):
+def check_prompt(engine, tok, row, stop, start, raw, sp=None):
     prompt, ids = row["prompt"], row["source_prompt_ids"]
     new = row["source_generated_ids"]
-    first = compare(raw, tok, ids, row["source_text"])
+    first = compare(raw, tok, ids, row["source_text"], sp)
     print(f"{prompt!r}: source ids {ids}, bundle ids {first['bundle_prompt_ids']}, "
           f"prefilled {first['prefilled']}", flush=True)
     checks = [dict(offset=0, **first)]
-    body = tok.encode(prompt, add_special_tokens=False)
+    body = ids[len(start):]
     for offset in OFFSETS[1:]:
         if offset >= len(new):
             break
         # Only restart on a prefix that the text-only Session API can reproduce exactly.
         context = ids + new[:offset]
         text = tok.decode(body + new[:offset], skip_special_tokens=False, clean_up_tokenization_spaces=False)
-        if start + tok.encode(text, add_special_tokens=False) != context:
+        if start + encode_text(tok, text, sp) != context:
             checks.append(dict(offset=offset, skipped="source prefix does not round-trip"))
             continue
         expected = tok.decode([t for t in new[offset:offset + 4] if t not in stop])
-        result = compare(generate(engine, text, 4), tok, context, expected)
+        result = compare(generate(engine, text, 4), tok, context, expected, sp)
         checks.append(dict(offset=offset, **result))
     prefixes = [r["common_prefix"] for r in checks if "common_prefix" in r]
     credit = sum(min(n, PREFIX_CAP) for n in prefixes)
@@ -109,7 +121,7 @@ def check_prompt(engine, tok, row, stop, start, raw):
     print(f"   common prefixes {prefixes}, credit {credit}", flush=True)
 
 
-def measured(path, tok, start):
+def measured(path, tok, start, sp=None):
     """The source rows from a file measured with the author's code (a remote-code family, whose Python is not loaded
     here). Its openings, budget and prompt ids must be the ones this check builds now."""
     ref = json.loads(Path(path).read_text())
@@ -117,7 +129,7 @@ def measured(path, tok, start):
     if ref.get("new_tokens") != NEW_TOKENS or [r["prompt"] for r in rows] != list(OPENINGS):
         raise SystemExit(f"{path}: measured for other openings or another token budget")
     for r in rows:
-        if r["source_prompt_ids"] != start + tok.encode(r["prompt"], add_special_tokens=False):
+        if r["source_prompt_ids"] != start + encode_text(tok, r["prompt"], sp):
             raise SystemExit(f"{path}: prompt ids of {r['prompt']!r} differ from this tokenizer's")
     return rows, ref["stop"]
 
@@ -126,6 +138,7 @@ def check(bundle, snap, reference=None):
     from litert_lm import Backend, Engine
     from transformers import AutoTokenizer
     tok = AutoTokenizer.from_pretrained(snap, trust_remote_code=False)
+    sp = rebuilt_sentencepiece(snap, tok) if packs_sentencepiece(bundle) else None
     options = dict(backend=Backend.CPU(), enable_benchmark=True, cache_dir=":nocache")
     with Engine(str(bundle), **options) as engine:
         raw = [generate(engine, prompt, NEW_TOKENS) for prompt in OPENINGS]
@@ -135,12 +148,12 @@ def check(bundle, snap, reference=None):
         token = bundle_start if reference else tok.bos_token_id
         start = [token] if bundle_start is not None and token is not None else []
     if reference:
-        rows, stop = measured(reference, tok, start)
+        rows, stop = measured(reference, tok, start, sp)
     else:
-        rows, stop = references(snap, tok, start)  # CPU models are loaded one at a time
+        rows, stop = references(snap, tok, start, sp)  # CPU models are loaded one at a time
     with Engine(str(bundle), **options) as engine:
         for row, actual in zip(rows, raw, strict=True):
-            check_prompt(engine, tok, row, stop, start, actual)
+            check_prompt(engine, tok, row, stop, start, actual, sp)
     inputs_match = all(row["input_match"] for row in rows)
     score = sum(row["matched"] for row in rows)
     passed = inputs_match and score >= MIN_PROMPTS

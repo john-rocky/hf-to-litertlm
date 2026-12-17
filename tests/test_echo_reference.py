@@ -112,6 +112,15 @@ class EchoReference(unittest.TestCase):
                 self.assertFalse(report["check"]["pass"])
                 self.assertEqual(report["check"]["echo_replies"]["source"], source.strip())
 
+    def test_lost_word_is_not_called_dropped_user_text(self):
+        for source, named in (("Repeat PINEAPPLE.", True), ("", False)):
+            with self.subTest(source=source):
+                failed = self.verdict("Repeat piñata.", source)[1]["failure"]
+                self.assertEqual("which the source model repeats in float32" in failed["what"], named)
+                self.assertEqual("did not reach the model" in failed["hint"], not named)
+        failed = self.verdict("An error occurred", "Repeat PINEAPPLE.")[1]["failure"]
+        self.assertIn("the runtime printed its error as the answer", failed["hint"])
+
     def test_missing_word_requires_a_passing_eight_question_gate(self):
         code, report = self.verdict("Repeat piñata.", "Say piñata.", gate_passes=False, automatic=True)
         self.assertEqual(code, 1)

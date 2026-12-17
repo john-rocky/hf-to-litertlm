@@ -98,6 +98,41 @@ class Judge(unittest.TestCase):
             with self.subTest(label=label, reply=reply[-60:]):
                 self.assertTrue(judge(label, reply))
 
+    def test_explicit_pair_comparisons(self):
+        for first, second in (("0.9", "0.11"), ("0.11", "0.9")):
+            for pair in ("between", "of", "among", "out of"):
+                for comparison, right, wrong in (("larger number", "0.9", "0.11"),
+                                                  ("smaller", "0.11", "0.9"), ("lesser number", "0.11", "0.9")):
+                    phrase = f"The {comparison} {pair} {first} and {second}"
+                    for verb, value, ok in (("is", right, True), ("is", wrong, False),
+                                            ("is not", right, False), ("isn't", wrong, True)):
+                        reply = f"{phrase} {verb} {value}."
+                        with self.subTest(reply=reply):
+                            self.assertEqual(judge("0.9>0.11", reply), ok)
+            for verb, value, ok in (("is", "0.9", True), ("is", "0.11", False), ("is not", "0.9", False)):
+                reply = f"Between {first} and {second}, the larger number {verb} {value}."
+                with self.subTest(reply=reply):
+                    self.assertEqual(judge("0.9>0.11", reply), ok)
+
+    def test_pair_answers_that_name_another_number_or_label_an_operand(self):
+        for tail in ("× 0.1", "x 0.1", "\\cdot 0.1", "times 3"):
+            self.assertFalse(judge("0.9>0.11", f"The larger number between 0.9 and 0.11 is 0.9 {tail}"))
+        self.assertTrue(judge("0.9>0.11", "Of 0.9 and 0.11 (smaller), choose the first"))
+        self.assertTrue(judge("0.9>0.11", "The larger number is 0.9 - 0.9 has nine tenths, while 0.11 has eleven "
+                                          "hundredths."))
+        self.assertTrue(judge("0.9>0.11", "The larger number between 0.9 and 0.11 is 0.9\n\n- 0.9 has 9 tenths"))
+
+    def test_pair_operands_and_code_output_do_not_decide_the_answer(self):
+        tail = "\n\n```python\nprint(max(0.9, 0.11))\n```\n\nWhen you run this program, it will output: 0.9"
+        self.assertTrue(judge("0.9>0.11", "The larger number between 0.9 and 0.11 is 0.9." + tail))
+        self.assertFalse(judge("0.9>0.11", "The larger number between 0.9 and 0.11 is 0.11." + tail))
+        for answer in ("The larger number between 0.11 and 0.9 is unknown.",
+                       "The larger number between 0.11 and 0.9 is the larger one.",
+                       "The smaller number between 0.9 and 0.11 is the smaller one."):
+            with self.subTest(answer=answer):
+                self.assertEqual(vq.larger_claims(answer, "0.9", "0.11"), [])
+                self.assertFalse(judge("0.9>0.11", answer))
+
     def test_strip_think(self):
         if not hasattr(vq, "THOUGHT_TAGS"):
             self.skipTest("verify_quality.py before [thought] handling")
