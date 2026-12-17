@@ -25,7 +25,8 @@ FLOAT_FC = "Linear_in_proj_(a|b);"
 # --recipe -> (build_recipe form, int4 algorithm, decisions.quantization) of the language decoder. Both keep the token
 # table, the output head and the vision files in the same form.
 DECODER_RECIPES = {"int8": ("wi8fc", "minmax", "decoder int8; fp16 vision encoder, int8 vision adapter"),
-                   "int4": ("wi4b32_wi8", "octav", "decoder linears int4 block 32 (OCTAV), token table and output head int8; "
+                   "int4": ("wi4b32_wi8", "octav", "decoder linears int4 block 32 (OCTAV) but in_proj_a/b float, token table and "
+                                                   "output head int8; "
                                                    "fp16 vision encoder, int8 vision adapter")}
 
 
@@ -354,7 +355,8 @@ def run(cv, args, report, info, api, out_dir, cfg):
             cv.fail("packed header differs from the pinned recipe", stage="bundle")
         packed.replace(bundle)
         decisions["executor_metadata"] = "packed from decoder state inputs"
-        lock_path = out_dir / f"{args.model.split('/')[-1]}.lock.json"
+        stem = args.model.split('/')[-1]
+        lock_path = out_dir / (f"{stem}.lock.json" if args.recipe == "int8" else f"{stem}-VL_{args.recipe}.lock.json")
         lock = {
             "lock_version": cv.LOCK_VERSION, "task": "vlm",
             "command": cv.lock_command(args.model, sha, "vlm", args.recipe),

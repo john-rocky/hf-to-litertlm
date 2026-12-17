@@ -7,7 +7,8 @@ EXPERT_LOOKUP = r".*ExpertBank.*"
 
 
 def check_tables(path, cfg):
-    """Each live lookup table is an expert table in blockwise int4 or the token table in int8. Returns the counts."""
+    """Each lookup table is an expert table in blockwise int4 or the token table in int8, in a decode and a
+    prefill signature. Returns the counts."""
     from ai_edge_litert import schema_py_generated as fb
 
     e, d, f = (cfg[k] for k in ("moe_num_routed_experts", "moe_routed_input_dim", "moe_routed_intermediate_size"))
@@ -41,7 +42,11 @@ def check_tables(path, cfg):
                     if table.Type() != fb.TensorType.INT8:
                         raise ValueError(f"expected an int8 token table: {table.Name()!r}")
                     seen["int8"] += 1
+                else:
+                    raise ValueError(f"lookup table {table.Name()!r} {shape} is neither an expert table nor the token table")
             counts[sig.SignatureKey().decode()] = seen
+    if "decode" not in counts or len(counts) < 2:
+        raise ValueError(f"expected a decode and a prefill signature, found {sorted(counts)}")
     # a prefill graph drops the last layer's MLP: only its states are read
     for name, seen in counts.items():
         want = 2 * (layers if name == "decode" else layers - 1)
@@ -55,11 +60,20 @@ def quantize(path, output, cfg):
     from litert_quantizer import qtyping, quantizer, recipe
     from quant_recipes import legacy_quantization
 
+    from litert_quantizer.algorithms.uniform_quantize import uniform_quantize_tensor as uq
+
+    widths = {cfg["moe_routed_input_dim"], cfg["moe_routed_intermediate_size"]}
+    if any(w % 32 for w in widths):
+        raise ValueError(f"expert rows of {sorted(widths)} weights do not split into blocks of 32")
     report = {"decisions": {}}
+    original = uq.tensor_zp_scale_from_min_max
     install_int4_scale_floor(report)
-    with legacy_quantization():
-        qt = quantizer.Quantizer(path, recipe.dynamic_wi8_afp32())
-        qt.add_dynamic_config(EXPERT_LOOKUP, qtyping.TFLOperationName.EMBEDDING_LOOKUP, 4,
-                              qtyping.QuantGranularity.BLOCKWISE_32)
-        qt.quantize(serialize_to_path=str(output))
+    try:
+        with legacy_quantization():
+            qt = quantizer.Quantizer(path, recipe.dynamic_wi8_afp32())
+            qt.add_dynamic_config(EXPERT_LOOKUP, qtyping.TFLOperationName.EMBEDDING_LOOKUP, 4,
+                                  qtyping.QuantGranularity.BLOCKWISE_32)
+            qt.quantize(serialize_to_path=str(output))
+    finally:
+        uq.tensor_zp_scale_from_min_max = original
     return {"tables": check_tables(output, cfg), "scale_floor": report["decisions"]["int4_scale_floor"]}

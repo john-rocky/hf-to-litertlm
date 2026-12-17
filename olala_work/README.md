@@ -13,7 +13,7 @@ The 6,847,888,480-byte bundle scored 8/8 on the converter's CPU check with LiteR
 
 The GPU recipe uses dynamic int8 projections and per-row int8 expert lookup tables. The graph inventory, source locations and two-layer check are recorded in the [GPU notes](NOTES.md).
 
-`--recipe int4` starts from the GPU recipe's graph and stores the expert tables as int4 in blocks of 32 weights, each with its own scale. The token table and the dense projections stay int8. The converter checks every lookup table of the result. On Olala-v1.0-mini-7A1B at `8528ab51` the bundle is 4,427,281,760 bytes and answers 8 of the 8 check questions on the CPU engine. It has not been run on a GPU engine.
+`--recipe int4` starts from the GPU recipe's graph and stores the expert tables as int4 in blocks of 32 weights, each with its own scale. The token table and the dense projections stay int8. The converter checks the type of every lookup table of the result. On Olala-v1.0-mini-7A1B at `8528ab51` the bundle is 4,427,281,760 bytes and answers 8 of the 8 check questions on the CPU engine. It has not been run on a GPU engine.
 
 ## Float32 parity
 

@@ -61,6 +61,18 @@ class OlalaInt4(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "expected an int8 token table|blockwise int4 expert table"):
             int4.check_tables(self.float, CFG)
 
+    def test_a_width_that_does_not_split_into_blocks_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "blocks of 32"):
+            int4.quantize(self.float, self.float.with_name("x.tflite"), dict(CFG, moe_routed_input_dim=40))
+
+    def test_the_scale_floor_is_taken_back(self):
+        from litert_quantizer.algorithms.uniform_quantize import uniform_quantize_tensor as uq
+
+        before = uq.tensor_zp_scale_from_min_max
+        again = self.int4.with_name("again.tflite")
+        int4.quantize(self.float, again, CFG)
+        self.assertIs(uq.tensor_zp_scale_from_min_max, before)
+
     def test_answers_follow_the_float_graph(self):
         want, got = self.run_graph(self.float).ravel(), self.run_graph(self.int4).ravel()
         self.assertGreater(np.dot(want, got) / np.linalg.norm(want) / np.linalg.norm(got), 0.99)

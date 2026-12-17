@@ -53,6 +53,10 @@ def quant_decoder(src, dst, form="wi8fc", algo="minmax"):
   from quantizer_compat import Quantizer
   float_fc = [rx for rx in os.environ.get("QWEN35_FLOAT_FC_REGEX", "").split(";;") if rx]
   recipe = build_recipe(form, algo=algo, float_fc_regexes=float_fc)
+  if form != "wi8fc":
+    # a block of 32 near-zero weights gets a zero or subnormal scale, which XNNPACK refuses (scripts/convert.py)
+    from convert import install_int4_scale_floor
+    install_int4_scale_floor({"decisions": {}})
   q = Quantizer(src, recipe)
   q.quantize().export_model(dst)
   return round(os.path.getsize(dst) / 1e6, 1)
