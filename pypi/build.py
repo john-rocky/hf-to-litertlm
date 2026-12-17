@@ -119,6 +119,10 @@ PAYLOAD = [
     *(f"docling_v2_work/fixtures/{name}" for name in
       ("prompts.json", "paragraph.png", "table.png", "list.png", "formula.png")),
     # the speech recognition route (convert.py imports asr_route; asr/ is its second uv project)
+    "scripts/trelis_stream_route.py", "docs/trelis-stream.md",
+    *("trelis_stream_work/" + name for name in ("export.py", "fixed.py", "host.py", "tables.py", "check.py",
+        "clips.py", "source-sha256.json", "features.cpp", "phone_check.py", "phone_check.sh", "phone/build.sh",
+        "phone/runner.cpp", "phone/asr_features.h", "phone/runtime.h")),
     "scripts/asr_route.py", "asr/export_parakeet_tdt.py", "asr/export_cohere_asr_v2.py", "asr/nemo_to_hf.py",
     "asr/export_cohere_asr.py", "asr/export_whisper.py", "scripts/granite_nar_writer.py", "asr/granite_nar.py",
     "asr/check_granite_nar.py", "asr/granite_nar_reference.json", "docs/granite-nar.md",

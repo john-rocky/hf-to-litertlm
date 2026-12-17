@@ -173,6 +173,8 @@ def main():
     }.get(lock.get("task"))
     if lock.get("task") == "asr" and lock.get("kind") == "granite-nar":
         artifact_family = "Granite Speech NAR"
+    if lock.get("task") == "asr" and lock.get("kind") == "trelis-stream":
+        artifact_family = "Trelis streaming ASR"
     if artifact_family:
         expected, rebuilt = lock["artifacts"], new["artifacts"]
         result["artifacts"] = {}

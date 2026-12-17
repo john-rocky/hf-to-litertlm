@@ -136,6 +136,7 @@ from source_files import verified_tree_files  # noqa: E402
 from failure_line import failure, first_line, format_line  # noqa: E402
 from verify_quality import DEFAULT_VERIFIER  # noqa: E402
 import asr_route  # noqa: E402
+import trelis_stream_route  # noqa: E402
 import chronos3_route  # noqa: E402
 import kokoro_route  # noqa: E402
 import parler_route  # noqa: E402
@@ -1080,7 +1081,8 @@ def failure_fields():
 
 
 # Refusals that happen before any file is read are the fetch stage; the rest are the gate.
-REFUSAL_STAGE = {"pleias_source": "fetch", "pleias_digest": "fetch", "pleias_precision": "fetch",
+REFUSAL_STAGE = {"trelis_source": "fetch", "trelis_digest": "fetch",
+                 "pleias_source": "fetch", "pleias_digest": "fetch", "pleias_precision": "fetch",
                  "pleias_check": "check", "mirage_source": "fetch", "mirage_digest": "fetch", "mirage_check": "check",
                  "mirage_precision": "fetch", "nemoparse_source": "fetch", "nemoparse_digest": "fetch", "nemoparse_check": "check",
                  "nemoparse_precision": "fetch", "ben3_source": "fetch", "ben3_config": "fetch", "ben3_digest": "fetch",
@@ -2634,6 +2636,7 @@ def convert_model(sources):
                          "(default: the first by name), or the gate's speaker of a CustomVoice "
                          "checkpoint")
     args = ap.parse_args()
+    trelis = args.model == trelis_stream_route.MODEL
     if (args.curated_key or args.curated_input) and not args.curated:
         ap.error("--curated-key and --curated-input require --curated")
     if args.curated and Path(args.model).is_dir():
@@ -2642,7 +2645,7 @@ def convert_model(sources):
     args.check_script = args.gate_script
     if args.task == "vlm" and (args.curated or args.gate_script):
         ap.error("--task vlm uses its own image recipe and checks")
-    if args.reference:  # checked before anything downloads
+    if args.reference and not trelis:  # checked before anything downloads
         other = [f for f, on in (("--gate-script", args.gate_script), ("--smoke", args.smoke),
                                  ("--no-gate", args.no_gate), ("--check", args.check),
                                  ("--task asr", args.task == "asr"),
@@ -2654,7 +2657,7 @@ def convert_model(sources):
             reference_score(args.reference)
         except ReferenceFileError as e:
             ap.error(str(e))
-    if args.source_check:  # the screen stands for the 8-question check of a text bundle
+    if args.source_check and not trelis:  # the screen stands for the 8-question check of a text bundle
         other = [f for f, on in (("--gate-script", args.gate_script), ("--smoke", args.smoke),
                                  ("--no-gate", args.no_gate), ("--check", args.check),
                                  ("--reference", args.reference), ("--curated", args.curated),
@@ -2696,14 +2699,14 @@ def convert_model(sources):
         ap.error("--upsample subpixel requires the BEN3 float32 recipe")
     if args.size and not (magenta and args.model == mrt3_route.MRT2.model):
         ap.error("--size is available for Magenta RealTime 2")
-    if args.recipe == "float16" and not magenta:
+    if args.recipe == "float16" and not (magenta or trelis):
         ap.exit(2, f"{ap.prog}: error: --recipe float16 is available for Magenta RealTime 3\n")
-    if args.recipe == "fp16" and not (kokoro or (ben3 and args.model == segmentation_route.MODEL)):
+    if args.recipe == "fp16" and not (trelis or kokoro or (ben3 and args.model == segmentation_route.MODEL)):
         ap.exit(2, f"{ap.prog}: error: --recipe fp16 is available for BEN3 and Kokoro\n")
     # Auto-dispatch can only identify Whisper after reading the pinned Hub config.
     check_whisper = args.recipe == "float32" and not (
-        args.task == "asr" or nar or voxcpm2 or needle3 or phonon or parler or sam3 or magenta or isolator or ben3 or kokoro
-        or document or mmembed or overtone)
+        args.task == "asr" or nar or trelis or voxcpm2 or needle3 or phonon or parler or sam3 or magenta or isolator
+        or ben3 or kokoro or document or mmembed or overtone)
     if check_whisper and (args.task is not None or args.curated or gemma4):
         ap.error("--recipe float32 is unavailable for the selected route")
     if voxcpm2 or phonon or parler or sam3 or magenta or isolator or ben3 or kokoro or document or mmembed or overtone:
@@ -2752,6 +2755,8 @@ def convert_model(sources):
     write_report(report)
     # hf_xet stalls on multi-GB downloads on this host; plain HTTP is set before the import
     os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
+    if trelis:
+        sys.exit(trelis_stream_route.run(sys.modules[__name__], args, report, out_dir))
     if overtone:
         sys.exit(overtone_route.run(sys.modules[__name__], args, report, out_dir))
     if nar:
