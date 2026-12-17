@@ -22,10 +22,14 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 FLOOR = 2.0 ** -14
 
 
-def install_int4_floor():
+def install_int4_floor(uniform_module=None):
   """Floors blockwise 4-bit symmetric scales at 2^-14 inside ai-edge-quantizer (clamp before quantize)."""
   import numpy as np  # pylint: disable=g-import-not-at-top
-  from ai_edge_quantizer.algorithms.uniform_quantize import uniform_quantize_tensor as u  # pylint: disable=g-import-not-at-top
+  if uniform_module is None:
+    from ai_edge_quantizer.algorithms.uniform_quantize import uniform_quantize_tensor as u  # pylint: disable=g-import-not-at-top
+  else:
+    # litert-torch 0.11.1 uses the renamed litert_quantizer package.
+    u = uniform_module
   orig = u.tensor_zp_scale_from_min_max
   stats = {"tensors": 0, "scales": 0}
 

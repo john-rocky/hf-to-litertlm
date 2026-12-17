@@ -45,6 +45,26 @@ matching tokens in total pass an opening. Six of eight openings must pass. The p
 prefix lengths are in `gate.json`. For this revision the int8 bundle passed on eight openings and int4 on seven.
 A copy of the int8 file with the output projection shifted by one vocabulary row passed on zero.
 
+## LFM3-VL-2B int4 with GPU composites for LiteRT-LM 0.21 nightly builds (2026-12-16)
+
+[`LFM3-VL-2B_int4_gpu_composite_v0210.litertlm`](https://huggingface.co/litert-community/LFM3-VL-2B-LiteRT/blob/e0accfbbf7263a3f6c5c64699952e8a59bbd5bfd/LFM3-VL-2B_int4_gpu_composite_v0210.litertlm) (2,083,880,960 B, sha256 `4b62a593…`) on [litert-community/LFM3-VL-2B-LiteRT](https://huggingface.co/litert-community/LFM3-VL-2B-LiteRT) is `LFM3-VL-2B_int4.litertlm` of commit `e0accfbb` (sha256 `94ae3287…`) with its text decoder exported again from [LiquidAI/LFM3-VL-2B](https://huggingface.co/LiquidAI/LFM3-VL-2B) at `f83d2b0a` with LiteRT's GPU composite ops. Of its nine sections, the decoder graph and its weights are new; the other seven are the int4 file's, byte for byte. It ran on the GPU with litert-lm-nightly 0.21.0.dev20261203 on macOS and with a build of LiteRT-LM's main branch on a Pixel 11 Pro. LiteRT-LM 0.20.2 did not start it on the Pixel 11 Pro's GPU: `ShortConvStep supports conv_L_cache in [2, 4], but got 7`.
+
+Run from the repository root on Linux x86-64 with [uv](https://docs.astral.sh/uv/), Bash, curl and sha256sum. It downloads about 8 GB from Hugging Face besides the packages; `convert.sh` needs about 12 GiB of RAM and writes about 30 GB. Choose a fresh output directory.
+
+```sh
+uv venv -p 3.12 venv
+uv pip install -p venv/bin/python litert-torch==0.11.1 torch==2.14.1 transformers==5.20.2 litert-quantizer==0.12.0 \
+  litert-converter==0.6.0 ai-edge-litert==2.4.1 litert-lm-builder==0.20.1
+mkdir -p ref && curl -fL -o ref/LFM3-VL-2B_int4_gpu_composite_v0210.litertlm \
+  https://huggingface.co/litert-community/LFM3-VL-2B-LiteRT/resolve/e0accfbbf7263a3f6c5c64699952e8a59bbd5bfd/LFM3-VL-2B_int4_gpu_composite_v0210.litertlm
+PY="$PWD/venv/bin/python" REF="$PWD/ref/LFM3-VL-2B_int4_gpu_composite_v0210.litertlm" \
+  bash lfm3vl_work/gpu_composite/convert.sh OUTDIR
+```
+
+The block pins the versions of the seven packages it names; `lfm3vl_work/gpu_composite/freeze.txt` lists all 87 packages, with the versions uv resolved, that the check below installed. `convert.sh` runs six steps (fetch, text, float, quant, pack, sections) and sets `OMP_NUM_THREADS=4` unless it is already set. The last step prints the sha256 of every section of both files, compares them and exits non-zero when one differs; leave out `REF` and the download to build without the comparison. On a re-run of `convert.sh`, every finished step but the last is skipped.
+
+Checked on 2026-12-17 (UTC): the block above, run from a fresh clone of this repository with this entry's `convert.sh`, `decoder.py` and `quant_pack.py` and with `/usr/bin/time -v env` before the last command, on an AMD Ryzen 7 5800X (Linux x86-64, `OMP_NUM_THREADS=4`) with Python 3.12.3 and uv 0.11.19, exited 0. `convert.sh` took 8 min 8 s with a peak memory of 11.4 GiB, all nine sections matched the published file's, and `OUTDIR/LFM3-VL-2B_int4_gpu_composite_v0210.litertlm` had sha256 `4b62a593fc63e2ca7b52c62dd52f15d45bff40bb7912336d198f4bde79ddf15d`, the same as the published file.
+
 ## MiniCPM5-2B int4 with two prefill lengths (2026-12-16)
 
 `MiniCPM5-2B_int4_v0200.litertlm` (1,547,124,736 bytes) combines a fresh decode graph and 128- and 1,024-token prefills with GPU composites. All three share the weights and scales from [MiniCPM5-2B_int4.litertlm](https://huggingface.co/litert-community/MiniCPM5-2B/tree/ad9c1b589c56dd3f442788ac4271d43983de6fb3), including its int8 token embedding. The tokenizer and chat template also come from that file. The declared minimum is LiteRT-LM 0.19.0.
