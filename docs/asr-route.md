@@ -4,6 +4,82 @@
 CPU host for a CTC draft and a single bidirectional edit pass. The Speech2TextMetadata instructions
 below apply to Parakeet and Cohere.
 
+## Qwen3-ASR audio bundles
+
+```bash
+uv run --frozen python scripts/convert.py Qwen/Qwen3-ASR-0.6B-hf \
+  --revision 7f1569a48a89f3e3f4dc3a5c9d28bddd903bc76c --task asr --out out/qwen-asr
+uv run --frozen python scripts/verify_lock.py out/qwen-asr/Qwen3-ASR-0.6B-hf.lock.json
+```
+
+The same command accepts another repo and revision. `model_type: qwen3_asr` also selects this route
+automatically. It writes one audio-in `.litertlm`, `convert_report.json`, a replayable lock and
+`asr_gate.json`. Use LiteRT-LM's conversation API with one audio item. The standalone MediaPipe
+instructions below apply to other architectures.
+
+The entry check requires the native transformers `Qwen3ASRForConditionalGeneration` layout with
+top-level Qwen3 text and Qwen3-ASR encoder configs, an audio processor, the repo's own
+`tokenizer.json` and a usable audio chat template. The model must have one `model.safetensors` or
+a complete set of indexed safetensors shards. A streaming config changes how the encoder sees
+time. Extra PyTorch or safetensors weight files outside the checkpoint can implement additional modules.
+The command refuses both before fetching weights.
+The same applies to pre-quantized weights, remote code without a native class and incompatible
+configs. `--check` loads the processor and constructs a model on the meta device without weights.
+A successful entry check cannot establish the contents of uninspected tensors.
+
+The root lock supplies the exporter and both CPU inference engines. The ASR lock supplies only
+Parquet and WAV preparation. The [original recipe](../qwen3_asr17_work/REPRODUCE_entry.md)
+uses the LiteRT prompt (no system turn) and a generic audio placeholder. The LM uses dynamic
+int8, a separate int8 embedder, prefill 128 and context 1024. The fp16-weight encoder takes
+30 seconds of 16 kHz mono PCM in 160-sample frames. It computes the log-mel in float32 in the graph and
+emits 390 feature rows plus their mask. LiteRT Torch 0.11.1 already implements the block-diagonal
+attention mask. The 13 tokens per 100-frame convolution chunk yield 104 tokens per attention
+window with `n_window_infer=800`.
+
+For a short utterance the runtime supplies a uint8 `segment_mask` alongside the zero-padded PCM.
+The encoder reflects the right edge for the last centered FFT, zeros padded mel frames, masks
+invalid attention keys within those windows and emits the valid rows in a uint8 `mask`.
+Three stride-two convolutions restart at each 100-frame chunk. A final chunk with `r` frames
+contributes `ceil(r / 8)` tokens. This keeps the fixed 30 s graph while giving the LM only the
+clip's tokens. The runtime counts a final partial 10 ms frame as one frame. The source processor
+discards the incomplete hop, so there can be a boundary difference. There is no streaming or
+long-form stitching.
+
+### Paired CPU check
+
+* Use the 73 [LibriSpeech dummy](https://huggingface.co/datasets/hf-internal-testing/librispeech_asr_dummy)
+  recordings pinned in `asr/smoke.py`. If the first card language is non-English and covered by
+  [Google FLEURS](https://huggingface.co/datasets/google/fleurs/tree/70bb2e84b976b7e960aa89f1c648e09c59f894dd)
+  (CC BY 4.0), also take the first 30 test recordings in ascending numeric ID order. Repeated IDs
+  represent different recordings. Break ties by dataset row order and keep the file name.
+  `asr/fleurs_test.json` pins the revision and test parquet SHA-256 values. Verify both datasets
+  before decoding. Convert to the same PCM16 WAV for both engines. List clips over 480,000 samples
+  in `excluded` and omit them from both scores without replacement.
+* LiteRT-LM 0.20.1 runs CPU audio and text with a fresh conversation per recording, top-k 1,
+  top-p 1 and temperature 0. Check the actual runtime render. Run transformers in float32 on
+  CPU on the unpadded clip, greedy with one beam, once with that render and once with the source
+  processor's own chat template. Extract features separately for each recording before
+  batching both prompts for up to six similar-length clips. Pad text on the left and mel
+  frames on the right, with masks. Source timings include the whole batch.
+  Use up to 512 new tokens throughout. Keep raw replies and score
+  the transcript after `<asr_text>` when present. The second source run is diagnostic.
+* Use the same normalization on labels and all hypotheses. English uses `smoke.words`.
+  For other languages apply Unicode NFKC and lowercase. For Chinese, Cantonese, Japanese, Thai,
+  Khmer, Lao and Burmese remove punctuation, separators and whitespace and count characters.
+  Else split words on characters outside Unicode letters, marks and numbers, preserving vowel
+  signs. Use FLEURS `raw_transcription`. Rates are total Levenshtein edits divided by total
+  reference units, separately per language. Also report edits against the source model, equal
+  normalized transcripts and exact text matches.
+* Every language must have complete paired results. The bundle rate must be at most the
+  same-prompt source rate plus 0.01 absolute. No empty bundle transcript when the source has
+  text. No clip above 0.5 error when the source is at or below 0.5. Compare integer counts
+  before rounding. A source rate above 0.3 also fails: agreement with a source that is wrong that often
+  under this prompt says little. Some fine-tunes expect a language name or a style instruction.
+
+Only the full passing check yields `converted_pass` (exit 0). `--smoke` checks one English clip
+and `--no-gate` builds only, as used by lock replay. A comparison failure retains the bundle,
+lock and scores and exits 1. Refusals exit 2 and operational failures exit 3.
+
 ## A standalone ASR checkpoint → one `.litertlm` with Speech2TextMetadata
 
 `scripts/convert.py` has a second route next to the LLM one. Given a standalone speech recognition

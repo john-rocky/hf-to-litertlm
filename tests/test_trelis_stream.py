@@ -56,11 +56,6 @@ def test_exact_pin(tmp_path, rev):
     assert rc == 2 and r["refusal"]["reason"] == "trelis_source"
 
 
-def test_other_qwen3_asr(tmp_path):
-    rc, r = cli(tmp_path, "--check", "--task", "asr", model="other/streaming-transcription-1")
-    assert rc == 2 and r["refusal"]["reason"] == "asr_unsupported"
-
-
 def test_only_hashed_files_reach_the_loaders(tmp_path):
     import trelis_stream_route as route
     snapshot = tmp_path / "snapshot"

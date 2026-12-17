@@ -60,7 +60,9 @@ def _audio_attention_forward(self, hidden_states: torch.Tensor, **kwargs) -> tor
     q = self.q_proj(hidden_states).reshape(1, seqlen, self.num_heads, self.head_dim).transpose(1, 2)
     k = self.k_proj(hidden_states).reshape(1, seqlen, self.num_heads, self.head_dim).transpose(1, 2)
     v = self.v_proj(hidden_states).reshape(1, seqlen, self.num_heads, self.head_dim).transpose(1, 2)
-    mask = None if seqlen <= window else block_diagonal_mask(seqlen, window)
+    mask = kwargs.pop("attention_mask", None)
+    if mask is None and seqlen > window:
+        mask = block_diagonal_mask(seqlen, window)
     attn_output, _ = asr_model._sdpa(self, q, k, v, attention_mask=mask, scaling=self.scaling, **kwargs)
     attn_output = attn_output.reshape(seqlen, -1)
     return self.out_proj(attn_output)

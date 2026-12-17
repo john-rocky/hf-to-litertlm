@@ -94,7 +94,7 @@ class HfLogMel(torch.nn.Module):
         self.register_buffer("mel_t", torch.from_numpy(mel_t))  # [128, 201]
         self.bins = N_FFT // 2 + 1
 
-    def forward(self, x):  # x [1, n_samples]
+    def forward(self, x, frame_mask=None):  # x [1, n_samples]
         half = N_FFT // 2
         left = torch.flip(x[:, 1:half + 1], dims=[1])
         right = torch.flip(x[:, -half - 1:-1], dims=[1])
@@ -105,6 +105,8 @@ class HfLogMel(torch.nn.Module):
         power = re * re + im * im  # [1, 201, frames]
         mel = torch.matmul(self.mel_t, power)  # [1, 128, frames]
         log_spec = torch.log10(torch.clamp(mel, min=1e-10))
+        if frame_mask is not None:
+            log_spec = torch.where(frame_mask, log_spec, -10.0)
         log_spec = torch.maximum(log_spec, log_spec.max() - 8.0)
         return (log_spec + 4.0) / 4.0
 
@@ -118,7 +120,7 @@ class AudioEncoderR3(torch.nn.Module):
         self._encoder = qwen3asr_encoder._encoder
         self._projector = qwen3asr_encoder._projector
 
-    def encoder_body(self, input_features):
+    def encoder_body(self, input_features, **attention_kwargs):
         """litert-torch Qwen3AsrEncoder.forward (model_ext/qwen3/qwen3_asr.py l.106-134) minus the prompt concat."""
         batch_size, num_mel_bins, padded_feature_length = input_features.shape
         chunk_len = self._encoder.n_window * 2
@@ -137,7 +139,7 @@ class AudioEncoderR3(torch.nn.Module):
         hidden_states = conv_out.view(b * t, -1)
         cu_seqlens = torch.arange(0, b + 1).int() * t
         for layer in self._encoder.layers:
-            hidden_states = layer(hidden_states, cu_seqlens)[0]
+            hidden_states = layer(hidden_states, cu_seqlens, **attention_kwargs)[0]
         hidden_states = self._encoder.ln_post(hidden_states)
         hidden_states = self._projector.linear_1(hidden_states)
         hidden_states = self._projector.act(hidden_states)
@@ -194,14 +196,14 @@ def parity(asr, wrapper, window, clips, out_json, npz_dir):
     return rows
 
 
-def export_encoder(wrapper, window, path):
+def export_encoder(wrapper, window, path, **extra_inputs):
     from litert_torch._convert import interface as converter_utils
     from litert_torch.generative.export_hf.core import export_lib
     from litert_torch.generative.export_hf.core.mu import mu_pass_lib
     t0 = time.time()
     converter = converter_utils.Converter()
     converter.add_signature("encode", wrapper.eval(),
-                            sample_kwargs={"audio": torch.zeros(1, window * SR // FRAME, FRAME)})
+                            sample_kwargs={"audio": torch.zeros(1, window * SR // FRAME, FRAME), **extra_inputs})
     with export_lib.patch_builtin_tuple_for_export():
         lrt_model = converter.convert(lightweight_conversion=False, strict_export=False)  # export_lib.py l.757-760
     lrt_model = mu_pass_lib.update_model(lrt_model)

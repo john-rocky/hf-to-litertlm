@@ -12,6 +12,7 @@ Qwen3.5 with vision_config and vision tensors builds a fast_vlm image bundle and
 --task asr (or a standalone speech recognition model_type in config.json) takes scripts/asr_route.py
 instead: a Parakeet, Cohere Transcribe or Whisper checkpoint -> one .litertlm with Speech2TextMetadata, the form of
 litert-torch PR #1426, gated through MediaPipe's AudioTranscriber (docs/asr-route.md).
+Qwen3-ASR uses an audio-in LLM bundle checked against transformers on CPU.
 The pinned Granite Speech NAR route writes LiteRT graphs and a host (docs/granite-nar.md).
 
 openbmb/VoxCPM2 uses scripts/voxcpm2_route.py (48 kHz default voice, docs/voxcpm2.md).
@@ -2646,12 +2647,12 @@ def convert_model(sources):
                          "voice-isolation = pinned Inworld offline and streaming graphs (float32 by default); "
                          "image-tagger = the PixAI ViTDetCls float32 and dynamic-int8 tagger; "
                          "vlm = a Qwen3.5 or Granite Docling v2 fast_vlm image bundle; text = use the text route; "
-                         "asr = a standalone speech "
-                         "recognition model -> a Speech2TextMetadata bundle or Granite NAR graphs (scripts/asr_route.py, "
+                         "asr = Qwen3-ASR audio LLM, standalone Speech2TextMetadata bundle or Granite NAR graphs "
+                         "(scripts/asr_route.py, "
                          "docs/asr-route.md); tts = VoxCPM2, Gradium Phonon English, a Qwen3-TTS checkpoint or a LoRA release on one -> "
                          ".tflite graphs and host tables (scripts/tts_route.py, docs/tts-route.md). "
                          "Without it, qwen3_5 or granite_docling with vision_config and vision tensors takes the vlm route, "
-                         "a standalone speech recognition model_type takes the asr route "
+                         "qwen3_asr or a standalone speech recognition model_type takes the asr route "
                          "and model_type qwen3_tts / spero-tts / vieneu_v3_turbo the tts route")
     ap.add_argument("--voice",
                     help="Kokoro preset (default af_heart), or Qwen3-TTS voice to convert, for a release with one adapter per voice "

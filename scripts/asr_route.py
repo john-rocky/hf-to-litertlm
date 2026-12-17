@@ -1,4 +1,4 @@
-"""convert.py's speech recognition route: Speech2TextMetadata bundles and a pinned Granite NAR host.
+"""convert.py's speech recognition route: Speech2TextMetadata, Qwen3-ASR audio bundles and a Granite NAR host.
 
     uv run python scripts/convert.py <org>/<model> --task asr [--revision SHA] [--smoke] [--check]
 
@@ -54,7 +54,7 @@ WINDOWS = {"whisper": {"input_sec": 30.0, "decode_tokens": 192},
            "cohere_asr_v2": {"input_sec": 30.0, "decode_tokens": 192},
            "cohere_asr": {"input_sec": 30.0, "decode_tokens": 192}}
 # Standalone speech recognition model types this route answers for (with a refusal when unsupported).
-# LLM-based speech recognition (qwen3_asr, granite_speech, voxtral, ...) is not here: those are audio-in
+# Other LLM-based speech models (granite_speech, voxtral, ...) are separate: those are audio-in
 # LLM bundles (LlmMetadata + an audio encoder), REPRODUCE.md "Qwen3-ASR-1.7B" and the other audio-in entries.
 STANDALONE_ASR = {
     "granite_speech_nar": "only the pinned IBM checkpoint has a static writer (docs/granite-nar.md)",
@@ -204,7 +204,8 @@ def asr_tagged(info):
 
 def wants_asr(args, cfg, files=(), info=None):
     """--task asr, a standalone ASR model_type, or a single .nemo in a repo tagged automatic-speech-recognition."""
-    return args.task == "asr" or (args.task is None and ((cfg or {}).get("model_type") in STANDALONE_ASR
+    return args.task == "asr" or (args.task is None and ((cfg or {}).get("model_type") == "qwen3_asr"
+                                                         or (cfg or {}).get("model_type") in STANDALONE_ASR
                                                          or (nemo_file(files) is not None and asr_tagged(info))))
 
 
@@ -257,6 +258,9 @@ def run(cv, args, report, info, api, out_dir):
         if cfg.get("quantization_config"):
             cv.refuse(report, "pre_quantized", "weights are already quantized",
                       "convert from the full-precision source repo instead")
+    if mt == "qwen3_asr":
+        from qwen3_asr_route import run as run_qwen3
+        return run_qwen3(cv, args, report, cfg, files, info, api, out_dir)
     if mt not in EXPORTERS:
         why = STANDALONE_ASR.get(mt) or f"model_type {mt!r} is not a standalone speech recognition type this " \
                                         "route knows"

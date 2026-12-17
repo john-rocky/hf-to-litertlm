@@ -264,6 +264,10 @@ The command exports base and small as float32 LiteRT graphs. It runs the NumPy h
 
 [Trelis streaming transcription](docs/trelis-stream.md) exports ten LiteRT graphs with a NumPy host for 480 ms chunks and checks them against PyTorch on 40 LibriSpeech clips.
 
+[Qwen3-ASR](docs/asr-route.md#qwen3-asr-audio-bundles) checkpoints in the native transformers layout
+convert with `uv run --frozen python scripts/convert.py <org>/<model> --revision <sha> --task asr`.
+LiteRT-LM runs the audio-in bundle on CPU and the converter compares it with the original model on the same clips.
+
 The same command converts Parakeet TDT, Cohere Transcribe and [Whisper and Distil-Whisper](docs/asr-route.md#whisper-and-distil-whisper) checkpoints. MediaPipe's `AudioTranscriber` runs the file ([example](docs/convert.md#speech-recognition-models)).
 
 [Granite Speech 4.1 NAR](docs/granite-nar.md) transcribes a clip in one parallel editing pass. Run `uv run python scripts/convert.py ibm-granite/granite-speech-4.1-2b-nar --smoke` for LiteRT graphs and a CPU host.
