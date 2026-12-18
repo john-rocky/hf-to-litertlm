@@ -23,6 +23,7 @@ The same scripts run from PyPI without a clone: `uvx hf-to-litertlm <org>/<model
 
 ## Converter
 
+- [Chotu-TTS](https://raw.githubusercontent.com/john-rocky/hf-to-litertlm/main/docs/chotu-tts.md) converts streaming English speech from float32 ONNX to one LiteRT graph and checks chunk lengths, SNR, float range and Whisper word errors.
 - [scripts/convert.py](https://raw.githubusercontent.com/john-rocky/hf-to-litertlm/main/scripts/convert.py): entry gate → adapter merge → export → post-export guards → exit gate. Routes by `config.json` `model_type`.
 - [scripts/verify_quality.py](https://raw.githubusercontent.com/john-rocky/hf-to-litertlm/main/scripts/verify_quality.py): the exit gate, 8 fixed questions, bar 6/8.
 - [scripts/export_simple_template.py](https://raw.githubusercontent.com/john-rocky/hf-to-litertlm/main/scripts/export_simple_template.py): the LLM engine (chat template + quant recipe + env knobs); defines the int4 recipes BOCTAV4, BOCTAV4_128 and BMIX4.

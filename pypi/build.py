@@ -75,6 +75,10 @@ PAYLOAD = [
     "scripts/voxcpm2_route.py", "docs/voxcpm2.md",
     *("tts/voxcpm2/" + f for f in ("sources.json", "pyproject.toml", "uv.lock", "reference.py", "graph.py",
                                    "export.py", "vae.py", "expand_int4.py", "speak.py", "compare.py", "score.py", "phone.cc", "build.sh")),
+    "scripts/chotu_route.py", "docs/chotu-tts.md",
+    *("chotu_tts_work/" + f for f in (
+        "pyproject.toml", "uv.lock", "sentences.json", "export.py", "patterns.py", "gate.py",
+        "score.py", "metrics.py", "stream.py", "phone.py", "phone_check.sh", "phone/build.sh", "phone/stream.cc")),
     "scripts/caramel_route.py", "docs/caramel-tts.md",
     *("caramel_tts_work/" + f for f in (
         "sources.json", "structure.json", "pyproject.toml", "uv.lock", "sentences.json", "LICENSE", "NOTICE",

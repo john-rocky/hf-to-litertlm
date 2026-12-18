@@ -15,6 +15,7 @@ litert-torch PR #1426, gated through MediaPipe's AudioTranscriber (docs/asr-rout
 Qwen3-ASR uses an audio-in LLM bundle checked against transformers on CPU.
 The pinned Granite Speech NAR route writes LiteRT graphs and a host (docs/granite-nar.md).
 
+Chotu-TTS uses scripts/chotu_route.py (streaming ONNX, docs/chotu-tts.md).
 Caramel-2 uses scripts/caramel_route.py (two 48 kHz voices, docs/caramel-tts.md).
 openbmb/VoxCPM2 uses scripts/voxcpm2_route.py (48 kHz default voice, docs/voxcpm2.md).
 --task tts (or model_type qwen3_tts / spero-tts in config.json) takes scripts/tts_route.py: a Qwen3-TTS 12 Hz
@@ -150,6 +151,7 @@ import kokoro_route  # noqa: E402
 import diarization_route  # noqa: E402
 import parler_route  # noqa: E402
 import phonon_tts_route  # noqa: E402
+import chotu_route  # noqa: E402
 import caramel_route  # noqa: E402
 import irodori_route  # noqa: E402
 import mrt3_route  # noqa: E402
@@ -2684,7 +2686,7 @@ def convert_model(sources):
                          "Whisper and Needle 3 text support float32, int8 (default) and int4. "
                          "Magenta RealTime 3 float16 stores half-precision generator weights with float32 compute. "
                          "RealTime 2 uses the same storage and compute types for its checked float16 sizes. "
-                         "BEN3 fp16 stores half-precision weights. Irodori and Caramel-2 default to fp16 and support float32. "
+                         "Chotu-TTS defaults to float32 and supports int8 vocoder weights. BEN3 fp16 stores half-precision weights. Irodori and Caramel-2 default to fp16 and support float32. "
                          "VoxCPM2 defaults to float32. Its int8 and int4 recipes affect both LMs. "
                          "Parler-TTS defaults to float32. The stock export defaults to int8 (dynamic_wi8_afp32). "
                          "int8-wo = int8 weights "
@@ -3044,6 +3046,9 @@ def convert_model(sources):
     files = {s.rfilename for s in (info.siblings or [])}
     if needle3:
         sys.exit(needle3_route.run(sys.modules[__name__], args, report, out_dir, files))
+    if inspect_tts and chotu_route.int8_only(files):
+        refuse(report, "chotu_streaming", "int8-only ONNX release requires a float32 reference and predictor",
+               "choose a release with a float32 ONNX graph (docs/chotu-tts.md)")
     # Other families also keep a tokenizer in a subdirectory. The checkpoint header decides.
     if (inspect_tts and irodori_route.MODEL in files and any(n in files for n in irodori_route.TOKENIZER)
             and irodori_route.candidate(args.model, sha)):
@@ -3057,6 +3062,8 @@ def convert_model(sources):
             cfg_peek = json.loads(cfg_text or "{}")
         except json.JSONDecodeError as e:
             fail(f"invalid config.json: {e}", stage="fetch", code=2)
+        if inspect_tts and chotu_route.candidate(cfg_peek):
+            sys.exit(chotu_route.run(sys.modules[__name__], args, report, api, out_dir, files, cfg_peek))
         if inspect_tts and caramel_route.candidate(cfg_peek):
             sys.exit(caramel_route.run(sys.modules[__name__], args, report, api, out_dir, files, cfg_peek))
         if args.task is None and isinstance(cfg_peek, dict) and cfg_peek.get("model_type") == paddleocr_vl_route.ROUTE:

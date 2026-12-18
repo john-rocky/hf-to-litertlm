@@ -313,6 +313,18 @@ The VieNeu v3 Turbo route exports a cached backbone in float32 and int8, an acou
 
 Gradium Phonon 31M English exports a cached backbone, one-step flow head and streaming Mimi decoder. Both float32 and INT8 produce 24 kHz speech with the bundled default voice. [Phonon commands and comparison](docs/phonon-tts.md)
 
+## Chotu-TTS
+
+| Model | Output | Automatic check |
+|---|---|---|
+| [Chotu-TTS](docs/chotu-tts.md) | One streaming LiteRT graph, a voice manifest and a 24 kHz Python runner | Ten sentences, exact chunk lengths, waveform SNR, float range and Whisper word errors |
+
+```sh
+uv run --frozen python scripts/convert.py KingNish/Chotu-TTS-v0.3 --revision f3b54cf7c861d5bc3e5c64942873edb71480dba8 --out out/chotu
+```
+
+KingNish's Apache-2.0 checkpoint supplies the float32 ONNX reference. Voice files stay in the source repository and are excluded from the published bundle. The default is float32. Use `--recipe int8` to quantize large vocoder projections while keeping duration prediction in float32. [Runner, CPU measurements and license](docs/chotu-tts.md)
+
 ## Caramel-2
 
 | Family | Output | CPU check |
