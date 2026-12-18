@@ -6881,3 +6881,17 @@ The published `MiniCPM5-15B-A2.5B_gpu.litertlm` was built on 2026-12-08 (UTC) on
 An earlier build without the metadata step, given the opening bytes of the model card's checked build of `MiniCPM5-15B-A2.5B_gpu.litertlm` (the build the model card's 300-question GSM8K check of that file ran on: apart from its container header, that file before `max_num_tokens` 2048 was written into its metadata) for its uuid and creation time, rebuilt that build whole, byte for byte (sha256 `d9bd244ff7dfd868b0dc9b0d445a094d8a2e141431730334addadac8288e54c9`). Against it, `scripts/section_identity.py` printed `SAME` for `MiniCPM5-15B-A2.5B_gpu.litertlm`'s HF_Tokenizer_Zlib and both TFLiteModel sections (prefill / decode and embedder) and `DIFF` for its LlmMetadataProto; parsed, the LlmMetadata of `MiniCPM5-15B-A2.5B_gpu.litertlm` differs from OpenBMB's only in `max_num_tokens` (4096 → 2048).
 
 `MiniCPM5-15B-A2.5B_gpu_int4-fc.litertlm`, the second file for mlboydaisuke/MiniCPM5-15B-A2.5B-GPU-LiteRT, was built on 2026-12-15 (UTC), in a new clone of this repository at `bd9062e` with the build files of `minicpm5_15b_a25b_work/` as committed in `72d76152` copied in and venvs made from its two requirements files, by `build.sh` with `INT4_GROUPS=attn,lm_head,shared,dense0 INT4_ATTN_LAYERS=0-6,14-27` and another work folder and output file: 8,288,837,552 B, sha256 `a7a0ecb644b2cb98eaf25c2f8497e267fcc198678ab0a9c3ca6d95f3ca161bc9`. An earlier build, on 2026-12-09 (UTC), wrote a file whose four sections each had the same sha256 as that file's.
+
+## Dexter-1-0.8B — a computer-use model as three `.tflite` graphs, with a rewrite for the phone GPU (2026-12-17)
+
+The model reads the screen, the recent mouse states and an instruction, and predicts the next mouse step.
+
+```bash
+bash dexter_work/convert.sh WORK    # Linux x86-64; needs network, bash, uv, git, curl, tar, sha256sum and a new WORK folder
+# -> WORK/{backbone,vision_frame,vision_fovea}.tflite, WORK/tables.safetensors, checked against the published SHA-256
+```
+
+- **Published:** [mlboydaisuke/Dexter-1-0.8B-LiteRT](https://huggingface.co/mlboydaisuke/Dexter-1-0.8B-LiteRT/tree/04bca04c2b948153e6475ff8067accd8d26ba7ad), from `SteelmanLabs/Dexter-1-0.8B` at revision `145b45ae6225c1623f0da38c93705b7cb0a6a4c6`.
+- **Run end to end on 2026-12-17** (Linux x86-64 with AVX2): the four rebuilt files matched the published SHA-256. `dexter_work/check_cpu.py` then ran the published `run_dexter.py` on them, and all 12 test screenshots passed against the author's PyTorch. `dexter_work/README.md` gives the pass rule and the commands.
+- **Without AVX2:** in one run on such a CPU, two of the four files failed the checksum check, and the script stopped there.
+- **The trap:** without the rewrite, the graphs ran entirely on a Pixel 11 Pro's GPU and returned wrong predictions. `dexter_work/promote_rank4.py` gives selected operators four-dimensional operands. `dexter_work/README.md` lists the patterns.
