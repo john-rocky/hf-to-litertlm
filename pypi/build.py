@@ -99,6 +99,12 @@ PAYLOAD = [
     *("overtone_work/" + name for name in (
         "pyproject.toml", "uv.lock", "source-sha256.json", "export.py", "check.py", "host.py", "fft.py",
         "phone_check.sh", "phone.py")),
+    "scripts/waraqa_route.py", "docs/waraqa.md",
+    *("waraqa_work/" + f for f in (
+        "pyproject.toml", "uv.lock", "LICENSE", "NOTICE", "ATTRIBUTION.md", "lines.json", "render.py",
+        "reader.py", "export.py", "read_lines.py", "preprocess.py", "bidi.py", "reference.py",
+        "score.py", "phone.py", "phone_check.sh")),
+    *(f"waraqa_work/lines/line{i:02}.png" for i in range(1, 17)),
     "scripts/pixai_route.py", "pixai_work/export.py", "pixai_work/check.py",
     "pixai_work/fixtures/reference.py", "pixai_work/fixtures/render.py",
     "pixai_work/fixtures/cat.png", "pixai_work/fixtures/cup.png", "pixai_work/fixtures/night.png",

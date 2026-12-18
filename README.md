@@ -415,6 +415,10 @@ uv run python scripts/convert.py google/magenta-realtime-3 --revision d432ee581d
 
 The generator comparison covers the greedy step (temperature 0, top-k 1) with the measured conditioning, including every step’s logits and a continuation from the returned state. The upstream default sampler (temperature 1.3, top-k 40) samples differently by design. The converted weights carry Google’s attribution and CC BY 4.0 licence notice. [Streaming interface, per-clip results and licences](docs/mrt3.md)
 
+## Arabic line recognition
+
+[Waraqa and compatible readers](docs/waraqa.md) always run CPU checks against the source ONNX reader, even with `--no-gate`. The converter writes a checked float32 LiteRT file, a dynamic int8 file only when it passes, and a command to read line images in logical order.
+
 ## PaddleOCR-VL page images
 
 The conversion command supports Linux x86-64 and macOS arm64, the two platforms with `litert-converter` wheels in the root `uv.lock`. The measured runs used Linux x86-64 CPU.

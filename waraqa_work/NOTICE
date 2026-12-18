@@ -1,0 +1,22 @@
+Waraqa
+Copyright 2026 iEasyBooks / Waraqa Contributors
+
+This product is derived from and adapted for Arabic from Ketab OCR
+(https://github.com/iw4p/ketab-ocr), licensed under the Apache License, Version 2.0.
+
+Auxiliary ONNX models reused or fine-tuned by Waraqa:
+- Text line detector: PaddleOCR PP-OCRv5 mobile detector (DBNet), Apache-2.0
+- Layout detector base: Docling Heron (RT-DETRv2) / Ketab OCR fine-tune, Apache-2.0
+- English fallback recognizer: PaddleOCR PP-OCRv5 English mobile recognizer, Apache-2.0
+- Table structure model: PaddleOCR SLANet+ (RapidAI rapid-table ONNX export), Apache-2.0
+- Couplet pairing model: Ketab OCR couplet transformer, Apache-2.0
+- Reader warm-start weights: Ketab OCR reader v9, Apache-2.0
+
+Open datasets used during real-book training and evaluation include:
+- seemorg/books-ocr (MIT License)
+- freococo/ocr_arabic_books and open-licensed Arabic book fonts (SIL OFL / Apache-2.0)
+
+The reader, line preprocessing and reading order code here adapt train/reader.py,
+src/waraqa/ocr.py and src/waraqa/bidi.py from https://github.com/ieasybooks/waraqa
+at 48142bd4504f3757ba0b0de2dbbaec4bed76565a. Changes include an inference-only
+forward pass with finite bounds, fixed-width padding and a LiteRT command line.

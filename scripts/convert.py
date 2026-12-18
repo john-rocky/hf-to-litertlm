@@ -3,7 +3,7 @@
 
     uv sync
     uv run python scripts/convert.py <hf_model_id> [--revision SHA] [--recipe int8|int4]
-                                     [--out DIR] [--min-correct N] [--smoke] [--check] [--task text|asr|vlm|tts|image-tagger|forecast|parler-tts|document|multimodal-embed|overtone]
+                                     [--out DIR] [--min-correct N] [--smoke] [--check] [--task text|asr|vlm|tts|image-tagger|ocr-line-reader|forecast|parler-tts|document|multimodal-embed|overtone]
 
 -> out/<name>/<name>_<recipe>.litertlm, <name>.lock.json, convert_report.json.
 
@@ -160,6 +160,7 @@ import needle3_route  # noqa: E402
 import mmembed_route  # noqa: E402
 import segmentation_route  # noqa: E402
 import pixai_route  # noqa: E402
+import waraqa_route  # noqa: E402
 import voice_isolator_route  # noqa: E402
 import overtone_route  # noqa: E402
 import vlm_route  # noqa: E402
@@ -2745,7 +2746,7 @@ def convert_model(sources):
                     help="pin an additional input of a multi-repo curated case (recorded for replay)")
     ap.add_argument("--no-gate", action="store_true",
                     help="build and lock only, no exit gate and no check "
-                         "(scripts/verify_lock.py rebuilds this way)")
+                         "(scripts/verify_lock.py rebuilds this way). Waraqa always runs its ONNX checks.")
     ap.add_argument("--gpu-form", choices=("off", "retrofit"), default="off",
                     help="also make and verify a GPU composite bundle after an int8/int4 text conversion passes")
     ap.add_argument("--upsample", choices=("transpose", "subpixel"),
@@ -2753,7 +2754,7 @@ def convert_model(sources):
     ap.add_argument("--parler-max-length", type=int, choices=(parler_route.SHORT_LENGTH, parler_route.MAX_LENGTH),
                     help=f"Parler-TTS decoder positions including the codebook delay (default {parler_route.MAX_LENGTH})")
     ap.add_argument("--size", choices=("small", "base"), help="Magenta RealTime 2 checkpoint size (default small)")
-    ap.add_argument("--task", choices=("text", "asr", "vlm", "tts", "image-tagger", "voice-isolation", "forecast", "parler-tts", "kokoro-tts", "kokoro-enroll", "image-segmentation", "mrt3-codec", "mrt2-codec", "segmentation", "document", "multimodal-embed", "overtone"),
+    ap.add_argument("--task", choices=("text", "asr", "vlm", "tts", "image-tagger", "ocr-line-reader", "voice-isolation", "forecast", "parler-tts", "kokoro-tts", "kokoro-enroll", "image-segmentation", "mrt3-codec", "mrt2-codec", "segmentation", "document", "multimodal-embed", "overtone"),
                     help="multimodal-embed = pinned Mistral text and image encoders; "
                          "kokoro-enroll = INNO speaker enrollment; kokoro-tts = pinned Kokoro generator and preset voice; "
                          "document = pinned Nemotron Parse 2.0, Pleias-OCR or Mirage CPU graphs; "
@@ -2765,6 +2766,7 @@ def convert_model(sources):
                          "forecast = the pinned Chronos-3 numeric forecasters; "
                          "parler-tts = pinned Parler speech synthesis graphs; "
                          "voice-isolation = pinned Inworld offline and streaming graphs (float32 by default); "
+                         "ocr-line-reader = Waraqa line recognition with ONNX checks; "
                          "image-tagger = the PixAI ViTDetCls float32 and dynamic-int8 tagger; "
                          "vlm = a Qwen3.5 or Granite Docling v2 fast_vlm image bundle; text = use the text route; "
                          "asr = Qwen3-ASR audio LLM, standalone Speech2TextMetadata bundle or Granite NAR graphs "
@@ -3043,7 +3045,7 @@ def convert_model(sources):
     cfg_peek = {}
     cfg_text = None
     peek = args.task in (None, "vlm", "image-tagger", "forecast", "parler-tts")
-    if peek or (inspect_tts and "config.json" in files):
+    if peek or ((inspect_tts or args.task == waraqa_route.TASK) and "config.json" in files):
         cfg_text = hub_text(args.model, "config.json", sha)
         try:
             cfg_peek = json.loads(cfg_text or "{}")
@@ -3053,6 +3055,11 @@ def convert_model(sources):
             sys.exit(caramel_route.run(sys.modules[__name__], args, report, api, out_dir, files, cfg_peek))
         if args.task is None and isinstance(cfg_peek, dict) and cfg_peek.get("model_type") == paddleocr_vl_route.ROUTE:
             sys.exit(paddleocr_vl_route.run(sys.modules[__name__], args, report, info, api, out_dir, cfg_peek, files))
+    if args.task == waraqa_route.TASK or (args.task is None and isinstance(cfg_peek, dict)
+                                          and "model_type" not in cfg_peek and "adapter_config.json" not in files):
+        result = waraqa_route.run(sys.modules[__name__], args, report, api, out_dir, files, cfg_peek)
+        if result is not None:
+            sys.exit(result)
     if args.recipe == "fp16" or (check_whisper and args.task == "tts"):
         refuse(report, "unsupported_recipe", f"--recipe {args.recipe} requires a supported route",
                "see scripts/convert.py --help")

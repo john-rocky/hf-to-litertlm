@@ -1,0 +1,11 @@
+[project]
+name = "waraqa-check"
+version = "0.1.0"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "onnx", "onnxruntime", "opencv-python-headless==5.1.0.95",
+    "pillow==13.0.0", "numpy==2.5.4", "ai-edge-litert==2.4.1",
+]
+
+[tool.uv]
+package = false

@@ -185,6 +185,7 @@ def main():
         "mrt2-codec": "Magenta RealTime 2",
         "mrt3-codec": "Magenta RealTime 3",
         "image-tagger": "PixAI",
+        "ocr-line-reader": "Waraqa",
         "voice-isolation": "Inworld Voice Isolator",
         "overtone": "Overtone",
         "forecast": "Chronos-3",
@@ -211,6 +212,8 @@ def main():
             result["artifacts"][file] = pair
             print(f"{file}: lock {pair['lock']}, rebuild {pair['rebuild']}")
         matches = expected == rebuilt
+        if lock.get("task") == "ocr-line-reader":
+            matches = matches and all(lock[k] == new[k] for k in ("reference", "recipe", "source"))
         summary = f"{len(expected)} {artifact_family} artifacts"
     else:
         a, b = lock["bundle"], new["bundle"]
