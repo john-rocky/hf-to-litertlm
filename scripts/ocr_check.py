@@ -123,6 +123,25 @@ def is_table(text):
     return any(csv_table(list(block)) for nonempty, block in blocks if nonempty)
 
 
+def layout_units(units, source, target):
+    """Match repeated cells once per normalized occurrence on each side."""
+    keys = [compact(unit) for unit in units]
+    available = {k: source.count(k) for k in set(keys) if k}
+    remaining = {k: target.count(k) for k in available}
+    hits, kept, lost = [], [], []
+    for unit, key in zip(units, keys):
+        if available.get(key):
+            available[key] -= 1
+            hits.append(unit)
+            if len(key) >= 4:
+                if remaining[key]:
+                    remaining[key] -= 1
+                    kept.append(unit)
+                else:
+                    lost.append(unit)
+    return hits, kept, lost
+
+
 def decide(pages, page_limit, pool_limit, card_languages):
     """Each row has units, language and original/bundle dicts with text, finish and tokens."""
     languages = set(card_languages or ["en"])
@@ -143,20 +162,34 @@ def decide(pages, page_limit, pool_limit, card_languages):
             reason = "original reply is not a table" if a else "empty original reply"
             table_probes.append(dict(page, reason=reason))
             continue
+        source, target = compact(a), compact(b)
+        if "layout" in page:
+            # Use the same normalized reading text for lengths, units and emptiness.
+            a, b = source, target
         complete = valid and (not a or bool(b))
-        d = distance(a, b)
         # The extra prompt can veto a conversion, never help it pass.
         ordinary = page.get("prompt", "OCR:") == "OCR:"
+        if "layout" in page:
+            # A layout transcription is the primary reply for this image.
+            ordinary = True
+            layout = page["layout"]
+            complete = complete and layout["original_valid"] and layout["bundle_valid"]
+            d = layout["grouped_edits"]
+        else:
+            d = distance(a, b)
         if ordinary:
             edits += d
             characters += len(a)
         budget = max(1, int(per_page * len(a)))
-        source, target = compact(a), compact(b)
         hits = [u for u in units if compact(u) and compact(u) in source]
         retained = [u for u in hits if len(compact(u)) >= 4]
         lost = [u for u in retained if compact(u) not in target]
+        if "layout" in page:
+            hits, kept, lost = layout_units(units, source, target)
         relevant = ordinary and page.get("language", "en") in languages
         readable = ordinary and bool(units) and 2 * len(hits) >= len(units)
+        if "layout" in page and not layout["original_valid"]:
+            readable = False
         if relevant:
             # Anonymous decision inputs represent distinct pages.
             key = page.get("file") or index
@@ -167,10 +200,21 @@ def decide(pages, page_limit, pool_limit, card_languages):
                             error_rate=d / len(a) if a else (None if d else 0),
                             kept=[u for u in retained if u not in lost], lost=lost,
                             reference_hits=hits, eligible=relevant, readable=readable))
+        if "layout" in page:
+            rules["layout"] = layout["passed"]
+            failed = {k for k, ok in rules.items() if not ok}
+            excused = (bool(failed) and failed <= {"page", "layout"}
+                       and layout["same_count"] and layout["same_labels"] and page["tie"]["eligible"])
+            results[-1].update(kept=kept, near_tie=excused, passed=not failed or excused)
     rules = {k: bool(results) and all(p["rules"][k] for p in results)
              for k in ("complete", "finish", "page", "kept")}
     eligible, sound = len(readable_pages), sum(readable_pages.values())
     rules.update(pool=edits <= pooled * characters, sound=eligible > 0 and sound * 2 >= eligible)
+    if any("layout" in p for p in results):
+        # Preserve the literal per-page results, including excused edits in the pool.
+        for key in ("page", "layout"):
+            rules[key] = all(p["rules"].get(key, True) or p.get("near_tie", False) for p in results)
+        rules["near_tie_limit"] = sum(bool(p.get("near_tie")) for p in results) <= 2
     verdict = "inconclusive" if not rules["sound"] else "pass" if all(rules.values()) else "fail"
     return dict(passed=verdict == "pass", verdict=verdict, rules=rules, pages=results, table_probes=table_probes,
                 failed_rules=[k for k, ok in rules.items() if not ok], page_limit=page_limit, pool_limit=pool_limit,

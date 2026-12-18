@@ -76,9 +76,10 @@ def cfg_from_hf(path=None, **kw):
   """ud.Cfg from the v1 config.json (the language_config block; the top level repeats it): keys absent there take
   the DeepseekV2Config defaults. Asserts the MoE / attention facts this module relies on."""
   path = path or os.path.join(ud.HF, "config.json")
-  top = json.load(open(path))
+  top = json.load(open(path, encoding="utf-8"))
   c = dict(V1_DEFAULTS)
-  c.update(top.get("language_config", top))
+  c.update(top)   # Some finetunes put rope_theta and rms_norm_eps only here.
+  c.update(top.get("language_config", {}))
   assert c["use_mla"] is False and c["num_key_value_heads"] == c["num_attention_heads"]
   assert c["scoring_func"] == "softmax" and c["topk_method"] == "greedy" and not c["norm_topk_prob"]
   assert float(c["routed_scaling_factor"]) == 1.0 and c["hidden_act"] == "silu" and c["moe_layer_freq"] == 1
@@ -181,6 +182,41 @@ class V1Attention(nn.Module):
     o = ud.bmm4(p, vc)                                                   # [1, 10, T, 128]
     o = o.permute(0, 2, 1, 3).reshape(1, T, n * d)
     return self.o_proj(o), kc, vc
+
+
+class ExpertDownSum(nn.Module):
+  """One down projection per routed expert, with independent int8 channel scales.
+
+  The fused gate/up already has separate output rows for every expert. In the
+  down projection the expert blocks instead share output rows. Split its input
+  columns after loading and sum the projected, already routed activations.
+  """
+
+  def __init__(self, fused, width):
+    super().__init__()
+    if fused.bias is not None or width <= 0 or fused.in_features % width:
+      raise ValueError("expected complete, bias-free expert blocks")
+    self.width = width
+    self.projections = nn.ModuleList()
+    for block in fused.weight.detach().split(width, dim=1):
+      # Separate constant weights prevent the exporter from slicing a single
+      # large weight at runtime. Do not keep the original storage alive.
+      proj = ud.ExpertsDown(width, fused.out_features, bias=False, device="meta")
+      proj.weight = nn.Parameter(block.clone(memory_format=torch.contiguous_format))
+      self.projections.append(proj)
+
+  def forward(self, x):
+    y = self.projections[0](x[:, :self.width])
+    for i, proj in enumerate(self.projections):
+      if i:
+        y = y + proj(x[:, i * self.width:(i + 1) * self.width])
+    return y
+
+
+def split_expert_down(dec):
+  for layer in dec.layers:
+    if isinstance(layer.mlp, ud.FusedMoE):
+      layer.mlp.experts_down = ExpertDownSum(layer.mlp.experts_down, dec.cfg.moe_inter)
 
 
 class V1Layer(nn.Module):

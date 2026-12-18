@@ -1,0 +1,8 @@
+torch==2.13.0
+torchvision==0.28.0
+transformers==4.57.1
+addict==2.4.0
+easydict==1.13
+einops==0.8.1
+pillow==12.3.0
+safetensors==0.8.0

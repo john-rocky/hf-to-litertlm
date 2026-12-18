@@ -158,6 +158,7 @@ import mrt3_route  # noqa: E402
 import sam3_route  # noqa: E402
 import mirage_route  # noqa: E402
 import paddleocr_vl_route  # noqa: E402
+import unlimited_ocr_route  # noqa: E402
 import pleias_ocr_route  # noqa: E402
 import nemoparse_route  # noqa: E402
 import needle3_route  # noqa: E402
@@ -3076,6 +3077,8 @@ def convert_model(sources):
             sys.exit(caramel_route.run(sys.modules[__name__], args, report, api, out_dir, files, cfg_peek))
         if args.task is None and isinstance(cfg_peek, dict) and cfg_peek.get("model_type") == paddleocr_vl_route.ROUTE:
             sys.exit(paddleocr_vl_route.run(sys.modules[__name__], args, report, info, api, out_dir, cfg_peek, files))
+        if args.task is None and isinstance(cfg_peek, dict) and unlimited_ocr_route.supports(cfg_peek):
+            sys.exit(unlimited_ocr_route.run(sys.modules[__name__], args, report, info, api, out_dir, cfg_peek, files))
     if args.task == waraqa_route.TASK or (args.task is None and isinstance(cfg_peek, dict)
                                           and "model_type" not in cfg_peek and "adapter_config.json" not in files):
         result = waraqa_route.run(sys.modules[__name__], args, report, api, out_dir, files, cfg_peek)

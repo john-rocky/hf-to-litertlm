@@ -135,6 +135,18 @@ PAYLOAD = [
     *("qwen3tts_work/qtok12/" + f for f in ("__init__.py", "configuration_qwen3_tts_tokenizer_v2.py",
                                            "modeling_qwen3_tts_tokenizer_v2.py")),
     "scripts/paddleocr_vl_route.py", "scripts/paddleocr_vl_export.py", "scripts/ocr_check.py",
+    "scripts/unlimited_ocr_route.py", "docs/unlimited-ocr.md",
+    *("unlimitedocr1_work/" + f for f in (
+        "compare.py", "environments.sh", "export_ring1.py", "original.py", "pack.py", "quant_decoder.py",
+        "requirements-bundle.txt", "requirements-export-nodeps.txt", "requirements-export.txt",
+        "requirements-externalize.txt", "requirements-reference.txt", "score.py", "sections.py",
+        "uocr1_decoder.py", "uocr1_fixed.jinja", "uocr_vision.py", "vision_export.py", "vision_pair.py",
+        "vision_shapes.json")),
+    *("unlimitedocr2_work/" + f for f in ("build_bundle.py", "executor_pbtext.py", "readback.py", "uocr_decoder.py")),
+    "tools/externalize/externalize_repo.sh", "tools/externalize/fetch_tools.sh",
+    *("tools/externalize/lib/" + f for f in (
+        "dw_floor.py", "executor_skeleton.py", "float_floor.py", "hub_file.py", "make_report.py",
+        "run_tool.py", "sections_check.py", "sha256_item.py", "tflite_breakdown.py")),
     "docs/paddleocr-vl.md", "ocr_pages/render.py", "ocr_pages/pages.json", "ocr_pages/ATTRIBUTION.md",
     "ocr_pages/phone_check.sh", "ocr_pages/phone_check.py", "ocr_pages/page.c", "ocr_pages/build_reader.sh",
     *(f"ocr_pages/{name}.png" for name in (

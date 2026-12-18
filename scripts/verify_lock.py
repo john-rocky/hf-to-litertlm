@@ -131,6 +131,9 @@ def main():
         elif lock.get("kind") == "openocrv2":
             recorded_args = _shell_args(lock["command"], default_text=False)
             lock_file = f"{name}.lock.json"
+        elif lock.get("kind") == "unlimited-ocr":
+            recorded_args = _shell_args(lock["command"], default_text=False)
+            lock_file = f"{name}.lock.json"
         elif lock.get("kind") == "paddleocr_vl":
             recorded_args = _shell_args(lock["command"], default_text=False)
             # Older Paddle locks predate config-only dispatch.
@@ -228,6 +231,8 @@ def main():
     if lock.get("task") == "asr" and lock.get("kind") == "trelis-stream":
         artifact_family = "Trelis streaming ASR"
     if lock.get("kind") == "paddleocr_vl":
+        artifact_family = None
+    if lock.get("kind") == "unlimited-ocr":
         artifact_family = None
     if artifact_family:
         expected, rebuilt = lock["artifacts"], new["artifacts"]

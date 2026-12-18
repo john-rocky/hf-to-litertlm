@@ -466,6 +466,32 @@ Run `uv run --frozen python scripts/convert.py PaddlePaddle/PaddleOCR-VL-1.8 --r
 
 Both engines also run `Table Recognition:` on the table page. This extra check can only fail a conversion. Detection ignores code fences. Any HTML table tag, any OTSL cell tag or two pipe rows anywhere (including separators) trigger the check. So do two records with the same delimiter (comma, tab or semicolon) and the same field count of at least two. The detector checks adjacent lines separately and parses CSV records across the whole reply and within each blank-line-separated block, including quoted fields that span lines. The bundle must independently meet the page limit and kept-units rule on the complete raw replies to that prompt. If the original lacks this structure, `table_probes` records both replies and a reason without affecting the score. Errors or crashes on either side always fail. See [PaddleOCR-VL](docs/paddleocr-vl.md) for the accepted layouts, page limits, lock replay and optional three-page Android check.
 
+## Unlimited-OCR page images
+
+This route was tested on Linux x86-64 CPU. It has not been tested on macOS arm64.
+The pinned Schift checkpoint **passed the CPU check on all nine pages**
+with zero text edits. From a clone, run
+
+```sh
+uv run --frozen python scripts/convert.py schift-io/schift-ocr-1-beta --revision 8fc26dce9ef6c0307a9067ee39a97ae15ccd1cbf --out out/schift
+```
+
+The Baidu base checkpoint **failed the CPU check** on Linux x86-64 CPU.
+The following command builds a reproducible bundle and lock, then exits 1
+with `converted_check_failed`. Two of eight pages failed. The notice split
+two boxes into four. The words stayed the same, but comparing text by box
+counted 72 edits, exceeding both the page and pool limits. On the dense
+page two right edges moved by 37 and 27 units, beyond the 20-unit limit.
+
+```sh
+uv run --frozen python scripts/convert.py baidu/Unlimited-OCR --revision 17613a82366d5139300f00cf8984aef90dbfe57f --out out/ocr
+```
+
+The converter builds one fast_vlm file for a single 1024×1024 page.
+The CPU check compares the displayed text in each box, the preamble and
+the bounding boxes from `document parsing.` with the float32 original. See [Unlimited-OCR](docs/unlimited-ocr.md)
+for the input format, limits and lock replay.
+
 ## Pleias-OCR document recognition
 
 ```sh
