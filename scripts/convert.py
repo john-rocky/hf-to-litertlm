@@ -3102,6 +3102,19 @@ def convert_model(sources):
         if not cfg_text:
             fail("could not fetch config.json", stage="fetch", code=2)
         cfg = json.loads(cfg_text)
+        if (not cfg.get("model_type") and "configuration_files" not in cfg
+                and not any(f.endswith((".safetensors.index.json", ".bin.index.json"))
+                            for f in files if "/" not in f)
+                and not any(f.endswith((".safetensors", ".bin")) for f in pick_source_files(files))):
+            # The stock export fetches only top-level files (pick_source_files). Without a
+            # model_type and top-level weights it would fetch the config alone and stop later
+            # in the tokenizer load (SteelmanLabs/Dexter-1-0.8B: weights in pretrained_model/).
+            nested = sorted({f.split("/", 1)[0] for f in files
+                             if "/" in f and f.endswith((".safetensors", ".bin"))})
+            where = f"; weights found in subfolders {nested[:4]}" if nested else ""
+            refuse(report, "no_model_type",
+                   f"config.json has no model_type and the top folder has no weights the stock exporter reads{where}",
+                   "not converted: the stock exporter reads a transformers checkpoint in the top folder")
         if cfg.get("model_type") == inkling2_route.TYPE:
             sys.exit(inkling2_route.run(sys.modules[__name__], args, report, info, api, out_dir, cfg, files))
         remote_template = None
