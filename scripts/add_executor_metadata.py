@@ -9,12 +9,13 @@ lack the section and die at inference with
     (llm_litert_compiled_model_executor.cc:708)
 on 0.15.0, while dense (pure kv k/v) models keep working via the legacy
 GetKVCacheRootNames path. Adding the section makes the SAME file run on both 0.14.0
-and 0.15.0 (verified 2026-08-04: LFM2.5-1.2B int4 8Q 7/8 == pre-repair baseline, and
+and 0.15.0 (verified 2026-08-04: LFM2.5-1.2B int4 scored as it did before, and
 it is what first made Granite-4.0-h-350m (Mamba2 hybrid) EXECUTE on a released
 runtime — state names are bound as opaque TYPE_LINEAR_ATTENTION buffers).
 
 State classification, from exporter naming conventions (litert-torch export_hf):
   kv_cache_c_N  conv state (ShortConv / mamba conv)   -> TYPE_LINEAR_ATTENTION
+  kv_cache_r_N  GatedDeltaNet recurrent state         -> TYPE_LINEAR_ATTENTION
   kv_cache_s_N  ssm recurrent state (mamba2)          -> TYPE_LINEAR_ATTENTION
   kv_cache_k_N  attention K cache                     -> TYPE_GLOBAL_KEY_CACHE
   kv_cache_v_N  attention V cache                     -> TYPE_GLOBAL_VALUE_CACHE
@@ -34,6 +35,8 @@ import subprocess
 import sys
 import tempfile
 from bundle_types import inline_pack_flags
+
+LINEAR_KINDS = {"c", "r", "s", "mc", "mr", "lc", "lr", "h"}
 
 
 def read_state_buffers(py, tflite_path):
@@ -59,11 +62,11 @@ def build_pbtext(buffers):
         kind = name.split("_")[2]
         # c = conv (ShortConv/mamba), s = ssm recurrent, mc/mr = mamba conv/recurrent,
         # lc/lr = linear-attention (gated-delta-net) conv/recurrent,
+        # r = GatedDeltaNet recurrent state (kv_cache_r_N),
         # h = MTP hidden ring (kv_cache_h_mtp; opaque position-ringed buffer)
-        # (naming from the private C16 model_ext pytree prefixes)
         # kv_cache_{k,v}_mtp (the MTP drafter's teacher-forced KV) parse as
         # kind k/v and classify as global KV automatically.
-        if kind in ("c", "s", "mc", "mr", "lc", "lr", "h"):
+        if kind in LINEAR_KINDS:
             typ, extra = "TYPE_LINEAR_ATTENTION", ""
         elif kind in ("k", "v"):
             typ = "TYPE_GLOBAL_KEY_CACHE" if kind == "k" else "TYPE_GLOBAL_VALUE_CACHE"
@@ -144,7 +147,7 @@ def main():
                        check=True)
     n = len(buffers)
     print(f"OK: {args.dst} ({n} state buffers: "
-          f"{sum(1 for b in buffers if b[0].split('_')[2] in ('c', 's', 'mc', 'mr', 'lc', 'lr', 'h'))} linear-attn, "
+          f"{sum(1 for b in buffers if b[0].split('_')[2] in LINEAR_KINDS)} linear-attn, "
           f"{sum(1 for b in buffers if b[0].split('_')[2] in ('k', 'v'))} kv)")
 
 

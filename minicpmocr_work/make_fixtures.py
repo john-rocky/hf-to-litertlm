@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Render the r1 OCR fixtures with known ground truth (and their fixed-size variants).
 
-  python make_fixtures.py OUT_DIR
+  python make_fixtures.py OUT_DIR [--zh-font FONT]
 
 Writes OUT_DIR/<name>.png (the region as rendered, native size), OUT_DIR/<name>_s448.png (stretched to
 448x448, PIL BICUBIC), OUT_DIR/<name>_p448.png (padded to a white square, centred, then 448x448 BICUBIC) and
@@ -9,13 +9,13 @@ OUT_DIR/fixtures.json (name, kind, prompt, ground truth, native size, sha256 of 
 
 Every text is written for this conversion (no third-party text). Fonts: DejaVu (matplotlib's bundled copy, Bitstream
 Vera / DejaVu license) for Latin script and the matplotlib mathtext formulas; Hiragino Sans GB (macOS system font)
-for the Chinese paragraph. The two photographs of the transformers model doc are fetched separately
+for the Chinese paragraph unless --zh-font is given. The two photographs of the transformers model doc are fetched separately
 (fetch_doc_images.py) and have no ground truth here.
 """
+import argparse
 import hashlib
 import json
 import os
-import sys
 
 import matplotlib
 
@@ -205,7 +205,11 @@ def sha256(path):
 
 
 def main():
-    out = sys.argv[1]
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("out")
+    parser.add_argument("--zh-font", default=ZH, help="Font for the Chinese paragraph")
+    args = parser.parse_args()
+    out = args.out
     os.makedirs(out, exist_ok=True)
     items = []
 
@@ -221,7 +225,7 @@ def main():
     add("para_en", para, "text", TEXT_PROMPT, PARA_EN)
     add("para_en_small", render_para(PARA_EN, SERIF, 13, 560), "text", TEXT_PROMPT, PARA_EN)
     add("para_en_photo", photo_like(para), "text", TEXT_PROMPT, PARA_EN)
-    add("para_zh", render_para(PARA_ZH, ZH, 26, 640, by_char=True), "text", TEXT_PROMPT, PARA_ZH)
+    add("para_zh", render_para(PARA_ZH, args.zh_font, 26, 640, by_char=True), "text", TEXT_PROMPT, PARA_ZH)
     add("table", render_table(TABLE), "table", TABLE_PROMPT, TABLE)
     for name, tex in FORMULAS.items():
         add(name, render_formula(tex), "formula", FORMULA_PROMPT, tex)
@@ -240,7 +244,7 @@ def main():
         records.append({"name": name, "kind": kind, "prompt": prompt, "gt": gt, "files": files})
         print(f"{name:14s} {kind:8s} native {img.size[0]}x{img.size[1]}")
     meta = {"generator": "make_fixtures.py", "g": G, "resample": "PIL BICUBIC",
-            "fonts": {"serif": SERIF, "sans": SANS, "sans_bold": SANS_BOLD, "mono": MONO, "zh": ZH},
+            "fonts": {"serif": SERIF, "sans": SANS, "sans_bold": SANS_BOLD, "mono": MONO, "zh": args.zh_font},
             "matplotlib": matplotlib.__version__, "items": records}
     with open(os.path.join(out, "fixtures.json"), "w") as fh:
         json.dump(meta, fh, ensure_ascii=False, indent=1)

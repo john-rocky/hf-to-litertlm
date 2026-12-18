@@ -1,0 +1,14 @@
+torch @ https://download-r2.pytorch.org/whl/cpu/torch-2.13.0%2Bcpu-cp312-cp312-manylinux_2_28_x86_64.whl#sha256=4ca4a9394b0c771238a4f73590fdbbc4debad85ed0fa63d026ae1b085da7d6e2
+torchvision @ https://download-r2.pytorch.org/whl/cpu/torchvision-0.28.0%2Bcpu-cp312-cp312-manylinux_2_28_x86_64.whl#sha256=b545d46f4d2f9d30381281cf22874bfe1d32a8a7b0ee8396fccde89f30c6a9d9
+torchao @ https://download.pytorch.org/whl/cpu/torchao-0.18.0%2Bcpu-py3-none-any.whl#sha256=a31aec4f1e99453cd2629c53713f31235133f0b4a17bea8000262d7f92b877da
+transformers==5.14.1
+litert-torch==0.11.1
+litert-converter==0.6.0
+litert-quantizer==0.12.0
+ai-edge-litert==2.4.1
+litert-lm-builder==0.20.1
+jax==0.11.2
+jaxlib==0.11.2
+safetensors==0.8.0
+matplotlib==3.11.2
+pillow==13.0.0

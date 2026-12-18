@@ -116,14 +116,14 @@ def cmd_one(a):
   cap = a.max_output_tokens or case["max_new_tokens"]
   content = [{"type": "image", "path": p} for p, _ in imgs] + [{"type": "text", "text": case["prompt"]}]
   t0 = time.time()
-  engine = make_engine(lm, a, len(imgs))
   kw = {}
   if a.top_k:
     kw["sampler_config"] = lm.interfaces.SamplerConfig(top_k=a.top_k)
-  conv = engine.create_conversation(**kw)
-  t1 = time.time()
-  text, first, gen_s, err = stream(conv, {"role": "user", "content": content}, cap)
-  bi = bench(conv)
+  # Release the conversation before its execution manager in LiteRT-LM 0.20.
+  with make_engine(lm, a, len(imgs)) as engine, engine.create_conversation(**kw) as conv:
+    t1 = time.time()
+    text, first, gen_s, err = stream(conv, {"role": "user", "content": content}, cap)
+    bi = bench(conv)
   n_dec = bi.get("last_decode_token_count")
   stop = "eos" if (isinstance(n_dec, int) and n_dec < cap) else "max_new_tokens"
   if err:

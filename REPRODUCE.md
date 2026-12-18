@@ -14,6 +14,41 @@ from `cards/*.md` + conversion reports that are not in this repository (a few en
 best-inference, flagged below). The tables here are the dense/reasoning LLMs; the **Vision-language
 models** section at the bottom covers the VLMs (`scripts/reproduce_vlm.sh`).
 
+## Xiaomi-OCR-0 int8 with GPU composites for LiteRT-LM 0.20.1 (2026-12-18)
+
+[Xiaomi-OCR-0_int8_gpu_composite_litert-lm-0.20.1.litertlm](https://huggingface.co/litert-community/Xiaomi-OCR-0/blob/fe314d4a11bdd15d458cb6776aca1393bfcaee54/Xiaomi-OCR-0_int8_gpu_composite_litert-lm-0.20.1.litertlm)
+(1,272,053,760 bytes) replaces the decoder graph and executor metadata of
+[Xiaomi-OCR-0_int8.litertlm](https://huggingface.co/litert-community/Xiaomi-OCR-0/blob/600eb75246eea99c23a4ff5e418a919b8f20332b/Xiaomi-OCR-0_int8.litertlm).
+The decoder is exported from [xiaomi-research/Xiaomi-OCR-0](https://huggingface.co/xiaomi-research/Xiaomi-OCR-0/tree/bbd8cf8d21f256b3644b44cb860f3a7cecb93c30)
+with GPU composites and float32 activations. The other eight sections,
+including the external int8 decoder weights, stay byte-identical.
+
+Run from the repository root on Linux x86-64 (glibc 2.28 or newer) with
+Python 3.12, [uv](https://docs.astral.sh/uv/), Bash, curl, sha256sum and cmp.
+The block downloads its packages and inputs. Allow 24 GiB of RAM and 40 GiB of
+disk, and give a directory that does not exist yet, in one that does.
+
+```sh
+bash xiaomiocr_work/decoder/rebuild.sh OUTDIR
+```
+
+The [recipe](xiaomiocr_work/decoder/README.md) compares the fully connected
+weights and scales of all seven signatures with those of
+`Xiaomi-OCR-0_int8.litertlm`. When the new decoder graph has the published graph's
+SHA-256, `pack.py` writes the published file's UUID and creation time, so that
+the two files can be equal byte for byte. The published GPU file is downloaded
+only after packing, for the comparison.
+
+Checked on 2026-12-18 (JST): the block above, run with this entry's scripts
+from a fresh clone on an Intel Xeon E5-2620 v2 under Linux x86-64, rebuilt the
+published file byte for byte, SHA-256
+`5ed8ab74ec36d2c78267c1e676eb32d888d826df469df78955e42cec46fb5b94`.
+The rebuilt file answered all 18 test requests with LiteRT-LM 0.20.1 on the CPU;
+the replies are in `OUTDIR/records/ocr/answers.jsonl`. The whole block took
+54 minutes, these requests included, and its largest process used 11.1 GiB of
+RAM. One test picture, a Chinese paragraph, is drawn with Noto Sans CJK SC, so
+that the test set can be generated on Linux.
+
 ## Mirage document OCR
 
 ```sh
