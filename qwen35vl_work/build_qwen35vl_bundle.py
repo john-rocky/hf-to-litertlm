@@ -80,19 +80,29 @@ def session_templates(template):
   prefix, marker, suffix = plain.partition(user)
   single = render_native(template, chat, True)
   model = single.removeprefix(plain)
+  # Some ChatML sources (MiMo) end a turn without a newline and write an empty think block on one line.
+  turn_end = suffix if suffix in (U_SUF, U_SUF.rstrip("\n")) else U_SUF
   explicit = messages([("system", system)], "parts") + chat
   history = chat + messages([("assistant", answer)], "parts")
   header = M_PRE.removesuffix(THINK)
+  inline = header + "<think></think>"
   assistant = re.escape(header) + r"(?:<think>\n\n</think>\n*)?"
-  history_pattern = re.escape(plain) + assistant + re.escape(answer + M_SUF)
-  if (not marker or single != plain + model or not prefix.endswith(U_PRE) or suffix != U_SUF
-      or not re.fullmatch(assistant, model)
-      or render_native(template, explicit, True) != S_PRE + system + S_SUF + U_PRE + user + U_SUF + model
-      or not re.fullmatch(history_pattern, render_native(template, history, False))):
+  # These forms are accepted only when history carries exactly the generation block.
+  strict = model == inline or turn_end != U_SUF
+  history_pattern = re.escape(plain) + (re.escape(model) if strict else assistant) + re.escape(answer + turn_end)
+  closed = render_native(template, history, False)
+  # ... and only when the next turn follows the answer directly.
+  followup = "FOLLOWUP_AUDIT"
+  joined = not strict or (render_native(template, history + messages([("user", followup)], "parts"), True)
+                          == closed + U_PRE + followup + turn_end + model)
+  if (not marker or single != plain + model or not prefix.endswith(U_PRE) or suffix != turn_end
+      or not (model == inline or re.fullmatch(assistant, model))
+      or render_native(template, explicit, True) != S_PRE + system + turn_end + U_PRE + user + turn_end + model
+      or not re.fullmatch(history_pattern, closed) or not joined):
     raise ValueError("single-turn template does not match the Session ChatML prefixes and suffixes")
   # A Session has no conditional default system message. Include the source's
   # implicit preamble in its user prefix so a single user query gets it too.
-  return {"user": (prefix, suffix), "model": (model, M_SUF), "system": (S_PRE, S_SUF)}
+  return {"user": (prefix, suffix), "model": (model, turn_end), "system": (S_PRE, turn_end)}
 
 
 def find_tflite(d, *keywords):

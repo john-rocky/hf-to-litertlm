@@ -39,6 +39,46 @@ class SessionTemplates(unittest.TestCase):
         wrappers = session_templates(self.template(self.closed + "\n", ""))
         self.assertEqual(wrappers["model"], (self.header + self.closed + "\n", M_SUF))
 
+    def test_turns_without_a_trailing_newline_match(self):
+        end = U_SUF.rstrip("\n")
+        for block in ("<think></think>", self.closed):
+            with self.subTest(block=block):
+                wrappers = session_templates(self.template(block, block).replace(U_SUF, end))
+                self.assertEqual(wrappers["user"], (U_PRE, end))
+                self.assertEqual(wrappers["model"], (self.header + block, end))
+                self.assertEqual(wrappers["system"][1], end)
+
+    def test_mixed_turn_ends_are_refused(self):
+        before, _, after = self.template(THINK, THINK).rpartition(U_SUF)  # the system turn of the content-parts branch
+        template = before + U_SUF.rstrip("\n") + after
+        with self.assertRaisesRegex(ValueError, "Session ChatML prefixes and suffixes"):
+            session_templates(template)
+
+    def test_inline_block_must_match_the_history(self):
+        inline = "<think></think>"
+        for generation, history in ((THINK, inline), (inline, THINK), (inline, ""), ("", inline)):
+            with self.subTest(generation=generation, history=history):
+                with self.assertRaisesRegex(ValueError, "Session ChatML prefixes and suffixes"):
+                    session_templates(self.template(generation, history))
+
+    def test_turns_without_a_newline_need_the_same_block_in_history(self):
+        template = self.template(THINK, "").replace(U_SUF, U_SUF.rstrip("\n"))
+        with self.assertRaisesRegex(ValueError, "Session ChatML prefixes and suffixes"):
+            session_templates(template)
+
+    def test_newline_only_before_a_later_turn_is_refused(self):
+        inline = "<think></think>"
+        for end, block in ((U_SUF.rstrip("\n"), THINK), (U_SUF.rstrip("\n"), inline), (U_SUF, inline)):
+            for late in ("not loop.last", "not loop.last and loop.nextitem.content != messages[0].content"):
+                with self.subTest(end=end, block=block, late=late):
+                    template = self.template(block, block).replace(U_SUF, end)
+                    marker = "{% elif message.role == 'model' or message.role == 'assistant' %}" + end
+                    self.assertIn(marker, template)
+                    session_templates(template)
+                    template = template.replace(marker, marker + "{% if " + late + " %}{{ '\\n' }}{% endif %}")
+                    with self.assertRaisesRegex(ValueError, "Session ChatML prefixes and suffixes"):
+                        session_templates(template)
+
     def test_other_assistant_content_is_refused_in_both_places(self):
         for bad in ("<think>\n", "<think>\nReasoning\n</think>\n", self.closed + "\nExtra", "extra"):
             for generation, history in ((bad, THINK), (THINK, bad)):
