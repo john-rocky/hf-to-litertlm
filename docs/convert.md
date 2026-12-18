@@ -100,6 +100,12 @@ One run does five things:
   leaves less room. It counts inactive file cache as reclaimable and checks the process's cgroup
   and its parents. If available memory cannot be read (including on macOS), only known counts up to
   4B are allowed. An unknown count, zero, or a count above 8.5B skips the automatic load.
+- Add `--card-check` to compare up to 20 examples from the pinned model card on the finished text bundle
+  via the LiteRT-LM Python API and the float32 source on CPU, using the merged source for a LoRA.
+  The check uses the same memory rule and runs for up to 30 minutes, leaving three minutes before
+  any conversion time limit. It writes short-answer matches and long-answer token prefixes to
+  `card_examples.json` without changing the exit gate.
+  When the template can think, a leading thought block is left out of the comparison on both sides.
 
 Routing is automatic, by `config.json` model_type. What the converter accepts, with the
 Hub derivative counts behind the coverage claim (recounted 2026-08-26 via `base_model`

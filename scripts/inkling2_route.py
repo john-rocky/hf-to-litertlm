@@ -592,9 +592,13 @@ def run(cv, args, report, info, api, out, cfg, files, *, base=None):
                     **cv.failure_fields(),
                 )
                 cv.write_report(report)
+                if getattr(args, "card_check", False):
+                    cv.record_card_check(report, out, bundle)
                 print(report["failure"]["line"], file=sys.stderr)
                 return 1
     report.update(status="built" if args.no_gate else "converted_pass", stage=None)
     cv.write_report(report)
+    if getattr(args, "card_check", False):
+        cv.record_card_check(report, out, bundle)
     print(f"DONE: {bundle}")
     return 0

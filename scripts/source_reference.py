@@ -41,6 +41,7 @@ applies: false. The file keeps the replies under screen_rows, never prompts, so 
 import argparse
 from collections import Counter
 from collections.abc import Mapping
+from contextlib import contextmanager
 import fnmatch
 import json
 import re
@@ -76,7 +77,8 @@ def generation_prompt(tok, shown):
     regard to case, as a template may change it), else what add_generation_prompt adds, else the whole prompt. A
     template that writes the reply's opening into every user turn (add_generation_prompt or not) still shows it here."""
     full = tok.apply_chat_template(shown, add_generation_prompt=True, tokenize=False)
-    text = shown[0]["content"] if isinstance(shown[0]["content"], str) else shown[0]["content"][0]["text"]
+    content = shown[-1].get("content", shown[-1].get("value"))
+    text = content if isinstance(content, str) else content[0]["text"]
     found = list(re.finditer(re.escape(text), full, flags=re.IGNORECASE))  # offsets of the text itself
     if found:
         return full[found[-1].end():]
@@ -92,8 +94,11 @@ MARK2 = "QUESTION_MARK_7732"  # a second user turn's text, to see what the templ
 
 def turn(shown, role, text):
     """One message of `role` in the content form of `shown`."""
-    parts = text if isinstance(shown[0]["content"], str) else [{"type": "text", "text": text}]
-    return [{"role": role, "content": parts}]
+    row = shown[0].copy()
+    role_key, content_key = ("role", "content") if "role" in row else ("from", "value")
+    row[role_key] = role
+    row[content_key] = text if isinstance(row[content_key], str) else [{"type": "text", "text": text}]
+    return [row]
 
 
 def turn_end_id(tok, shown):
@@ -407,6 +412,107 @@ def load_model(snap, stop, pad):
     return model
 
 
+@contextmanager
+def source_snapshot(model, revision, *, pinned=False):
+    from convert import phi3_longrope_source
+
+    local = not pinned and (Path(model) / "config.json").is_file()
+    snap = Path(model) if local else fetch(model, revision)
+    cfg = json.loads((snap / "config.json").read_text())
+    with phi3_longrope_source(snap, cfg) as source:
+        yield source
+
+
+def read_generation_config(snap):
+    path = snap / "generation_config.json"
+    return json.loads(path.read_text()) if path.exists() else {}
+
+
+class SourceUnavailable(ValueError):
+    pass
+
+
+def final_token_count(tok, new, text, opened, thinking, ended):
+    """Count generated tokens, excluding a closed thought when the template thinks."""
+    boundary = thought_boundary(text[len(opened):], opened, thinking)
+    if not boundary:
+        return len(new)
+    boundary += len(opened)
+    # Find the last token boundary wholly inside the thought. A token that
+    # also writes part of the answer belongs to the answer.
+    lo, hi = 0, len(new) - int(ended)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        prefix = opened + tok.decode(new[:mid], skip_special_tokens=False)
+        if len(prefix) <= boundary:
+            lo = mid
+        else:
+            hi = mid - 1
+    return len(new) - lo
+
+
+def thought_boundary(text, opened, thinking, *, reference=None):
+    """Offset after the thought. In a comparison, an inferred opening must also occur in the source."""
+    for start, end in THOUGHT_TAGS:
+        if opened == start or (not opened and thinking and text.lstrip().startswith(start)
+                               and (reference is None or reference.lstrip().startswith(start))):
+            before, tag, _ = text.partition(end)
+            return len(before) + len(tag)
+    return 0
+
+
+def card_answer(text, opened, thinking, *, reference=None):
+    return text[thought_boundary(text, opened, thinking, reference=reference):].strip()
+
+
+def card_replies(model_id, revision, chats, template, on_reply, *, max_new_tokens=1024):
+    """The card-check mode. Deliver each greedy reply before starting the next."""
+    from chat_template_dual import reference_messages
+    from transformers import AutoTokenizer
+
+    basis = template["basis"]
+    fields = template.get("fields")
+    from_value = (template.get("edits") or {}).get("from_value")
+    with source_snapshot(model_id, revision, pinned=revision is not None) as (snap, cfg):
+        if cfg.get("auto_map") and not native_model_type(cfg.get("model_type")):
+            raise SourceUnavailable(f"transformers does not register {cfg.get('model_type')!r}")
+        for index in snap.glob("*.index.json"):
+            shards = (json.loads(index.read_text()).get("weight_map") or {}).values()
+            if any(Path(name).name != name for name in shards):
+                raise SourceUnavailable(f"{index.name} names a weight file outside the model's folder")
+        tok = AutoTokenizer.from_pretrained(snap, trust_remote_code=False)
+        try:
+            tok.chat_template = tok.get_chat_template()
+        except ValueError as exc:
+            raise SourceUnavailable(str(exc)) from exc
+        gen = read_generation_config(snap)
+        pad = gen.get("pad_token_id", tok.pad_token_id)
+        stop = stop_ids(gen, cfg, tok.eos_token_id)
+        model = load_model(snap, stop, pad)
+        marked = marked_token_ids(tok)
+        for i, chat in enumerate(chats):
+            turns = [(msg["role"], msg["content"]) for msg in chat]
+            case = "c3" if any(role == "assistant" for role, _ in turns) else "c2" if len(turns) > 1 else "c1"
+            shown = reference_messages(turns, basis.get(case, basis["c1"]), fields, from_value)
+            ids = prompt_ids(tok, shown)
+            opened = opened_tag(generation_prompt(tok, shown))
+            stop = stop_ids(gen, cfg, tok.eos_token_id, turn_end_id(tok, shown))
+            model.generation_config.eos_token_id = stop or None
+            model.generation_config.pad_token_id = pad if pad is not None else (stop or [None])[0]
+            new, raw, _ = reply(model, tok, ids, len(ids) + max_new_tokens, stop, opened)
+            ended = bool(new and new[-1] in stop)
+            # A neutral prompt: a tag in the card's own text says nothing about the template.
+            thinking = thinking_template(tok, [turn(shown, "user", MARK)])
+            counted = final_token_count(tok, new, raw, opened, thinking, ended)
+            generated = raw[len(opened):]
+            final = "" if marked_inside(new, marked, stop) else card_answer(generated, opened, thinking)
+            on_reply(i, len(ids), dict(source_reply={"raw": generated, "final": final},
+                                       source_new_tokens=len(new), source_ended=ended,
+                                       kind="short" if ended and counted <= 160 else "long"),
+                     opened=opened, thinking=thinking)
+    return tok
+
+
 def screen(a, snap, tok, form, stop, pad, turn_end):
     """--stop-on-degenerate (see the module doc): writes a.out and returns the exit status, 4 when an answer loops."""
     import torch
@@ -473,12 +579,7 @@ def main():
                       help="probe up to 128 new tokens (512 for thinking templates), confirm a loop and exit 4")
     a = ap.parse_args()
 
-    from convert import phi3_longrope_source
-
-    # a local model has a config.json; a folder without one (a Hub id's output folder) is not
-    snap = Path(a.model) if (Path(a.model) / "config.json").is_file() else fetch(a.model, a.revision)
-    cfg = json.loads((snap / "config.json").read_text())
-    with phi3_longrope_source(snap, cfg) as (snap, cfg):
+    with source_snapshot(a.model, a.revision) as (snap, cfg):
         return run_reference(a, snap, cfg)
 
 
@@ -492,8 +593,7 @@ def run_reference(a, snap, cfg):
     tok = AutoTokenizer.from_pretrained(snap, trust_remote_code=False)
     if not isinstance(tok.chat_template, str) or not tok.chat_template.strip():
         sys.exit(f"{a.model}: the tokenizer has no single chat template")
-    gen_path = snap / "generation_config.json"
-    gen = json.loads(gen_path.read_text()) if gen_path.exists() else {}
+    gen = read_generation_config(snap)
     def form(text):
         return user_message(text, a.content)
 

@@ -177,6 +177,11 @@ def run(cv, args, report, api, key, out_dir):
         locks = [str(dest / bundle.relative_to(output).with_suffix(".lock.json")) for bundle in bundles]
     report.update(status="built", locks=locks)
     cv.write_report(report)
+    if getattr(args, "card_check", False):
+        if len(locks) == 1:
+            cv.record_card_check(report, out_dir, dest / bundles[0].relative_to(output))
+        else:
+            cv.record_card_check(report, out_dir, None, skip_reason="the curated recipe builds several bundles")
     for path in locks:
         print(f"lock: {path}")
     return 0

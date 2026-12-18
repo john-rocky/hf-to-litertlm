@@ -2254,6 +2254,10 @@ def run_capped(args, out_dir, *, bundle_stem=None):
 
         previous = report_stamp() if bundle_stem is not None else None
     t0 = time.time()
+    if getattr(args, "card_check", False):
+        from card_check import CAPPED_DEADLINE_ENV
+
+        env[CAPPED_DEADLINE_ENV] = str(time.monotonic() + args.max_minutes * 60)
     proc = subprocess.Popen([sys.executable, *sys.argv], env=env, start_new_session=True)
     try:
         code = proc.wait(timeout=args.max_minutes * 60)
@@ -2615,8 +2619,13 @@ def run_gemma4(args, report, out_dir, name):
                   bundle_export_name="model.litertlm")
     # Both existing gate adapters call this recipe's runtime, even if the caller has set a CLI.
     os.environ["LITERT_LM_CLI"] = str(Path(sys.executable).parent / "litert-lm")
-    finish_conversion(args, report, out_dir, bundle, None, None, gate_backend="cpu",
-                      family_source=family_source)
+    try:
+        finish_conversion(args, report, out_dir, bundle, None, None, gate_backend="cpu",
+                          family_source=family_source)
+    except SystemExit as exc:
+        if getattr(args, "card_check", False) and exc.code in (0, 1):
+            record_card_check(report, out_dir, bundle)
+        raise
 
 
 def base_model_decision(model_id, override=None):
@@ -2699,6 +2708,9 @@ def convert_model(sources):
                     help="before the export, screen the source model in float32 on the 8 questions "
                          "(scripts/source_reference.py --stop-on-degenerate) and refuse it, unconverted, when an "
                          "answer loops: its bundle would fail the check as its source does")
+    ap.add_argument("--card-check", action="store_true",
+                    help="after building a text bundle, compare its greedy CPU replies on model-card examples "
+                         "with the float32 source, without changing the exit gate")
     ap.add_argument("--inkling-base-revision", help="pin the base commit of an Inkling 2 LoRA")
     ap.add_argument("--keep-merged", action="store_true",
                     help="keep the temporary merged dir of an adapter conversion")
@@ -2767,6 +2779,8 @@ def convert_model(sources):
                          "(default: the first by name), or the gate's speaker of a CustomVoice "
                          "checkpoint")
     args = ap.parse_args()
+    if args.card_check and args.task not in (None, "text"):
+        ap.error("--card-check is for text bundles")
     if not 0 < args.finer_int8_minutes < float("inf"):
         ap.error("--finer-int8-minutes must be finite and positive")
     if args.finer_int8_lock and (args.task != "text" or args.recipe != "int8" or args.int4 or args.curated):
@@ -2866,6 +2880,13 @@ def convert_model(sources):
     if magenta and args.model == mrt3_route.MRT2.model:
         name += "-" + (args.size or "small")
     out_dir = Path(args.out) if args.out else OUT_ROOT / name
+    if args.card_check:
+        from card_check import FILE
+
+        try:
+            (out_dir / FILE).unlink(missing_ok=True)
+        except OSError as exc:
+            print(f"card check: could not remove {FILE}: {exc}", file=sys.stderr)
     if args.smoke and args.max_minutes is None:
         args.max_minutes = 45
     retrofit = args.gpu_form == "retrofit"
@@ -2993,6 +3014,8 @@ def convert_model(sources):
                    f"bash scripts/reproduce_llm.sh {key} (REPRODUCE.md)")
         if args.curated:
             import curated_build
+            if args.card_check:
+                report["decisions"]["params"] = getattr(getattr(info, "safetensors", None), "total", None)
             try:
                 sys.exit(curated_build.run(sys.modules[__name__], args, report, api, key, out_dir))
             except (OSError, ValueError, subprocess.CalledProcessError) as exc:
@@ -3582,6 +3605,15 @@ def convert_model(sources):
         if is_adapter:
             family_source["base"] = {"repo": base_id, "revision": base_info.sha}
     report["bundle"] = str(bundle)
+    if args.card_check and export_task in (None, "text_generation"):
+        public_report = report
+        # The stock report stays public if the retry fails. Run once, against
+        # the bundle that remains at the end, before the source callbacks run.
+        def check_card_on_exit(_type, exc, _tb):
+            status = public_report["status"]
+            if isinstance(exc, SystemExit) and (status == "built" or status.startswith(("converted_", "smoke_"))):
+                record_card_check(public_report, out_dir, bundle, merged_dir, context=export_kwargs["cache_length"])
+        sources.push(check_card_on_exit)
     finish_conversion(args, report, out_dir, bundle, lock, lock_path, recipe=recipe,
                       gate_backend=gate_backend, is_think=is_think, merged_dir=merged_dir,
                       normalized_dir=normalized_dir, continuation_source=continuation_source,
@@ -3713,6 +3745,32 @@ def source_load_skip_reason(params, *, proc=Path("/proc")):
     if available is None or available < needed:
         return f"{params:,} parameters need {needed / GIB:.2f} GiB, {memory}"
     return None
+
+
+def record_card_check(report, out_dir, bundle, merged_dir=None, *, context=None, skip_reason=None):
+    """Record an optional diagnostic without changing the conversion verdict."""
+    deadline = os.environ.get("HF_TO_LITERTLM_CARD_CHECK_DEADLINE")
+    if deadline and float(deadline) - time.monotonic() < 60:
+        return  # the conversion's time limit is near: not even the report is written again
+    try:
+        import card_check
+
+        result = (dict(status="not_run", reason=skip_reason) if skip_reason else
+                  card_check.run(report["model"], report.get("revision"), report["decisions"], bundle,
+                                 out_dir, merged_dir, sha256=report.get("bundle_sha256"), context=context))
+    except (Exception, SystemExit) as exc:
+        result = dict(status="failed", reason=f"{type(exc).__name__}: {first_line(str(exc))}")
+    report["card_check"] = result
+    details = [result["reason"]] if result.get("reason") else []
+    if "not_compared" in result.get("counts", {}):
+        details.append(f"{result['counts']['not_compared']} not compared")
+    with suppress(OSError):
+        print(f"card check: {result['status']}" + (f" ({', '.join(details)})" if details else ""))
+    try:
+        write_report(report)
+    except (Exception, SystemExit) as exc:
+        with suppress(OSError):
+            print(f"card check: could not update convert_report.json: {exc}", file=sys.stderr)
 
 
 def is_local_model(model):

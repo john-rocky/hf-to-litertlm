@@ -140,5 +140,7 @@ def run(cv, args, report, out_dir, files):
                                            **cv.failure_fields())
             print(report["failure"]["line"], file=sys.stderr)
     cv.write_report(report)
+    if getattr(args, "card_check", False):
+        cv.record_card_check(report, out_dir, bundle, context=writer.CACHE)
     print(f"{report['status']} {bundle}")
     return 0 if passed else 1
