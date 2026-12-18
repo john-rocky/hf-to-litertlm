@@ -1,4 +1,4 @@
-"""Structural PaddleOCR-VL dispatch, fixed-grid export and CPU page gate."""
+"""Structural PaddleOCR-VL dispatch, fixed-grid export and CPU check."""
 import hashlib
 import json
 import math
@@ -235,50 +235,31 @@ def header(repo, sha, name):
     return entries
 
 
-# Only selected root shards are weights. Recognize legacy Paddle sidecars
-# by exact root name, without downloading or executing repository code.
 METADATA = {"config.json", INDEX, "tokenizer.json", "tokenizer_config.json",
             "generation_config.json", "chat_template.jinja"}
-SIDECARS = {
-    ".gitattributes", "README", "added_tokens.json", "special_tokens_map.json", "tokenizer.model",
-    "preprocessor_config.json", "processor_config.json", "args.json", "inference.yml", "inference.py",
-    "configuration_paddleocr_vl.py", "modeling_paddleocr_vl.py", "processing_paddleocr_vl.py",
-    "image_processing_paddleocr_vl.py",
-}
-DOCUMENTATION = {".md", ".txt", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp"}
-COMPANIONS = {".eval_results", "PP-DocLayoutV2"}
 
 
-def ignored(path):
-    root, slash, _ = path.partition("/")
-    suffix = Path(path).suffix.lower()
-    if slash:
-        if root in COMPANIONS:
-            return True
-        if root == "docs":
-            return suffix in DOCUMENTATION
-        if root != "assets":
-            return False
-    elif path.startswith(("LICENSE", "NOTICE")) or path in SIDECARS:
-        return True
-    return suffix in (DOCUMENTATION - {".svg"}) | {".rst"}
+def root_weights(files):
+    return {name for name in files if "/" not in name and name.endswith(".safetensors")}
 
 
 def inspect_weights(cv, repo, sha, files):
-    files = {path for path in files if not ignored(path)}
+    if "adapter_config.json" in files:
+        raise ValueError("root adapter_config.json indicates an adapter checkpoint")
+    candidates = root_weights(files)
     mapping = None
     if INDEX in files:
         mapping = json.loads(cv.hub_text(repo, INDEX, sha) or "{}")["weight_map"]
         if not isinstance(mapping, dict) or not mapping or not all(isinstance(v, str) for v in mapping.values()):
             raise ValueError(f"invalid weight_map in {INDEX}")
         names = sorted(set(mapping.values()))
+        extra = sorted(candidates.difference(names))
+        if extra:
+            raise ValueError(f"root weights outside {INDEX}: {extra}")
     else:
-        names = sorted(n for n in files if "/" not in n and n.endswith(".safetensors"))
-
-    for path in sorted(files.difference(names, METADATA)):
-        raise ValueError(f"unexpected file or converted weights in {path}")
-    if mapping is None and len(names) != 1:
-        raise ValueError(f"expected one safetensors file or a sharded index, found {names}")
+        names = sorted(candidates)
+        if len(names) != 1:
+            raise ValueError(f"expected one safetensors file or a sharded index, found {names}")
     for name in names:
         if name not in files or not re.fullmatch(r"[\w.-]+\.safetensors", name):
             raise ValueError(f"missing or invalid shard {name}")
@@ -550,6 +531,8 @@ def convert(cv, args, report, info, api, out, cfg, files, page_limit, pool_limit
 
     repo, sha = args.model, report["revision"]
     decisions = report["decisions"]
+    ignored = sorted(files.difference(METADATA, root_weights(files), {"adapter_config.json"}))
+    decisions["ignored_files"] = dict(count=len(ignored), names=ignored[:20])
     card = info.card_data or {}
     languages = card.get("language") or []
     if isinstance(languages, str):

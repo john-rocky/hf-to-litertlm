@@ -15,7 +15,7 @@ import paddleocr_vl_route as route
 from ocr_pages import phone_check
 import verify_lock
 from test_ocr_check import table
-from test_paddleocr_vl_route import FILES, checkpoint, invoke
+from test_paddleocr_vl_route import FILES, assert_ignored, checkpoint, invoke
 
 
 def test_paddle_before_stock_gate_and_finer_int8(tmp_path):
@@ -100,7 +100,7 @@ def test_report_handoff(tmp_path, change):
 
 
 @pytest.mark.parametrize("extra", [
-    "LICENSE", "LICENSE-APACHE", "NOTICE.safetensors", "NOTICE", "NOTICE.en", "docs/guide/diagram.svg",
+    "LICENSE", "LICENSE-APACHE", "NOTICE", "NOTICE.en", "docs/guide/diagram.svg",
     "PP-DocLayoutV2/inference.pdiparams", "PP-DocLayoutV2/inference.pdmodel",
     "PP-DocLayoutV2/config.json", "PP-DocLayoutV2/inference.yml", ".eval_results/report.json",
 ])
@@ -124,14 +124,14 @@ def test_ignored_companions_never_downloaded(tmp_path, extra):
             assert route.run(cv, args, report, info, None, tmp_path, cfg, FILES | {extra}) == 0
         header.assert_called_once_with(args.model, report["revision"], "model.safetensors")
         cv.download_source.assert_called_once()
+        assert report["decisions"]["ignored_files"] == {"count": 1, "names": [extra]}
 
 
 @pytest.mark.parametrize("extra", ["unknown.py", "archive/ocr.mnn", "other/NOTICE", "other/LICENSE-MIT",
                                    "PP-DocLayoutV20/config.json", "sub/PP-DocLayoutV2/config.json",
                                    "archive/ocr.mnn.txt", "docs/archive.rst", "assets/image.svg"])
 def test_unlisted_path_in_report(tmp_path, extra):
-    code, report = invoke(tmp_path, *checkpoint(), FILES | {extra})
-    assert code == 2 and extra in report["refusal"]["detail"]
+    assert_ignored(tmp_path, {extra})
 
 
 @pytest.mark.parametrize("bound", [512, 639, 640, 0, None])

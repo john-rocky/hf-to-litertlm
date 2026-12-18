@@ -54,8 +54,8 @@ Header dimensions and byte offsets must be integers. The ranges must match
 the shapes and floating dtypes and exactly cover each shard without gaps or
 overlap. Safetensors metadata must map strings to strings.
 
-Before reading a shard header, preflight checks every path in the repository.
-The following list is exhaustive. Root names are case-sensitive.
+Preflight refuses a root `adapter_config.json` or ambiguous weights before
+reading a shard header. Root names are case-sensitive.
 
 * Weights are either one root `.safetensors` file or exactly the shards in
   the root `model.safetensors.index.json` weight map. Shard names must match
@@ -63,35 +63,12 @@ The following list is exhaustive. Root names are case-sensitive.
 * The route fetches the index when present, `config.json`, `tokenizer.json`
   and, when present, `generation_config.json`, `tokenizer_config.json`,
   and `chat_template.jinja`. At least one template source is required.
-* Recognized root companions are `.gitattributes`, `README`, `added_tokens.json`,
-  `special_tokens_map.json`, `tokenizer.model`, `preprocessor_config.json`,
-  `processor_config.json`, `args.json`, `inference.yml`, `inference.py`,
-  `configuration_paddleocr_vl.py`, `modeling_paddleocr_vl.py`,
-  `processing_paddleocr_vl.py` and `image_processing_paddleocr_vl.py`.
-  These legacy files are recognized by name only and never loaded.
-* The route ignores root files whose names begin with `LICENSE` or
-  `NOTICE`, including those exact names. It never selects them as shards.
-* Under `docs/` at any depth the allowed final extensions are `.md`, `.txt`,
-  `.png`, `.jpg`, `.jpeg`, `.gif`, `.svg` and `.webp`. At the root and under
-  `assets/` they are `.md`, `.rst`, `.txt`, `.png`, `.jpg`, `.jpeg`, `.gif`
-  and `.webp`. Extension checks are case-insensitive.
-* The only ignored companion trees are the exact root directories
-  `.eval_results/` and `PP-DocLayoutV2/`, including all their descendants.
 
-The route never downloads or reads these license, notice, documentation
-or companion files. License information comes from model card metadata.
-The PaddlePaddle trees used to identify companion directories were
-
-| Repository | Revision | Companion directories |
-|---|---|---|
-| PaddlePaddle/PaddleOCR-VL | `967022274027de13da6925a6ea615ac60c298aa8` | `.eval_results/`, `PP-DocLayoutV2/` |
-| PaddlePaddle/PaddleOCR-VL-1.5 | `c58f4eb0888f3eef2be7a5e9b093476b27f4af51` | `.eval_results/` |
-| PaddlePaddle/PaddleOCR-VL-1.6 | `132c45f52c0a26ed5a6b2f6bd8e3985794cc27dd` | `.eval_results/` |
-| PaddlePaddle/PaddleOCR-VL-1.8 | `104b2c073daf3dd0fa96d2f1eca46c5002f0e6f5` | `.eval_results/` |
-
-The same rules apply to every repository. An unlisted file such as
-`unknown.py`, `archive/ocr.mnn`, `archive/ocr.mnn.txt` or an unselected
-shard causes a refusal naming the path.
+Any additional root `.safetensors` file makes the selection ambiguous.
+The route skips every other file, including nested checkpoints, training
+logs and side exports. It records their count and the first 20 paths in
+sorted order under `decisions.ignored_files` in `convert_report.json`.
+License information comes from model card metadata.
 
 The installed Transformers class handles the source. No checkpoint Python
 is imported. Preflight hashes the exact template bytes. All three checked

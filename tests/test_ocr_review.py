@@ -14,7 +14,7 @@ import convert
 import ocr_check as ocr
 import paddleocr_vl_route as route
 from test_ocr_check import live, table
-from test_paddleocr_vl_route import FILES, checkpoint, invoke
+from test_paddleocr_vl_route import FILES, assert_ignored, checkpoint, invoke
 
 
 # Both prompts would pass a check of rendered text alone.
@@ -110,18 +110,17 @@ def test_flat_reply_cannot_supply_fourth_readable_page(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("extra", ["archive/v2/model.safetensors", "ckpt/model.BIN", "weights.pt",
                                    "old/data.pth", "nested/MLX-8bit/config.json", "export/config.json"])
-def test_other_weights_or_export_refused(tmp_path, extra):
-    with patch.object(route, "prompts", return_value=dict(ids={"OCR:": [1]}, stops=[2])):
-        code, report = invoke(tmp_path, *checkpoint(), FILES | {extra})
-    assert code == 2 and "converted" in report["refusal"]["detail"]
+def test_other_weights_or_export_ignored(tmp_path, extra):
+    assert_ignored(tmp_path, {extra})
 
 
 def test_unindexed_root_weights():
     index = {"weight_map": {"a": "one.safetensors"}}
     with (patch.object(convert, "hub_text", return_value=json.dumps(index)),
-          patch.object(route, "header", return_value={"a": {}}),
+          patch.object(route, "header") as header,
           pytest.raises(ValueError, match="other.safetensors")):
         route.inspect_weights(convert, "org/model", "sha", {route.INDEX, "one.safetensors", "other.safetensors"})
+    header.assert_not_called()
 
 
 @pytest.mark.parametrize("metadata", [None, [], {"format": 42}, {"valid": "yes", "nested": {}}])

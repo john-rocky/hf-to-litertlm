@@ -12,7 +12,7 @@ import convert
 import paddleocr_vl_route as route
 from test_ocr_check import live, table
 from test_ocr_review import approved, source  # noqa: F401 - pytest fixture
-from test_paddleocr_vl_route import FILES, checkpoint, invoke
+from test_paddleocr_vl_route import FILES, assert_ignored, checkpoint
 
 
 @pytest.mark.parametrize("where", ["generation_config.json", "config.json", "decoder", "generator", "text_config"])
@@ -57,25 +57,8 @@ def test_model_eos_precedes_text_eos(source):
     "archive/tokenizer.model", "scripts/train.py", "unknown.py", "nested/generation_config.json",
     "model.safetensors.backup", "config.5.14.1.json", "docs/weights.json",
 ])
-def test_unknown_file_precedes_header(extra):
-    with (patch.object(route, "header", return_value={}) as header,
-          pytest.raises(ValueError) as failure):
-        route.inspect_weights(convert, "org/model", "sha", FILES | {extra})
-    assert extra in str(failure.value)
-    header.assert_not_called()
-
-
-def test_many_root_weights_named():
-    with pytest.raises(ValueError) as failure:
-        route.inspect_weights(convert, "org/model", "sha", FILES | {"extra.safetensors"})
-    assert "extra.safetensors" in str(failure.value)
-
-
-def test_named_refusal_in_report(tmp_path):
-    extra = "archive/ocr.mnn"
-    with patch.object(route, "prompts", return_value=dict(ids={"OCR:": [1]}, stops=[2])):
-        code, report = invoke(tmp_path, *checkpoint(), FILES | {extra})
-    assert code == 2 and extra in report["refusal"]["detail"]
+def test_unknown_file_in_report(tmp_path, extra):
+    assert_ignored(tmp_path, {extra})
 
 
 def test_known_metadata_and_docs():

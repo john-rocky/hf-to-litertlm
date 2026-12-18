@@ -44,12 +44,14 @@ def invoke(tmp_path, cfg, tensors, files=FILES, extra=(), *, ranges=False):
     with (patch.object(sys, "argv", argv), patch.object(convert, "_REPORT", None),
           patch("huggingface_hub.HfApi.model_info", return_value=info),
           patch.object(convert, "hub_text", return_value=json.dumps(cfg)),
-          source,
+          source as read,
           patch.object(convert, "download_source", return_value=(tmp_path, set())) as fetch,
           patch.object(convert, "verify_source"), pytest.raises(SystemExit) as stop):
         convert.main()
+    if not ranges and read.called:
+        read.assert_called_once_with(argv[1], info.sha, "model.safetensors")
     for call in fetch.call_args_list:
-        assert not any(n.endswith((".safetensors", ".py")) for n in call.args[3])
+        assert call.args[3] == sorted(files & route.METADATA)
     return stop.value.code, json.loads((tmp_path / "convert_report.json").read_text(encoding="utf-8"))
 
 
@@ -77,10 +79,43 @@ def test_config_refusal(tmp_path, change, detail):
     assert code == 2 and detail in report["refusal"]["detail"]
 
 
-@pytest.mark.parametrize("file", ["x.onnx", "openvino_model.xml", "x.gguf", "mlx/model.safetensors", "x.litertlm"])
-def test_converted(tmp_path, file):
-    code, report = invoke(tmp_path, *checkpoint(), FILES | {file})
-    assert code == 2 and "converted" in report["refusal"]["detail"]
+def assert_ignored(tmp_path, extras, files=FILES):
+    import paddleocr_vl_route as route
+    with patch.object(route, "prompts", return_value=dict(ids={"OCR:": [1]}, stops=[2])):
+        code, report = invoke(tmp_path, *checkpoint(), files | extras)
+    assert code == 0 and report["status"] == "accepted"
+    assert report["decisions"]["ignored_files"] == {"count": len(extras), "names": sorted(extras)[:20]}
+
+
+def test_extended_vocabulary_files(tmp_path):
+    files = FILES | {"generation_config.json", "tokenizer_config.json"}
+    assert_ignored(tmp_path, {".gitattributes", "README.md", "added_tokens_by_group.json", "build_summary.json",
+                              "preprocessor_config.json", "processor_config.json", "warmup.log"}, files)
+
+
+def test_training_files(tmp_path):
+    assert_ignored(tmp_path, {"optimizer.pt", "training_args.bin", "trainer_state.json",
+                              "checkpoint-100/model.safetensors", "runs/events.out"})
+
+
+def test_ignored_sample_limit(tmp_path):
+    assert_ignored(tmp_path, {f"runs/{i}/adapter_config.json" for i in range(26)})
+
+
+@pytest.mark.parametrize("extra", ["extra.safetensors", "NOTICE.safetensors", "adapter_config.json"])
+def test_ambiguous_or_adapter_before_header(tmp_path, extra):
+    import paddleocr_vl_route as route
+    with patch.object(route, "header") as header, pytest.raises(ValueError) as failure:
+        route.inspect_weights(convert, "org/model", "sha", FILES | {extra})
+    assert extra in str(failure.value)
+    header.assert_not_called()
+
+
+def test_nested_weights_cannot_replace_root(tmp_path):
+    extras = {"checkpoint-100/model.safetensors", "model.gguf", "model.onnx"}
+    code, report = invoke(tmp_path, *checkpoint(), (FILES - {"model.safetensors"}) | extras)
+    assert code == 2 and "expected one safetensors" in report["refusal"]["detail"]
+    assert report["decisions"]["ignored_files"] == {"count": len(extras), "names": sorted(extras)}
 
 
 @pytest.mark.parametrize("file", ["tokenizer.json", "chat_template.jinja", "model.safetensors"])
@@ -121,7 +156,7 @@ def test_nested_tied_and_changed_vocabulary():
 def test_shard_map():
     import paddleocr_vl_route as route
     index = {"weight_map": {"a": "one.safetensors", "b": "two.safetensors"}}
-    files = {route.INDEX, *index["weight_map"].values()}
+    files = {route.INDEX, *index["weight_map"].values(), "nested/model.safetensors", "checkpoint.bin"}
     with (patch.object(convert, "hub_text", return_value=json.dumps(index)),
           patch.object(route, "header", side_effect=[{"a": {}}, {"b": {}}, {"c": {}}])):
         assert route.inspect_weights(convert, "org/repo", "sha", files)[0] == {"a": {}, "b": {}}
@@ -130,14 +165,12 @@ def test_shard_map():
 
 
 @pytest.mark.parametrize("exports", [
+    {"x.gguf", "x.onnx"}, {"openvino_model.xml"}, {"mlx/model.safetensors"}, {"x.litertlm"},
     {"export/ocr.xml", "export/ocr.bin"}, {"other/dir/a.XML", "other/dir/a.BIN"},
     {"other/MLX/model.safetensors"}, {"export/ocr.mlpackage/Manifest.json"},
 ])
 def test_mixed_export(tmp_path, exports):
-    import paddleocr_vl_route as route
-    with patch.object(route, "prompts", return_value=dict(ids={"OCR:": [1]}, stops=[2])):
-        code, report = invoke(tmp_path, *checkpoint(), FILES | exports)
-    assert code == 2 and "converted" in report["refusal"]["detail"]
+    assert_ignored(tmp_path, exports)
 
 
 @pytest.mark.parametrize("bad", ["float", "absent", "fraction", "negative", "width", "overlap", "gap", "head"])
@@ -236,7 +269,10 @@ def test_checked_phone_inputs(tmp_path, languages, third):
     with (patch.object(route, "header", return_value=tensors), patch.object(route, "prompts", return_value=settings),
           patch.object(route, "pack", side_effect=pack), patch.object(route.subprocess, "run", side_effect=worker),
           patch.object(ocr, "compare", return_value=scores)):
-        assert route.run(cv, args, report, info, None, tmp_path, cfg, FILES) == 0
+        assert route.run(cv, args, report, info, None, tmp_path, cfg, FILES | {"old/model.safetensors"}) == 0
+    metadata = sorted(FILES - {"model.safetensors"})
+    assert [call.args[3] for call in cv.download_source.call_args_list] == [metadata, metadata + ["model.safetensors"]]
+    assert settings["weights"] == ["model.safetensors"]
     phone = tmp_path / "check/phone"
     manifest = json.loads((phone / "references.json").read_text(encoding="utf-8"))
     assert [p["file"] for p in manifest["pages"]] == ["paragraph.png", "table.png", third]
