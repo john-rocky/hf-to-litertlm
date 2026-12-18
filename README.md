@@ -309,7 +309,7 @@ The same command converts Qwen3-TTS 12 Hz checkpoints (0.6B and 1.7B, Base and C
 
 The VieNeu v3 Turbo route exports a cached backbone in float32 and int8, an acoustic predictor and a 48 kHz MOSS decoder. Its eight-sentence Vietnamese check compares preset speech against the author’s CPU pipeline. [Commands and measurements](docs/tts-route.md#vieneu-tts-v3-turbo)
 
-[VoxCPM2](docs/voxcpm2.md) synthesizes default-voice speech at 48 kHz. Run `uv run python scripts/convert.py openbmb/VoxCPM2 --task tts` for float32 or add `--recipe int8` or `--recipe int4` for smaller language models. The route includes CPU and Android runners and an eight-sentence speech comparison.
+[VoxCPM2](docs/voxcpm2.md) supports full BF16 and float32 checkpoints for 48 kHz default-voice speech. Run `uv run --frozen python scripts/convert.py ORG/MODEL --revision SHA --task tts --recipe int8 --out OUT` (also float32 and int4). On Linux x86-64 CPU, VoxCPM2 and AlephTTS int8 both passed with zero Whisper errors in 106 words. The gate saves the first text and diffusion calls for Android replay. Both matched exactly on Linux CPU and passed on a Pixel 8a CPU and GPU.
 
 Gradium Phonon 31M English exports a cached backbone, one-step flow head and streaming Mimi decoder. Both float32 and INT8 produce 24 kHz speech with the bundled default voice. [Phonon commands and comparison](docs/phonon-tts.md)
 

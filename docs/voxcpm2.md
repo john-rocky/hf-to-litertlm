@@ -1,21 +1,39 @@
 # VoxCPM2 default-voice speech at 48 kHz
 
-The route accepts [openbmb/VoxCPM2 at 7936080](https://huggingface.co/openbmb/VoxCPM2/tree/7936080b41163874f38610f46f438e2c0757f9fd).
-The model card specifies Apache 2.0. The snapshot has no separate license file.
-The export includes the original card, the OpenBMB license from the pinned
-`voxcpm==2.0.3` wheel and a conversion notice. Label the resulting speech as AI-generated.
+Use any public full checkpoint with the VoxCPM2 graph dimensions and English support.
+[openbmb/VoxCPM2 at 7936080](https://huggingface.co/openbmb/VoxCPM2/tree/7936080b41163874f38610f46f438e2c0757f9fd)
+is the default revision of the base. Other checkpoints need an explicit commit SHA.
+
+The route selects on `architecture: voxcpm2` in `config.json`, irrespective of
+`model_type`, `architectures` or unrelated files. Before fetching the LM it checks
+the dimensions in [structure.json](../tts/voxcpm2/structure.json), reads the
+`model.safetensors` header by HTTP range and checks all 577 names, shapes and dtypes
+(BF16 or F32). LoRA-only and quantized checkpoints are unsupported. It checks
+`tokenizer.json`, `tokenizer_config.json` and `special_tokens_map.json` for the
+73,448-entry vocabulary and special IDs. A different `audiovae.pth` must have the
+same state dictionary keys and shapes. All PyTorch checkpoint reads use `weights_only=True`.
+
+The export includes the original README and the checkpoint's LICENSE. Without a license
+file, the README must state the same Apache-2.0 or MIT license in its metadata and body.
+For Apache-2.0 the license text comes from the pinned `voxcpm==2.0.3` wheel, as for the
+base. For MIT the original declaration and attribution are preserved in a copy of the card.
+If the card specifies languages they must include English.
+Label the resulting speech as AI-generated.
 The tested inputs are short, plain English sentences with no reference audio, prompt transcript or cloning.
 
 ## Convert and run
 
 Use Linux x86-64, Python 3.12 and uv. The route creates a separate environment from
-[tts/voxcpm2/uv.lock](../tts/voxcpm2/uv.lock). It fetches only the public data files in
-[sources.json](../tts/voxcpm2/sources.json), checks their SHA-256 digests, and runs the
+[tts/voxcpm2/uv.lock](../tts/voxcpm2/uv.lock). It verifies the selected data files against
+the Hub tree at the requested commit. The base and Whisper also have fixed SHA-256
+digests in [sources.json](../tts/voxcpm2/sources.json). It runs the
 writer, reference and scoring processes offline. No Hub Python files are loaded.
 
 ```bash
 uv run python scripts/convert.py openbmb/VoxCPM2 --check
 uv run python scripts/convert.py openbmb/VoxCPM2 --task tts --recipe float32
+uv run --frozen python scripts/convert.py alejandro-hp/AlephTTS \
+  --revision 8283dfb69c189adeae5d2667a9c2f1cd1ec2f31f --task tts --recipe int8 --out out/AlephTTS
 kit=out/VoxCPM2/float32
 uv run --frozen --project tts/voxcpm2 python "$kit/speak.py" "$kit" \
   'Please call me back when you get this message.' speech.wav
@@ -29,7 +47,8 @@ It writes mono float WAVs. Model load and XNNPACK weight packing can require sev
 the file size in RAM. The context limit is 256 positions including text, token 101 and generated
 patches. A missing stop, duration overrun or exhausted cache is an error.
 
-`--check` validates arguments offline. `--smoke` compares the first check sentence.
+`--check` validates arguments offline for the pinned base. Elsewhere it checks the
+header and auxiliary files without downloading the LM. `--smoke` compares the first check sentence.
 The default check runs all eight. `--no-gate` builds and locks without scoring.
 `convert_report.json` points to the evidence directory. The reference and candidate each
 include numerical arrays and WAVs, with steps shaped [patches, 10, 4, 64], final frames,
@@ -48,7 +67,7 @@ uv run --frozen --project "$work" python "$work/score.py" "$WHISPER_DIR" ref eva
 
 ## Graph contract
 
-* The host reads the original token rows as BF16 and widens them losslessly. It feeds one row
+* The host widens BF16 token rows losslessly and reads F32 rows directly. It feeds one row
   per call through seven four-layer text shards and two four-layer residual shards.
   The host appends 16 new K/V rows per shard into [16, 255, 128] history.
   The last mask column always exposes the current row. Each KV head serves eight query heads.
@@ -73,7 +92,26 @@ uv run --frozen --project "$work" python "$work/score.py" "$WHISPER_DIR" ref eva
   with a normal float16 scale per 32 weights. Both use LiteRT hybrid fully connected kernels.
   Activation interfaces, the local models, bridge and VAE remain float32.
 
-## Comparison
+## Full-checkpoint results
+
+On 2026-12-18 both int8 exports passed the eight-sentence gate on Linux x86-64
+(Intel Xeon E5-2620 v2, four-thread PyTorch and LiteRT 2.4.1 XNNPACK). The
+AlephTTS revision in the command above supplied its own LICENSE. Both checkpoints
+had the same AudioVAE SHA-256. The text and diffusion replays with the native
+Linux CPU runner had zero maximum absolute error against the saved LiteRT
+outputs for both models. These are CPU measurements; the Android replay is below.
+
+| Checkpoint | Export, GB | RTF | Lowest codec SNR, dB | Lowest forced step cosine | Whisper edits, reference / LiteRT | Peak process tree, GiB |
+|---|---:|---:|---:|---:|---:|---:|
+| [VoxCPM2](https://huggingface.co/openbmb/VoxCPM2/tree/7936080b41163874f38610f46f438e2c0757f9fd) | 3.942 | 24.40 | 111.63 | 0.95560 | 0 / 0 of 106 | 19.82 |
+| [AlephTTS](https://huggingface.co/alejandro-hp/AlephTTS/tree/8283dfb69c189adeae5d2667a9c2f1cd1ec2f31f) | 3.942 | 10.87 | 113.13 | 0.92713 | 0 / 0 of 106 | 19.16 |
+
+The peak is cgroup v2 `memory.peak` for the whole conversion, including file
+cache. Timing varied with host load. The forced cosine threshold applies only
+to float32. Some free-run patch counts differ from the earlier measurements
+below, even with the same base weights.
+
+## Base precision comparison
 
 Measured on 2026-12-15 on a shared Linux x86-64 host, Intel Xeon Platinum 8488C.
 PyTorch and LiteRT 2.4.1 XNNPACK used four CPU threads. RTF is total synthesis
@@ -144,11 +182,50 @@ or gain change.
 The check requires exact tokens and noise, finite scores, at least four patches, a decoder SNR
 of at least 60 dB on every sentence and, for float32, at least 0.99 cosine at each step with
 reference history. For speech it uses the existing Qwen3-TTS margin of five percentage points
-of corpus word error rate above the reference. Whisper transcribes complete free-run WAVs after
+of corpus word error rate above the reference. If the reference itself exceeds
+20% corpus word error rate the comparison fails as inconclusive. Whisper transcribes complete free-run WAVs after
 polyphase resampling to 16 kHz. Decoding is greedy with
 [openai/whisper-small.en at e872752](https://huggingface.co/openai/whisper-small.en/tree/e8727524f962ee844a7319d92be39ac1bd25655a)
 and the word normalization in `tts/asr_score.py`. Quantized frame trajectories and free-run SNR
 are diagnostics. The error counts describe intelligibility on this small set only.
+
+## Replay on Android
+
+The gate saves the first text and diffusion calls of sentence one in
+`check/{base_lm_0,diffusion}.{input.npz,reference.npy}`. Each reference is the
+Linux LiteRT CPU result of the same graph from `<out>/<recipe>/`, including
+the quantized text shard for int8 or int4. The text result concatenates hidden
+and KV rows. Diffusion returns the next latent. Build the small replay runner
+with the LiteRT checkout and NDK described below. This mode needs no Rust tokenizer.
+
+```bash
+src=/path/to/LiteRT
+export VOXCPM2_RUNNER_LIBS="$src/litert/prebuilt/android_arm64"
+bash tts/voxcpm2/build.sh android "$src" "$VOXCPM2_RUNNER_LIBS" arm64 --check
+export VOXCPM2_RUNNER="$PWD/arm64/voxcpm2-check"
+bash tts/voxcpm2/phone_check.sh "$SERIAL" out/AlephTTS cpu int8
+```
+
+Supply the passed conversion root, backend `cpu` or `gpu` and variant `float32`,
+`int8` or `int4` (defaults gpu and int8). The library folder needs `libLiteRt.so`
+and, for GPU, `libLiteRtClGlAccelerator.so`. GPU requires full delegation.
+`VOXCPM2_REMOTE_DIR` can name a new scratch directory directly under
+`/data/local/tmp`; any other path exits 2 before the phone is touched. The script transfers one graph at a time and removes its scratch directory.
+Exit 2 indicates a setup or argument error, 1 a runner or comparison failure,
+and 0 a pass. Inspect `check/phone_<variant>_<backend>.json` and
+`check/phone-logs/<variant>_<backend>/`. Both graphs must return finite outputs
+with cosine at least 0.999, including each text output separately.
+On a Pixel 8a the int8 kits of `openbmb/VoxCPM2` and `alejandro-hp/AlephTTS`
+passed on both backends (cosine against the CPU reference):
+
+| Model | Backend | Text hidden | Text KV | Diffusion |
+|---|---|---:|---:|---:|
+| openbmb/VoxCPM2 | CPU | 1.000000 | 1.000000 | 1.000000 |
+| alejandro-hp/AlephTTS | CPU | 1.000000 | 1.000000 | 1.000000 |
+| openbmb/VoxCPM2 | GPU | 0.999975 | 0.999504 | 1.000000 |
+| alejandro-hp/AlephTTS | GPU | 0.999967 | 0.999511 | 1.000000 |
+
+A text graph cut to 100 kB made the runner crash and the script exit 1.
 
 ## Native runner and delegation
 

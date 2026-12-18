@@ -17,7 +17,7 @@ The pinned Granite Speech NAR route writes LiteRT graphs and a host (docs/granit
 
 Chotu-TTS uses scripts/chotu_route.py (streaming ONNX, docs/chotu-tts.md).
 Caramel-2 uses scripts/caramel_route.py (two 48 kHz voices, docs/caramel-tts.md).
-openbmb/VoxCPM2 uses scripts/voxcpm2_route.py (48 kHz default voice, docs/voxcpm2.md).
+Full VoxCPM2 checkpoints use scripts/voxcpm2_route.py (48 kHz default voice, docs/voxcpm2.md).
 --task tts (or model_type qwen3_tts / spero-tts in config.json) takes scripts/tts_route.py: a Qwen3-TTS 12 Hz
 checkpoint, or a LoRA release on one, -> the talker / code predictor / codec .tflite files and host tables that
 tts/qwen3_tts_runner.py drives, gated against the author's qwen-tts output (docs/tts-route.md).
@@ -2830,7 +2830,11 @@ def convert_model(sources):
     if ((args.task == sam3_route.TASK and args.model not in sam3_route.PINS)
             or any(args.task == r.task and args.model != r.model for r in mrt3_route.RELEASES.values())):
         args.task = None  # Let the standard model dispatch inspect this repo.
-    voxcpm2 = voxcpm2_route.selected(args.model, args.task)
+    # Only the revision default and offline argument check use the known base ID.
+    base_vox = voxcpm2_route.selected(args.model, args.task)
+    if base_vox and args.revision is None:
+        args.revision = voxcpm2_route.REVISION
+    voxcpm2 = base_vox and args.check and args.revision == voxcpm2_route.REVISION
     nar = args.model == asr_route.NAR_MODEL and args.task in (None, "asr")
     needle3 = args.model == needle3_route.MODEL and args.task in (None, "text")
     if needle3 and args.revision is None:
@@ -2947,6 +2951,8 @@ def convert_model(sources):
         sys.exit(overtone_route.run(sys.modules[__name__], args, report, out_dir))
     if nar:
         sys.exit(asr_route.run_nar(sys.modules[__name__], args, report, out_dir))
+    if base_vox and not re.fullmatch("[0-9a-f]{40}", args.revision):
+        refuse(report, "voxcpm2_revision", "expected a full commit SHA", "see docs/voxcpm2.md")
     if voxcpm2:
         sys.exit(voxcpm2_route.run(sys.modules[__name__], args, report, out_dir))
     if phonon:
@@ -3064,6 +3070,8 @@ def convert_model(sources):
             fail(f"invalid config.json: {e}", stage="fetch", code=2)
         if inspect_tts and chotu_route.candidate(cfg_peek):
             sys.exit(chotu_route.run(sys.modules[__name__], args, report, api, out_dir, files, cfg_peek))
+        if inspect_tts and voxcpm2_route.candidate(cfg_peek):
+            sys.exit(voxcpm2_route.run(sys.modules[__name__], args, report, out_dir, api, files, cfg_peek))
         if inspect_tts and caramel_route.candidate(cfg_peek):
             sys.exit(caramel_route.run(sys.modules[__name__], args, report, api, out_dir, files, cfg_peek))
         if args.task is None and isinstance(cfg_peek, dict) and cfg_peek.get("model_type") == paddleocr_vl_route.ROUTE:
@@ -3078,6 +3086,10 @@ def convert_model(sources):
     # Leave the existing config-less NeMo path and its precision checks intact.
     if not pinned_parler and not asr_route.nemo_file(files):
         diarization_route.dispatch(sys.modules[__name__], args, report, out_dir, files, info)
+    if inspect_tts and args.task == "tts" and "config.json" not in files and (
+            "audiovae.pth" in files or any("lora" in p.lower() or p.startswith("adapter") for p in files)):
+        refuse(report, "missing_config", "missing config.json, expected a full checkpoint, not LoRA-only files",
+               "provide the full checkpoint")
     if args.recipe == "fp16" or (check_whisper and args.task == "tts"):
         refuse(report, "unsupported_recipe", f"--recipe {args.recipe} requires a supported route",
                "see scripts/convert.py --help")

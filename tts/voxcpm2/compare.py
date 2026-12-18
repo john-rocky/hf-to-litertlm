@@ -47,11 +47,32 @@ def trace(runner, ids, trajectory, mu):
         yield steps[-1]
 
 
-def compare(kit, ref, out):
+def capture(graph, check, name, outputs):
+    """Record the first invocation before the host updates its cache in place."""
+    saved = False
+
+    def call(**inputs):
+        nonlocal saved
+        result = graph(**inputs)
+        if not saved:
+            np.savez(check / f"{name}.input.npz", **inputs)
+            ref = np.concatenate([result[key].ravel() for key in outputs])
+            np.save(check / f"{name}.reference.npy", ref)
+            saved = True
+        return result
+
+    return call
+
+
+def compare(kit, ref, out, check=None):
     import soundfile as sf
 
     out.mkdir(parents=True, exist_ok=True)
     runner = Runner(kit)
+    if check is not None:
+        check.mkdir(exist_ok=True)
+        runner.base[0] = capture(runner.base[0], check, "base_lm_0", ("hidden", "kv"))
+        runner.diffusion = capture(runner.diffusion, check, "diffusion", ("next_x",))
     meta = json.loads((ref / "reference.json").read_text())
     for key in ("steps", "seed"):
         if meta[key] != runner.cfg[key]:
@@ -104,4 +125,5 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("kit", "ref", "out"):
         parser.add_argument(name, type=Path)
+    parser.add_argument("--check", type=Path)
     compare(**vars(parser.parse_args()))

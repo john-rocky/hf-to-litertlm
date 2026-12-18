@@ -73,7 +73,9 @@ class Runner:
         self.cfg = json.loads((root / "voxcpm2.json").read_text())
         self.tokenizer = Tokenizer.from_file(str(root / "tokenizer.json"))
         self.capacity = self.cfg["capacity"]
-        self.embed = np.memmap(root / "embedding.bf16", mode="r", dtype="<u2").reshape(-1, 2048)
+        f32 = (root / "embedding.f32").is_file()
+        path = root / ("embedding.f32" if f32 else "embedding.bf16")
+        self.embed = np.memmap(path, mode="r", dtype="<f4" if f32 else "<u2").reshape(-1, 2048)
         self.rope = np.fromfile(root / "rope.bin", "<f4").reshape(self.capacity, 2, 64)
         self.noise = np.fromfile(root / "noise.bin", "<f4").reshape(self.capacity, 1, 4, 64)
         self.schedule = np.fromfile(root / "schedule.bin", "<f4").reshape(self.cfg["steps"] - 1, 1025)
@@ -115,7 +117,9 @@ class Runner:
             raise ValueError("prompt too long for the exported cache")
         history = History(self.capacity)
         for token in ids:
-            row = (self.embed[token].astype(np.uint32) << 16).view(np.float32)
+            row = self.embed[token]
+            if row.dtype == np.uint16:
+                row = (row.astype(np.uint32) << 16).view(np.float32)
             mu, stop = self.language(history, row.reshape(1, 1, -1), False)
         cond = np.zeros((1, 4, 64), np.float32)
         limit = len(force) if force is not None else 6 * (len(ids) - 1) + 10

@@ -63,7 +63,14 @@ std::vector<uint32_t> tokens(const std::string& root, const char* text) {
   return ids;
 }
 
-Floats embedding(std::ifstream& file, uint32_t token) {
+Floats embedding(std::ifstream& file, uint32_t token, bool f32) {
+  if (f32) {
+    Floats row(width);
+    file.seekg(static_cast<std::streamoff>(token) * width * sizeof(float));
+    if (!file.read(reinterpret_cast<char*>(row.data()), width * sizeof(float)))
+      throw std::runtime_error("Embedding read failed");
+    return row;
+  }
   uint16_t values[width];
   file.seekg(static_cast<std::streamoff>(token) * sizeof(values));
   if (!file.read(reinterpret_cast<char*>(values), sizeof(values)))
@@ -137,7 +144,9 @@ int main(int argc, char** argv) try {
   }
   std::string root = std::string(argv[1]) + "/";
   auto ids = tokens(root, argv[2]);
-  std::ifstream embed(root + "embedding.bf16", std::ios::binary);
+  std::ifstream embed(root + "embedding.f32", std::ios::binary);
+  bool f32 = embed.is_open();
+  if (!f32) embed.open(root + "embedding.bf16", std::ios::binary);
   auto rope = table(root + "rope.bin", capacity * 128);
   auto noise = table(root + "noise.bin", capacity * patch);
   auto schedule = table(root + "schedule.bin", 9 * 1025);
@@ -192,7 +201,7 @@ int main(int argc, char** argv) try {
     mu.insert(mu.end(), hidden.begin(), hidden.end());
     mask[pos++] = 0;
   };
-  for (auto token : ids) language(embedding(embed, token), false);
+  for (auto token : ids) language(embedding(embed, token, f32), false);
   for (size_t i = 0;; ++i) {
     if (i >= 6 * (ids.size() - 1) + 10)
       throw std::runtime_error("No stop before duration limit");

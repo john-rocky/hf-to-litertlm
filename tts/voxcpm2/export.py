@@ -1,4 +1,4 @@
-"""Export the pinned OpenBMB VoxCPM2 model as single-step LiteRT graphs."""
+"""Export a full VoxCPM2 checkpoint as single-step LiteRT graphs."""
 
 import argparse
 import json
@@ -196,10 +196,10 @@ def schedule(w):
         t = t - dt
 
 
-def export(model, out, recipe):
+def export(model, out, recipe, license="apache-2.0"):
     cfg = json.loads((model / "config.json").read_text())
     if cfg["architecture"] != "voxcpm2":
-        raise ValueError("expected pinned VoxCPM2")
+        raise ValueError("expected VoxCPM2")
     out.mkdir(parents=True, exist_ok=True)
     w = load_file(model / "model.safetensors")
     bits = {"float32": None, "int8": 8, "int4": 4}[recipe]
@@ -210,7 +210,11 @@ def export(model, out, recipe):
     torch.stack([torch.randn(1, 64, 4, generator=gen)[0].T for _ in range(CAPACITY)]).numpy().tofile(
         out / "noise.bin"
     )
-    w["base_lm.embed_tokens.weight"].view(torch.uint16).numpy().tofile(out / "embedding.bf16")
+    embedding = w["base_lm.embed_tokens.weight"]
+    if embedding.dtype == torch.float32:
+        embedding.numpy().tofile(out / "embedding.f32")
+    else:
+        embedding.view(torch.uint16).numpy().tofile(out / "embedding.bf16")
     Transformer(w).bridge(out)
     Transformer(w).encoder(out, table)
     Transformer(w).diffusion(out, table)
@@ -221,12 +225,18 @@ def export(model, out, recipe):
     state_size = export_vae(model, out)
     for name in ("tokenizer.json", "README.md"):
         shutil.copyfile(model / name, out / name)
-    dist = metadata.distribution("voxcpm")
-    license_file = next(f for f in dist.files if f.name == "LICENSE")
-    shutil.copyfile(license_file.locate(), out / "LICENSE")
+    if license.startswith("LICENSE"):
+        shutil.copyfile(model / license, out / "LICENSE")
+    elif license == "apache-2.0":
+        dist = metadata.distribution("voxcpm")
+        license_file = next(f for f in dist.files if f.name == "LICENSE")
+        shutil.copyfile(license_file.locate(), out / "LICENSE")
+    else:
+        # Preserve the MIT declaration and attribution in the original card.
+        shutil.copyfile(model / "README.md", out / "LICENSE")
     shutil.copyfile(Path(__file__).with_name("speak.py"), out / "speak.py")
     (out / "NOTICE.txt").write_text(
-        "OpenBMB VoxCPM2, Apache-2.0. Modified for LiteRT inference, "
+        "VoxCPM2. See README.md and LICENSE for terms. Modified for LiteRT inference, "
         f"{recipe} LM weights. Label generated speech as AI-generated.\n"
     )
     (out / "voxcpm2.json").write_text(
@@ -249,4 +259,6 @@ if __name__ == "__main__":
     parser.add_argument("model", type=Path)
     parser.add_argument("out", type=Path)
     parser.add_argument("--recipe", choices=["float32", "int8", "int4"], default="float32")
+    parser.add_argument("--license", choices=["LICENSE", "LICENSE.md", "LICENSE.txt", "apache-2.0", "mit"],
+                        default="apache-2.0")
     export(**vars(parser.parse_args()))

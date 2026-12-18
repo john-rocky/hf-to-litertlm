@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# build.sh linux|android LITERT_CHECKOUT LIB_DIR OUTPUT_DIR
+# build.sh linux|android LITERT_CHECKOUT LIB_DIR OUTPUT_DIR [--check]
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 common="$here/../../phonon_tts_work/phone"
@@ -41,6 +41,11 @@ if hashlib.sha256(Path(lib).read_bytes()).hexdigest()!=pins["files"][f"litert/pr
 PY
 mkdir -p "$out/include/litert/build_common"
 cp "$src/litert/build_common/config/build_config_gpu_npu.h" "$out/include/litert/build_common/build_config.h"
+if [[ ${5-} == --check ]]; then
+    "$cxx" -std=c++17 -O2 -s -I"$src" -I"$out/include" "$here/check.cc" \
+        -L"$libs" -lLiteRt "${flags[@]}" -o "$out/voxcpm2-check"
+    exit 0
+fi
 cargo build "${args[@]}"
 "$cxx" -std=c++17 -O2 -s -I"$src" -I"$out/include" "$here/phone.cc" "$rustlib" \
     -L"$libs" -lLiteRt "${flags[@]}" -o "$out/voxcpm2"

@@ -24,7 +24,9 @@ def upsample(g, x, history, w, b):
 
 
 def export_vae(model, out):
-    weights = torch.load(model / "audiovae.pth", map_location="cpu", weights_only=True)["state_dict"]
+    checkpoint = torch.load(model / "audiovae.pth", map_location="cpu", weights_only=True)
+    state = checkpoint.get("state_dict", checkpoint)
+    weights = {k: v.float() for k, v in state.items() if k.startswith("decoder.")}
 
     def param(key):
         return weights["decoder." + key].numpy()
