@@ -128,6 +128,8 @@ import sys
 import time
 import uuid
 from pathlib import Path
+from subprocess import PIPE
+from tempfile import TemporaryDirectory
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from bundle_types import export_bundle, pack_bundle  # noqa: E402
@@ -1151,6 +1153,9 @@ def refuse(report, reason, detail, action, *, print_details=True, print_report=F
 def write_report(report):
     """convert_report.json, written whole or not at all (a --max-minutes kill mid-write leaves the last one)."""
     out = Path(report["output_dir"])
+    if "finer_int8" in report:
+        from int8_picked import output_path
+        out = output_path(out / "convert_report.json").parent
     out.mkdir(parents=True, exist_ok=True)
     tmp = out / f".convert_report.json.{uuid.uuid4().hex[:8]}"
     tmp.write_text(json.dumps(report, indent=2))
@@ -2235,7 +2240,8 @@ def run_capped(args, out_dir, *, bundle_stem=None):
     at the cap. The child keeps convert_report.json's `stage` current, so a kill
     still names the stage it was in."""
     import signal
-    env = dict(os.environ, **{CAPPED_CHILD_ENV: "1"})
+    run_id = uuid.uuid4().hex
+    env = dict(os.environ, **{CAPPED_CHILD_ENV: run_id})
     retrofit = getattr(args, "gpu_form", "off") == "retrofit"
     if retrofit:
         path = out_dir / "convert_report.json"
@@ -2283,11 +2289,23 @@ def run_capped(args, out_dir, *, bundle_stem=None):
     if retrofit:
         report.pop("gpu_form", None)
     report["output_dir"] = str(out_dir)
+    timeout = f"timeout after {args.max_minutes:g} min (--max-minutes)"
+    private = next(out_dir.glob(f".finer-{run_id}-*/convert_report.json"), None)
+    if private and ((private.parent / "publish.json").exists() or "finer_int8" in report):
+        print(format_line("bundle", f"{timeout}, possibly half-published finer int8 rebuild",
+                          "inspect the public files and .stock copies"), file=sys.stderr)
+        return 3
+    current = json.loads(private.read_text()) if private else report
+    error = failure(current.get("stage") or "fetch", timeout, seconds=round(time.time() - t0),
+                    toolchain=(report.get("toolchain") or {}).get("id"))
+    if private:
+        record_finer_failure(report, current, error)
+        print(error["line"], file=sys.stderr)
+        if retrofit:
+            finish_gpu_form_report(args, report, bundle_stem=bundle_stem, exit_code=3)
+        return 3
     report["status"] = "failed"
-    report["failure"] = failure(report.get("stage") or "fetch",
-                                f"timeout after {args.max_minutes:g} min (--max-minutes)",
-                                seconds=round(time.time() - t0),
-                                toolchain=(report.get("toolchain") or {}).get("id"))
+    report["failure"] = error
     retire_report_identities(report, keep_build_locks=getattr(args, "check", False))
     write_report(report)
     if retrofit:
@@ -2700,6 +2718,12 @@ def convert_model(sources):
                          "in convert_report.json — for converting a batch of models")
     ap.add_argument("--max-minutes", type=float,
                     help="kill the run after this many minutes (the report names the stage)")
+    ap.add_argument("--no-finer-int8", action="store_true",
+                    help="skip the dynamic int8 retry after an eight-question loss against float32")
+    ap.add_argument("--finer-int8-minutes", type=float, default=240,
+                    help="time limit for CPU sensitivity measurement alone (default 240 minutes)")
+    ap.add_argument("--finer-int8-lock", type=Path,
+                    help="rebuild the picked int8 recipe from a conversion lock without measuring again")
     ap.add_argument("--curated", action="store_true",
                     help="run this repo's hand-made recipe (recipes/curated_index.json -> "
                          "scripts/reproduce_llm.sh) and write a replayable lock for each bundle")
@@ -2742,6 +2766,10 @@ def convert_model(sources):
                          "(default: the first by name), or the gate's speaker of a CustomVoice "
                          "checkpoint")
     args = ap.parse_args()
+    if not 0 < args.finer_int8_minutes < float("inf"):
+        ap.error("--finer-int8-minutes must be finite and positive")
+    if args.finer_int8_lock and (args.task != "text" or args.recipe != "int8" or args.int4 or args.curated):
+        ap.error("--finer-int8-lock requires --task text --recipe int8")
     trelis = args.model == trelis_stream_route.MODEL
     if (args.curated_key or args.curated_input) and not args.curated:
         ap.error("--curated-key and --curated-input require --curated")
@@ -2846,6 +2874,9 @@ def convert_model(sources):
         if retrofit:
             sys.exit(run_capped(args, out_dir, bundle_stem=bundle_stem))
         sys.exit(run_capped(args, out_dir))
+    if args.finer_int8_lock:
+        # Replay writes the same recipe as a retry. Lock before touching its public files.
+        lock_finer_output(sources, out_dir)
     report = {
         "model": args.model,
         "revision": None,
@@ -2869,10 +2900,12 @@ def convert_model(sources):
         retire_report_identities(report, keep_build_locks=args.check)
     _REPORT = report
     if retrofit and not os.environ.get(CAPPED_CHILD_ENV):
+        public_report = report
+
         def finish_gpu_form_on_exit(_type, exc, _tb):
-            if "gpu_form" not in report:
+            if "gpu_form" not in public_report:
                 code = exc.code if isinstance(exc, SystemExit) else int(exc is not None)
-                finish_gpu_form_report(args, report, bundle_stem=bundle_stem, exit_code=code)
+                finish_gpu_form_report(args, public_report, bundle_stem=bundle_stem, exit_code=code)
 
         getattr(sources, "gpu_forms", sources).push(finish_gpu_form_on_exit)
     write_report(report)
@@ -3223,6 +3256,8 @@ def convert_model(sources):
     # Only the plain stock export includes a verified source-file manifest in its lock.
     stock_lock = not (is_adapter or normalized_dir or recipe or remote or report["decisions"].get(
         "rope_normalization") or report["decisions"].get("vlm_text_extraction"))
+    if args.finer_int8_lock and not stock_lock:
+        ap.error("--finer-int8-lock requires a stock text export")
     report["decisions"]["lock"] = True
 
     if args.check:
@@ -3249,7 +3284,6 @@ def convert_model(sources):
             report["decisions"].setdefault("compat", []).append("phi3 su -> longrope")
     elif recipe and not (merged_dir or normalized_dir):
         # The family drivers take a checkpoint path and use its basename for the bundle.
-        from tempfile import TemporaryDirectory
         snap, _ = download_source(report, args.model, sha, pick_source_files(files))
         export_src = Path(sources.enter_context(TemporaryDirectory())) / name
         export_src.symlink_to(snap, target_is_directory=True)
@@ -3369,7 +3403,6 @@ def convert_model(sources):
     else:
         src_cfg = base_cfg if is_adapter else cfg
         install_uniform_sliding(report, export_src, export_kwargs)  # before the options print and the lock record
-        print(f"exporting {export_src} -> {out_dir}  (stock, opts={export_kwargs})")
         system_metadata = {
             "uuid": str(uuid.uuid5(uuid.NAMESPACE_URL,
                                    f"{args.model}@{sha}#{args.recipe}#{toolchain['id']}")),
@@ -3389,13 +3422,39 @@ def convert_model(sources):
         install_sentencepiece_metadata_token_ids(report)
         if args.int4:
             install_int4_scale_floor(report)
+
+    export_task = None
+    gpt2_entered = False
+
+    def build_stock(picked=None, *, recipe_dir=None, expected_digest=None):
+        nonlocal export_task, gpt2_entered
+        # Install the process-wide hooks just once, then reuse the same verified
+        # source, exporter, post-processing and lock writer for the retry.
+        lock = lock_path = None
+        export_name = out_dir / "model.litertlm"
+        exported = export_name
+        if picked:
+            from int8_picked import output_path, validate_bundle
+            exported = output_path(export_name)
+            private_recipe = recipe_dir / FINER_RECIPE
+            try:
+                recipe_digest = write_private_finer_recipe(private_recipe, picked)
+            except (OSError, ValueError) as exc:
+                fail(f"cannot write finer int8 recipe: {exc}", stage="quantize")
+            if args.finer_int8_lock and recipe_digest != expected_digest:
+                fail("finer int8 recipe SHA-256 differs from lock", stage="quantize")
+            export_kwargs["quantization_recipe"] = str(private_recipe)
+            report["decisions"]["quantization"] = "int8-picked"
+        destination = exported.parent
+        print(f"exporting {export_src} -> {destination}  (stock, opts={export_kwargs})")
         report["stage"] = "load"
         from litert_torch.generative.export_hf.export import export
         t0 = time.time()
         try:
-            if src_cfg.get("model_type") == "gpt2":
+            if src_cfg.get("model_type") == "gpt2" and not gpt2_entered:
                 from gpt2_export import gpt2_export
                 sources.enter_context(gpt2_export(gpu=gpu))
+                gpt2_entered = True
             with stock_mla_cache(src_cfg), stock_lfm2_conv(src_cfg, gpu=gpu, tracker=tracker) as lfm_export:
                 if gpu:
                     from gpu_recipe import export_checked
@@ -3408,8 +3467,9 @@ def convert_model(sources):
                             stock_export.enter_context(gpu_rotary_embedding(src_cfg))
                         stock_export.enter_context(stock_qwen35_session_state(src_cfg))
                         stock_export.enter_context(granite_int32_router(src_cfg))
-                        export_bundle(exporter=lfm_export or export, model=str(export_src),
-                                      output_dir=str(out_dir), **export_kwargs)
+                        plan = export_bundle(exporter=lfm_export or export, model=str(export_src),
+                                             output_dir=str(destination), **export_kwargs)
+                        export_task = getattr(plan, "task", None)
         except Exception as e:  # noqa: BLE001 — every failure becomes one FAIL line
             import traceback
             tb = traceback.format_exc()
@@ -3420,7 +3480,6 @@ def convert_model(sources):
                  context=f"{tb}\nmodel_type={report['decisions'].get('model_type')}")
         report["export_seconds"] = round(time.time() - t0)
         report["stage"] = "bundle"
-        exported = out_dir / "model.litertlm"
         if not exported.exists():
             report["status"] = "export_failed"
             fail("export finished without producing model.litertlm", stage="bundle")
@@ -3434,7 +3493,13 @@ def convert_model(sources):
             ensure_no_spurious_start_token(exported, export_src, report, in_process=True)
         if report["decisions"].get("model_type") in HYBRID_EXEC_RETROFIT:
             ensure_executor_metadata(exported, report)
-        bundle = out_dir / f"{name}_{args.recipe}.litertlm"
+        if picked:
+            try:
+                validate_bundle(export_name, export_src, picked)
+            except Exception as exc:
+                exported.unlink(missing_ok=True)
+                fail(f"finer int8 validation failed: {exc}", stage="bundle")
+        bundle = destination / f"{name}_{args.recipe}.litertlm"
         exported.replace(bundle)
         report["bundle_export_name"] = exported.name
         report["bundle_bytes"] = bundle.stat().st_size
@@ -3458,11 +3523,9 @@ def convert_model(sources):
                            "files": source_files},
                 "recipe": {
                     "id": args.recipe,
-                    "export_kwargs": {k: (str(Path(v).relative_to(REPO_ROOT))
-                                          if k == "quantization_recipe" and v.endswith(".json")
-                                          else Path(v).name if k == "jinja_chat_template_override"
-                                          else v) for k, v in export_kwargs.items()},
-                    "quantization_recipe_sha256": None if rq == "none" else recipe_sha256(rq),
+                    "export_kwargs": lock_export_kwargs(export_kwargs, picked),
+                    "quantization_recipe_sha256": (recipe_digest if picked else
+                                                   None if rq == "none" else recipe_sha256(rq)),
                     "post_export": {k: report["decisions"][k] for k in POST_EXPORT_KEYS
                                     if k in report["decisions"]},
                     "compat": report["decisions"].get("compat", []),
@@ -3481,11 +3544,22 @@ def convert_model(sources):
             if gpu and src_cfg.get("model_type") == "lfm2":
                 # The GPU kernel reads the taps of one channel from a single vector.
                 lock["recipe"]["litert_lm_gpu_version"] = "0.19.0"
-            lock_path = out_dir / f"{name}.lock.json"
+            lock_path = destination / f"{name}.lock.json"
+            if picked:
+                lock["recipe"].update(picked=list(picked), picked_layers=picked)
+                lock["command"] += " --finer-int8-lock " + shlex.quote(lock_path.name)
             write_lock(lock_path, lock)
             report["lock"] = str(lock_path)
             print(f"lock: {lock_path} (bundle sha256 {ident['sha256']})")
+        return bundle, lock, lock_path
 
+    if not remote and not recipe:
+        if args.finer_int8_lock:
+            picked, expected_digest = replay_finer_int8(args.finer_int8_lock, report, out_dir)
+            with TemporaryDirectory(dir=out_dir, prefix=".finer-") as tmp:
+                bundle, lock, lock_path = build_stock(picked, recipe_dir=Path(tmp), expected_digest=expected_digest)
+        else:
+            bundle, lock, lock_path = build_stock()
     family_source = None
     if not stock_lock:
         family_source = {"repo": args.model, "revision": sha}
@@ -3495,7 +3569,46 @@ def convert_model(sources):
     finish_conversion(args, report, out_dir, bundle, lock, lock_path, recipe=recipe,
                       gate_backend=gate_backend, is_think=is_think, merged_dir=merged_dir,
                       normalized_dir=normalized_dir, continuation_source=continuation_source,
-                      family_source=family_source)
+                      family_source=family_source, allow_finer=stock_lock and not args.finer_int8_lock)
+
+    def exit_finer(code, gate=None):
+        if retrofit and not os.environ.get(CAPPED_CHILD_ENV):
+            finish_gpu_form_report(args, report, bundle=bundle, gate=gate, exit_code=code)
+        sys.exit(code)
+
+    if not needs_finer_int8(args, report, lock):
+        exit_finer(1)
+    # A multimodal export can also have a text lock. Only resolve a missing
+    # plan once the stock result itself qualifies for a retry.
+    if not finer_text_export(export_task, src_cfg, export_src, export_kwargs):
+        exit_finer(1)
+
+    # The float32 source check that qualifies a retry already requires a parameter count.
+    if params and (reason := finer_measurement_skip_reason(params, args.finer_int8_minutes)):
+        report["finer_int8"] = dict(tried=False, skipped=reason)
+        write_report(report)
+        exit_finer(1)
+    lock_finer_output(sources, out_dir)
+    run_id = os.environ.get(CAPPED_CHILD_ENV, "")
+    prefix = f".finer-{run_id}-" if re.fullmatch("[a-f0-9]{32}", run_id) else ".finer-"
+    with TemporaryDirectory(dir=out_dir, prefix=prefix) as tmp:
+        from copy import deepcopy
+
+        stage = Path(tmp)
+        # The exit callback must use the stock report until publication succeeds.
+        public_report = deepcopy(report)
+        with staged_finer_retry(report, stage, public_report):
+            picked = measure_finer_int8(args, report, export_src, bundle)
+            candidate, retry_lock, retry_path = build_stock(picked, recipe_dir=stage)
+            finer = report["finer_int8"]
+            finer["extra_bytes"] = report["bundle_bytes"] - finer["stock_result"]["bundle_bytes"]
+            retry_gate = finish_conversion(args, report, out_dir, candidate, retry_lock, retry_path,
+                                           gate_backend=gate_backend, is_think=is_think)
+        publish_finer_retry(report, candidate, stage / "gate.json", retry_path)
+        public_report = report
+    print(f"{report['status']}: {bundle} ({report['bundle_bytes']:,} B); "
+          f"report: {out_dir / 'convert_report.json'}", flush=True)
+    exit_finer(0, retry_gate)
 
 
 SOURCE_REFERENCE_UNCONDITIONAL_PARAMS = 4_000_000_000
@@ -3520,33 +3633,53 @@ def cgroup_memory_path(proc, cgroup):
     return mount / relative, mount
 
 
-def available_source_memory(proc=Path("/proc")):
-    """Available bytes for a new child, or None if the host or an active limit is unreadable."""
+def cgroup_memory_remaining(directory, *, reclaim_inactive):
+    """Return the headroom in one cgroup, or None if it has no memory limit."""
+    try:
+        limit = (directory / "memory.max").read_text().strip()
+    except FileNotFoundError:
+        # The hierarchy root and cgroups without the memory controller have no memory.max.
+        return None
+    if limit == "max":
+        return None
+    current = int((directory / "memory.current").read_text())
+    if reclaim_inactive:
+        stat = (directory / "memory.stat").read_text()
+        current -= int(re.search(r"^inactive_file[ \t]+(\d+)$", stat, re.M)[1])
+    return max(0, int(limit) - current)
+
+
+def available_source_memory(proc=Path("/proc"), *, reclaim_inactive=True):
+    """Source loading requires complete probes. Finer int8 uses every readable limit without reclaim."""
+    limits = []
     try:
         meminfo = (proc / "meminfo").read_text()
-        available = int(re.search(r"^MemAvailable:[ \t]+(\d+)[ \t]+kB$", meminfo, re.M)[1]) * 1024
-        for line in (proc / "self/cgroup").read_text().splitlines():
-            if line.startswith("0::"):
-                cgroup, mount = cgroup_memory_path(proc, Path(line[3:]))
-                for directory in (cgroup, *cgroup.parents):
-                    if not directory.is_dir():
-                        return None
-                    # The real hierarchy root and cgroups without the memory controller have no memory.max.
-                    try:
-                        limit = (directory / "memory.max").read_text().strip()
-                    except FileNotFoundError:
-                        limit = "max"
-                    if limit != "max":
-                        current = int((directory / "memory.current").read_text())
-                        stat = (directory / "memory.stat").read_text()
-                        inactive = int(re.search(r"^inactive_file[ \t]+(\d+)$", stat, re.M)[1])
-                        available = min(available, max(0, int(limit) - current + inactive))
-                    if directory == mount:
-                        break
-                break
+        limits.append(int(re.search(r"^MemAvailable:[ \t]+(\d+)[ \t]+kB$", meminfo, re.M)[1]) * 1024)
     except (OSError, TypeError, ValueError):
-        return None
-    return available
+        if reclaim_inactive:
+            return None
+    try:
+        lines = (proc / "self/cgroup").read_text().splitlines()
+        group = next((line[3:] for line in lines if line.startswith("0::")), None)
+        if group is None:
+            return min(limits, default=None)
+        cgroup, mount = cgroup_memory_path(proc, Path(group))
+    except (OSError, TypeError, ValueError):
+        return None if reclaim_inactive else min(limits, default=None)
+
+    for directory in (cgroup, *cgroup.parents):
+        try:
+            if reclaim_inactive and not directory.is_dir():
+                return None
+            remaining = cgroup_memory_remaining(directory, reclaim_inactive=reclaim_inactive)
+            if remaining is not None:
+                limits.append(remaining)
+        except (OSError, TypeError, ValueError):
+            if reclaim_inactive:
+                return None
+        if directory == mount:
+            break
+    return min(limits, default=None)
 
 
 def source_load_skip_reason(params, *, proc=Path("/proc")):
@@ -3594,6 +3727,11 @@ def source_run_skip_reason(args, report, plain):
 SCREEN_SOURCE = "transformers float32 CPU, greedy, scripts/source_reference.py --stop-on-degenerate"
 
 
+def source_content_form(report):
+    template = report["decisions"].get("template") or {}
+    return (template.get("basis") or {}).get("c1") or "string"
+
+
 def source_screen(args, report, out_dir, max_tokens, plain):
     """--source-check, before the export: the source model screened on the 8 questions (scripts/source_reference.py
     --stop-on-degenerate: transformers in float32 on CPU, greedy, the repo's chat template in the content form the
@@ -3608,7 +3746,7 @@ def source_screen(args, report, out_dir, max_tokens, plain):
         report["source_check"] = {"skipped": reason}
         return None
     path = out_dir / f"source_check.{report['revision'][:12]}.{uuid.uuid4().hex[:12]}.json"
-    form = (report["decisions"]["template"].get("basis") or {}).get("c1") or "string"
+    form = source_content_form(report)
     cmd = [sys.executable, str(REPO_ROOT / "scripts" / "source_reference.py"), args.model, str(path),
            "--revision", report["revision"], "--max-tokens", str(max_tokens), "--content", form,
            "--stop-on-degenerate"]
@@ -3667,7 +3805,7 @@ def source_screen(args, report, out_dir, max_tokens, plain):
 
 def run_reference(args, report, out_dir, stem, options, description):
     path = out_dir / f"{stem}.{report['revision'][:12]}.{uuid.uuid4().hex[:12]}.json"
-    form = (report["decisions"]["template"].get("basis") or {}).get("c1") or "string"
+    form = source_content_form(report)
     cmd = [sys.executable, str(REPO_ROOT / "scripts" / "source_reference.py"), args.model, str(path),
            "--revision", report["revision"], *options, "--content", form]
     print(f"the source model on {description}: " + " ".join(cmd[2:]))
@@ -3886,7 +4024,260 @@ def finish_gpu_form_report(args, report, *, bundle=None, bundle_stem=None, gate=
     print_gpu_form(report["gpu_form"])
 
 
-def finish_conversion(args, report, out_dir, bundle, lock, lock_path, *, recipe=None,
+FINER_RECIPE = "recipe-0.1.json"
+
+
+def lock_export_kwargs(options, picked):
+    recorded = dict(options)
+    if "jinja_chat_template_override" in recorded:
+        recorded["jinja_chat_template_override"] = Path(recorded["jinja_chat_template_override"]).name
+    recipe = recorded["quantization_recipe"]
+    if recipe.endswith(".json"):
+        path = Path(recipe)
+        # Generated recipes travel with the lock, including for --out outside the checkout.
+        recorded["quantization_recipe"] = (str(path.relative_to(REPO_ROOT))
+                                           if not picked and path.is_relative_to(REPO_ROOT) else path.name)
+    return recorded
+
+
+def lock_finer_output(sources, out_dir):
+    """Hold the same lock inode through publication, releasing it when the conversion exits."""
+    import fcntl
+
+    try:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        handle = sources.enter_context((out_dir / ".finer-int8.lock").open("a"))
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print(format_line("quantize", f"skipping finer int8: another conversion is using the directory {out_dir}",
+                          "use a separate --out directory or retry later"), file=sys.stderr)
+        sys.exit(1)
+    except OSError as exc:
+        print(format_line("quantize", f"cannot lock finer int8 output directory {out_dir}: {exc}",
+                          "check the output directory and retry"), file=sys.stderr)
+        sys.exit(3)
+
+
+def write_private_finer_recipe(path, picked):
+    """Regenerate from the picks. Public measurement files are never export inputs."""
+    from int8_sensitivity import quantizer_recipe
+
+    recipe = quantizer_recipe(picked, picked)
+    data = (json.dumps(recipe, ensure_ascii=False, indent=2, allow_nan=False) + "\n").encode()
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o400)
+    with os.fdopen(fd, "wb") as stream:
+        stream.write(data)
+    return hashlib.sha256(data).hexdigest()
+
+
+def replay_finer_int8(path, report, out_dir):
+    from int8_sensitivity import write_recipes
+    record = json.loads(path.read_text())
+    source, recipe = record["source"], record["recipe"]
+    if (source["repo"], source["revision"], recipe["id"]) != (report["model"], report["revision"], "int8"):
+        fail("finer int8 lock names a different source or recipe", stage="quantize")
+    layers = recipe["picked_layers"]
+    if not layers or list(layers) != recipe["picked"]:
+        fail("finer int8 lock has inconsistent picked layers", stage="quantize")
+    write_recipes(out_dir, dict(identity=report, layers=layers, budgets={"0.1": {"float_layers": list(layers)}}))
+    return layers, recipe["quantization_recipe_sha256"]
+
+
+def finer_text_export(task, config, snapshot, options):
+    """The text lock also covers auto-detected multimodal exports."""
+    if any(section.get(key) is not None for section in (config, config.get("text_config") or {})
+           for key in ("vision_config", "audio_config")):
+        return False
+    if task is None:
+        # An exporter wrapper can run the tasks without returning the plan.
+        # Use the pinned exporter's resolver on the verified config in that case.
+        try:
+            from litert_torch.generative.export_hf.export import _resolve_plan
+            task = _resolve_plan(str(snapshot), config_dict=config, overrides=options).task
+        except Exception:
+            return False
+    return task == "text_generation"
+
+
+def needs_finer_int8(args, report, lock):
+    """Decide from this conversion's fields alone, before resolving any export plan."""
+    gate = report.get("gate") or {}
+    source = report.get("source_reference") or {}
+    if (args.no_finer_int8 or getattr(args, "reference", None) or "finer_int8" in report
+            or report["status"] != "converted_gate_failed" or args.recipe != "int8"
+            or lock["task"] != "text" or lock["recipe"].get("id", args.recipe) != "int8"
+            or lock["recipe"]["export_kwargs"]["quantization_recipe"] != RECIPES["int8"]
+            or gate.get("of") != 8 or gate.get("passed") is not False
+            or source.get("degenerate") is not False
+            or source.get("score", -1) < gate.get("min_correct", args.min_correct)):
+        return False
+    check = report.get("check") or {}
+    echo = check.get("source_echo") or {}
+    return (bool(source.get("lost")) or gate.get("degenerate") is True
+            or (check.get("pass") is False and echo.get("carries_word") is True
+                and echo.get("degenerate") is False))
+
+
+def finer_measurement_skip_reason(params, minutes, *, proc=Path("/proc")):
+    """Scale the 24-layer Yi-Coder-1.5B-Chat run at the measurement's fixed eight threads."""
+    scale = params / 1_480_000_000
+    peak = 22_159_314_944 * scale
+    seconds = 2_416 * scale
+    limit = available_source_memory(proc, reclaim_inactive=False)
+    source = "available memory"
+    cap = os.environ.get("FINER_INT8_MAX_GIB")
+    if cap is not None:
+        try:
+            capped = float(cap) * GIB
+        except ValueError:
+            pass
+        else:
+            if 0 <= capped < float("inf") and (limit is None or capped < limit):
+                limit, source = capped, "FINER_INT8_MAX_GIB"
+    memory = "unknown" if limit is None else f"{limit / GIB:.3f} GiB"
+    print(f"finer int8: {params:,} parameters, estimated peak RSS {peak / GIB:.3f} GiB "
+          f"(limit {memory}, {source}), estimated time {seconds:.1f} s (limit {minutes:g} min)", flush=True)
+    if limit is None:
+        return "memory limit unknown"
+    if peak > limit:
+        return f"estimated peak RSS {peak / GIB:.3f} GiB exceeds {source} ({memory})"
+    if seconds > minutes * 60:
+        return f"estimated time {seconds:.1f} s exceeds --finer-int8-minutes {minutes:g}"
+    return None
+
+
+def measure_finer_int8(args, report, snapshot, bundle):
+    import resource
+    from int8_picked import load_picked_layers
+    out_dir = bundle.parent
+    finer = report["finer_int8"]
+    minutes = args.finer_int8_minutes
+    print(f"finer int8: measuring CPU sensitivity (0.1 budget, {minutes:g} min limit)", flush=True)
+    cmd = [sys.executable, str(REPO_ROOT / "scripts/int8_sensitivity.py"),
+           args.model, report["revision"], str(snapshot), str(out_dir),
+           "--stock", str(bundle), "--content", source_content_form(report)]
+    start = time.monotonic()
+    stderr = ""
+    try:
+        try:
+            result = subprocess.run(cmd, timeout=minutes * 60, check=True, stderr=PIPE, text=True,
+                                    env=dict(os.environ, CUDA_VISIBLE_DEVICES=""))
+            stderr = result.stderr or ""
+        except subprocess.CalledProcessError as exc:
+            stderr = exc.stderr or ""
+            raise
+        finally:
+            finer["seconds"] = round(time.monotonic() - start, 2)
+            # CHILDREN survives a killed child but can include an earlier
+            # source load. Prefer the child's own high-water mark when reported.
+            rss = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
+            if match := re.search(r"(?m)^measurement_ru_maxrss=(\d+)$", stderr):
+                rss = int(match[1])
+            finer["peak_rss_bytes"] = rss if sys.platform == "darwin" else rss * 1024
+            print(f"finer int8: peak RSS {finer['peak_rss_bytes'] / GIB:.3f} GiB", flush=True)
+        picked = load_picked_layers(out_dir / FINER_RECIPE, args.model, report["revision"])
+        if not picked:
+            raise ValueError("no layers picked")
+    except subprocess.TimeoutExpired:
+        fail(f"finer int8 measurement timed out after {minutes:g} min", stage="quantize", code=1,
+             hint="increase --finer-int8-minutes or use --no-finer-int8")
+    except subprocess.CalledProcessError as exc:
+        detail = exc.stderr.strip().splitlines()[-1] if exc.stderr and exc.stderr.strip() else f"exit {exc.returncode}"
+        fail(f"finer int8 measurement failed: {detail}", stage="quantize")
+    except (OSError, ValueError, KeyError) as exc:
+        fail(f"finer int8 measurement failed: {exc}", stage="quantize")
+    finer["picked"] = list(picked)
+    return picked
+
+
+def record_finer_failure(stock, retry, error):
+    finer = retry["finer_int8"]
+    summary = dict(tried=True, picked=finer["picked"], failure=error)
+    if finer.get("lost_shared"):
+        summary["lost_shared"] = finer["lost_shared"]
+    if retry.get("gate") is not None:
+        summary["gate"] = retry["gate"]
+    stock["finer_int8"] = summary
+    write_report(stock)
+
+
+@contextmanager
+def staged_finer_retry(report, stage, stock):
+    """Keep all interim report writes private, including those from fail()."""
+    from int8_picked import staged_outputs
+
+    keys = ("status", "failure", "gate", "gate_seconds", "check", "chat_turns", "source_reference",
+            "source_echo", "bundle_bytes", "bundle_sha256", "export_seconds")
+    result = {k: report.pop(k) for k in keys if k in report}
+    report["finer_int8"] = dict(tried=True, picked=[], stock_result=result)
+    report.pop("lock", None)
+    report.update(status="started", stage="quantize")
+    try:
+        with staged_outputs(stage):
+            write_report(report)
+            yield
+    except (SystemExit, Exception) as exc:
+        error = report.get("failure")
+        if not error:
+            error = failure(report.get("stage") or "generate", f"finer int8 rebuild: {exc}", **failure_fields())
+            print(error["line"], file=sys.stderr)
+        record_finer_failure(stock, report, error)
+        sys.exit(exc.code if isinstance(exc, SystemExit) and exc.code else 3)
+
+
+def check_finer_answers(finer, gate):
+    """Report losses on shared answers without changing the gate's score threshold."""
+    source = finer["stock_result"]["source_reference"]
+    shared = [label for label in source["right"] if label not in source["lost"]]
+    lost = finer["lost_shared"] = lost_answers(shared, gate)
+    if lost:
+        print("finer int8 rebuild lost answers correct in float32 and stock: " + ", ".join(lost),
+              file=sys.stderr)
+    if gate["degenerate"] or any(q.get("degenerate") for q in gate["questions"]):
+        fail("finer int8 rebuild has a degenerate answer where float32 was clean", stage="generate", code=1)
+
+
+def save_stock(path):
+    saved = path.with_name(path.name + ".stock")
+    saved.unlink(missing_ok=True)
+    try:
+        os.link(path, saved)
+    except OSError:
+        shutil.copyfile(path, saved)
+
+
+def publish_finer_retry(report, candidate, gate, lock):
+    """Publish only a passing rebuild. A partial publication is left for inspection."""
+    bundle = Path(report["bundle"])
+    public_gate = bundle.parent / gate.name
+    public_lock = bundle.parent / lock.name
+    public_report = bundle.parent / "convert_report.json"
+    pending = candidate.parent / "publish.json"
+    report["lock"] = str(public_lock)
+    report["finer_int8"]["stock_bundle"] = bundle.name + ".stock"
+    try:
+        write_json(pending, report)
+        save_stock(bundle)
+        save_stock(public_lock)
+    except Exception as exc:
+        print(format_line("bundle", f"finer int8 publication preparation failed: {exc}",
+                          "check the output directory and retry"), file=sys.stderr)
+        sys.exit(3)
+
+    files = ((candidate, bundle), (gate, public_gate), (lock, public_lock), (pending, public_report))
+    try:
+        for index, (staged, target) in enumerate(files):
+            os.replace(staged, target)
+    except Exception as exc:
+        new = ", ".join(path.name for _, path in files[:index]) or "none"
+        stock = ", ".join(path.name for _, path in files[index:])
+        print(format_line("bundle", f"half-published finer int8 rebuild: replace of {target.name} failed: {exc}. "
+                          f"New: {new}. Still stock: {stock}",
+                          "inspect the public files and the .stock bundle and lock"), file=sys.stderr)
+        sys.exit(3)
+
+
+def finish_conversion(args, report, out_dir, bundle, lock, lock_path, *, recipe=None, allow_finer=False,
                       gate_backend=None, is_think=False, merged_dir=None, normalized_dir=None,
                       continuation_source=None, family_source=None):
     if args.no_gate:
@@ -3911,8 +4302,20 @@ def finish_conversion(args, report, out_dir, bundle, lock, lock_path, *, recipe=
     def measure_gate_reference(with_echo=None):
         nonlocal needs_gate_reference
         needs_gate_reference = False
-        source = source_reference(args, report, out_dir, max_tokens, plain=plain_source, gate=gate,
-                                  echo_context=with_echo)
+        # The stock run checked this source file against the pinned model and revision.
+        # Recompute only comparisons that depend on the new bundle's answers.
+        cached = report.get("finer_int8", {}).get("stock_result", {}).get("source_reference")
+        if cached and "right" in cached:
+            source = report["source_reference"] = dict(cached)
+            source.pop("comparison", None)
+            if gate["degenerate"]:
+                from verify_quality import compare_failures, reference_answers
+                answers = reference_answers(source["file"])
+                oks = {label: label in source["right"] for label in answers}
+                source["comparison"] = compare_failures(answers, oks, gate["questions"])
+        else:
+            source = source_reference(args, report, out_dir, max_tokens, plain=plain_source, gate=gate,
+                                      echo_context=with_echo)
         if source:
             source["lost"] = lost_answers(source["right"], gate)
         return source
@@ -3920,11 +4323,19 @@ def finish_conversion(args, report, out_dir, bundle, lock, lock_path, *, recipe=
     def source_echo(prompt):
         if not echo_context:
             return None
-        form = ((decisions.get("template") or {}).get("basis") or {}).get("c1") or "string"
+        form = source_content_form(report)
         match = dict(model=args.model, revision=report.get("revision"), context=echo_context, content_form=form)
+        stock = report.get("finer_int8", {}).get("stock_result", {})
+        for key in ("source_reference", "source_echo"):
+            if path := (stock.get(key) or {}).get("file"):
+                answer = read_source_echo(path, prompt, **match)
+                if answer is not None:
+                    return answer
         if needs_gate_reference:
             source = measure_gate_reference(with_echo=echo_context)
-            return read_source_echo(source["file"], prompt, **match) if source else None
+            answer = read_source_echo(source["file"], prompt, **match) if source else None
+            if answer is not None or "finer_int8" not in report:
+                return answer
         if args.reference:
             answer = read_source_echo(args.reference, prompt, **match)
             if answer is not None:
@@ -3946,7 +4357,7 @@ def finish_conversion(args, report, out_dir, bundle, lock, lock_path, *, recipe=
     retrofit = getattr(args, "gpu_form", "off") == "retrofit" and not os.environ.get(CAPPED_CHILD_ENV)
     if retrofit:
         gate = None
-    gate_json = out_dir / "gate.json"
+    gate_json = (bundle.parent if "finer_int8" in report else out_dir) / "gate.json"
     gate_json.unlink(missing_ok=True)  # a gate that ends without writing it must not be read as an earlier run's
     t0 = time.time()
     proc = gate_seconds = None
@@ -4009,10 +4420,12 @@ def finish_conversion(args, report, out_dir, bundle, lock, lock_path, *, recipe=
         max_tokens = 3200 if is_think else 512
         # the verifier writes this run's own file, read before it becomes gate.json: another run with the same
         # output directory cannot put its answers in this run's result
-        own_gate = out_dir / f".gate.{uuid.uuid4().hex[:12]}.json"
+        own_gate = gate_json.parent / f".gate.{uuid.uuid4().hex[:12]}.json"
         gate_cmd = [sys.executable, str(VERIFY), str(bundle),
                     "--max-tokens", str(max_tokens), "--min-correct", str(args.min_correct),
                     "--json", str(own_gate)]
+        if "finer_int8" in report:
+            gate_cmd += ["--name", out_dir.name]
         if args.reference:
             gate_cmd += ["--reference", str(Path(args.reference).resolve())]
         env = None
@@ -4039,14 +4452,23 @@ def finish_conversion(args, report, out_dir, bundle, lock, lock_path, *, recipe=
                             image=image)
             combined["passed"] = combined["text_passed"] and image["passed"]
             write_json(own_gate, combined)
+        if "finer_int8" in report:
+            if not gate:
+                fail(f"finer int8 rebuild: verifier produced no gate (exit {proc.returncode})",
+                     stage="generate", code=1)
+            report["gate"] = gate_summary(gate, use_mac_verifier, gate_backend)  # kept if the check below exits
+            check_finer_answers(report["finer_int8"], gate)
+            passed = passed and gate["passed"] is True and gate["of"] == 8
+            gate["model"] = report["bundle"]
+            write_json(own_gate, gate)
         if own_gate.exists():
             own_gate.replace(gate_json)
+        report["gate"] = gate_summary(gate, use_mac_verifier, gate_backend)
         # If the echo also needs a comparison, ask it during the same float32 load.
         needs_gate_reference = not passed and gate and not args.reference
         if not passed and not gate:
             reason = f"the 8-question verifier produced no result (exit {proc.returncode})"
             report["source_reference"] = {"skipped": reason}
-        report["gate"] = gate_summary(gate, use_mac_verifier, gate_backend)
         eight_questions_passed = bool(passed and gate and gate["of"] == 8
                                       and gate["passed"] and not gate["degenerate"])
         report["stage"], report["gate_seconds"] = "generate", gate_seconds  # the source run has its own seconds
@@ -4155,6 +4577,15 @@ def finish_conversion(args, report, out_dir, bundle, lock, lock_path, *, recipe=
             failed["what"] += f"; no comparison with the source model: {reason}"
         failed["line"] = format_line(failed["stage"], failed["what"], failed["hint"])
     digest = report["bundle_sha256"] = sha256_file(bundle)
+    if "finer_int8" in report:
+        if report["status"] != "converted_pass":
+            failed = report.get("failure") or failure("generate", "echo check failed", **failure_fields())
+            failed["what"] = "finer int8 rebuild: " + failed["what"]
+            failed["line"] = format_line(failed["stage"], failed["what"], failed["hint"])
+            report["failure"] = failed
+            print(failed["line"], file=sys.stderr)
+            sys.exit(1)
+        return gate  # The caller publishes all four files together.
     tmp = None
     lock_note = ""
     if lock is None and report["status"] == "converted_pass":
@@ -4196,6 +4627,8 @@ def finish_conversion(args, report, out_dir, bundle, lock, lock_path, *, recipe=
             tmp.unlink(missing_ok=True)
             report.pop("lock", None)
         raise
+    if allow_finer and report["status"] == "converted_gate_failed" and args.recipe == "int8" and not args.no_finer_int8:
+        return
     code = 0 if report["status"] in ("converted_pass", "smoke_pass") else 1
     if retrofit:
         finish_gpu_form_report(args, report, bundle=bundle, gate=gate, exit_code=code)

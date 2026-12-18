@@ -75,7 +75,7 @@ def _shell_args(command):
         raise ValueError("expected a model after the converter command")
     options = set()
     allowed = {"--revision", "--task", "--recipe", "--voice", "--granite-topk", "--size", "--upsample",
-               "--parler-max-length", "--inkling-base-revision"}
+               "--parler-max-length", "--inkling-base-revision", "--finer-int8-lock"}
     for flag, value in zip(args[1::2], args[2::2], strict=True):
         if flag not in allowed or flag in options or value.startswith("-"):
             raise ValueError(f"invalid recorded option {flag}")
@@ -124,6 +124,9 @@ def main():
         else:
             merged_voice = (lock["recipe"].get("merge") or {}).get("voice")
             recorded_args = conversion_args(lock["command"], merged_voice=merged_voice)
+            if "--finer-int8-lock" in recorded_args:
+                # Use the supplied lock itself, never a path supplied by its contents.
+                recorded_args[recorded_args.index("--finer-int8-lock") + 1] = str(Path(args.lock).resolve())
             if lock.get("task") == "parler-tts" and "--parler-max-length" not in recorded_args:
                 recorded_args += ["--parler-max-length", "96"]  # Original fixed-size exports.
             lock_file = f"{name}.lock.json"

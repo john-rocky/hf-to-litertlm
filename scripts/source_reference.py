@@ -378,6 +378,10 @@ def reply(model, tok, ids, budget, stop, opened, watch=False):
     return new, text, strip_think(text)
 
 
+def user_message(text, content_form):
+    return [{"role": "user", "content": text if content_form == "string" else [{"type": "text", "text": text}]}]
+
+
 def prompt_ids(tok, shown):
     # Chat exports can keep a metadata BOS or pack the HF tokenizer for literal markers. The snapshot
     # alone does not tell us which tokenizer the bundle uses for the rest of a rendered chat prompt.
@@ -491,7 +495,7 @@ def run_reference(a, snap, cfg):
     gen_path = snap / "generation_config.json"
     gen = json.loads(gen_path.read_text()) if gen_path.exists() else {}
     def form(text):
-        return [{"role": "user", "content": text if a.content == "string" else [{"type": "text", "text": text}]}]
+        return user_message(text, a.content)
 
     questions = [] if a.echo_only is not None else QUESTIONS
     shown_all = [form(q + SUFFIX) for _, q, _ in questions] or [form(ECHO_PROMPT)]
