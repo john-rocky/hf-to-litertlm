@@ -2,7 +2,7 @@
 """A transformers ParakeetForTDT checkpoint -> one .tflite with the signatures LiteRT-LM's Parakeet TDT runtime runs.
 
     uv run python asr/export_parakeet_tdt.py <snapshot_dir> <work_dir> [--input-sec 5] [--stateful-after 4]
-                                             [--recipe int8|fp32]
+                                             [--recipe int8|fp32] [--infer-padding]
 
 No NeMo: the graphs are plain PyTorch modules over the checkpoint's own transformers modules (encoder,
 encoder_projector, the prediction network's embedding and LSTM weights, decoder_projector, the joint head). The
@@ -12,7 +12,7 @@ parakeet_tdt_0.6b_v3_5s_i8_stateful.tflite, read back 2026-11-03):
 
   encode    args_0 [1, n_mels, F] f32 (the runtime's log-mel, mel-major)          -> output_0 [1, D, T] f32
   decode    args_0 [1, D, T] f32, args_1 [1, U] i32, args_2 / args_3 [L, 1, H] f32
-            -> output_0 [1, T, U, V + 1 + K] f32 (log-softmax over the last axis), output_1 / output_2 [L, 1, H]
+            -> output_0 [1, T, U, V + 1 + K] f32 (scores, see below), output_1 / output_2 [L, 1, H]
   decode_1  the same with U = 1 (the runtime switches to it once the U slots of `decode` are full)
 
 F = round(input_sec * 100) mel frames (10 ms hop), T = the encoder's frames after 8x subsampling, D = 1024 (the
@@ -20,14 +20,17 @@ runtime reads T as numel / 1024), V + 1 = the vocabulary with the blank last, K 
 reads the last 5 logits of a row as durations and the duration index as the frame step, so durations must be
 0..4), L x H = the LSTM's layers x width. The mel bin count n_mels goes into the metadata when it is not 128.
 
+Rows use log-softmax over the last axis. With --infer-padding, an all-zero encoder vector instead returns
+fixed token scores (blank 0, others -1) and raw duration logits. The runtime takes separate argmaxes.
+
 The LSTM is written as explicit gates (torch's LSTMCell arithmetic, the token loop unrolled), as in
 parakeet_redux_work/scripts/r2_graphs.py; the joint head runs on [1, T * U, H] (litert-torch PR #1426's
 _FlattenedJointNet flattens the same way: "Avoids a TFLite MLIR BatchMatMul reshape fusion rank-mismatch failure
 when `U == 1` in `decode_1`."; this export did not try the rank-4 form).
 
 Writes <work_dir>/asr_model_fp32.tflite, <work_dir>/asr_model_<recipe>.tflite (recipe int8 = the stock exporter's
-dynamic_wi8_afp32 via litert_torch's quantize_model), <work_dir>/speech2text_metadata.json (the fields PR #1426's
-ParakeetTDT.get_speech2text_metadata writes for this input_sec / stateful_after) and <work_dir>/export.json
+dynamic_wi8_afp32 via litert_torch's quantize_model), <work_dir>/speech2text_metadata.json (window, frame count,
+stateful slots, nondefault mel count and start token, plus explicit window and FFT lengths with --infer-padding) and <work_dir>/export.json
 (shapes, the PyTorch checks, timings). Exit 0 = written and every check passed, 1 = a check failed, 2 = the
 checkpoint is not one the runtime reads (export.json's "unsupported" says why; nothing converted), 3 = failed.
 """
@@ -51,26 +54,44 @@ MEL_FRAMES_PER_SECOND = 100  # 10 ms hop; PR #1426 passes mel_frames_per_second=
 class Encode(nn.Module):
     """[1, n_mels, F] -> [1, D, T]: the transformers encoder on the runtime's mel-major layout."""
 
-    def __init__(self, model):
+    def __init__(self, model, *, infer_padding=True):
         super().__init__()
+        self.infer_padding = infer_padding
         self.encoder = model.encoder
 
     def forward(self, features):
-        h = self.encoder(input_features=features.transpose(1, 2)).last_hidden_state
-        return h.transpose(1, 2)
+        if not self.infer_padding:
+            h = self.encoder(input_features=features.transpose(1, 2)).last_hidden_state
+            return h.transpose(1, 2)
+
+        # No length input. Treat a zero suffix as padding, even if it is
+        # genuine data. Gaps before the last nonzero column stay in the prefix.
+        positions = torch.arange(1, features.shape[-1] + 1, device=features.device, dtype=torch.int32)
+        length = (features.abs().amax(dim=1).ne(0).int() * positions).amax(dim=1)
+        valid = positions[None, :] <= length[:, None]
+        h = self.encoder.subsampling(features.transpose(1, 2), valid) * self.encoder.input_scale
+        enc_positions = self.encoder.encode_positions(h)
+        enc_len = self.encoder._get_subsampling_output_length(length)
+        index = torch.arange(h.shape[1], device=h.device)[None, :]
+        enc_valid = index < enc_len[:, None]
+        # An empty window still needs one key to keep softmax finite. The
+        # output mask below uses the inferred length, so no dummy frame escapes.
+        keys = enc_valid | (index == 0)
+        key_mask = keys[:, None, None, :].expand(-1, 1, h.shape[1], -1)
+        for layer in self.encoder.layers:
+            h = layer(h, attention_mask=key_mask, position_embeddings=enc_positions)
+        return torch.where(enc_valid[:, :, None], h, 0.0).transpose(1, 2)
 
 
 def nemo_local_forward(self, hidden_states, position_embeddings, attention_mask=None, **kwargs):
     """ParakeetEncoderAttention.forward for a NeMo encoder with rel_pos_local_attn (RelPositionMultiHeadAttentionLongformer,
     global_attn_separate false, 0 or 1 global token, the same band width on each side), on a window that fits the band (every key within the band of
-    every query, checked by the caller), with no padding mask (the export's windows are full):
+    every query, checked by the caller), with the optional boolean key mask from Encode:
     - every query scores every key as rel_pos does (content + bias_u, position + bias_v), and in addition each of the
       first G (global) keys by content alone (q / sqrt(d) . k_g, no bias, no position), as one more column of the same
       softmax: NeMo concatenates the global-key scores to the band's and does not take the global keys out of the band;
     - the output of a global query is replaced by its content-only attention over all keys (NeMo's
       _compute_out_global_to_all)."""
-    if attention_mask is not None:  # the export's windows are full; a padding mask is not part of this computation
-        raise ValueError("nemo_local_forward takes no attention mask")
     g = self.config.nemo_local_attention["global_tokens"]
     b, t = hidden_states.shape[:2]
     shape = (b, t, -1, self.head_dim)
@@ -83,12 +104,18 @@ def nemo_local_forward(self, hidden_states, position_embeddings, attention_mask=
     rel = self.relative_k_proj(position_embeddings).view(b, -1, h, self.head_dim)
     bd = self._rel_shift(qv @ rel.permute(0, 2, 3, 1))[..., :t]
     scores = (qu @ k.transpose(2, 3) + bd) * self.scaling
+    if attention_mask is not None:
+        scores = scores.masked_fill(~attention_mask, float("-inf"))
     if g > 0:
+        # The only supported global key is key zero, always visible in Encode.
         qs = q * self.scaling
         glob = qs @ k[:, :, :g].transpose(2, 3)  # [b, h, t, g]
         p = torch.softmax(torch.cat([glob, scores], dim=-1), dim=-1)
         out = p[..., :g] @ v[:, :, :g] + p[..., g:] @ v
-        out_g = torch.softmax(qs[:, :, :g] @ k.transpose(2, 3), dim=-1) @ v  # [b, h, g, d]
+        global_scores = qs[:, :, :g] @ k.transpose(2, 3)
+        if attention_mask is not None:
+            global_scores = global_scores.masked_fill(~attention_mask[:, :, :g], float("-inf"))
+        out_g = torch.softmax(global_scores, dim=-1) @ v
         out = torch.cat([out_g, out[:, :, g:]], dim=2)
     else:
         out = torch.softmax(scores, dim=-1) @ v
@@ -114,15 +141,17 @@ def local_attention_window(cfg, t_enc):
 
 
 class Decode(nn.Module):
-    """(enc [1, D, T], ids [1, U] i32, h [L, 1, H], c [L, 1, H]) -> (log-probs [1, T, U, V+1+K], h, c)."""
+    """(enc [1, D, T], ids [1, U] i32, h [L, 1, H], c [L, 1, H]) -> (scores [1, T, U, V+1+K], h, c)."""
 
-    def __init__(self, model):
+    def __init__(self, model, *, infer_padding=True):
         super().__init__()
+        self.infer_padding = infer_padding
         d = model.decoder
         lstm = d.lstm
         if not (lstm.batch_first and lstm.bias and not lstm.bidirectional and lstm.proj_size == 0):
             raise ValueError("decoder LSTM is not a plain batch_first unidirectional LSTM with bias")
         self.emb = d.embedding
+        self.blank_id = model.config.blank_token_id
         self.nl = lstm.num_layers
         self.w_ih = nn.ParameterList([getattr(lstm, f"weight_ih_l{i}") for i in range(self.nl)])
         self.w_hh = nn.ParameterList([getattr(lstm, f"weight_hh_l{i}") for i in range(self.nl)])
@@ -152,7 +181,20 @@ class Decode(nn.Module):
         z = self.act(f[:, :, None, :] + g[:, None, :, :])
         b, t, u, hh = z.shape
         logits = self.head(z.reshape(b, t * u, hh)).reshape(b, t, u, -1)
-        return torch.log_softmax(logits, dim=-1), torch.stack(hs, dim=0), torch.stack(cs, dim=0)
+        scores = torch.log_softmax(logits, dim=-1)
+        if self.infer_padding:
+            # Even an interior zero vector collides with the padding sentinel.
+            # Select after normalization to preserve other rows bit for bit.
+            # Copy duration logits directly: a large shared offset can erase
+            # their differences in float32. Blank is the last vocabulary item.
+            padded = enc.abs().amax(dim=1).eq(0)[:, :, None, None]
+            blank = self.blank_id
+            scores = torch.cat((
+                torch.where(padded, -1.0, scores[..., :blank]),
+                torch.where(padded, 0.0, scores[..., blank:blank + 1]),
+                torch.where(padded, logits[..., blank + 1:], scores[..., blank + 1:]),
+            ), dim=-1)
+        return scores, torch.stack(hs, dim=0), torch.stack(cs, dim=0)
 
 
 def reference_decode(model, enc, ids, h, c):
@@ -198,7 +240,7 @@ def check_config(cfg, fe):
 
 
 # omni/speech2text/parakeet_tdt.cc ResolveMetadata defaults (v0.19.0) and the 16 kHz / 25 ms / 10 ms framing; the
-# mel bin count (feature_size) is the one default the bundle's metadata overrides (log_mel_spectrogram_config.n_mels)
+# metadata records nondefault mel counts and, with padding inference, the window and FFT lengths
 RUNTIME_FRONT_END = {"feature_size": 128, "sampling_rate": 16000, "hop_length": 160, "win_length": 400,
                      "n_fft": 512, "preemphasis": 0.97}
 TRANSFORMERS_FEATURE_SIZE = 80  # ParakeetFeatureExtractor's default feature_size (transformers 5.14.1)
@@ -253,6 +295,8 @@ def main():
     ap.add_argument("--stateful-after", type=int, default=4,
                     help="token slots of the stateless `decode` (decode_1 is added when > 1)")
     ap.add_argument("--recipe", choices=("int8", "fp32"), default="int8")
+    ap.add_argument("--infer-padding", action="store_true",
+                    help="infer a zero mel suffix, blank zero encoder vectors and write explicit FFT fields")
     ap.add_argument("--threads", type=int, default=8)
     a = ap.parse_args()
     torch.set_num_threads(a.threads)
@@ -272,13 +316,14 @@ def main():
         return 2
     model = ParakeetForTDT.from_pretrained(a.snapshot, dtype=torch.float32).eval()
     n_frames = round(a.input_sec * MEL_FRAMES_PER_SECOND)
+    enc_m = Encode(model, infer_padding=a.infer_padding).eval()
     la = getattr(cfg.encoder_config, "nemo_local_attention", None)
     if la:  # asr/nemo_to_hf.py's mark: the encoder computes NeMo's local + global attention, not plain rel_pos
         import types
         for layer in model.encoder.layers:
             layer.self_attn.forward = types.MethodType(nemo_local_forward, layer.self_attn)
         with torch.no_grad():
-            t_enc = Encode(model)(torch.zeros(1, cfg.encoder_config.num_mel_bins, n_frames)).shape[-1]
+            t_enc = enc_m(torch.zeros(1, cfg.encoder_config.num_mel_bins, n_frames)).shape[-1]
         rec["local_attention"] = dict(la, window_frames=t_enc)
         reason = local_attention_window(cfg, t_enc)
         if reason:
@@ -294,7 +339,7 @@ def main():
     rec["shapes"] = {"n_mels": cfg.encoder_config.num_mel_bins, "mel_frames": n_frames, "u_slots": u_slots, "lstm": [L, 1, H],
                      "logits_last": cfg.vocab_size + n_dur, "blank": cfg.blank_token_id, "durations": n_dur}
 
-    enc_m, dec_m = Encode(model).eval(), Decode(model).eval()
+    dec_m = Decode(model, infer_padding=a.infer_padding).eval()
     g = torch.Generator().manual_seed(0)
     feats = torch.randn(1, cfg.encoder_config.num_mel_bins, n_frames, generator=g)
     with torch.no_grad():
@@ -378,6 +423,9 @@ def main():
 
     meta = {"asr_model_type": {"parakeet": {}}, "input_milliseconds": round(a.input_sec * 1000),
             "log_mel_spectrogram_config": {"n_frames": n_frames}}
+    if a.infer_padding:
+        meta["log_mel_spectrogram_config"].update(n_fft=RUNTIME_FRONT_END["win_length"],
+                                                  fft_length=RUNTIME_FRONT_END["n_fft"])
     if cfg.encoder_config.num_mel_bins != RUNTIME_FRONT_END["feature_size"]:  # the runtime's default is 128
         meta["log_mel_spectrogram_config"]["n_mels"] = cfg.encoder_config.num_mel_bins
     if a.stateful_after > 0:

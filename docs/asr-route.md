@@ -192,6 +192,89 @@ and the report says so.
 
 ## The Parakeet TDT file
 
+The default export uses a 5 s window, four token slots and the full encoder window. It
+leaves the FFT fields unset and scores every decoder row with the original joint log-softmax.
+This includes unlisted revisions, forks and mapped NeMo checkpoints.
+
+`PARAKEET_PADDING` in `scripts/asr_route.py` selects measured (repository, full revision)
+pairs. Each entry supplies the window in seconds and enables `--infer-padding` in the
+exporter. The route records both choices in the export arguments.
+
+### Polish at 8 s
+
+For `shefowl/parakeet-tdt-0.6b-pl` at `7c18d10a360b8e6fdb6cd904d25c07dd737f2413`
+the window is 8 s. The Polish selection used the checkpoint's SentencePiece decoder
+on IDs strictly between zero and the piece count for the reference. The standard
+English gate uses the bundled repository's tokenizer JSON for a transformers checkpoint.
+
+Only 8 s passed the paired rule on both sets. On Polish FLEURS the original,
+old 5 s, padded 5 s and padded 8 s had 885, 1,210, 1,173 and 977 word errors
+in 14,388 words. On English the same four had 39, 47, 41 and 40 in 1,150 words
+(Linux CPU, 2026-12-18).
+
+### NVIDIA v3 at 17 s
+
+For `nvidia/parakeet-tdt-0.6b-v3` at `541d1f99c6b0c3cd0b11a95167540bb8edefd82b`
+the window is 17 s. It made fewer errors than the old 5 s export in every language
+on new recordings. **It failed the four-language check.** The word error counts,
+word totals and paired decisions below were measured on a Linux CPU on 2026-12-19.
+
+| Language | Original | Old 5 s | 17 s | Reference words | Paired rule at 17 s |
+|---|---:|---:|---:|---:|---|
+| English | 139 | 489 | 146 | 6,830 | Pass |
+| German | 187 | 314 | 174 | 3,322 | Pass |
+| French | 166 | 395 | 175 | 3,957 | Pass |
+| Spanish | 158 | 274 | 197 | 4,028 | Fail |
+
+Spanish stayed within the overall error limit. One recording,
+`1751/3165183570881615798.wav`, crossed the per-recording limit of 50%.
+The output began in English before returning to Spanish, and errors rose from 0 to 30 in 41 words.
+The converter's built-in English gate is a separate check.
+
+On four x86 Linux CPU cores, an earlier 8 s bundle needed a median of 4.8 s of
+audio before the first interim text. At 17 s it needed 10.2 s. Peak process memory rose by
+about 200 MiB. The same run also measured an 8 s build with the current padding changes.
+
+| NVIDIA int8 window | Audio to first interim text | Peak RSS (MiB) | Bundle bytes |
+|---|---:|---:|---:|
+| Earlier 8 s | 4.8 s | 1,471.7 | 615,505,200 |
+| 8 s with this padding patch | 4.8 s | 1,501.0 | 615,506,288 |
+| 17 s | 10.2 s | 1,671.7 | 621,132,592 |
+
+To restore the earlier 8 s
+window while keeping padding inference, export to a separate directory.
+
+```bash
+uv run --frozen python scripts/convert.py nvidia/parakeet-tdt-0.6b-v3 \
+  --revision 541d1f99c6b0c3cd0b11a95167540bb8edefd82b --task asr --recipe int8 \
+  --parakeet-window 8 --out out/parakeet-v3-8s
+```
+
+The lock records the override in the replay command and `--input-sec 8.0` in
+the export arguments. The first 5.86 s smoke clip fits in either window.
+
+### How padding works
+
+- The encoder has no length input. It treats mel columns after the last nonzero column
+  as padding. Internal gaps stay in the prefix. A genuine zero suffix is indistinguishable
+  from padding. The layer mask keeps key zero visible even for an empty prefix to avoid
+  an all-masked softmax. The output mask zeros all frames outside the inferred prefix.
+- The decoder interprets every all-zero encoder vector as padding, including a possible
+  interior zero. It returns 0 for blank, −1 for other tokens and unmodified duration logits
+  on these rows. The two argmaxes are independent. Other rows retain the joint log-softmax.
+  Only explicit validity information could distinguish arbitrary genuine zeros.
+- The metadata sets `n_fft` to the 400-sample window length and `fft_length` to the
+  512-point transform size. At 8 s, `input_milliseconds` is 8000, `n_frames` is 800,
+  and the encoder time dimension in all signatures is 100. At 17 s these values are
+  17000, 1700 and 213 respectively.
+- For these entries the UUID uses the same prefix as the default below, replacing
+  `<toolchain id>` with `<graph SHA-256>#<metadata JSON SHA-256>` over the exported
+  files. JSON formatting can change it. Use the whole bundle digest to cover the
+  tokenizer and packaging too. Lock verification rebuilds using current route decisions.
+  Keep the original converter for older locks of a newly listed revision.
+
+### Default 5 s file and field comparisons
+
 Three sections, in the order PR #1426's `package_speech2text_model` writes them:
 
 | # | section | content |
@@ -252,7 +335,7 @@ and `_FlattenedJointNet` in `model_ext/parakeet/parakeet_tdt.py`, the defaults i
   route does not build.
 - `nemotron_asr_stream_work/`: not called (see the table of accepted types).
 
-## Measured (Mac M4 Max, 2026-11-03)
+## Historical 5 s measurements (Mac M4 Max, 2026-11-03)
 
 nvidia/parakeet-tdt-0.6b-v3 at `541d1f99c6b0c3cd0b11a95167540bb8edefd82b`:
 

@@ -17,7 +17,7 @@ see the field by field match with litert-torch PR #1426 and the measurements in 
   3. convert      asr/export_<model_type>.py in this environment (litert-torch 0.11.1, transformers 5.14.1): the
                   encode / decode (/ decode_1) graphs, int8 by default (dynamic_wi8_afp32), PyTorch checks
   4. bundle       asr/pack_speech2text.py in the asr/ environment (asr/uv.lock: litert-lm-builder 0.19.0) with the
-                  header's uuid and timestamp derived from the source
+                  source commit timestamp and a deterministic UUID
   5. gate         compare MediaPipe AudioTranscriber with the original on the same English LibriSpeech audio
                   (73 clips, one for --smoke). Both run on CPU. See paired_asr.py for the decision.
 
@@ -44,14 +44,31 @@ EXPORTERS = {"whisper": ASR_ENV / "export_whisper.py",
              "parakeet_tdt": ASR_ENV / "export_parakeet_tdt.py",
              "cohere_asr_v2": ASR_ENV / "export_cohere_asr_v2.py",
              "cohere_asr": ASR_ENV / "export_cohere_asr.py"}
-# Each exporter's window: the export arguments the lock records. Parakeet = litert-community/parakeet-tdt-0.6b-v3's
-# 5 s stateful export; Whisper and Cohere Transcribe (both types) = the Whisper runtime's 30 s window with 192 token slots (the
+# Default export windows. Parakeet uses 5 s and four slots unless the exact revision opts in below.
+# Whisper and Cohere Transcribe use the Whisper runtime's 30 s window with 192 token slots (the
 # decoder prompt included: 6 tokens for cohere_asr_v2, 10 for cohere_asr; transformers wrote 126 for the longest
 # LibriSpeech dummy clip, 29.4 s, with cohere_asr_v2's nano).
 WINDOWS = {"whisper": {"input_sec": 30.0, "decode_tokens": 192},
            "parakeet_tdt": {"input_sec": 5.0, "stateful_after": 4},
            "cohere_asr_v2": {"input_sec": 30.0, "decode_tokens": 192},
            "cohere_asr": {"input_sec": 30.0, "decode_tokens": 192}}
+# Each measured revision opts into padding inference, explicit FFT framing and a window in seconds.
+PARAKEET_PADDING = {
+    # Passed Polish and English gates, 5 s failed Polish. At 8 s there were
+    # 977 errors in 14,388 Polish words and 40 in 1,150 English words.
+    ("shefowl/parakeet-tdt-0.6b-pl", "7c18d10a360b8e6fdb6cd904d25c07dd737f2413"): 8.0,
+    # 17 s failed the four-language check. On new recordings (Linux CPU, 2026-12-19), word errors for
+    # original / old 5 s / 17 s were
+    # English 139 / 489 / 146 of 6,830, German 187 / 314 / 174 of 3,322,
+    # French 166 / 395 / 175 of 3,957, Spanish 158 / 274 / 197 of 4,028.
+    # English, German and French passed the paired rule. Spanish failed when 1751/3165183570881615798.wav
+    # began in English, from 0 to 30 errors in 41 words.
+    # On a four-core x86 Linux CPU, audio to first interim text rose from 4.8 s to 10.2 s.
+    # From an earlier 8 s bundle to 17 s, peak memory rose from 1,471.7 to 1,671.7 MiB and the file grew
+    # from 615,505,200 to 621,132,592 bytes.
+    # Use --parakeet-window 8 for earlier text (see docs/asr-route.md).
+    ("nvidia/parakeet-tdt-0.6b-v3", "541d1f99c6b0c3cd0b11a95167540bb8edefd82b"): 17.0,
+}
 # Standalone speech recognition model types this route answers for (with a refusal when unsupported).
 # Other LLM-based speech models (granite_speech, voxtral, ...) are separate: those are audio-in
 # LLM bundles (LlmMetadata + an audio encoder), REPRODUCE.md "Qwen3-ASR-1.7B" and the other audio-in entries.
@@ -393,7 +410,13 @@ def run(cv, args, report, info, api, out_dir):
     names = sorted(set(names) | processor_files)
     report["decisions"]["source_files"] = names
     report["decisions"]["params"] = getattr(getattr(info, "safetensors", None), "total", None)
-    report["decisions"]["window"] = dict(WINDOWS[mt])
+    window = dict(WINDOWS[mt])
+    padding_window = PARAKEET_PADDING.get((args.model, sha)) if mt == "parakeet_tdt" else None
+    override = getattr(args, "parakeet_window", None)
+    if padding_window is not None:
+        window["input_sec"] = float(override) if override is not None else padding_window
+        report["decisions"]["infer_padding"] = True
+    report["decisions"]["window"] = window
     if side_env(["-V"]) is None:
         cv.fail("uv not found: the bundle and gate steps run in the asr/ environment", stage="gate",
                 code=2)
@@ -451,8 +474,10 @@ def run(cv, args, report, info, api, out_dir):
         export_snap, tokenizer = hf_dir, hf_dir / "tokenizer.model"
     exporter = EXPORTERS[mt]
     export_args = [str(export_snap), str(work)]
-    for k, v in WINDOWS[mt].items():
+    for k, v in window.items():
         export_args += ["--" + k.replace("_", "-"), str(v)]
+    if padding_window is not None:
+        export_args.append("--infer-padding")
     export_args += ["--recipe", args.recipe]
     check_args = []  # not in the lock: they choose the export's own checks, not the bytes
     if mt in ("cohere_asr_v2", "cohere_asr", "whisper"):
@@ -498,7 +523,12 @@ def run(cv, args, report, info, api, out_dir):
 
     report["stage"] = "bundle"
     bundle = out_dir / f"{name}_{args.recipe}.litertlm"
-    header = {"uuid": str(uuid.uuid5(uuid.NAMESPACE_URL, f"{args.model}@{sha}#asr-{args.recipe}#{toolchain['id']}")),
+    identity_key = toolchain["id"]
+    if padding_window is not None:
+        graph_sha = cv.sha256_file(work / f"asr_model_{args.recipe}.tflite")
+        meta_sha = cv.sha256_file(work / "speech2text_metadata.json")
+        identity_key = f"{graph_sha}#{meta_sha}"
+    header = {"uuid": str(uuid.uuid5(uuid.NAMESPACE_URL, f"{args.model}@{sha}#asr-{args.recipe}#{identity_key}")),
               "creation_timestamp": report["decisions"]["commit_date"]}
     pack_cmd = side_env([ASR_ENV / "pack_speech2text.py", work / f"asr_model_{args.recipe}.tflite", tokenizer,
                          work / "speech2text_metadata.json", bundle, "--uuid", header["uuid"],
@@ -575,6 +605,8 @@ def run(cv, args, report, info, api, out_dir):
         "built_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         "host": cv.host_info(),
     }
+    if override is not None:
+        lock["command"] += f" --parakeet-window {override}"
     if args.recipe == "int4":
         lock["recipe"]["quantization_recipe_sha256"] = cv.sha256_file(cv.INT4_RECIPE)
         report["decisions"]["int4_scale_floor"] = exp["decisions"]["int4_scale_floor"]

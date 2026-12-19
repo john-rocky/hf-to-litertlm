@@ -2702,6 +2702,8 @@ def convert_model(sources):
                          "or FLOAT16 weights with GPU cache and attention composites for other stock decoders")
     ap.add_argument("--granite-topk", choices=("native", "exact"),
                     help="Granite GPU router tie handling (defaults to HF2L_GRANITE_EXACT_TOPK)")
+    ap.add_argument("--parakeet-window", type=int, choices=(8,),
+                    help="restore the 8 second window on a pinned Parakeet padding export")
     ap.add_argument("--int4", action="store_true", help="alias of --recipe int4")
     ap.add_argument("--out", help="output dir (default: out/<name>)")
     ap.add_argument("--min-correct", type=int, default=6, help="chat question bar (of 8)")
@@ -2787,6 +2789,9 @@ def convert_model(sources):
                          "(default: the first by name), or the gate's speaker of a CustomVoice "
                          "checkpoint")
     args = ap.parse_args()
+    if args.parakeet_window is not None and (
+            args.task not in (None, "asr") or (args.model, args.revision) not in asr_route.PARAKEET_PADDING):
+        ap.error("--parakeet-window requires a listed Parakeet ASR model and its full --revision")
     if args.card_check and args.task not in (None, "text"):
         ap.error("--card-check is for text bundles")
     if not 0 < args.finer_int8_minutes < float("inf"):
