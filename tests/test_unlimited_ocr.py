@@ -61,7 +61,6 @@ def test_dispatch(tmp_path, spelling, flags):
 
 @pytest.mark.parametrize("change,extra,reason", [
     ({"sparse_attention_config": {"dash_router": "x"}}, set(), "second generation"),
-    ({}, {"dash_attention.py"}, "own Unlimited-OCR-2 recipe"),
     ({"quantization_config": {}}, set(), "quantization_config"),
     ({}, {"quantization_config.json"}, "quantization_config"),
     ({"hidden_size": 64}, set(), "tiny"),
@@ -98,12 +97,43 @@ def test_bad_tensor(tmp_path, key, dtype, reason):
     assert report["refusal"]["reason"] == "unlimited_source"
 
 
-def test_unknown_code(tmp_path):
+def test_unrelated_scripts(tmp_path):
     import unlimited_ocr_route as route
-    for file in route.AUTHOR:
-        (tmp_path / file).write_text("raise AssertionError()", encoding="utf-8")
-    with pytest.raises(ValueError, match="unknown remote code"):
-        route.inspect_metadata(tmp_path, set(route.AUTHOR), config())
+    scripts = {"dash_attention.py", "_sparse_base_impl.py", "custom_generate/generate.py",
+               "demo/example.py", "helper.py"} | {f"other/{i}.py" for i in range(20)}
+    tensors = {k: dict(dtype="BF16", shape=s) for k, s in route.shapes(config())}
+    with patch.object(route, "header", return_value=tensors), patch.object(route, "inspect_metadata", return_value={}):
+        rc, report = invoke(tmp_path, config(), FILES | scripts)
+    assert rc == 0
+    assert report["decisions"]["ignored_files"] == dict(count=len(scripts), names=sorted(scripts)[:20])
+
+
+def test_unknown_code(tmp_path):
+    import hashlib
+    import unlimited_ocr_route as route
+
+    stage = tmp_path / "source"
+    stage.mkdir()
+    original = tmp_path / "original"
+    original.write_bytes(b"original")
+    digest = hashlib.sha256(original.read_bytes()).hexdigest()
+    changed = "deepencoder.py"
+    for name in route.AUTHOR:
+        (tmp_path / name).write_bytes(b"unknown" if name == changed else b"original")
+    files = set(route.AUTHOR) | {"extra.py", "demo/example.py"}
+    with patch.dict(route.ORIGINAL, dict.fromkeys(route.AUTHOR, digest)), \
+            patch.dict(route.AUTHOR, dict.fromkeys(route.AUTHOR, {digest})), \
+            patch("huggingface_hub.hf_hub_download", return_value=original) as fetch:
+        modules = route.author_modules(tmp_path, files, stage)
+        fetch.assert_called_once_with(route.ORIGINAL_REPO, changed, revision=route.ORIGINAL_REVISION)
+        assert modules[changed] == dict(checkpoint_sha256=hashlib.sha256(b"unknown").hexdigest(),
+                                        selected_sha256=digest, copy="pinned original")
+        assert modules["conversation.py"]["copy"] == "checkpoint"
+        assert {f.name for f in stage.iterdir()} == set(route.AUTHOR)
+        assert all(f.read_bytes() == b"original" for f in stage.iterdir())
+        original.write_bytes(b"changed")
+        with pytest.raises(ValueError, match="SHA-256"):
+            route.author_modules(tmp_path, files)
 
 
 def test_ranges_and_shards():

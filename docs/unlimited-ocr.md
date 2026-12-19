@@ -65,8 +65,8 @@ sizes from validated headers including buffers. An unselected float copy
 adds no download cost. This proportional estimate cannot guarantee the
 peak of a new architecture.
 
-Converted layouts, quantized weights, tiny test models, unknown author code
-and incompatible prompt formats are refused. The second generation has
+Converted layouts, quantized weights, tiny test models and
+incompatible prompt formats are refused. The second generation has
 DASH attention and a separate recipe. A compatible source supplies its own
 `tokenizer.json` and single-turn template, either as Jinja or the verified
 `plain` conversation template used by the author's inference code.
@@ -76,9 +76,40 @@ in `tokenizer_config.json`. The known SHA-256 is
 `690dcec206a691b4876d70db7092b6b0ae14cb8b51396e4c89a25b777f5a6830`
 from the pinned Baidu revision. The tested finetune at
 `8fc26dce9ef6c0307a9067ee39a97ae15ccd1cbf` has no Jinja text and
-uses the hash-pinned `conversation.py` plain template. Only hash-checked
-Python modules are staged. The reference changes one image-mask device
-move for CPU inference.
+uses the hash-pinned `conversation.py` plain template. The reference changes one image-mask
+device move for CPU inference.
+
+### Which code runs
+
+The route keeps the checkpoint's config, tokenizer and weights. For each
+of the five modules below it uses the checkpoint copy only if its SHA-256
+is known. Otherwise it fetches that file from `baidu/Unlimited-OCR` at
+`17613a82366d5139300f00cf8984aef90dbfe57f` and checks its original SHA-256
+before staging it. A missing module also uses the original. The prompt
+and template requirements still apply. In `decisions.author_modules`,
+each entry gives the checkpoint SHA-256 (null if absent), the selected
+SHA-256 and the copy used, `checkpoint` or `pinned original`. The CPU check
+compares against this selected implementation. It says nothing about the
+behavior of any replaced code.
+
+The root `auto_map` can name `modeling_unlimitedocr.UnlimitedOCRConfig`
+for configuration and `modeling_unlimitedocr.UnlimitedOCRForCausalLM`
+for the model. The reference imports these classes directly from
+`modeling_unlimitedocr.py`. Its relative imports are `modeling_deepseekv2.py`,
+`configuration_deepseek_v2.py`, `deepencoder.py` and `conversation.py`.
+The decoder also imports that same configuration module. The vision
+export loads the selected `deepencoder.py` directly.
+
+In the pinned reference release (4.57.1), `configuration_utils.py` builds
+the explicit class from the local dictionary and `modeling_utils.py`
+constructs that model with the supplied config and local safetensors.
+Neither call uses the automatic class lookup in `models/auto/`. The
+nested language dictionary does not select classes. The tokenizer reads
+`tokenizer.json` directly. Only the five checked modules enter the private
+source directory, so even the optional `custom_generate/generate.py` lookup
+in `generation/utils.py` finds no script. Other root scripts and all
+subdirectory scripts stay out. `decisions.ignored_files` gives the count
+and first 20 sorted names of unrelated files.
 
 The route creates isolated environments under the converter environment's
 `uocr/` directory. The graph exporter uses the hand recipe's litert-torch

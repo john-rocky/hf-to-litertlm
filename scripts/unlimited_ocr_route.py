@@ -6,7 +6,6 @@ import os
 from pathlib import Path
 import re
 import shlex
-import shutil
 import struct
 import subprocess
 import sys
@@ -34,17 +33,25 @@ MAX_WEIGHT_BYTES = min(MEASURED_BYTES * 80 * 2**30 // 59_489_140_736,
 # baidu/Unlimited-OCR @ 17613a82366d5139300f00cf8984aef90dbfe57f.
 # The measured finetune uses the hash-pinned plain conversation below.
 CHAT_TEMPLATES = {"690dcec206a691b4876d70db7092b6b0ae14cb8b51396e4c89a25b777f5a6830"}
-AUTHOR = {
-    "configuration_deepseek_v2.py": {"b8470dd616ba8745fce6e27b093aef73a098863cc891b2477dcf9326a36000f7"},
-    "conversation.py": {"ec7b6ce89bcda643de1f43269ffa66a7b2e65dc3ed30e427958f776546b4ba03"},
-    "deepencoder.py": {"0ae2fb6d1e5ae8cf100fc32f854830acd08c821a0a1f23a94a76588c222ddcf2"},
-    "modeling_deepseekv2.py": {
-        "74e36e6bd0ba7bc565ef76464a99baa8e6bccb710ae9c1007b54ac30b855fa4c",
-        "321478937a2202ea2fd78f697224448b8452fce9fe01169510783dbbd9da3399"},
-    "modeling_unlimitedocr.py": {
-        "3894696d68197ad00e89f0963880645dfce49b1933a9f27e78fbc05983547a78",
-        "5abeb2f1095da8266e1e7642074feb65770c06c551e315dd2829a39be8518639"},
+ORIGINAL_REPO = "baidu/Unlimited-OCR"
+ORIGINAL_REVISION = "17613a82366d5139300f00cf8984aef90dbfe57f"
+ORIGINAL = {
+    "configuration_deepseek_v2.py": "b8470dd616ba8745fce6e27b093aef73a098863cc891b2477dcf9326a36000f7",
+    "conversation.py": "ec7b6ce89bcda643de1f43269ffa66a7b2e65dc3ed30e427958f776546b4ba03",
+    "deepencoder.py": "0ae2fb6d1e5ae8cf100fc32f854830acd08c821a0a1f23a94a76588c222ddcf2",
+    "modeling_deepseekv2.py": "74e36e6bd0ba7bc565ef76464a99baa8e6bccb710ae9c1007b54ac30b855fa4c",
+    "modeling_unlimitedocr.py": "3894696d68197ad00e89f0963880645dfce49b1933a9f27e78fbc05983547a78",
 }
+AUTHOR = {name: {digest} for name, digest in ORIGINAL.items()}
+AUTHOR["modeling_deepseekv2.py"].add("321478937a2202ea2fd78f697224448b8452fce9fe01169510783dbbd9da3399")
+AUTHOR["modeling_unlimitedocr.py"].add("5abeb2f1095da8266e1e7642074feb65770c06c551e315dd2829a39be8518639")
+ENTRY_POINTS = {
+    "AutoConfig": "modeling_unlimitedocr.UnlimitedOCRConfig",
+    "AutoModel": "modeling_unlimitedocr.UnlimitedOCRForCausalLM",
+    "AutoModelForCausalLM": "modeling_unlimitedocr.UnlimitedOCRForCausalLM",
+}
+METADATA = set(AUTHOR) | {"tokenizer.json", "config.json", "generation_config.json",
+                          "tokenizer_config.json", "chat_template.jinja", INDEX, "README.md", "LICENSE"}
 
 
 def supports(cfg):
@@ -52,7 +59,7 @@ def supports(cfg):
 
 
 def validate_config(cfg, files):
-    if cfg.get("sparse_attention_config") or files.intersection({"dash_attention.py", "_sparse_base_impl.py"}):
+    if cfg.get("sparse_attention_config"):
         raise ValueError("second generation has DASH decoder attention and its own Unlimited-OCR-2 recipe")
     configs = (cfg, cfg.get("language_config") or {}, cfg.get("text_config") or {})
     if "quantization_config.json" in files or any(
@@ -67,11 +74,28 @@ def validate_config(cfg, files):
         raise ValueError("model_type must be unlimited_ocr or unlimited-ocr")
     if "UnlimitedOCRForCausalLM" not in (cfg.get("architectures") or []):
         raise ValueError("architectures must include UnlimitedOCRForCausalLM")
-    # The author instantiates the top-level config. The exporter reads language_config.
+    # Only the root mapping declares entry points. The inner language
+    # dictionary is never passed to an automatic class loader.
+    entries = cfg.get("auto_map", {})
+    if not isinstance(entries, dict):
+        raise ValueError("invalid auto_map")
+    for key, target in entries.items():
+        if key not in ENTRY_POINTS or target != ENTRY_POINTS[key]:
+            raise ValueError(f"unsupported auto_map.{key}: {target!r}")
+    # The exporter merges language_config. The pinned constructor sees
+    # only root arguments and its own defaults for these graph settings.
+    root_defaults = dict(vocab_size=102400, hidden_size=4096, intermediate_size=11008,
+                         moe_intermediate_size=1407, num_hidden_layers=30, num_attention_heads=32,
+                         num_key_value_heads=32, n_shared_experts=None, n_routed_experts=None,
+                         num_experts_per_tok=None, first_k_dense_replace=0, topk_method="gready",
+                         use_mla=True, sliding_window_size=None, bos_token_id=100000, eos_token_id=100001,
+                         rope_theta=10000., rms_norm_eps=1e-6, max_position_embeddings=2048)
     c = dict(cfg)
     for k, v in cfg.get("language_config", {}).items():
         if k in ("auto_map", "architectures", "model_type", "torch_dtype", "dtype"):
             continue
+        if k not in cfg and k in root_defaults and v != root_defaults[k]:
+            raise ValueError(f"language_config.{k} differs from the root configuration")
         if k in cfg and cfg[k] != v:
             raise ValueError(f"language_config.{k} conflicts with {k}")
         c[k] = v
@@ -88,7 +112,8 @@ def validate_config(cfg, files):
         raise ValueError("num_attention_heads must give even RoPE width and unambiguous cache axes")
     required = dict(hidden_size=1280, num_key_value_heads=heads, sliding_window_size=128,
                     topk_method="greedy", use_mla=False, bos_token_id=0, eos_token_id=1)
-    defaults = dict(hidden_act="silu", scoring_func="softmax", norm_topk_prob=False, attention_bias=False,
+    defaults = dict(head_dim=c["hidden_size"] // heads, partial_rotary_factor=1.,
+                    hidden_act="silu", scoring_func="softmax", norm_topk_prob=False, attention_bias=False,
                     moe_layer_freq=1, routed_scaling_factor=1., rope_scaling=None, tie_word_embeddings=False,
                     ep_size=1, pretraining_tp=1, sliding_window=128, tile_tag="2D", global_view_pos="head")
     for key, expected in (required | defaults).items():
@@ -303,11 +328,33 @@ def generation_settings(cfg, generation):
                 context_margin=ocr_check.CONTEXT_MARGIN)
 
 
-def inspect_metadata(src, files, c):
+def author_modules(src, files, stage=None):
+    """Select by content twice, at inspection and when writing the private source tree."""
+    from huggingface_hub import hf_hub_download
+
+    modules = {}
+    for name, allowed in AUTHOR.items():
+        data = (src / name).read_bytes() if name in files else None
+        digest = hashlib.sha256(data).hexdigest() if data is not None else None
+        if digest in allowed:
+            copy, selected = "checkpoint", digest
+        else:
+            path = hf_hub_download(ORIGINAL_REPO, name, revision=ORIGINAL_REVISION)
+            data = Path(path).read_bytes()
+            selected = hashlib.sha256(data).hexdigest()
+            if selected != ORIGINAL[name]:
+                raise ValueError(f"pinned original SHA-256 mismatch for {name}")
+            copy = "pinned original"
+        modules[name] = dict(checkpoint_sha256=digest, copy=copy, selected_sha256=selected)
+        if stage is not None:
+            # Write the very bytes checked above. Never import from a snapshot.
+            (stage / name).write_bytes(data)
+    return modules
+
+
+def inspect_metadata(src, files, c, stage=None):
     from tokenizers import Tokenizer
-    for f in sorted(set(AUTHOR) | {n for n in files if n.endswith(".py")}):
-        if f not in files or f not in AUTHOR or hashlib.sha256((src / f).read_bytes()).hexdigest() not in AUTHOR[f]:
-            raise ValueError(f"missing or unknown remote code {f}")
+    modules = author_modules(src, files, stage)
     try:
         tok = Tokenizer.from_file(str(src / "tokenizer.json"))
     except Exception as exc:
@@ -344,7 +391,8 @@ def inspect_metadata(src, files, c):
         settings = generation_settings(c, gen)
     except Exception as exc:
         raise ValueError(f"generation settings: {exc}") from exc
-    return dict(template=source, instruction_ids=ids, prompt_tokens=277, prefill=278, **settings)
+    return dict(author_modules=modules, template=source, instruction_ids=ids,
+                prompt_tokens=277, prefill=278, **settings)
 
 
 def run(cv, args, report, info, api, out, cfg, files):
@@ -354,6 +402,8 @@ def run(cv, args, report, info, api, out, cfg, files):
     if isinstance(languages, str):
         languages = [languages]
     d = report["decisions"]
+    ignored = sorted(f for f in files if f not in METADATA and not f.lower().endswith(".safetensors"))
+    d["ignored_files"] = dict(count=len(ignored), names=ignored[:20])
     d.update(task="document", route=ROUTE, model_type=cfg.get("model_type"), license=card.get("license"),
              languages=languages, lock=True)
     report["stage"] = "gate"
@@ -366,8 +416,7 @@ def run(cv, args, report, info, api, out, cfg, files):
             raise ValueError("missing tokenizer.json")
         if not files.intersection({"chat_template.jinja", "tokenizer_config.json", "conversation.py"}):
             raise ValueError("missing chat template")
-        meta = sorted(files.intersection(set(AUTHOR) | {"tokenizer.json", "config.json", "generation_config.json",
-                      "tokenizer_config.json", "chat_template.jinja", INDEX, "README.md", "LICENSE"}))
+        meta = sorted(files & METADATA)
         index = json.loads(cv.hub_text(repo, INDEX, sha))["weight_map"] if INDEX in files else None
         mapping = inspect_weights(c, files, index, lambda f: header(repo, sha, f))
         src, cached = cv.download_source(report, repo, sha, meta, max_workers=3)
@@ -475,11 +524,9 @@ def convert(cv, args, report, api, out, c, mapping, meta):
         src = folder / "source"
         src.mkdir()
         for f in names:
-            if f in AUTHOR:
-                shutil.copyfile(snap / f, src / f)
-            else:
+            if f not in AUTHOR:
                 (src / f).symlink_to((snap / f).resolve())
-        metadata = inspect_metadata(src, set(meta), c)
+        metadata = inspect_metadata(snap, set(meta), c, stage=src)
         if any(report["decisions"][k] != v for k, v in metadata.items()):
             raise ValueError("metadata changed after preflight")
         if INDEX not in meta:
