@@ -192,6 +192,7 @@ REPO_COMMAND = "uv run python scripts/convert.py"
 COMMAND = PACKAGE_COMMAND if PACKAGE else REPO_COMMAND
 REPO_URL = "https://github.com/john-rocky/hf-to-litertlm"
 CAPPED_CHILD_ENV = "HF_TO_LITERTLM_CAPPED_CHILD"
+FUSED_WORK_ENV = "HF_TO_LITERTLM_FUSED_WORK"
 # PYTHONHASHSEED of every run (see the __main__ block); the lock records it
 HASH_SEED = os.environ.get("HF_TO_LITERTLM_HASH_SEED", "0")
 LOCK_VERSION = 1
@@ -2209,48 +2210,90 @@ def install_tokenizer_null_guard(report):
 
 
 def install_int4_scale_floor(report):
-    """int4 only: floor every blockwise 4-bit symmetric scale at 2^-14 before the weights are
-    quantized with it. litert-quantizer can return a zero or subnormal fp16 block scale for a
-    block of near-zero weights; XNNPACK prepares a blockwise int4 FULLY_CONNECTED layer only when
-    every scale is a normal float (std::isnormal), so one such block stops the CPU engine
-    ("scale 0.000000 at channel N"), and a zero scale also hides a w/0 payload. Which model gets
-    them cannot be told before the export. The floor is a no-op where every scale is normal.
-    Every caller (octav, naive_min_max, gptq) looks the function up as a module attribute at
-    call time, so replacing the attribute is enough. Channelwise and int8 requests pass through.
-    The counts go to convert_report.json decisions.int4_scale_floor."""
-    import numpy as np
-    from litert_quantizer.algorithms.uniform_quantize import uniform_quantize_tensor as uq
+    from gpu_form import install_int4_scale_floor as install
 
-    floor = np.float32(2.0 ** -14)
-    stats = {"floor": "2^-14", "tensors": 0, "scales": 0}
-    report["decisions"]["int4_scale_floor"] = stats
-    orig = uq.tensor_zp_scale_from_min_max
-
-    def floored(min_value, max_value, num_bits, symmetric, granularity, clipping_values=None, signed=True):
-        zp, scale = orig(min_value, max_value, num_bits, symmetric, granularity, clipping_values, signed=signed)
-        if uq.is_blockwise(granularity) and num_bits == 4:
-            if not symmetric:
-                raise ValueError("int4 scale floor: asymmetric blockwise int4 is not covered")
-            low = scale < floor
-            n = int(np.count_nonzero(low))
-            if n:
-                scale = np.where(low, floor, scale).astype(scale.dtype)
-                stats["tensors"] += 1
-                stats["scales"] += n
-                print(f"int4 scale floor 2^-14: {n} of {scale.size} block scales", flush=True)
-        return zp, scale
-
-    uq.tensor_zp_scale_from_min_max = floored
+    install(report)
 
 
 def run_capped(args, out_dir, *, bundle_stem=None):
-    """--max-minutes: rerun this command as a child and kill its process group
-    at the cap. The child keeps convert_report.json's `stage` current, so a kill
-    still names the stage it was in."""
+    """Supervise the plain child and give optional GPU forms their own time."""
+    with ExitStack() as stack:
+        fused_work = None
+        cleanup_failure = None
+        fused = getattr(args, "gpu_form", "off") == "retrofit+fused"
+        if fused:
+            cleanup_errors = []
+            try:
+                from gpu_form import clear_fused_gpu_form
+
+                clear_fused_gpu_form(out_dir)
+            except (Exception, SystemExit) as exc:
+                cleanup_errors.append(f"fused output cleanup failed: {exc}")
+            try:
+                retire_fused_report(out_dir)
+            except (Exception, SystemExit) as exc:
+                cleanup_errors.append(f"fused report cleanup failed: {exc}")
+            if cleanup_errors:
+                cleanup_failure = {"status": "skipped", "reason": ". ".join(cleanup_errors)}
+            else:
+                # The adapter merge can be large. Keep it on the output filesystem.
+                with suppress(OSError):
+                    out_dir.mkdir(parents=True, exist_ok=True)
+                    fused_work = Path(stack.enter_context(TemporaryDirectory(
+                        prefix=".gpu-fused-", dir=out_dir, ignore_cleanup_errors=True))).absolute()
+        try:
+            code, report, fused_result = run_plain_child(args, out_dir, bundle_stem, fused_work)
+        except (Exception, SystemExit, KeyboardInterrupt) as exc:
+            if fused:
+                report = {"model": args.model, "decisions": {}, "output_dir": str(out_dir)}
+                with suppress(OSError, ValueError):
+                    report.update(read_conversion_report(out_dir / "convert_report.json"))
+                record_fused_gpu_form(report, out_dir, cleanup_failure or gpu_form_failure(exc))
+            raise
+        if fused:
+            if cleanup_failure is not None:
+                fused_result = cleanup_failure
+            elif fused_result is None:
+                fused_result = fused_gpu_form_result(args, report, fused_work, exit_code=code)
+            record_fused_gpu_form(report, out_dir, fused_result)
+        return code
+
+
+def read_conversion_report(path):
+    report = json.loads(path.read_text())
+    if not isinstance(report, dict):
+        raise ValueError("expected a conversion report object")
+    return report
+
+
+def retire_fused_report(out_dir):
+    """Remove the old report entry before the child can inherit or preserve it."""
+    path = out_dir / "convert_report.json"
+    try:
+        report = read_conversion_report(path)
+    except (OSError, ValueError):
+        return
+    if "gpu_form_fused" in report:
+        del report["gpu_form_fused"]
+        try:
+            write_json(path, report)
+        except OSError:
+            # A report that cannot be updated must not advertise a retired file.
+            path.unlink(missing_ok=True)
+
+
+def run_plain_child(args, out_dir, bundle_stem, fused_work):
+    """Return the plain exit code, report, and any reason to skip fused export."""
     import signal
     run_id = uuid.uuid4().hex
     env = dict(os.environ, **{CAPPED_CHILD_ENV: run_id})
-    retrofit = getattr(args, "gpu_form", "off") == "retrofit"
+    mode = getattr(args, "gpu_form", "off")
+    fused = mode == "retrofit+fused"
+    retrofit = mode in ("retrofit", "retrofit+fused")
+    if fused:
+        env.pop(FUSED_WORK_ENV, None)
+        if fused_work is not None:
+            env[FUSED_WORK_ENV] = str(fused_work)
     if retrofit:
         path = out_dir / "convert_report.json"
 
@@ -2261,20 +2304,21 @@ def run_capped(args, out_dir, *, bundle_stem=None):
 
         previous = report_stamp() if bundle_stem is not None else None
     t0 = time.time()
-    if getattr(args, "card_check", False):
+    timeout_seconds = args.max_minutes * 60 if args.max_minutes else None
+    if getattr(args, "card_check", False) and timeout_seconds is not None:
         from card_check import CAPPED_DEADLINE_ENV
 
-        env[CAPPED_DEADLINE_ENV] = str(time.monotonic() + args.max_minutes * 60)
+        env[CAPPED_DEADLINE_ENV] = str(time.monotonic() + timeout_seconds)
     proc = subprocess.Popen([sys.executable, *sys.argv], env=env, start_new_session=True)
     try:
-        code = proc.wait(timeout=args.max_minutes * 60)
+        code = proc.wait(timeout=timeout_seconds)
     except subprocess.TimeoutExpired:
         os.killpg(proc.pid, signal.SIGKILL)
         proc.wait()
         code = None
     else:
         if not retrofit:
-            return code
+            return code, None, None
     if retrofit:
         previous_report = previous is not None and previous == report_stamp()
         if code is not None:
@@ -2283,43 +2327,65 @@ def run_capped(args, out_dir, *, bundle_stem=None):
             try:
                 if previous_report:
                     raise ValueError("conversion did not publish a report")
-                report = json.loads(path.read_text())
-                if not isinstance(report, dict):
-                    raise ValueError("expected a conversion report object")
+                report = read_conversion_report(path)
             except (OSError, ValueError) as exc:
                 with suppress(Exception, SystemExit):
                     from gpu_form import clear_gpu_form
                     clear_gpu_form(out_dir, bundle_stem)
                 print_gpu_form(gpu_form_failure(exc))
+                if fused:
+                    report = {"model": args.model, "decisions": {}}
+                    with suppress(OSError, ValueError):
+                        report = read_conversion_report(path)
+                    result = gpu_form_failure(exc)
+                    report.update(output_dir=str(out_dir), gpu_form=result)
+                    return code, report, {"status": "failed", "reason": f"conversion report: {result['reason']}"}
             else:
+                if fused:
+                    report.pop("gpu_form_fused", None)
                 finish_gpu_form_report(args, report, bundle_stem=bundle_stem, exit_code=code)
-            return code
+                return code, report, None
+            return code, None, None
     else:
         path = out_dir / "convert_report.json"
-    report = (json.loads(path.read_text()) if path.exists()
-              else {"model": args.model, "decisions": {}})
+    timeout = f"timeout after {args.max_minutes:g} min (--max-minutes)"
+    try:
+        if path.exists():
+            report = read_conversion_report(path) if fused else json.loads(path.read_text())
+        else:
+            report = {"model": args.model, "decisions": {}}
+    except (OSError, ValueError) as exc:
+        if not fused:
+            raise
+        report = {"model": args.model, "decisions": {}}
+        timeout += f", could not read conversion report: {exc}"
     if retrofit:
         report.pop("gpu_form", None)
+    if fused:
+        report.pop("gpu_form_fused", None)
+        report.setdefault("model", args.model)
     report["output_dir"] = str(out_dir)
-    timeout = f"timeout after {args.max_minutes:g} min (--max-minutes)"
     private = next(out_dir.glob(f".finer-{run_id}-*/convert_report.json"), None)
     if private and ((private.parent / "publish.json").exists() or "finer_int8" in report):
-        print(format_line("bundle", f"{timeout}, possibly half-published finer int8 rebuild",
+        reason = f"{timeout}, possibly half-published finer int8 rebuild"
+        print(format_line("bundle", reason,
                           "inspect the public files and .stock copies"), file=sys.stderr)
-        return 3
+        return 3, report, {"status": "not_applicable", "reason": reason}
     current = json.loads(private.read_text()) if private else report
     error = failure(current.get("stage") or "fetch", timeout, seconds=round(time.time() - t0),
                     toolchain=(report.get("toolchain") or {}).get("id"))
     if private:
-        record_finer_failure(report, current, error)
+        with (suppress(OSError, ValueError) if fused else nullcontext()):
+            record_finer_failure(report, current, error)
         print(error["line"], file=sys.stderr)
         if retrofit:
             finish_gpu_form_report(args, report, bundle_stem=bundle_stem, exit_code=3)
-        return 3
+        return 3, report, {"status": "not_applicable", "reason": timeout}
     report["status"] = "failed"
     report["failure"] = error
     retire_report_identities(report, keep_build_locks=getattr(args, "check", False))
-    write_report(report)
+    with (suppress(OSError, ValueError) if fused else nullcontext()):
+        write_report(report)
     if retrofit:
         with suppress(OSError, ValueError):
             print(report["failure"]["line"], file=sys.stderr)
@@ -2327,7 +2393,7 @@ def run_capped(args, out_dir, *, bundle_stem=None):
         finish_gpu_form_report(args, report, bundle=bundle, bundle_stem=bundle_stem, exit_code=3)
     else:
         print(report["failure"]["line"], file=sys.stderr)
-    return 3
+    return 3, report, {"status": "not_applicable", "reason": timeout}
 
 
 def curated_key(model_id):
@@ -2755,8 +2821,9 @@ def convert_model(sources):
     ap.add_argument("--no-gate", action="store_true",
                     help="build and lock only, no exit gate and no check "
                          "(scripts/verify_lock.py rebuilds this way). Waraqa always runs its ONNX checks; OpenOCRv2 refuses it.")
-    ap.add_argument("--gpu-form", choices=("off", "retrofit"), default="off",
-                    help="also make and verify a GPU composite bundle after an int8/int4 text conversion passes")
+    ap.add_argument("--gpu-form", choices=("off", "retrofit", "retrofit+fused"), default="off",
+                    help="make a GPU composite bundle after an int8/int4 text conversion passes; "
+                         "retrofit+fused also tries a fused Qwen3 export with GPU_FORM_FUSED_PY")
     ap.add_argument("--upsample", choices=("transpose", "subpixel"),
                     help="BEN3 upsamplers (default: transpose). Subpixel uses CONV_2D and DEPTH_TO_SPACE in float32.")
     ap.add_argument("--parler-max-length", type=int, choices=(parler_route.SHORT_LENGTH, parler_route.MAX_LENGTH),
@@ -2907,10 +2974,12 @@ def convert_model(sources):
     if args.smoke and args.max_minutes is None:
         args.max_minutes = 45
     retrofit = args.gpu_form == "retrofit"
-    if retrofit:
+    fused = args.gpu_form == "retrofit+fused"
+    fused_work = os.environ.get(FUSED_WORK_ENV) if fused else None
+    if retrofit or fused:
         bundle_stem = f"{name}_{args.recipe}"
-    if args.max_minutes and not os.environ.get(CAPPED_CHILD_ENV):
-        if retrofit:
+    if (args.max_minutes or fused) and not os.environ.get(CAPPED_CHILD_ENV):
+        if retrofit or fused:
             sys.exit(run_capped(args, out_dir, bundle_stem=bundle_stem))
         sys.exit(run_capped(args, out_dir))
     if args.finer_int8_lock:
@@ -3165,9 +3234,13 @@ def convert_model(sources):
         if gpu:
             check_gpu_family(report, base_cfg)
         if not args.check:
-            merged_dir = download_and_merge_adapter(report, args.model, base_id, out_dir,
+            private_merge = (fused_work and base_cfg.get("model_type") == "qwen3"
+                             and args.recipe in ("int4", "int8")
+                             and not (args.keep_merged or args.no_gate or args.smoke or args.curated))
+            merge_root = Path(fused_work) if private_merge else out_dir
+            merged_dir = download_and_merge_adapter(report, args.model, base_id, merge_root,
                                                     sha, base_info.sha)
-            if not args.keep_merged:
+            if not (args.keep_merged or private_merge):
                 sources.callback(cleanup_source, merged_dir, "merged", report)
     elif not any(f.endswith(".safetensors") or f.endswith(".bin") for f in files):
         refuse(report, "no_weights",
@@ -3516,6 +3589,14 @@ def convert_model(sources):
         if args.int4:
             install_int4_scale_floor(report)
 
+    # Adapter builds have no stock lock to supply the digest at handoff time.
+    # Capture the int4 recipe used by the plain export before it starts.
+    adapter_recipe_digest = None
+    if (fused_work and is_adapter and not (recipe or remote)
+            and src_cfg.get("model_type") == "qwen3" and args.recipe == "int4"):
+        with suppress(Exception, SystemExit):
+            adapter_recipe_digest = recipe_sha256(export_kwargs["quantization_recipe"])
+
     export_task = None
     gpt2_entered = False
 
@@ -3659,6 +3740,19 @@ def convert_model(sources):
         if is_adapter:
             family_source["base"] = {"repo": base_id, "revision": base_info.sha}
     report["bundle"] = str(bundle)
+    if (fused_work and (stock_lock or is_adapter) and not (recipe or remote)
+            and src_cfg.get("model_type") == "qwen3"):
+        def handoff_on_pass(_type, exc, _tb):
+            if isinstance(exc, SystemExit) and exc.code == 0 and gpu_form_skip_reason(args, report) is None:
+                work = Path(fused_work)
+                try:
+                    write_fused_handoff(work, report, export_src, src_cfg, export_kwargs["quantization_recipe"], lock,
+                                        plain_recipe_digest=adapter_recipe_digest)
+                except Exception as err:
+                    with suppress(OSError):
+                        write_json(work / "handoff.json", {"error": str(err) or type(err).__name__})
+
+        sources.push(handoff_on_pass)
     if args.card_check and export_task in (None, "text_generation"):
         public_report = report
         # The stock report stays public if the retry fails. Run once, against
@@ -3707,6 +3801,7 @@ def convert_model(sources):
             retry_gate = finish_conversion(args, report, out_dir, candidate, retry_lock, retry_path,
                                            gate_backend=gate_backend, is_think=is_think)
         publish_finer_retry(report, candidate, stage / "gate.json", retry_path)
+        lock = retry_lock
         public_report = report
     print(f"{report['status']}: {bundle} ({report['bundle_bytes']:,} B); "
           f"report: {out_dir / 'convert_report.json'}", flush=True)
@@ -4112,10 +4207,10 @@ def gpu_form_skip_reason(args, report):
     return None
 
 
-def print_gpu_form(result):
+def print_gpu_form(result, *, label="gpu_form"):
     detail = result.get("file") or result.get("reason") or ""
     try:
-        print(f"gpu_form: {result['status']} {' '.join(detail.splitlines())}", flush=True)
+        print(f"{label}: {result['status']} {' '.join(detail.splitlines())}", flush=True)
     except (OSError, ValueError):
         # Discard any buffered output so Python's shutdown flush preserves the exit code.
         with suppress(AttributeError, OSError, ValueError), open(os.devnull, "w") as sink:
@@ -4150,6 +4245,91 @@ def finish_gpu_form_report(args, report, *, bundle=None, bundle_stem=None, gate=
         with suppress(Exception, SystemExit):
             write_report(report)
     print_gpu_form(report["gpu_form"])
+
+
+def write_fused_handoff(work, report, checkpoint, config, quantization_recipe, lock, *, plain_recipe_digest=None):
+    """Pass the final bundle identity and its effective source and recipe to the parent."""
+    checkpoint = Path(checkpoint).absolute()
+    layers = config.get("num_hidden_layers")
+    if type(layers) is not int or layers < 1 or not (checkpoint / "config.json").is_file():
+        raise ValueError("expected a local Qwen3 checkpoint and a positive pinned layer count")
+    recipe = {"id": report["recipe"], "value": quantization_recipe}
+    locked = lock["recipe"] if lock else {}
+    if picked := locked.get("picked_layers"):
+        staged = work / FINER_RECIPE
+        digest = write_private_finer_recipe(staged, picked)
+        if digest != locked["quantization_recipe_sha256"]:
+            raise ValueError("finer int8 recipe SHA-256 differs from the final lock")
+        recipe.update(value=str(staged), sha256=digest)
+    elif quantization_recipe.endswith(".json"):
+        staged = work / Path(quantization_recipe).name
+        shutil.copyfile(quantization_recipe, staged)
+        digest = sha256_file(staged)
+        expected = locked.get("quantization_recipe_sha256") if lock else plain_recipe_digest
+        if not expected or digest != expected:
+            raise ValueError("quantization recipe SHA-256 differs from or is missing for the plain export")
+        recipe.update(value=str(staged), sha256=digest)
+    else:
+        recipe["sha256"] = locked.get("quantization_recipe_sha256") or recipe_sha256(quantization_recipe)
+    write_json(work / "handoff.json", {
+        "checkpoint": str(checkpoint), "model_type": config["model_type"], "layers": layers,
+        "recipe": recipe, "plain_sha256": report["bundle_sha256"],
+    })
+
+
+def fused_gpu_form_result(args, report, work, *, exit_code=0):
+    out_dir = None
+    try:
+        from gpu_form import FUSED_PY_ENV, clear_fused_gpu_form, make_fused_gpu_form
+
+        out_dir = Path(report["output_dir"])
+        bundle = Path(report["bundle"]) if isinstance(report.get("bundle"), str) else None
+        reason = gpu_form_skip_reason(args, report)
+        model_type = (report.get("decisions") or {}).get("model_type")
+        python = os.environ.get(FUSED_PY_ENV)
+        if reason or exit_code or bundle is None:
+            result = {"status": "not_applicable", "reason": reason or (
+                f"conversion exited {exit_code}" if exit_code else "no bundle from the text conversion")}
+        elif model_type != "qwen3":
+            result = {"status": "not_applicable", "reason": f"model_type {model_type!r} requires exact 'qwen3' for fused export"}
+        elif not python:
+            result = {"status": "skipped", "reason": f"{FUSED_PY_ENV} is unset"}
+        else:
+            if work is None:
+                raise ValueError("could not create the private fused export handoff directory")
+            path = work / "handoff.json"
+            if not path.is_file():
+                raise ValueError("plain conversion did not hand off a verified local checkpoint for fused export")
+            handoff = json.loads(path.read_text())
+            if error := handoff.get("error"):
+                raise ValueError(error)
+            if handoff["model_type"] != model_type or handoff["recipe"]["id"] != args.recipe:
+                raise ValueError("fused export handoff does not match the conversion model type or recipe")
+            result = make_fused_gpu_form(bundle, out_dir, report, handoff, python)
+    except (Exception, SystemExit) as exc:
+        result = gpu_form_failure(exc)
+        if out_dir is not None:
+            with suppress(Exception, SystemExit):
+                clear_fused_gpu_form(out_dir)
+    return result
+
+
+def record_fused_gpu_form(report, out_dir, result):
+    """Only the parent publishes the fused result, after its gate has decided."""
+    report["output_dir"] = str(out_dir)
+    report["gpu_form_fused"] = result
+    try:
+        write_report(report)
+    except (Exception, SystemExit) as exc:
+        report.pop("gpu_form_fused", None)
+        if result["status"] == "made":
+            with suppress(Exception, SystemExit):
+                from gpu_form import clear_fused_gpu_form
+                clear_fused_gpu_form(out_dir)
+        with suppress(OSError, ValueError):
+            retire_fused_report(out_dir)
+        result = gpu_form_failure(exc)
+    print_gpu_form(result, label="gpu_form_fused")
 
 
 FINER_RECIPE = "recipe-0.1.json"
@@ -4943,9 +5123,8 @@ def recipe_sha256(recipe):
     recipe (the export calls recipe_lib.<name>())."""
     if recipe.endswith(".json"):
         return sha256_file(recipe)
-    from litert_quantizer import recipe as recipe_lib
-    canon = json.dumps(getattr(recipe_lib, recipe)(), sort_keys=True, default=str)
-    return hashlib.sha256(canon.encode()).hexdigest()
+    from quant_recipes import named_recipe_sha256
+    return named_recipe_sha256(recipe)
 
 
 def host_info():

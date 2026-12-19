@@ -1,5 +1,15 @@
 """Shared LiteRT quantization recipes."""
 from contextlib import contextmanager
+import hashlib
+import json
+
+
+def named_recipe_sha256(name):
+    """Hash the canonical JSON of a recipe resolved in this environment."""
+    from litert_quantizer import recipe as recipe_lib
+
+    canon = json.dumps(getattr(recipe_lib, name)(), sort_keys=True, default=str)
+    return hashlib.sha256(canon.encode()).hexdigest()
 
 
 def fp16_recipe():

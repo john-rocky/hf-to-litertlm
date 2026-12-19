@@ -15,6 +15,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 import check_bundle
@@ -24,6 +26,7 @@ import litert_lm_cli_verifier
 from verify_quality import QUESTIONS, SUFFIX
 from tools.gpu_graph import gpu_graph_retrofit as retrofit
 from tools.gpu_graph.test_litertlm_section_swap import T, write_old
+from test_card_check import conversion, cv
 
 
 def attention_graph():
@@ -571,6 +574,680 @@ class ConverterGpuFormRegressions(unittest.TestCase):
             self.assertFalse(current.exists())
             self.assertFalse((form_dir / "gpu_form.json").exists())
             self.assertFalse((form_dir / "gpu_form_retrofit.json").exists())
+
+
+def fused_graph(*, missing=None, extra_bmm=False, omit=None):
+    fb, op = retrofit.fb, retrofit.OP
+    model = fb.ModelT(version=3, buffers=[fb.BufferT()], subgraphs=[], operatorCodes=[], signatureDefs=[])
+    required = ("odml.sdpa_transposed", "odml.qkv_norm_rope", "odml.swiglu", "odml.cache_update")
+    for key in ("prefill_128", "prefill_1024", "decode", "decode_1"):
+        if key == omit:
+            continue
+        graph = fb.SubGraphT(name=key, tensors=[], inputs=[], outputs=[], operators=[])
+        names = list(required) * 2
+        if key == "prefill_1024" and missing:
+            names.remove(missing)
+        if key == "decode_1" and extra_bmm:
+            names.append("odml.runtime_bmm")
+        for name in names:
+            template = retrofit.make_op(model, op.STABLEHLO_COMPOSITE, [], [])
+            graph.operators.append(retrofit.composite_op(model, template, name, 0, {}, [], []))
+        model.signatureDefs.append(fb.SignatureDefT(signatureKey=key, subgraphIndex=len(model.subgraphs)))
+        model.subgraphs.append(graph)
+    return retrofit.pack_model(model)
+
+
+@pytest.fixture
+def fused(tmp_path, monkeypatch):
+    from litert_lm_builder.runtime.proto.llm_metadata_pb2 import LlmMetadata
+
+    base = tmp_path / "model_int8.litertlm"
+    metadata = LlmMetadata(max_num_tokens=1543, jinja_prompt_template="final template")
+    metadata.start_token.token_ids.ids.append(7)
+    metadata.stop_tokens.add().token_ids.ids.append(8)
+    metadata.sampler_params.k = 23
+    metadata.channels.add(channel_name="thought")
+    write_old(base, [(T.LlmMetadataProto, None, metadata.SerializeToString())])
+    checkpoint = tmp_path / "snapshots" / ("f" * 40)
+    checkpoint.mkdir(parents=True)
+    cfg = {"model_type": "qwen3", "num_hidden_layers": 2}
+    (checkpoint / "config.json").write_text(json.dumps(cfg))
+    report = dict(output_dir=str(tmp_path), bundle=str(base), recipe="int8", status="converted_pass",
+                  bundle_sha256=gpu_form.sha256(base), decisions={"task": "text", "model_type": "qwen3"})
+    handoff = dict(checkpoint=str(checkpoint), model_type="qwen3", layers=2, plain_sha256=report["bundle_sha256"],
+                   recipe={"id": "int8", "value": "dynamic_wi8_afp32", "sha256": "a" * 64})
+    folder = tmp_path / "gpu_form_fused"
+    folder.mkdir()
+    destination = folder / "model_int8_fused.litertlm"
+    destination.write_bytes(b"stale")
+    verify = Mock(return_value=("same\nreply", None))
+    monkeypatch.setattr(gpu_form, "run_verifier", verify)
+    return SimpleNamespace(base=base, out=tmp_path, metadata=metadata, cfg=cfg, checkpoint=checkpoint,
+                           report=report, handoff=handoff, folder=folder, destination=destination, verify=verify)
+
+
+@pytest.mark.parametrize(("case", "reason", "matches"), [
+    ("ok", None, 8),
+    ("metadata", "metadata", 0),
+    ("composite", "prefill_1024", 0),
+    ("runtime_bmm", "decode_1", 0),
+    ("signature", "prefill_1024", 0),
+    ("blank", "7/8", 7),
+    ("unequal", "7/8", 7),
+    ("timeout", "timed out", 0),
+    ("failed", "export failed", 0),
+])
+def test_fused_gates_and_publication(fused, monkeypatch, case, reason, matches):
+    def export(python, options, work, *, int4):
+        assert python == "/configured/fused-python"
+        assert not int4
+        assert options["model"] == str(fused.checkpoint)
+        assert options["prefill_lengths"] == [128, 1024]
+        assert options["cache_length"] == 32768
+        for flag in ("enable_gpu_dynamic_cache", "apply_gpu_composites", "use_bool_mask", "fuse_qkv",
+                     "fuse_gate_up", "use_swiglu_composite", "use_rope_composite", "use_sdpa_composite",
+                     "use_qkv_norm_rope_composite", "bundle_litert_lm"):
+            assert options[flag] is True
+        assert options["quantization_recipe"] == "dynamic_wi8_afp32"
+        assert options["llm_metadata_max_num_tokens_override"] == 1543
+        override = Path(options["litert_lm_llm_metadata_override"])
+        assert override.suffix == ".pb" and override.parent == work
+        metadata = fused.metadata.FromString(override.read_bytes())
+        assert metadata == fused.metadata
+        if case == "metadata":
+            metadata.stop_tokens[0].token_ids.ids[0] = 9
+        elif case == "timeout":
+            raise subprocess.TimeoutExpired([python], 900)
+        elif case == "failed":
+            raise ValueError("export failed")
+        graph = fused_graph(missing="odml.sdpa_transposed" if case == "composite" else None,
+                            extra_bmm=case == "runtime_bmm",
+                            omit="prefill_1024" if case == "signature" else None)
+        write_old(Path(options["output_dir"]) / "model.litertlm", [
+            (T.LlmMetadataProto, None, metadata.SerializeToString()),
+            (T.TFLiteModel, "unrelated", b"not a FlatBuffer"),
+            (T.TFLiteModel, "tf_lite_prefill_decode", graph),
+        ])
+        return {"commit": "f" * 40, "version": "0.12.0",
+                "quantization_recipe_sha256": fused.handoff["recipe"]["sha256"]}
+
+    monkeypatch.setattr(gpu_form, "run_fused_export", export)
+    if case in ("blank", "unequal"):
+        first = " \n" if case == "blank" else "same\nreply"
+        second = " \n" if case == "blank" else "same\nreply "
+        fused.verify.side_effect = [(first, None)] + [("same\nreply", None)] * 7 + [
+            (second, None)] + [("same\nreply", None)] * 7
+
+    result = gpu_form.make_fused_gpu_form(fused.base, fused.out, fused.report, fused.handoff,
+                                         "/configured/fused-python")
+
+    assert json.loads((fused.folder / "gpu_form.json").read_text()) == result
+    assert result["cpu_answers"]["equal"] == matches
+    assert result["base_sha256"] == fused.report["bundle_sha256"]
+    if reason:
+        assert result["status"] == "failed" and reason in result["reason"]
+        assert result["file"] is None and not fused.destination.exists()
+        if not matches:
+            fused.verify.assert_not_called()
+    else:
+        assert result["status"] == "made"
+        assert result["file"] == fused.destination.name and result["dir"] == fused.folder.name
+        assert result["sha256"] == gpu_form.sha256(fused.destination)
+        assert result["tool"]["commit"] == "f" * 40
+        assert result["composites"]["prefill_128"]["odml.sdpa_transposed"] == 2
+        assert result["composites"]["prefill_1024"]["odml.qkv_norm_rope"] == 2
+        assert [call.args[2] for call in fused.verify.call_args_list] == [q + SUFFIX for _, q, _ in QUESTIONS] * 2
+        assert all(call.kwargs == {"backend": "cpu", "max_output_tokens": 256}
+                   for call in fused.verify.call_args_list)
+
+
+@pytest.mark.parametrize(("flags", "model_type", "reason"), [
+    (["--check"], "qwen3", "--check"),
+    (["--no-gate"], "qwen3", "--no-gate"),
+    (["--smoke"], "qwen3", "--smoke"),
+    (["--curated"], "qwen3", "--curated"),
+    (["--task", "vlm"], "qwen3", "task vlm"),
+    (["--recipe", "int8-wo"], "qwen3", "recipe int8-wo"),
+    ([], "qwen3_5", "qwen3_5"),
+    ([], "Qwen3", "Qwen3"),
+    ([], "qwen3", "GPU_FORM_FUSED_PY"),
+])
+def test_fused_skips_and_removes_stale_file(fused, monkeypatch, flags, model_type, reason):
+    parser = SimpleNamespace(model="org/model", task="text", recipe="int8", gpu_form="retrofit+fused", max_minutes=None)
+    for i, flag in enumerate(flags):
+        if flag in ("--task", "--recipe"):
+            setattr(parser, flag[2:], flags[i + 1])
+        elif flag.startswith("--"):
+            setattr(parser, flag[2:].replace("-", "_"), True)
+    fused.report["decisions"].update(task=parser.task, model_type=model_type)
+    (fused.folder / "gpu_form.json").write_text('{"status":"made"}')
+    monkeypatch.delenv("GPU_FORM_FUSED_PY", raising=False)
+    export = Mock()
+    monkeypatch.setattr(gpu_form, "make_fused_gpu_form", export)
+    monkeypatch.setattr(gpu_form, "make_gpu_form", Mock(return_value={"status": "made"}))
+
+    def wait(timeout):
+        assert not fused.folder.exists()
+        convert.write_report(fused.report)
+        return 0
+
+    monkeypatch.setattr(convert.subprocess, "Popen", Mock(return_value=SimpleNamespace(wait=wait)))
+    assert convert.run_capped(parser, fused.out, bundle_stem=fused.base.stem) == 0
+
+    result = json.loads((fused.out / "convert_report.json").read_text())["gpu_form_fused"]
+    assert result["status"] in ("skipped", "not_applicable") and reason in result["reason"]
+    assert not fused.destination.exists()
+    export.assert_not_called()
+
+
+@pytest.mark.parametrize("kind", ["int4", "finer-int8", "adapter"])
+def test_fused_child_hands_off_verified_source_and_winning_recipe(conversion, cv, tmp_path, monkeypatch, kind):
+    work = tmp_path / "private"
+    work.mkdir()
+    monkeypatch.setenv(cv.CAPPED_CHILD_ENV, "b" * 32)
+    monkeypatch.setenv("HF_TO_LITERTLM_FUSED_WORK", str(work))
+    monkeypatch.setenv("GPU_FORM_FUSED_PY", "/configured/fused-python")
+    conversion.cfg.update(model_type="qwen3", num_hidden_layers=2)
+    (tmp_path / "config.json").write_text(json.dumps(conversion.cfg))
+    source = tmp_path
+    flags = ["--gpu-form", "retrofit+fused"]
+    recipe = "int8"
+    if kind == "int4":
+        recipe = "int4"
+        flags += ["--recipe", recipe]
+        monkeypatch.setattr(cv, "install_int4_scale_floor", Mock())
+        monkeypatch.setattr(cv, "recipe_sha256", lambda path: gpu_form.sha256(Path(path)))
+    elif kind == "finer-int8":
+        conversion.gates.extend([5, 8])
+        monkeypatch.setattr(cv, "measure_finer_int8", lambda args, report, *a: (
+            report["finer_int8"].update(picked=["layer"]) or {"layer": ["down_proj"]}))
+    else:
+        base = dict(conversion.cfg)
+        conversion.cfg["model_type"] = "not-the-base"
+        conversion.info.siblings = [SimpleNamespace(rfilename=file)
+                                    for file in ("adapter_config.json", "adapter_model.safetensors")]
+
+        def vet(report, *_args, **_kwargs):
+            report["decisions"].update(model_type="qwen3", adapter_base="org/base")
+            return "org/base", conversion.info, base, None
+
+        def merge(report, model, base_id, out, sha, base_sha):
+            assert (base_id, base_sha) == ("org/base", conversion.info.sha)
+            dest = out / "merged"
+            dest.mkdir()
+            (dest / "config.json").write_text(json.dumps(base))
+            return dest
+
+        monkeypatch.setattr(cv, "vet_adapter_base", vet)
+        monkeypatch.setattr(cv, "download_and_merge_adapter", merge)
+
+    report = json.loads(conversion.run(*flags))
+    handoff = json.loads((work / "handoff.json").read_text())
+
+    assert report["status"] == "converted_pass"
+    assert Path(report["lock"]).is_file()
+    assert "gpu_form" not in report and "gpu_form_fused" not in report
+    assert handoff["plain_sha256"] == report["bundle_sha256"] == gpu_form.sha256(Path(report["bundle"]))
+    assert handoff["model_type"] == "qwen3" and handoff["layers"] == 2
+    checkpoint = Path(handoff["checkpoint"])
+    assert checkpoint == source if kind != "adapter" else checkpoint.is_relative_to(work)
+    assert (checkpoint / "config.json").is_file()
+    assert handoff["recipe"]["id"] == recipe
+    value = handoff["recipe"]["value"]
+    if kind == "adapter":
+        assert value == cv.RECIPES["int8"]
+    else:
+        assert Path(value).is_relative_to(work)
+        assert handoff["recipe"]["sha256"] == gpu_form.sha256(Path(value))
+        if kind == "int4":
+            assert Path(value).read_bytes() == Path(cv.RECIPES["int4"]).read_bytes()
+            lock = json.loads(Path(report["lock"]).read_text())
+            assert handoff["recipe"]["sha256"] == lock["recipe"]["quantization_recipe_sha256"]
+        else:
+            assert json.loads(Path(value).read_text()) == {"layer": ["down_proj"]}
+            assert Path(report["bundle"]).read_bytes() == b"rebuilt"
+
+
+@pytest.mark.parametrize(("minutes", "error"), [(None, None), (2, "failure"), (None, "timeout")])
+def test_combined_parent_preserves_pass_and_records_both_siblings(fused, monkeypatch, minutes, error):
+    args = SimpleNamespace(model="org/model", recipe="int8", task="text", gpu_form="retrofit+fused",
+                           max_minutes=minutes)
+    monkeypatch.setenv("GPU_FORM_FUSED_PY", "/configured/fused-python")
+    order = []
+    retrofit_result = dict(status="made", dir="gpu_form", file="model_int8_composites.litertlm", sha256="retrofit",
+                           base_sha256=fused.report["bundle_sha256"])
+    fused_result = dict(status="made", dir="gpu_form_fused", file=fused.destination.name, sha256="fused",
+                        base_sha256=fused.report["bundle_sha256"])
+
+    def start(*_args, env, **_kwargs):
+        work = Path(env["HF_TO_LITERTLM_FUSED_WORK"])
+        assert work.stat().st_mode & 0o077 == 0
+
+        def wait(timeout):
+            assert timeout == (minutes * 60 if minutes else None)
+            convert.write_report(fused.report)
+            (work / "handoff.json").write_text(json.dumps(fused.handoff))
+            order.append("plain")
+            return 0
+
+        order.append(work)
+        return SimpleNamespace(wait=wait)
+
+    def retrofit_sibling(*_args):
+        assert order[1:] == ["plain"]
+        order.append("retrofit")
+        return retrofit_result
+
+    def fused_sibling(bundle, out, report, handoff, python):
+        assert order[1:] == ["plain", "retrofit"]
+        assert not fused.destination.exists()
+        assert (bundle, out, handoff, python) == (fused.base, fused.out, fused.handoff, "/configured/fused-python")
+        assert report["gpu_form"] == retrofit_result
+        if error == "timeout":
+            raise subprocess.TimeoutExpired([python], 900)
+        if error:
+            raise RuntimeError("fused export failure")
+        return fused_result
+
+    monkeypatch.setattr(convert.subprocess, "Popen", start)
+    monkeypatch.setattr(gpu_form, "make_gpu_form", retrofit_sibling)
+    monkeypatch.setattr(gpu_form, "make_fused_gpu_form", fused_sibling)
+    assert convert.run_capped(args, fused.out, bundle_stem=fused.base.stem) == 0
+    assert not order[0].exists()
+    report = json.loads((fused.out / "convert_report.json").read_text())
+    assert report["status"] == "converted_pass" and report["gpu_form"] == retrofit_result
+    if error:
+        assert report["gpu_form_fused"]["status"] == "failed"
+        assert ("timed out" if error == "timeout" else "failure") in report["gpu_form_fused"]["reason"]
+        assert not fused.destination.exists()
+    else:
+        assert report["gpu_form_fused"] == fused_result
+
+
+def test_fused_export_timeout_kills_its_process_group(tmp_path, monkeypatch):
+    child = Mock(pid=321)
+    child.wait.side_effect = [subprocess.TimeoutExpired("export", 900), -9]
+    popen = Mock(return_value=child)
+    kill = Mock()
+    monkeypatch.setattr(gpu_form.subprocess, "Popen", popen)
+    monkeypatch.setattr(gpu_form.os, "killpg", kill)
+    with pytest.raises(subprocess.TimeoutExpired):
+        gpu_form.run_fused_export("/explicit/python", {"quantization_recipe": "int4.json"}, tmp_path, int4=True)
+    assert popen.call_args.args[0][0] == "/explicit/python"
+    assert popen.call_args.kwargs["start_new_session"]
+    assert child.wait.call_args_list[0].kwargs == {"timeout": 900}
+    assert child.wait.call_count == 2
+    kill.assert_called_once_with(321, gpu_form.signal.SIGKILL)
+    assert json.loads((tmp_path / "export.json").read_text())["int4"] is True
+
+
+def test_fused_does_not_reuse_unidentified_plain_replies(fused):
+    version = "0.20.1"
+    sha = fused.report["bundle_sha256"]
+    rows = [dict(label=label, question=q, prompt=q + SUFFIX, raw="answer") for label, q, _ in QUESTIONS]
+    gate = dict(questions=rows, backend="cpu", top_k=1, max_new_tokens=256,
+                bundle_sha256=sha, litert_lm=version)
+    report = dict(fused.report, gate=gate)
+    assert gpu_form.cached_answers(report, sha, version, require_prompt=True) == ["answer"] * 8
+    for key, wrong in (("bundle_sha256", "stale"), ("litert_lm", "0.18.0"),
+                       ("max_new_tokens", 512), ("top_k", 2), ("backend", "gpu")):
+        assert gpu_form.cached_answers(dict(report, gate=dict(gate, **{key: wrong})),
+                                       sha, version, require_prompt=True) is None
+    rows[0]["prompt"] += " (different suffix)"
+    assert gpu_form.cached_answers(report, sha, version, require_prompt=True) is None
+
+
+def test_combined_early_exit_retires_stale_gpu_entries(fused, monkeypatch):
+    args = SimpleNamespace(model="org/model", recipe="int8", gpu_form="retrofit+fused", max_minutes=1)
+    retrofit_dir = fused.out / "gpu_form"
+    retrofit_dir.mkdir()
+    retrofit_file = retrofit_dir / "model_int8_composites.litertlm"
+    retrofit_file.touch()
+    previous = dict(fused.report, gpu_form=dict(status="made", file=retrofit_file.name, dir=retrofit_dir.name),
+                    gpu_form_fused=dict(status="made", file=fused.destination.name, dir=fused.folder.name))
+    convert.write_report(previous)
+    child = Mock()
+    child.wait.return_value = 2
+    monkeypatch.setattr(convert.subprocess, "Popen", Mock(return_value=child))
+
+    assert convert.run_capped(args, fused.out, bundle_stem=fused.base.stem) == 2
+
+    assert not retrofit_file.exists() and not fused.destination.exists()
+    report = json.loads((fused.out / "convert_report.json").read_text())
+    for key in ("gpu_form", "gpu_form_fused"):
+        assert report[key]["status"] != "made"
+        assert "did not publish a report" in report[key]["reason"]
+        assert not report[key].get("file")
+    assert {k: v for k, v in report.items() if k not in ("gpu_form", "gpu_form_fused")} == fused.report
+
+
+def test_combined_finer_publication_timeout_records_fused_skip(fused, monkeypatch):
+    args = SimpleNamespace(model="org/model", recipe="int8", gpu_form="retrofit+fused", max_minutes=1)
+    previous = dict(fused.report, gpu_form_fused=dict(status="made", file=fused.destination.name))
+    convert.write_report(previous)
+
+    def start(*_args, env, **_kwargs):
+        private = fused.out / f".finer-{env[convert.CAPPED_CHILD_ENV]}-retry"
+        private.mkdir()
+        (private / "convert_report.json").write_text(json.dumps(previous))
+        (private / "publish.json").touch()
+        child = Mock()
+        child.wait.side_effect = [subprocess.TimeoutExpired("convert", 60), -9]
+        return child
+
+    monkeypatch.setattr(convert.subprocess, "Popen", start)
+    monkeypatch.setattr(convert.os, "killpg", Mock())
+
+    assert convert.run_capped(args, fused.out, bundle_stem=fused.base.stem) == 3
+
+    assert not fused.destination.exists()
+    result = json.loads((fused.out / "convert_report.json").read_text())["gpu_form_fused"]
+    assert result["status"] != "made" and not result.get("file")
+    assert "timeout" in result["reason"] and "finer int8" in result["reason"]
+
+
+@pytest.mark.parametrize("mismatch", [False, True])
+def test_fused_named_recipe_digest_from_exporter(fused, monkeypatch, mismatch):
+    from litert_quantizer import recipe as recipe_lib
+    from litert_torch.generative.export_hf import export as export_module
+    import quant_recipes
+
+    name = fused.handoff["recipe"]["value"]
+    monkeypatch.setattr(recipe_lib, name, lambda: {"bits": 8})
+    plain_digest = convert.recipe_sha256(name)
+    fused.handoff["recipe"]["sha256"] = plain_digest
+    if mismatch:
+        monkeypatch.setattr(recipe_lib, name, lambda: {"bits": 4})
+    exporter_digest = convert.recipe_sha256(name)
+    monkeypatch.setattr(quant_recipes, "legacy_quantization", contextlib.nullcontext)
+    dist = Mock(version="0.12.0")
+    dist.read_text.return_value = json.dumps({"vcs_info": {"commit_id": "a" * 40}})
+    monkeypatch.setattr(gpu_form.package_metadata, "distribution", Mock(return_value=dist))
+    monkeypatch.setattr(gpu_form, "runtime_api_version", lambda: "0.20.1")
+
+    def export(**options):
+        write_old(Path(options["output_dir"]) / "model.litertlm", [
+            (T.LlmMetadataProto, None, fused.metadata.SerializeToString()),
+            (T.TFLiteModel, "tf_lite_prefill_decode", fused_graph()),
+        ])
+
+    monkeypatch.setattr(export_module, "export", export)
+
+    def run_export(python, options, work, *, int4):
+        request = work / "export.json"
+        request.write_text(json.dumps({"options": options, "int4": int4}))
+        gpu_form.export_fused_child(request)
+        return json.loads((work / "exporter.json").read_text())
+
+    monkeypatch.setattr(gpu_form, "run_fused_export", run_export)
+    result = gpu_form.make_fused_gpu_form(fused.base, fused.out, fused.report, fused.handoff, "python")
+
+    assert result["recipe"]["sha256"] == plain_digest
+    if mismatch:
+        assert result["status"] == "failed" and "recipe SHA-256" in result["reason"]
+        assert not fused.destination.exists()
+        fused.verify.assert_not_called()
+    else:
+        assert result["status"] == "made" and fused.destination.exists()
+    assert result["tool"]["quantization_recipe_sha256"] == exporter_digest
+
+
+@pytest.mark.parametrize("case", ["failure", "vlm", "plain_timeout", "unreadable_report", "unreadable_timeout",
+                                  "plain_failure", "report_write_failure", "skipped"])
+def test_combined_rerun_retires_previous_fused_form(fused, monkeypatch, case):
+    args = SimpleNamespace(model="org/model", recipe="int8", task="text", gpu_form="retrofit+fused", max_minutes=1)
+    path = fused.out / "convert_report.json"
+    monkeypatch.setenv("GPU_FORM_FUSED_PY", "/configured/fused-python")
+    monkeypatch.setattr(convert.os, "killpg", Mock())
+    monkeypatch.setattr(gpu_form, "make_gpu_form", Mock(return_value={"status": "made"}))
+    second = False
+    fused_writes = []
+    write_report = convert.write_report
+
+    def write(report):
+        if "gpu_form_fused" in report:
+            fused_writes.append(report["gpu_form_fused"])
+            if second and case == "report_write_failure":
+                raise OSError("cannot publish fused report")
+        write_report(report)
+
+    monkeypatch.setattr(convert, "write_report", write)
+
+    def export(python, options, work, *, int4):
+        if second:
+            assert case in ("failure", "report_write_failure")
+            if case == "failure":
+                raise ValueError("fused export failure")
+        write_old(work / "model.litertlm", [
+            (T.LlmMetadataProto, None, fused.metadata.SerializeToString()),
+            (T.TFLiteModel, "tf_lite_prefill_decode", fused_graph()),
+        ])
+        return {"quantization_recipe_sha256": fused.handoff["recipe"]["sha256"]}
+
+    def start(*_args, env, **_kwargs):
+        if second:
+            assert not fused.folder.exists()
+            assert not legacy.exists()
+            if case != "unreadable_timeout":
+                assert "gpu_form_fused" not in json.loads(path.read_text())
+        child = Mock()
+        if second and case in ("plain_timeout", "unreadable_timeout"):
+            child.wait.side_effect = [subprocess.TimeoutExpired("convert", 60), -9]
+            return child
+        if second and case == "plain_failure":
+            child.wait.return_value = 2
+            return child
+        if second and case == "unreadable_report":
+            path.write_text("broken JSON")
+        else:
+            report = dict(fused.report)
+            if second and case == "vlm":
+                report.update(bundle=str(fused.out / "model_vlm.litertlm"), decisions={"task": "vlm"})
+            convert.write_report(report)
+            (Path(env[convert.FUSED_WORK_ENV]) / "handoff.json").write_text(json.dumps(fused.handoff))
+        child.wait.return_value = 0
+        return child
+
+    monkeypatch.setattr(gpu_form, "run_fused_export", export)
+    monkeypatch.setattr(convert.subprocess, "Popen", start)
+    assert convert.run_capped(args, fused.out, bundle_stem=fused.base.stem) == 0
+    made = json.loads(path.read_text())["gpu_form_fused"]
+    assert made["status"] == "made" and made["sha256"] == gpu_form.sha256(fused.destination)
+    assert json.loads((fused.folder / "gpu_form.json").read_text()) == made
+    assert fused_writes == [made]
+
+    second = True
+    (fused.folder / "old_stem_fused.litertlm").touch()
+    legacy = fused.out / "old_int4_fused.litertlm"
+    legacy.touch()
+    if case == "unreadable_timeout":
+        path.write_text("broken JSON")
+    if case == "skipped":
+        monkeypatch.delenv("GPU_FORM_FUSED_PY")
+    expected_code = 3 if case in ("plain_timeout", "unreadable_timeout") else 2 if case == "plain_failure" else 0
+    assert convert.run_capped(args, fused.out, bundle_stem=fused.base.stem) == expected_code
+
+    assert not list(fused.folder.rglob("*.litertlm")) and not legacy.exists()
+    assert len(fused_writes) == 2
+    report = json.loads(path.read_text())
+    if case == "report_write_failure":
+        assert "gpu_form_fused" not in report and not fused.folder.exists()
+        return
+    result = report["gpu_form_fused"]
+    assert result["status"] != "made" and not result.get("file") and not result.get("sha256")
+    reason = {"failure": "fused export failure", "vlm": "task vlm", "plain_timeout": "timeout",
+              "unreadable_report": "report", "unreadable_timeout": "timeout",
+              "plain_failure": "did not publish a report", "skipped": "GPU_FORM_FUSED_PY"}[case]
+    assert reason in result["reason"]
+
+
+def test_fused_int4_handoff_rejects_recipe_changed_since_plain_lock(fused):
+    work = fused.out / "handoff"
+    work.mkdir()
+    recipe = fused.out / "int4.json"
+    recipe.write_text('{"bits": 4}')
+    lock = {"recipe": {"quantization_recipe_sha256": gpu_form.sha256(recipe)}}
+    recipe.write_text('{"bits": 8}')
+    report = dict(fused.report, recipe="int4")
+    with pytest.raises(ValueError, match="recipe SHA-256"):
+        convert.write_fused_handoff(work, report, fused.checkpoint, fused.cfg, str(recipe), lock)
+    assert not (work / "handoff.json").exists()
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("error_type", [PermissionError, OSError])
+@pytest.mark.parametrize("plain_code", [0, 2])
+def test_combined_cleanup_failure_preserves_plain_exit(fused, monkeypatch, legacy, error_type, plain_code):
+    args = SimpleNamespace(model="org/model", recipe="int8", task="text", gpu_form="retrofit+fused",
+                           max_minutes=1)
+    stale = fused.destination
+    if legacy:
+        stale = fused.out / "old_int4_fused.litertlm"
+        stale.write_bytes(b"stale")
+        unlink = Path.unlink
+
+        def fail_unlink(path, *args, **kwargs):
+            if path == stale:
+                raise error_type("cannot remove legacy file")
+            return unlink(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "unlink", fail_unlink)
+    else:
+        rmtree = shutil.rmtree
+
+        def fail_rmtree(path, *args, **kwargs):
+            if Path(path) == fused.folder:
+                raise error_type("cannot remove fused directory")
+            return rmtree(path, *args, **kwargs)
+
+        monkeypatch.setattr(shutil, "rmtree", fail_rmtree)
+    convert.write_report(dict(fused.report, gpu_form_fused={"status": "made", "file": stale.name}))
+    monkeypatch.setenv("GPU_FORM_FUSED_PY", "/configured/fused-python")
+    export = Mock()
+    monkeypatch.setattr(gpu_form, "make_fused_gpu_form", export)
+    monkeypatch.setattr(gpu_form, "make_gpu_form", Mock(return_value={"status": "made"}))
+
+    def start(*_args, env, **_kwargs):
+        assert convert.FUSED_WORK_ENV not in env
+        assert "gpu_form_fused" not in json.loads((fused.out / "convert_report.json").read_text())
+        report = dict(fused.report, status="converted_pass" if plain_code == 0 else "refused")
+        convert.write_report(report)
+        return Mock(wait=Mock(return_value=plain_code))
+
+    child = Mock(side_effect=start)
+    monkeypatch.setattr(convert.subprocess, "Popen", child)
+    assert convert.run_capped(args, fused.out, bundle_stem=fused.base.stem) == plain_code
+
+    child.assert_called_once()
+    export.assert_not_called()
+    assert stale.read_bytes() == b"stale"
+    report = json.loads((fused.out / "convert_report.json").read_text())
+    result = report["gpu_form_fused"]
+    assert result["status"] != "made" and not result.get("file") and not result.get("sha256")
+    assert str(stale) in result["reason"] and "cannot remove" in result["reason"]
+    assert report["status"] == ("converted_pass" if plain_code == 0 else "refused")
+
+
+def test_combined_report_retirement_failure_preserves_plain_exit(fused, monkeypatch):
+    args = SimpleNamespace(model="org/model", recipe="int8", task="text", gpu_form="retrofit+fused",
+                           max_minutes=1)
+    path = fused.out / "convert_report.json"
+    convert.write_report(dict(fused.report, gpu_form_fused={"status": "made", "file": fused.destination.name}))
+    monkeypatch.setattr(convert, "write_json", Mock(side_effect=OSError("cannot retire stale report")))
+    unlink = Path.unlink
+
+    def fail_unlink(target, *args, **kwargs):
+        if target == path:
+            raise PermissionError("cannot unlink stale report")
+        return unlink(target, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", fail_unlink)
+    monkeypatch.setenv("GPU_FORM_FUSED_PY", "/configured/fused-python")
+    export = Mock()
+    monkeypatch.setattr(gpu_form, "make_fused_gpu_form", export)
+    monkeypatch.setattr(gpu_form, "make_gpu_form", Mock(return_value={"status": "made"}))
+
+    def start(*_args, env, **_kwargs):
+        assert convert.FUSED_WORK_ENV not in env
+        convert.write_report(fused.report)
+        return Mock(wait=Mock(return_value=0))
+
+    child = Mock(side_effect=start)
+    monkeypatch.setattr(convert.subprocess, "Popen", child)
+    assert convert.run_capped(args, fused.out, bundle_stem=fused.base.stem) == 0
+
+    child.assert_called_once()
+    export.assert_not_called()
+    assert not fused.folder.exists()
+    result = json.loads(path.read_text())["gpu_form_fused"]
+    assert result["status"] != "made" and "cannot unlink stale report" in result["reason"]
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_fused_int4_adapter_handoff_checks_plain_recipe(conversion, cv, tmp_path, monkeypatch, changed):
+    work = tmp_path / "private"
+    work.mkdir()
+    recipe = tmp_path / "int4.json"
+    recipe.write_text('{"bits": 4}')
+    digest = gpu_form.sha256(recipe)
+    monkeypatch.setitem(cv.RECIPES, "int4", str(recipe))
+    monkeypatch.setattr(cv, "recipe_sha256", lambda path: gpu_form.sha256(Path(path)))
+    monkeypatch.setattr(cv, "install_int4_scale_floor", Mock())
+    monkeypatch.setenv(cv.CAPPED_CHILD_ENV, "b" * 32)
+    monkeypatch.setenv(cv.FUSED_WORK_ENV, str(work))
+    monkeypatch.setenv("GPU_FORM_FUSED_PY", "/configured/fused-python")
+    base = {"model_type": "qwen3", "num_hidden_layers": 2}
+    conversion.info.siblings = [SimpleNamespace(rfilename=file)
+                                for file in ("adapter_config.json", "adapter_model.safetensors")]
+
+    def vet(report, *_args, **_kwargs):
+        report["decisions"].update(model_type="qwen3", adapter_base="org/base")
+        return "org/base", conversion.info, base, None
+
+    def merge(report, model, base_id, out, sha, base_sha):
+        dest = out / "merged"
+        dest.mkdir()
+        (dest / "config.json").write_text(json.dumps(base))
+        return dest
+
+    monkeypatch.setattr(cv, "vet_adapter_base", vet)
+    monkeypatch.setattr(cv, "download_and_merge_adapter", merge)
+    export = cv.export_bundle
+
+    def export_then_change(**kwargs):
+        result = export(**kwargs)
+        if changed:
+            recipe.write_text('{"bits": 8}')
+        return result
+
+    monkeypatch.setattr(cv, "export_bundle", export_then_change)
+    report = json.loads(conversion.run("--gpu-form", "retrofit+fused", "--recipe", "int4"))
+    handoff = json.loads((work / "handoff.json").read_text())
+    assert report["status"] == "converted_pass"
+    assert Path(report["lock"]).is_file()
+    if changed:
+        assert "recipe SHA-256" in handoff["error"]
+        assert "recipe" not in handoff
+    else:
+        assert handoff["recipe"]["sha256"] == digest
+        assert gpu_form.sha256(Path(handoff["recipe"]["value"])) == digest
+
+
+def test_fused_named_recipe_requires_digests(fused, monkeypatch):
+    fused.handoff["recipe"].pop("sha256")
+
+    def export(python, options, work, *, int4):
+        write_old(work / "model.litertlm", [
+            (T.LlmMetadataProto, None, fused.metadata.SerializeToString()),
+            (T.TFLiteModel, "tf_lite_prefill_decode", fused_graph()),
+        ])
+        return {}
+
+    monkeypatch.setattr(gpu_form, "run_fused_export", export)
+    result = gpu_form.make_fused_gpu_form(fused.base, fused.out, fused.report, fused.handoff, "python")
+    assert result["status"] == "failed" and "recipe SHA-256" in result["reason"]
+    assert not fused.destination.exists()
+    fused.verify.assert_not_called()
 
 
 if __name__ == "__main__":
