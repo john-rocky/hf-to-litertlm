@@ -2829,6 +2829,9 @@ def convert_model(sources):
     ap.add_argument("--parler-max-length", type=int, choices=(parler_route.SHORT_LENGTH, parler_route.MAX_LENGTH),
                     help=f"Parler-TTS decoder positions including the codebook delay (default {parler_route.MAX_LENGTH})")
     ap.add_argument("--size", choices=("small", "base"), help="Magenta RealTime 2 checkpoint size (default small)")
+    ap.add_argument("--cache", type=cache_length, metavar="TOKENS",
+                    help=f"KV-cache length in tokens for the Qwen3.5 image-text route, the bundle's max_num_tokens "
+                         f"(a power of two from {CACHE_MIN} to {CACHE_MAX}; default {CACHE_DEFAULT})")
     ap.add_argument("--task", choices=("text", "asr", "vlm", "tts", "image-tagger", "ocr-line-reader", "voice-isolation", "forecast", "parler-tts", "kokoro-tts", "kokoro-enroll", "image-segmentation", "mrt3-codec", "mrt2-codec", "segmentation", "document", "multimodal-embed", "overtone"),
                     help="multimodal-embed = pinned Mistral text and image encoders; "
                          "kokoro-enroll = INNO speaker enrollment; kokoro-tts = pinned Kokoro generator and preset voice; "
@@ -2956,6 +2959,12 @@ def convert_model(sources):
     folder = Path(args.model)
     local_parler = args.task == "parler-tts" and (
         folder.is_dir() or folder.is_absolute() or args.model.startswith(("./", "../")))
+    # --cache is read by the Qwen3.5 image route only: it needs --task vlm, and no route picked by model name,
+    # local folder, Gemma 4 or a curated build may run with it, so a value is never dropped without notice.
+    if args.cache is not None and (args.task != "vlm" or args.curated or gemma4 or folder.is_dir() or any((
+            trelis, overtone, nar, base_vox, needle3, phonon, kokoro, parler, mmembed, document, ben3, sam3,
+            magenta, isolator))):
+        ap.error("--cache is available for the Qwen3.5 image-text route only (--task vlm on a Hub repo)")
     if local_parler:
         name = parler_route.INDIC.split("/")[-1]
     else:
@@ -3205,6 +3214,8 @@ def convert_model(sources):
         if args.gate_script or args.source_check:
             ap.error("the image route uses its own checks")
         sys.exit(vlm_route.run(sys.modules[__name__], args, report, info, api, out_dir, cfg_peek))
+    if args.cache is not None:
+        ap.error("--cache is available for the Qwen3.5 image-text route (--task vlm)")
     if tts_route.wants_tts(args, cfg_peek, files):
         sys.exit(tts_route.run(sys.modules[__name__], args, report, info, api, out_dir))
     if asr_route.wants_asr(args, cfg_peek, files, info):
@@ -5191,11 +5202,27 @@ def retire_report_identities(report, *, keep_build_locks=False):
                 del report["lock"]
 
 
-def lock_command(model, revision, task, recipe, *, granite_topk=None):
+def lock_command(model, revision, task, recipe, *, granite_topk=None, cache=None):
     args = [*COMMAND.split(), model, "--revision", revision, "--task", task, "--recipe", recipe]
     if granite_topk is not None:
         args += ["--granite-topk", granite_topk]
+    if cache is not None and cache != CACHE_DEFAULT:
+        args += ["--cache", str(cache)]
     return shlex.join(args)
+
+
+CACHE_DEFAULT, CACHE_MIN, CACHE_MAX = vlm_route.CACHE_DEFAULT, 1024, 262144
+
+
+def cache_length(text):
+    """argparse type of --cache: a power of two from CACHE_MIN to CACHE_MAX."""
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a whole number") from None
+    if not CACHE_MIN <= value <= CACHE_MAX or value & (value - 1):
+        raise argparse.ArgumentTypeError(f"{value} is not a power of two from {CACHE_MIN} to {CACHE_MAX}")
+    return value
 
 
 def write_lock(path, lock):

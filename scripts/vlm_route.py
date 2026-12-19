@@ -21,6 +21,7 @@ PATCH = ROOT / "qwen35_work/qwen35_hybrid_litert_torch.patch"
 ENCODER = "vision_encoder_fp16.tflite"
 ADAPTER = "vision_adapter_int8.tflite"
 PREFILL = "1024,256,64,16,4,1"
+CACHE_DEFAULT = 4096  # KV-cache length in tokens unless convert.py --cache says otherwise
 FLOAT_FC = "Linear_in_proj_(a|b);"
 # --recipe -> (build_recipe form, int4 algorithm, decisions.quantization) of the language decoder. Both keep the token
 # table, the output head and the vision files in the same form.
@@ -205,6 +206,11 @@ def run(cv, args, report, info, api, out_dir, cfg):
     if args.recipe not in recipes:
         cv.refuse(report, "vlm_recipe", f"the image route exports an {' or '.join(recipes)} decoder for "
                                         f"{cfg['model_type']}", "use --recipe " + " or ".join(recipes))
+    cache = getattr(args, "cache", None)
+    if cache is not None and cfg["model_type"] != "qwen3_5":
+        cv.refuse(report, "cache_arg", f"--cache is for the Qwen3.5 image route, not {cfg['model_type']}",
+                  "leave out --cache")
+    cache = CACHE_DEFAULT if cache is None else cache
     names = cv.pick_source_files({s.rfilename for s in info.siblings or []})
     if "tokenizer.json" not in names or not any(n.endswith(".safetensors") for n in names):
         cv.refuse(report, "vlm_source", "missing tokenizer.json or safetensors", "use a full image-text checkpoint")
@@ -218,7 +224,7 @@ def run(cv, args, report, info, api, out_dir, cfg):
         gates = ["text smoke"]
     decoder_form, decoder_algo, quantization = DECODER_RECIPES[args.recipe]
     decisions.update(route="fast_vlm", quantization=quantization, source_files=names, image_size=512,
-                     vision_encoder=ENCODER, vision_adapter=ADAPTER, decoder_activation="fp32", prefill=PREFILL, cache=4096,
+                     vision_encoder=ENCODER, vision_adapter=ADAPTER, decoder_activation="fp32", prefill=PREFILL, cache=cache,
                      float_fc_regex=FLOAT_FC, decoder_exporter=f"{TORCH_REPO}@{TORCH_REV}",
                      decoder_patch=str(PATCH.relative_to(ROOT)), gate_backend="cpu",
                      template_check="compare source prompts with MiniJinja under runtime settings and check assistant history prefixes",
@@ -334,7 +340,7 @@ def run(cv, args, report, info, api, out_dir, cfg):
         vision["sha256"] = {p.name: cv.sha256_file(p) for p in sorted(vis.glob("*.tflite"))}
         cv.write_report(report)
         command([sys.executable, SCRIPTS / "export_qwen35vl_decoder.py", snap, dec],
-                PREFILL=PREFILL, CACHE="4096", QWEN35_FLOAT_FC_REGEX=FLOAT_FC,
+                PREFILL=PREFILL, CACHE=str(cache), QWEN35_FLOAT_FC_REGEX=FLOAT_FC,
                 QWEN35_DECODER_RECIPE=decoder_form, QWEN35_INT4_ALGO=decoder_algo, PYTHONPATH=str(checkout))
         report["export_seconds"] = round(time.monotonic() - start)
         stage("bundle")
@@ -344,7 +350,7 @@ def run(cv, args, report, info, api, out_dir, cfg):
                  "--locked-header", header_uuid, commit_date],
                 DEC=str(dec), VIS=str(vis),
                 TOK=str(bundle_tokenizer(snap, work)), VENC=ENCODER, VADP=ADAPTER, DEC_ACT="fp32",
-                CACHE="4096", OUT_DIR=temp, OUT_NAME=bundle.name)
+                CACHE=str(cache), OUT_DIR=temp, OUT_NAME=bundle.name)
         for directory in (dec, vis, checkout):
             shutil.rmtree(directory)
         packed = work / bundle.name
@@ -359,10 +365,10 @@ def run(cv, args, report, info, api, out_dir, cfg):
         lock_path = out_dir / (f"{stem}.lock.json" if args.recipe == "int8" else f"{stem}-VL_{args.recipe}.lock.json")
         lock = {
             "lock_version": cv.LOCK_VERSION, "task": "vlm",
-            "command": cv.lock_command(args.model, sha, "vlm", args.recipe),
+            "command": cv.lock_command(args.model, sha, "vlm", args.recipe, cache=cache),
             "source": {"repo": args.model, "revision": sha, "commit_date": commit_date, "files": files},
             "recipe": {"id": args.recipe, "decoder": {"form": decoder_form, "algorithm": decoder_algo},
-                       "export_kwargs": {"cache_length": 4096, "prefill_lengths": PREFILL,
+                       "export_kwargs": {"cache_length": cache, "prefill_lengths": PREFILL,
                        "externalize_embedder": True, "single_token_embedder": True},
                        "image_size": 512, "encoder": ENCODER, "adapter": ADAPTER, "decoder_activation": "fp32",
                        "float_fc_regex": FLOAT_FC, "exporter": decisions["decoder_exporter"],

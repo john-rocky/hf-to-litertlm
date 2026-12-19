@@ -79,7 +79,8 @@ def _shell_args(command, *, default_text=True):
         raise ValueError("expected a model after the converter command")
     options = set()
     allowed = {"--revision", "--task", "--recipe", "--voice", "--granite-topk", "--size", "--upsample",
-               "--parler-max-length", "--inkling-base-revision", "--finer-int8-lock", "--parakeet-window"}
+               "--parler-max-length", "--inkling-base-revision", "--finer-int8-lock", "--parakeet-window",
+               "--cache"}
     for flag, value in zip(args[1::2], args[2::2], strict=True):
         if flag not in allowed or flag in options or value.startswith("-"):
             raise ValueError(f"invalid recorded option {flag}")
