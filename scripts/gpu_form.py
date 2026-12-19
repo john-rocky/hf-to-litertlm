@@ -18,9 +18,9 @@ import time
 from pathlib import Path
 
 if __package__:
-    from .verify_quality import QUESTIONS, SUFFIX, run_verifier
+    from .verify_quality import QUESTIONS, SUFFIX, run_verifier, strip_think
 else:
-    from verify_quality import QUESTIONS, SUFFIX, run_verifier
+    from verify_quality import QUESTIONS, SUFFIX, run_verifier, strip_think
 
 ROOT = Path(__file__).resolve().parents[1]
 RETROFIT = "tools/gpu_graph/gpu_graph_retrofit.py"
@@ -29,7 +29,9 @@ GPU_FORM_DIR = "gpu_form"
 FUSED_DIR = "gpu_form_fused"
 FUSED_PY_ENV = "GPU_FORM_FUSED_PY"
 FUSED_TIMEOUT = 15 * 60
-MAX_NEW_TOKENS = 256
+# Match verify_quality.py's default and its one retry for an unfinished thought.
+MAX_NEW_TOKENS = 512
+RETRY_MAX_NEW_TOKENS = MAX_NEW_TOKENS + 1200
 RUNTIME_FLOOR = "LiteRT-LM 0.19.0 for the GPU path (not checked here)"
 COMPOSITES = ("odml.cache_update", "odml.runtime_bmm")
 FUSED_COMPOSITES = ("odml.sdpa_transposed", "odml.qkv_norm_rope", "odml.swiglu", "odml.cache_update")
@@ -96,47 +98,28 @@ def graph_counts(bundle, offset, *, require_param=False, per_signature=False):
     return signatures if per_signature else counts
 
 
-def cached_answers(report, base_sha256, version, *, require_prompt=False):
-    """Reuse only full text from a gate that recorded the same generation settings."""
-    gate = (report or {}).get("gate") or {}
-    settings = {"backend": "cpu", "top_k": 1, "max_new_tokens": MAX_NEW_TOKENS,
-                "litert_lm": version}
-    if (not isinstance(gate, dict) or (report or {}).get("bundle_sha256") != base_sha256
-            or (require_prompt and gate.get("bundle_sha256") != base_sha256)
-            or any(gate.get(k) != v for k, v in settings.items())):
-        return None
-    rows = gate.get("questions") or []
-    if not isinstance(rows, list) or len(rows) != len(QUESTIONS):
-        return None
-    answers = []
-    for row, (label, question, _) in zip(rows, QUESTIONS):
-        if (not isinstance(row, dict) or row.get("label") != label or row.get("question") != question
-                or (require_prompt and row.get("prompt") != question + SUFFIX)
-                or row.get("retried")
-                or not isinstance(row.get("raw"), str)):
-            return None
-        answers.append(row["raw"])
-    return answers
+def cpu_answer(bundle, question, max_tokens):
+    return run_verifier(VERIFIER, bundle, question + SUFFIX, max_tokens, backend="cpu",
+                        max_output_tokens=max_tokens)[0]
 
 
 def cpu_answers(bundle):
-    return [run_verifier(VERIFIER, bundle, question + SUFFIX, MAX_NEW_TOKENS, backend="cpu",
-                         max_output_tokens=MAX_NEW_TOKENS)[0] for _, question, _ in QUESTIONS]
+    return [cpu_answer(bundle, question, MAX_NEW_TOKENS) for _, question, _ in QUESTIONS]
 
 
-def check_cpu_answers(result, bundle, candidate, out_dir, report, version, *, require_prompt=False):
-    result["cpu_answers"]["litert_lm"] = version
-    base = cached_answers(report, result["base_sha256"], version, require_prompt=require_prompt)
-    if base is None and report is not None:
-        with suppress(OSError, ValueError):
-            saved = json.loads((out_dir / "gate.json").read_text())
-            if isinstance(saved, dict) and saved.get("bundle_sha256") == result["base_sha256"]:
-                base = cached_answers(dict(report, gate=saved), result["base_sha256"], version,
-                                      require_prompt=require_prompt)
-    if base is None:
-        base = cpu_answers(bundle)
-    equal = sum(a == b and bool(a.strip()) for a, b in zip(base, cpu_answers(candidate), strict=True))
-    result["cpu_answers"]["equal"] = equal
+def check_cpu_answers(result, bundle, candidate, version):
+    cpu_report = result["cpu_answers"]
+    cpu_report.update(litert_lm=version, max_new_tokens=MAX_NEW_TOKENS,
+                      retry_max_new_tokens=RETRY_MAX_NEW_TOKENS, retried=[], plain_source="fresh")
+    base = cpu_answers(bundle)
+    equal = 0
+    for (label, question, _), a, b in zip(QUESTIONS, base, cpu_answers(candidate), strict=True):
+        if not strip_think(a):
+            cpu_report["retried"].append(label)
+            a = cpu_answer(bundle, question, RETRY_MAX_NEW_TOKENS)
+            b = cpu_answer(candidate, question, RETRY_MAX_NEW_TOKENS)
+        equal += a == b and bool(strip_think(a))
+    cpu_report["equal"] = equal
     if equal != len(QUESTIONS):
         raise ValueError(f"CPU answers matched on {equal}/{len(QUESTIONS)} prompts")
 
@@ -239,7 +222,7 @@ def publish_gpu_form(result, form_dir, destination, candidate):
         manifest.replace(form_dir / manifest.name)
 
 
-def make_gpu_form(bundle: Path, out_dir: Path, report: dict | None) -> dict:
+def make_gpu_form(bundle: Path, out_dir: Path) -> dict:
     start = time.monotonic()
     bundle, out_dir = bundle.absolute(), out_dir.absolute()
     form_dir = out_dir / GPU_FORM_DIR
@@ -293,7 +276,7 @@ def make_gpu_form(bundle: Path, out_dir: Path, report: dict | None) -> dict:
                                              check=True, timeout=30).stdout.strip().split("version")[-1].strip()
                     if not version:
                         raise ValueError("litert-lm did not report its version")
-                    check_cpu_answers(result, bundle, candidate, out_dir, report, version)
+                    check_cpu_answers(result, bundle, candidate, version)
                     result.update(status="made", file=destination.name, bytes=candidate.stat().st_size,
                                   sha256=sha256(candidate))
         except Exception as exc:
@@ -494,7 +477,7 @@ def make_fused_gpu_form(bundle, out_dir, report, handoff, python):
             if packed != metadata:
                 raise ValueError("fused bundle packed chat metadata differs from plain")
             result["metadata_matches"] = True
-            check_cpu_answers(result, bundle, candidate, out_dir, report, runtime_api_version(), require_prompt=True)
+            check_cpu_answers(result, bundle, candidate, runtime_api_version())
             if sha256(bundle) != result["base_sha256"]:
                 raise ValueError("plain bundle changed during fused export")
             result.update(status="made", file=destination.name, bytes=candidate.stat().st_size,
@@ -514,7 +497,7 @@ def main():
     parser.add_argument("--out", required=True, type=Path)
     args = parser.parse_args()
     try:
-        result = make_gpu_form(args.bundle, args.out, None)
+        result = make_gpu_form(args.bundle, args.out)
     except (OSError, ValueError) as exc:
         result = {"status": "failed", "reason": str(exc)}
     detail = result.get("file") or result["reason"] or ""

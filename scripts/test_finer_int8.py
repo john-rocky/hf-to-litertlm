@@ -149,7 +149,8 @@ class ConversionTest(unittest.TestCase):
     def test_retrofit_once_after_retry_publishes(self):
         calls = []
 
-        def make_form(bundle, out_dir, report):
+        def make_form(bundle, out_dir):
+            report = int8_picked.read_json(out_dir / "convert_report.json")
             calls.append((bundle, bundle.read_bytes(), report["status"]))
             return {"status": "made", "file": "gpu.litertlm"}
 

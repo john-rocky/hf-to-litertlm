@@ -74,8 +74,8 @@ class GpuForm(unittest.TestCase):
         self.form_dir = self.out / "gpu_form"
         self.destination = self.form_dir / "model_int8_composites.litertlm"
 
-    def run_form(self, report=None):
-        result = gpu_form.make_gpu_form(self.base, self.out, report)
+    def run_form(self):
+        result = gpu_form.make_gpu_form(self.base, self.out)
         self.assertEqual(json.loads((self.form_dir / "gpu_form.json").read_text()), result)
         return result
 
@@ -95,9 +95,10 @@ class GpuForm(unittest.TestCase):
         self.assertEqual(result["composites"], dict(zip((*gpu_form.COMPOSITES, *gpu_form.PLAIN_OPS), (2, 2, 0, 0))))
         self.assertEqual(self.base.read_bytes(), before)
         self.assertEqual(result["cpu_answers"]["equal"], 8)
+        self.assertEqual(result["cpu_answers"]["plain_source"], "fresh")
         self.assertEqual([call.args[2] for call in run.call_args_list],
                          [q + SUFFIX for _, q, _ in QUESTIONS] * 2)
-        self.assertTrue(all(call.kwargs == {"backend": "cpu", "max_output_tokens": 256}
+        self.assertTrue(all(call.args[3] == 512 and call.kwargs == {"backend": "cpu", "max_output_tokens": 512}
                             for call in run.call_args_list))
 
     @unittest.skipUnless((Path(sys.executable).parent / "litert-lm").exists() or shutil.which("litert-lm"),
@@ -148,17 +149,6 @@ class GpuForm(unittest.TestCase):
         self.assertFalse(self.destination.exists())
         self.assertEqual(list(self.form_dir.glob(".gpu-form-*")), [])
 
-    def test_cached_gate_answers_require_matching_settings_and_raw_text(self):
-        gate = dict(backend="cpu", top_k=1, max_new_tokens=256, litert_lm="v",
-                    questions=[dict(label=label, question=q, raw="result", retried=False)
-                               for label, q, _ in QUESTIONS])
-        report = dict(bundle_sha256="sha", gate=gate)
-        self.assertEqual(gpu_form.cached_answers(report, "sha", "v"), ["result"] * 8)
-        self.assertIsNone(gpu_form.cached_answers(report, "other", "v"))
-        self.assertIsNone(gpu_form.cached_answers(report, "sha", "other"))
-        gate["max_new_tokens"] = 512
-        self.assertIsNone(gpu_form.cached_answers(report, "sha", "v"))
-
     def test_verifier_uses_a_templated_message_and_caps_output_tokens(self):
         runtime = SimpleNamespace(Engine=MagicMock(), Backend=Mock(), SamplerConfig=Mock())
         engine = runtime.Engine.return_value.__enter__.return_value
@@ -181,7 +171,7 @@ class GpuForm(unittest.TestCase):
                     patch.object(gpu_form, "make_gpu_form",
                                  return_value={"status": status, "file": "made", "reason": "reason"}) as make:
                 self.assertEqual(gpu_form.main(), code)
-                make.assert_called_once_with(self.base, self.out, None)
+                make.assert_called_once_with(self.base, self.out)
 
     def test_stale_files_are_cleared_before_temp_directory_failure(self):
         self.form_dir.mkdir()
@@ -192,26 +182,31 @@ class GpuForm(unittest.TestCase):
             path.write_bytes(b"previous")
         with patch.object(gpu_form.tempfile, "TemporaryDirectory", side_effect=OSError("disk full")), \
                 self.assertRaisesRegex(OSError, "disk full"):
-            gpu_form.make_gpu_form(self.base, self.out, None)
+            gpu_form.make_gpu_form(self.base, self.out)
         self.assertFalse(any(path.exists() for path in stale))
         self.assertEqual(other.read_bytes(), b"previous")
 
     @unittest.skipUnless((Path(sys.executable).parent / "litert-lm").exists() or shutil.which("litert-lm"),
                          "LiteRT-LM CLI required for synthetic bundle pack/unpack")
-    def test_both_cpu_runs_use_256_tokens_and_blank_pairs_fail(self):
+    def test_both_cpu_runs_use_512_tokens_and_blank_pairs_fail_after_retry(self):
         replies = [("answer", None)] * 7 + [(" \n", None)]
-        with patch.object(gpu_form, "run_verifier", side_effect=replies * 2) as run:
+        with patch.object(gpu_form, "run_verifier", side_effect=replies * 2 + [(" \n", None)] * 2) as run:
             result = self.run_form()
         self.assertEqual(result["status"], "failed", result)
         self.assertEqual(result["cpu_answers"]["equal"], 7)
-        self.assertEqual(result["cpu_answers"]["max_new_tokens"], 256)
+        self.assertEqual(result["cpu_answers"]["max_new_tokens"], 512)
+        self.assertEqual(result["cpu_answers"]["retry_max_new_tokens"], 1712)
+        self.assertEqual(result["cpu_answers"]["retried"], [QUESTIONS[-1][0]])
         self.assertFalse(self.destination.exists())
-        self.assertEqual(run.call_count, 16)
-        for call in run.call_args_list:
-            self.assertEqual(call.args[3], 256)
-            self.assertEqual(call.kwargs, {"backend": "cpu", "max_output_tokens": 256})
+        self.assertEqual(run.call_count, 18)
+        for call, budget in zip(run.call_args_list, [512] * 16 + [1712] * 2, strict=True):
+            self.assertEqual(call.args[3], budget)
+            self.assertEqual(call.kwargs, {"backend": "cpu", "max_output_tokens": budget})
         self.assertEqual([call.args[1] for call in run.call_args_list[:8]], [self.base] * 8)
-        self.assertEqual({call.args[1].name for call in run.call_args_list[8:]}, {"candidate.litertlm"})
+        self.assertEqual({call.args[1].name for call in run.call_args_list[8:16]}, {"candidate.litertlm"})
+        self.assertEqual(run.call_args_list[16].args[1], self.base)
+        self.assertEqual(run.call_args_list[17].args[1].name, "candidate.litertlm")
+        self.assertEqual([call.args[2] for call in run.call_args_list[16:]], [QUESTIONS[-1][1] + SUFFIX] * 2)
 
     @unittest.skipUnless((Path(sys.executable).parent / "litert-lm").exists() or shutil.which("litert-lm"),
                          "LiteRT-LM CLI required for synthetic bundle pack/unpack")
@@ -228,6 +223,153 @@ class GpuForm(unittest.TestCase):
         self.assertIn("missing the mask input", result["reason"])
         self.assertFalse(self.destination.exists())
         run.assert_not_called()
+
+
+@pytest.fixture
+def no_gate_file_reads(monkeypatch):
+    original = Path.open
+
+    def open_path(path, mode="r", *args, **kwargs):
+        if path.name == "gate.json" and "r" in mode:
+            pytest.fail("GPU form must not read gate.json")
+        return original(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", open_path)
+
+
+@pytest.mark.parametrize("from_disk", [False, True])
+@pytest.mark.parametrize("prompt", ["different", "missing", "valid"])
+def test_retrofit_ignores_gate_answers(tmp_path, monkeypatch, no_gate_file_reads, from_disk, prompt):
+    sibling = Path(sys.executable).parent / "litert-lm"
+    cli = str(sibling) if sibling.is_file() else shutil.which("litert-lm")
+    if not cli:
+        pytest.skip("LiteRT-LM CLI required for synthetic bundle pack/unpack")
+    version = subprocess.run([cli, "--version"], capture_output=True, text=True,
+                             check=True, timeout=30).stdout.strip().split("version")[-1].strip()
+    plain = tmp_path / "model_int8.litertlm"
+    write_old(plain, [(T.TFLiteModel, "prefill_decode", attention_graph())])
+    sha = gpu_form.sha256(plain)
+    rows = [dict(label=label, question=q, prompt=q + SUFFIX, raw="answer", retried=False)
+            for label, q, _ in QUESTIONS]
+    if prompt == "missing":
+        del rows[0]["prompt"]
+    elif prompt == "different":
+        rows[0]["prompt"] += " (different suffix)"
+    gate = dict(backend="cpu", top_k=1, max_new_tokens=512, litert_lm=version,
+                bundle_sha256=sha, questions=rows)
+    report = dict(output_dir=str(tmp_path), bundle=str(plain), bundle_sha256=sha,
+                  status="converted_pass", decisions={"task": "text"})
+    if from_disk:
+        (tmp_path / "gate.json").write_text(json.dumps(gate))
+    else:
+        report["gate"] = gate
+
+    def generate(_verifier, bundle, prompt, max_tokens, *, backend, max_output_tokens):
+        if bundle == plain and prompt == QUESTIONS[0][1] + SUFFIX:
+            return "different", None
+        return "answer", None
+
+    verify = Mock(side_effect=generate)
+    monkeypatch.setattr(gpu_form, "run_verifier", verify)
+    args = SimpleNamespace(recipe="int8", task="text")
+    convert.finish_gpu_form_report(args, report)
+    result = report["gpu_form"]
+
+    assert result["status"] == "failed", result
+    assert result["cpu_answers"]["equal"] == 7
+    assert result["cpu_answers"]["plain_source"] == "fresh"
+    assert result["cpu_answers"]["retried"] == []
+    assert [call.args[1] for call in verify.call_args_list[:8]] == [plain] * 8
+    assert [call.args[2:] for call in verify.call_args_list] == [(q + SUFFIX, 512) for _, q, _ in QUESTIONS] * 2
+    assert all(call.kwargs == {"backend": "cpu", "max_output_tokens": 512}
+               for call in verify.call_args_list)
+    assert not (tmp_path / "gpu_form" / "model_int8_composites.litertlm").exists()
+
+
+@pytest.mark.parametrize("retry_plain, retry_candidate, matches", [
+    ("finished", "finished", 8),
+    (" \n", " \n", 6),
+    ("finished", "different", 6),
+])
+def test_cpu_answer_retry(tmp_path, monkeypatch, retry_plain, retry_candidate, matches):
+    plain = tmp_path / "plain.litertlm"
+    candidate = tmp_path / "candidate.litertlm"
+    retried = [QUESTIONS[i] for i in (0, 6)]
+    retry_prompts = {q + SUFFIX for _, q, _ in retried}
+
+    def generate(_verifier, bundle, prompt, max_tokens, *, backend, max_output_tokens):
+        if prompt in retry_prompts:
+            if max_tokens == 1712:
+                return (retry_plain if bundle == plain else retry_candidate), None
+            return "", None
+        return "answer", None
+
+    verify = Mock(side_effect=generate)
+    monkeypatch.setattr(gpu_form, "run_verifier", verify)
+    result = {"base_sha256": "sha", "cpu_answers": {}}
+    if matches == 8:
+        gpu_form.check_cpu_answers(result, plain, candidate, "v")
+    else:
+        with pytest.raises(ValueError, match=f"{matches}/8"):
+            gpu_form.check_cpu_answers(result, plain, candidate, "v")
+
+    assert result["cpu_answers"]["equal"] == matches
+    expected = [(bundle, q + SUFFIX, 512) for bundle in (plain, candidate) for _, q, _ in QUESTIONS]
+    expected += [(bundle, q + SUFFIX, 1712) for bundle in (plain, candidate) for _, q, _ in retried]
+    assert sorted(call.args[1:] for call in verify.call_args_list) == sorted(expected)
+    assert all(call.kwargs == {"backend": "cpu", "max_output_tokens": call.args[3]}
+               for call in verify.call_args_list)
+    assert result["cpu_answers"]["max_new_tokens"] == 512
+    assert result["cpu_answers"]["retry_max_new_tokens"] == 1712
+    assert result["cpu_answers"]["retried"] == [label for label, _, _ in retried]
+
+
+def test_cpu_answer_candidate_only_blank_does_not_retry(tmp_path, monkeypatch):
+    plain = tmp_path / "plain.litertlm"
+    candidate = tmp_path / "candidate.litertlm"
+    verify = Mock(side_effect=[("answer", None)] * 15 + [(" \n", None)])
+    monkeypatch.setattr(gpu_form, "run_verifier", verify)
+    result = {"base_sha256": "sha", "cpu_answers": {}}
+
+    with pytest.raises(ValueError, match="7/8"):
+        gpu_form.check_cpu_answers(result, plain, candidate, "v")
+
+    assert result["cpu_answers"]["equal"] == 7
+    assert result["cpu_answers"]["retried"] == []
+    assert [call.args[1:] for call in verify.call_args_list] == [
+        (bundle, q + SUFFIX, 512) for bundle in (plain, candidate) for _, q, _ in QUESTIONS]
+    assert all(call.kwargs == {"backend": "cpu", "max_output_tokens": 512}
+               for call in verify.call_args_list)
+
+
+@pytest.mark.parametrize("from_disk", [False, True])
+@pytest.mark.parametrize("budget, retried", [(256, False), (512, True), (512, "missing"), (512, None)])
+def test_cpu_answers_ignore_cache_with_different_budget(fused, fused_cpu_candidate, no_gate_file_reads,
+                                                        from_disk, budget, retried):
+    rows = [dict(label=label, question=q, prompt=q + SUFFIX, raw="cached", retried=False)
+            for label, q, _ in QUESTIONS]
+    if retried == "missing":
+        del rows[0]["retried"]
+    else:
+        rows[0]["retried"] = retried
+    gate = dict(backend="cpu", top_k=1, max_new_tokens=budget, litert_lm="v",
+                bundle_sha256=fused.report["bundle_sha256"], questions=rows)
+    if from_disk:
+        (fused.out / "gate.json").write_text(json.dumps(gate))
+    else:
+        fused.report["gate"] = gate
+    result = gpu_form.make_fused_gpu_form(fused.base, fused.out, fused.report, fused.handoff, "python")
+
+    assert result["status"] == "made", result
+    assert result["cpu_answers"]["equal"] == 8
+    assert result["cpu_answers"]["plain_source"] == "fresh"
+    calls = fused.verify.call_args_list
+    assert [call.args[1] for call in calls[:8]] == [fused.base] * 8
+    assert [call.args[1].name for call in calls[8:]] == ["model.litertlm"] * 8
+    assert [call.args[2:] for call in calls] == [(q + SUFFIX, 512) for _, q, _ in QUESTIONS] * 2
+    assert all(call.kwargs == {"backend": "cpu", "max_output_tokens": 512}
+               for call in calls)
+    assert result["cpu_answers"]["retried"] == []
 
 
 class ConverterGpuForm(unittest.TestCase):
@@ -344,8 +486,7 @@ class ConverterGpuForm(unittest.TestCase):
                 loaded = json.loads((out / "convert_report.json").read_text())
                 self.assertEqual((stop.exception.code, loaded["status"]), (0, "converted_pass"))
                 self.assertEqual(loaded["gpu_form"]["status"], "failed" if err else "made")
-                self.assertEqual(make.call_args.args[:2], (bundle, out))
-                self.assertEqual(make.call_args.args[2]["status"], "converted_pass")
+                make.assert_called_once_with(bundle, out)
                 self.assertTrue((out / "model.lock.json").is_file())
 
     def test_capped_conversion_runs_retrofit_after_the_plain_child_finishes(self):
@@ -626,6 +767,19 @@ def fused(tmp_path, monkeypatch):
                            report=report, handoff=handoff, folder=folder, destination=destination, verify=verify)
 
 
+@pytest.fixture
+def fused_cpu_candidate(fused, monkeypatch):
+    def export(python, options, work, *, int4):
+        write_old(work / "model.litertlm", [
+            (T.LlmMetadataProto, None, fused.metadata.SerializeToString()),
+            (T.TFLiteModel, "tf_lite_prefill_decode", fused_graph()),
+        ])
+        return {"quantization_recipe_sha256": fused.handoff["recipe"]["sha256"]}
+
+    monkeypatch.setattr(gpu_form, "runtime_api_version", lambda: "v")
+    monkeypatch.setattr(gpu_form, "run_fused_export", export)
+
+
 @pytest.mark.parametrize(("case", "reason", "matches"), [
     ("ok", None, 8),
     ("metadata", "metadata", 0),
@@ -676,7 +830,8 @@ def test_fused_gates_and_publication(fused, monkeypatch, case, reason, matches):
         first = " \n" if case == "blank" else "same\nreply"
         second = " \n" if case == "blank" else "same\nreply "
         fused.verify.side_effect = [(first, None)] + [("same\nreply", None)] * 7 + [
-            (second, None)] + [("same\nreply", None)] * 7
+            (second, None)] + [("same\nreply", None)] * 7 + (
+                [(" \n", None)] * 2 if case == "blank" else [])
 
     result = gpu_form.make_fused_gpu_form(fused.base, fused.out, fused.report, fused.handoff,
                                          "/configured/fused-python")
@@ -684,6 +839,10 @@ def test_fused_gates_and_publication(fused, monkeypatch, case, reason, matches):
     assert json.loads((fused.folder / "gpu_form.json").read_text()) == result
     assert result["cpu_answers"]["equal"] == matches
     assert result["base_sha256"] == fused.report["bundle_sha256"]
+    if case == "blank":
+        assert result["cpu_answers"]["retried"] == [QUESTIONS[0][0]]
+        assert result["cpu_answers"]["retry_max_new_tokens"] == 1712
+        assert fused.verify.call_count == 18
     if reason:
         assert result["status"] == "failed" and reason in result["reason"]
         assert result["file"] is None and not fused.destination.exists()
@@ -697,7 +856,7 @@ def test_fused_gates_and_publication(fused, monkeypatch, case, reason, matches):
         assert result["composites"]["prefill_128"]["odml.sdpa_transposed"] == 2
         assert result["composites"]["prefill_1024"]["odml.qkv_norm_rope"] == 2
         assert [call.args[2] for call in fused.verify.call_args_list] == [q + SUFFIX for _, q, _ in QUESTIONS] * 2
-        assert all(call.kwargs == {"backend": "cpu", "max_output_tokens": 256}
+        assert all(call.args[3] == 512 and call.kwargs == {"backend": "cpu", "max_output_tokens": 512}
                    for call in fused.verify.call_args_list)
 
 
@@ -881,20 +1040,26 @@ def test_fused_export_timeout_kills_its_process_group(tmp_path, monkeypatch):
     assert json.loads((tmp_path / "export.json").read_text())["int4"] is True
 
 
-def test_fused_does_not_reuse_unidentified_plain_replies(fused):
-    version = "0.20.1"
+def test_fused_ignores_valid_gate_answers(fused, fused_cpu_candidate, no_gate_file_reads):
+    version = "v"
     sha = fused.report["bundle_sha256"]
-    rows = [dict(label=label, question=q, prompt=q + SUFFIX, raw="answer") for label, q, _ in QUESTIONS]
-    gate = dict(questions=rows, backend="cpu", top_k=1, max_new_tokens=256,
+    rows = [dict(label=label, question=q, prompt=q + SUFFIX, raw="answer", retried=False)
+            for label, q, _ in QUESTIONS]
+    gate = dict(questions=rows, backend="cpu", top_k=1, max_new_tokens=512,
                 bundle_sha256=sha, litert_lm=version)
-    report = dict(fused.report, gate=gate)
-    assert gpu_form.cached_answers(report, sha, version, require_prompt=True) == ["answer"] * 8
-    for key, wrong in (("bundle_sha256", "stale"), ("litert_lm", "0.18.0"),
-                       ("max_new_tokens", 512), ("top_k", 2), ("backend", "gpu")):
-        assert gpu_form.cached_answers(dict(report, gate=dict(gate, **{key: wrong})),
-                                       sha, version, require_prompt=True) is None
-    rows[0]["prompt"] += " (different suffix)"
-    assert gpu_form.cached_answers(report, sha, version, require_prompt=True) is None
+    fused.report["gate"] = gate
+    (fused.out / "gate.json").write_text(json.dumps(gate))
+
+    result = gpu_form.make_fused_gpu_form(fused.base, fused.out, fused.report, fused.handoff, "python")
+
+    assert result["status"] == "made", result
+    assert result["cpu_answers"]["plain_source"] == "fresh"
+    assert result["cpu_answers"]["equal"] == 8
+    calls = fused.verify.call_args_list
+    assert [call.args[1] for call in calls[:8]] == [fused.base] * 8
+    assert [call.args[1].name for call in calls[8:]] == ["model.litertlm"] * 8
+    assert [call.args[2:] for call in calls] == [(q + SUFFIX, 512) for _, q, _ in QUESTIONS] * 2
+    assert all(call.kwargs == {"backend": "cpu", "max_output_tokens": 512} for call in calls)
 
 
 def test_combined_early_exit_retires_stale_gpu_entries(fused, monkeypatch):

@@ -3767,9 +3767,9 @@ def convert_model(sources):
                       normalized_dir=normalized_dir, continuation_source=continuation_source,
                       family_source=family_source, allow_finer=stock_lock and not args.finer_int8_lock)
 
-    def exit_finer(code, gate=None):
+    def exit_finer(code):
         if retrofit and not os.environ.get(CAPPED_CHILD_ENV):
-            finish_gpu_form_report(args, report, bundle=bundle, gate=gate, exit_code=code)
+            finish_gpu_form_report(args, report, bundle=bundle, exit_code=code)
         sys.exit(code)
 
     if not needs_finer_int8(args, report, lock):
@@ -3798,14 +3798,14 @@ def convert_model(sources):
             candidate, retry_lock, retry_path = build_stock(picked, recipe_dir=stage)
             finer = report["finer_int8"]
             finer["extra_bytes"] = report["bundle_bytes"] - finer["stock_result"]["bundle_bytes"]
-            retry_gate = finish_conversion(args, report, out_dir, candidate, retry_lock, retry_path,
-                                           gate_backend=gate_backend, is_think=is_think)
+            finish_conversion(args, report, out_dir, candidate, retry_lock, retry_path,
+                              gate_backend=gate_backend, is_think=is_think)
         publish_finer_retry(report, candidate, stage / "gate.json", retry_path)
         lock = retry_lock
         public_report = report
     print(f"{report['status']}: {bundle} ({report['bundle_bytes']:,} B); "
           f"report: {out_dir / 'convert_report.json'}", flush=True)
-    exit_finer(0, retry_gate)
+    exit_finer(0)
 
 
 SOURCE_REFERENCE_UNCONDITIONAL_PARAMS = 4_000_000_000
@@ -4221,7 +4221,7 @@ def gpu_form_failure(exc):
     return {"status": "failed", "reason": str(exc) or type(exc).__name__}
 
 
-def finish_gpu_form_report(args, report, *, bundle=None, bundle_stem=None, gate=None, exit_code=0):
+def finish_gpu_form_report(args, report, *, bundle=None, bundle_stem=None, exit_code=0):
     try:
         from gpu_form import clear_gpu_form, make_gpu_form
 
@@ -4234,7 +4234,7 @@ def finish_gpu_form_report(args, report, *, bundle=None, bundle_stem=None, gate=
             result = {"status": "not_applicable", "reason": reason or (
                 f"conversion exited {exit_code}" if exit_code else "no bundle from the text conversion")}
         else:
-            result = make_gpu_form(bundle, out_dir, dict(report, gate=gate) if gate is not None else report)
+            result = make_gpu_form(bundle, out_dir)
     except (Exception, SystemExit) as exc:
         result = gpu_form_failure(exc)
     report["gpu_form"] = result
@@ -4893,7 +4893,7 @@ def finish_conversion(args, report, out_dir, bundle, lock, lock_path, *, recipe=
             report["failure"] = failed
             print(failed["line"], file=sys.stderr)
             sys.exit(1)
-        return gate  # The caller publishes all four files together.
+        return  # The caller publishes all four files together.
     tmp = None
     lock_note = ""
     if lock is None and report["status"] == "converted_pass":
@@ -4939,7 +4939,7 @@ def finish_conversion(args, report, out_dir, bundle, lock, lock_path, *, recipe=
         return
     code = 0 if report["status"] in ("converted_pass", "smoke_pass") else 1
     if retrofit:
-        finish_gpu_form_report(args, report, bundle=bundle, gate=gate, exit_code=code)
+        finish_gpu_form_report(args, report, bundle=bundle, exit_code=code)
     sys.exit(code)
 
 
