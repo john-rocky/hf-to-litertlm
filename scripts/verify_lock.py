@@ -200,6 +200,8 @@ def main():
     }.get(lock.get("task"))
     if lock.get("task") == "asr" and lock.get("kind") == "granite-nar":
         artifact_family = "Granite Speech NAR"
+    if lock.get("task") == "asr" and lock.get("kind") == "haas_kda_tdt":
+        artifact_family = "Haas KDA TDT"
     if lock.get("task") == "asr" and lock.get("kind") == "trelis-stream":
         artifact_family = "Trelis streaming ASR"
     if lock.get("kind") == "paddleocr_vl":

@@ -1,0 +1,14 @@
+The source checkpoint and licence metadata are recorded in the conversion report.
+Any LICENSE and NOTICE from the checkpoint are supplied separately.
+
+Haas-ASR inference and reference code, Apache License 2.0
+https://github.com/third-intelligence/Haas-ASR/tree/b4c7a4febb51c91ca8ec9d11e1851ae61022866c
+
+SentencePiece punctuation handling adapted from tdt_text.py, Apache License 2.0
+https://huggingface.co/litert-community/Haas-ja-v1.0/tree/aa03de73d559a54ffe525f9763faf473273630db
+
+Audio and ground truth in check/ derive from Google FLEURS (Conneau et al., 2022).
+Japanese test recordings decoded to float32. Some pairs joined, or cropped and mixed
+for speaker conditioning. See the clip manifest for sources and hashes.
+https://huggingface.co/datasets/google/fleurs/tree/70bb2e84b976b7e960aa89f1c648e09c59f894dd
+CC BY 4.0 https://creativecommons.org/licenses/by/4.0/

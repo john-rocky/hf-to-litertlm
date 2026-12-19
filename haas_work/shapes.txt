@@ -1,0 +1,912 @@
+preprocessor.featurizer.window 400
+preprocessor.featurizer.fb 1 128 257
+encoder.pre_encode.out.weight 1024 4096
+encoder.pre_encode.out.bias 1024
+encoder.pre_encode.conv.0.weight 256 1 3 3
+encoder.pre_encode.conv.0.bias 256
+encoder.pre_encode.conv.2.weight 256 1 3 3
+encoder.pre_encode.conv.2.bias 256
+encoder.pre_encode.conv.3.weight 256 256 1 1
+encoder.pre_encode.conv.3.bias 256
+encoder.pre_encode.conv.5.weight 256 1 3 3
+encoder.pre_encode.conv.5.bias 256
+encoder.pre_encode.conv.6.weight 256 256 1 1
+encoder.pre_encode.conv.6.bias 256
+encoder.layers.{}.norm_feed_forward1.weight 1024
+encoder.layers.{}.norm_feed_forward1.bias 1024
+encoder.layers.{}.feed_forward1.linear1.weight 4096 1024
+encoder.layers.{}.feed_forward1.linear2.weight 1024 4096
+encoder.layers.{}.norm_conv.weight 1024
+encoder.layers.{}.norm_conv.bias 1024
+encoder.layers.{}.conv.pointwise_conv1.weight 2048 1024 1
+encoder.layers.{}.conv.depthwise_conv.weight 1024 1 9
+encoder.layers.{}.conv.batch_norm.weight 1024
+encoder.layers.{}.conv.batch_norm.bias 1024
+encoder.layers.{}.conv.batch_norm.running_mean 1024
+encoder.layers.{}.conv.batch_norm.running_var 1024
+encoder.layers.{}.conv.batch_norm.num_batches_tracked
+encoder.layers.{}.conv.pointwise_conv2.weight 1024 1024 1
+encoder.layers.{}.norm_self_att.weight 1024
+encoder.layers.{}.norm_self_att.bias 1024
+encoder.layers.{}.self_attn.pos_bias_u 8 128
+encoder.layers.{}.self_attn.pos_bias_v 8 128
+encoder.layers.{}.self_attn.linear_q.weight 1024 1024
+encoder.layers.{}.self_attn.linear_k.weight 1024 1024
+encoder.layers.{}.self_attn.linear_v.weight 1024 1024
+encoder.layers.{}.self_attn.linear_out.weight 1024 1024
+encoder.layers.{}.self_attn.linear_pos.weight 1024 1024
+encoder.layers.{}.norm_feed_forward2.weight 1024
+encoder.layers.{}.norm_feed_forward2.bias 1024
+encoder.layers.{}.feed_forward2.linear1.weight 4096 1024
+encoder.layers.{}.feed_forward2.linear2.weight 1024 4096
+encoder.layers.{}.norm_out.weight 1024
+encoder.layers.{}.norm_out.bias 1024
+decoder.prediction.embed.weight 3073 640
+decoder.prediction.dec_rnn.layers.0.A_log 5
+decoder.prediction.dec_rnn.layers.0.dt_bias 320
+decoder.prediction.dec_rnn.layers.0.q_proj.weight 320 640
+decoder.prediction.dec_rnn.layers.0.k_proj.weight 320 640
+decoder.prediction.dec_rnn.layers.0.v_proj.weight 320 640
+decoder.prediction.dec_rnn.layers.0.q_conv1d.weight 320 1 4
+decoder.prediction.dec_rnn.layers.0.k_conv1d.weight 320 1 4
+decoder.prediction.dec_rnn.layers.0.v_conv1d.weight 320 1 4
+decoder.prediction.dec_rnn.layers.0.f_proj.0.weight 64 640
+decoder.prediction.dec_rnn.layers.0.f_proj.1.weight 320 64
+decoder.prediction.dec_rnn.layers.0.b_proj.weight 5 640
+decoder.prediction.dec_rnn.layers.0.g_proj.0.weight 64 640
+decoder.prediction.dec_rnn.layers.0.g_proj.1.weight 320 64
+decoder.prediction.dec_rnn.layers.0.g_proj.1.bias 320
+decoder.prediction.dec_rnn.layers.0.o_norm.weight 64
+decoder.prediction.dec_rnn.layers.0.o_proj.weight 640 320
+decoder.prediction.dec_rnn.layers.1.A_log 5
+decoder.prediction.dec_rnn.layers.1.dt_bias 320
+decoder.prediction.dec_rnn.layers.1.q_proj.weight 320 640
+decoder.prediction.dec_rnn.layers.1.k_proj.weight 320 640
+decoder.prediction.dec_rnn.layers.1.v_proj.weight 320 640
+decoder.prediction.dec_rnn.layers.1.q_conv1d.weight 320 1 4
+decoder.prediction.dec_rnn.layers.1.k_conv1d.weight 320 1 4
+decoder.prediction.dec_rnn.layers.1.v_conv1d.weight 320 1 4
+decoder.prediction.dec_rnn.layers.1.f_proj.0.weight 64 640
+decoder.prediction.dec_rnn.layers.1.f_proj.1.weight 320 64
+decoder.prediction.dec_rnn.layers.1.b_proj.weight 5 640
+decoder.prediction.dec_rnn.layers.1.g_proj.0.weight 64 640
+decoder.prediction.dec_rnn.layers.1.g_proj.1.weight 320 64
+decoder.prediction.dec_rnn.layers.1.g_proj.1.bias 320
+decoder.prediction.dec_rnn.layers.1.o_norm.weight 64
+decoder.prediction.dec_rnn.layers.1.o_proj.weight 640 320
+decoder.prediction.dec_rnn.norms.0.weight 640
+decoder.prediction.dec_rnn.norms.0.bias 640
+decoder.prediction.dec_rnn.norms.1.weight 640
+decoder.prediction.dec_rnn.norms.1.bias 640
+decoder.prediction.dec_rnn.final_norm.weight 640
+decoder.prediction.dec_rnn.final_norm.bias 640
+joint.pred.weight 640 640
+joint.pred.bias 640
+joint.enc.weight 640 1024
+joint.enc.bias 640
+joint.joint_net.2.weight 3078 640
+joint.joint_net.2.bias 3078
+mode_tags.prednet_term 1 640
+speaker_embedder.net.backbone.stem.0.weight 64 1 3 3
+speaker_embedder.net.backbone.stem.0.bias 64
+speaker_embedder.net.backbone.stem.1.weight 64
+speaker_embedder.net.backbone.stem.1.bias 64
+speaker_embedder.net.backbone.stem_gnorm.weight 4608
+speaker_embedder.net.backbone.stem_gnorm.bias 4608
+speaker_embedder.net.backbone.stage0.0.w 1 1 4608 1
+speaker_embedder.net.backbone.stage0.2.weight 192 1 1 1
+speaker_embedder.net.backbone.stage0.2.bias 192
+speaker_embedder.net.backbone.stage0.3.conv_block.conv1.weight 192 1 3 3
+speaker_embedder.net.backbone.stage0.3.conv_block.conv1pw.weight 192 192 1 1
+speaker_embedder.net.backbone.stage0.3.conv_block.conv1pw.bias 192
+speaker_embedder.net.backbone.stage0.3.conv_block.bn1.weight 192
+speaker_embedder.net.backbone.stage0.3.conv_block.bn1.bias 192
+speaker_embedder.net.backbone.stage0.3.conv_block.bn1.running_mean 192
+speaker_embedder.net.backbone.stage0.3.conv_block.bn1.running_var 192
+speaker_embedder.net.backbone.stage0.3.conv_block.bn1.num_batches_tracked
+speaker_embedder.net.backbone.stage0.3.conv_block.conv2.weight 192 1 3 3
+speaker_embedder.net.backbone.stage0.3.conv_block.conv2pw.weight 192 192 1 1
+speaker_embedder.net.backbone.stage0.3.conv_block.conv2pw.bias 192
+speaker_embedder.net.backbone.stage0.3.conv_block.bn2.weight 192
+speaker_embedder.net.backbone.stage0.3.conv_block.bn2.bias 192
+speaker_embedder.net.backbone.stage0.3.conv_block.bn2.running_mean 192
+speaker_embedder.net.backbone.stage0.3.conv_block.bn2.running_var 192
+speaker_embedder.net.backbone.stage0.3.conv_block.bn2.num_batches_tracked
+speaker_embedder.net.backbone.stage0.4.conv_block.conv1.weight 192 1 3 3
+speaker_embedder.net.backbone.stage0.4.conv_block.conv1pw.weight 192 192 1 1
+speaker_embedder.net.backbone.stage0.4.conv_block.conv1pw.bias 192
+speaker_embedder.net.backbone.stage0.4.conv_block.bn1.weight 192
+speaker_embedder.net.backbone.stage0.4.conv_block.bn1.bias 192
+speaker_embedder.net.backbone.stage0.4.conv_block.bn1.running_mean 192
+speaker_embedder.net.backbone.stage0.4.conv_block.bn1.running_var 192
+speaker_embedder.net.backbone.stage0.4.conv_block.bn1.num_batches_tracked
+speaker_embedder.net.backbone.stage0.4.conv_block.conv2.weight 192 1 3 3
+speaker_embedder.net.backbone.stage0.4.conv_block.conv2pw.weight 192 192 1 1
+speaker_embedder.net.backbone.stage0.4.conv_block.conv2pw.bias 192
+speaker_embedder.net.backbone.stage0.4.conv_block.bn2.weight 192
+speaker_embedder.net.backbone.stage0.4.conv_block.bn2.bias 192
+speaker_embedder.net.backbone.stage0.4.conv_block.bn2.running_mean 192
+speaker_embedder.net.backbone.stage0.4.conv_block.bn2.running_var 192
+speaker_embedder.net.backbone.stage0.4.conv_block.bn2.num_batches_tracked
+speaker_embedder.net.backbone.stage0.5.conv_block.conv1.weight 192 1 3 3
+speaker_embedder.net.backbone.stage0.5.conv_block.conv1pw.weight 192 192 1 1
+speaker_embedder.net.backbone.stage0.5.conv_block.conv1pw.bias 192
+speaker_embedder.net.backbone.stage0.5.conv_block.bn1.weight 192
+speaker_embedder.net.backbone.stage0.5.conv_block.bn1.bias 192
+speaker_embedder.net.backbone.stage0.5.conv_block.bn1.running_mean 192
+speaker_embedder.net.backbone.stage0.5.conv_block.bn1.running_var 192
+speaker_embedder.net.backbone.stage0.5.conv_block.bn1.num_batches_tracked
+speaker_embedder.net.backbone.stage0.5.conv_block.conv2.weight 192 1 3 3
+speaker_embedder.net.backbone.stage0.5.conv_block.conv2pw.weight 192 192 1 1
+speaker_embedder.net.backbone.stage0.5.conv_block.conv2pw.bias 192
+speaker_embedder.net.backbone.stage0.5.conv_block.bn2.weight 192
+speaker_embedder.net.backbone.stage0.5.conv_block.bn2.bias 192
+speaker_embedder.net.backbone.stage0.5.conv_block.bn2.running_mean 192
+speaker_embedder.net.backbone.stage0.5.conv_block.bn2.running_var 192
+speaker_embedder.net.backbone.stage0.5.conv_block.bn2.num_batches_tracked
+speaker_embedder.net.backbone.stage0.6.0.weight 64 192 1 1
+speaker_embedder.net.backbone.stage0.6.0.bias 64
+speaker_embedder.net.backbone.stage0.6.1.weight 64
+speaker_embedder.net.backbone.stage0.6.1.bias 64
+speaker_embedder.net.backbone.stage0.6.1.running_mean 64
+speaker_embedder.net.backbone.stage0.6.1.running_var 64
+speaker_embedder.net.backbone.stage0.6.1.num_batches_tracked
+speaker_embedder.net.backbone.stage0.8.red_dim_conv.0.weight 72 4608 1
+speaker_embedder.net.backbone.stage0.8.red_dim_conv.0.bias 72
+speaker_embedder.net.backbone.stage0.8.red_dim_conv.1.weight 72
+speaker_embedder.net.backbone.stage0.8.red_dim_conv.1.bias 72
+speaker_embedder.net.backbone.stage0.8.tcm.0.dwconvs.0.weight 72 1 7
+speaker_embedder.net.backbone.stage0.8.tcm.0.dwconvs.0.bias 72
+speaker_embedder.net.backbone.stage0.8.tcm.0.norm.weight 72
+speaker_embedder.net.backbone.stage0.8.tcm.0.norm.bias 72
+speaker_embedder.net.backbone.stage0.8.tcm.0.norm.running_mean 72
+speaker_embedder.net.backbone.stage0.8.tcm.0.norm.running_var 72
+speaker_embedder.net.backbone.stage0.8.tcm.0.norm.num_batches_tracked
+speaker_embedder.net.backbone.stage0.8.tcm.0.pwconv1.weight 72 72 1
+speaker_embedder.net.backbone.stage0.8.tcm.0.pwconv1.bias 72
+speaker_embedder.net.backbone.stage0.8.tcm.1.dwconvs.0.weight 72 1 19
+speaker_embedder.net.backbone.stage0.8.tcm.1.dwconvs.0.bias 72
+speaker_embedder.net.backbone.stage0.8.tcm.1.norm.weight 72
+speaker_embedder.net.backbone.stage0.8.tcm.1.norm.bias 72
+speaker_embedder.net.backbone.stage0.8.tcm.1.norm.running_mean 72
+speaker_embedder.net.backbone.stage0.8.tcm.1.norm.running_var 72
+speaker_embedder.net.backbone.stage0.8.tcm.1.norm.num_batches_tracked
+speaker_embedder.net.backbone.stage0.8.tcm.1.pwconv1.weight 72 72 1
+speaker_embedder.net.backbone.stage0.8.tcm.1.pwconv1.bias 72
+speaker_embedder.net.backbone.stage0.8.tcm.2.dwconvs.0.weight 72 1 31
+speaker_embedder.net.backbone.stage0.8.tcm.2.dwconvs.0.bias 72
+speaker_embedder.net.backbone.stage0.8.tcm.2.norm.weight 72
+speaker_embedder.net.backbone.stage0.8.tcm.2.norm.bias 72
+speaker_embedder.net.backbone.stage0.8.tcm.2.norm.running_mean 72
+speaker_embedder.net.backbone.stage0.8.tcm.2.norm.running_var 72
+speaker_embedder.net.backbone.stage0.8.tcm.2.norm.num_batches_tracked
+speaker_embedder.net.backbone.stage0.8.tcm.2.pwconv1.weight 72 72 1
+speaker_embedder.net.backbone.stage0.8.tcm.2.pwconv1.bias 72
+speaker_embedder.net.backbone.stage0.8.tcm.3.dwconvs.0.weight 72 1 59
+speaker_embedder.net.backbone.stage0.8.tcm.3.dwconvs.0.bias 72
+speaker_embedder.net.backbone.stage0.8.tcm.3.norm.weight 72
+speaker_embedder.net.backbone.stage0.8.tcm.3.norm.bias 72
+speaker_embedder.net.backbone.stage0.8.tcm.3.norm.running_mean 72
+speaker_embedder.net.backbone.stage0.8.tcm.3.norm.running_var 72
+speaker_embedder.net.backbone.stage0.8.tcm.3.norm.num_batches_tracked
+speaker_embedder.net.backbone.stage0.8.tcm.3.pwconv1.weight 72 72 1
+speaker_embedder.net.backbone.stage0.8.tcm.3.pwconv1.bias 72
+speaker_embedder.net.backbone.stage0.8.tcm.4.attention.k_proj.weight 72 72
+speaker_embedder.net.backbone.stage0.8.tcm.4.attention.k_proj.bias 72
+speaker_embedder.net.backbone.stage0.8.tcm.4.attention.v_proj.weight 72 72
+speaker_embedder.net.backbone.stage0.8.tcm.4.attention.v_proj.bias 72
+speaker_embedder.net.backbone.stage0.8.tcm.4.attention.q_proj.weight 72 72
+speaker_embedder.net.backbone.stage0.8.tcm.4.attention.q_proj.bias 72
+speaker_embedder.net.backbone.stage0.8.tcm.4.attention.out_proj.weight 72 72
+speaker_embedder.net.backbone.stage0.8.tcm.4.attention.out_proj.bias 72
+speaker_embedder.net.backbone.stage0.8.tcm.4.layer_norm.weight 72
+speaker_embedder.net.backbone.stage0.8.tcm.4.layer_norm.bias 72
+speaker_embedder.net.backbone.stage0.8.tcm.4.feed_forward.intermediate_dense.weight 72 72
+speaker_embedder.net.backbone.stage0.8.tcm.4.feed_forward.intermediate_dense.bias 72
+speaker_embedder.net.backbone.stage0.8.tcm.4.feed_forward.output_dense.weight 72 72
+speaker_embedder.net.backbone.stage0.8.tcm.4.feed_forward.output_dense.bias 72
+speaker_embedder.net.backbone.stage0.8.tcm.4.final_layer_norm.weight 72
+speaker_embedder.net.backbone.stage0.8.tcm.4.final_layer_norm.bias 72
+speaker_embedder.net.backbone.stage0.8.exp_dim_conv.weight 4608 72 1
+speaker_embedder.net.backbone.stage0.8.exp_dim_conv.bias 4608
+speaker_embedder.net.backbone.stage0.10.weight 4608
+speaker_embedder.net.backbone.stage0.10.bias 4608
+speaker_embedder.net.backbone.stage1.0.w 1 2 4608 1
+speaker_embedder.net.backbone.stage1.2.weight 256 1 2 1
+speaker_embedder.net.backbone.stage1.2.bias 256
+speaker_embedder.net.backbone.stage1.3.conv_block.conv1.weight 256 1 3 3
+speaker_embedder.net.backbone.stage1.3.conv_block.conv1pw.weight 256 256 1 1
+speaker_embedder.net.backbone.stage1.3.conv_block.conv1pw.bias 256
+speaker_embedder.net.backbone.stage1.3.conv_block.bn1.weight 256
+speaker_embedder.net.backbone.stage1.3.conv_block.bn1.bias 256
+speaker_embedder.net.backbone.stage1.3.conv_block.bn1.running_mean 256
+speaker_embedder.net.backbone.stage1.3.conv_block.bn1.running_var 256
+speaker_embedder.net.backbone.stage1.3.conv_block.bn1.num_batches_tracked
+speaker_embedder.net.backbone.stage1.3.conv_block.conv2.weight 256 1 3 3
+speaker_embedder.net.backbone.stage1.3.conv_block.conv2pw.weight 256 256 1 1
+speaker_embedder.net.backbone.stage1.3.conv_block.conv2pw.bias 256
+speaker_embedder.net.backbone.stage1.3.conv_block.bn2.weight 256
+speaker_embedder.net.backbone.stage1.3.conv_block.bn2.bias 256
+speaker_embedder.net.backbone.stage1.3.conv_block.bn2.running_mean 256
+speaker_embedder.net.backbone.stage1.3.conv_block.bn2.running_var 256
+speaker_embedder.net.backbone.stage1.3.conv_block.bn2.num_batches_tracked
+speaker_embedder.net.backbone.stage1.4.conv_block.conv1.weight 256 1 3 3
+speaker_embedder.net.backbone.stage1.4.conv_block.conv1pw.weight 256 256 1 1
+speaker_embedder.net.backbone.stage1.4.conv_block.conv1pw.bias 256
+speaker_embedder.net.backbone.stage1.4.conv_block.bn1.weight 256
+speaker_embedder.net.backbone.stage1.4.conv_block.bn1.bias 256
+speaker_embedder.net.backbone.stage1.4.conv_block.bn1.running_mean 256
+speaker_embedder.net.backbone.stage1.4.conv_block.bn1.running_var 256
+speaker_embedder.net.backbone.stage1.4.conv_block.bn1.num_batches_tracked
+speaker_embedder.net.backbone.stage1.4.conv_block.conv2.weight 256 1 3 3
+speaker_embedder.net.backbone.stage1.4.conv_block.conv2pw.weight 256 256 1 1
+speaker_embedder.net.backbone.stage1.4.conv_block.conv2pw.bias 256
+speaker_embedder.net.backbone.stage1.4.conv_block.bn2.weight 256
+speaker_embedder.net.backbone.stage1.4.conv_block.bn2.bias 256
+speaker_embedder.net.backbone.stage1.4.conv_block.bn2.running_mean 256
+speaker_embedder.net.backbone.stage1.4.conv_block.bn2.running_var 256
+speaker_embedder.net.backbone.stage1.4.conv_block.bn2.num_batches_tracked
+speaker_embedder.net.backbone.stage1.5.conv_block.conv1.weight 256 1 3 3
+speaker_embedder.net.backbone.stage1.5.conv_block.conv1pw.weight 256 256 1 1
+speaker_embedder.net.backbone.stage1.5.conv_block.conv1pw.bias 256
+speaker_embedder.net.backbone.stage1.5.conv_block.bn1.weight 256
+speaker_embedder.net.backbone.stage1.5.conv_block.bn1.bias 256
+speaker_embedder.net.backbone.stage1.5.conv_block.bn1.running_mean 256
+speaker_embedder.net.backbone.stage1.5.conv_block.bn1.running_var 256
+speaker_embedder.net.backbone.stage1.5.conv_block.bn1.num_batches_tracked
+speaker_embedder.net.backbone.stage1.5.conv_block.conv2.weight 256 1 3 3
+speaker_embedder.net.backbone.stage1.5.conv_block.conv2pw.weight 256 256 1 1
+speaker_embedder.net.backbone.stage1.5.conv_block.conv2pw.bias 256
+speaker_embedder.net.backbone.stage1.5.conv_block.bn2.weight 256
+speaker_embedder.net.backbone.stage1.5.conv_block.bn2.bias 256
+speaker_embedder.net.backbone.stage1.5.conv_block.bn2.running_mean 256
+speaker_embedder.net.backbone.stage1.5.conv_block.bn2.running_var 256
+speaker_embedder.net.backbone.stage1.5.conv_block.bn2.num_batches_tracked
+speaker_embedder.net.backbone.stage1.6.conv_block.conv1.weight 256 1 3 3
+speaker_embedder.net.backbone.stage1.6.conv_block.conv1pw.weight 256 256 1 1
+speaker_embedder.net.backbone.stage1.6.conv_block.conv1pw.bias 256
+speaker_embedder.net.backbone.stage1.6.conv_block.bn1.weight 256
+speaker_embedder.net.backbone.stage1.6.conv_block.bn1.bias 256
+speaker_embedder.net.backbone.stage1.6.conv_block.bn1.running_mean 256
+speaker_embedder.net.backbone.stage1.6.conv_block.bn1.running_var 256
+speaker_embedder.net.backbone.stage1.6.conv_block.bn1.num_batches_tracked
+speaker_embedder.net.backbone.stage1.6.conv_block.conv2.weight 256 1 3 3
+speaker_embedder.net.backbone.stage1.6.conv_block.conv2pw.weight 256 256 1 1
+speaker_embedder.net.backbone.stage1.6.conv_block.conv2pw.bias 256
+speaker_embedder.net.backbone.stage1.6.conv_block.bn2.weight 256
+speaker_embedder.net.backbone.stage1.6.conv_block.bn2.bias 256
+speaker_embedder.net.backbone.stage1.6.conv_block.bn2.running_mean 256
+speaker_embedder.net.backbone.stage1.6.conv_block.bn2.running_var 256
+speaker_embedder.net.backbone.stage1.6.conv_block.bn2.num_batches_tracked
+speaker_embedder.net.backbone.stage1.7.0.weight 128 256 1 1
+speaker_embedder.net.backbone.stage1.7.0.bias 128
+speaker_embedder.net.backbone.stage1.7.1.weight 128
+speaker_embedder.net.backbone.stage1.7.1.bias 128
+speaker_embedder.net.backbone.stage1.7.1.running_mean 128
+speaker_embedder.net.backbone.stage1.7.1.running_var 128
+speaker_embedder.net.backbone.stage1.7.1.num_batches_tracked
+speaker_embedder.net.backbone.stage1.9.red_dim_conv.0.weight 72 4608 1
+speaker_embedder.net.backbone.stage1.9.red_dim_conv.0.bias 72
+speaker_embedder.net.backbone.stage1.9.red_dim_conv.1.weight 72
+speaker_embedder.net.backbone.stage1.9.red_dim_conv.1.bias 72
+speaker_embedder.net.backbone.stage1.9.tcm.0.dwconvs.0.weight 72 1 7
+speaker_embedder.net.backbone.stage1.9.tcm.0.dwconvs.0.bias 72
+speaker_embedder.net.backbone.stage1.9.tcm.0.norm.weight 72
+speaker_embedder.net.backbone.stage1.9.tcm.0.norm.bias 72
+speaker_embedder.net.backbone.stage1.9.tcm.0.norm.running_mean 72
+speaker_embedder.net.backbone.stage1.9.tcm.0.norm.running_var 72
+speaker_embedder.net.backbone.stage1.9.tcm.0.norm.num_batches_tracked
+speaker_embedder.net.backbone.stage1.9.tcm.0.pwconv1.weight 72 72 1
+speaker_embedder.net.backbone.stage1.9.tcm.0.pwconv1.bias 72
+speaker_embedder.net.backbone.stage1.9.tcm.1.dwconvs.0.weight 72 1 19
+speaker_embedder.net.backbone.stage1.9.tcm.1.dwconvs.0.bias 72
+speaker_embedder.net.backbone.stage1.9.tcm.1.norm.weight 72
+speaker_embedder.net.backbone.stage1.9.tcm.1.norm.bias 72
+speaker_embedder.net.backbone.stage1.9.tcm.1.norm.running_mean 72
+speaker_embedder.net.backbone.stage1.9.tcm.1.norm.running_var 72
+speaker_embedder.net.backbone.stage1.9.tcm.1.norm.num_batches_tracked
+speaker_embedder.net.backbone.stage1.9.tcm.1.pwconv1.weight 72 72 1
+speaker_embedder.net.backbone.stage1.9.tcm.1.pwconv1.bias 72
+speaker_embedder.net.backbone.stage1.9.tcm.2.dwconvs.0.weight 72 1 31
+speaker_embedder.net.backbone.stage1.9.tcm.2.dwconvs.0.bias 72
+speaker_embedder.net.backbone.stage1.9.tcm.2.norm.weight 72
+speaker_embedder.net.backbone.stage1.9.tcm.2.norm.bias 72
+speaker_embedder.net.backbone.stage1.9.tcm.2.norm.running_mean 72
+speaker_embedder.net.backbone.stage1.9.tcm.2.norm.running_var 72
+speaker_embedder.net.backbone.stage1.9.tcm.2.norm.num_batches_tracked
+speaker_embedder.net.backbone.stage1.9.tcm.2.pwconv1.weight 72 72 1
+speaker_embedder.net.backbone.stage1.9.tcm.2.pwconv1.bias 72
+speaker_embedder.net.backbone.stage1.9.tcm.3.dwconvs.0.weight 72 1 59
+speaker_embedder.net.backbone.stage1.9.tcm.3.dwconvs.0.bias 72
+speaker_embedder.net.backbone.stage1.9.tcm.3.norm.weight 72
+speaker_embedder.net.backbone.stage1.9.tcm.3.norm.bias 72
+speaker_embedder.net.backbone.stage1.9.tcm.3.norm.running_mean 72
+speaker_embedder.net.backbone.stage1.9.tcm.3.norm.running_var 72
+speaker_embedder.net.backbone.stage1.9.tcm.3.norm.num_batches_tracked
+speaker_embedder.net.backbone.stage1.9.tcm.3.pwconv1.weight 72 72 1
+speaker_embedder.net.backbone.stage1.9.tcm.3.pwconv1.bias 72
+speaker_embedder.net.backbone.stage1.9.tcm.4.attention.k_proj.weight 72 72
+speaker_embedder.net.backbone.stage1.9.tcm.4.attention.k_proj.bias 72
+speaker_embedder.net.backbone.stage1.9.tcm.4.attention.v_proj.weight 72 72
+speaker_embedder.net.backbone.stage1.9.tcm.4.attention.v_proj.bias 72
+speaker_embedder.net.backbone.stage1.9.tcm.4.attention.q_proj.weight 72 72
+speaker_embedder.net.backbone.stage1.9.tcm.4.attention.q_proj.bias 72
+speaker_embedder.net.backbone.stage1.9.tcm.4.attention.out_proj.weight 72 72
+speaker_embedder.net.backbone.stage1.9.tcm.4.attention.out_proj.bias 72
+speaker_embedder.net.backbone.stage1.9.tcm.4.layer_norm.weight 72
+speaker_embedder.net.backbone.stage1.9.tcm.4.layer_norm.bias 72
+speaker_embedder.net.backbone.stage1.9.tcm.4.feed_forward.intermediate_dense.weight 72 72
+speaker_embedder.net.backbone.stage1.9.tcm.4.feed_forward.intermediate_dense.bias 72
+speaker_embedder.net.backbone.stage1.9.tcm.4.feed_forward.output_dense.weight 72 72
+speaker_embedder.net.backbone.stage1.9.tcm.4.feed_forward.output_dense.bias 72
+speaker_embedder.net.backbone.stage1.9.tcm.4.final_layer_norm.weight 72
+speaker_embedder.net.backbone.stage1.9.tcm.4.final_layer_norm.bias 72
+speaker_embedder.net.backbone.stage1.9.exp_dim_conv.weight 4608 72 1
+speaker_embedder.net.backbone.stage1.9.exp_dim_conv.bias 4608
+speaker_embedder.net.backbone.stage1.11.weight 4608
+speaker_embedder.net.backbone.stage1.11.bias 4608
+speaker_embedder.net.backbone.stage2.0.w 1 3 4608 1
+speaker_embedder.net.backbone.stage2.2.weight 256 1 1 2
+speaker_embedder.net.backbone.stage2.2.bias 256
+speaker_embedder.net.backbone.stage2.3.conv_block.conv1.weight 256 1 3 3
+speaker_embedder.net.backbone.stage2.3.conv_block.conv1pw.weight 256 256 1 1
+speaker_embedder.net.backbone.stage2.3.conv_block.conv1pw.bias 256
+speaker_embedder.net.backbone.stage2.3.conv_block.bn1.weight 256
+speaker_embedder.net.backbone.stage2.3.conv_block.bn1.bias 256
+speaker_embedder.net.backbone.stage2.3.conv_block.bn1.running_mean 256
+speaker_embedder.net.backbone.stage2.3.conv_block.bn1.running_var 256
+speaker_embedder.net.backbone.stage2.3.conv_block.bn1.num_batches_tracked
+speaker_embedder.net.backbone.stage2.3.conv_block.conv2.weight 256 1 3 3
+speaker_embedder.net.backbone.stage2.3.conv_block.conv2pw.weight 256 256 1 1
+speaker_embedder.net.backbone.stage2.3.conv_block.conv2pw.bias 256
+speaker_embedder.net.backbone.stage2.3.conv_block.bn2.weight 256
+speaker_embedder.net.backbone.stage2.3.conv_block.bn2.bias 256
+speaker_embedder.net.backbone.stage2.3.conv_block.bn2.running_mean 256
+speaker_embedder.net.backbone.stage2.3.conv_block.bn2.running_var 256
+speaker_embedder.net.backbone.stage2.3.conv_block.bn2.num_batches_tracked
+speaker_embedder.net.backbone.stage2.4.conv_block.conv1.weight 256 1 3 3
+speaker_embedder.net.backbone.stage2.4.conv_block.conv1pw.weight 256 256 1 1
+speaker_embedder.net.backbone.stage2.4.conv_block.conv1pw.bias 256
+speaker_embedder.net.backbone.stage2.4.conv_block.bn1.weight 256
+speaker_embedder.net.backbone.stage2.4.conv_block.bn1.bias 256
+speaker_embedder.net.backbone.stage2.4.conv_block.bn1.running_mean 256
+speaker_embedder.net.backbone.stage2.4.conv_block.bn1.running_var 256
+speaker_embedder.net.backbone.stage2.4.conv_block.bn1.num_batches_tracked
+speaker_embedder.net.backbone.stage2.4.conv_block.conv2.weight 256 1 3 3
+speaker_embedder.net.backbone.stage2.4.conv_block.conv2pw.weight 256 256 1 1
+speaker_embedder.net.backbone.stage2.4.conv_block.conv2pw.bias 256
+speaker_embedder.net.backbone.stage2.4.conv_block.bn2.weight 256
+speaker_embedder.net.backbone.stage2.4.conv_block.bn2.bias 256
+speaker_embedder.net.backbone.stage2.4.conv_block.bn2.running_mean 256
+speaker_embedder.net.backbone.stage2.4.conv_block.bn2.running_var 256
+speaker_embedder.net.backbone.stage2.4.conv_block.bn2.num_batches_tracked
+speaker_embedder.net.backbone.stage2.5.conv_block.conv1.weight 256 1 3 3
+speaker_embedder.net.backbone.stage2.5.conv_block.conv1pw.weight 256 256 1 1
+speaker_embedder.net.backbone.stage2.5.conv_block.conv1pw.bias 256
+speaker_embedder.net.backbone.stage2.5.conv_block.bn1.weight 256
+speaker_embedder.net.backbone.stage2.5.conv_block.bn1.bias 256
+speaker_embedder.net.backbone.stage2.5.conv_block.bn1.running_mean 256
+speaker_embedder.net.backbone.stage2.5.conv_block.bn1.running_var 256
+speaker_embedder.net.backbone.stage2.5.conv_block.bn1.num_batches_tracked
+speaker_embedder.net.backbone.stage2.5.conv_block.conv2.weight 256 1 3 3
+speaker_embedder.net.backbone.stage2.5.conv_block.conv2pw.weight 256 256 1 1
+speaker_embedder.net.backbone.stage2.5.conv_block.conv2pw.bias 256
+speaker_embedder.net.backbone.stage2.5.conv_block.bn2.weight 256
+speaker_embedder.net.backbone.stage2.5.conv_block.bn2.bias 256
+speaker_embedder.net.backbone.stage2.5.conv_block.bn2.running_mean 256
+speaker_embedder.net.backbone.stage2.5.conv_block.bn2.running_var 256
+speaker_embedder.net.backbone.stage2.5.conv_block.bn2.num_batches_tracked
+speaker_embedder.net.backbone.stage2.6.conv_block.conv1.weight 256 1 3 3
+speaker_embedder.net.backbone.stage2.6.conv_block.conv1pw.weight 256 256 1 1
+speaker_embedder.net.backbone.stage2.6.conv_block.conv1pw.bias 256
+speaker_embedder.net.backbone.stage2.6.conv_block.bn1.weight 256
+speaker_embedder.net.backbone.stage2.6.conv_block.bn1.bias 256
+speaker_embedder.net.backbone.stage2.6.conv_block.bn1.running_mean 256
+speaker_embedder.net.backbone.stage2.6.conv_block.bn1.running_var 256
+speaker_embedder.net.backbone.stage2.6.conv_block.bn1.num_batches_tracked
+speaker_embedder.net.backbone.stage2.6.conv_block.conv2.weight 256 1 3 3
+speaker_embedder.net.backbone.stage2.6.conv_block.conv2pw.weight 256 256 1 1
+speaker_embedder.net.backbone.stage2.6.conv_block.conv2pw.bias 256
+speaker_embedder.net.backbone.stage2.6.conv_block.bn2.weight 256
+speaker_embedder.net.backbone.stage2.6.conv_block.bn2.bias 256
+speaker_embedder.net.backbone.stage2.6.conv_block.bn2.running_mean 256
+speaker_embedder.net.backbone.stage2.6.conv_block.bn2.running_var 256
+speaker_embedder.net.backbone.stage2.6.conv_block.bn2.num_batches_tracked
+speaker_embedder.net.backbone.stage2.7.conv_block.conv1.weight 256 1 3 3
+speaker_embedder.net.backbone.stage2.7.conv_block.conv1pw.weight 256 256 1 1
+speaker_embedder.net.backbone.stage2.7.conv_block.conv1pw.bias 256
+speaker_embedder.net.backbone.stage2.7.conv_block.bn1.weight 256
+speaker_embedder.net.backbone.stage2.7.conv_block.bn1.bias 256
+speaker_embedder.net.backbone.stage2.7.conv_block.bn1.running_mean 256
+speaker_embedder.net.backbone.stage2.7.conv_block.bn1.running_var 256
+speaker_embedder.net.backbone.stage2.7.conv_block.bn1.num_batches_tracked
+speaker_embedder.net.backbone.stage2.7.conv_block.conv2.weight 256 1 3 3
+speaker_embedder.net.backbone.stage2.7.conv_block.conv2pw.weight 256 256 1 1
+speaker_embedder.net.backbone.stage2.7.conv_block.conv2pw.bias 256
+speaker_embedder.net.backbone.stage2.7.conv_block.bn2.weight 256
+speaker_embedder.net.backbone.stage2.7.conv_block.bn2.bias 256
+speaker_embedder.net.backbone.stage2.7.conv_block.bn2.running_mean 256
+speaker_embedder.net.backbone.stage2.7.conv_block.bn2.running_var 256
+speaker_embedder.net.backbone.stage2.7.conv_block.bn2.num_batches_tracked
+speaker_embedder.net.backbone.stage2.8.0.weight 128 256 1 1
+speaker_embedder.net.backbone.stage2.8.0.bias 128
+speaker_embedder.net.backbone.stage2.8.1.weight 128
+speaker_embedder.net.backbone.stage2.8.1.bias 128
+speaker_embedder.net.backbone.stage2.8.1.running_mean 128
+speaker_embedder.net.backbone.stage2.8.1.running_var 128
+speaker_embedder.net.backbone.stage2.8.1.num_batches_tracked
+speaker_embedder.net.backbone.stage2.10.red_dim_conv.0.weight 96 4608 1
+speaker_embedder.net.backbone.stage2.10.red_dim_conv.0.bias 96
+speaker_embedder.net.backbone.stage2.10.red_dim_conv.1.weight 96
+speaker_embedder.net.backbone.stage2.10.red_dim_conv.1.bias 96
+speaker_embedder.net.backbone.stage2.10.tcm.0.dwconvs.0.weight 96 1 7
+speaker_embedder.net.backbone.stage2.10.tcm.0.dwconvs.0.bias 96
+speaker_embedder.net.backbone.stage2.10.tcm.0.norm.weight 96
+speaker_embedder.net.backbone.stage2.10.tcm.0.norm.bias 96
+speaker_embedder.net.backbone.stage2.10.tcm.0.norm.running_mean 96
+speaker_embedder.net.backbone.stage2.10.tcm.0.norm.running_var 96
+speaker_embedder.net.backbone.stage2.10.tcm.0.norm.num_batches_tracked
+speaker_embedder.net.backbone.stage2.10.tcm.0.pwconv1.weight 96 96 1
+speaker_embedder.net.backbone.stage2.10.tcm.0.pwconv1.bias 96
+speaker_embedder.net.backbone.stage2.10.tcm.1.dwconvs.0.weight 96 1 19
+speaker_embedder.net.backbone.stage2.10.tcm.1.dwconvs.0.bias 96
+speaker_embedder.net.backbone.stage2.10.tcm.1.norm.weight 96
+speaker_embedder.net.backbone.stage2.10.tcm.1.norm.bias 96
+speaker_embedder.net.backbone.stage2.10.tcm.1.norm.running_mean 96
+speaker_embedder.net.backbone.stage2.10.tcm.1.norm.running_var 96
+speaker_embedder.net.backbone.stage2.10.tcm.1.norm.num_batches_tracked
+speaker_embedder.net.backbone.stage2.10.tcm.1.pwconv1.weight 96 96 1
+speaker_embedder.net.backbone.stage2.10.tcm.1.pwconv1.bias 96
+speaker_embedder.net.backbone.stage2.10.tcm.2.dwconvs.0.weight 96 1 31
+speaker_embedder.net.backbone.stage2.10.tcm.2.dwconvs.0.bias 96
+speaker_embedder.net.backbone.stage2.10.tcm.2.norm.weight 96
+speaker_embedder.net.backbone.stage2.10.tcm.2.norm.bias 96
+speaker_embedder.net.backbone.stage2.10.tcm.2.norm.running_mean 96
+speaker_embedder.net.backbone.stage2.10.tcm.2.norm.running_var 96
+speaker_embedder.net.backbone.stage2.10.tcm.2.norm.num_batches_tracked
+speaker_embedder.net.backbone.stage2.10.tcm.2.pwconv1.weight 96 96 1
+speaker_embedder.net.backbone.stage2.10.tcm.2.pwconv1.bias 96
+speaker_embedder.net.backbone.stage2.10.tcm.3.dwconvs.0.weight 96 1 59
+speaker_embedder.net.backbone.stage2.10.tcm.3.dwconvs.0.bias 96
+speaker_embedder.net.backbone.stage2.10.tcm.3.norm.weight 96
+speaker_embedder.net.backbone.stage2.10.tcm.3.norm.bias 96
+speaker_embedder.net.backbone.stage2.10.tcm.3.norm.running_mean 96
+speaker_embedder.net.backbone.stage2.10.tcm.3.norm.running_var 96
+speaker_embedder.net.backbone.stage2.10.tcm.3.norm.num_batches_tracked
+speaker_embedder.net.backbone.stage2.10.tcm.3.pwconv1.weight 96 96 1
+speaker_embedder.net.backbone.stage2.10.tcm.3.pwconv1.bias 96
+speaker_embedder.net.backbone.stage2.10.tcm.4.attention.k_proj.weight 96 96
+speaker_embedder.net.backbone.stage2.10.tcm.4.attention.k_proj.bias 96
+speaker_embedder.net.backbone.stage2.10.tcm.4.attention.v_proj.weight 96 96
+speaker_embedder.net.backbone.stage2.10.tcm.4.attention.v_proj.bias 96
+speaker_embedder.net.backbone.stage2.10.tcm.4.attention.q_proj.weight 96 96
+speaker_embedder.net.backbone.stage2.10.tcm.4.attention.q_proj.bias 96
+speaker_embedder.net.backbone.stage2.10.tcm.4.attention.out_proj.weight 96 96
+speaker_embedder.net.backbone.stage2.10.tcm.4.attention.out_proj.bias 96
+speaker_embedder.net.backbone.stage2.10.tcm.4.layer_norm.weight 96
+speaker_embedder.net.backbone.stage2.10.tcm.4.layer_norm.bias 96
+speaker_embedder.net.backbone.stage2.10.tcm.4.feed_forward.intermediate_dense.weight 96 96
+speaker_embedder.net.backbone.stage2.10.tcm.4.feed_forward.intermediate_dense.bias 96
+speaker_embedder.net.backbone.stage2.10.tcm.4.feed_forward.output_dense.weight 96 96
+speaker_embedder.net.backbone.stage2.10.tcm.4.feed_forward.output_dense.bias 96
+speaker_embedder.net.backbone.stage2.10.tcm.4.final_layer_norm.weight 96
+speaker_embedder.net.backbone.stage2.10.tcm.4.final_layer_norm.bias 96
+speaker_embedder.net.backbone.stage2.10.exp_dim_conv.weight 4608 96 1
+speaker_embedder.net.backbone.stage2.10.exp_dim_conv.bias 4608
+speaker_embedder.net.backbone.stage2.12.weight 4608
+speaker_embedder.net.backbone.stage2.12.bias 4608
+speaker_embedder.net.backbone.stage3.0.w 1 4 4608 1
+speaker_embedder.net.backbone.stage3.2.weight 256 1 2 2
+speaker_embedder.net.backbone.stage3.2.bias 256
+speaker_embedder.net.backbone.stage3.3.conv_block.conv1.weight 256 1 3 3
+speaker_embedder.net.backbone.stage3.3.conv_block.conv1pw.weight 256 256 1 1
+speaker_embedder.net.backbone.stage3.3.conv_block.conv1pw.bias 256
+speaker_embedder.net.backbone.stage3.3.conv_block.bn1.weight 256
+speaker_embedder.net.backbone.stage3.3.conv_block.bn1.bias 256
+speaker_embedder.net.backbone.stage3.3.conv_block.bn1.running_mean 256
+speaker_embedder.net.backbone.stage3.3.conv_block.bn1.running_var 256
+speaker_embedder.net.backbone.stage3.3.conv_block.bn1.num_batches_tracked
+speaker_embedder.net.backbone.stage3.3.conv_block.conv2.weight 256 1 3 3
+speaker_embedder.net.backbone.stage3.3.conv_block.conv2pw.weight 256 256 1 1
+speaker_embedder.net.backbone.stage3.3.conv_block.conv2pw.bias 256
+speaker_embedder.net.backbone.stage3.3.conv_block.bn2.weight 256
+speaker_embedder.net.backbone.stage3.3.conv_block.bn2.bias 256
+speaker_embedder.net.backbone.stage3.3.conv_block.bn2.running_mean 256
+speaker_embedder.net.backbone.stage3.3.conv_block.bn2.running_var 256
+speaker_embedder.net.backbone.stage3.3.conv_block.bn2.num_batches_tracked
+speaker_embedder.net.backbone.stage3.4.conv_block.conv1.weight 256 1 3 3
+speaker_embedder.net.backbone.stage3.4.conv_block.conv1pw.weight 256 256 1 1
+speaker_embedder.net.backbone.stage3.4.conv_block.conv1pw.bias 256
+speaker_embedder.net.backbone.stage3.4.conv_block.bn1.weight 256
+speaker_embedder.net.backbone.stage3.4.conv_block.bn1.bias 256
+speaker_embedder.net.backbone.stage3.4.conv_block.bn1.running_mean 256
+speaker_embedder.net.backbone.stage3.4.conv_block.bn1.running_var 256
+speaker_embedder.net.backbone.stage3.4.conv_block.bn1.num_batches_tracked
+speaker_embedder.net.backbone.stage3.4.conv_block.conv2.weight 256 1 3 3
+speaker_embedder.net.backbone.stage3.4.conv_block.conv2pw.weight 256 256 1 1
+speaker_embedder.net.backbone.stage3.4.conv_block.conv2pw.bias 256
+speaker_embedder.net.backbone.stage3.4.conv_block.bn2.weight 256
+speaker_embedder.net.backbone.stage3.4.conv_block.bn2.bias 256
+speaker_embedder.net.backbone.stage3.4.conv_block.bn2.running_mean 256
+speaker_embedder.net.backbone.stage3.4.conv_block.bn2.running_var 256
+speaker_embedder.net.backbone.stage3.4.conv_block.bn2.num_batches_tracked
+speaker_embedder.net.backbone.stage3.5.conv_block.conv1.weight 256 1 3 3
+speaker_embedder.net.backbone.stage3.5.conv_block.conv1pw.weight 256 256 1 1
+speaker_embedder.net.backbone.stage3.5.conv_block.conv1pw.bias 256
+speaker_embedder.net.backbone.stage3.5.conv_block.bn1.weight 256
+speaker_embedder.net.backbone.stage3.5.conv_block.bn1.bias 256
+speaker_embedder.net.backbone.stage3.5.conv_block.bn1.running_mean 256
+speaker_embedder.net.backbone.stage3.5.conv_block.bn1.running_var 256
+speaker_embedder.net.backbone.stage3.5.conv_block.bn1.num_batches_tracked
+speaker_embedder.net.backbone.stage3.5.conv_block.conv2.weight 256 1 3 3
+speaker_embedder.net.backbone.stage3.5.conv_block.conv2pw.weight 256 256 1 1
+speaker_embedder.net.backbone.stage3.5.conv_block.conv2pw.bias 256
+speaker_embedder.net.backbone.stage3.5.conv_block.bn2.weight 256
+speaker_embedder.net.backbone.stage3.5.conv_block.bn2.bias 256
+speaker_embedder.net.backbone.stage3.5.conv_block.bn2.running_mean 256
+speaker_embedder.net.backbone.stage3.5.conv_block.bn2.running_var 256
+speaker_embedder.net.backbone.stage3.5.conv_block.bn2.num_batches_tracked
+speaker_embedder.net.backbone.stage3.6.conv_block.conv1.weight 256 1 3 3
+speaker_embedder.net.backbone.stage3.6.conv_block.conv1pw.weight 256 256 1 1
+speaker_embedder.net.backbone.stage3.6.conv_block.conv1pw.bias 256
+speaker_embedder.net.backbone.stage3.6.conv_block.bn1.weight 256
+speaker_embedder.net.backbone.stage3.6.conv_block.bn1.bias 256
+speaker_embedder.net.backbone.stage3.6.conv_block.bn1.running_mean 256
+speaker_embedder.net.backbone.stage3.6.conv_block.bn1.running_var 256
+speaker_embedder.net.backbone.stage3.6.conv_block.bn1.num_batches_tracked
+speaker_embedder.net.backbone.stage3.6.conv_block.conv2.weight 256 1 3 3
+speaker_embedder.net.backbone.stage3.6.conv_block.conv2pw.weight 256 256 1 1
+speaker_embedder.net.backbone.stage3.6.conv_block.conv2pw.bias 256
+speaker_embedder.net.backbone.stage3.6.conv_block.bn2.weight 256
+speaker_embedder.net.backbone.stage3.6.conv_block.bn2.bias 256
+speaker_embedder.net.backbone.stage3.6.conv_block.bn2.running_mean 256
+speaker_embedder.net.backbone.stage3.6.conv_block.bn2.running_var 256
+speaker_embedder.net.backbone.stage3.6.conv_block.bn2.num_batches_tracked
+speaker_embedder.net.backbone.stage3.7.conv_block.conv1.weight 256 1 3 3
+speaker_embedder.net.backbone.stage3.7.conv_block.conv1pw.weight 256 256 1 1
+speaker_embedder.net.backbone.stage3.7.conv_block.conv1pw.bias 256
+speaker_embedder.net.backbone.stage3.7.conv_block.bn1.weight 256
+speaker_embedder.net.backbone.stage3.7.conv_block.bn1.bias 256
+speaker_embedder.net.backbone.stage3.7.conv_block.bn1.running_mean 256
+speaker_embedder.net.backbone.stage3.7.conv_block.bn1.running_var 256
+speaker_embedder.net.backbone.stage3.7.conv_block.bn1.num_batches_tracked
+speaker_embedder.net.backbone.stage3.7.conv_block.conv2.weight 256 1 3 3
+speaker_embedder.net.backbone.stage3.7.conv_block.conv2pw.weight 256 256 1 1
+speaker_embedder.net.backbone.stage3.7.conv_block.conv2pw.bias 256
+speaker_embedder.net.backbone.stage3.7.conv_block.bn2.weight 256
+speaker_embedder.net.backbone.stage3.7.conv_block.bn2.bias 256
+speaker_embedder.net.backbone.stage3.7.conv_block.bn2.running_mean 256
+speaker_embedder.net.backbone.stage3.7.conv_block.bn2.running_var 256
+speaker_embedder.net.backbone.stage3.7.conv_block.bn2.num_batches_tracked
+speaker_embedder.net.backbone.stage3.9.red_dim_conv.0.weight 96 4608 1
+speaker_embedder.net.backbone.stage3.9.red_dim_conv.0.bias 96
+speaker_embedder.net.backbone.stage3.9.red_dim_conv.1.weight 96
+speaker_embedder.net.backbone.stage3.9.red_dim_conv.1.bias 96
+speaker_embedder.net.backbone.stage3.9.tcm.0.dwconvs.0.weight 96 1 7
+speaker_embedder.net.backbone.stage3.9.tcm.0.dwconvs.0.bias 96
+speaker_embedder.net.backbone.stage3.9.tcm.0.norm.weight 96
+speaker_embedder.net.backbone.stage3.9.tcm.0.norm.bias 96
+speaker_embedder.net.backbone.stage3.9.tcm.0.norm.running_mean 96
+speaker_embedder.net.backbone.stage3.9.tcm.0.norm.running_var 96
+speaker_embedder.net.backbone.stage3.9.tcm.0.norm.num_batches_tracked
+speaker_embedder.net.backbone.stage3.9.tcm.0.pwconv1.weight 96 96 1
+speaker_embedder.net.backbone.stage3.9.tcm.0.pwconv1.bias 96
+speaker_embedder.net.backbone.stage3.9.tcm.1.dwconvs.0.weight 96 1 19
+speaker_embedder.net.backbone.stage3.9.tcm.1.dwconvs.0.bias 96
+speaker_embedder.net.backbone.stage3.9.tcm.1.norm.weight 96
+speaker_embedder.net.backbone.stage3.9.tcm.1.norm.bias 96
+speaker_embedder.net.backbone.stage3.9.tcm.1.norm.running_mean 96
+speaker_embedder.net.backbone.stage3.9.tcm.1.norm.running_var 96
+speaker_embedder.net.backbone.stage3.9.tcm.1.norm.num_batches_tracked
+speaker_embedder.net.backbone.stage3.9.tcm.1.pwconv1.weight 96 96 1
+speaker_embedder.net.backbone.stage3.9.tcm.1.pwconv1.bias 96
+speaker_embedder.net.backbone.stage3.9.tcm.2.dwconvs.0.weight 96 1 31
+speaker_embedder.net.backbone.stage3.9.tcm.2.dwconvs.0.bias 96
+speaker_embedder.net.backbone.stage3.9.tcm.2.norm.weight 96
+speaker_embedder.net.backbone.stage3.9.tcm.2.norm.bias 96
+speaker_embedder.net.backbone.stage3.9.tcm.2.norm.running_mean 96
+speaker_embedder.net.backbone.stage3.9.tcm.2.norm.running_var 96
+speaker_embedder.net.backbone.stage3.9.tcm.2.norm.num_batches_tracked
+speaker_embedder.net.backbone.stage3.9.tcm.2.pwconv1.weight 96 96 1
+speaker_embedder.net.backbone.stage3.9.tcm.2.pwconv1.bias 96
+speaker_embedder.net.backbone.stage3.9.tcm.3.dwconvs.0.weight 96 1 59
+speaker_embedder.net.backbone.stage3.9.tcm.3.dwconvs.0.bias 96
+speaker_embedder.net.backbone.stage3.9.tcm.3.norm.weight 96
+speaker_embedder.net.backbone.stage3.9.tcm.3.norm.bias 96
+speaker_embedder.net.backbone.stage3.9.tcm.3.norm.running_mean 96
+speaker_embedder.net.backbone.stage3.9.tcm.3.norm.running_var 96
+speaker_embedder.net.backbone.stage3.9.tcm.3.norm.num_batches_tracked
+speaker_embedder.net.backbone.stage3.9.tcm.3.pwconv1.weight 96 96 1
+speaker_embedder.net.backbone.stage3.9.tcm.3.pwconv1.bias 96
+speaker_embedder.net.backbone.stage3.9.tcm.4.attention.k_proj.weight 96 96
+speaker_embedder.net.backbone.stage3.9.tcm.4.attention.k_proj.bias 96
+speaker_embedder.net.backbone.stage3.9.tcm.4.attention.v_proj.weight 96 96
+speaker_embedder.net.backbone.stage3.9.tcm.4.attention.v_proj.bias 96
+speaker_embedder.net.backbone.stage3.9.tcm.4.attention.q_proj.weight 96 96
+speaker_embedder.net.backbone.stage3.9.tcm.4.attention.q_proj.bias 96
+speaker_embedder.net.backbone.stage3.9.tcm.4.attention.out_proj.weight 96 96
+speaker_embedder.net.backbone.stage3.9.tcm.4.attention.out_proj.bias 96
+speaker_embedder.net.backbone.stage3.9.tcm.4.layer_norm.weight 96
+speaker_embedder.net.backbone.stage3.9.tcm.4.layer_norm.bias 96
+speaker_embedder.net.backbone.stage3.9.tcm.4.feed_forward.intermediate_dense.weight 96 96
+speaker_embedder.net.backbone.stage3.9.tcm.4.feed_forward.intermediate_dense.bias 96
+speaker_embedder.net.backbone.stage3.9.tcm.4.feed_forward.output_dense.weight 96 96
+speaker_embedder.net.backbone.stage3.9.tcm.4.feed_forward.output_dense.bias 96
+speaker_embedder.net.backbone.stage3.9.tcm.4.final_layer_norm.weight 96
+speaker_embedder.net.backbone.stage3.9.tcm.4.final_layer_norm.bias 96
+speaker_embedder.net.backbone.stage3.9.exp_dim_conv.weight 4608 96 1
+speaker_embedder.net.backbone.stage3.9.exp_dim_conv.bias 4608
+speaker_embedder.net.backbone.stage3.11.weight 4608
+speaker_embedder.net.backbone.stage3.11.bias 4608
+speaker_embedder.net.backbone.stage4.0.w 1 5 4608 1
+speaker_embedder.net.backbone.stage4.2.weight 192 4 1 4
+speaker_embedder.net.backbone.stage4.2.bias 192
+speaker_embedder.net.backbone.stage4.3.conv_block.conv1.weight 192 1 3 3
+speaker_embedder.net.backbone.stage4.3.conv_block.conv1pw.weight 192 192 1 1
+speaker_embedder.net.backbone.stage4.3.conv_block.conv1pw.bias 192
+speaker_embedder.net.backbone.stage4.3.conv_block.bn1.weight 192
+speaker_embedder.net.backbone.stage4.3.conv_block.bn1.bias 192
+speaker_embedder.net.backbone.stage4.3.conv_block.bn1.running_mean 192
+speaker_embedder.net.backbone.stage4.3.conv_block.bn1.running_var 192
+speaker_embedder.net.backbone.stage4.3.conv_block.bn1.num_batches_tracked
+speaker_embedder.net.backbone.stage4.3.conv_block.conv2.weight 192 1 3 3
+speaker_embedder.net.backbone.stage4.3.conv_block.conv2pw.weight 192 192 1 1
+speaker_embedder.net.backbone.stage4.3.conv_block.conv2pw.bias 192
+speaker_embedder.net.backbone.stage4.3.conv_block.bn2.weight 192
+speaker_embedder.net.backbone.stage4.3.conv_block.bn2.bias 192
+speaker_embedder.net.backbone.stage4.3.conv_block.bn2.running_mean 192
+speaker_embedder.net.backbone.stage4.3.conv_block.bn2.running_var 192
+speaker_embedder.net.backbone.stage4.3.conv_block.bn2.num_batches_tracked
+speaker_embedder.net.backbone.stage4.4.conv_block.conv1.weight 192 1 3 3
+speaker_embedder.net.backbone.stage4.4.conv_block.conv1pw.weight 192 192 1 1
+speaker_embedder.net.backbone.stage4.4.conv_block.conv1pw.bias 192
+speaker_embedder.net.backbone.stage4.4.conv_block.bn1.weight 192
+speaker_embedder.net.backbone.stage4.4.conv_block.bn1.bias 192
+speaker_embedder.net.backbone.stage4.4.conv_block.bn1.running_mean 192
+speaker_embedder.net.backbone.stage4.4.conv_block.bn1.running_var 192
+speaker_embedder.net.backbone.stage4.4.conv_block.bn1.num_batches_tracked
+speaker_embedder.net.backbone.stage4.4.conv_block.conv2.weight 192 1 3 3
+speaker_embedder.net.backbone.stage4.4.conv_block.conv2pw.weight 192 192 1 1
+speaker_embedder.net.backbone.stage4.4.conv_block.conv2pw.bias 192
+speaker_embedder.net.backbone.stage4.4.conv_block.bn2.weight 192
+speaker_embedder.net.backbone.stage4.4.conv_block.bn2.bias 192
+speaker_embedder.net.backbone.stage4.4.conv_block.bn2.running_mean 192
+speaker_embedder.net.backbone.stage4.4.conv_block.bn2.running_var 192
+speaker_embedder.net.backbone.stage4.4.conv_block.bn2.num_batches_tracked
+speaker_embedder.net.backbone.stage4.5.conv_block.conv1.weight 192 1 3 3
+speaker_embedder.net.backbone.stage4.5.conv_block.conv1pw.weight 192 192 1 1
+speaker_embedder.net.backbone.stage4.5.conv_block.conv1pw.bias 192
+speaker_embedder.net.backbone.stage4.5.conv_block.bn1.weight 192
+speaker_embedder.net.backbone.stage4.5.conv_block.bn1.bias 192
+speaker_embedder.net.backbone.stage4.5.conv_block.bn1.running_mean 192
+speaker_embedder.net.backbone.stage4.5.conv_block.bn1.running_var 192
+speaker_embedder.net.backbone.stage4.5.conv_block.bn1.num_batches_tracked
+speaker_embedder.net.backbone.stage4.5.conv_block.conv2.weight 192 1 3 3
+speaker_embedder.net.backbone.stage4.5.conv_block.conv2pw.weight 192 192 1 1
+speaker_embedder.net.backbone.stage4.5.conv_block.conv2pw.bias 192
+speaker_embedder.net.backbone.stage4.5.conv_block.bn2.weight 192
+speaker_embedder.net.backbone.stage4.5.conv_block.bn2.bias 192
+speaker_embedder.net.backbone.stage4.5.conv_block.bn2.running_mean 192
+speaker_embedder.net.backbone.stage4.5.conv_block.bn2.running_var 192
+speaker_embedder.net.backbone.stage4.5.conv_block.bn2.num_batches_tracked
+speaker_embedder.net.backbone.stage4.6.conv_block.conv1.weight 192 1 3 3
+speaker_embedder.net.backbone.stage4.6.conv_block.conv1pw.weight 192 192 1 1
+speaker_embedder.net.backbone.stage4.6.conv_block.conv1pw.bias 192
+speaker_embedder.net.backbone.stage4.6.conv_block.bn1.weight 192
+speaker_embedder.net.backbone.stage4.6.conv_block.bn1.bias 192
+speaker_embedder.net.backbone.stage4.6.conv_block.bn1.running_mean 192
+speaker_embedder.net.backbone.stage4.6.conv_block.bn1.running_var 192
+speaker_embedder.net.backbone.stage4.6.conv_block.bn1.num_batches_tracked
+speaker_embedder.net.backbone.stage4.6.conv_block.conv2.weight 192 1 3 3
+speaker_embedder.net.backbone.stage4.6.conv_block.conv2pw.weight 192 192 1 1
+speaker_embedder.net.backbone.stage4.6.conv_block.conv2pw.bias 192
+speaker_embedder.net.backbone.stage4.6.conv_block.bn2.weight 192
+speaker_embedder.net.backbone.stage4.6.conv_block.bn2.bias 192
+speaker_embedder.net.backbone.stage4.6.conv_block.bn2.running_mean 192
+speaker_embedder.net.backbone.stage4.6.conv_block.bn2.running_var 192
+speaker_embedder.net.backbone.stage4.6.conv_block.bn2.num_batches_tracked
+speaker_embedder.net.backbone.stage4.7.0.weight 256 192 1 1
+speaker_embedder.net.backbone.stage4.7.0.bias 256
+speaker_embedder.net.backbone.stage4.7.1.weight 256
+speaker_embedder.net.backbone.stage4.7.1.bias 256
+speaker_embedder.net.backbone.stage4.7.1.running_mean 256
+speaker_embedder.net.backbone.stage4.7.1.running_var 256
+speaker_embedder.net.backbone.stage4.7.1.num_batches_tracked
+speaker_embedder.net.backbone.stage4.9.red_dim_conv.0.weight 144 4608 1
+speaker_embedder.net.backbone.stage4.9.red_dim_conv.0.bias 144
+speaker_embedder.net.backbone.stage4.9.red_dim_conv.1.weight 144
+speaker_embedder.net.backbone.stage4.9.red_dim_conv.1.bias 144
+speaker_embedder.net.backbone.stage4.9.tcm.0.dwconvs.0.weight 144 1 7
+speaker_embedder.net.backbone.stage4.9.tcm.0.dwconvs.0.bias 144
+speaker_embedder.net.backbone.stage4.9.tcm.0.norm.weight 144
+speaker_embedder.net.backbone.stage4.9.tcm.0.norm.bias 144
+speaker_embedder.net.backbone.stage4.9.tcm.0.norm.running_mean 144
+speaker_embedder.net.backbone.stage4.9.tcm.0.norm.running_var 144
+speaker_embedder.net.backbone.stage4.9.tcm.0.norm.num_batches_tracked
+speaker_embedder.net.backbone.stage4.9.tcm.0.pwconv1.weight 144 144 1
+speaker_embedder.net.backbone.stage4.9.tcm.0.pwconv1.bias 144
+speaker_embedder.net.backbone.stage4.9.tcm.1.dwconvs.0.weight 144 1 19
+speaker_embedder.net.backbone.stage4.9.tcm.1.dwconvs.0.bias 144
+speaker_embedder.net.backbone.stage4.9.tcm.1.norm.weight 144
+speaker_embedder.net.backbone.stage4.9.tcm.1.norm.bias 144
+speaker_embedder.net.backbone.stage4.9.tcm.1.norm.running_mean 144
+speaker_embedder.net.backbone.stage4.9.tcm.1.norm.running_var 144
+speaker_embedder.net.backbone.stage4.9.tcm.1.norm.num_batches_tracked
+speaker_embedder.net.backbone.stage4.9.tcm.1.pwconv1.weight 144 144 1
+speaker_embedder.net.backbone.stage4.9.tcm.1.pwconv1.bias 144
+speaker_embedder.net.backbone.stage4.9.tcm.2.dwconvs.0.weight 144 1 31
+speaker_embedder.net.backbone.stage4.9.tcm.2.dwconvs.0.bias 144
+speaker_embedder.net.backbone.stage4.9.tcm.2.norm.weight 144
+speaker_embedder.net.backbone.stage4.9.tcm.2.norm.bias 144
+speaker_embedder.net.backbone.stage4.9.tcm.2.norm.running_mean 144
+speaker_embedder.net.backbone.stage4.9.tcm.2.norm.running_var 144
+speaker_embedder.net.backbone.stage4.9.tcm.2.norm.num_batches_tracked
+speaker_embedder.net.backbone.stage4.9.tcm.2.pwconv1.weight 144 144 1
+speaker_embedder.net.backbone.stage4.9.tcm.2.pwconv1.bias 144
+speaker_embedder.net.backbone.stage4.9.tcm.3.dwconvs.0.weight 144 1 59
+speaker_embedder.net.backbone.stage4.9.tcm.3.dwconvs.0.bias 144
+speaker_embedder.net.backbone.stage4.9.tcm.3.norm.weight 144
+speaker_embedder.net.backbone.stage4.9.tcm.3.norm.bias 144
+speaker_embedder.net.backbone.stage4.9.tcm.3.norm.running_mean 144
+speaker_embedder.net.backbone.stage4.9.tcm.3.norm.running_var 144
+speaker_embedder.net.backbone.stage4.9.tcm.3.norm.num_batches_tracked
+speaker_embedder.net.backbone.stage4.9.tcm.3.pwconv1.weight 144 144 1
+speaker_embedder.net.backbone.stage4.9.tcm.3.pwconv1.bias 144
+speaker_embedder.net.backbone.stage4.9.tcm.4.attention.k_proj.weight 144 144
+speaker_embedder.net.backbone.stage4.9.tcm.4.attention.k_proj.bias 144
+speaker_embedder.net.backbone.stage4.9.tcm.4.attention.v_proj.weight 144 144
+speaker_embedder.net.backbone.stage4.9.tcm.4.attention.v_proj.bias 144
+speaker_embedder.net.backbone.stage4.9.tcm.4.attention.q_proj.weight 144 144
+speaker_embedder.net.backbone.stage4.9.tcm.4.attention.q_proj.bias 144
+speaker_embedder.net.backbone.stage4.9.tcm.4.attention.out_proj.weight 144 144
+speaker_embedder.net.backbone.stage4.9.tcm.4.attention.out_proj.bias 144
+speaker_embedder.net.backbone.stage4.9.tcm.4.layer_norm.weight 144
+speaker_embedder.net.backbone.stage4.9.tcm.4.layer_norm.bias 144
+speaker_embedder.net.backbone.stage4.9.tcm.4.feed_forward.intermediate_dense.weight 144 144
+speaker_embedder.net.backbone.stage4.9.tcm.4.feed_forward.intermediate_dense.bias 144
+speaker_embedder.net.backbone.stage4.9.tcm.4.feed_forward.output_dense.weight 144 144
+speaker_embedder.net.backbone.stage4.9.tcm.4.feed_forward.output_dense.bias 144
+speaker_embedder.net.backbone.stage4.9.tcm.4.final_layer_norm.weight 144
+speaker_embedder.net.backbone.stage4.9.tcm.4.final_layer_norm.bias 144
+speaker_embedder.net.backbone.stage4.9.exp_dim_conv.weight 4608 144 1
+speaker_embedder.net.backbone.stage4.9.exp_dim_conv.bias 4608
+speaker_embedder.net.backbone.stage4.11.weight 4608
+speaker_embedder.net.backbone.stage4.11.bias 4608
+speaker_embedder.net.backbone.stage5.0.w 1 6 4608 1
+speaker_embedder.net.backbone.stage5.2.weight 256 1 2 4
+speaker_embedder.net.backbone.stage5.2.bias 256
+speaker_embedder.net.backbone.stage5.3.conv_block.conv1.weight 256 1 3 3
+speaker_embedder.net.backbone.stage5.3.conv_block.conv1pw.weight 256 256 1 1
+speaker_embedder.net.backbone.stage5.3.conv_block.conv1pw.bias 256
+speaker_embedder.net.backbone.stage5.3.conv_block.bn1.weight 256
+speaker_embedder.net.backbone.stage5.3.conv_block.bn1.bias 256
+speaker_embedder.net.backbone.stage5.3.conv_block.bn1.running_mean 256
+speaker_embedder.net.backbone.stage5.3.conv_block.bn1.running_var 256
+speaker_embedder.net.backbone.stage5.3.conv_block.bn1.num_batches_tracked
+speaker_embedder.net.backbone.stage5.3.conv_block.conv2.weight 256 1 3 3
+speaker_embedder.net.backbone.stage5.3.conv_block.conv2pw.weight 256 256 1 1
+speaker_embedder.net.backbone.stage5.3.conv_block.conv2pw.bias 256
+speaker_embedder.net.backbone.stage5.3.conv_block.bn2.weight 256
+speaker_embedder.net.backbone.stage5.3.conv_block.bn2.bias 256
+speaker_embedder.net.backbone.stage5.3.conv_block.bn2.running_mean 256
+speaker_embedder.net.backbone.stage5.3.conv_block.bn2.running_var 256
+speaker_embedder.net.backbone.stage5.3.conv_block.bn2.num_batches_tracked
+speaker_embedder.net.backbone.stage5.4.conv_block.conv1.weight 256 1 3 3
+speaker_embedder.net.backbone.stage5.4.conv_block.conv1pw.weight 256 256 1 1
+speaker_embedder.net.backbone.stage5.4.conv_block.conv1pw.bias 256
+speaker_embedder.net.backbone.stage5.4.conv_block.bn1.weight 256
+speaker_embedder.net.backbone.stage5.4.conv_block.bn1.bias 256
+speaker_embedder.net.backbone.stage5.4.conv_block.bn1.running_mean 256
+speaker_embedder.net.backbone.stage5.4.conv_block.bn1.running_var 256
+speaker_embedder.net.backbone.stage5.4.conv_block.bn1.num_batches_tracked
+speaker_embedder.net.backbone.stage5.4.conv_block.conv2.weight 256 1 3 3
+speaker_embedder.net.backbone.stage5.4.conv_block.conv2pw.weight 256 256 1 1
+speaker_embedder.net.backbone.stage5.4.conv_block.conv2pw.bias 256
+speaker_embedder.net.backbone.stage5.4.conv_block.bn2.weight 256
+speaker_embedder.net.backbone.stage5.4.conv_block.bn2.bias 256
+speaker_embedder.net.backbone.stage5.4.conv_block.bn2.running_mean 256
+speaker_embedder.net.backbone.stage5.4.conv_block.bn2.running_var 256
+speaker_embedder.net.backbone.stage5.4.conv_block.bn2.num_batches_tracked
+speaker_embedder.net.backbone.stage5.5.conv_block.conv1.weight 256 1 3 3
+speaker_embedder.net.backbone.stage5.5.conv_block.conv1pw.weight 256 256 1 1
+speaker_embedder.net.backbone.stage5.5.conv_block.conv1pw.bias 256
+speaker_embedder.net.backbone.stage5.5.conv_block.bn1.weight 256
+speaker_embedder.net.backbone.stage5.5.conv_block.bn1.bias 256
+speaker_embedder.net.backbone.stage5.5.conv_block.bn1.running_mean 256
+speaker_embedder.net.backbone.stage5.5.conv_block.bn1.running_var 256
+speaker_embedder.net.backbone.stage5.5.conv_block.bn1.num_batches_tracked
+speaker_embedder.net.backbone.stage5.5.conv_block.conv2.weight 256 1 3 3
+speaker_embedder.net.backbone.stage5.5.conv_block.conv2pw.weight 256 256 1 1
+speaker_embedder.net.backbone.stage5.5.conv_block.conv2pw.bias 256
+speaker_embedder.net.backbone.stage5.5.conv_block.bn2.weight 256
+speaker_embedder.net.backbone.stage5.5.conv_block.bn2.bias 256
+speaker_embedder.net.backbone.stage5.5.conv_block.bn2.running_mean 256
+speaker_embedder.net.backbone.stage5.5.conv_block.bn2.running_var 256
+speaker_embedder.net.backbone.stage5.5.conv_block.bn2.num_batches_tracked
+speaker_embedder.net.backbone.stage5.6.0.weight 512 256 1 1
+speaker_embedder.net.backbone.stage5.6.0.bias 512
+speaker_embedder.net.backbone.stage5.6.1.weight 512
+speaker_embedder.net.backbone.stage5.6.1.bias 512
+speaker_embedder.net.backbone.stage5.6.1.running_mean 512
+speaker_embedder.net.backbone.stage5.6.1.running_var 512
+speaker_embedder.net.backbone.stage5.6.1.num_batches_tracked
+speaker_embedder.net.backbone.stage5.8.red_dim_conv.0.weight 192 4608 1
+speaker_embedder.net.backbone.stage5.8.red_dim_conv.0.bias 192
+speaker_embedder.net.backbone.stage5.8.red_dim_conv.1.weight 192
+speaker_embedder.net.backbone.stage5.8.red_dim_conv.1.bias 192
+speaker_embedder.net.backbone.stage5.8.tcm.0.dwconvs.0.weight 192 1 7
+speaker_embedder.net.backbone.stage5.8.tcm.0.dwconvs.0.bias 192
+speaker_embedder.net.backbone.stage5.8.tcm.0.norm.weight 192
+speaker_embedder.net.backbone.stage5.8.tcm.0.norm.bias 192
+speaker_embedder.net.backbone.stage5.8.tcm.0.norm.running_mean 192
+speaker_embedder.net.backbone.stage5.8.tcm.0.norm.running_var 192
+speaker_embedder.net.backbone.stage5.8.tcm.0.norm.num_batches_tracked
+speaker_embedder.net.backbone.stage5.8.tcm.0.pwconv1.weight 192 192 1
+speaker_embedder.net.backbone.stage5.8.tcm.0.pwconv1.bias 192
+speaker_embedder.net.backbone.stage5.8.tcm.1.dwconvs.0.weight 192 1 19
+speaker_embedder.net.backbone.stage5.8.tcm.1.dwconvs.0.bias 192
+speaker_embedder.net.backbone.stage5.8.tcm.1.norm.weight 192
+speaker_embedder.net.backbone.stage5.8.tcm.1.norm.bias 192
+speaker_embedder.net.backbone.stage5.8.tcm.1.norm.running_mean 192
+speaker_embedder.net.backbone.stage5.8.tcm.1.norm.running_var 192
+speaker_embedder.net.backbone.stage5.8.tcm.1.norm.num_batches_tracked
+speaker_embedder.net.backbone.stage5.8.tcm.1.pwconv1.weight 192 192 1
+speaker_embedder.net.backbone.stage5.8.tcm.1.pwconv1.bias 192
+speaker_embedder.net.backbone.stage5.8.tcm.2.dwconvs.0.weight 192 1 31
+speaker_embedder.net.backbone.stage5.8.tcm.2.dwconvs.0.bias 192
+speaker_embedder.net.backbone.stage5.8.tcm.2.norm.weight 192
+speaker_embedder.net.backbone.stage5.8.tcm.2.norm.bias 192
+speaker_embedder.net.backbone.stage5.8.tcm.2.norm.running_mean 192
+speaker_embedder.net.backbone.stage5.8.tcm.2.norm.running_var 192
+speaker_embedder.net.backbone.stage5.8.tcm.2.norm.num_batches_tracked
+speaker_embedder.net.backbone.stage5.8.tcm.2.pwconv1.weight 192 192 1
+speaker_embedder.net.backbone.stage5.8.tcm.2.pwconv1.bias 192
+speaker_embedder.net.backbone.stage5.8.tcm.3.dwconvs.0.weight 192 1 59
+speaker_embedder.net.backbone.stage5.8.tcm.3.dwconvs.0.bias 192
+speaker_embedder.net.backbone.stage5.8.tcm.3.norm.weight 192
+speaker_embedder.net.backbone.stage5.8.tcm.3.norm.bias 192
+speaker_embedder.net.backbone.stage5.8.tcm.3.norm.running_mean 192
+speaker_embedder.net.backbone.stage5.8.tcm.3.norm.running_var 192
+speaker_embedder.net.backbone.stage5.8.tcm.3.norm.num_batches_tracked
+speaker_embedder.net.backbone.stage5.8.tcm.3.pwconv1.weight 192 192 1
+speaker_embedder.net.backbone.stage5.8.tcm.3.pwconv1.bias 192
+speaker_embedder.net.backbone.stage5.8.tcm.4.attention.k_proj.weight 192 192
+speaker_embedder.net.backbone.stage5.8.tcm.4.attention.k_proj.bias 192
+speaker_embedder.net.backbone.stage5.8.tcm.4.attention.v_proj.weight 192 192
+speaker_embedder.net.backbone.stage5.8.tcm.4.attention.v_proj.bias 192
+speaker_embedder.net.backbone.stage5.8.tcm.4.attention.q_proj.weight 192 192
+speaker_embedder.net.backbone.stage5.8.tcm.4.attention.q_proj.bias 192
+speaker_embedder.net.backbone.stage5.8.tcm.4.attention.out_proj.weight 192 192
+speaker_embedder.net.backbone.stage5.8.tcm.4.attention.out_proj.bias 192
+speaker_embedder.net.backbone.stage5.8.tcm.4.layer_norm.weight 192
+speaker_embedder.net.backbone.stage5.8.tcm.4.layer_norm.bias 192
+speaker_embedder.net.backbone.stage5.8.tcm.4.feed_forward.intermediate_dense.weight 192 192
+speaker_embedder.net.backbone.stage5.8.tcm.4.feed_forward.intermediate_dense.bias 192
+speaker_embedder.net.backbone.stage5.8.tcm.4.feed_forward.output_dense.weight 192 192
+speaker_embedder.net.backbone.stage5.8.tcm.4.feed_forward.output_dense.bias 192
+speaker_embedder.net.backbone.stage5.8.tcm.4.final_layer_norm.weight 192
+speaker_embedder.net.backbone.stage5.8.tcm.4.final_layer_norm.bias 192
+speaker_embedder.net.backbone.stage5.8.exp_dim_conv.weight 4608 192 1
+speaker_embedder.net.backbone.stage5.8.exp_dim_conv.bias 4608
+speaker_embedder.net.backbone.stage5.10.weight 4608
+speaker_embedder.net.backbone.stage5.10.bias 4608
+speaker_embedder.net.backbone.fin_wght1d.w 1 7 4608 1
+speaker_embedder.net.backbone.head.weight 224 512 1 1
+speaker_embedder.net.backbone.head.bias 224
+speaker_embedder.net.spec.torchfbank.1.flipped_filter 1 1 2
+speaker_embedder.net.spec.torchfbank.2.real_kernel_pt 256 1 400
+speaker_embedder.net.spec.torchfbank.2.image_kernel_pt 256 1 400
+speaker_embedder.net.spec.torchfbank.2.melbanks_pt 72 256 1
+speaker_embedder.net.pool.linear1.weight 128 6048 1
+speaker_embedder.net.pool.linear1.bias 128
+speaker_embedder.net.pool.linear2.weight 2016 128 1
+speaker_embedder.net.pool.linear2.bias 2016
+speaker_embedder.net.bn.weight 4032
+speaker_embedder.net.bn.bias 4032
+speaker_embedder.net.bn.running_mean 4032
+speaker_embedder.net.bn.running_var 4032
+speaker_embedder.net.bn.num_batches_tracked
+speaker_embedder.net.linear.weight 192 4032
+speaker_embedder.net.linear.bias 192
+speaker_modulation.proj.0.weight 2048 192
+speaker_modulation.proj.0.bias 2048

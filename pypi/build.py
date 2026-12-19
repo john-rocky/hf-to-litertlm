@@ -156,6 +156,13 @@ PAYLOAD = [
     *("trelis_stream_work/" + name for name in ("export.py", "fixed.py", "host.py", "tables.py", "check.py",
         "clips.py", "source-sha256.json", "features.cpp", "phone_check.py", "phone_check.sh", "phone/build.sh",
         "phone/runner.cpp", "phone/asr_features.h", "phone/runtime.h")),
+    "scripts/haas_route.py", "docs/haas.md",
+    *("haas_work/" + name for name in (
+        "archive.py", "build.py", "check.py", "export.py", "fixtures.py", "gate.py", "graph.py",
+        "speaker.py", "transcribe.py", "golden.json", "layout.json", "shapes.txt", "speaker.json",
+        "Apache-2.0.txt", "NOTICE.txt", "ReDimNet2.txt", "phone.py", "phone_check.sh",
+        "build_runner.sh", "haas_asr_runner.cc", "reference/clips.py", "reference/original.py",
+        "reference/pyproject.toml", "reference/uv.lock")),
     "scripts/asr_route.py", "asr/export_parakeet_tdt.py", "asr/export_cohere_asr_v2.py", "asr/nemo_to_hf.py",
     "asr/export_cohere_asr.py", "asr/export_whisper.py", "scripts/granite_nar_writer.py", "asr/granite_nar.py",
     "asr/check_granite_nar.py", "asr/granite_nar_reference.json", "docs/granite-nar.md",

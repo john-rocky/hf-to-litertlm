@@ -317,6 +317,7 @@ def run(cv, args, report, info, api, out_dir):
     report["stage"] = "gate"
     nemo = nemo_file(files)
     if nemo:
+        entry_decisions = report["decisions"].copy()
         # NeMo's own format: asr/nemo_to_hf.py writes the ParakeetForTDT layout from the archive (TDT checkpoints;
         # it refuses the rest with its reason after the download)
         mt = "parakeet_tdt"
@@ -414,6 +415,13 @@ def run(cv, args, report, info, api, out_dir):
     report["stage"] = "fetch"
     snap, cached = cv.download_source(report, args.model, sha, names)
     source_files = cv.verify_source(report, api, args.model, sha, snap, names, cached)
+    if nemo:
+        import haas_route
+
+        if haas_route.is_kda(snap / nemo):
+            # Discard the provisional Parakeet window and gate settings.
+            report["decisions"] = entry_decisions
+            return haas_route.run(cv, args, report, info, api, out_dir.resolve(), files, snap / nemo, source_files)
     toolchain = cv.toolchain_info()
     report["toolchain"] = {k: toolchain[k] for k in ("id", "python", "pinned_env", "uv_lock_sha256")}
 

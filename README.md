@@ -276,6 +276,14 @@ The same command converts Parakeet TDT, Cohere Transcribe and [Whisper and Disti
 
 [Granite Speech 4.1 NAR](docs/granite-nar.md) transcribes a clip in one parallel editing pass. Run `uv run python scripts/convert.py ibm-granite/granite-speech-4.1-2b-nar --smoke` for LiteRT graphs and a CPU host.
 
+## Haas KDA speech recognition
+
+Convert a Japanese FastConformer TDT checkpoint with a Kimi Delta Attention prediction network
+using `uv run --frozen python scripts/convert.py <org>/<model> --revision <sha> --out out/ja`.
+The [Haas route](docs/haas.md) exports fp16 LiteRT graphs, the checkpoint tokenizer and
+`transcribe.py`. It checks float32 and fp16 against the author's model on Linux CPU.
+Only the ten-second window goes to the Android check.
+
 ## Text-to-speech models
 
 The same command converts Qwen3-TTS 12 Hz checkpoints (0.6B and 1.7B, Base and CustomVoice) and LoRA releases on them (cloud0day3/spero-1) to `.tflite` graphs and host tables, checked against the author's own qwen-tts output; `tts/qwen3_tts_runner.py` speaks with them ([docs/tts-route.md](docs/tts-route.md)).
