@@ -138,7 +138,7 @@ def _fixes(fixes):
         em.qwen3_5_patch.apply_qwen3_5_model_patches = apply
 
 
-def _quant_override(recipe_ref):
+def _quant_override(recipe_ref, native_quantizer=False):
     """export_hf's quantize step -> the quantizer over an mmap of the float model, serializing to a path."""
     import mmap
     import numpy as np
@@ -146,9 +146,12 @@ def _quant_override(recipe_ref):
     from litert_torch.generative.export_hf.core import quantization as qz
 
     def quantize_model(model_path, quantization_recipe):
-        from quantizer_compat import quantizer as quantizer_lib
-        from quantizer_compat import recipe as recipe_lib
-        from quantizer_compat import uniform_quantize_tensor as u
+        if native_quantizer:
+            from litert_quantizer import quantizer as quantizer_lib, recipe as recipe_lib
+            from litert_quantizer.algorithms.uniform_quantize import uniform_quantize_tensor as u
+        else:
+            from quantizer_compat import quantizer as quantizer_lib, recipe as recipe_lib
+            from quantizer_compat import uniform_quantize_tensor as u
         if recipe_ref.endswith(".json"):
             recipe = json.load(open(recipe_ref))
         elif recipe_ref in getattr(qz, "_LOCAL_QUANTIZATION_RECIPES", {}):
@@ -192,7 +195,7 @@ def _quant_override(recipe_ref):
     _emit({"ev": "quant_override", "recipe": recipe_ref})
 
 
-def main():
+def main(*, native_quantizer=False):
     import torch
     import litert_torch.backend.inline_consts as ic
     orig = ic._clamp_inf_values
@@ -207,7 +210,7 @@ def main():
     if fixes:
         _fixes(fixes)
     if os.environ.get("Q35_QUANT_RECIPE"):
-        _quant_override(os.environ["Q35_QUANT_RECIPE"])
+        _quant_override(os.environ["Q35_QUANT_RECIPE"], native_quantizer)
     _emit({"ev": "start", "argv": sys.argv[1:], "threshold": os.environ.get("RESOURCE_CONSTANT_NUMEL_THRESHOLD"),
            "hashseed": os.environ.get("PYTHONHASHSEED")})
     from litert_torch.cli import main as cli_main

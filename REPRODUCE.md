@@ -245,6 +245,26 @@ The script compares the rebuilt file with the published one section by section. 
 
 Checked on 2026-12-15 (UTC) on an Intel Xeon Platinum 8488C (Linux, x86-64) with Python 3.12.16, from a fresh clone of this repository with this entry's scripts. The command exited 0 in about 40 minutes with a peak resident size of 46.32 GiB, and the work directory held 21.1 GB at the end. The comparison printed `SAME` for all five sections (LlmMetadataProto 746 B `600a70d1…`, ExecutorMetadataProto 3,057 B `6ac6d910…`, HF_Tokenizer_Zlib 3,614,174 B `f7099e03…`, TFLiteModel 158,033,352 B `78534cb2…`, TFLiteWeights 1,881,276,416 B `84982bc5…`). The rebuilt file (sha256 `7ac83da1…`) differed from the published file only in those two header values.
 
+## Qwen3.5-4B-3D-Coder with GPU composites for LiteRT-LM 0.20
+
+`Qwen3.5-4B-3D-Coder_mixed_int4_ekv16384_gpu_composite_v0200.litertlm` is the mixed-int4 GPU bundle with a 16,384-token KV cache and prefill lengths of 256, 16 and 1. The published file is 2,691,792,896 bytes with SHA-256 `db758a1df202c8190e7bc4dd527ff00e4f8478e662977fbe5b471f7e652028fb`. [Published bundle](https://huggingface.co/litert-community/Qwen3.5-4B-3D-Coder/blob/e9bfce328e267d29f3c7b4ca3a8ab95c4fe96d0a/Qwen3.5-4B-3D-Coder_mixed_int4_ekv16384_gpu_composite_v0200.litertlm)
+
+`Qwen3.5-4B-3D-Coder_mixed_int4_ekv32768_gpu_composite_v0200.litertlm` has a 32,768-token KV cache and prefill lengths of 1024, 256, 64, 16, 4 and 1. The published file is 2,713,190,400 bytes with SHA-256 `15c19b48a2739adf6461bc967ff4f46d24499d84171d89a27c923f258d8524c5`. [Published bundle](https://huggingface.co/litert-community/Qwen3.5-4B-3D-Coder/blob/1a0bb539dd7e7047f13ceffca36b0177742e2923/Qwen3.5-4B-3D-Coder_mixed_int4_ekv32768_gpu_composite_v0200.litertlm)
+
+Run on Linux x86-64 with uv, Python 3, Git and curl. Start with an empty output directory and allow about 60 GB of disk. The conversion uses tens of gigabytes of RAM, and elapsed time depends on the CPU, storage and downloads.
+
+```sh
+bash qwen35_work/rebuild_qwen35_4b_3d_coder_v0200.sh OUTDIR [16384|32768]
+```
+
+The default is `16384`. Each `OUTDIR` holds one variant. The `qwen35-4b-3d-coder-gpu-composite-kv32k` key in `scripts/reproduce_llm.sh` selects `32768`.
+
+The script pins the source checkpoint at `196c03ff49d8d99f49235ad19c7d48f940bc7523`, both weight donors at `4e0adf7ca4d790b3cb4206dbfea2ae80a0db5cd5`, and litert-torch at `7b6140044bacf45d3183c45785bcc3c74603c302`. It uses Python 3.12 through uv (the patch version it got is written to `reports/python.txt`), LiteRT-LM 0.19.2 for packing and 0.20.1 for CPU checks. The export metadata and external-weight tools are pinned at `771b06e1` and `8761012b`. uv checks the SHA-256 of the pinned-version wheels against the index hashes and saves the locks in `OUTDIR/reports`.
+
+The build checks input hashes, the GPU composite layout and signatures, the grafted weights and scales, the tokenizer and metadata, and four CPU prompts. It compares the rebuilt SHA-256 with the selected published bundle and reports matching and differing sections if the file hashes differ. The comparison exits 1 if `TFLiteModel` or `TFLiteWeights` differs.
+
+Checked on 2026-12-19 (UTC) on Linux x86-64 with Python 3.12.13, from a clean tree of this repository with these files: both variants rebuilt and passed the checks above. Each rebuilt file had the published size and a different whole-file SHA-256, and all five section payloads (`TFLiteModel`, `TFLiteWeights`, `HF_Tokenizer_Zlib`, `LlmMetadataProto`, `ExecutorMetadataProto`) matched the published file.
+
 ## Qwen3.5-0.8B with GPU composites (2026-11-05)
 
 `Qwen3.5-0.8B_int8_gpu_composite_v0190.litertlm` on [litert-community/Qwen3.5-0.8B](https://huggingface.co/litert-community/Qwen3.5-0.8B) (888,373,248 B, sha256 `177b57e1…`) is that model's file for the GPU on LiteRT-LM 0.19.0. It is an export of litert-torch's own Qwen3.5 graph with `--apply_gpu_composites=True`, not an output of `qwen35_work/convert_qwen35_hybrid.py`. The command below rebuilds the file as it was uploaded on 2026-11-05 (888,273,664 B, sha256 `ebddb6d5…`, its weights inside the TFLiteModel section); on 2026-11-09 its integer weights moved into a TFLiteWeights section (see the 2026-11-09 external weights entry below; this file's row is in `tools/externalize/moves/2026-11-09.tsv`).

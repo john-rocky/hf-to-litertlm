@@ -26,11 +26,16 @@ def main():
     ap.add_argument("recipe")
     ap.add_argument("out")
     ap.add_argument("--int4-floor", action="store_true")
+    ap.add_argument("--native-quantizer", action="store_true")
     a = ap.parse_args()
     if os.path.exists(a.out):
         raise SystemExit(f"refusing to overwrite {a.out}")
-    from quantizer_compat import quantizer as quantizer_lib
-    from quantizer_compat import uniform_quantize_tensor as u
+    if a.native_quantizer:
+        from litert_quantizer import quantizer as quantizer_lib
+        from litert_quantizer.algorithms.uniform_quantize import uniform_quantize_tensor as u
+    else:
+        from quantizer_compat import quantizer as quantizer_lib
+        from quantizer_compat import uniform_quantize_tensor as u
     recipe_bytes = open(a.recipe, "rb").read()
     recipe = json.loads(recipe_bytes)
     orig = u.tensor_zp_scale_from_min_max
