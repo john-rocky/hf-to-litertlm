@@ -31,8 +31,8 @@ jobs:
       run:
         working-directory: readers/ts
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
         with:
           node-version: 20
       # package-lock.json is gitignored for this package, so `npm ci` has no
@@ -48,7 +48,7 @@ jobs:
       run:
         working-directory: readers/dart
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: dart-lang/setup-dart@v1
         with:
           sdk: stable
@@ -66,8 +66,8 @@ jobs:
       run:
         working-directory: readers/python
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python-version }}
       - run: python3 -m unittest
@@ -76,8 +76,8 @@ jobs:
     name: schema (draft-07)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
         with:
           node-version: 20
       # ajv-formats supplies the `date` format the schema uses; --strict=false
