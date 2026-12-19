@@ -68,7 +68,8 @@ def test_dispatch(tmp_path, flags):
 
 
 @pytest.mark.parametrize("change,detail", [
-    ({"architectures": ["Other"]}, "architectures"), ({"quantization_config": {}}, "quantization_config"),
+    ({"architectures": ["Other"]}, "architectures"),
+    ({"quantization_config": {"quant_method": "affine"}}, "quantization_config"),
     ({"quantization": {"bits": 8}}, "quantization"), ({"hidden_size": 8}, "tiny"),
     ({"num_hidden_layers": 26}, "num_hidden_layers"), ({"vision_config": {"hidden_size": 128}}, "hidden_size"),
     ({"rope_theta": 10000}, "rope_theta"),
@@ -232,6 +233,7 @@ def test_reference_boundary_and_crash(tmp_path):
         model.float.return_value.eval.return_value = model
         worker.reference(tmp_path, tmp_path, settings)
     rows = json.loads((tmp_path / "pages.json").read_text(encoding="utf-8"))
+    assert all(c.kwargs["return_dict_in_generate"] is False for c in model.generate.call_args_list)
     assert [c.kwargs["max_new_tokens"] for c in model.generate.call_args_list] == [513] * 3
     assert [r["original"]["finish"] for r in rows[:2]] == ["stop", "length"]
     assert [len(r["original"]["text"]) for r in rows[:2]] == [511, 512]
@@ -279,3 +281,33 @@ def test_checked_phone_inputs(tmp_path, languages, third):
     for p in manifest["pages"]:
         assert (phone / p["file"]).read_bytes() == (ocr.ROOT / p["file"]).read_bytes()
         assert p["original"]["text"] == " ".join(p["units"]) and "bundle" not in p
+
+
+@pytest.mark.parametrize("block", [{}, {"quant_method": None, "quant_type": "", "dense_quant_type": "",
+                                       "act_quant_method": "abs_max", "weight_quant_method": "abs_max_channel_wise"}])
+@pytest.mark.parametrize("change", ["native", "wrong shape", "integer"])
+def test_inactive_quantization(tmp_path, block, change):
+    import paddleocr_vl_route as route
+    cfg, tensors = checkpoint()
+    cfg["vision_config"]["quantization_config"] = block
+    head = tensors["lm_head.weight"]
+    if change == "wrong shape":
+        head["shape"].reverse()
+    elif change == "integer":
+        head["dtype"] = "I32"
+    with patch.object(route, "prompts", return_value=dict(ids={"OCR:": [1]}, stops=[2])):
+        code, report = invoke(tmp_path, cfg, tensors)
+    if change == "native":
+        assert code == 0
+    else:
+        assert code == 2 and "lm_head.weight" in report["refusal"]["detail"]
+
+
+@pytest.mark.parametrize("block", [{"bits": 8}, {"quant_type": "int4"}, {"method": "affine"},
+                                   {"dense_quant_type": "fp8"}, {"weights": {"num_bits": 4}},
+                                   {"load_in_4bit": True}, {"mode": "affine"}])
+def test_active_quantization(tmp_path, block):
+    cfg, tensors = checkpoint()
+    cfg["vision_config"]["quantization_config"] = block
+    code, report = invoke(tmp_path, cfg, tensors)
+    assert code == 2 and "quantization_config" in report["refusal"]["detail"]

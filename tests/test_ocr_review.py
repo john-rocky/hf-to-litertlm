@@ -35,26 +35,38 @@ def source(tmp_path):
 def test_unknown_template_is_never_evaluated(source):
     with (patch("jinja2.sandbox.ImmutableSandboxedEnvironment.from_string") as render,
           patch("chat_template_dual.render_native") as native,
-          pytest.raises(ValueError, match="SHA-256")):
+          pytest.raises(ValueError, match=hashlib.sha256(LOOKALIKE.encode()).hexdigest())):
         route.prompts(convert, source, checkpoint()[0], 102000)
     render.assert_not_called()
     native.assert_not_called()
 
 
+@pytest.mark.parametrize("digest", [
+    "3ee24122758ef0db59e1d4eea16d2539bf8f393e76fe622e7bb840affb11f3d5",
+    "c82659b24ae9baa397f978cb86324bf9491911a2b1d3a58a2f20298c9eb69aff",
+])
+def test_string_only_templates_are_unsupported(digest):
+    # These templates concatenate a string with the entire message content.
+    assert digest not in route.TEMPLATE_HASHES
+
+
 def approved():
-    return patch.object(route, "TEMPLATE_HASHES", {hashlib.sha256(LOOKALIKE.encode()).hexdigest()}, create=True)
+    return patch.object(route, "TEMPLATE_HASHES",
+                        {hashlib.sha256(LOOKALIKE.encode()).hexdigest(): "Assistant:\n"})
 
 
 def test_only_route_template_is_rendered(source):
     with approved(), patch("jinja2.sandbox.ImmutableSandboxedEnvironment.from_string",
                            side_effect=AssertionError("executed a checkpoint template")):
         result = route.prompts(convert, source, checkpoint()[0], 102000)
-    assert result["template"] == route.TEMPLATE
+    assert hashlib.sha256(result["template"].encode()).hexdigest() == (
+        "e27b059a57730e3a91ac756fe3cc03057a56c1b373fa449f10fb6f191c7372fb"
+    )
 
 
 @pytest.mark.parametrize("key,value", [
-    ("stop_strings", ["END PAGE"]), ("max_time", 3), ("max_length", 123), ("max_new_tokens", 42),
-    ("forced_eos_token_id", 1), ("stopping_criteria", ["custom"]), ("early_stopping", True),
+    ("stop_strings", ["END PAGE"]), ("max_time", 3),
+    ("forced_eos_token_id", 1), ("stopping_criteria", ["custom"]), ("begin_suppress_tokens", [2]),
 ])
 def test_non_eos_stop(source, key, value):
     (source / "generation_config.json").write_text(
@@ -192,3 +204,33 @@ def test_only_scored_bytes_published(tmp_path, passed):
     assert code == (0 if passed else 1) and final.exists() == passed
     if passed:
         assert convert.sha256_file(final) == report["bundle_sha256"] == digest
+
+
+@pytest.mark.parametrize("suffix", [" ", "\n"])
+def test_prompt_forms(source, suffix):
+    text = LOOKALIKE + "\n"
+    (source / "chat_template.jinja").write_bytes(text.replace("\n", "\r\n").encode())
+    digest = hashlib.sha256(text.encode()).hexdigest()
+    prefix = "Assistant:" + suffix
+    with patch.object(route, "TEMPLATE_HASHES", {digest: prefix}):
+        result = route.prompts(convert, source, checkpoint()[0], 102000)
+    assert result["template_sha256"] == digest
+    assert result["assistant_prefix"] == prefix
+    from tokenizers import Tokenizer
+    encoded = [call.args[0] for call in Tokenizer.from_file.return_value.encode.call_args_list]
+    assert encoded == ["<|begin_of_sentence|>User: <|IMAGE_START|><|IMAGE_PLACEHOLDER|><|IMAGE_END|>"
+                       + prompt + "\nAssistant:" + suffix for prompt in ("OCR:", "Table Recognition:")]
+
+
+def test_conflicting_templates(source):
+    (source / "tokenizer_config.json").write_text(json.dumps({"chat_template": "other"}), encoding="utf-8", newline="\n")
+    forms = {hashlib.sha256(LOOKALIKE.encode()).hexdigest(): "Assistant:\n",
+             hashlib.sha256(b"other").hexdigest(): "Assistant: "}
+    with patch.object(route, "TEMPLATE_HASHES", forms), pytest.raises(ValueError, match="conflicting"):
+        route.check_template(convert, source)
+
+
+def test_different_start(source):
+    (source / "tokenizer_config.json").write_text('{"cls_token":"<s>"}', encoding="utf-8", newline="\n")
+    with approved(), pytest.raises(ValueError, match="unexpected chat template token"):
+        route.check_template(convert, source)

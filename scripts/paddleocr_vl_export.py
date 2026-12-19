@@ -139,6 +139,11 @@ def configuration(snapshot):
     from transformers import PaddleOCRVLConfig
     cfg = PaddleOCRVLConfig.from_dict(json.loads((snapshot / "config.json").read_text(encoding="utf-8")))
     cfg.tie_word_embeddings = cfg.text_config.tie_word_embeddings = False
+    # An out-of-range padding sentinel cannot be used as an embedding index.
+    # No row is padded and generate receives the full attention mask.
+    pad = cfg.text_config.pad_token_id
+    if pad is not None and not 0 <= pad < cfg.text_config.vocab_size:
+        cfg.text_config.pad_token_id = None
     cfg.text_config.use_cache = True
     cfg.use_cache = True
     return cfg
@@ -202,7 +207,8 @@ def reference(snapshot, work, settings):
                                 image_grid_thw=torch.tensor([[1, 40, 40]]),
                                 mm_token_type_ids=(ids == cfg.image_token_id).long(),
                                 do_sample=False, num_beams=1, use_cache=True, max_new_tokens=LIMIT + 1,
-                                eos_token_id=settings["stops"], pad_token_id=cfg.text_config.pad_token_id)
+                                return_dict_in_generate=False, eos_token_id=settings["stops"],
+                                pad_token_id=cfg.text_config.pad_token_id)
         sampled = output[0, ids.shape[1]:].tolist()
         reply = sampled[:LIMIT]
         ended = reply[-1] in settings["stops"]

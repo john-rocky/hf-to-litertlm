@@ -17,9 +17,9 @@ from test_paddleocr_vl_route import FILES, assert_ignored, checkpoint
 
 @pytest.mark.parametrize("where", ["generation_config.json", "config.json", "decoder", "generator", "text_config"])
 @pytest.mark.parametrize("key,value", [
-    ("stop_strings", ["END PAGE"]), ("max_time", 0), ("max_length", 20), ("max_new_tokens", 100),
-    ("early_stopping", True), ("forced_eos_token_id", 2), ("stopping_criteria", ["custom"]),
-    ("is_assistant", True), ("assistant_confidence_threshold", 0.5),
+    ("stop_strings", ["END PAGE"]), ("max_time", 0),
+    ("forced_eos_token_id", 2), ("stopping_criteria", ["custom"]),
+    ("is_assistant", True), ("prompt_lookup_num_tokens", 2),
 ])
 def test_all_stop_sources(source, where, key, value):
     cfg = checkpoint()[0]

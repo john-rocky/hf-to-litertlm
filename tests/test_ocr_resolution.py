@@ -17,7 +17,7 @@ from test_paddleocr_vl_route import checkpoint
     ({}, "eos_token_id"),
     ({"eos_token_id": []}, "eos_token_id"),
     ({"eos_token_id": 2, "repetition_penalty": 1.2}, "repetition_penalty"),
-    ({"eos_token_id": 2, "return_dict_in_generate": True}, "return_dict_in_generate"),
+    ({"eos_token_id": 2, "return_dict_in_generate": 1}, "return_dict_in_generate"),
     ({"eos_token_id": 2, "output_scores": 0}, "output_scores"),
     ({"eos_token_id": 2, "unknown_option": None}, "unknown_option"),
 ])

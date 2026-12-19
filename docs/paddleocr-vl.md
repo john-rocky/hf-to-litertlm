@@ -17,7 +17,7 @@ its usual config lookup. Explicit `--task document` selects the pinned
 document handlers or rejects the request before that lookup, even with a
 revision. Add `--check` for preflight alone.
 
-Replay rebuilds the bundle with the page gate disabled and
+Replay rebuilds the bundle with the CPU check disabled and
 compares its SHA-256. Choose a fresh, empty output directory for each run,
 including preflight. **One fresh output folder serves one conversion.**
 Other routes can replace files in a shared directory. An invalid command
@@ -70,45 +70,79 @@ logs and side exports. It records their count and the first 20 paths in
 sorted order under `decisions.ignored_files` in `convert_report.json`.
 License information comes from model card metadata.
 
-The installed Transformers class handles the source. No checkpoint Python
-is imported. Preflight hashes the exact template bytes. All three checked
-revisions share SHA-256
-`2f27812dab7f333e471884e0c803d807f11953d5453140dfb1aaba234f872bc8`.
-An unknown template fails before weight download. The only template
-rendered and bundled is the route's own one-image template. Both native
-prompts must match the fixed first turn. The report records the template
-digests, card license and languages.
+An inactive `quantization_config` can contain calibration defaults.
+An active method, type, mode or bit width still prevents conversion.
+The same native shape and floating dtype checks apply to every selected
+tensor, including when a block is empty. The separate `quantization` and
+`compression_config` checks are unchanged.
 
-Preflight calls Transformers 5.14.1's `GenerationMixin.adjust_generation_fn`
-on the verified local snapshot with remote code disabled. Transformers
-selects the file and resolves any nested model config. A standalone
-`generation_config.json` with absent or null `eos_token_id` disables EOS
-even if `config.json` gives an ID. Preflight refuses that checkpoint.
-It never substitutes a tokenizer token.
+### One-image prompts
 
-The route calls `_prepare_generation_config` for both the loaded settings
-and a fresh `GenerationConfig()`. This applies the same defaults as
-`generate()`, including `return_dict_in_generate=false`. Each field must
-match its default, with booleans distinct from numbers, except as follows.
+The installed model class handles the source. No checkpoint Python or
+template is executed. Preflight replaces CRLF with LF before hashing each
+default template. The raw size limit is 64 KiB. Unknown hashes appear in
+the refusal. If both sources supply a template, their prompt forms must
+agree. The report records the checkpoint and bundle template digests.
 
-* `eos_token_id` must resolve to one or more in-vocabulary integers.
-  The reference passes the list to `generate()`. The bundle stores each
-  ID as a stop token and the gate checks the runtime's list.
-* Both inputs start with the same explicit BOS, so `bos_token_id` must
-  match it when supplied. The single input has no padding, so any valid
-  `pad_token_id` is inert. Both engines use a KV cache regardless of the
-  boolean `use_cache` preference.
-* Both decoders are greedy. Nonnegative finite `temperature`, nonnegative
-  integer `top_k` and `top_p` in [0, 1] have no sampling effect.
-  `min_new_tokens=0` leaves EOS available from the first token.
-* `transformers_version` and `_from_model_config` describe serialization
-  and have no decoding effect after loading.
+Each supported template accepts one user message containing an image item
+followed by a text item. Templates that require a string and a separate
+image are unsupported. The first turn starts with the following exact string,
+where `<text>` stands for `OCR:` or `Table Recognition:` and `\n` denotes a line feed.
 
-Preflight also checks explicit generation settings in both files and
-nested model configs, including shadowed entries. It refuses unknown
-standalone fields, explicit length budgets (even `max_length=20`),
-custom processors, stopping criteria and nondefault penalties by name.
-Both engines use the route's fixed lookahead budget.
+```text
+<|begin_of_sentence|>User: <|IMAGE_START|><|IMAGE_PLACEHOLDER|><|IMAGE_END|><text>\nAssistant:
+```
+
+Append one final character according to the source SHA-256.
+
+| SHA-256 after line ending conversion | Final character |
+|---|---|
+| `2f27812dab7f333e471884e0c803d807f11953d5453140dfb1aaba234f872bc8` | LF |
+| `ab4f984a185809daf6d36ebb6efa7a27c5fe7772ed7b0f0cabd3a1b30a2069cd` | space |
+| `344fea8b69546526a00996468f86f583fd65441582a36f2fa4abc794aa94094c` | space |
+
+The route builds the reference string and the native one-image template
+itself. It checks both prompts before expanding the image placeholder.
+The runtime supplies the start ID from bundle metadata. A different
+start or image marker changes the first turn and fails preflight.
+
+### Greedy generation
+
+The pinned 5.14.1 loader selects the local file and resolves nested model
+settings with remote code disabled. A standalone `generation_config.json`
+with absent or null `eos_token_id` disables EOS even if `config.json` gives
+an ID. At least one in-vocabulary integer stop ID must resolve. The CPU
+check compares the runtime's stops to the list used by the original.
+
+Preflight checks both explicit settings, including shadowed entries, and
+the resolved settings against the installed defaults. Booleans are distinct
+from numbers. These settings can vary for the fixed call.
+
+* The full input IDs and all-ones attention mask are supplied for one
+  unpadded row. Integer `bos_token_id`, `decoder_start_token_id` and
+  `pad_token_id` do not select tokens. Both sides use a cache regardless
+  of `use_cache`. The explicit 513-token lookahead overrides stored
+  `max_length` and positive `max_new_tokens`.
+* Greedy decoding skips `temperature`, `top_k`, `top_p`, `min_p`, `top_h`,
+  `typical_p`, `epsilon_cutoff` and `eta_cutoff`. A single beam skips
+  `length_penalty`, `diversity_penalty`, `low_memory` and `early_stopping`.
+* No assistant is active, so `num_assistant_tokens`,
+  `num_assistant_tokens_schedule`,
+  `assistant_confidence_threshold`, `assistant_ensemble_weight`,
+  `max_matching_ngram_size`, `assistant_lookbehind` and `target_lookbehind`
+  have no effect. The dynamic CPU cache ignores `max_cache_len` and
+  `disable_compile`.
+* The reference requests IDs directly. `return_dict_in_generate`,
+  `output_scores`, `output_logits` and `output_hidden_states` do not
+  control token choice. `transformers_version` and `_from_model_config`
+  describe serialization.
+
+Zero minimum lengths, unit repetition penalties and `guidance_scale=1`
+leave logits unchanged. Preflight refuses sampling, multiple beams,
+positive minimum lengths, nonzero n-gram restrictions, forced or
+suppressed tokens, active penalties, alternative search modes, custom
+processors and stops, and unknown standalone settings. Only the CPU
+check establishes conversion parity.
 
 ## Using the file
 
@@ -126,7 +160,7 @@ Use **one page first in a fresh conversation**. The fixed 560×560 grid
 places 400 image embeddings at offset 5. All prefill lengths (128, 512,
 1024) and decode index the same temporal, row and column angle table.
 The 4096-position cache still uses linear addresses. The template retains
-the space after `User:` and newline after `Assistant:`. The decoder and
+the space after `User:` and the selected suffix after `Assistant:`. The decoder and
 embedder use fp16 weights and the vision tower and adapter use per-channel int8
 weights with float32 computation. The encoder applies the learned layer
 normalization scale before the inverse standard deviation to keep that
@@ -172,7 +206,7 @@ checks infer `stop` only for a positive count below 513 with at least 128
 positions left in the measured executor context after prefill and decode. This reserves
 one full smallest prefill block to keep boundary effects out of the
 inference. An ambiguous short return is `unknown` and fails. At 513 the
-gate records `length` and repeats the greedy conversation with 512 tokens
+check records `length` and repeats the greedy conversation with 512 tokens
 to recover the exact scored text.
 
 ### Why a short return can imply EOS
@@ -247,7 +281,7 @@ how much room remained at runtime.
   counts once and qualifies only through its `OCR:` reply.
   Otherwise the check is inconclusive and fails.
 
-Only a passing gate yields `converted_pass` in `convert_report.json`.
+Only a passing CPU check yields `converted_pass` in `convert_report.json`.
 See [the fixture sources](../ocr_pages/ATTRIBUTION.md) to regenerate the pages.
 
 ## Native reader
@@ -285,6 +319,6 @@ The variant (`fp16`, `f32` or `int8`) labels the checked bundle. Use
 
 See `check/phone_<variant>_<backend>.json` (or `check/linux_<variant>_<backend>.json`
 for the local run) for `passed`, per-page replies, prefill and decode
-tokens per second and the same gate applied to the three pages. Exit 0
+tokens per second and the same check applied to the three pages. Exit 0
 means pass, 1 means a run or check failure and 2 means bad arguments or
 missing inputs. The phone and Linux results are separate from the full CPU check.

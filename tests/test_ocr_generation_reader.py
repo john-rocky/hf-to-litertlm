@@ -21,13 +21,13 @@ from test_paddleocr_vl_route import checkpoint
                                    "text_config", "vision_config", "decoder.text_config"])
 @pytest.mark.parametrize("key,value", [
     ("repetition_penalty", 1.2), ("encoder_repetition_penalty", 0.8), ("no_repeat_ngram_size", 2),
-    ("encoder_no_repeat_ngram_size", 3), ("length_penalty", 0.7), ("num_beams", 2), ("do_sample", True),
-    ("num_return_sequences", 2), ("early_stopping", True), ("min_length", 1), ("min_new_tokens", 1),
+    ("encoder_no_repeat_ngram_size", 3), ("num_beams", 2), ("do_sample", True),
+    ("num_return_sequences", 2), ("min_length", 1), ("min_new_tokens", 1),
     ("bad_words_ids", [[2]]), ("sequence_bias", {"2": 1}), ("suppress_tokens", [3]),
     ("forced_bos_token_id", 3), ("force_bos_token_to_be_generated", True),
-    ("use_cache", 1), ("temperature", "hot"), ("top_p", 1.1), ("top_k", -1),
+    ("use_cache", 1), ("temperature", "hot"), ("top_p", False), ("top_k", 1.5),
     ("repetition_penalty", True), ("no_repeat_ngram_size", False), ("do_sample", 0),
-    ("pad_token_id", -1), ("bos_token_id", 42), ("eos_token_id", [False]),
+    ("pad_token_id", True), ("bos_token_id", "1"), ("eos_token_id", [False]),
 ])
 def test_generation_preflight(source, where, key, value):
     cfg = checkpoint()[0]
@@ -54,6 +54,17 @@ def test_greedy_settings(source):
     assert result["stops"] == [2, 3] and result["start"] == 1
 
 
+@pytest.mark.parametrize("key,value", [
+    ("bos_token_id", 1), ("pad_token_id", 100), ("max_length", 20),
+    ("max_new_tokens", 128), ("top_p", 1.5), ("early_stopping", True),
+])
+def test_fixed_start_generation_keeps_strict_settings(key, value):
+    generation = {"eos_token_id": 2, key: value}
+    assert route.generation_eos({}, generation, 100) == [2]
+    with pytest.raises(ValueError, match=key):
+        route.generation_eos({}, generation, 100, 0)
+
+
 def test_other_generation_fields_default_to_refusal():
     from transformers import GenerationConfig
 
@@ -61,7 +72,10 @@ def test_other_generation_fields_default_to_refusal():
                "eos_token_id", "do_sample", "temperature", "top_p", "top_k", "num_beams", "min_length",
                "min_new_tokens", "early_stopping", "num_return_sequences", "repetition_penalty",
                "encoder_repetition_penalty", "length_penalty", "no_repeat_ngram_size",
-               "encoder_no_repeat_ngram_size"}
+               "encoder_no_repeat_ngram_size", "max_length", "max_new_tokens", "decoder_start_token_id",
+               "typical_p", "min_p", "top_h", "epsilon_cutoff", "eta_cutoff", "diversity_penalty",
+               "assistant_confidence_threshold", "num_assistant_tokens", "max_matching_ngram_size",
+               "assistant_lookbehind", "target_lookbehind", "max_cache_len"}
     for name in vars(GenerationConfig()).keys() - allowed:
         for cfg, generation in [({"text_config": {name: 2}}, {}), ({}, {name: 2})]:
             with pytest.raises(ValueError, match=name):
@@ -120,3 +134,54 @@ def test_record_hash(file, monkeypatch):
     record.hash.value = "wrong"
     monkeypatch.setattr(type(dist), "files", property(lambda self: files))
     assert ocr.python_reader_version() is None
+
+
+@pytest.mark.parametrize("where", ["generation_config.json", "config.json", "text_config", "decoder", "generator"])
+def test_inert_generation_settings(source, where):
+    cfg = checkpoint()[0]
+    generation = {"eos_token_id": [2, 3]}
+    section = generation if where == "generation_config.json" else cfg
+    if not where.endswith(".json"):
+        section = cfg.setdefault(where, {})
+    section.update(bos_token_id=42, pad_token_id=-1, max_length=20, max_new_tokens=100,
+                   decoder_start_token_id=100273, early_stopping=True, length_penalty=0.7,
+                   assistant_confidence_threshold=0.5, typical_p=0.6, min_p=0.1, top_h=0.9,
+                   epsilon_cutoff=0.1, eta_cutoff=0.1, return_dict_in_generate=True,
+                   output_scores=True, output_logits=True, output_attentions=False, guidance_scale=1.)
+    (source / "generation_config.json").write_text(json.dumps(generation), encoding="utf-8", newline="\n")
+    with approved():
+        result = route.prompts(None, source, cfg, 102000)
+    assert result["stops"] == [2, 3]
+    assert result["start"] == 1
+    assert all(ids[0] == 1 for ids in result["ids"].values())
+
+
+def test_explicit_input_preserves_greedy_ids():
+    import torch
+    from transformers import PaddleOCRVLConfig, PaddleOCRVLForConditionalGeneration
+
+    # Exercise the installed generator with one image and a small randomly initialized model.
+    config = PaddleOCRVLConfig(
+        text_config=dict(hidden_size=32, intermediate_size=64, num_hidden_layers=1,
+                         num_attention_heads=1, num_key_value_heads=1, head_dim=32,
+                         rope_parameters=dict(rope_type="default", rope_theta=500000., mrope_section=[4, 6, 6])),
+        vision_config=dict(hidden_size=32, intermediate_size=64, num_hidden_layers=1,
+                           num_attention_heads=2, image_size=28),
+    )
+    ids = torch.tensor([[100273, 4, 5, 6, config.vision_start_token_id, config.image_token_id,
+                         config.vision_end_token_id, 7, 8]])
+    with torch.random.fork_rng(devices=[]), torch.inference_mode():
+        torch.random.default_generator.manual_seed(0)
+        model = PaddleOCRVLForConditionalGeneration(config).eval()
+        outputs = []
+        for bos in (1, 100273):
+            model.generation_config.bos_token_id = bos
+            outputs.append(model.generate(
+                input_ids=ids, attention_mask=torch.ones_like(ids), pixel_values=torch.zeros(4, 3, 14, 14),
+                image_grid_thw=torch.tensor([[1, 2, 2]]), mm_token_type_ids=(ids == config.image_token_id).long(),
+                do_sample=False, num_beams=1, use_cache=True, max_new_tokens=4,
+                return_dict_in_generate=False, eos_token_id=[2], pad_token_id=0,
+            ))
+    assert outputs[0].shape[1] > ids.shape[1]
+    assert torch.equal(outputs[0][:, :ids.shape[1]], ids)
+    assert torch.equal(*outputs)

@@ -29,19 +29,30 @@ PREFILLS = [128, 512, 1024]
 CACHE = ocr_check.DEFAULT_CONTEXT
 LIMIT = 512
 INDEX = "model.safetensors.index.json"
-TEMPLATE_HASHES = {"2f27812dab7f333e471884e0c803d807f11953d5453140dfb1aaba234f872bc8"}
-# One image-first user turn. The runtime inserts BOS from metadata.
-TEMPLATE = (
-    '{% for message in messages %}{% if message["role"] == "user" %}'
-    'User: <|IMAGE_START|><image_soft_token><|IMAGE_END|>'
-    '{% for part in message["content"] %}'
-    '{% if part["type"] == "text" %}{{ part["text"] }}{% endif %}'
-    '{% endfor %}{{ "\\n" }}{% endif %}{% endfor %}'
-    '{% if add_generation_prompt %}{{ "Assistant:\\n" }}{% endif %}'
-)
+START = "<|begin_of_sentence|>"
+IMAGE = "<|IMAGE_START|><|IMAGE_PLACEHOLDER|><|IMAGE_END|>"
+# LF-normalized checkpoint text -> exact generation prefix for one image then text.
+VARIABLE_IMAGE = "344fea8b69546526a00996468f86f583fd65441582a36f2fa4abc794aa94094c"
+TEMPLATE_HASHES = {
+    "2f27812dab7f333e471884e0c803d807f11953d5453140dfb1aaba234f872bc8": "Assistant:\n",
+    "ab4f984a185809daf6d36ebb6efa7a27c5fe7772ed7b0f0cabd3a1b30a2069cd": "Assistant: ",
+    VARIABLE_IMAGE: "Assistant: ",
+}
 
 
-def supported_generation(key, value, defaults, vocab, start):
+def bundle_template(prefix):
+    # One image-first user turn. The runtime inserts BOS from metadata.
+    return (
+        '{% for message in messages %}{% if message["role"] == "user" %}'
+        'User: <|IMAGE_START|><image_soft_token><|IMAGE_END|>'
+        '{% for part in message["content"] %}'
+        '{% if part["type"] == "text" %}{{ part["text"] }}{% endif %}'
+        r'{% endfor %}{{ "\n" }}{% endif %}{% endfor %}'
+        '{% if add_generation_prompt %}{{ ' + json.dumps(prefix) + ' }}{% endif %}'
+    )
+
+
+def supported_generation(key, value, defaults, vocab, start=None):
     # Compare JSON numbers without accepting True for 1 or False for 0.
     number = type(value) in (int, float)
     if key in defaults:
@@ -54,20 +65,52 @@ def supported_generation(key, value, defaults, vocab, start):
     if key == "transformers_version":
         return isinstance(value, str)
     if key in ("_from_model_config", "use_cache"):
-        # Both calls explicitly use a KV cache regardless of the storage preference.
         return type(value) is bool
-    # Sampling is always off, including in shadowed sections.
-    if key == "temperature":
-        return number and 0 <= value < math.inf
-    if key == "top_p":
-        return number and 0 <= value <= 1
+    if key == "eos_token_id":
+        ids = value if isinstance(value, list) else [value]
+        return bool(ids) and all(type(i) is int and 0 <= i < vocab for i in ids)
+    if start is not None:
+        # Unlimited-OCR supplies a fixed start ID and requires the stricter
+        # generation settings used by its reference decoder.
+        if key == "temperature":
+            return number and 0 <= value < math.inf
+        if key == "top_p":
+            return number and 0 <= value <= 1
+        if key == "top_k":
+            return type(value) is int and value >= 0
+        if key in ("bos_token_id", "pad_token_id"):
+            return type(value) is int and 0 <= value < vocab and (key != "bos_token_id" or value == start)
+        return False
+    # Paddle supplies full input IDs and an explicit mask for one row.
+    if key in ("bos_token_id", "pad_token_id", "decoder_start_token_id", "max_length"):
+        return type(value) is int
+    if key == "max_new_tokens":
+        return type(value) is int and value > 0  # Validated before the explicit override.
+    if key in ("return_dict_in_generate", "output_scores",
+               "output_logits", "output_hidden_states", "disable_compile", "low_memory"):
+        return type(value) is bool
+    # Neither sampling warpers nor beam scoring run in single-beam greedy search.
+    if key in ("temperature", "top_p", "min_p", "top_h", "typical_p", "epsilon_cutoff",
+               "eta_cutoff", "length_penalty", "diversity_penalty"):
+        return number and math.isfinite(value)
     if key == "top_k":
-        return type(value) is int and value >= 0
-    if key in ("bos_token_id", "pad_token_id", "eos_token_id"):
-        ids = value if key == "eos_token_id" and isinstance(value, list) else [value]
-        # Both inputs start with the same explicit BOS and have no padding.
-        return (bool(ids) and all(type(i) is int and 0 <= i < vocab for i in ids)
-                and (key != "bos_token_id" or value == start))
+        return type(value) is int
+    if key == "early_stopping":
+        return type(value) is bool or value == "never"
+    if key == "guidance_scale":
+        return number and value == 1
+    # Assisted mode and static cache selection remain disabled.
+    if key in ("is_assistant", "use_mtp", "renormalize_logits", "token_healing", "output_attentions"):
+        return value is False
+    if key in ("num_assistant_tokens", "assistant_lookbehind", "target_lookbehind",
+               "max_matching_ngram_size", "max_cache_len"):
+        return type(value) is int
+    if key == "num_assistant_tokens_schedule":
+        return isinstance(value, str)
+    if key == "assistant_confidence_threshold":
+        return number and math.isfinite(value)
+    if key == "assistant_ensemble_weight":
+        return number and 0 < value < 1
     return False
 
 
@@ -77,13 +120,35 @@ def require(actual, expected, prefix=""):
             raise ValueError(f"{prefix}{key} expected {value}, got {actual.get(key)}")
 
 
+def active_quantization(block):
+    """Distinguish format selectors from unused calibration parameters."""
+    if not isinstance(block, dict):
+        return True
+    for key, value in block.items():
+        if isinstance(value, dict) and active_quantization(value):
+            return True
+        if isinstance(value, list) and any(active_quantization(v) for v in value if isinstance(v, dict)):
+            return True
+        if not value:
+            continue
+        # The vision defaults include both estimators with no selected quantizer.
+        if (key, value) in (("act_quant_method", "abs_max"), ("weight_quant_method", "abs_max_channel_wise")):
+            continue
+        if (key in ("method", "type", "mode", "quantization", "weight_quantize_algo",
+                    "load_in_4bit", "load_in_8bit", "_load_in_4bit", "_load_in_8bit", "qtype", "quant_algo")
+                or key.endswith(("quant_method", "quant_type", "quantization_method", "quantization_type", "bits"))):
+            return True
+    return False
+
+
 def configuration(cfg, files):
     require(cfg, dict(model_type=ROUTE, architectures=[ARCH]))
     text = cfg.get("text_config", cfg)
     vision = cfg.get("vision_config") or {}
     for section in (cfg, text, vision):
         for key in ("quantization_config", "quantization", "compression_config"):
-            if section.get(key) is not None:
+            block = section.get(key)
+            if block is not None and (key != "quantization_config" or active_quantization(block)):
                 raise ValueError(f"pre-quantized checkpoint ({key})")
     if isinstance(text.get("hidden_size"), int) and text["hidden_size"] < 128:
         raise ValueError(f"hidden_size={text.get('hidden_size')}, tiny test architecture")
@@ -274,7 +339,8 @@ def inspect_weights(cv, repo, sha, files):
 
 
 def check_template(cv, snap):
-    # Hash exact bytes, including newlines. Never pass checkpoint text to a renderer.
+    # Never pass checkpoint text to a renderer. Bound the raw file before normalization.
+    config = {}
     sources = []
     path = snap / "chat_template.jinja"
     if path.exists():
@@ -290,11 +356,24 @@ def check_template(cv, snap):
             sources.append(text.encode())
     if not sources:
         raise ValueError("missing chat template")
+
+    def token(name, default):
+        value = config.get(name, default)
+        return value.get("content") if isinstance(value, dict) else value
+
+    prefix = None
     for source in sources:
-        digest = hashlib.sha256(source).hexdigest()
-        if len(source) > 65536 or digest not in TEMPLATE_HASHES:
-            raise ValueError("unrecognized chat template SHA-256 or template exceeds 64 KiB")
-    return digest
+        if len(source) > 65536:
+            raise ValueError("chat template exceeds 64 KiB")
+        digest = hashlib.sha256(source.replace(b"\r\n", b"\n")).hexdigest()
+        if digest not in TEMPLATE_HASHES:
+            raise ValueError(f"unrecognized chat template SHA-256 {digest}")
+        if prefix is not None and prefix != TEMPLATE_HASHES[digest]:
+            raise ValueError(f"conflicting chat template SHA-256 {digest}")
+        prefix = TEMPLATE_HASHES[digest]
+        if token("cls_token", START) != START or (digest == VARIABLE_IMAGE and token("image_token", IMAGE) != IMAGE):
+            raise ValueError(f"unexpected chat template token for SHA-256 {digest}")
+    return digest, prefix
 
 
 def generation_eos(cfg, generation, vocab=math.inf, start=None, *, snapshot=None):
@@ -319,9 +398,8 @@ def generation_eos(cfg, generation, vocab=math.inf, start=None, *, snapshot=None
     def check(section, path, standalone=False, *, explicit=True):
         for key, value in section.items():
             if standalone or key in fields:
-                # Also refuse explicit budgets, even max_length=20. The route
-                # supplies its own lookahead budget to both decoders.
-                if ((key == "max_length" and value is not None and explicit)
+                # Fixed-start callers also reject explicit length budgets.
+                if ((start is not None and key == "max_length" and value is not None and explicit)
                         or not supported_generation(key, value, defaults, vocab, start)):
                     raise ValueError(f"unsupported {path}.{key} for greedy EOS-only generation")
             elif isinstance(value, dict):
@@ -358,7 +436,8 @@ def prompts(cv, snap, cfg, vocab):
     from chat_template_dual import render_native
     from tokenizers import Tokenizer
 
-    digest = check_template(cv, snap)
+    digest, prefix = check_template(cv, snap)
+    template = bundle_template(prefix)
     path = snap / "generation_config.json"
     generation = None
     if path.exists():
@@ -366,23 +445,23 @@ def prompts(cv, snap, cfg, vocab):
         if not isinstance(generation, dict):
             raise ValueError("invalid generation_config.json")
     tok = Tokenizer.from_file(str(snap / "tokenizer.json"))
-    start = "<|begin_of_sentence|>"
     snapshot = snap if generation is not None or (snap / "config.json").exists() else None
-    stops = generation_eos(cfg, generation, vocab, tok.token_to_id(start), snapshot=snapshot)
+    stops = generation_eos(cfg, generation, vocab, snapshot=snapshot)
     data = {}
     for prompt in ("OCR:", ocr_check.TABLE):
         chat = [dict(role="user", content=[dict(type="image"), dict(type="text", text=prompt)])]
-        rendered = render_native(TEMPLATE, chat, True)
-        text = start + "User: <|IMAGE_START|><|IMAGE_PLACEHOLDER|><|IMAGE_END|>" + prompt + "\nAssistant:\n"
-        if text != start + rendered.replace("<image_soft_token>", "<|IMAGE_PLACEHOLDER|>"):
+        rendered = render_native(template, chat, True)
+        text = START + "User: " + IMAGE + prompt + "\n" + prefix
+        if text != START + rendered.replace("<image_soft_token>", "<|IMAGE_PLACEHOLDER|>"):
             raise ValueError("native prompt differs from the one-image first turn")
         seq = tok.encode(text, add_special_tokens=False).ids
         if seq[4:7] != [cfg["vision_start_token_id"], cfg["image_token_id"], cfg.get("vision_end_token_id", 101306)]:
             raise ValueError("tokenizer image IDs or image start position differ")
-        if seq[0] != tok.token_to_id(start) or max(seq) >= vocab:
+        if seq[0] != tok.token_to_id(START) or max(seq) >= vocab:
             raise ValueError("invalid prompt token IDs")
         data[prompt] = seq[:5] + [seq[5]] * 400 + seq[6:]
-    return dict(template=TEMPLATE, template_sha256=digest, ids=data, stops=stops, start=tok.token_to_id(start))
+    return dict(template=template, template_sha256=digest, assistant_prefix=prefix,
+                ids=data, stops=stops, start=tok.token_to_id(START))
 
 
 def structure(path, angle_hash, tokenizer_hash):
@@ -461,13 +540,13 @@ def structure(path, angle_hash, tokenizer_hash):
 def pack(cv, snapshot, work, settings, target, identity, date):
     from build_smolvlm_bundle import pack_fast_vlm
     from litert_lm_builder.runtime.proto.llm_metadata_pb2 import LlmMetadata
-    md = LlmMetadata(max_num_tokens=CACHE, jinja_prompt_template=TEMPLATE)
+    md = LlmMetadata(max_num_tokens=CACHE, jinja_prompt_template=settings["template"])
     md.start_token.token_ids.ids.append(settings["start"])
     for token in settings["stops"]:
         md.stop_tokens.add().token_ids.ids.append(token)
     md.prompt_templates.user.prefix = "User: "
     md.prompt_templates.user.suffix = "\n"
-    md.prompt_templates.model.prefix = "Assistant:\n"
+    md.prompt_templates.model.prefix = settings["assistant_prefix"]
     md.prompt_templates.model.suffix = "</s>"
     vision = md.llm_model_type.fast_vlm
     vision.image_tensor_width = vision.image_tensor_height = 560
@@ -563,7 +642,7 @@ def convert(cv, args, report, info, api, out, cfg, files, page_limit, pool_limit
     except (ValueError, KeyError, TypeError) as e:
         cv.refuse(report, ROUTE, str(e), "use a full floating-point PaddleOCR-VL checkpoint with its chat template")
     decisions.update(checkpoint_template_sha256=settings.get("template_sha256"),
-                     bundle_template_sha256=hashlib.sha256(TEMPLATE.encode()).hexdigest(),
+                     bundle_template_sha256=hashlib.sha256(settings.get("template", "").encode()).hexdigest(),
                      context_margin=ocr_check.CONTEXT_MARGIN)
     decisions.update(stops=settings["stops"], prompt_lengths={k: len(v) for k, v in settings["ids"].items()})
     if args.check:
