@@ -1,0 +1,26 @@
+[project]
+name = "wav2vec2-ctc-reference"
+version = "0.1.0"
+requires-python = ">=3.12,<3.14"
+dependencies = [
+  "transformers==4.57.6",
+  # Last release with the published forced_align implementation.
+  "torch==2.8.0",
+  "torchaudio==2.8.0",
+  "numpy",
+  "soundfile",
+  "pyarrow",
+]
+
+[tool.uv]
+package = false
+environments = ["sys_platform == 'darwin' or (sys_platform == 'linux' and platform_machine == 'x86_64')"]
+
+[tool.uv.sources]
+torch = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux'" }]
+torchaudio = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux'" }]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true

@@ -329,6 +329,11 @@ def run(cv, args, report, info, api, out_dir):
             cv.refuse(report, "asr_no_config", "no config.json and no single .nemo file",
                       "point at a repo saved with transformers, or a NeMo repo with one top-level .nemo file")
         cfg = json.loads(cfg_text)
+        # Explicit ASR skips the automatic config peek. Reuse the pinned read here.
+        if args.task == "asr":
+            import w2v_ctc_route
+            if w2v_ctc_route.selected(cfg, files):
+                return w2v_ctc_route.run(cv, args, report, info, api, out_dir, files, cfg)
         mt = cfg.get("model_type")
         report["decisions"]["model_type"] = mt
         if cfg.get("auto_map") and not cv.native_model_type(mt):

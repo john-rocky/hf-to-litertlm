@@ -142,6 +142,7 @@ from failure_line import failure, first_line, format_line  # noqa: E402
 import hub_retry  # noqa: E402
 from verify_quality import DEFAULT_VERIFIER  # noqa: E402
 import asr_route  # noqa: E402
+import w2v_ctc_route  # noqa: E402
 import inkling2_route  # noqa: E402
 import trelis_stream_route  # noqa: E402
 import chronos3_route  # noqa: E402
@@ -3061,6 +3062,8 @@ def convert_model(sources):
         result = waraqa_route.run(sys.modules[__name__], args, report, api, out_dir, files, cfg_peek)
         if result is not None:
             sys.exit(result)
+    if args.task is None and w2v_ctc_route.selected(cfg_peek, files):
+        sys.exit(w2v_ctc_route.run(sys.modules[__name__], args, report, info, api, out_dir, files, cfg_peek))
     if args.recipe == "fp16" or (check_whisper and args.task == "tts"):
         refuse(report, "unsupported_recipe", f"--recipe {args.recipe} requires a supported route",
                "see scripts/convert.py --help")

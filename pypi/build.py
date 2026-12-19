@@ -167,6 +167,11 @@ PAYLOAD = [
         "Apache-2.0.txt", "NOTICE.txt", "ReDimNet2.txt", "phone.py", "phone_check.sh",
         "build_runner.sh", "haas_asr_runner.cc", "reference/clips.py", "reference/original.py",
         "reference/pyproject.toml", "reference/uv.lock")),
+    "scripts/w2v_ctc_route.py", "docs/wav2vec2-ctc.md",
+    *("w2v_ctc_work/" + name for name in (
+        "check.py", "decision.py", "export.py", "languages.py", "layout.py", "original.py", "run.py",
+        "reference/pyproject.toml", "reference/uv.lock", "NOTICE.txt", "MIT.txt", "CC-BY-4.0.txt",
+        "phone.py", "phone_check.sh", "runner.cc", "build.sh")),
     "scripts/asr_route.py", "asr/export_parakeet_tdt.py", "asr/export_cohere_asr_v2.py", "asr/nemo_to_hf.py",
     "asr/export_cohere_asr.py", "asr/export_whisper.py", "scripts/granite_nar_writer.py", "asr/granite_nar.py",
     "asr/check_granite_nar.py", "asr/granite_nar_reference.json", "docs/granite-nar.md",

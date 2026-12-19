@@ -286,6 +286,14 @@ The [Haas route](docs/haas.md) exports fp16 LiteRT graphs, the checkpoint tokeni
 `transcribe.py`. It checks float32 and fp16 against the author's model on Linux CPU.
 Only the ten-second window goes to the Android check.
 
+## wav2vec 2.0 CTC transcription and forced alignment
+
+For native Transformers `Wav2Vec2ForCTC` checkpoints with a plain `vocab.json`, run
+`uv run --frozen python scripts/convert.py <org>/<model> --revision <sha> --out <out>`.
+The [CTC route](docs/wav2vec2-ctc.md) exports fp16 LiteRT weights and checks frame labels, greedy text
+and word boundaries against the float32 original on FLEURS. Run `python <out>/run.py speech.wav`
+for text or add `--transcript words.txt` for word timings in seconds.
+
 ## Text-to-speech models
 
 The same command converts Qwen3-TTS 12 Hz checkpoints (0.6B and 1.7B, Base and CustomVoice) and LoRA releases on them (cloud0day3/spero-1) to `.tflite` graphs and host tables, checked against the author's own qwen-tts output; `tts/qwen3_tts_runner.py` speaks with them ([docs/tts-route.md](docs/tts-route.md)).
