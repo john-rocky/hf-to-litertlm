@@ -1,5 +1,7 @@
 # Manifest readers — reference implementations
 
+[![readers](https://github.com/john-rocky/hf-to-litertlm/actions/workflows/readers.yml/badge.svg)](https://github.com/john-rocky/hf-to-litertlm/actions/workflows/readers.yml)
+
 Three dependency-free readers for [`litertlm_manifest.json`](../manifest/SCHEMA.md), the deployment manifest shipped at the root of `.litertlm` model repos. They answer one question: **given this device, which file do I download, on which backend, with which settings?** They do not run models — wire the result into whatever runtime integration you already have (flutter_gemma, react-native-litert-lm, your own FFI).
 
 | package | where | status |
