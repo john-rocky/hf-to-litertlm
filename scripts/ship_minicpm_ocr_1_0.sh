@@ -29,6 +29,7 @@
 #
 #   bash scripts/ship_minicpm_ocr_1_0.sh [OUT]        # OUT defaults to out/minicpmocr
 set -euo pipefail
+unset QWEN35_MROPE  # This recipe uses sequential positions and hidden-size embeddings.
 cd "$(dirname "$0")/.."
 ROOT=$(pwd)
 : "${PY_EXPORT:?}" "${PY_VISION:?}" "${PY_HF:?}" "${LITERT_LM:?}" "${FIXTURE_SRC:?}"

@@ -67,6 +67,8 @@ def quant_fp16(src, dst):
 
 
 def main():
+  mrope = os.environ.get("QWEN35_MROPE") == "1"
+  resize = {"do_resize": False} if mrope else {}
   # HF reference
   from transformers import AutoModelForImageTextToText, AutoProcessor
   model = AutoModelForImageTextToText.from_pretrained(
@@ -88,7 +90,7 @@ def main():
   refs = {}
   with torch.no_grad():
     for name, im in imgs.items():
-      pp = processor.image_processor(images=[im], return_tensors="pt")
+      pp = processor.image_processor(images=[im], return_tensors="pt", **resize)
       refs[name] = visual(pp["pixel_values"], grid_thw=pp["image_grid_thw"]).pooler_output.numpy()
 
   # fp16 variants
@@ -114,7 +116,10 @@ def main():
     for name, im in imgs.items():
       x = np.asarray(im, dtype=np.float32)[None] / 255.0
       feats = tfl_run(ep, x)
-      out = tfl_run(ap_, feats).reshape(-1).astype("float64")
+      out = tfl_run(ap_, feats)
+      if mrope:
+        out = out[..., :-4]
+      out = out.reshape(-1).astype("float64")
       rf = refs[name].reshape(-1).astype("float64")
       corrs[name] = float(np.corrcoef(out, rf)[0, 1])
       maxdiff[name] = float(np.max(np.abs(out - rf)))

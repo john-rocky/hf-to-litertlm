@@ -30,6 +30,7 @@
 #
 #   bash scripts/ship_minicpmv47_1b.sh [OUT]        # OUT defaults to out/minicpmv47
 set -euo pipefail
+unset QWEN35_MROPE  # This recipe uses sequential positions and hidden-size embeddings.
 cd "$(dirname "$0")/.."
 ROOT=$(pwd)
 : "${PY_EXPORT:?}" "${PY_VISION:?}" "${PY_HF:?}" "${LITERT_LM:?}" "${PY_SWAP:?}" "${SWAP_CLI:?}" "${FIXTURE_SRC:?}"

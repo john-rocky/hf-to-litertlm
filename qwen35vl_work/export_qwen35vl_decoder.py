@@ -1,6 +1,6 @@
 """Export the Qwen3.5 hybrid text decoder for the fast_vlm bundle:
 
-  EMBEDDER       : token_ids [1,1] -> [1,1,2048]   (single_token_embedder)
+  EMBEDDER       : token_ids [1,1] -> [1,1,hidden_size (+4 with QWEN35_MROPE=1)]   (single_token_embedder)
   PREFILL_DECODE : embeddings + states -> logits + states   (externalize_embedder)
 
 Runs on the patched worktree (qwen35_work/litert-torch-qwen35 = 115a136 +
@@ -17,6 +17,7 @@ is its own tflite so bundle-level recipes never reach it (the same gap the LFM2.
       .venv-092/bin/python qwen35vl_work/export_qwen35vl_decoder.py \
       Qwen/Qwen3.5-2B out/qwen35vl-decoder
 """
+from contextlib import nullcontext
 import json
 import os
 import sys
@@ -78,18 +79,20 @@ def main():
     from quantizer_compat import checkout_export
     export = checkout_export()
 
-    export(
-        model=MODEL,
-        output_dir=OUT,
-        quantization_recipe="",        # float; post-hoc wi8fc below (house rule)
-        externalize_embedder=True,
-        single_token_embedder=True,
-        cache_length=CACHE,
-        prefill_lengths=PREFILL,
-        bundle_litert_lm=False,        # raw tflites; hand-assembled FastVlm bundle
-        keep_temporary_files=True,
-        use_jinja_template=False,
-    )
+    from mrope import install
+    with install() if os.environ.get("QWEN35_MROPE") == "1" else nullcontext():
+      export(
+          model=MODEL,
+          output_dir=OUT,
+          quantization_recipe="",        # float; post-hoc wi8fc below (house rule)
+          externalize_embedder=True,
+          single_token_embedder=True,
+          cache_length=CACHE,
+          prefill_lengths=PREFILL,
+          bundle_litert_lm=False,        # raw tflites; hand-assembled FastVlm bundle
+          keep_temporary_files=True,
+          use_jinja_template=False,
+      )
     print("DECODER_EXPORT_DONE")
 
   print("tflites:", [f for f in os.listdir(OUT) if f.endswith(".tflite")])

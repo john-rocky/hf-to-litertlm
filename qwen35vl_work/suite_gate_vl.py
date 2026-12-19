@@ -1,7 +1,7 @@
 """Score three photo prompts against source float32 generations on three fixtures.
 
     python qwen35vl_work/suite_gate_vl.py BUNDLE --litert-lm CLI --backend cpu \
-        --tokenizer SNAPSHOT --fixtures DIR --pos1d SEQUENTIAL.json --full FULL.json \
+        --tokenizer SNAPSHOT --fixtures DIR --full FULL.json \
         --blank-control --out suite_cpu.json
 
 The cross-photo comparison reuses the same answers. The blank control runs each
@@ -40,8 +40,8 @@ def summary(rows, prefixes, allow_empty=False):
           "passed": valid == len(IMAGES) * len(PROMPTS) and zeros <= 1 and mid >= 3}
 
 
-def image_result(rows):
-  result = summary(rows, [r["pos1d"]["first_div"] for r in rows])
+def image_result(rows, reference="pos1d"):
+  result = summary(rows, [r[reference]["first_div"] for r in rows])
   other = [s["first_div"] for r in rows for s in r["other_photos"].values()]
   result["other_photo_median"] = median(other)
   result["passed"] &= result["median_first_div"] > median(other)
@@ -71,31 +71,31 @@ def main() -> int:
   ap.add_argument("--fixtures", type=Path, default=ROOT / "northmv_work/fixtures")
   ap.add_argument("--tokenizer", default="Qwen/Qwen3.5-2B")
   ap.add_argument("--pos1d", type=Path, help="sequential-position float32 reference for the image check")
-  ap.add_argument("--full", type=Path, help="also score the full M-RoPE oracle")
+  ap.add_argument("--full", type=Path, help="full M-RoPE reference (additional score when --pos1d is supplied)")
   ap.add_argument("--blank-control", action="store_true", help="compare the same prompts on a black image")
   ap.add_argument("--litert-lm",
                   default=str(ROOT / ".venv-lt016/bin/litert-lm"))
   ap.add_argument("--n-tok", type=int, default=48)
   args = ap.parse_args()
-  if args.pos1d and args.vision_backend is None:
+  if (args.pos1d or args.full) and args.vision_backend is None:
     args.vision_backend = args.backend
 
   from transformers import AutoTokenizer
   tok = AutoTokenizer.from_pretrained(args.tokenizer)
 
   oracles = {}
-  paths = {"pos1d": args.pos1d} if args.pos1d else {
-      "full": HERE / "hf_oracle_full.json", "pos1d": HERE / "hf_oracle_pos1d.json"}
-  if args.full:
-    paths["full"] = args.full
-  for name, p in paths.items():
-    if args.pos1d or p.exists():
-      d = json.loads(p.read_text())
-      if name == "pos1d" and d["pos1d"] is not True:
-        ap.error(f"{p} is not a sequential-position float32 reference")
-      oracles[name] = {(c["image"], c["prompt"]): c["text"] for c in d["cases"]}
-  if args.blank_control and "pos1d" not in oracles:
-    ap.error("--blank-control requires a sequential-position float32 reference")
+  paths = {name: p for name, p in (("pos1d", args.pos1d), ("full", args.full)) if p}
+  if not paths:
+    paths = {name: p for name in ("pos1d", "full")
+             if (p := HERE / f"hf_oracle_{name}.json").exists()}
+  for name, path in paths.items():
+    d = json.loads(path.read_text())
+    if d["pos1d"] is not (name == "pos1d"):
+      ap.error(f"{path} is not a {name} float32 reference")
+    oracles[name] = {(c["image"], c["prompt"]): c["text"] for c in d["cases"]}
+  reference = "pos1d" if "pos1d" in oracles else "full"
+  if args.blank_control and reference not in oracles:
+    ap.error("--blank-control requires a float32 reference")
 
   def compare(answer, reference):
     # The CLI's output is stripped, so strip the reference the same way (a trailing newline before
@@ -135,13 +135,13 @@ def main() -> int:
       row = {"image": img, "prompt": prompt, **generate(args.fixtures / img, prompt)}
       text = row["text"]
       if blanks:
-        row["blank"] = {**blanks[prompt], **compare(blanks[prompt]["text"], oracles["pos1d"][img, prompt])}
+        row["blank"] = {**blanks[prompt], **compare(blanks[prompt]["text"], oracles[reference][img, prompt])}
       for k, m in oracles.items():
         s = compare(text, m[(img, prompt)])
         row[k] = s
         exact[k] += s["exact"]
-      if "pos1d" in oracles:
-        row["other_photos"] = {other: compare(text, oracles["pos1d"][other, prompt])
+      if reference in oracles:
+        row["other_photos"] = {other: compare(text, oracles[reference][other, prompt])
                                for other in IMAGES if other != img}
       rows.append(row)
       print(f"[{img} | {prompt}] rc={row['rc']} "
@@ -151,12 +151,12 @@ def main() -> int:
   res = {"bundle": args.bundle, "backend": args.backend,
          "vision_backend": args.vision_backend,
          "n_tok": args.n_tok, "exact": exact, "n": len(rows), "cases": rows}
-  if "pos1d" in oracles:
-    res.update(image_result(rows))
+  if reference in oracles:
+    res.update(image_result(rows, reference))
   out = args.out or str(HERE / f"suite_{args.backend}.json")
   Path(out).write_text(json.dumps(res, indent=2, ensure_ascii=False))
   print("SUITE_DONE", json.dumps({k: v for k, v in res.items() if k != "cases"}))
-  return 1 if args.pos1d and not res["passed"] else 0
+  return 1 if (args.pos1d or args.full) and not res["passed"] else 0
 
 
 if __name__ == "__main__":

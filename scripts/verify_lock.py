@@ -80,7 +80,7 @@ def _shell_args(command, *, default_text=True):
     options = set()
     allowed = {"--revision", "--task", "--recipe", "--voice", "--granite-topk", "--size", "--upsample",
                "--parler-max-length", "--inkling-base-revision", "--finer-int8-lock", "--parakeet-window",
-               "--cache"}
+               "--cache", "--image-size"}
     for flag, value in zip(args[1::2], args[2::2], strict=True):
         if flag not in allowed or flag in options or value.startswith("-"):
             raise ValueError(f"invalid recorded option {flag}")
@@ -200,6 +200,11 @@ def main():
         if lock[part] != new[part]:
             print(f"NOTE: the rebuild's {part} differs from the lock's")
             result[f"{part}_differs"] = True
+
+    for key in ("patch_sha256", "mrope_sha256"):
+        if lock["recipe"].get(key) != new["recipe"].get(key):
+            print(f"NOTE: recipe.{key} differs from the lock")
+            result[f"{key}_differs"] = True
 
     artifact_family = {
         "diarization": "Pyannote",

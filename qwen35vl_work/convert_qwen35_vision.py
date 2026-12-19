@@ -2,7 +2,7 @@
 NO deepstack) as TWO tflites for the fast_vlm contract:
 
   VISION_ENCODER: image NHWC [1,IMG,IMG,3] in [0,1] -> patch features [1,N,1024]
-  VISION_ADAPTER: features [1,N,1024]               -> soft tokens  [1,N/4,2048]
+  VISION_ADAPTER: features [1,N,1024]               -> soft tokens  [1,N/4,hidden_size (+4 with QWEN35_MROPE=1)]
 
 Static-single-image rewrite = northmv_work/convert_qwen35_vision.py's recipe
 (measured there on the same graph family; transformers here is 5.14.1 so the
@@ -44,6 +44,7 @@ import sys
 import traceback
 
 import litert_torch  # noqa: F401  import before transformers submodules
+from mrope import image_channels
 from vision_ops import op_hist, quantize_int8
 
 import numpy as np
@@ -57,7 +58,6 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 MODEL = os.environ.get("MODEL", "Qwen/Qwen3.5-2B")
 OUT = sys.argv[1] if len(sys.argv) > 1 else os.path.join(ROOT, "out/qwen35vl-vision")
-os.makedirs(OUT, exist_ok=True)
 
 IMG = int(os.environ.get("IMG", "512"))
 IMG_H = int(os.environ.get("IMG_H", IMG))
@@ -91,6 +91,9 @@ def tfl_run(p, x):
 
 
 def main():
+  os.makedirs(OUT, exist_ok=True)
+  mrope = os.environ.get("QWEN35_MROPE") == "1"
+  resize = {"do_resize": False} if mrope else {}
   res = {"ok": False, "stage": "load", "img": IMG_H if IMG_H == IMG_W else [IMG_H, IMG_W],
          "grid": GRID_H if GRID_H == GRID_W else [GRID_H, GRID_W], "n_tok": N_TOK}
   try:
@@ -209,11 +212,14 @@ def main():
       def __init__(self):
         super().__init__()
         self.merger = visual.merger
+        if mrope:
+          self.register_buffer("channels", image_channels(GRID_H // MERGE, GRID_W // MERGE))
 
       def forward(self, feats):                     # [1,N,1024]
         S = LN_S.get("final", 1.0)
         n = _ln_safe(feats, self.merger.norm.weight, self.merger.norm.bias, self.merger.norm.eps, S)
-        return self.merger.linear_fc2(self.merger.act_fn(self.merger.linear_fc1(merge2x2(n))))
+        embeddings = self.merger.linear_fc2(self.merger.act_fn(self.merger.linear_fc1(merge2x2(n))))
+        return torch.cat((embeddings, self.channels), dim=-1) if mrope else embeddings
 
     enc_m = Encoder().eval()
     adp_m = Adapter().eval()
@@ -252,7 +258,7 @@ def main():
     torch.manual_seed(0)
     img_u8 = (torch.rand(IMG_H, IMG_W, 3) * 255).round().clamp(0, 255).to(torch.uint8)
     pil = Image.fromarray(img_u8.numpy(), mode="RGB")
-    pp = processor.image_processor(images=[pil], return_tensors="pt")
+    pp = processor.image_processor(images=[pil], return_tensors="pt", **resize)
     pv, pgrid = pp["pixel_values"], pp["image_grid_thw"]
     assert list(pgrid[0]) == [1, GRID_H, GRID_W], f"processor grid {pgrid} != static {[GRID_H, GRID_W]}"
     img01 = (img_u8.float() / 255.0).unsqueeze(0)
@@ -261,7 +267,9 @@ def main():
       vo = visual(pv, grid_thw=pgrid)
       ref = vo.pooler_output                            # [N/4,2048]
       feat = enc_m(img01)
-      emb_out = adp_m(feat).squeeze(0)                  # [N/4,2048]
+      emb_out = adp_m(feat).squeeze(0)
+      if mrope:
+        emb_out = emb_out[:, :-4]
 
     res["adp_eager_corr"] = float(np.corrcoef(
         emb_out.flatten().numpy(), ref.flatten().numpy())[0, 1])
@@ -280,6 +288,8 @@ def main():
     res["stage"] = "parity"
     e = tfl_run(os.path.join(OUT, "vision_encoder.tflite"), img01)
     a = tfl_run(os.path.join(OUT, "vision_adapter.tflite"), torch.from_numpy(e))
+    if mrope:
+      a = a[..., :-4]
     got = a.astype("float64").reshape(-1)
     rf = ref.numpy().astype("float64").reshape(-1)
     res["enc_ops"] = op_hist(os.path.join(OUT, "vision_encoder.tflite"))
@@ -298,6 +308,9 @@ def main():
         os.path.join(OUT, "vision_adapter.tflite"), os.path.join(OUT, "vision_adapter_int8.tflite"))
     e8 = tfl_run(os.path.join(OUT, "vision_encoder_int8.tflite"), img01)
     a8 = tfl_run(os.path.join(OUT, "vision_adapter_int8.tflite"), torch.from_numpy(e8))
+    if mrope:
+      np.testing.assert_array_equal(a8[..., -4:], adp_m.channels.numpy())
+      a8 = a8[..., :-4]
     res["end2end_int8_corr"] = float(np.corrcoef(a8.astype("float64").reshape(-1), rf)[0, 1])
     res["end2end_int8_maxdiff"] = float(np.max(np.abs(a8.astype("float64").reshape(-1) - rf)))
     print("int8 end2end corr", res["end2end_int8_corr"], "maxdiff", res["end2end_int8_maxdiff"],

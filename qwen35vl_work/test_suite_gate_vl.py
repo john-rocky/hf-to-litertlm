@@ -1,4 +1,4 @@
-"""Photo controls for sequential-position prefix scoring. Run with Python's unittest."""
+"""Photo controls for prefix scoring. Run with Python's unittest."""
 import unittest
 
 from fixtures import IMAGES, PROMPTS
@@ -32,6 +32,18 @@ class PrefixTests(unittest.TestCase):
     self.assertTrue(image_result(rows)["passed"])
     rows[1]["pos1d"] = score([0], [1], 48)
     self.assertFalse(image_result(rows)["passed"])
+
+  def test_full_reference_controls(self):
+    rows = [{"rc": 0, "text": "answer", "full": score([1], [1], 48),
+             "pos1d": score([1], [2], 48),
+             "other_photos": {"other": score([1], [2], 48)},
+             "blank": {"rc": 0, "text": "", **score([], [1], 48)}}
+            for _ in IMAGES for _ in PROMPTS]
+    self.assertTrue(image_result(rows, "full")["passed"])
+    self.assertFalse(image_result(rows, "pos1d")["passed"])
+    for row in rows:
+      row["blank"].update(score([1], [1], 48))
+    self.assertFalse(image_result(rows, "full")["passed"])
 
   def test_empty_blank_reply_is_a_valid_control(self):
     rows = []

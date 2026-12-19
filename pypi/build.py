@@ -167,7 +167,7 @@ PAYLOAD = [
     "scripts/vlm_route.py", "scripts/add_executor_metadata.py", "qwen35_work/qwen35_hybrid_litert_torch.patch",
     "qwen35vl_work/build_qwen35vl_bundle.py", "qwen35vl_work/convert_qwen35_vision.py",
     "qwen35vl_work/export_qwen35vl_decoder.py", "qwen35vl_work/fixtures.py", "qwen35vl_work/hf_oracle_gen.py",
-    "qwen35vl_work/suite_gate_vl.py", "qwen35vl_work/vision_quant_ab.py", "qwen35vl_work/vision_ops.py", "minicpm5_work/quantize_minicpm5.py",
+    "qwen35vl_work/mrope.py", "qwen35vl_work/suite_gate_vl.py", "qwen35vl_work/vision_quant_ab.py", "qwen35vl_work/vision_ops.py", "minicpm5_work/quantize_minicpm5.py",
     "scripts/granite_docling_route.py", "scripts/build_smolvlm_bundle.py", "tools/vlm_text_ckpt/make_text_ckpt.py",
     "wevisone_work/tools/wv_patch.py", "docling_v2_work/quantization.py", "docling_v2_work/grouped_graph.py",
     "docling_v2_work/vision_graph.py", "docling_v2_work/vision.py", "docling_v2_work/decoder.py", "docling_v2_work/source.py", "docling_v2_work/compare.py",

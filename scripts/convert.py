@@ -1276,7 +1276,8 @@ def image_task(args, report, api, files, family):
         return "vlm"
     reason = "vision_config is present but the pinned checkpoint has no vision tensors"
     if args.task == "vlm":
-        refuse(report, "vlm_weights", f"--task vlm: {reason}", "use --task text or an image-text checkpoint")
+        option = "--image-size" if getattr(args, "image_size", None) is not None else "--task vlm"
+        refuse(report, "vlm_weights", f"{option}: {reason}", "use --task text or an image-text checkpoint")
     report["decisions"]["task_reason"] = f"Selected text: {reason}"
     return "text"
 
@@ -2832,6 +2833,8 @@ def convert_model(sources):
     ap.add_argument("--cache", type=cache_length, metavar="TOKENS",
                     help=f"KV-cache length in tokens for the Qwen3.5 image-text route, the bundle's max_num_tokens "
                          f"(a power of two from {CACHE_MIN} to {CACHE_MAX}; default {CACHE_DEFAULT})")
+    ap.add_argument("--image-size", metavar="WxH", type=vlm_route.image_size,
+                    help="Qwen3.5 image width and height in pixels, both multiples of 32 (default 512x512)")
     ap.add_argument("--task", choices=("text", "asr", "vlm", "tts", "image-tagger", "ocr-line-reader", "voice-isolation", "forecast", "parler-tts", "kokoro-tts", "kokoro-enroll", "image-segmentation", "mrt3-codec", "mrt2-codec", "segmentation", "document", "multimodal-embed", "overtone"),
                     help="multimodal-embed = pinned Mistral text and image encoders; "
                          "kokoro-enroll = INNO speaker enrollment; kokoro-tts = pinned Kokoro generator and preset voice; "
@@ -2859,6 +2862,8 @@ def convert_model(sources):
                          "(default: the first by name), or the gate's speaker of a CustomVoice "
                          "checkpoint")
     args = ap.parse_args()
+    if args.image_size is not None and (args.task not in (None, "vlm") or args.curated):
+        ap.error("--image-size is available for the Qwen3.5 image-text route only")
     if args.parakeet_window is not None and (
             args.task not in (None, "asr") or (args.model, args.revision) not in asr_route.PARAKEET_PADDING):
         ap.error("--parakeet-window requires a listed Parakeet ASR model and its full --revision")
@@ -2938,7 +2943,7 @@ def convert_model(sources):
     if args.recipe == "float16" and not (magenta or trelis):
         ap.exit(2, f"{ap.prog}: error: --recipe float16 is available for Magenta RealTime 3\n")
     # Defer precision checks for TTS candidates until we have inspected the header.
-    inspect_tts = args.task in (None, "tts") and not (
+    inspect_tts = args.image_size is None and args.task in (None, "tts") and not (
         args.curated or gemma4 or magenta or voxcpm2 or phonon or parler or sam3 or isolator
         or ben3 or kokoro or document or mmembed or overtone or needle3 or trelis)
     if args.recipe == "fp16" and not (trelis or kokoro or (ben3 and args.model == segmentation_route.MODEL)
@@ -2961,9 +2966,12 @@ def convert_model(sources):
         folder.is_dir() or folder.is_absolute() or args.model.startswith(("./", "../")))
     # --cache is read by the Qwen3.5 image route only: it needs --task vlm, and no route picked by model name,
     # local folder, Gemma 4 or a curated build may run with it, so a value is never dropped without notice.
-    if args.cache is not None and (args.task != "vlm" or args.curated or gemma4 or folder.is_dir() or any((
+    other_route = args.curated or gemma4 or folder.is_dir() or any((
             trelis, overtone, nar, base_vox, needle3, phonon, kokoro, parler, mmembed, document, ben3, sam3,
-            magenta, isolator))):
+            magenta, isolator))
+    if args.image_size is not None and other_route:
+        ap.error("--image-size is available for the Qwen3.5 image-text route only (on a Hub repo)")
+    if args.cache is not None and (args.task != "vlm" or other_route):
         ap.error("--cache is available for the Qwen3.5 image-text route only (--task vlm on a Hub repo)")
     if local_parler:
         name = parler_route.INDIC.split("/")[-1]
@@ -3152,6 +3160,10 @@ def convert_model(sources):
             cfg_peek = json.loads(cfg_text or "{}")
         except json.JSONDecodeError as e:
             fail(f"invalid config.json: {e}", stage="fetch", code=2)
+        # Check before any config-selected route can start downloading files.
+        if args.image_size is not None and (not isinstance(cfg_peek, dict) or not vlm_route.supports(cfg_peek)):
+            refuse(report, "image_size", "--image-size requires a Qwen3.5 image-text checkpoint",
+                   "leave out --image-size")
         if inspect_tts and chotu_route.candidate(cfg_peek):
             sys.exit(chotu_route.run(sys.modules[__name__], args, report, api, out_dir, files, cfg_peek))
         if inspect_tts and voxcpm2_route.candidate(cfg_peek):
@@ -3214,6 +3226,10 @@ def convert_model(sources):
         if args.gate_script or args.source_check:
             ap.error("the image route uses its own checks")
         sys.exit(vlm_route.run(sys.modules[__name__], args, report, info, api, out_dir, cfg_peek))
+    if args.image_size is not None:
+        reason = report["decisions"].get("task_reason", "no Qwen3.5 image route selected")
+        refuse(report, "image_size", f"--image-size requires the Qwen3.5 image route. {reason}",
+               "leave out --image-size or use an image-text checkpoint")
     if args.cache is not None:
         ap.error("--cache is available for the Qwen3.5 image-text route (--task vlm)")
     if tts_route.wants_tts(args, cfg_peek, files):

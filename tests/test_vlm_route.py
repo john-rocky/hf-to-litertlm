@@ -1,12 +1,14 @@
 """Automatic Qwen3.5 task selection, including explicit text builds."""
 import datetime
+import io
 import json
+import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "qwen35vl_work"))
@@ -97,6 +99,130 @@ class VlmRoute(unittest.TestCase):
         ]:
             with self.subTest(family=family, vision=vision):
                 self.assertEqual(vlm_route.supports({"model_type": family, "vision_config": vision}), expected)
+
+    def test_image_dimensions(self):
+        def refuse(report, reason, detail, action):
+            raise ValueError(f"{reason}: {detail}")
+
+        cv = SimpleNamespace(refuse=refuse, pick_source_files=lambda files: ["tokenizer.json", "model.safetensors"],
+                             write_report=unittest.mock.Mock(), SOURCE_SUFFIXES=(".json",),
+                             download_source=unittest.mock.Mock(side_effect=StopIteration))
+        args = SimpleNamespace(recipe="int8", model="test/qwen", smoke=False, no_gate=False)
+        revision = "a" * 40
+        report = {"revision": revision, "decisions": {}}
+
+        def run(size, cache=None, **text):
+            args.cache = cache
+            args.image_size = size
+            vlm_route.run(cv, args, report, SimpleNamespace(siblings=[]), None, Path("."),
+                          {"model_type": "qwen3_5", "vision_config": {"depth": 12}, "text_config": text})
+
+        for size in ("512", "0x512", "544x33", "513x512", "-32x32"):
+            with self.assertRaisesRegex(ValueError, "image_size"):
+                run(size)
+        with self.assertRaisesRegex(ValueError, "3073 image tokens"):
+            run("32x98336")
+        with self.assertRaisesRegex(ValueError, "7169 image tokens.*8192-token cache"):
+            run("32x229408", cache=8192)
+        with self.assertRaisesRegex(ValueError, "1 image tokens.*1024-token cache"):
+            run("32x32", cache=1024)
+        for text in ({"layer_types": ["attention"]}, {"layer_types": ["full_attention"]}, {"layer_types": []},
+                     {"num_hidden_layers": 1, "full_attention_interval": 1}):
+            with self.subTest(text=text), self.assertRaisesRegex(ValueError, "linear_attention.*carry"):
+                run("512x512", **text)
+        cv.download_source.assert_not_called()
+        with self.assertRaises(StopIteration):
+            run("1536x2048", layer_types=["full_attention", "linear_attention"])  # exactly 3072 tokens
+        with self.assertRaises(StopIteration):
+            run("32x98336", cache=8192, layer_types=["mamba"], num_hidden_layers=1)
+        with self.assertRaises(StopIteration):
+            run("2048x3584", cache=8192, layer_types=["attention", "mamba"], num_hidden_layers=2)
+        self.assertEqual(report["decisions"]["cache"], 8192)
+        with self.assertRaises(StopIteration):
+            run("544x1216")
+        self.assertEqual(report["decisions"]["image_size"], "544x1216")
+
+    def test_route_image_environment_and_lock(self):
+        import verify_lock
+        from fixtures import IMAGES
+
+        ops = {"gather": [], "custom": [], "flex": []}
+        revision = "a" * 40
+        commit_date = "2026-01-01"
+        envs = {}
+
+        def child(argv, env):
+            name = Path(argv[1]).name
+            envs[name] = env
+            if name == "init":
+                argv[-1].mkdir()
+            elif name == "fixtures.py":
+                argv[-1].mkdir()
+                for image in IMAGES:
+                    (argv[-1] / image).touch()
+            elif name == "convert_qwen35_vision.py":
+                argv[-1].mkdir()
+                (argv[-1] / "result.json").write_text(json.dumps(
+                    dict(ok=True, end2end_corr=1, enc_ops=ops, adp_ops=ops)))
+            elif name == "vision_quant_ab.py":
+                (argv[-1] / "quant_ab.json").write_text(json.dumps({"fp16/int8": dict.fromkeys(IMAGES, 1)}))
+            elif name == "export_qwen35vl_decoder.py":
+                argv[-1].mkdir()
+            elif name == "build_qwen35vl_bundle.py":
+                (Path(env["OUT_DIR"]) / env["OUT_NAME"]).touch()
+                cv.bundle_identity.return_value = {"size": 0, "system_metadata": {
+                    "uuid": argv[-2], "creation_timestamp": commit_date}}
+            elif name == "suite_gate_vl.py":
+                self.assertNotIn("--pos1d", argv)
+                self.assertEqual(argv[argv.index("--full") + 1], Path(temp) / "hf_oracle_full.json")
+                raise StopIteration
+            return SimpleNamespace(returncode=0)
+
+        for size, recipe, cache in ((None, "int8", None), ("512x512", "int8", None), ("544x1216", "int4", None),
+                                    ("512x512", "int4", 8192), ("544x1216", "int8", 8192)):
+            with self.subTest(size=size, cache=cache), tempfile.TemporaryDirectory() as temp:
+                envs.clear()
+                args = SimpleNamespace(recipe=recipe, model="test/qwen", smoke=False, no_gate=False,
+                                       reference=None, check=False, image_size=size, cache=cache)
+                report = {"revision": revision, "decisions": {"commit_date": commit_date}}
+                cv = Mock(SOURCE_SUFFIXES=(".json",), sha256_file=convert.sha256_file,
+                          lock_command=convert.lock_command)
+                cv.pick_source_files.return_value = ["tokenizer.json", "model.safetensors"]
+                cv.download_source.return_value = (Path(temp), True)
+                cv.toolchain_info.return_value = dict(id="test", python="3", pinned_env=True, uv_lock_sha256="abc")
+                cv.read_runtime_renders.return_value = {"live_three_turn": {"passed": True}}
+                with patch.dict(os.environ, QWEN35_MROPE="0", CACHE="1", IMG_W="1", IMAGE_H="1"), \
+                        patch.object(vlm_route, "prepare_vlm_template", return_value=(JINJA, {})), \
+                        patch.object(vlm_route, "template_cases", return_value={}), \
+                        patch.object(vlm_route, "bundle_tokenizer", return_value="tokenizer"), \
+                        patch.object(vlm_route, "run_child", side_effect=child), \
+                        patch.object(vlm_route.subprocess, "run", side_effect=child), \
+                        patch("vision_ops.op_hist", return_value=ops), self.assertRaises(StopIteration):
+                    vlm_route.run(cv, args, report, SimpleNamespace(siblings=[]), None, Path(temp),
+                                  {"model_type": "qwen3_5", "vision_config": {"depth": 12}})
+                size = size or "512x512"
+                self.assertIn("suite_gate_vl.py", envs)
+                self.assertNotIn("POS1D", envs["hf_oracle_gen.py"])
+                lock = cv.write_lock.call_args.args[1]
+                for script in ("convert_qwen35_vision.py", "vision_quant_ab.py", "export_qwen35vl_decoder.py"):
+                    self.assertEqual(envs[script]["QWEN35_MROPE"], "1")
+                    self.assertEqual(envs[script]["CACHE"], str(cache or 4096))
+                    self.assertEqual([envs[script][k] for k in ("IMG_W", "IMG_H")], size.split("x"))
+                bundle = envs["build_qwen35vl_bundle.py"]
+                self.assertEqual([bundle["IMAGE_W"], bundle["IMAGE_H"]], size.split("x"))
+                self.assertEqual(bundle["CACHE"], str(cache or 4096))
+                self.assertEqual(lock["recipe"]["export_kwargs"]["cache_length"], cache or 4096)
+                self.assertEqual(lock["recipe"]["image_size"], size)
+                command = convert.lock_command(args.model, revision, "vlm", recipe, cache=cache)
+                if size != "512x512":
+                    command += " --image-size 544x1216"
+                    self.assertEqual(verify_lock.conversion_args(lock["command"])[-2:], ["--image-size", size])
+                self.assertEqual(lock["command"], command)
+                if cache:
+                    replay = verify_lock.conversion_args(command)
+                    self.assertEqual(replay[replay.index("--cache") + 1], str(cache))
+                self.assertEqual(lock["recipe"]["mrope_sha256"], convert.sha256_file(vlm_route.SCRIPTS / "mrope.py"))
+                self.assertEqual(lock["recipe"]["patch_sha256"], convert.sha256_file(vlm_route.PATCH))
 
     def test_unflagged_command_refuses_weight_only_before_fetch(self):
         revision = "a" * 40
@@ -216,6 +342,61 @@ class PinnedWeightDispatch(unittest.TestCase):
         self.assertEqual(report["status"], "accepted")
         self.assertIn("no vision tensors", report["decisions"]["task_reason"])
         self.assertEqual(report["decisions"]["task"], "text")
+
+    def test_image_size_requires_vision_weights_in_auto_mode(self):
+        for size in ("32x32", "512x512"):
+            report = self.indexed([self.text_key], options=["--image-size", size], code=2)
+            self.assertIn("--image-size", report["refusal"]["detail"])
+            self.assertIn("no vision tensors", report["refusal"]["detail"])
+        self.indexed([self.image_key], headers={self.shard: [self.image_key]},
+                     options=["--image-size", "32x32"], image=True)
+
+    def test_granite_image_size_refused_before_download(self):
+        from test_granite_docling_route import GraniteDoclingRoute
+        names = ["config.json", "model.safetensors", "tokenizer.json"]
+        info = SimpleNamespace(sha=self.revision, last_modified=datetime.datetime.now(datetime.timezone.utc),
+                               siblings=[SimpleNamespace(rfilename=f) for f in names], gated=False)
+        header = SimpleNamespace(tensors={self.text_key, "model.vision_model.embeddings.patch_embedding.weight"})
+        for options in ([], ["--image-size", "32x32"], ["--image-size", "512x512"]):
+            with self.subTest(options=options), tempfile.TemporaryDirectory() as out:
+                argv = ["convert.py", "test/granite", "--task", "vlm", "--out", out, "--check", *options]
+                with patch.object(sys, "argv", argv), patch.object(convert, "_REPORT", None), \
+                        patch("huggingface_hub.HfApi.model_info", return_value=info), \
+                        patch.object(convert, "hub_text", return_value=json.dumps(GraniteDoclingRoute.config)), \
+                        patch("huggingface_hub.HfApi.parse_safetensors_file_metadata", return_value=header), \
+                        patch.object(convert, "download_source", return_value=(Path(out), True)) as download, \
+                        patch.object(convert, "verify_source", return_value=[]), \
+                        patch("granite_docling_route.prepare_template", return_value="dummy"), \
+                        self.assertRaises(SystemExit) as stop:
+                    convert.main()
+                report = json.loads((Path(out) / "convert_report.json").read_text())
+                if options:
+                    self.assertEqual(stop.exception.code, 2)
+                    self.assertIn("--image-size", report["refusal"]["detail"])
+                    self.assertIn("granite_docling", report["refusal"]["detail"])
+                    download.assert_not_called()
+                else:
+                    self.assertEqual(stop.exception.code, 0)
+                    self.assertEqual(report["decisions"]["image_size"], 512)
+
+    def test_bad_image_size_and_conflicts_stop_before_hub(self):
+        import trelis_stream_route
+        cases = [("test/m", args, size, "positive multiples of 32")
+                 for args in ([], ["--task", "vlm"], ["--task", "text"])
+                 for size in ("bad", "0x32", "33x64")]
+        cases.extend(("test/m", args, "32x32", "Qwen3.5")
+                     for args in (["--task", "text"], ["--task", "asr"], ["--curated"]))
+        cases.append((trelis_stream_route.MODEL, ["--task", "vlm"], "32x32", "Qwen3.5"))
+        for model, args, size, message in cases:
+            argv = ["convert.py", model, "--check", *args, "--image-size", size]
+            with self.subTest(argv=argv), patch.object(sys, "argv", argv), \
+                    patch("huggingface_hub.HfApi.model_info") as hub, patch.object(sys, "stderr", io.StringIO()) as err, \
+                    self.assertRaises(SystemExit) as stop:
+                convert.main()
+            hub.assert_not_called()
+            self.assertEqual(stop.exception.code, 2)
+            self.assertIn("--image-size", err.getvalue().splitlines()[-1])
+            self.assertIn(message, err.getvalue().splitlines()[-1])
 
     def test_forced_vlm_without_vision_refuses(self):
         report = self.indexed([self.text_key], options=["--task", "vlm"], code=2)

@@ -1,4 +1,5 @@
 """fast_vlm image routes for scripts/convert.py."""
+import argparse
 import json
 import os
 import re
@@ -20,6 +21,7 @@ TORCH_REV = "115a13607c730c81018bb9789138a3e5e5119e3d"
 PATCH = ROOT / "qwen35_work/qwen35_hybrid_litert_torch.patch"
 ENCODER = "vision_encoder_fp16.tflite"
 ADAPTER = "vision_adapter_int8.tflite"
+TEXT_RESERVE = 1024
 PREFILL = "1024,256,64,16,4,1"
 CACHE_DEFAULT = 4096  # KV-cache length in tokens unless convert.py --cache says otherwise
 FLOAT_FC = "Linear_in_proj_(a|b);"
@@ -29,6 +31,13 @@ DECODER_RECIPES = {"int8": ("wi8fc", "minmax", "decoder int8; fp16 vision encode
                    "int4": ("wi4b32_wi8", "octav", "decoder linears int4 block 32 (OCTAV) but in_proj_a/b float, token table and "
                                                    "output head int8; "
                                                    "fp16 vision encoder, int8 vision adapter")}
+
+
+def image_size(value):
+    match = re.fullmatch(r"([1-9][0-9]*)x([1-9][0-9]*)", value)
+    if not match or any(int(n) % 32 for n in match.groups()):
+        raise argparse.ArgumentTypeError("expected WxH with both dimensions positive multiples of 32")
+    return value
 
 
 def supports(cfg):
@@ -206,6 +215,10 @@ def run(cv, args, report, info, api, out_dir, cfg):
     if args.recipe not in recipes:
         cv.refuse(report, "vlm_recipe", f"the image route exports an {' or '.join(recipes)} decoder for "
                                         f"{cfg['model_type']}", "use --recipe " + " or ".join(recipes))
+    size = getattr(args, "image_size", None)
+    if size is not None and cfg["model_type"] != "qwen3_5":
+        cv.refuse(report, "image_size", f"--image-size is for the Qwen3.5 image route, not {cfg['model_type']}",
+                  "leave out --image-size")
     cache = getattr(args, "cache", None)
     if cache is not None and cfg["model_type"] != "qwen3_5":
         cv.refuse(report, "cache_arg", f"--cache is for the Qwen3.5 image route, not {cfg['model_type']}",
@@ -217,13 +230,33 @@ def run(cv, args, report, info, api, out_dir, cfg):
     if cfg["model_type"] == "granite_docling":
         from granite_docling_route import run as run_granite_docling
         return run_granite_docling(cv, args, report, api, out_dir, cfg, names)
+    try:
+        size = image_size("512x512" if size is None else size)
+    except argparse.ArgumentTypeError as exc:
+        cv.refuse(report, "image_size", f"--image-size: {exc}", "use --image-size 512x512 or another supported size")
+    width, height = size.split("x")
+    soft_tokens = (int(width) // 32) * (int(height) // 32)
+    if soft_tokens + TEXT_RESERVE > cache:
+        cv.refuse(report, "image_size", f"{soft_tokens} image tokens plus {TEXT_RESERVE} text tokens exceed "
+                  f"the {cache}-token cache", "use a smaller --image-size or a larger --cache")
+    text = cfg.get("text_config", {})
+    layers = text.get("layer_types")
+    # Match Qwen3_5TextConfig when the checkpoint specifies only an interval.
+    if layers is None:
+        has_linear = text.get("num_hidden_layers", 32) > 0 and text.get("full_attention_interval", 4) > 1
+    else:
+        # Transformers loads legacy "mamba" entries as linear attention.
+        has_linear = any(layer in ("linear_attention", "mamba") for layer in layers)
+    if not has_linear:
+        cv.refuse(report, "vlm_position_state", "three-axis positions need a linear_attention layer to carry "
+                  "the position offset in its convolution state", "use a hybrid Qwen3.5 checkpoint")
     gates = ["8 text answers scored by each question's expected-answer rule, "
              "bar = min(--min-correct, source model float32 score)",
-             "9 image/prompt pairs vs sequential-position float32 reference, other photos and black image"]
+             "9 image/prompt pairs vs source float32 reference with three-axis positions, other photos and black image"]
     if args.smoke:
         gates = ["text smoke"]
     decoder_form, decoder_algo, quantization = DECODER_RECIPES[args.recipe]
-    decisions.update(route="fast_vlm", quantization=quantization, source_files=names, image_size=512,
+    decisions.update(route="fast_vlm", quantization=quantization, source_files=names, image_size=size,
                      vision_encoder=ENCODER, vision_adapter=ADAPTER, decoder_activation="fp32", prefill=PREFILL, cache=cache,
                      float_fc_regex=FLOAT_FC, decoder_exporter=f"{TORCH_REPO}@{TORCH_REV}",
                      decoder_patch=str(PATCH.relative_to(ROOT)), gate_backend="cpu",
@@ -268,11 +301,12 @@ def run(cv, args, report, info, api, out_dir, cfg):
 
     # These script overrides change the graph, its calibration, or the oracle.
     # Use the recipe defaults regardless of the calling shell.
-    overrides = ("IMG_H IMG_W IMAGE_SIZE IMAGE_H IMAGE_W IMG_RENDER BARRIER FP16SAFE NBLOCKS CALIB_FILES "
+    overrides = ("IMG IMG_H IMG_W IMAGE_SIZE IMAGE_H IMAGE_W IMG_RENDER BARRIER FP16SAFE NBLOCKS CALIB_FILES "
                  "LN_SCALES SKIP_EXPORT EMB DECODE VENC_ACT N_NEW FIXTURE_FILES PROMPTS_FILE ORACLE_DEVICE "
-                 "TEXT_REFERENCE POS1D QWEN35_DECODER_RECIPE QWEN35_INT4_ALGO "
+                 "TEXT_REFERENCE POS1D QWEN35_MROPE QWEN35_DECODER_RECIPE QWEN35_INT4_ALGO "
                  "PYTHONPATH").split()  # only the decoder export gets PYTHONPATH
     base_env = {k: v for k, v in os.environ.items() if k not in overrides}
+    base_env["QWEN35_MROPE"] = "1"
 
     def command(argv, *, check=True, raise_error=False, hub_read=False, **env):
         line = " ".join(map(str, argv))
@@ -304,7 +338,7 @@ def run(cv, args, report, info, api, out_dir, cfg):
         fixtures = work / "fixtures"
         checkout = work / "litert-torch"
         vis, dec = work / "vision", work / "decoder"
-        env = dict(MODEL=str(snap), IMG="512", FIXTURES=str(fixtures))
+        env = dict(MODEL=str(snap), IMG_H=height, IMG_W=width, CACHE=str(cache), FIXTURES=str(fixtures))
         command(["git", "init", "-q", checkout])
         git = ["git", "-C", checkout]
         fetch = [*git, "fetch", "--depth", "1", TORCH_REPO, TORCH_REV]
@@ -340,7 +374,7 @@ def run(cv, args, report, info, api, out_dir, cfg):
         vision["sha256"] = {p.name: cv.sha256_file(p) for p in sorted(vis.glob("*.tflite"))}
         cv.write_report(report)
         command([sys.executable, SCRIPTS / "export_qwen35vl_decoder.py", snap, dec],
-                PREFILL=PREFILL, CACHE=str(cache), QWEN35_FLOAT_FC_REGEX=FLOAT_FC,
+                IMG_H=height, IMG_W=width, PREFILL=PREFILL, CACHE=str(cache), QWEN35_FLOAT_FC_REGEX=FLOAT_FC,
                 QWEN35_DECODER_RECIPE=decoder_form, QWEN35_INT4_ALGO=decoder_algo, PYTHONPATH=str(checkout))
         report["export_seconds"] = round(time.monotonic() - start)
         stage("bundle")
@@ -348,7 +382,7 @@ def run(cv, args, report, info, api, out_dir, cfg):
         template_path.write_text(template)
         command([sys.executable, SCRIPTS / "build_qwen35vl_bundle.py", "--chat-template", template_path,
                  "--locked-header", header_uuid, commit_date],
-                DEC=str(dec), VIS=str(vis),
+                DEC=str(dec), VIS=str(vis), IMAGE_H=height, IMAGE_W=width,
                 TOK=str(bundle_tokenizer(snap, work)), VENC=ENCODER, VADP=ADAPTER, DEC_ACT="fp32",
                 CACHE=str(cache), OUT_DIR=temp, OUT_NAME=bundle.name)
         for directory in (dec, vis, checkout):
@@ -363,16 +397,20 @@ def run(cv, args, report, info, api, out_dir, cfg):
         decisions["executor_metadata"] = "packed from decoder state inputs"
         stem = args.model.split('/')[-1]
         lock_path = out_dir / (f"{stem}.lock.json" if args.recipe == "int8" else f"{stem}-VL_{args.recipe}.lock.json")
+        lock_command = cv.lock_command(args.model, sha, "vlm", args.recipe, cache=cache)
+        if size != "512x512":
+            lock_command += f" --image-size {size}"
         lock = {
             "lock_version": cv.LOCK_VERSION, "task": "vlm",
-            "command": cv.lock_command(args.model, sha, "vlm", args.recipe, cache=cache),
+            "command": lock_command,
             "source": {"repo": args.model, "revision": sha, "commit_date": commit_date, "files": files},
             "recipe": {"id": args.recipe, "decoder": {"form": decoder_form, "algorithm": decoder_algo},
                        "export_kwargs": {"cache_length": cache, "prefill_lengths": PREFILL,
                        "externalize_embedder": True, "single_token_embedder": True},
-                       "image_size": 512, "encoder": ENCODER, "adapter": ADAPTER, "decoder_activation": "fp32",
+                       "image_size": size, "encoder": ENCODER, "adapter": ADAPTER, "decoder_activation": "fp32",
                        "float_fc_regex": FLOAT_FC, "exporter": decisions["decoder_exporter"],
-                       "patch_sha256": cv.sha256_file(PATCH), "fixtures": ARCHIVE,
+                       "patch_sha256": cv.sha256_file(PATCH), "mrope_sha256": cv.sha256_file(SCRIPTS / "mrope.py"),
+                       "fixtures": ARCHIVE,
                        "fixture_sha256": fixture_hashes},
             "template": {"sha256": cv.sha256_file(template_path)},
             "toolchain": tc, "converter": cv.converter_info(), "bundle": ident, "check": None,
@@ -394,7 +432,6 @@ def run(cv, args, report, info, api, out_dir, cfg):
         if not args.no_gate and not args.smoke:
             stage("generate")
             image_start = time.monotonic()
-            oracle = out_dir / "hf_oracle_pos1d.json"
             full = out_dir / "hf_oracle_full.json"
             reference_env = {}
             if not args.reference:
@@ -402,15 +439,13 @@ def run(cv, args, report, info, api, out_dir, cfg):
                 reference_env["TEXT_REFERENCE"] = args.reference
             suite = out_dir / "suite_cpu.json"
             suite_work = work / suite.name
-            for path in [full, oracle, suite, *map(Path, reference_env.values())]:
+            for path in [full, suite, *map(Path, reference_env.values())]:
                 path.unlink(missing_ok=True)
             try:
                 command([sys.executable, SCRIPTS / "hf_oracle_gen.py", full], raise_error=True,
                         **reference_env, **env)
-                command([sys.executable, SCRIPTS / "hf_oracle_gen.py", oracle], raise_error=True,
-                        POS1D="1", **env)
                 rc = command([sys.executable, SCRIPTS / "suite_gate_vl.py", bundle, "--backend", "cpu",
-                              "--litert-lm", cli, "--pos1d", oracle, "--full", full, "--fixtures", fixtures,
+                              "--litert-lm", cli, "--full", full, "--fixtures", fixtures,
                               "--tokenizer", snap, "--blank-control", "--out", suite_work], check=False)
                 if not suite_work.is_file():
                     raise ValueError(f"image suite exited {rc} without writing its scores")

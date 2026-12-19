@@ -1,15 +1,17 @@
 """Hand-assemble the Qwen3.5 fast_vlm `.litertlm` bundle (build_northmv_bundle.py
 with the checked source template and NO start token on the convert.py route):
 
-  EMBEDDER       : token_ids[1,1] -> [1,1,2048]
+  EMBEDDER       : token_ids[1,1] -> [1,1,width]
   PREFILL_DECODE : embeddings + hybrid states -> logits + states
   VISION_ENCODER : image NHWC[1,512,512,3] in [0,1] -> [1,1024,1024]
-  VISION_ADAPTER : [1,1024,1024] -> [1,256,2048]
+  VISION_ADAPTER : [1,1024,1024] -> [1,256,width]
   + LlmMetadata  : FastVlm(image 512x512), NO start token (Qwen3.5 no-BOS rule),
                    image rendered <|vision_start|><image_soft_token><|vision_end|>
                    (HF: <|vision_start|><|image_pad|><|vision_end|>; the runtime
                    splits on the literal <image_soft_token> and drops the 256
                    soft tokens there), stop tokens <|endoftext|> AND <|im_end|>.
+
+Width is hidden_size by default and hidden_size + 4 when both exports use QWEN35_MROPE=1.
 
 The decoder section declares prefer_activation_type (DEC_ACT, default fp32):
 the gated-delta graphs need fp32 activations on GPU (the text 2B GPU update

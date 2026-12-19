@@ -27,6 +27,7 @@
 #
 #   bash scripts/ship_xiaomi_ocr_0.sh [OUT]        # OUT defaults to out/xiaomiocr
 set -euo pipefail
+unset QWEN35_MROPE  # This recipe uses sequential positions and hidden-size embeddings.
 cd "$(dirname "$0")/.."
 ROOT=$(pwd)
 : "${PY_EXPORT:?}" "${PY_VISION:?}" "${LITERT_LM:?}"

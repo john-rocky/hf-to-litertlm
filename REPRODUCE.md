@@ -2765,6 +2765,8 @@ The Qwen3.5 checkpoints are multimodal, and the text conversion above deliberate
 
 ```bash
 cd qwen35vl_work
+# Default: sequential positions. Uncomment for source positions on both exports and the A/B check.
+# export QWEN35_MROPE=1
 # vision tower -> two tflites (encoder + adapter); ~10 min on an M4 Max
 IMG=512 python convert_qwen35_vision.py out/qwen35vl-vision
 python vision_quant_ab.py out/qwen35vl-vision          # fp32/fp16/int8 A/B on real images
@@ -2791,7 +2793,7 @@ Uses the same patched `litert-torch` worktree as the text build (clone + checkou
 
 **Release shape: fp16 encoder, int8 adapter.** The exported tower matches the model's own vision path at correlation 0.9999999992 in fp32. Quantizing the encoder to int8 drops that to 0.97–0.98 on real photographs while the adapter survives int8 at 0.9998, so only the adapter is quantized. An int8-encoder build is 300 MB smaller and still answers correctly — that is the variant to use on Mali, where an fp16 vision encoder is known to crash devices of this class.
 
-**Contract cost.** `fast_vlm` feeds sequential positions, so the checkpoint's M-RoPE collapses to plain RoPE. `hf_oracle_gen.py` measures it: against the full M-RoPE reference over nine image/prompt pairs, one generation is identical and the other eight are fluent same-content paraphrases that diverge deep in the answer. `suite_gate_vl.py` scores a bundle against both references.
+**Contract cost.** The standalone scripts default to hidden-size embeddings and sequential positions. To use the source model’s three-axis positions, set `QWEN35_MROPE=1` for both the vision and decoder steps, including `vision_quant_ab.py`. Rebuild both halves together in fresh output directories. Each embedding then carries four extra values, and the first linear-attention layer stores the running position offset in one extra convolution channel. The `scripts/convert.py` Qwen3.5 image route selects this mode automatically. Use the default `hf_oracle_gen.py` reference with `suite_gate_vl.py --full` for three-axis positions. For sequential positions generate the reference with `POS1D=1` and pass it with `--pos1d`.
 
 
 
@@ -2801,6 +2803,8 @@ Published as `Qwen3.5-0.8B-VL_int8.litertlm` on [litert-community/Qwen3.5-0.8B](
 
 ```bash
 cd qwen35vl_work
+# Default: sequential positions. Uncomment for source positions on both exports and the A/B check.
+# export QWEN35_MROPE=1
 MODEL=Qwen/Qwen3.5-0.8B IMG=512 python convert_qwen35_vision.py out/qwen35vl08-vision
 MODEL=Qwen/Qwen3.5-0.8B python vision_quant_ab.py out/qwen35vl08-vision
 

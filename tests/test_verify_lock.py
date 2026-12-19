@@ -26,7 +26,7 @@ class LockCommand(unittest.TestCase):
                     "--task", task, "--recipe", "int8",
                 ])
 
-    def replay(self, command, expected_options, *, recipe=None, task=None):
+    def replay(self, command, expected_options, *, recipe=None, task=None, changed_hash=None):
         lock = {"command": command, "source": {"repo": self.repo, "revision": self.revision},
                 "recipe": recipe or {"id": "int8"}, "converter": {"sha256": "test"}, "toolchain": {},
                 "bundle": {"file": "test.litertlm", "sha256": "fixture", "size": 4}}
@@ -46,16 +46,40 @@ class LockCommand(unittest.TestCase):
                 self.assertEqual(build_args[0], expected_options[0])
                 self.assertCountEqual(zip(build_args[1::2], build_args[2::2], strict=True),
                                       zip(expected_options[1::2], expected_options[2::2], strict=True))
-                (out / path.name).write_text(path.read_text())
+                rebuilt = json.loads(path.read_text())
+                if changed_hash:
+                    rebuilt["recipe"][changed_hash] = "changed"
+                (out / path.name).write_text(json.dumps(rebuilt))
                 return SimpleNamespace(returncode=0)
 
-            with patch.object(sys, "argv", ["verify_lock.py", str(path)]), \
+            result = Path(temp) / "verify.json"
+            with patch.object(sys, "argv", ["verify_lock.py", str(path), "--json", str(result)]), \
                     patch.object(convert, "OUT_ROOT", Path(temp)), \
                     patch.object(convert, "toolchain_info", return_value={}), \
                     patch.object(convert, "converter_info", return_value=lock["converter"]), \
                     patch.object(verify_lock.subprocess, "run", side_effect=rebuild) as run:
                 self.assertEqual(verify_lock.main(), 0)
                 run.assert_called_once()
+            return json.loads(result.read_text())
+
+    def test_vlm_replays_cache_and_image_size(self):
+        command = convert.lock_command(self.repo, self.revision, "vlm", "int8", cache=8192)
+        args = [self.repo, "--revision", self.revision, "--task", "vlm", "--recipe", "int8",
+                "--cache", "8192", "--image-size", "544x1216"]
+        result = self.replay(command + " --image-size 544x1216", args,
+                             recipe={"id": "int8", "image_size": "544x1216", "export_kwargs": {"cache_length": 8192}})
+        self.assertEqual(result["verdict"], "MATCH")
+
+    def test_vlm_recipe_hashes(self):
+        command = convert.lock_command(self.repo, self.revision, "vlm", "int8")
+        args = [self.repo, "--revision", self.revision, "--task", "vlm", "--recipe", "int8"]
+        recipe = {"id": "int8", "patch_sha256": "patch", "mrope_sha256": "positions"}
+        for key in ("patch_sha256", "mrope_sha256"):
+            with self.subTest(key=key):
+                result = self.replay(command, args, recipe=recipe, changed_hash=key)
+                self.assertTrue(result["recipe_differs"])
+                self.assertTrue(result[f"{key}_differs"])
+                self.assertEqual(result["verdict"], "MATCH")  # same bundle bytes
 
     def test_verifier_uses_recorded_route_without_task_field(self):
         for launcher in ("uv run python scripts/convert.py", "hf-to-litertlm"):
