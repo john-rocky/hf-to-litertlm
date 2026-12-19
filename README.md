@@ -32,6 +32,15 @@ uv run python scripts/convert.py Cactus-Compute/needle3 --recipe int8
 
 The [Needle 3 route](docs/needle3.md) converts the pinned 121M safetensors checkpoint to a 256-token CPU bundle with its SentencePiece tokenizer. Choose float32, dynamic int8 or blockwise int4. The gate compares eight single-turn tool calls with the expected JSON. See the [CPU results and WebGPU refusals](needle3_work/RESULTS.md).
 
+## Speaker diarization and segmentation
+
+```bash
+uv run --frozen python scripts/convert.py pyannote-community/speaker-diarization-community-1 --revision 8a527374977391da736e0daaef26855d949d9685 --out out/diarization
+uv run --frozen python out/diarization/run.py conversation.wav
+```
+
+The [diarization route](docs/diarization.md) recognizes PyanNet segmentation checkpoints and self-contained pyannote.audio pipelines with WeSpeakerResNet34 and VBx. It checks LiteRT against a separately locked CPU reference. The runner reads a 16 kHz mono WAV and writes RTTM.
+
 ## Kokoro speech synthesis
 
 ```bash

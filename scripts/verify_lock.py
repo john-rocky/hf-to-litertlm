@@ -122,7 +122,10 @@ def main():
               f"here {here['sha256'][:12]}); its guards change bytes — rebuilding anyway")
 
     try:
-        if lock.get("kind") == "curated-build":
+        if lock.get("task") == "diarization":
+            recorded_args = _shell_args(lock["command"], default_text=False)
+            lock_file = f"{name}.lock.json"
+        elif lock.get("kind") == "curated-build":
             from curated_build import replay
             recorded_args, lock_file = replay(convert, lock)
         elif lock.get("kind") == "openocrv2":
@@ -165,6 +168,10 @@ def main():
         cmd.append("--no-gate")
     print("rebuild: " + " ".join(cmd[1:]))
     t0 = time.time()
+    if lock.get("task") == "diarization":
+        # Replay the measured layout and precision without repeating the benchmark.
+        replay = rid + "/" + lock["recipe"]["layout"]
+        options["env"] = dict(options.get("env", os.environ), DIARIZATION_REPLAY=replay)
     proc = subprocess.run(cmd, **options)
     result["rebuild_seconds"] = round(time.time() - t0)
     try:
@@ -191,6 +198,7 @@ def main():
             result[f"{part}_differs"] = True
 
     artifact_family = {
+        "diarization": "Pyannote",
         "image-segmentation": "SAM 3",
         "segmentation": "BEN3",
         "multimodal-embed": "Mistral Multimodal Embed",

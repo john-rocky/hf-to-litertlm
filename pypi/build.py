@@ -61,6 +61,14 @@ PAYLOAD = [
     "embedding_engine_work/gate_embedding_engine.py",
     *("mmembed_work/" + f for f in ("source.json", "assets.json", "texts.txt", "reference.py", "check.py", "host.py", "webgpu.py")),
     "scripts/segmentation_route.py", "docs/segmentation-route.md", "irodori_tts_work/graph_tools.py",
+    "scripts/diarization_route.py", "docs/diarization.md",
+    *("diarization_work/" + name for name in (
+        "ATTRIBUTION.md", "audio.py", "check.py", "checkpoint.py", "decision.py", "export.py",
+        "run.py", "score.py", "source.py", "reference/original.py", "reference/pyproject.toml",
+        "reference/uv.lock", "phone.py", "phone_check.sh", "build_android.sh", "phone.cc",
+        "segment.h", "audio/pins.json")),
+    *(f"diarization_work/audio/{clip}.{ext}" for clip in ("brief", "single", "pauses", "overlap", "bilingual")
+      for ext in ("wav", "rttm")),
     *("ben3_work/" + name for name in ("export.py", "check.py", "quantize.py", "gpu_graph.py")),
     *(f"ben3_work/fixtures/{name}" for name in ("astronaut.png", "camera.png", "chelsea.png",
         "clock_motion.png", "coffee.png", "cola.jpg", "glass.jpg", "rocket.jpg", "SOURCES.md")),

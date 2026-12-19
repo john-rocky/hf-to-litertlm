@@ -147,6 +147,7 @@ import inkling2_route  # noqa: E402
 import trelis_stream_route  # noqa: E402
 import chronos3_route  # noqa: E402
 import kokoro_route  # noqa: E402
+import diarization_route  # noqa: E402
 import parler_route  # noqa: E402
 import phonon_tts_route  # noqa: E402
 import caramel_route  # noqa: E402
@@ -2983,6 +2984,9 @@ def convert_model(sources):
     if gemma4 and not args.curated:
         return run_gemma4(args, report, out_dir, name)
 
+    if folder.is_dir() and ((folder / "config.yaml").is_file() or any(folder.glob("*.ckpt"))):
+        diarization_route.dispatch(sys.modules[__name__], args, report, out_dir,
+                                   {str(p.relative_to(folder)) for p in folder.rglob("*") if p.is_file()})
     # ---------------- entry gate ----------------
     from huggingface_hub import HfApi
     from huggingface_hub.utils import (GatedRepoError, HfHubHTTPError,
@@ -3064,6 +3068,9 @@ def convert_model(sources):
             sys.exit(result)
     if args.task is None and w2v_ctc_route.selected(cfg_peek, files):
         sys.exit(w2v_ctc_route.run(sys.modules[__name__], args, report, info, api, out_dir, files, cfg_peek))
+    # Leave the existing config-less NeMo path and its precision checks intact.
+    if not pinned_parler and not asr_route.nemo_file(files):
+        diarization_route.dispatch(sys.modules[__name__], args, report, out_dir, files, info)
     if args.recipe == "fp16" or (check_whisper and args.task == "tts"):
         refuse(report, "unsupported_recipe", f"--recipe {args.recipe} requires a supported route",
                "see scripts/convert.py --help")
