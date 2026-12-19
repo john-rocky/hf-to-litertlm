@@ -103,7 +103,8 @@ One run does five things:
 - Add `--card-check` to compare up to 20 examples from the pinned model card on the finished text bundle
   via the LiteRT-LM Python API and the float32 source on CPU, using the merged source for a LoRA.
   The check uses the same memory rule and runs for up to 30 minutes, leaving three minutes before
-  any conversion time limit. It writes short-answer matches and long-answer token prefixes to
+  any conversion time limit. An answer is short when the source ends it within 80 tokens.
+  It writes short-answer matches and long-answer token prefixes to
   `card_examples.json` without changing the exit gate.
   When the template can think, a leading thought block is left out of the comparison on both sides.
 

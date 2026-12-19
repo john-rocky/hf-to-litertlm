@@ -58,6 +58,9 @@ from verify_quality import QUESTIONS, SUFFIX, THOUGHT_TAGS, answer_ok, degenerat
 RETRY_TOKENS = 1200  # verify_quality.py: an empty final answer is asked again with this many more tokens
 PATTERNS = ["*.safetensors", "*.json", "*.jinja", "*.txt", "*.model", "*.tiktoken"]
 THOUGHT_TAG_TEXTS = {tag for pair in THOUGHT_TAGS for tag in pair}
+# Card check: a source answer that ends within this many tokens is compared in full. A longer one is
+# free prose, where int8 rounding changes wording without making the answer wrong.
+SHORT_TOKENS = 80
 
 
 MARK = "ANSWER_MARK_7731"  # an assistant turn's text, to find what the template writes after a reply
@@ -508,7 +511,7 @@ def card_replies(model_id, revision, chats, template, on_reply, *, max_new_token
             final = "" if marked_inside(new, marked, stop) else card_answer(generated, opened, thinking)
             on_reply(i, len(ids), dict(source_reply={"raw": generated, "final": final},
                                        source_new_tokens=len(new), source_ended=ended,
-                                       kind="short" if ended and counted <= 160 else "long"),
+                                       kind="short" if ended and counted <= SHORT_TOKENS else "long"),
                      opened=opened, thinking=thinking)
     return tok
 

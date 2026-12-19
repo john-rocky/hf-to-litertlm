@@ -500,6 +500,50 @@ def test_source_default_thinking_and_token_budgets(tmp_path, monkeypatch, cv):
     assert long["kind"] == "long" and not long["source_ended"] and long["source_new_tokens"] == 1024
 
 
+def test_short_answer_line_is_80_tokens_after_the_thought(tmp_path, monkeypatch, cv):
+    import torch
+    from transformers import AutoTokenizer
+
+    class Tokenizer:
+        eos_token_id = 7
+        pad_token_id = None
+        chat_template = "enable_thinking"
+        added_tokens_decoder = special_tokens_map = {}
+        all_special_ids = [7]
+
+        def get_chat_template(self):
+            return self.chat_template
+
+        def apply_chat_template(self, shown, *, add_generation_prompt=False, tokenize=False, return_dict=False):
+            if tokenize:
+                return [8, 9]
+            return "\n".join(msg["content"] for msg in shown) + ("<think>" if add_generation_prompt else "")
+
+        def decode(self, ids, *, skip_special_tokens):
+            return "".join({1: "t", 2: "</think>", 3: "a", 7: ""}[i] for i in ids)
+
+        def convert_ids_to_tokens(self, token):
+            return "</s>"
+
+    # The answer after the thought, its end token included: 80 tokens, then 81.
+    generated = iter([[1] * 300 + [2] + [3] * 79 + [7], [1] * 300 + [2] + [3] * 80 + [7]])
+
+    def generate(prompt, *, max_new_tokens, attention_mask):
+        return torch.cat([prompt, torch.tensor([next(generated)])], dim=1)
+
+    model = SimpleNamespace(generate=generate, generation_config=SimpleNamespace())
+    monkeypatch.setattr(source_reference, "source_snapshot", Mock(return_value=nullcontext((tmp_path, {}))))
+    monkeypatch.setattr(source_reference, "load_model", Mock(return_value=model))
+    monkeypatch.setattr(AutoTokenizer, "from_pretrained", Mock(return_value=Tokenizer()))
+    save = Mock()
+    chat = [{"role": "user", "content": PROMPT}]
+    source_reference.card_replies(REPO, SHA, [chat, chat], {"basis": {"c1": "string"}}, save)
+    (_, _, at_line), (_, _, past_line) = [call.args for call in save.call_args_list]
+    assert source_reference.SHORT_TOKENS == 80
+    assert at_line["source_ended"] and at_line["kind"] == "short"
+    assert past_line["source_ended"] and past_line["kind"] == "long"
+
+
 def test_card_check_refuses_shard_paths_outside_snapshot(tmp_path, monkeypatch, cv):
     from transformers import AutoTokenizer
 
