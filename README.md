@@ -60,6 +60,8 @@ uv run litert-lm run out/<model>/*.litertlm --prompt "Hello"
 
 `verify_lock.py` rebuilds the `.litertlm` file from its lock file and prints MATCH when the bytes are the same.
 
+[OpenOCRv2 detection and CTC recognition](docs/openocrv2.md) converts a compatible checkpoint into two LiteRT files and compares ordered lines, boxes and crop text on the page suite.
+
 The [Inkling 2 Mini route](docs/inkling2-route.md) selects `inkling2_loop` checkpoints, including ModelOpt NVFP4 / MXFP8 weights, and PEFT LoRAs on Inkling 2 Mini or Mini-Base automatically. It builds a text-only bundle and checks 128 greedy predictions against the original on Linux CPU.
 
 `convert.py` handles finetunes of Qwen3.5, LFM2.5, MiniCPM5, granite-4.0-h, Falcon-H1 and Nemotron-H, and every dense architecture the stock exporter handles. LoRA and PEFT repos merge automatically. It refuses gated, remote-code and pre-quantized repos and says why; for KLM and Raon-1-nano, remote-code architectures, it carries its own writer of each model and converts them without running the repo's code. For a chat model with a template it asks 8 test questions and reports a failure if fewer than 6 are right (or fewer than the source model's own score, when a measured run of it gives a lower one). For base checkpoints and models with no chat template it compares eight plain-text continuations with the original model in float32 on CPU. [All the flags and steps](docs/convert.md) are in the docs.

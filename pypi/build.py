@@ -105,6 +105,10 @@ PAYLOAD = [
         "reader.py", "export.py", "read_lines.py", "preprocess.py", "bidi.py", "reference.py",
         "score.py", "phone.py", "phone_check.sh")),
     *(f"waraqa_work/lines/line{i:02}.png" for i in range(1, 17)),
+    "scripts/openocrv2_route.py", "docs/openocrv2.md",
+    *("openocr_work/" + name for name in (
+        "pyproject.toml", "uv.lock", "contract.py", "graph.py", "export_det.py", "export_rec.py",
+        "reference.py", "check.py", "score.py", "ocr.py", "helpers.py", "phone.py", "phone_check.sh")),
     "scripts/pixai_route.py", "pixai_work/export.py", "pixai_work/check.py",
     "pixai_work/fixtures/reference.py", "pixai_work/fixtures/render.py",
     "pixai_work/fixtures/cat.png", "pixai_work/fixtures/cup.png", "pixai_work/fixtures/night.png",

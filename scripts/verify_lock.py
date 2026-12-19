@@ -8,16 +8,20 @@
    package version, uv.lock sha256). Otherwise it stops with FAIL and lists what differs: a lock
    is only a test of the toolchain that wrote it (to move to another one, raise the toolchain as
    docs/one-command-lock.md says).
-2. Replay the recorded conversion arguments with this interpreter, adding --no-gate and a fresh
-   directory under out/. Commands from older text locks default to --task text.
+2. Replay the recorded conversion arguments with this interpreter, using a fresh directory under out/.
+   Add --no-gate except for OpenOCRv2, which repeats its page checks with the recorded thread
+   count. Commands from older text locks default to --task text.
 3. The whole-file sha256 equal -> MATCH. Otherwise DIFF, with each section's sha256 and the
    header's uuid / creation_timestamp of both files; the rebuilt file is kept for a closer look
-   (tools/tfl_compare/ compares two TFLite sections).
+   (tools/tfl_compare/ compares two TFLite sections). Routes that write several files (.tflite
+   kits) compare every listed file's size and sha256 instead; Waraqa and OpenOCRv2 also compare
+   the recorded source and recipe.
 
 Exit 0 = MATCH, 1 = DIFF or FAIL, 75 = rate limited during rebuild.
 """
 import argparse
 import json
+import os
 import shlex
 import shutil
 import subprocess
@@ -121,6 +125,9 @@ def main():
         if lock.get("kind") == "curated-build":
             from curated_build import replay
             recorded_args, lock_file = replay(convert, lock)
+        elif lock.get("kind") == "openocrv2":
+            recorded_args = _shell_args(lock["command"], default_text=False)
+            lock_file = f"{name}.lock.json"
         elif lock.get("kind") == "paddleocr_vl":
             recorded_args = _shell_args(lock["command"], default_text=False)
             # Older Paddle locks predate config-only dispatch.
@@ -149,10 +156,16 @@ def main():
     out_root.mkdir(exist_ok=True)
     tmp = Path(tempfile.mkdtemp(prefix=f"{name}.verify-", dir=out_root))
     cmd = [sys.executable, str(convert.REPO_ROOT / "scripts" / "convert.py"),
-           *recorded_args, "--out", str(tmp), "--no-gate"]
+           *recorded_args, "--out", str(tmp)]
+    # OpenOCRv2 locks the measured default and reference fixtures too.
+    options = {}
+    if lock.get("kind") == "openocrv2":
+        options["env"] = dict(os.environ, OMP_NUM_THREADS=str(lock["recipe"]["threads"]))
+    else:
+        cmd.append("--no-gate")
     print("rebuild: " + " ".join(cmd[1:]))
     t0 = time.time()
-    proc = subprocess.run(cmd)
+    proc = subprocess.run(cmd, **options)
     result["rebuild_seconds"] = round(time.time() - t0)
     try:
         rebuild_report = json.loads((tmp / "convert_report.json").read_text())
@@ -186,6 +199,7 @@ def main():
         "mrt3-codec": "Magenta RealTime 3",
         "image-tagger": "PixAI",
         "ocr-line-reader": "Waraqa",
+        "ocr-detect-read": "OpenOCRv2",
         "voice-isolation": "Inworld Voice Isolator",
         "overtone": "Overtone",
         "forecast": "Chronos-3",
@@ -216,6 +230,8 @@ def main():
         matches = expected == rebuilt
         if lock.get("task") == "ocr-line-reader":
             matches = matches and all(lock[k] == new[k] for k in ("reference", "recipe", "source"))
+        if lock.get("kind") == "openocrv2":
+            matches = matches and lock["source"] == new["source"] and lock["recipe"] == new["recipe"]
         summary = f"{len(expected)} {artifact_family} artifacts"
     else:
         a, b = lock["bundle"], new["bundle"]

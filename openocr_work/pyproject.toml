@@ -1,0 +1,29 @@
+[project]
+name = "openocr-work"
+version = "0.1.0"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+  "ai-edge-litert==2.5.0",
+  "flatbuffers==26.12.11",
+  "numpy==2.2.6",
+  "opencv-python-headless==5.0.0.93",
+  "pillow==12.3.0",
+  "rapidfuzz==4.0.0",
+  "safetensors==0.8.0",
+  "scipy==1.18.1",
+  "shapely==2.2.0",
+  "torch==2.14.0",
+  "transformers==5.22.2",
+]
+
+[tool.uv]
+package = false
+environments = ["sys_platform == 'linux' and platform_machine == 'x86_64'", "sys_platform == 'darwin' and platform_machine == 'arm64'"]
+
+[tool.uv.sources]
+torch = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux'" }]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true

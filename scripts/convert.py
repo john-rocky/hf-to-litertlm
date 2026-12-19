@@ -161,6 +161,7 @@ import mmembed_route  # noqa: E402
 import segmentation_route  # noqa: E402
 import pixai_route  # noqa: E402
 import waraqa_route  # noqa: E402
+import openocrv2_route  # noqa: E402
 import voice_isolator_route  # noqa: E402
 import overtone_route  # noqa: E402
 import vlm_route  # noqa: E402
@@ -2746,7 +2747,7 @@ def convert_model(sources):
                     help="pin an additional input of a multi-repo curated case (recorded for replay)")
     ap.add_argument("--no-gate", action="store_true",
                     help="build and lock only, no exit gate and no check "
-                         "(scripts/verify_lock.py rebuilds this way). Waraqa always runs its ONNX checks.")
+                         "(scripts/verify_lock.py rebuilds this way). Waraqa always runs its ONNX checks; OpenOCRv2 refuses it.")
     ap.add_argument("--gpu-form", choices=("off", "retrofit"), default="off",
                     help="also make and verify a GPU composite bundle after an int8/int4 text conversion passes")
     ap.add_argument("--upsample", choices=("transpose", "subpixel"),
@@ -3102,6 +3103,15 @@ def convert_model(sources):
         sys.exit(tts_route.run(sys.modules[__name__], args, report, info, api, out_dir))
     if asr_route.wants_asr(args, cfg_peek, files, info):
         sys.exit(asr_route.run(sys.modules[__name__], args, report, info, api, out_dir))
+
+    if args.task is None and "config.json" not in files and "adapter_config.json" not in files:
+        pair = openocrv2_route.detect(files, lambda name: openocrv2_route.read_config(args.model, name, sha))
+        if pair:
+            try:
+                sys.exit(openocrv2_route.run(sys.modules[__name__], args, report, api, out_dir, pair,
+                                              getattr(info, "card_data", None)))
+            except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+                fail(str(exc), stage=report["stage"])
 
     report["stage"] = "gate"
     report["decisions"]["base_model"] = base_model_decision(args.model, args.base)
