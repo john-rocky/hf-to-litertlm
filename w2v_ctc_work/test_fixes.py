@@ -417,3 +417,33 @@ def test_checkpoint_license(tmp_path, license_id, supplied):
         text = (out / "LICENSE").read_text()
         assert args.model in text and report["revision"] in text
         assert text.endswith((ROOT / path).read_text())
+
+
+LATE_LOG = "INFO: [accelerator_registry.cc:43] DestroyAccelerator: name=CpuAccelerator\n"
+
+
+@pytest.mark.parametrize("output,transport,passed", [
+    (DELEGATE + INVOKE + "CTC runner rc=0\r\n" + LATE_LOG, "rc=0", True),
+    ("CTC runner rc=0\n" + DELEGATE + INVOKE + LATE_LOG, "rc=0", True),
+    (DELEGATE + INVOKE + LATE_LOG, "missing runner exit status", False),
+    (DELEGATE + INVOKE + "CTC runner rc=0\nCTC runner rc=0\n", "missing runner exit status", False),
+    (DELEGATE + INVOKE + "CTC runner rc=0 more\n", "missing runner exit status", False),
+    (DELEGATE + INVOKE + "INFO: CTC runner rc=0\n" + LATE_LOG, "missing runner exit status", False),
+    ("CTC runner rc=3\n" + LATE_LOG, "rc=0", False),
+])
+def test_runner_marker_before_late_stderr(desk, output, transport, passed):
+    from w2v_ctc_work import phone
+
+    def simulate(cmd, **kwargs):
+        text = ""
+        if cmd[3] == "shell" and "./run " in cmd[4]:
+            text = output
+        elif cmd[3] == "pull":
+            np.array(FIX["logits"], np.float32).tofile(cmd[-1])
+        return subprocess.CompletedProcess(cmd, 0, stdout=text)
+
+    with patch.object(phone.subprocess, "run", side_effect=simulate):
+        rc = phone.main("serial", desk.parent, "cpu", "fp16")
+    result = json.loads((desk / "phone_fp16_cpu.json").read_text())
+    assert result["transport"] == transport and result["cleanup"] == "rc=0"
+    assert result["passed"] is passed and rc == int(not passed)

@@ -174,14 +174,16 @@ def main(serial, directory, backend, variant):
                 for file in p["graphs"]:
                     cmd = (f"cd {remote} || exit 1; LD_LIBRARY_PATH={remote}/libs timeout 900 ./run {backend} "
                            f"{remote}/libs {file} {name} next.raw serving_default .raw; "
-                           'echo "CTC runner rc=$?"')
+                           'rc=$?; echo; echo "CTC runner rc=$rc"')
                     start = time.monotonic()
-                    # The remote shell reports the runner exit separately from adb's exit.
+                    # The remote shell reports the runner exit separately from adb's exit. Some adb
+                    # wrappers deliver the phone's stderr after its stdout, so the marker is found
+                    # on a line of its own anywhere in the output, and only once.
                     output = adb("shell", cmd)
-                    status = re.search(r"CTC runner rc=(\d+)\s*$", output)
-                    if not status:
+                    status = re.findall(r"^CTC runner rc=(\d+)[ \t\r]*$", output, re.MULTILINE)
+                    if len(status) != 1:
                         raise OSError("missing runner exit status")
-                    rc = int(status[1])
+                    rc = int(status[0])
                     records[name][file] = dict(metrics(output), rc=rc, wall_s=time.monotonic() - start)
                     if rc:
                         runner_status = f"rc={rc}"
