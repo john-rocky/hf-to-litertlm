@@ -14,6 +14,53 @@ from `cards/*.md` + conversion reports that are not in this repository (a few en
 best-inference, flagged below). The tables here are the dense/reasoning LLMs; the **Vision-language
 models** section at the bottom covers the VLMs (`scripts/reproduce_vlm.sh`).
 
+## LFM3-1.7B-Base mixed int4 with GPU composites for LiteRT-LM 0.21.0 (2026-12-19)
+
+[LFM3-1.7B-Base_mixed_int4_ekv2048_gpu_composite_v0210.litertlm](https://huggingface.co/litert-community/LFM3-1.7B-Base-LiteRT/blob/8a349c38947e4bb18e2efeca0c2369e0e822b2c7/LFM3-1.7B-Base_mixed_int4_ekv2048_gpu_composite_v0210.litertlm)
+(1,443,627,008 bytes) is made from the same checkpoint and at the same precision as
+[LFM3-1.7B-Base_mixed_int4_ekv2048.litertlm](https://huggingface.co/litert-community/LFM3-1.7B-Base-LiteRT/blob/464d154c6d3b11649f78ac43cd7533b331ff6b9c/LFM3-1.7B-Base_mixed_int4_ekv2048.litertlm),
+with a decoder graph that uses LiteRT's GPU composite ops. The decoder and its
+weights are built again from
+[LiquidAI/LFM3-1.7B-Base](https://huggingface.co/LiquidAI/LFM3-1.7B-Base/tree/7bca5038823c0d0f14efe06439109354a10e014c);
+the model metadata, the executor metadata and the tokenizer are, byte for byte,
+those of `LFM3-1.7B-Base_mixed_int4_ekv2048.litertlm`.
+
+Run from the repository root on Linux x86-64 with Python 3.12,
+[uv](https://docs.astral.sh/uv/), Bash, curl, git, flock and sha256sum. The
+downloads are about 6.4 GB plus the Python packages. Allow 16 GiB of RAM and
+25 GB of disk.
+
+```sh
+uv venv -p 3.12 venv
+uv pip install --no-cache --no-deps -p venv/bin/python -r lfm3_work/gpu_composite/freeze.txt
+uv pip check -p venv/bin/python
+mkdir -p ref
+curl -fL -o ref/LFM3-1.7B-Base_mixed_int4_ekv2048_gpu_composite_v0210.litertlm \
+  'https://huggingface.co/litert-community/LFM3-1.7B-Base-LiteRT/resolve/8a349c38947e4bb18e2efeca0c2369e0e822b2c7/LFM3-1.7B-Base_mixed_int4_ekv2048_gpu_composite_v0210.litertlm'
+PY="$PWD/venv/bin/python" REF="$PWD/ref/LFM3-1.7B-Base_mixed_int4_ekv2048_gpu_composite_v0210.litertlm" \
+  bash lfm3_work/gpu_composite/convert.sh OUTDIR
+```
+
+`convert.sh` exports a float32 decoder with a 2,048-token cache using
+litert-torch 0.11.1, then quantizes it with litert-quantizer 0.12.0: the MLP gate
+and up projections to int4 in blocks of 32, with block scales no smaller than
+2^-14, and the other fully connected weights and the embedding table to int8 per
+channel. It moves the weights to a section of their own, packs the file and
+compares every section with the `REF` file,
+`LFM3-1.7B-Base_mixed_int4_ekv2048_gpu_composite_v0210.litertlm`. A section that
+differs makes it exit with an error. Run it again with the same `OUTDIR` and it checks the saved
+outputs, skips the finished steps and compares again.
+
+`decoder.py` writes the container ID and creation time of
+`LFM3-1.7B-Base_mixed_int4_ekv2048.litertlm` into the new file, so the whole
+files can be equal too.
+
+Checked from a fresh clone on an Intel Xeon E5-2620 v3 under Linux x86-64: the
+rebuilt file equals the published one byte for byte, SHA-256
+`2f12ff0358c7aaf427576cce866b5b2bbd78d90c746b2031f7929777ba6fafdc`. The
+conversion took 23 minutes and used at most 10.6 GiB of RAM. In that check the
+published file was copied into `ref/` from local disk, not downloaded.
+
 ## Xiaomi-OCR-0 int8 with GPU composites for LiteRT-LM 0.20.1 (2026-12-18)
 
 [Xiaomi-OCR-0_int8_gpu_composite_litert-lm-0.20.1.litertlm](https://huggingface.co/litert-community/Xiaomi-OCR-0/blob/fe314d4a11bdd15d458cb6776aca1393bfcaee54/Xiaomi-OCR-0_int8_gpu_composite_litert-lm-0.20.1.litertlm)
