@@ -108,7 +108,7 @@ One run does five things:
   `card_examples.json` without changing the exit gate.
   When the template can think, a leading thought block is left out of the comparison on both sides.
 
-Use `--gpu-form retrofit` to add a GPU-optimized file after a passing int8 or int4 text conversion. For Qwen3, `--gpu-form retrofit+fused` also tries a second GPU export. Set `GPU_FORM_FUSED_PY` to the Python executable in a LiteRT-Torch environment installed from Git. The second export gets 15 minutes and is saved in `gpu_form_fused/` only if its graph passes inspection and all eight CPU replies match in fresh runs of both bundles. The conversion report records the outcome, and the original conversion keeps its exit code.
+Use `--gpu-form retrofit` to add a GPU-optimized file after a passing int8 or int4 text conversion. For Qwen3, `--gpu-form retrofit+fused` also tries a second GPU export. Set `GPU_FORM_FUSED_PY` to the Python executable in a LiteRT-Torch environment installed from Git. The second export gets 30 minutes per billion parameters, with a minimum of 30 minutes and a maximum of 4 hours. If the parameter count is missing or invalid, it gets 30 minutes. It is saved in `gpu_form_fused/` only if its graph passes inspection and all eight CPU replies match in fresh runs of both bundles. The conversion report records the outcome, and the original conversion keeps its exit code.
 
 Routing is automatic, by `config.json` model_type. What the converter accepts, with the
 Hub derivative counts behind the coverage claim (recounted 2026-08-26 via `base_model`

@@ -311,7 +311,13 @@ def check_fused_graph(result, candidate, layers):
             raise ValueError(f"{key}: found {tally['odml.runtime_bmm']} odml.runtime_bmm, expected 0")
 
 
-def run_fused_export(python, options, work, *, int4):
+def fused_timeout_seconds(params):
+    if not isinstance(params, (int, float)) or not 0 < params < float("inf"):
+        return 30 * 60
+    return int(30 * 60 * max(1, min(params, 8e9) / 1e9))
+
+
+def run_fused_export(python, options, work, *, int4, timeout=FUSED_TIMEOUT):
     request = work / "export.json"
     request.write_text(json.dumps({"options": options, "int4": int4}))
     log = work / "export.log"
@@ -322,7 +328,7 @@ def run_fused_export(python, options, work, *, int4):
         proc = subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL, stdout=output,
                                 stderr=subprocess.STDOUT, start_new_session=True)
         try:
-            code = proc.wait(timeout=FUSED_TIMEOUT)
+            code = proc.wait(timeout=timeout)
         except BaseException:
             with suppress(ProcessLookupError):
                 os.killpg(proc.pid, signal.SIGKILL)
@@ -461,7 +467,12 @@ def make_fused_gpu_form(bundle, out_dir, report, handoff, python):
             result["tool"]["args"] = dict(options, model="<pinned checkpoint>", output_dir="<temporary directory>",
                                           quantization_recipe=result["recipe"]["value"],
                                           litert_lm_llm_metadata_override=override.name)
-            result["tool"].update(run_fused_export(python, options, work, int4=recipe["id"] == "int4"))
+            timeout = fused_timeout_seconds(report.get("decisions", {}).get("params"))
+            result["tool"]["timeout_seconds"] = timeout
+            result["tool"].update(run_fused_export(python, options, work, int4=recipe["id"] == "int4",
+                                                   timeout=timeout))
+            # The exporter's own report must not replace the limit this process applied.
+            result["tool"]["timeout_seconds"] = timeout
             if (not recipe["value"].endswith(".json") and (
                     not recipe.get("sha256")
                     or result["tool"].get("quantization_recipe_sha256") != recipe["sha256"])):
@@ -483,8 +494,11 @@ def make_fused_gpu_form(bundle, out_dir, report, handoff, python):
             result.update(status="made", file=destination.name, bytes=candidate.stat().st_size,
                           sha256=sha256(candidate))
         except Exception as exc:
+            applied = result["tool"].get("timeout_seconds")
             with suppress(OSError, ValueError):
                 result["tool"].update(json.loads((work / "exporter.json").read_text()))
+            if applied is not None:
+                result["tool"]["timeout_seconds"] = applied
             result.update(status="failed", reason=str(exc) or type(exc).__name__, file=None, bytes=None, sha256=None)
         result["seconds"] = round(time.monotonic() - start, 3)
         publish_gpu_form(result, form_dir, destination, candidate)

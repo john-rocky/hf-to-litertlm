@@ -769,7 +769,7 @@ def fused(tmp_path, monkeypatch):
 
 @pytest.fixture
 def fused_cpu_candidate(fused, monkeypatch):
-    def export(python, options, work, *, int4):
+    def export(python, options, work, *, int4, timeout):
         write_old(work / "model.litertlm", [
             (T.LlmMetadataProto, None, fused.metadata.SerializeToString()),
             (T.TFLiteModel, "tf_lite_prefill_decode", fused_graph()),
@@ -792,7 +792,7 @@ def fused_cpu_candidate(fused, monkeypatch):
     ("failed", "export failed", 0),
 ])
 def test_fused_gates_and_publication(fused, monkeypatch, case, reason, matches):
-    def export(python, options, work, *, int4):
+    def export(python, options, work, *, int4, timeout):
         assert python == "/configured/fused-python"
         assert not int4
         assert options["model"] == str(fused.checkpoint)
@@ -811,7 +811,7 @@ def test_fused_gates_and_publication(fused, monkeypatch, case, reason, matches):
         if case == "metadata":
             metadata.stop_tokens[0].token_ids.ids[0] = 9
         elif case == "timeout":
-            raise subprocess.TimeoutExpired([python], 900)
+            raise subprocess.TimeoutExpired([python], 1800)
         elif case == "failed":
             raise ValueError("export failed")
         graph = fused_graph(missing="odml.sdpa_transposed" if case == "composite" else None,
@@ -1040,6 +1040,56 @@ def test_fused_export_timeout_kills_its_process_group(tmp_path, monkeypatch):
     assert json.loads((tmp_path / "export.json").read_text())["int4"] is True
 
 
+@pytest.mark.parametrize(("params", "expected"), [
+    ({"params": 0.6e9}, 1800),
+    ({"params": 1.7e9}, 3060),
+    ({"params": 4e9}, 7200),
+    ({"params": 10e9}, 14400),
+    ({}, 1800),
+    ({"params": 0}, 1800),
+    ({"params": "large"}, 1800),
+    ({"params": -1}, 1800),
+    ({"params": None}, 1800),
+    ({"params": float("nan")}, 1800),
+    ({"params": float("inf")}, 1800),
+])
+def test_fused_export_scaled_timeout(fused, monkeypatch, params, expected):
+    fused.report["decisions"].update(params)
+    child = Mock(pid=321)
+    child.wait.side_effect = [subprocess.TimeoutExpired("export", expected), -9]
+    monkeypatch.setattr(gpu_form.subprocess, "Popen", Mock(return_value=child))
+    monkeypatch.setattr(gpu_form.os, "killpg", Mock())
+
+    result = gpu_form.make_fused_gpu_form(fused.base, fused.out, fused.report, fused.handoff, "python")
+
+    assert child.wait.call_args_list[0].kwargs == {"timeout": expected}
+    assert result["status"] == "failed" and "timed out" in result["reason"]
+    assert result["tool"]["timeout_seconds"] == expected
+    assert json.loads((fused.folder / "gpu_form.json").read_text()) == result
+
+
+def test_fused_export_report_cannot_replace_applied_timeout(fused, monkeypatch):
+    fused.report["decisions"]["params"] = 4e9
+
+    def export(python, options, work, *, int4, timeout):
+        assert timeout == 7200
+        (work / "exporter.json").write_text(json.dumps({"timeout_seconds": 99}))
+        return {"timeout_seconds": 99}
+
+    monkeypatch.setattr(gpu_form, "run_fused_export", export)
+
+    result = gpu_form.make_fused_gpu_form(fused.base, fused.out, fused.report, fused.handoff, "python")
+
+    assert result["tool"]["timeout_seconds"] == 7200
+    assert json.loads((fused.folder / "gpu_form.json").read_text())["tool"]["timeout_seconds"] == 7200
+
+
+def test_fused_timeout_bool_and_boundaries():
+    assert gpu_form.fused_timeout_seconds(True) == 1800
+    assert gpu_form.fused_timeout_seconds(1e9) == 1800
+    assert gpu_form.fused_timeout_seconds(8e9) == 14400
+
+
 def test_fused_ignores_valid_gate_answers(fused, fused_cpu_candidate, no_gate_file_reads):
     version = "v"
     sha = fused.report["bundle_sha256"]
@@ -1138,7 +1188,7 @@ def test_fused_named_recipe_digest_from_exporter(fused, monkeypatch, mismatch):
 
     monkeypatch.setattr(export_module, "export", export)
 
-    def run_export(python, options, work, *, int4):
+    def run_export(python, options, work, *, int4, timeout):
         request = work / "export.json"
         request.write_text(json.dumps({"options": options, "int4": int4}))
         gpu_form.export_fused_child(request)
@@ -1178,7 +1228,7 @@ def test_combined_rerun_retires_previous_fused_form(fused, monkeypatch, case):
 
     monkeypatch.setattr(convert, "write_report", write)
 
-    def export(python, options, work, *, int4):
+    def export(python, options, work, *, int4, timeout):
         if second:
             assert case in ("failure", "report_write_failure")
             if case == "failure":
@@ -1401,7 +1451,7 @@ def test_fused_int4_adapter_handoff_checks_plain_recipe(conversion, cv, tmp_path
 def test_fused_named_recipe_requires_digests(fused, monkeypatch):
     fused.handoff["recipe"].pop("sha256")
 
-    def export(python, options, work, *, int4):
+    def export(python, options, work, *, int4, timeout):
         write_old(work / "model.litertlm", [
             (T.LlmMetadataProto, None, fused.metadata.SerializeToString()),
             (T.TFLiteModel, "tf_lite_prefill_decode", fused_graph()),
