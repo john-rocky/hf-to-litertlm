@@ -2858,6 +2858,8 @@ def convert_model(sources):
                     help="Kokoro preset (default af_heart), or Qwen3-TTS voice to convert, for a release with one adapter per voice "
                          "(default: the first by name), or the gate's speaker of a CustomVoice "
                          "checkpoint")
+    ap.add_argument("--pack", help="TinyASR pack ID at a reviewed full --revision "
+                    "(exports and checks both fp32 and fp16)")
     args = ap.parse_args()
     if args.parakeet_window is not None and (
             args.task not in (None, "asr") or (args.model, args.revision) not in asr_route.PARAKEET_PADDING):
@@ -2897,6 +2899,8 @@ def convert_model(sources):
         if other:
             ap.error(f"--source-check screens the source model before the 8-question check of a stock text "
                      f"bundle; it does not go with {other[0]}")
+    if args.pack is not None and args.model != "TelegramMessenger/TinyASR":
+        ap.error("--pack is only supported for TelegramMessenger/TinyASR")
     if args.int4 and args.recipe == "gpu":
         ap.error("--int4 and --recipe gpu select different recipes")
     if args.int4:
@@ -3132,6 +3136,11 @@ def convert_model(sources):
         refuse(report, "gated",
                f"gated={info.gated!r} — weights are not openly downloadable",
                GATED_ACTION)
+    if args.model == "TelegramMessenger/TinyASR":
+        sys.path.insert(0, str(REPO_ROOT))
+        from tinyasr_work import route as tinyasr_zipformer
+
+        sys.exit(tinyasr_zipformer.run(sys.modules[__name__], args, report, info, api, out_dir))
 
     files = {s.rfilename for s in (info.siblings or [])}
     if needle3:
