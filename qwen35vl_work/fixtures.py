@@ -9,6 +9,39 @@ IMAGES = {"cats_512.png": "000000039769", "kitchen1_512.png": "000000397133",
 PROMPTS = ["What is in this image?", "Describe the main colors in this image.", "Where is this scene?"]
 
 
+def reference_image(path, size):
+    """The oracle's forced RGB stretch, in (width, height) order."""
+    from PIL import Image
+
+    with Image.open(path) as source:
+        image = source.convert("RGB")
+    if image.size != size:
+        image = image.resize(size, Image.Resampling.BICUBIC)
+    return image
+
+
+def comparison_fixtures(originals, output, size):
+    """Keep calibration files intact. Reuse the stock directory when every size matches."""
+    from PIL import Image
+
+    for name in IMAGES:
+        with Image.open(originals / name) as image:
+            if image.size != size:
+                break
+    else:
+        return originals
+
+    output.mkdir(exist_ok=True)
+    for name in IMAGES:
+        image = reference_image(originals / name, size)
+        path = output / name
+        image.save(path, format="PNG")
+        with Image.open(path) as decoded:
+            if decoded.mode != "RGB" or decoded.size != size or decoded.tobytes() != image.tobytes():
+                raise ValueError(f"{path} does not preserve the reference RGB pixels at {size}")
+    return output
+
+
 def fetch(directory):
     from huggingface_hub import HfFileSystem
     from PIL import Image

@@ -143,23 +143,215 @@ class VlmRoute(unittest.TestCase):
         self.assertEqual(report["decisions"]["image_size"], "544x1216")
 
     def test_route_image_environment_and_lock(self):
+        for size, recipe, cache, fixed_pass, raw_pass in (
+                (None, "int8", None, True, None), ("512x512", "int8", None, True, None),
+                ("512x512", "int4", 8192, True, None), ("544x1216", "int4", None, True, False),
+                ("544x1216", "int8", 8192, False, True), ("544x1216", "int8", None, True, None),
+                ("544x1216", "int8", None, True, "malformed"), ("544x1216", "int8", None, True, "killed"),
+                ("544x1216", "int8", None, True, "missing"), ("544x1216", "int8", None, True, "bad scores")):
+            with self.subTest(size=size, cache=cache, raw=raw_pass), tempfile.TemporaryDirectory() as temp:
+                self.exercise_route(temp, size, recipe, cache, fixed_pass, raw_pass)
+
+    def test_reference_at_raw_path_survives(self):
+        import verify_quality as quality
+        from fixtures import IMAGES
+
+        with tempfile.TemporaryDirectory() as temp:
+            out = Path(temp)
+            reference = out / "suite_cpu_raw.json"
+            answers = ["42", "Tokyo", "cold", "7", "merci", "56", "0.9", "blue"]
+            rows = [dict(messages=[dict(role="user", content=q + quality.SUFFIX)], decoded_text=text)
+                    for (_, q, _), text in zip(quality.QUESTIONS, answers)]
+            original = json.dumps(dict(dtype="float32", prompts=rows)).encode()
+            reference.write_bytes(original)
+            self.assertEqual(quality.reference_score(reference)[0], 8)
+            # Even a symlink under the old public fixture name must never be followed.
+            photos = out / "fixtures_544x1216"
+            photos.mkdir()
+            (photos / next(iter(IMAGES))).symlink_to(reference)
+            self.exercise_route(temp, reference=str(reference))
+            self.assertEqual(reference.read_bytes(), original)
+            self.assertEqual(json.loads((out / "convert_report.json").read_text())["status"], "converted_pass")
+
+    def test_default_rerun(self):
+        for size in (None, "512x512"):
+            with self.subTest(size=size), tempfile.TemporaryDirectory() as temp:
+                out = Path(temp)
+                for _ in range(2):
+                    self.exercise_route(temp, size)
+                    self.assertEqual({p.name for p in out.iterdir()}, {
+                        "gate.json", "convert_report.json", "qwen.lock.json", "qwen-VL_int8.litertlm",
+                        "author_fp32.json", "hf_oracle_full.json", "suite_cpu.json"})
+                    self.assertTrue(json.loads((out / "gate.json").read_text())["passed"])
+
+    def test_raw_deadline_with_retrofit(self):
+        # Shorten only the diagnostic cap. The real supervisor still allows the 60 s margin.
+        with tempfile.TemporaryDirectory() as temp:
+            code = (f"import sys; sys.path.insert(0, {str(Path(__file__).parent)!r}); "
+                    "from test_vlm_route import VlmRoute, vlm_route; vlm_route.RAW_SECONDS = 0.3; "
+                    f"VlmRoute().exercise_route({temp!r}, raw_pass='slow', max_minutes=2)")
+            args = SimpleNamespace(model="test/qwen", max_minutes=2, check=False, image_size="544x1216",
+                                   gpu_form="retrofit")
+            with patch.object(sys, "argv", ["-c", code]):
+                self.assertEqual(convert.run_capped(args, Path(temp)), 0)
+            report = json.loads((Path(temp) / "convert_report.json").read_text())
+            self.assertEqual(report["status"], "converted_pass")
+            self.assertEqual(report["gpu_form"]["reason"], "task vlm")
+            self.assertEqual(report["image_raw"]["error"], "raw suite timed out")
+            self.assertGreaterEqual(report["image_raw"]["seconds"], 0.3)
+
+    def test_raw_budget(self):
+        with patch.object(vlm_route, "run_raw_suite", return_value=-9) as run, \
+                patch.object(vlm_route.time, "monotonic", return_value=20):
+            for limit in (None, "bad", "nan", "109.999"):
+                env = {} if limit is None else {vlm_route.RAW_DEADLINE_ENV: limit}
+                result = vlm_route.raw_scores([], env, 20, True)
+                self.assertIn("skipped", result["error"])
+            run.assert_not_called()
+            for limit, deadline in ((110, 50), (3000, 1820), (None, 1820)):
+                env = {vlm_route.RAW_DEADLINE_ENV: str(limit)}
+                vlm_route.raw_scores([], env, 20, bool(limit))
+                run.assert_called_with([], env, deadline)
+
+    def test_raw_timeout_kills_group_and_charges_launch_time(self):
+        import subprocess
+        with patch.object(subprocess, "Popen") as start, patch.object(os, "killpg") as kill, \
+                patch.object(vlm_route.time, "monotonic", return_value=25):
+            proc = start.return_value.__enter__.return_value
+            proc.returncode = None
+            proc.wait.side_effect = subprocess.TimeoutExpired("suite", 25)
+            with self.assertRaises(subprocess.TimeoutExpired):
+                vlm_route.run_raw_suite(["suite"], {}, 50)
+            preexec = start.call_args.kwargs.get("preexec_fn")
+            self.assertEqual(callable(preexec), sys.platform == "linux")
+            start.assert_called_once_with(["suite"], env={}, start_new_session=True, preexec_fn=preexec)
+            proc.wait.assert_called_once_with(timeout=25)
+            kill.assert_called_once_with(proc.pid, vlm_route.signal.SIGKILL)
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux parent-death signal")
+    def test_raw_leader_dies_with_converter(self):
+        import select
+        import subprocess
+
+        suite = "import os, time; print(os.getpid(), flush=True); time.sleep(30)"
+        code = ("import os, sys, time, vlm_route; "
+                f"vlm_route.run_raw_suite([sys.executable, '-c', {suite!r}], os.environ, time.monotonic() + 60)")
+        with subprocess.Popen([sys.executable, "-c", code], cwd=Path(vlm_route.__file__).parent,
+                              stdout=subprocess.PIPE) as converter:
+            try:
+                self.assertTrue(select.select([converter.stdout], [], [], 10)[0])
+                leader = int(converter.stdout.readline())
+            finally:
+                converter.kill()
+                converter.wait()
+            # Only the sleeping suite still holds the write end of the pipe.
+            if not select.select([converter.stdout], [], [], 3)[0]:
+                os.kill(leader, vlm_route.signal.SIGKILL)
+                self.fail("raw suite survived converter SIGKILL")
+            self.assertEqual(converter.stdout.read(), b"")
+
+    @staticmethod
+    def raw_rows(passed):
+        from fixtures import IMAGES, PROMPTS
+
+        return [dict(text="answer", rc=0, full=dict(first_div=5 if passed else 1),
+                     other_photos={other: dict(first_div=1) for other in IMAGES if other != image},
+                     blank=dict(rc=0, text="", first_div=0, exact=False))
+                for image in IMAGES for _ in PROMPTS]
+
+    def test_raw_scores_ignore_pass_flag(self):
+        for passed in (True, False):
+            scores = dict(passed=not passed, cases=self.raw_rows(passed))
+            output = Mock()
+            output.read_text.return_value = json.dumps(scores)
+            with patch.object(vlm_route, "run_raw_suite", return_value=int(passed)):
+                raw = vlm_route.raw_scores([output], {}, vlm_route.time.monotonic(), False)
+            self.assertIs(raw["would_pass"], passed)
+            self.assertIs(raw["passed"], passed)
+
+    def test_malformed_raw_scores(self):
+        rows = self.raw_rows(True)
+        for cases in ([{}], [], rows[:-1], rows + rows[:1], [{}] * 9,
+                      [dict(rows[0], full={}), *rows[1:]], [dict(rows[0], other_photos={}), *rows[1:]],
+                      [{k: v for k, v in rows[0].items() if k != "blank"}, *rows[1:]]):
+            report, output = {}, Mock()
+            output.read_text.return_value = json.dumps(dict(passed=True, cases=cases))
+            with self.subTest(cases=cases), patch.object(vlm_route, "run_raw_suite", return_value=0):
+                vlm_route.raw_diagnostic(Mock(), report, [output], {}, False)
+                self.assertEqual(report["image_raw"]["error"], "malformed raw suite scores")
+                self.assertNotIn("would_pass", report["image_raw"])
+
+    def test_raw_late_result(self):
+        report, output = {}, Mock()
+        output.read_text.return_value = json.dumps(dict(passed=True, cases=self.raw_rows(True)))
+        env = {vlm_route.RAW_DEADLINE_ENV: "110.5"}
+        with patch.object(vlm_route, "run_raw_suite", return_value=0) as run, \
+                patch.object(vlm_route, "time", monotonic=Mock(side_effect=[20, 52, 52])):
+            vlm_route.raw_diagnostic(Mock(), report, [output], env, True)
+        run.assert_called_once_with([output], env, 50.5)
+        self.assertEqual(report["image_raw"], dict(error="raw suite timed out", information_only=True, seconds=32))
+        output.read_text.assert_not_called()
+
+    def test_raw_write_failure_keeps_verdict(self):
+        with tempfile.TemporaryDirectory() as temp:
+            report = dict(output_dir=temp, status="converted_pass")
+            convert.write_report(report)
+            path = Path(temp) / "convert_report.json"
+            original = path.read_bytes()
+            with patch.object(Path, "replace", side_effect=OSError("cannot publish")):
+                vlm_route.raw_diagnostic(convert, report, [], {}, True)
+            self.assertIn("skipped", report["image_raw"]["error"])
+            self.assertEqual(path.read_bytes(), original)
+
+    def test_supervisor_does_not_accept_a_report_as_an_exit_code(self):
+        import subprocess
+        for size in (None, "512x512", "544x1216"):
+            for timeout in (True, False):
+                with self.subTest(size=size, timeout=timeout), tempfile.TemporaryDirectory() as temp:
+                    def start(argv, env, **kwargs):
+                        raw = dict(run_id=env[convert.CAPPED_CHILD_ENV], information_only=True)
+                        convert.write_report(dict(output_dir=temp, model="different", status="converted_pass",
+                                                  gate={"passed": False}, image_raw=raw))
+                        proc = Mock()
+                        proc.wait.side_effect = [subprocess.TimeoutExpired(argv, 6), -9] if timeout else [-9]
+                        return proc
+
+                    args = SimpleNamespace(model="test/qwen", max_minutes=0.1, image_size=size)
+                    with patch.object(subprocess, "Popen", side_effect=start) as launch, patch.object(os, "killpg"):
+                        self.assertEqual(convert.run_capped(args, Path(temp)), 3 if timeout else -9)
+                    if timeout:
+                        saved = json.loads((Path(temp) / "convert_report.json").read_text())
+                        self.assertEqual(saved["status"], "failed")
+                    env = launch.call_args.kwargs["env"].copy()
+                    env.pop(convert.CAPPED_CHILD_ENV)
+                    if size == "544x1216":
+                        env.pop(vlm_route.RAW_DEADLINE_ENV)
+                    self.assertEqual(env, dict(os.environ))
+                    self.assertEqual(launch.call_args.args[0], [sys.executable, *sys.argv])
+
+    def exercise_route(self, temp, size="544x1216", recipe="int8", cache=None, fixed_pass=True, raw_pass=True,
+                       reference=None, max_minutes=None):
         import verify_lock
         from fixtures import IMAGES
+        from PIL import Image
 
         ops = {"gather": [], "custom": [], "flex": []}
         revision = "a" * 40
         commit_date = "2026-01-01"
         envs = {}
+        hashes = {}
 
-        def child(argv, env):
+        def child(argv, env=None, **kwargs):
             name = Path(argv[1]).name
             envs[name] = env
+            if argv == ["cli", "--version"]:
+                return SimpleNamespace(stdout="0.20.1")
             if name == "init":
                 argv[-1].mkdir()
             elif name == "fixtures.py":
                 argv[-1].mkdir()
                 for image in IMAGES:
-                    (argv[-1] / image).touch()
+                    Image.new("RGB", (512, 512), "red").save(argv[-1] / image)
             elif name == "convert_qwen35_vision.py":
                 argv[-1].mkdir()
                 (argv[-1] / "result.json").write_text(json.dumps(
@@ -170,59 +362,158 @@ class VlmRoute(unittest.TestCase):
                 argv[-1].mkdir()
             elif name == "build_qwen35vl_bundle.py":
                 (Path(env["OUT_DIR"]) / env["OUT_NAME"]).touch()
-                cv.bundle_identity.return_value = {"size": 0, "system_metadata": {
+                cv.bundle_identity.return_value = {"size": 0, "sha256": "abc", "system_metadata": {
                     "uuid": argv[-2], "creation_timestamp": commit_date}}
+            elif name == "hf_oracle_gen.py":
+                argv[-1].write_text("{}")
+                if "TEXT_REFERENCE" in env:
+                    Path(env["TEXT_REFERENCE"]).write_text("{}")
             elif name == "suite_gate_vl.py":
-                self.assertNotIn("--pos1d", argv)
-                self.assertEqual(argv[argv.index("--full") + 1], Path(temp) / "hf_oracle_full.json")
-                raise StopIteration
+                directory = argv[argv.index("--fixtures") + 1]
+                suites.append(directory)
+                self.assertEqual(argv[3:-1], ["--backend", "cpu", "--litert-lm", "cli", "--full",
+                                              Path(temp) / "hf_oracle_full.json", "--fixtures", directory,
+                                              "--tokenizer", Path(temp), "--blank-control", "--out"])
+                if len(suites) == 1:
+                    hashes.update({n: convert.sha256_file(directory / n) for n in IMAGES})
+                passed = fixed_pass if len(suites) == 1 else raw_pass
+                if passed == "bad scores":
+                    argv[-1].write_text('{"passed": true}')
+                    return SimpleNamespace(returncode=0)
+                if passed == "malformed":
+                    argv[-1].write_text("{")
+                    return SimpleNamespace(returncode=0)
+                if passed in ("killed", "missing"):
+                    return SimpleNamespace(returncode=-9 if passed == "killed" else 3)
+                if passed is None:
+                    raise OSError("raw process failed")
+                cases = [{"text": str(passed)}] if len(suites) == 1 else self.raw_rows(passed)
+                argv[-1].write_text(json.dumps({"passed": passed, "cases": cases}))
+                return SimpleNamespace(returncode=int(not passed))
+            elif name == convert.VERIFY.name:
+                if reference:
+                    import verify_quality as quality
+                    supplied = argv[argv.index("--reference") + 1]
+                    self.assertEqual(quality.reference_score(supplied)[0], 8)
+                Path(argv[argv.index("--json") + 1]).write_text(json.dumps(
+                    dict(passed=True, score=8, of=8, degenerate=False)))
             return SimpleNamespace(returncode=0)
 
-        for size, recipe, cache in ((None, "int8", None), ("512x512", "int8", None), ("544x1216", "int4", None),
-                                    ("512x512", "int4", 8192), ("544x1216", "int8", 8192)):
-            with self.subTest(size=size, cache=cache), tempfile.TemporaryDirectory() as temp:
-                envs.clear()
-                args = SimpleNamespace(recipe=recipe, model="test/qwen", smoke=False, no_gate=False,
-                                       reference=None, check=False, image_size=size, cache=cache)
-                report = {"revision": revision, "decisions": {"commit_date": commit_date}}
-                cv = Mock(SOURCE_SUFFIXES=(".json",), sha256_file=convert.sha256_file,
-                          lock_command=convert.lock_command)
-                cv.pick_source_files.return_value = ["tokenizer.json", "model.safetensors"]
-                cv.download_source.return_value = (Path(temp), True)
-                cv.toolchain_info.return_value = dict(id="test", python="3", pinned_env=True, uv_lock_sha256="abc")
-                cv.read_runtime_renders.return_value = {"live_three_turn": {"passed": True}}
-                with patch.dict(os.environ, QWEN35_MROPE="0", CACHE="1", IMG_W="1", IMAGE_H="1"), \
-                        patch.object(vlm_route, "prepare_vlm_template", return_value=(JINJA, {})), \
-                        patch.object(vlm_route, "template_cases", return_value={}), \
-                        patch.object(vlm_route, "bundle_tokenizer", return_value="tokenizer"), \
-                        patch.object(vlm_route, "run_child", side_effect=child), \
-                        patch.object(vlm_route.subprocess, "run", side_effect=child), \
-                        patch("vision_ops.op_hist", return_value=ops), self.assertRaises(StopIteration):
-                    vlm_route.run(cv, args, report, SimpleNamespace(siblings=[]), None, Path(temp),
-                                  {"model_type": "qwen3_5", "vision_config": {"depth": 12}})
-                size = size or "512x512"
-                self.assertIn("suite_gate_vl.py", envs)
-                self.assertNotIn("POS1D", envs["hf_oracle_gen.py"])
-                lock = cv.write_lock.call_args.args[1]
-                for script in ("convert_qwen35_vision.py", "vision_quant_ab.py", "export_qwen35vl_decoder.py"):
-                    self.assertEqual(envs[script]["QWEN35_MROPE"], "1")
-                    self.assertEqual(envs[script]["CACHE"], str(cache or 4096))
-                    self.assertEqual([envs[script][k] for k in ("IMG_W", "IMG_H")], size.split("x"))
-                bundle = envs["build_qwen35vl_bundle.py"]
-                self.assertEqual([bundle["IMAGE_W"], bundle["IMAGE_H"]], size.split("x"))
-                self.assertEqual(bundle["CACHE"], str(cache or 4096))
-                self.assertEqual(lock["recipe"]["export_kwargs"]["cache_length"], cache or 4096)
-                self.assertEqual(lock["recipe"]["image_size"], size)
-                command = convert.lock_command(args.model, revision, "vlm", recipe, cache=cache)
-                if size != "512x512":
-                    command += " --image-size 544x1216"
-                    self.assertEqual(verify_lock.conversion_args(lock["command"])[-2:], ["--image-size", size])
-                self.assertEqual(lock["command"], command)
-                if cache:
-                    replay = verify_lock.conversion_args(command)
-                    self.assertEqual(replay[replay.index("--cache") + 1], str(cache))
-                self.assertEqual(lock["recipe"]["mrope_sha256"], convert.sha256_file(vlm_route.SCRIPTS / "mrope.py"))
-                self.assertEqual(lock["recipe"]["patch_sha256"], convert.sha256_file(vlm_route.PATCH))
+        run_raw = vlm_route.run_raw_suite
+        before_raw = {}
+        output = io.StringIO()
+
+        def raw(argv, env, deadline):
+            out = Path(temp)
+            before_raw.update(report=json.loads((out / "convert_report.json").read_text()),
+                              verdict=output.getvalue(), gate=(out / "gate.json").read_bytes(),
+                              lock=Path(report["lock"]).read_bytes(), scratch=argv[-1])
+            if raw_pass == "slow":
+                suites.append(argv[argv.index("--fixtures") + 1])
+                return run_raw([sys.executable, "-c", "import time; time.sleep(10)"], env, deadline)
+            return child(argv, env).returncode
+
+        suites = []
+        args = SimpleNamespace(recipe=recipe, model="test/qwen", smoke=False, no_gate=False,
+                               reference=reference, check=False, image_size=size, cache=cache,
+                               gate_script=None, min_correct=6, max_minutes=max_minutes)
+        report = {"revision": revision, "output_dir": temp, "decisions": {"commit_date": commit_date}}
+        cv = Mock(SOURCE_SUFFIXES=(".json",), sha256_file=convert.sha256_file,
+                  lock_command=convert.lock_command, finish_conversion=convert.finish_conversion,
+                  write_report=convert.write_report, write_lock=convert.write_lock, LOCK_VERSION=convert.LOCK_VERSION)
+        cv.verify_source.return_value = []
+        cv.converter_info.return_value = cv.host_info.return_value = {}
+        cv.resolve_litert_lm_cli.return_value = "cli"
+        checked = dict(engine="cli", backend="cpu", seconds=1, answer_head="ok", prompt="echo",
+                       arithmetic=True, **{"pass": True})
+        cv.pick_source_files.return_value = ["tokenizer.json", "model.safetensors"]
+        cv.download_source.return_value = (Path(temp), True)
+        cv.toolchain_info.return_value = dict(id="test", python="3", pinned_env=True, uv_lock_sha256="abc",
+                                             packages={"litert-lm": "0.20.1"})
+        cv.read_runtime_renders.return_value = {"live_three_turn": {"passed": True}}
+        with patch.dict(os.environ, QWEN35_MROPE="0", CACHE="1", IMG_W="1", IMAGE_H="1"), \
+                patch.object(vlm_route, "prepare_vlm_template", return_value=(JINJA, {})), \
+                patch.object(vlm_route, "template_cases", return_value={}), \
+                patch.object(vlm_route, "bundle_tokenizer", return_value="tokenizer"), \
+                patch.object(vlm_route, "run_raw_suite", side_effect=raw), \
+                patch.object(vlm_route, "run_child", side_effect=child), \
+                patch.object(vlm_route.subprocess, "run", side_effect=child), \
+                patch("check_bundle.check", return_value=checked), patch.object(sys, "stdout", output), \
+                patch("vision_ops.op_hist", return_value=ops), self.assertRaises(SystemExit) as stop:
+            vlm_route.run(cv, args, report, SimpleNamespace(siblings=[]), None, Path(temp),
+                          {"model_type": "qwen3_5", "vision_config": {"depth": 12}})
+        size = size or "512x512"
+        self.assertIn("suite_gate_vl.py", envs)
+        self.assertNotIn("POS1D", envs["hf_oracle_gen.py"])
+        lock = json.loads(Path(report["lock"]).read_text())
+        self.assertEqual(stop.exception.code, int(not fixed_pass))
+        self.assertEqual(report["status"], "converted_pass" if fixed_pass else "converted_gate_failed")
+        original = Path(envs["convert_qwen35_vision.py"]["FIXTURES"])
+        self.assertEqual(original, Path(envs["vision_quant_ab.py"]["FIXTURES"]))
+        self.assertEqual(Path(envs["hf_oracle_gen.py"]["FIXTURES"]), suites[0])
+        gate = report["image_gate"]
+        self.assertIs(gate["passed"], fixed_pass)
+        if size == "512x512":
+            self.assertFalse(before_raw)
+            self.assertEqual(suites, [original])
+            self.assertEqual(gate, {"passed": True, "cases": [{"text": "True"}]})
+            self.assertNotIn("image_raw", report)
+            self.assertFalse(list(Path(temp).glob("fixtures_*")))
+            self.assertFalse((Path(temp) / "suite_cpu_raw.json").exists())
+        else:
+            derived = original.parent / f"fixtures_{size}"
+            self.assertFalse(original.parent.exists())
+            self.assertEqual(before_raw["scratch"].parent, original.parent)
+            self.assertEqual(original.parent.parent, Path(temp))
+            self.assertEqual(before_raw["gate"], (Path(temp) / "gate.json").read_bytes())
+            self.assertEqual(before_raw["lock"], Path(report["lock"]).read_bytes())
+            self.assertEqual(lock["gate"]["sha256"], convert.sha256_file(Path(temp) / "gate.json"))
+            self.assertIn(report["status"] + ":", before_raw["verdict"])
+            saved = json.loads((Path(temp) / "convert_report.json").read_text())
+            saved.pop("image_raw")
+            self.assertIn("check", saved)
+            self.assertEqual(before_raw["report"], saved)
+            self.assertEqual(suites, [derived, original])
+            self.assertEqual(gate["comparison"], "fixed input size")
+            self.assertEqual(gate["grid_thw"], [1, 76, 34])
+            self.assertEqual(gate["merged_grid_hw"], [38, 17])
+            self.assertEqual(gate["original_sha256"], lock["recipe"]["fixture_sha256"])
+            self.assertEqual(gate["derived_sha256"], hashes)
+            self.assertEqual(gate["bundle_sha256"], "abc")
+            self.assertEqual(gate["reference_sha256"], convert.sha256_file(Path(temp) / "hf_oracle_full.json"))
+            self.assertEqual(gate["runtime"], "0.20.1")
+            self.assertIn("bicubic", gate["resizer"])
+            raw = report["image_raw"]
+            self.assertTrue(raw["information_only"])
+            self.assertGreaterEqual(raw["seconds"], 0)
+            self.assertEqual(json.loads((Path(temp) / "convert_report.json").read_text())["image_raw"], raw)
+            if isinstance(raw_pass, str) or raw_pass is None:
+                self.assertNotIn("would_pass", raw)
+                errors = {None: "raw process failed", "killed": "signal 9", "missing": "exited 3",
+                          "malformed": "JSONDecodeError", "slow": "timed out", "bad scores": "malformed"}
+                self.assertIn(errors[raw_pass], raw["error"])
+            else:
+                self.assertIs(raw["would_pass"], raw_pass)
+                self.assertEqual(raw["cases"], self.raw_rows(raw_pass))
+        for script in ("convert_qwen35_vision.py", "vision_quant_ab.py", "export_qwen35vl_decoder.py"):
+            self.assertEqual(envs[script]["QWEN35_MROPE"], "1")
+            self.assertEqual(envs[script]["CACHE"], str(cache or 4096))
+            self.assertEqual([envs[script][k] for k in ("IMG_W", "IMG_H")], size.split("x"))
+        bundle = envs["build_qwen35vl_bundle.py"]
+        self.assertEqual([bundle["IMAGE_W"], bundle["IMAGE_H"]], size.split("x"))
+        self.assertEqual(bundle["CACHE"], str(cache or 4096))
+        self.assertEqual(lock["recipe"]["export_kwargs"]["cache_length"], cache or 4096)
+        self.assertEqual(lock["recipe"]["image_size"], size)
+        command = convert.lock_command(args.model, revision, "vlm", recipe, cache=cache)
+        if size != "512x512":
+            command += " --image-size 544x1216"
+            self.assertEqual(verify_lock.conversion_args(lock["command"])[-2:], ["--image-size", size])
+        self.assertEqual(lock["command"], command)
+        if cache:
+            replay = verify_lock.conversion_args(command)
+            self.assertEqual(replay[replay.index("--cache") + 1], str(cache))
+        self.assertEqual(lock["recipe"]["mrope_sha256"], convert.sha256_file(vlm_route.SCRIPTS / "mrope.py"))
+        self.assertEqual(lock["recipe"]["patch_sha256"], convert.sha256_file(vlm_route.PATCH))
 
     def test_unflagged_command_refuses_weight_only_before_fetch(self):
         revision = "a" * 40

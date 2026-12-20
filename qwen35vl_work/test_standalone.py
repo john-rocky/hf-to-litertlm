@@ -180,6 +180,53 @@ class Standalone(unittest.TestCase):
                 self.assertEqual(ids[0].item(), tok.bos_token_id)
                 self.assertNotEqual(ids[1].item(), tok.bos_token_id)
 
+    def test_fixed_png_matches_oracle_processor_pixels(self):
+        import numpy as np
+        import hf_oracle_gen as oracle
+        from fixtures import IMAGES, comparison_fixtures
+
+        size = (96, 64)
+        source = Image.fromarray(np.arange(37 * 41 * 4, dtype=np.uint8).reshape(37, 41, 4))
+        for name in IMAGES:
+            source.save(self.out / name)
+        expected = np.asarray(source.convert("RGB").resize(size, Image.Resampling.BICUBIC))
+        fixed = comparison_fixtures(self.out, self.out / "fixed", size)
+        processor = self.processor()
+        captured = Mock(side_effect=processor)
+        captured.apply_chat_template = processor.apply_chat_template
+        captured.tokenizer = processor.tokenizer
+        with patch.object(Image.Image, "resize", side_effect=AssertionError("second resize")), \
+                patch.object(oracle, "FIXTURES", str(fixed)), patch.object(oracle, "SIZE", size), \
+                patch.object(oracle, "OUT", str(self.out / "full.json")), patch.object(oracle, "PROMPTS", ["Hi"]), \
+                patch.object(oracle, "POS1D", False), patch.object(AutoProcessor, "from_pretrained", return_value=captured), \
+                patch.object(AutoModelForImageTextToText, "from_pretrained") as load:
+            os.environ.pop("TEXT_REFERENCE", None)
+            model = load.return_value.eval.return_value.to.return_value
+            model.generate.return_value = torch.zeros((1, 100), dtype=torch.long)
+            captured.decode.return_value = "ok"
+            oracle.main()
+        self.assertEqual(captured.call_count, len(IMAGES))
+        for name, call, generation in zip(IMAGES, captured.call_args_list, model.generate.call_args_list):
+            self.assertIs(call.kwargs["do_resize"], False)
+            self.assertEqual(generation.kwargs["image_grid_thw"].tolist(), [[1, 4, 6]])
+            with Image.open(fixed / name) as png:
+                self.assertEqual((png.format, png.mode, png.size), ("PNG", "RGB", size))
+                np.testing.assert_array_equal(expected, np.asarray(png))
+                np.testing.assert_array_equal(np.asarray(call.kwargs["images"][0]), np.asarray(png))
+
+    def test_changed_pixel_is_rejected(self):
+        from fixtures import IMAGES, comparison_fixtures
+
+        for name in IMAGES:
+            Image.new("RGB", (32, 32)).save(self.out / name)
+        save = Image.Image.save
+        def corrupt(image, *args, **kwargs):
+            changed = image.copy()
+            changed.putpixel((0, 0), (1, 0, 0))
+            save(changed, *args, **kwargs)
+        with patch.object(Image.Image, "save", corrupt), self.assertRaisesRegex(ValueError, "RGB pixels"):
+            comparison_fixtures(self.out, self.out / "fixed", (64, 32))
+
     def test_grid_without_thinking_variable(self):
         proc = self.processor()
         self.assertNotIn("enable_thinking", proc.chat_template)

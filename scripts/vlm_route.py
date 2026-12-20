@@ -1,14 +1,17 @@
 """fast_vlm image routes for scripts/convert.py."""
 import argparse
 import json
+import math
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import time
 import uuid
+from contextlib import suppress
 from pathlib import Path
 
 from chat_turns import check_conversation, failure_message, packed_llm_metadata
@@ -198,6 +201,89 @@ def packed_renders(bundle, image):
     return {**rendered, "live_three_turn": live}
 
 
+def runtime_version(cli, toolchain):
+    if Path(cli).resolve() == (Path(sys.executable).parent / "litert-lm").resolve():
+        return toolchain["packages"].get("litert-lm", "unknown")
+    try:
+        version = subprocess.run([cli, "--version"], capture_output=True, text=True, timeout=15, check=True)
+        return version.stdout.strip() or "unknown"
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return "unknown"
+
+
+RAW_DEADLINE_ENV = "HF_TO_LITERTLM_RAW_DEADLINE"
+RAW_SECONDS = 1800
+
+
+def run_raw_suite(argv, env, deadline):
+    preexec = None
+    if sys.platform == "linux":
+        import ctypes
+        prctl = ctypes.CDLL(None).prctl
+        parent = os.getpid()
+
+        def preexec():
+            # PR_SET_PDEATHSIG misses a parent that died before prctl.
+            if prctl(1, signal.SIGKILL, 0, 0, 0) or os.getppid() != parent:
+                os._exit(2)
+
+    # The suite starts CLI processes of its own. Stop the entire group at the bound.
+    with subprocess.Popen(argv, env=env, start_new_session=True, preexec_fn=preexec) as proc:
+        try:
+            return proc.wait(timeout=max(0, deadline - time.monotonic()))
+        finally:
+            if proc.returncode is None or proc.returncode < 0:
+                with suppress(ProcessLookupError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+
+
+def raw_scores(argv, env, start, limited):
+    deadline = start + RAW_SECONDS
+    if limited:
+        try:
+            limit = float(env[RAW_DEADLINE_ENV])
+            if not math.isfinite(limit):
+                raise ValueError
+        except (KeyError, ValueError):
+            return {"error": "raw suite skipped: unknown --max-minutes deadline"}
+        if limit - start < 90:
+            return {"error": "raw suite skipped: less than 90 seconds left before --max-minutes"}
+        deadline = min(deadline, limit - 60)
+    rc = run_raw_suite(argv, env, deadline)
+    if time.monotonic() > deadline:
+        return {"error": "raw suite timed out"}
+    if rc < 0:
+        return {"error": f"raw suite killed by signal {-rc}"}
+    if rc not in (0, 1):
+        return {"error": f"raw suite exited {rc}"}
+    scores = json.loads(argv[-1].read_text())
+    from suite_gate_vl import IMAGES, PROMPTS, image_result
+    try:
+        rows = scores["cases"]
+        if (not isinstance(rows, list) or len(rows) != len(IMAGES) * len(PROMPTS)
+                or any("blank" not in r or "text" not in r or len(r["other_photos"]) != len(IMAGES) - 1 for r in rows)):
+            raise ValueError
+        result = image_result(rows, "full")
+    except (KeyError, TypeError, AttributeError, ValueError, OverflowError):
+        return {"error": "malformed raw suite scores"}
+    return dict(scores, **result, would_pass=result["passed"])
+
+
+def raw_diagnostic(cv, report, argv, env, limited):
+    """Only append information to the already complete conversion report."""
+    start = time.monotonic()
+    try:
+        raw = raw_scores(argv, env, start, limited)
+    except subprocess.TimeoutExpired:
+        raw = {"error": "raw suite timed out"}
+    except (Exception, SystemExit) as exc:
+        raw = {"error": f"{type(exc).__name__}: {exc}"}
+    raw.update(information_only=True, seconds=round(time.monotonic() - start, 3))
+    report["image_raw"] = raw
+    with suppress(Exception, SystemExit):
+        cv.write_report(report)
+
+
 def run(cv, args, report, info, api, out_dir, cfg):
     out_dir = out_dir.resolve()
     sha = report["revision"]
@@ -273,7 +359,7 @@ def run(cv, args, report, info, api, out_dir, cfg):
     cv.verify_source(report, api, args.model, sha, snap, metadata, cached)
     stage("template")
     sys.path.insert(0, str(SCRIPTS))
-    from fixtures import ARCHIVE, IMAGES
+    from fixtures import ARCHIVE, IMAGES, comparison_fixtures
     from vision_ops import op_hist
 
     try:
@@ -438,25 +524,56 @@ def run(cv, args, report, info, api, out_dir, cfg):
                 args.reference = str(out_dir / "author_fp32.json")
                 reference_env["TEXT_REFERENCE"] = args.reference
             suite = out_dir / "suite_cpu.json"
-            suite_work = work / suite.name
             for path in [full, suite, *map(Path, reference_env.values())]:
                 path.unlink(missing_ok=True)
+
+            def suite_args(directory, output):
+                return [sys.executable, SCRIPTS / "suite_gate_vl.py", bundle, "--backend", "cpu",
+                        "--litert-lm", cli, "--full", full, "--fixtures", directory,
+                        "--tokenizer", snap, "--blank-control", "--out", output]
+
+            raw_argv = None
             try:
+                w, h = int(width), int(height)
+                pictures = comparison_fixtures(fixtures, work / f"fixtures_{size}", (w, h))
                 command([sys.executable, SCRIPTS / "hf_oracle_gen.py", full], raise_error=True,
-                        **reference_env, **env)
-                rc = command([sys.executable, SCRIPTS / "suite_gate_vl.py", bundle, "--backend", "cpu",
-                              "--litert-lm", cli, "--full", full, "--fixtures", fixtures,
-                              "--tokenizer", snap, "--blank-control", "--out", suite_work], check=False)
-                if not suite_work.is_file():
-                    raise ValueError(f"image suite exited {rc} without writing its scores")
-                scores = json.loads(suite_work.read_text())
-                scores["passed"] = scores["passed"] and rc == 0
-                suite_work.replace(suite)
-                report["image_gate"] = scores
+                        **reference_env, **dict(env, FIXTURES=str(pictures)))
+                suite_work = work / suite.name
+                try:
+                    rc = command(suite_args(pictures, suite_work), check=False)
+                    if not suite_work.is_file():
+                        raise ValueError(f"image suite exited {rc} without writing its scores")
+                    scores = json.loads(suite_work.read_text())
+                    scores["passed"] = scores["passed"] and rc == 0
+                    suite_work.replace(suite)
+                    report["image_gate"] = scores
+                except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+                    report["image_gate"] = {"passed": False, "error": str(exc)}
+                if pictures != fixtures:
+                    import PIL
+
+                    report["image_gate"].update(
+                        comparison="fixed input size", width=w, height=h, grid_thw=[1, h // 16, w // 16],
+                        merged_grid_hw=[h // 32, w // 32], resizer=f"Pillow {PIL.__version__} RGB bicubic stretch",
+                        original_sha256=fixture_hashes, derived_sha256={n: cv.sha256_file(pictures / n) for n in IMAGES},
+                        reference_sha256=cv.sha256_file(full), bundle_sha256=ident["sha256"],
+                        runtime=runtime_version(cli, tc), runtime_pixel_transform="not checked")
+                    # The oracle already stretches each original to exactly these pixels.
+                    # Reuse its answers and change only the attachments passed to the CLI.
+                    raw_argv = suite_args(fixtures, work / "suite_cpu_raw.json")
             except (subprocess.CalledProcessError, OSError, ValueError, KeyError) as e:
                 report["image_gate"] = {"passed": False, "error": str(e)}
             if reference_env and not Path(args.reference).is_file():
                 args.reference = None  # no source answers were written: score with the plain bar
             report["image_gate_seconds"] = round(time.monotonic() - image_start)
             cv.write_report(report)
+            if raw_argv is not None:
+                # Keep the private photos through finalization. Propagate its exit unchanged.
+                try:
+                    return cv.finish_conversion(args, report, out_dir, bundle, lock, lock_path, gate_backend="cpu")
+                except SystemExit as exc:
+                    if exc.code in (0, 1) and report["stage"] is None:
+                        raw_diagnostic(cv, report, raw_argv, dict(base_env, TMPDIR=temp),
+                                       getattr(args, "max_minutes", None))
+                    raise
     cv.finish_conversion(args, report, out_dir, bundle, lock, lock_path, gate_backend="cpu")

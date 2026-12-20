@@ -2361,6 +2361,8 @@ def run_plain_child(args, out_dir, bundle_stem, fused_work):
         from card_check import CAPPED_DEADLINE_ENV
 
         env[CAPPED_DEADLINE_ENV] = str(time.monotonic() + timeout_seconds)
+    if timeout_seconds is not None and getattr(args, "image_size", None) not in (None, "512x512"):
+        env[vlm_route.RAW_DEADLINE_ENV] = str(time.monotonic() + timeout_seconds)
     proc = subprocess.Popen([sys.executable, *sys.argv], env=env, start_new_session=True)
     try:
         code = proc.wait(timeout=timeout_seconds)

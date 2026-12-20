@@ -10,8 +10,7 @@ import os
 import sys
 
 import torch
-from PIL import Image
-from fixtures import IMAGES, PROMPTS
+from fixtures import IMAGES, PROMPTS, reference_image
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -86,8 +85,7 @@ def main():
 
   res = {"model": MODEL, "pos1d": POS1D, "n_new": N_NEW, "generation": GREEDY, "cases": []}
   for img_name in IMGS:
-    im = Image.open(os.path.join(FIXTURES, img_name)).convert("RGB")
-    im = im.resize(SIZE, Image.Resampling.BICUBIC)
+    im = reference_image(os.path.join(FIXTURES, img_name), SIZE)
     for prompt in PROMPTS:
       inputs = image_inputs(processor, im, prompt).to(DEVICE)
       with torch.no_grad():
