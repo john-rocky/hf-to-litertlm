@@ -4,6 +4,7 @@ import datetime
 import io
 import json
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -340,6 +341,31 @@ def test_phone_evidence(tmp_path, monkeypatch, changed):
             phone.main("mock", out, "cpu", "fp16")
         assert not calls
 
+
+
+def test_runner_output_is_not_named_like_a_model(tmp_path, monkeypatch):
+    # Phone guards size every file a shell command names with a model extension
+    # before it runs; the runner's output does not exist yet, so it must not look like one.
+    from diarization_work import phone
+
+    out = phone_setup(tmp_path, monkeypatch)
+    starts = []
+
+    def transport(cmd, **kwargs):
+        if cmd[3] == "shell" and "./runner" in cmd[4]:
+            starts.append(cmd[4].split())
+        if cmd[3] == "pull":
+            np.ones(1, "f").tofile(cmd[-1])
+        return subprocess.CompletedProcess(cmd, 0, "calls=1 median_ms=1")
+
+    monkeypatch.setattr(subprocess, "run", transport)
+    monkeypatch.setattr(phone, "score", lambda *a: dict(passed=True))
+    assert phone.main("mock", out, "cpu", "fp16") == 0
+    assert starts
+    model = re.compile(r"\.(?:litertlm|tflite|task|bin|gguf|pte|onnx|safetensors)$")
+    for words in starts:
+        assert model.search(words[-3]) and model.search(words[-4]), words
+        assert not model.search(words[-2]), words
 
 def test_local_yaml(monkeypatch, tmp_path):
     from huggingface_hub import HfApi

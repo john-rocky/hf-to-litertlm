@@ -139,7 +139,7 @@ def measure(serial, tmp, graphs, cfg, backend, variant, result):
         output = adb(
             "shell",
             f"cd {remote} && LD_LIBRARY_PATH={remote} ./runner {device} {remote} "
-            f"{stage}.tflite input.bin output.bin {nodes}",
+            f"{stage}.tflite input.bin output.raw {nodes}",
             invocation=True,
         )
         metrics = {
@@ -154,8 +154,8 @@ def measure(serial, tmp, graphs, cfg, backend, variant, result):
             metrics["ms_per_embedding"] = metrics["median_ms"] / len(cfg["classes"])
         summary["measurements"][stage] = metrics
         print(stage, device, metrics, flush=True)
-        adb("pull", remote + "/output.bin", tmp / "output.bin")
-        return np.fromfile(tmp / "output.bin", "<f4")
+        adb("pull", remote + "/output.raw", tmp / "output.raw")
+        return np.fromfile(tmp / "output.raw", "<f4")
 
     log.write_text("")
     created = False
