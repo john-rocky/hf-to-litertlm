@@ -361,8 +361,10 @@ def install_int4_scale_floor(report):
     report["decisions"]["int4_scale_floor"] = stats
     orig = uq.tensor_zp_scale_from_min_max
 
-    def floored(min_value, max_value, num_bits, symmetric, granularity, clipping_values=None, signed=True):
-        zp, scale = orig(min_value, max_value, num_bits, symmetric, granularity, clipping_values, signed=signed)
+    # Newer quantizers add keyword arguments (LiteRT-Torch 0.12 passes centered=); pass them through unchanged.
+    def floored(min_value, max_value, num_bits, symmetric, granularity, clipping_values=None, signed=True, **extra):
+        zp, scale = orig(min_value, max_value, num_bits, symmetric, granularity, clipping_values, signed=signed,
+                         **extra)
         if uq.is_blockwise(granularity) and num_bits == 4:
             if not symmetric:
                 raise ValueError("int4 scale floor: asymmetric blockwise int4 is not covered")

@@ -1467,3 +1467,28 @@ def test_fused_named_recipe_requires_digests(fused, monkeypatch):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_fused_int4_scale_floor_passes_newer_quantizer_keywords(monkeypatch):
+    np = pytest.importorskip("numpy")
+    calls = []
+
+    def zp_scale(min_value, max_value, num_bits, symmetric, granularity, clipping_values=None, signed=True,
+                 centered=False):
+        calls.append(centered)
+        return np.zeros(2, np.int32), np.array([0.0, 1.0], np.float32)
+
+    uq = SimpleNamespace(tensor_zp_scale_from_min_max=zp_scale, is_blockwise=lambda granularity: True)
+    algorithms = SimpleNamespace(uniform_quantize=SimpleNamespace(uniform_quantize_tensor=uq))
+    monkeypatch.setitem(sys.modules, "litert_quantizer", SimpleNamespace(algorithms=algorithms))
+    monkeypatch.setitem(sys.modules, "litert_quantizer.algorithms", algorithms)
+    monkeypatch.setitem(sys.modules, "litert_quantizer.algorithms.uniform_quantize", algorithms.uniform_quantize)
+    monkeypatch.setitem(sys.modules, "litert_quantizer.algorithms.uniform_quantize.uniform_quantize_tensor", uq)
+    report = {"decisions": {}}
+
+    gpu_form.install_int4_scale_floor(report)
+    _, scale = uq.tensor_zp_scale_from_min_max(None, None, 4, True, "block", centered=True)
+
+    assert calls == [True]
+    assert scale.tolist() == [2.0 ** -14, 1.0]
+    assert report["decisions"]["int4_scale_floor"]["scales"] == 1
