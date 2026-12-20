@@ -1856,7 +1856,7 @@ def stock_lfm2_conv(config, *, int4=False, gpu=False, tracker=None):
         # legacy CPU signature and the forward override below.
         from lfm2_moe import Lfm2MoeExtension
         with lfm2_moe_session_state():
-            yield partial(export_lfm2, tracker=tracker, gpu=False, model_extension=Lfm2MoeExtension())
+            yield partial(export_lfm2, tracker=tracker, gpu=False, promote=False, model_extension=Lfm2MoeExtension())
         return
     if config.get("model_type") != "lfm2":
         yield
@@ -1930,8 +1930,10 @@ def stock_lfm2_conv(config, *, int4=False, gpu=False, tracker=None):
         yield partial(export_lfm2, tracker=tracker, gpu=gpu)
 
 
-def export_lfm2(*, model, output_dir, tracker, gpu, **options):
-    """Run the stock text tasks with scalar promotion on the decoder artifact."""
+def export_lfm2(*, model, output_dir, tracker, gpu, promote=True, **options):
+    """Run the stock text tasks with scalar promotion on the decoder artifact.
+
+    promote=False skips the promotion: lfm2_moe is CPU only, and its router's TOPK_V2 takes a scalar k."""
     from dataclasses import fields, replace
     from tempfile import TemporaryDirectory
     from litert_quantizer import quantizer, recipe as recipes
@@ -1961,7 +1963,7 @@ def export_lfm2(*, model, output_dir, tracker, gpu, **options):
                 for index in graphs for op in decoder.subgraphs[index].operators
                 if hasattr(op.builtinOptions2, "decompositionSubgraphIndex")
             })
-        for index in sorted(graphs):
+        for index in sorted(graphs) if promote else ():
             promote_gpu_scalars(decoder, decoder.subgraphs[index])
         output = path.with_name(path.stem + "_quantized.tflite")
         qt.quantize().export_model(str(output), overwrite=True)

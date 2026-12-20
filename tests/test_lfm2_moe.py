@@ -64,6 +64,8 @@ class ShortConv(unittest.TestCase):
             self.assertFalse(options["apply_gpu_composites"])
             self.assertIsInstance(exporter.keywords["model_extension"], Lfm2MoeExtension)
             self.assertFalse(exporter.keywords["gpu"])
+            # The router's TOPK_V2 takes a scalar k, which the GPU scalar promotion refuses.
+            self.assertFalse(exporter.keywords["promote"])
             self.assertIs(type(extension.resolve_model_extension("lfm2")), type(dense))
 
     def test_new_session_clears_conv_state(self):
