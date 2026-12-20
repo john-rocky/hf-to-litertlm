@@ -164,12 +164,18 @@ def device(serial, remote, scratch, runner, libs, rows, variant, backend, dest):
         rc = runner_rc(output)
         runner_status = f"rc={rc}"
         if not rc:
-            try:
-                measurements = metrics(output, backend, len(rows))
-            except ValueError as exc:
-                errors.append(str(exc))
-            for i in range(len(rows)):
-                adb("pull", f"{remote}/clip{i}.json", scratch / f"clip{i}.json")
+            measurements = metrics(output, backend, len(rows))
+            outputs = [f"clip{i}.json" for i in range(len(rows))]
+            # Report a bad file on stdout so an adb failure remains distinguishable.
+            missing = adb(
+                "shell",
+                f"cd {remote} || exit 1; for f in {' '.join(outputs)}; do "
+                'if [ ! -f "$f" ] || [ ! -s "$f" ]; then echo "$f"; fi; done',
+            ).strip()
+            if missing:
+                raise ValueError(f"missing or empty runner output: {missing}")
+            for name in outputs:
+                adb("pull", f"{remote}/{name}", scratch / name)
     except ValueError as exc:
         errors.append(str(exc))
     except (OSError, subprocess.CalledProcessError) as exc:

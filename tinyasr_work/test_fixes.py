@@ -320,6 +320,9 @@ def test_phone_io_error(desk, capsys, monkeypatch, operation):
         "mkdir",
         "push",
         "shell",
+        "probe_disconnect",
+        "remote_missing",
+        "remote_empty",
         "runner",
         "marker",
         "duplicate",
@@ -344,6 +347,9 @@ def test_phone(desk, case):
     backend = "gpu" if case in ("gpu", "partial_gpu") else "cpu"
     variant = "fp32" if case == "cpu" else "fp16"
     calls = []
+    run_shell = subprocess.run
+    remote = desk / "device"
+    remote.mkdir()
 
     def simulate(cmd, **kw):
         assert cmd[:3] == ["adb", "-s", "serial"]
@@ -370,6 +376,16 @@ def test_phone(desk, case):
                 text += "TinyASR runner rc=0\n"
             if case == "carriage_return":
                 text = text.replace("rc=0\n", "rc=0\rjunk\n")
+        elif op == "shell" and src.startswith("cd "):
+            if case == "probe_disconnect":
+                return subprocess.CompletedProcess(cmd, 255, stdout=b"device offline")
+            for i in range(len(EXPECTED)):
+                if i == len(EXPECTED) - 1 and case == "remote_missing":
+                    continue
+                empty = i == len(EXPECTED) - 1 and case == "remote_empty"
+                (remote / f"clip{i}.json").write_text("" if empty else "{}")
+            # Execute the phone's actual file checks in the fake device directory.
+            return run_shell(["/bin/sh", "-c", src.replace(src.split()[1], ".")], cwd=remote, **kw)
         elif op == "shell" and src.startswith("mkdir ") and case == "mkdir":
             rc = 5
         elif op == "shell" and src.startswith("rm ") and case == "cleanup":
@@ -382,6 +398,7 @@ def test_phone(desk, case):
             if src.endswith(".tflite"):
                 assert Path(src).read_text() == Path(src).name and f".{variant}." in src
         elif op == "pull":
+            assert any(op == "shell" and s.startswith("cd ") and "./run " not in s for op, s in calls)
             path = Path(cmd[-1])
             i = int(path.stem[4:])
             result = dict(clip=i, length=2, ids=[12, 4])
@@ -410,12 +427,17 @@ def test_phone(desk, case):
     passed = case in ("cpu", "gpu", "replace")
     assert result["passed"] == passed and rc == int(not passed)
     assert any(src.startswith("rm ") for _, src in calls) == (case != "mkdir")
-    assert result["transport"] == "rc=" + str(dict(mkdir=5, push=4, shell=6, pull=8).get(case, 0))
+    assert result["transport"] == "rc=" + str(dict(mkdir=5, push=4, shell=6, probe_disconnect=255, pull=8).get(case, 0))
     if case == "runner":
         assert result["runner"] == "rc=7"
     if case == "cleanup":
         assert result["cleanup"] == "rc=9"
-    if case in ("runner", "marker", "duplicate", "shell", "carriage_return"):
+    if case in ("remote_missing", "remote_empty"):
+        assert result["runner"] == "rc=0" and "clip24.json" in result["error"]
+    if case in ("time", "rss", "delegate", "partial_gpu"):
+        assert result["error"] and result["measurements"] == {}
+    if case in ("runner", "marker", "duplicate", "shell", "carriage_return", "probe_disconnect",
+                "remote_missing", "remote_empty", "time", "rss", "delegate", "partial_gpu"):
         assert not any(op == "pull" for op, src in calls)
     if case == "carriage_return":
         assert b"TinyASR runner rc=0\rjunk\n" in (desk / "check/phone_fp16_cpu.log").read_bytes()
