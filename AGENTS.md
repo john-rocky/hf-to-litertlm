@@ -15,7 +15,6 @@ with Google.
 
 | Task | Do | Where |
 |---|---|---|
-| Convert a TinyASR Zipformer pack (GPL-3.0-or-later) | `python scripts/convert.py TelegramMessenger/TinyASR --revision 444b8ff30da9237f4b0e9532bf483d158dde40cb --pack en-es-it-pt --out out/tiny` exports FP32 and FP16 encoder, decoder and joiner graphs. Require identical PyTorch token IDs on all four FLEURS languages. Use the ASR environment for PyArrow. | `tinyasr_work/`, `out/tiny/check/comparison.json`, `bash tinyasr_work/phone_check.sh SERIAL out/tiny cpu fp16` |
 | Check whether the model is already converted | Look it up in the model table; each row links the Hugging Face repo and its recipe | README "Converted models" |
 | Convert a finetune, or any supported model, to a checked file | `python scripts/convert.py <org>/<model>` (`--int4` for the proven int4 recipe) | README "Convert a finetune" |
 | Convert with the pinned toolchain and record a lock (Hub commit, sha256 of every source file, the export call, every package version, the `.litertlm` file's section sha256) | `uv sync`, then `uv run python scripts/convert.py <org>/<model> [--revision <sha>] [--recipe int8\|int4]` → `out/<model>/<model>_<recipe>.litertlm` + `<model>.lock.json` (or, without a clone, `uvx hf-to-litertlm <org>/<model>` from PyPI: the same scripts and the `uv.lock` of the commit it was built from, output under `./out`); a failure ends in one `FAIL <stage>: … -> next: …` line | [docs/one-command-lock.md](docs/one-command-lock.md) |
