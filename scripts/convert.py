@@ -249,6 +249,7 @@ PY_METHOD_RE = re.compile(
 #     --backend cpu. (The GPU-delegable shipped models come from the per-model
 #     recipe in qwen35_work/, not from this stock path.)
 HYBRID_STOCK = {
+    "lfm2_moe": "litert_torch.generative.export_hf.model_ext.lfm2.short_conv",
     "qwen3_5": "litert_torch.generative.export_hf.model_ext.qwen3_5",
     "qwen3_5_text": "litert_torch.generative.export_hf.model_ext.qwen3_5",
 }
@@ -492,7 +493,7 @@ def extract_qwen3vl_text(report, model_id, cfg, out_dir, revision=None):
 # (Lfm2ShortConv.L_cache AttributeError) — pin transformers 5.14.x. Released
 # 0.9.4 emits ExecutorMetadata natively (measured 2026-08-25); the retrofit
 # then detects the existing section and no-ops.
-HYBRID_EXEC_RETROFIT = {"lfm2"}
+HYBRID_EXEC_RETROFIT = {"lfm2", "lfm2_moe"}
 
 
 def stock_gpu_options(model_type):
@@ -536,7 +537,19 @@ def hybrid_gate_backend(report, cfg):
     if not ext:
         return None
     import importlib.util
-    if importlib.util.find_spec(ext) is None:
+    if model_type == "lfm2_moe":
+        if report["recipe"] != "int8":
+            refuse(report, "unsupported_recipe",
+                   f"lfm2_moe supports CPU int8 only, got --recipe {report['recipe']}",
+                   "rerun with --recipe int8")
+        try:
+            available = importlib.util.find_spec(ext) is not None
+        except ModuleNotFoundError:
+            available = False
+        if not available:
+            refuse(report, "lfm2_short_conv_missing", "lfm2_moe needs the LFM2 short-conv extension",
+                   "use the pinned litert-torch 0.11.1 environment")
+    elif importlib.util.find_spec(ext) is None:
         refuse(report, "model_ext_missing",
                f"model_type {model_type} needs the {ext.rsplit('.', 1)[-1]} model_ext, "
                "which this litert-torch does not ship (the released 0.9.3 generic path "
@@ -1803,16 +1816,52 @@ def stock_qwen35_session_state(config):
 
 
 @contextmanager
+def lfm2_moe_session_state():
+    """Clear the short-conv state on the first prefill or decode of a new CPU session.
+
+    LiteRT-LM 0.18 can retain the previous Session's state at step zero; dense LFM2 clears it inside its conv
+    override, while lfm2_moe keeps the released conv forward, so the inputs are cleared here instead.
+    """
+    from unittest.mock import patch
+    import torch
+    from litert_torch.generative.export_hf.core.cache import LiteRTLMConvCacheLayer
+    from litert_torch.generative.export_hf.core.exportable_module import LiteRTExportableModuleForDecoderOnlyLM
+
+    adapt = LiteRTExportableModuleForDecoderOnlyLM.adapt_inputs
+
+    def adapt_inputs(self, *args, **kwargs):
+        inputs = adapt(self, *args, **kwargs)
+        start = inputs["cache_position"][0] == 0
+        for layer in inputs["past_key_values"].layers:
+            if isinstance(layer, LiteRTLMConvCacheLayer):
+                layer.conv_states = torch.where(start, 0.0, layer.conv_states)
+        return inputs
+
+    with patch.object(LiteRTExportableModuleForDecoderOnlyLM, "adapt_inputs", adapt_inputs):
+        yield
+
+
+@contextmanager
 def stock_lfm2_conv(config, *, int4=False, gpu=False, tracker=None):
     """Adapt ShortConv and select the LFM2 text exporter for every stock quantization recipe.
 
     The int4 keyword is retained for callers of the original context manager.
     """
+    from functools import partial
+
+    if config.get("model_type") == "lfm2_moe":
+        if gpu or int4:
+            raise ValueError("lfm2_moe supports CPU int8 only")
+        # Keep 0.11's channels-last conv cache. Only dense LFM2 needs the
+        # legacy CPU signature and the forward override below.
+        from lfm2_moe import Lfm2MoeExtension
+        with lfm2_moe_session_state():
+            yield partial(export_lfm2, tracker=tracker, gpu=False, model_extension=Lfm2MoeExtension())
+        return
     if config.get("model_type") != "lfm2":
         yield
         return
 
-    from functools import partial
     from unittest.mock import patch
     import torch
     from litert_torch.generative.export_hf.model_ext.lfm2.short_conv import Lfm2ShortConv
@@ -2757,7 +2806,7 @@ def convert_model(sources):
                          "Chotu-TTS defaults to float32 and supports int8 vocoder weights. BEN3 fp16 stores half-precision weights. Irodori and Caramel-2 default to fp16 and support float32. "
                          "VoxCPM2 defaults to float32. Its int8 and int4 recipes affect both LMs. "
                          "Parler-TTS defaults to float32. The stock export defaults to int8 (dynamic_wi8_afp32). "
-                         "int8-wo = int8 weights "
+                         "LFM2-MoE supports CPU int8 only. int8-wo = int8 weights "
                          "with float32 compute (weight_only_wi8_afp32); stock int4 = the "
                          "blockwise-32 OCTAV recipe with an int8 embedding; the pinned Aurora2 QAT int4 "
                          "recipe uses a blockwise-32 int4 token embedding; gpu = dynamic int8 for Quark, KLM-1.6 and Olala, "
@@ -4225,6 +4274,8 @@ def gpu_form_skip_reason(args, report):
         return f"task {task}"
     if decisions.get("route") == "gemma4_v2":
         return "route gemma4_v2"
+    if decisions.get("model_type") == "lfm2_moe":
+        return "lfm2_moe supports CPU int8 only"
     if args.recipe not in ("int8", "int4"):
         return f"recipe {args.recipe}"
     if report["status"] != "converted_pass":
