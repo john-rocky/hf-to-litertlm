@@ -870,7 +870,7 @@ def run_remote_writer(report, rc, model_id, revision, out_dir, name, quant):
     cmd = [sys.executable, str(REPO_ROOT / rc.script), str(snap), str(out_dir), "--recipe", quant, "--name", name]
     if family == "klm" and quant == "int8" and f"{model_id}@{revision}" in remote_code.KLM_GPU_INT8:
         cmd += ["--gpu-compatible-int8", "--source-id", f"{model_id}@{revision}"]
-    if family in ("olala", "aurora2", "minspark") or (family == "klm" and quant == "gpu"):
+    if family in ("olala", "aurora2", "minspark", "lfm3") or (family == "klm" and quant == "gpu"):
         cmd += ["--source-id", f"{model_id}@{revision}"]
     proc = subprocess.run(cmd, env=env, text=True)
     if proc.returncode:

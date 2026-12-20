@@ -86,6 +86,10 @@ KLM_15_MODEL = "e9f5a7abea076e445d82bd518fe20f84576627de"
 KLM_CHAT = "MinimaLabs/KLM-1.6-Chat@8fb7672abf4334913d92627c1bd2b568e0c7e5c1"
 KLM_GPU_INT8 = (KLM_BASE, KLM_15, KLM_CHAT)
 
+LFM3_17B = "LiquidAI/LFM3-1.7B@f72dfe953f534820b0cbbbff63b003fd2d43ced5"
+MINICO_M2 = "Mincofficial/Minico-M2-1.7B@70895d0acd87348ee0e38bd2a60c431a633ed956"
+MINICO_TEMPLATE = "8f976fdf8391d24f124d6b40a90ad1ca51d8b16fd2cfc0c2750787fcbbb9b271"
+
 
 AURORA2_BASE = "AuroraAI-Research/Aurora2-400M-A20M@f2e561d38b0c0c35e910c8a519f553b2831ffad4"
 AURORA2_SFT = "AuroraAI-Research/Aurora2-400M-A20M-SFT@80cffeaca6cf10e26ddd252bc14ddbae67c6aa20"
@@ -93,6 +97,34 @@ AURORA2_QAT = "AuroraAI-Research/Aurora2-400M-A20M-QAT@5d93093f2a7bb849ea566d38e
 
 
 RECIPES = {
+    "lfm3": Recipe(
+        script="lfm3_work/convert_lfm3.py",
+        recipes=("int8",),  # LiteRT-LM 0.20.x lacks the width-7 GPU short-convolution kernel.
+        code_blobs={"modeling_lfm3.py": "0ccffc7ed179c2e3aaa19ab93bba735abb1d124d",
+                    "configuration_lfm3.py": "a3cc0e726e8f4656f8468df5c8445f26e6dc8464",
+                    "lfm3_conv.py": "a1b67afdb605452f5a99751862863d5460a1fa69"},
+        measured=f"{LFM3_17B}: lfm3_work/lfm3_parity.py (8 questions and one 612-token prompt, greedy ids identical)",
+        leaves_out="positions beyond the 4096-token cache, packed-document resets, repetition penalty and min_p",
+        template_sha256="9587f19b9e5a7bff8fb919556267f33fa886c7dce6818a68fe074175b616a094",
+        pipeline_tag="text-generation",
+        reference={LFM3_17B: "lfm3_work/reference_8q.json"},
+        requires={"model_type": "lfm3", "architectures": ["Lfm3ForCausalLM"],
+                  "auto_map": {"AutoConfig": "configuration_lfm3.Lfm3Config",
+                               "AutoModel": "modeling_lfm3.Lfm3Model",
+                               "AutoModelForCausalLM": "modeling_lfm3.Lfm3ForCausalLM"},
+                  "vocab_size": 128000, "hidden_size": 2048, "intermediate_size": 7680,
+                  "bos_token_id": 124894, "eos_token_id": 124900, "pad_token_id": 124893,
+                  "num_hidden_layers": 24, "num_attention_heads": 16, "num_key_value_heads": 4,
+                  "head_dim": 128, "norm_eps": 1e-5, "use_sandwich_norm": True, "tie_word_embeddings": True,
+                  # the author's Lfm3Config reads tie_embedding over tie_word_embeddings; the writer always ties
+                  "tie_embedding": None,
+                  "conv_L_cache": 7, "conv_bias": False, "sliding_window": 256,
+                  "layer_types": ["conv", "conv", "full_attention", "conv"]
+                                 + ["sliding_attention", "conv", "full_attention", "conv"] * 5,
+                  "rope_parameters": {"full_attention": {"rope_type": "default", "rope_theta": 1000000.0,
+                                                         "partial_rotary_factor": 0.5},
+                                      "sliding_attention": {"rope_type": "default", "rope_theta": 10000}}},
+    ),
     "aurora2": Recipe(
         script="aurora2_5_work/convert_aurora.py",
         recipes=("int8", "gpu"),
@@ -382,6 +414,14 @@ def minspark_recipe(source):
                   "use a reviewed revision or measure its float32 continuations first")
 
 
+def lfm3_recipe(source):
+    rc = RECIPES["lfm3"]
+    # Minico adds a reasoning-effort system line and always opens <think>.
+    if source == MINICO_M2:
+        return replace(rc, template_sha256=MINICO_TEMPLATE)
+    return rc
+
+
 def klm_recipe(source):
     rc = RECIPES["klm"]
     if source == KLM_15:
@@ -461,6 +501,8 @@ def vet(model_type: str, cfg: dict, code_blobs: dict, pipeline_tag, template, so
         rc = minspark_recipe(source)
     elif model_type == "klm":
         rc = klm_recipe(source)
+    elif model_type == "lfm3":
+        rc = lfm3_recipe(source)
     elif model_type == "olala":
         rc = olala_recipe(source)
     elif model_type == "quark":

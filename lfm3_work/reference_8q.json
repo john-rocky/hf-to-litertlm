@@ -1,0 +1,88 @@
+{
+  "model": "LiquidAI/LFM3-1.7B",
+  "revision": "f72dfe953f534820b0cbbbff63b003fd2d43ced5",
+  "dtype": "float32",
+  "device": "cpu",
+  "max_new_tokens": 3200,
+  "repetition_penalty": 1.1,
+  "torch": "2.13.0+cu130",
+  "author_side": {
+    "torch": "2.10.0+cpu",
+    "transformers": "5.22.2"
+  },
+  "source": "author code (trust_remote_code), greedy, lfm3_work/lfm3_parity.py",
+  "prompts": [
+    {
+      "messages": [
+        {
+          "role": "user",
+          "content": "What is 17 + 25? Answer briefly."
+        }
+      ],
+      "decoded_text": "We need to answer the question: \"What is 17 + 25?\" This is a simple addition problem. 17 + 25 = 42. So I'll just give the brief answer.\n\nThus final: 42.</think>17 + 25 = **42**."
+    },
+    {
+      "messages": [
+        {
+          "role": "user",
+          "content": "What is the capital of Japan? Answer briefly."
+        }
+      ],
+      "decoded_text": "We need to answer: \"What is the capital of Japan?\" This is a straightforward factual question. The capital of Japan is Tokyo. I should answer briefly as requested. So just state \"Tokyo.\" Possibly add a tiny bit of context but keep it brief. Since the instruction says \"Answer briefly\", I'll give the direct answer.</think>The capital of Japan is **Tokyo**."
+    },
+    {
+      "messages": [
+        {
+          "role": "user",
+          "content": "What is the opposite of \"hot\"? Answer briefly."
+        }
+      ],
+      "decoded_text": "We need to answer: \"What is the opposite of 'hot'?\" This is a simple question about antonyms. The word \"hot\" can have multiple meanings: temperature (high heat) or intensity/emotion (passionate, intense). The opposite depends on context. Typically, in common usage, the opposite of hot (as in temperature) is cold. For emotional intensity, opposite might be cool or not hot? But generally, the most straightforward and widely accepted opposite for \"hot\" as a state of high temperature is \"cold\". So I'll go with that.\n\nThus, brief answer: Cold.</think>The opposite of \"hot\" is **cold**."
+    },
+    {
+      "messages": [
+        {
+          "role": "user",
+          "content": "How many days are in a week? Answer briefly."
+        }
+      ],
+      "decoded_text": "We need to answer the question: \"How many days are in a week?\" This is a straightforward factual question. A week typically consists of 7 days. So the answer is 7.\n\nThe instruction says: \"Answer briefly.\" So just give the number, maybe with a short sentence.\n\nThus final: There are 7 days in a week.</think>There are **7** days in a week."
+    },
+    {
+      "messages": [
+        {
+          "role": "user",
+          "content": "How do you say \"thank you\" in French? Answer briefly."
+        }
+      ],
+      "decoded_text": "We need to answer the question: \"How do you say 'thank you' in French? Answer briefly.\" So just give the translation. The common phrase is \"Merci\". Possibly also \"Je vous remercie\" but brief answer is \"Merci\". I'll provide that.</think>In French, \"thank you\" is **\"Merci\"** (formal/plural) or **\"Merci\"** alone works for both. For example: *\"Merci pour votre aide.\"*"
+    },
+    {
+      "messages": [
+        {
+          "role": "user",
+          "content": "What is 8 times 7? Answer briefly."
+        }
+      ],
+      "decoded_text": "We need to answer the question: \"What is 8 times 7? Answer briefly.\" This is a simple multiplication: 8 * 7 = 56. So I'll just give the answer concisely.</think>8 × 7 = **56**"
+    },
+    {
+      "messages": [
+        {
+          "role": "user",
+          "content": "Which is larger: 0.9 or 0.11? Answer briefly."
+        }
+      ],
+      "decoded_text": "We need to compare 0.9 and 0.11. Clearly, 0.9 = 0.90, which is greater than 0.11. So 0.9 is larger.\n\nThus answer: 0.9 is larger.</think>0.9 is larger because 0.9 = 0.90 > 0.11.\n\n\\boxed{0.9}"
+    },
+    {
+      "messages": [
+        {
+          "role": "user",
+          "content": "Complete the rhyme: \"Roses are red, violets are ___\" Answer briefly."
+        }
+      ],
+      "decoded_text": "We need to complete the rhyme: \"Roses are red, violets are ___\". This is a well-known nursery rhyme or common phrase. The typical completion is \"violet\" but with an adjective? Actually the classic line is \"Roses are red, tomatoes are green\" etc. But for violets: \"Violets are blue.\" Or sometimes \"violet eyes\"? Let's think.\n\nThe user asks: \"Complete the rhyme: 'Roses are red, violets are ___' Answer briefly.\" So we just need to give the missing word/phrase. Commonly, it's \"violet\" as in color? But \"violets are violet\" sounds odd. Usually the pattern is \"Roses are red, roses are not red...\" No. Wait, there is a famous poem: \"Roses are red, your lips are too small...\" Not that.\n\nMaybe they refer to the song \"Roses are Red\" by John Denver? That goes: \"Roses are red, my heart can't be blue / Violets are blue, and I'm feeling so blue...\" Hmm.\n\nLet me recall: There's a traditional rhyme: \"Roses are red, violets are blue, lilacs are purple, and blueberries are blue.\" Something like that. Yes, often used in children's songs: \"Roses are red, violets are blue, lilacs are purple, and blueberries are blue.\" So the answer is \"blue\".\n\nThus \"Roses are red, violets are blue.\" That fits the pattern of colors.\n\nSo answer: \"blue\". Briefly.\n\nI'll respond: \"blue.\" Possibly add \"they are blue\" but brief.\n\nThus final: \"blue.\"</think>**Blue.** (e.g., “Violets are blue.”)"
+    }
+  ]
+}
