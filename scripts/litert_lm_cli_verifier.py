@@ -56,10 +56,16 @@ def main(argv):
     if not cli:
         print("FAILED: litert-lm CLI not found", file=sys.stderr)
         return 127
+    # CPU runs keep the compiled weights in memory: with --cache no, XNNPACK packs the weights again
+    # for every signature, and a 27.3 GB Qwen3.6-27B int8 bundle was killed by the kernel at 125 GB
+    # RSS on a 126 GiB host. With --cache memory the same question peaked at 27.5 GB and answered the
+    # same (--cache disk also 27.5 GB, but it writes a 25.7 GB file beside the bundle). The GPU backend
+    # has no memory mode.
+    cache = "memory" if backend == "cpu" else "no"
     try:
         proc = subprocess.run(
             [cli, "run", model, "--prompt", prompt, "--backend", backend,
-             "--max-num-tokens", str(max_tokens), "--top-k", "1", "--cache", "no"],
+             "--max-num-tokens", str(max_tokens), "--top-k", "1", "--cache", cache],
             capture_output=True, text=True)
     except OSError as e:
         print(f"FAILED: could not start litert-lm CLI: {e}", file=sys.stderr)
