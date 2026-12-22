@@ -234,6 +234,11 @@
     "group": 2,
     "recipe": "REPRODUCE.md#nemotron-h-mamba2--mlp--attention-three-layer-kinds--and-the-registry-trap"
   },
+  "Nemotron-Labs-Cascade-3-30B-A3B": {
+    "task": "chat, thinking",
+    "group": 1,
+    "recipe": "REPRODUCE.md#nemotron-labs-cascade-3-30b-a3b--nemotron-3-nano-30b-a3bs-steps-on-another-checkpoint-of-the-same-architecture-the-same-pack-tensor-api-writer-and-file-check-with-the-checkpoints-own-chat-template-guarded-and-tokenizer-int4-blockwise-experts-int8-projections-and-lm_head-fp32-activations-a-4096-token-cache-for-litert-lm-0191-2026-12-19"
+  },
   "North-Micro-Vision-Instruct": {
     "task": "chat + image, 11 languages",
     "group": 3,

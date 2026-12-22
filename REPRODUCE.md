@@ -7002,3 +7002,20 @@ bash dexter_work/convert.sh WORK    # Linux x86-64; needs network, bash, uv, git
 - **Run end to end on 2026-12-17** (Linux x86-64 with AVX2): the four rebuilt files matched the published SHA-256. `dexter_work/check_cpu.py` then ran the published `run_dexter.py` on them, and all 12 test screenshots passed against the author's PyTorch. `dexter_work/README.md` gives the pass rule and the commands.
 - **Without AVX2:** in one run on such a CPU, two of the four files failed the checksum check, and the script stopped there.
 - **The trap:** without the rewrite, the graphs ran entirely on a Pixel 11 Pro's GPU and returned wrong predictions. `dexter_work/promote_rank4.py` gives selected operators four-dimensional operands. `dexter_work/README.md` lists the patterns.
+
+## Nemotron-Labs-Cascade-3-30B-A3B — Nemotron-3-Nano-30B-A3B's steps on another checkpoint of the same architecture: the same pack, Tensor API writer and file check, with the checkpoint's own chat template (guarded) and tokenizer, int4 blockwise experts, int8 projections and lm_head, fp32 activations, a 4,096-token cache, for LiteRT-LM 0.19.1 (2026-12-19)
+
+The steps are in [`nemotron_cascade3_30b_a3b_work/`](nemotron_cascade3_30b_a3b_work/) (its README). They convert [nvidia/Nemotron-Labs-Cascade-3-30B-A3B](https://huggingface.co/nvidia/Nemotron-Labs-Cascade-3-30B-A3B) at revision `69f8b672` (the OpenMDW 1.1 license; the architecture of Nemotron-3-Nano-30B-A3B: 52 layers, 23 Mamba-2, 23 mixture-of-experts with 128 experts of which 6 are used for each token, 6 attention) into the file of [litert-community/Nemotron-Labs-Cascade-3-30B-A3B](https://huggingface.co/litert-community/Nemotron-Labs-Cascade-3-30B-A3B), `nemotron_labs_cascade3_30b_a3b_mixed_int4_ekv4096.litertlm` (20,625,860,800 B). The pack, the writer and the check of the finished file are the scripts of [`nemotron3_nano_30b_a3b_work/`](nemotron3_nano_30b_a3b_work/) unchanged; the one script of its own is `make_litertlm.py`, for the checkpoint's tokenizer, chat template and `<think>` channel.
+
+| section | bytes | sha256 |
+|---|---:|---|
+| LlmMetadataProto (the checkpoint's chat template with its `messages[0]` read guarded for an empty list and a message's content given as a list of text parts read as text, stop tokens 2, 11 and `<\|im_end\|>\n`, the `generic_model` type, a `thought` channel, `max_num_tokens` 4096) | 11,180 | `432e611b7b31040eb7ce6732aa21bc5a2e4227496109210d230e3288ef734f48` |
+| ExecutorMetadataProto (58 states: 6 key and 6 value caches, 23 Mamba-2 convolution and 23 SSM states; the same bytes as the Nemotron-3-Nano-30B-A3B file's) | 3,913 | `52bac6b817d4115bfaf86d0e9895648b9288a8916364442c53f5cbadad7f4e26` |
+| HF_Tokenizer_Zlib (unpacks to the checkpoint's `tokenizer.json`, `3e2ca772…`) | 2,806,625 | `3be1c4bcbe9e03075b04b375241242c17310a3c71759070f69767ec0626621f1` |
+| TFLiteModel prefill_decode (`prefer_activation_type` fp32; signatures `prefill_128`, `prefill_1024`, `decode`) | 20,622,993,600 | `4e68c54c1238a78200de5e90be45ce9228d109dd216112ad0846e9c40b22474d` |
+
+(The sha256 of each section's bytes as stored in the file; `qwen3_30b_a3b_work/bundle_sections.py` prints this table. The whole file's sha256 is `b1807c7ac3d5bc2c21236ae3fe08489cfa6cae1baa1dd1bccf75b49dae46d809`; the container header carries a uuid and a creation time written at every build.)
+
+What ran: the published file was made on 2026-12-19 by these steps. On 2026-12-21 the README's steps ran end to end from an empty folder on an x86-64 Linux server: steps 0 to 2 with `nemotron3_nano_30b_a3b_work/` as it is here, then step 3 from their `nemotronh.tflite` with `nemotron_cascade3_30b_a3b_work/` as it is here. All four sections of the file it wrote have the sha256 in the table, and the file's own sha256 is another (`12655ec9…`): it differs from the published file only in 41 bytes of the container header, which carry the uuid and the creation time. The README gives that run's record.
+
+- How each part was checked: the README. Speeds and answers: the model card.
