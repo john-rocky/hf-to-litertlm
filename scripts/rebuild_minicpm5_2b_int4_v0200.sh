@@ -36,7 +36,7 @@ fetch() {
 # Bootstrap pip from a verified wheel. Both locks contain only direct wheel URLs.
 fetch pip.whl 382ff9f685ee3bc25864f820aa50505825f10f5458ffff07e30a6d96e5715cab \
     https://files.pythonhosted.org/packages/5d/95/6b5cb3461ea5673ba0995989746db58eb18b91b54dbf331e72f569540946/pip-26.1.2-py3-none-any.whl
-# The builders depend on backports.strenum even on Python 3.12. Its wheel declares <3.11.
+# ai-edge-litert and litert-converter require backports.strenum even on Python 3.12. Its wheel declares <3.11.
 for env in export pack; do
     python3.12 -m venv --without-pip "$env"
     PYTHONPATH="$work/pip.whl" "$env/bin/python" -m pip --isolated install \

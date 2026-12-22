@@ -163,6 +163,25 @@ Compare the five section hashes printed beside their expected values. The script
 
 Checked on 2026-12-16 (UTC) on an AMD Ryzen 7 5800X (Linux, x86-64) with Python 3.12.3, from a fresh copy of this repository with this entry's script and an empty home directory. The command exited 0 in 12 min 23 s with a peak resident size of 29.92 GiB, and all five sections matched (LlmMetadataProto `91d7f267…`, ExecutorMetadataProto `d09429dc…`, HF_Tokenizer_Zlib `61a39298…`, TFLiteModel `90c74689…`, TFLiteWeights `522115f3…`). Each build gets a fresh UUID and creation time, so its whole-file hash changes.
 
+## MiniCPM5-2B int4 with fused projections and GPTQ weights (2026-12-22)
+
+[`MiniCPM5-2B_int4_gptq_v0200.litertlm`](https://huggingface.co/litert-community/MiniCPM5-2B/blob/e3e9d26e21d7a8d9a8a7c42c6db73b2072d25da0/MiniCPM5-2B_int4_gptq_v0200.litertlm) (1,545,437,184 bytes, sha256 `11252e0f…`) is made from `MiniCPM5-2B_int4_v0200.litertlm` (its entry is above). The int8 token embedding, the norms, the metadata and the tokenizer keep their bytes. Two things change:
+
+- **Graph.** In every layer, one fully connected operator computes query, key and value, and the composite `odml.qkv_norm_rope` does the split, the rotary position embedding and the attention scale. A second one computes gate and up, followed by the composite `odml.swiglu`. MiniCPM5 has no norm on query and key, so the norm inside `odml.qkv_norm_rope` is set to cancel (`minicpm5_work/int4_gptq_v0200/composites.py` has the arithmetic). The decode graph has 560 operators instead of 1,489. The declared minimum stays LiteRT-LM 0.19.0.
+- **Weights.** The int4 weights of the fully connected operators are fitted with GPTQ, layer by layer.
+
+**This recipe rebuilds the graph and the container. It does not repeat the weight fit: the script copies the fitted int4 codes and scales from the published file.** The codes are in the TFLiteWeights section and the scales in TFLiteModel. A match of these two sections therefore shows that they were put in the right places, not that the fit can be repeated. The [model card](https://huggingface.co/litert-community/MiniCPM5-2B#conversion-notes) describes the fit and the text it was fitted on.
+
+Run from the repository root on Linux x86-64 with CPython 3.12, Bash, curl 7.71 or newer, tar and sha256sum. The CPU needs AVX2. Allow 8 GiB of RAM and 12 GiB of disk, and choose a fresh output directory.
+
+```sh
+bash scripts/rebuild_minicpm5_2b_int4_gptq_v0200.sh OUTDIR
+```
+
+The script downloads about 3.1 GB of model files, besides the packages, and checks every download by SHA-256. It pins `litert-community/MiniCPM5-2B` at `e3e9d26e` for both `_v0200` int4 files, the configuration and tokenizer of `openbmb/MiniCPM5-2B` at `42433e90` and litert-torch at `b242d058`. The Python packages come from `minicpm5_work/int4_v0200/*.lock`. It prints the sha256 of every section beside the expected value and stops if one differs. The header's UUID and creation time are new in each build, so the whole-file sha256 differs from `11252e0f…`. A successful run also prints torchao lines that begin with "Failed to load" and transformers lines that begin with "[ERROR]" and say "not documented".
+
+Checked on 2026-12-22 (UTC) on an AMD Ryzen 7 5800X (Linux, x86-64) with Python 3.12.3, from a fresh clone of this repository with this entry's script and an empty home directory. The command exited 0 in 3 min 18 s with a peak resident size of 3.96 GiB. All five sections matched (LlmMetadataProto `91d7f267…`, ExecutorMetadataProto `d09429dc…`, HF_Tokenizer_Zlib `61a39298…`, TFLiteModel `5c8c1146…`, TFLiteWeights `5e08db58…`).
+
 ## MiniCPM5-2B int8 with two prefill lengths (2026-12-16)
 
 `MiniCPM5-2B_int8_v0200.litertlm` (2,563,817,472 B, sha256 `b7e9f597…`), the second int8 file for [litert-community/MiniCPM5-2B](https://huggingface.co/litert-community/MiniCPM5-2B), keeps the decode graph, tokenizer and chat template of `MiniCPM5-2B_int8.litertlm` and replaces its prefill graph with two freshly exported ones, for 128 and 1,024 tokens, with GPU composites. All three graphs share one copy of the weights, in a TFLiteWeights section. The file declares LiteRT-LM 0.19.0 as its minimum.
