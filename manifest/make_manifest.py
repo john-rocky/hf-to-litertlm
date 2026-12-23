@@ -4,7 +4,7 @@
 Derived fields (sha256, size, sections, context_length, capabilities, thinking
 channel and control) are read from the HF API and from each bundle's header —
 two HTTP range requests per file, no weight download. Curated fields (quantization, backends,
-recommendations, measured rows, known issues) come from a hand-verified JSON
+platforms, recommendations, measured rows, known issues) come from a hand-verified JSON
 passed via --curated (see manifest/examples/ for finished manifests). The output is validated against manifest/litertlm_manifest.schema.json.
 
 The sampler hints in session_defaults (top_k, top_p, temperature) come from the
@@ -500,7 +500,7 @@ def lookup_sampler(base_model):
 # known_issues, requirements) stay in the manifest.
 BLOCK_SESSION_KEYS = ("top_k", "top_p", "temperature", "source", "max_num_tokens",
                       "request_timeout_s", "max_output_tokens_min")
-BLOCK_VARIANT_KEYS = ("file", "backends", "default_backend", "recommended",
+BLOCK_VARIANT_KEYS = ("file", "backends", "default_backend", "platforms", "recommended",
                       "context_length", "min_runtime_version", "checked")
 BLOCK_RECOMMENDED_KEYS = ("platform", "device_class", "soc", "backend")
 BLOCK_CHECKED_KEYS = ("device", "os", "backend", "runtime", "top_k", "top_p",
@@ -769,7 +769,7 @@ def main():
             file=sys.stderr)
 
   manifest = {
-      "manifest_schema": "0.1.5",
+      "manifest_schema": "0.1.6",
       "repo": args.repo,
       "generated": datetime.date.today().isoformat(),
       "generator": "make_manifest.py",

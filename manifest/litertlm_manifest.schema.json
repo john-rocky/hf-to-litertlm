@@ -87,6 +87,11 @@
             "items": {"enum": ["cpu", "gpu", "npu"]}
           },
           "default_backend": {"enum": ["cpu", "gpu", "npu"]},
+          "platforms": {
+            "type": "array",
+            "minItems": 1,
+            "items": {"enum": ["android", "ios", "macos", "windows", "linux"]}
+          },
           "min_runtime_version": {"type": "string"},
           "recommended": {
             "type": "array",

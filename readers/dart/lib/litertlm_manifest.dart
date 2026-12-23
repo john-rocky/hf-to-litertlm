@@ -110,6 +110,10 @@ class Variant {
   final String quantization;
   final List<String> backends;
   final String? defaultBackend;
+
+  /// The platforms this file is made for (manifest 0.1.6+), for example
+  /// `['macos']`. Null when the manifest has no list: every platform.
+  final List<String>? platforms;
   final String? minRuntimeVersion;
   final List<Recommendation> recommended;
   final List<String> platformNotes;
@@ -123,6 +127,7 @@ class Variant {
         quantization = j['quantization'] as String? ?? '',
         backends = _requireBackends(j),
         defaultBackend = j['default_backend'] as String?,
+        platforms = (j['platforms'] as List?)?.cast<String>().toList(),
         minRuntimeVersion = j['min_runtime_version'] as String?,
         recommended = ((j['recommended'] as List?) ?? const [])
             .map((e) => Recommendation.fromJson(e as Map<String, dynamic>))
@@ -214,14 +219,17 @@ class LitertlmManifest {
   /// Pick the variant + backend for a device. v0.1 algorithm, deterministic —
   /// identical to the TypeScript reference:
   ///
-  /// 1. An explicit [backend] request is a filter, not a score: only variants
+  /// 1. A variant with `platforms` (manifest 0.1.6+) competes only when
+  ///    [platform] is in that list; with no platform requested it does not
+  ///    compete. When this leaves no variant at all, all of them compete.
+  /// 2. An explicit [backend] request is a filter, not a score: only variants
   ///    listing it compete, the result keeps that backend, and resolve()
-  ///    returns null when no variant lists it — it never substitutes another
-  ///    backend.
-  /// 2. A variant with a `recommended` entry matching [platform] wins;
+  ///    returns null when no competing variant lists it — it never substitutes
+  ///    another backend.
+  /// 3. A variant with a `recommended` entry matching [platform] wins;
   ///    matching [deviceClass] too ranks higher. When a backend was requested,
   ///    only recommendations naming that backend count.
-  /// 3. Otherwise the smallest variant (by size_bytes), on the requested
+  /// 4. Otherwise the smallest variant (by size_bytes), on the requested
   ///    backend (else its default_backend, else the first listed backend).
   ///
   /// Ties break toward the smaller file. Never returns a backend absent from
@@ -229,8 +237,12 @@ class LitertlmManifest {
   /// unlisted backend are ignored.
   Resolution? resolve(
       {String? platform, String? backend, String? deviceClass, String? revision}) {
+    // Null platforms = every platform. If every variant is made for other platforms, all compete.
+    final onPlatform = variants
+        .where((v) => v.platforms == null || v.platforms!.contains(platform))
+        .toList();
     // Public backend lists can be mutated after parsing; an empty list cannot compete.
-    final candidates = variants
+    final candidates = (onPlatform.isNotEmpty ? onPlatform : variants)
         .where((v) => v.backends.isNotEmpty &&
             (backend == null || v.backends.contains(backend)))
         .toList();

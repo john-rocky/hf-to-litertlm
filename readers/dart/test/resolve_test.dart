@@ -178,7 +178,7 @@ void main() {
         throwsFormatException);
   });
 
-  test('parse checks string-list elements eagerly: a non-string in backends, '
+  test('parse checks string-list elements eagerly: a non-string in backends, platforms, '
       'platform_notes or known_issues fails at parse, not inside resolve()', () {
     Map<String, dynamic> withVariant(Map<String, dynamic> v) => {
           'manifest_schema': '0.1.0',
@@ -189,6 +189,8 @@ void main() {
         };
     for (final v in <Map<String, dynamic>>[
       {'file': 'a.litertlm', 'quantization': 'q', 'backends': ['cpu', 42]},
+      {'file': 'a.litertlm', 'quantization': 'q', 'backends': ['cpu'], 'platforms': ['macos', 42]},
+      {'file': 'a.litertlm', 'quantization': 'q', 'backends': ['cpu'], 'platforms': 'macos'},
       {
         'file': 'a.litertlm',
         'quantization': 'q',
@@ -346,5 +348,79 @@ void main() {
     final r = lfm.resolve(platform: 'android')!;
     expect(r.variant.sha256, matches(RegExp(r'^[0-9a-f]{64}$')));
     expect(r.variant.sizeBytes, greaterThan(0));
+  });
+
+  // A repo with one file for every platform and a smaller one made for a Mac's GPU.
+  const general = <String, dynamic>{
+    'file': 'model.litertlm', 'quantization': 'int4', 'backends': ['cpu', 'gpu'],
+    'default_backend': 'cpu', 'size_bytes': 1000,
+  };
+  const macFile = <String, dynamic>{
+    'file': 'model_mac_gpu.litertlm', 'quantization': 'int4', 'backends': ['gpu'],
+    'default_backend': 'gpu', 'size_bytes': 900, 'platforms': ['macos'],
+  };
+  LitertlmManifest repoWith(List<Map<String, dynamic>> variants) => LitertlmManifest.fromJson(
+      {...fixture(), 'manifest_schema': '0.1.6', 'variants': variants});
+
+  test('0.1.6 platforms: named and in the list, the file competes like any other', () {
+    final r = repoWith([general, macFile]).resolve(platform: 'macos')!;
+    expect(r.file, macFile['file']);
+    expect(r.backend, 'gpu');
+    expect(r.variant.platforms, ['macos']);
+    expect(repoWith([general]).variants.single.platforms, isNull);
+    final two = {...macFile, 'platforms': ['macos', 'ios']};
+    expect(repoWith([general, two]).resolve(platform: 'ios')!.file, macFile['file']);
+    // The list admits the file, it does not prefer it: another file's recommendation still wins.
+    final recommended = {
+      ...general,
+      'recommended': [{'platform': 'macos', 'backend': 'cpu'}],
+    };
+    expect(repoWith([recommended, macFile]).resolve(platform: 'macos')!.file, general['file']);
+  });
+
+  test('0.1.6 platforms: named and not in the list, the file is left out with its recommendations', () {
+    final misplaced = {
+      ...macFile,
+      'recommended': [
+        for (final p in ['android', 'ios', 'windows', 'linux']) {'platform': p, 'backend': 'gpu'},
+      ],
+    };
+    for (final platform in ['android', 'ios', 'windows', 'linux']) {
+      for (final v in [macFile, misplaced]) {
+        final r = repoWith([general, v]).resolve(platform: platform)!;
+        expect(r.file, general['file']);
+        expect(r.backend, 'cpu');
+      }
+    }
+  });
+
+  test('0.1.6 platforms: no platform named, the file is left out', () {
+    final m = repoWith([general, macFile]);
+    expect(m.resolve()!.file, general['file']);
+    expect(m.resolve(deviceClass: 'laptop')!.file, general['file']);
+  });
+
+  test('0.1.6 platforms: only files made for other platforms in the repo -> all of them compete', () {
+    final windowsFile = {
+      ...macFile,
+      'file': 'model_windows_gpu.litertlm', 'size_bytes': 950, 'platforms': ['windows'],
+    };
+    final m = repoWith([windowsFile, macFile]);
+    expect(m.resolve(platform: 'windows')!.file, windowsFile['file']);
+    expect(m.resolve(platform: 'linux')!.file, macFile['file']);
+    expect(m.resolve()!.file, macFile['file']);
+    expect(m.resolve(platform: 'linux', backend: 'cpu'), isNull);
+  });
+
+  test('0.1.6 platforms: an explicit backend stays a filter, null when only a left-out file lists it', () {
+    final both = repoWith([general, macFile]);
+    expect(both.resolve(platform: 'macos', backend: 'gpu')!.file, macFile['file']);
+    expect(both.resolve(platform: 'macos', backend: 'cpu')!.file, general['file']);
+    expect(both.resolve(platform: 'windows', backend: 'gpu')!.file, general['file']);
+    expect(both.resolve(backend: 'gpu')!.file, general['file']);
+    final cpuOnly = repoWith([{...general, 'backends': ['cpu']}, macFile]);
+    expect(cpuOnly.resolve(platform: 'macos', backend: 'gpu')!.file, macFile['file']);
+    expect(cpuOnly.resolve(platform: 'windows', backend: 'gpu'), isNull);
+    expect(cpuOnly.resolve(backend: 'gpu'), isNull);
   });
 }

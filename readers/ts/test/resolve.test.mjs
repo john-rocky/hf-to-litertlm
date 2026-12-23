@@ -162,7 +162,7 @@ test("parse rejects a variant with no backends (schema minItems: 1)", () => {
   );
 });
 
-test("parse checks string-list elements eagerly: a non-string in backends, platform_notes or known_issues fails at parse", () => {
+test("parse checks string-list elements eagerly: a non-string in backends, platforms, platform_notes or known_issues fails at parse", () => {
   const withVariant = (v) => ({
     manifest_schema: "0.1.0",
     repo: "t/x",
@@ -172,6 +172,8 @@ test("parse checks string-list elements eagerly: a non-string in backends, platf
   });
   for (const v of [
     { file: "a.litertlm", quantization: "q", backends: ["cpu", 42] },
+    { file: "a.litertlm", quantization: "q", backends: ["cpu"], platforms: ["macos", 42] },
+    { file: "a.litertlm", quantization: "q", backends: ["cpu"], platforms: "macos" },
     { file: "a.litertlm", quantization: "q", backends: ["cpu"], requirements: { platform_notes: ["ok", 42] } },
     { file: "a.litertlm", quantization: "q", backends: ["cpu"], known_issues: ["ok", 42] },
   ]) {
@@ -287,4 +289,66 @@ test("nested variant paths keep their structure in the url", () => {
     resolve(m).url,
     "https://huggingface.co/test/nested/resolve/main/int4/model%20v2.litertlm",
   );
+});
+
+// A repo with one file for every platform and a smaller one made for a Mac's GPU.
+const general = {
+  file: "model.litertlm", quantization: "int4", backends: ["cpu", "gpu"], default_backend: "cpu", size_bytes: 1000,
+};
+const macFile = {
+  file: "model_mac_gpu.litertlm", quantization: "int4", backends: ["gpu"], default_backend: "gpu", size_bytes: 900,
+  platforms: ["macos"],
+};
+const repoWith = (...variants) => parseManifest({ ...fixture(), manifest_schema: "0.1.6", variants });
+
+test("0.1.6 platforms: named and in the list, the file competes like any other", () => {
+  const r = resolve(repoWith(general, macFile), { platform: "macos" });
+  assert.equal(r.file, macFile.file);
+  assert.equal(r.backend, "gpu");
+  assert.deepEqual(r.variant.platforms, ["macos"]);
+  const two = { ...macFile, platforms: ["macos", "ios"] };
+  assert.equal(resolve(repoWith(general, two), { platform: "ios" }).file, macFile.file);
+  // The list admits the file, it does not prefer it: another file's recommendation still wins.
+  const recommended = { ...general, recommended: [{ platform: "macos", backend: "cpu" }] };
+  assert.equal(resolve(repoWith(recommended, macFile), { platform: "macos" }).file, general.file);
+});
+
+test("0.1.6 platforms: named and not in the list, the file is left out with its recommendations", () => {
+  const misplaced = {
+    ...macFile, recommended: ["android", "ios", "windows", "linux"].map((platform) => ({ platform, backend: "gpu" })),
+  };
+  for (const platform of ["android", "ios", "windows", "linux"]) {
+    for (const v of [macFile, misplaced]) {
+      const r = resolve(repoWith(general, v), { platform });
+      assert.equal(r.file, general.file);
+      assert.equal(r.backend, "cpu");
+    }
+  }
+});
+
+test("0.1.6 platforms: no platform named, the file is left out", () => {
+  const m = repoWith(general, macFile);
+  assert.equal(resolve(m).file, general.file);
+  assert.equal(resolve(m, { deviceClass: "laptop" }).file, general.file);
+});
+
+test("0.1.6 platforms: only files made for other platforms in the repo -> all of them compete", () => {
+  const windowsFile = { ...macFile, file: "model_windows_gpu.litertlm", size_bytes: 950, platforms: ["windows"] };
+  const m = repoWith(windowsFile, macFile);
+  assert.equal(resolve(m, { platform: "windows" }).file, windowsFile.file);
+  assert.equal(resolve(m, { platform: "linux" }).file, macFile.file);
+  assert.equal(resolve(m).file, macFile.file);
+  assert.equal(resolve(m, { platform: "linux", backend: "cpu" }), null);
+});
+
+test("0.1.6 platforms: an explicit backend stays a filter, null when only a left-out file lists it", () => {
+  const both = repoWith(general, macFile);
+  assert.equal(resolve(both, { platform: "macos", backend: "gpu" }).file, macFile.file);
+  assert.equal(resolve(both, { platform: "macos", backend: "cpu" }).file, general.file);
+  assert.equal(resolve(both, { platform: "windows", backend: "gpu" }).file, general.file);
+  assert.equal(resolve(both, { backend: "gpu" }).file, general.file);
+  const cpuOnly = repoWith({ ...general, backends: ["cpu"] }, macFile);
+  assert.equal(resolve(cpuOnly, { platform: "macos", backend: "gpu" }).file, macFile.file);
+  assert.equal(resolve(cpuOnly, { platform: "windows", backend: "gpu" }), null);
+  assert.equal(resolve(cpuOnly, { backend: "gpu" }), null);
 });

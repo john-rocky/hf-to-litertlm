@@ -71,6 +71,8 @@ export interface Variant {
   quantization: string;
   backends: Backend[];
   default_backend?: Backend;
+  /** The platforms this file is made for (manifest 0.1.6+); absent = every platform. */
+  platforms?: Platform[];
   min_runtime_version?: string;
   recommended?: Recommendation[];
   requirements?: { peak_ram_mb?: number; platform_notes?: string[] };
@@ -106,7 +108,7 @@ export interface ResolveOptions {
   platform?: Platform;
   /**
    * Explicit backend request. A filter, not a preference: only variants listing
-   * it are considered, and resolve() returns null when none does.
+   * it are considered, and resolve() returns null when no competing variant lists it.
    */
   backend?: Backend;
   deviceClass?: string;
@@ -155,6 +157,7 @@ export function parseManifest(input: string | object): Manifest {
     // before it can reach a resolve() result (same rule as the Dart reader).
     const lists: [string, unknown][] = [
       ["backends", v.backends],
+      ["platforms", v.platforms],
       ["requirements.platform_notes", v.requirements?.platform_notes],
       ["known_issues", v.known_issues],
     ];
@@ -190,13 +193,16 @@ interface Scored {
 /**
  * Pick the variant + backend for a device. v0.1 algorithm, deterministic:
  *
- * 1. An explicit `backend` request is a filter, not a score: only variants
+ * 1. A variant with `platforms` (manifest 0.1.6+) competes only when the
+ *    requested platform is in that list; with no platform requested it does not
+ *    compete. When this leaves no variant at all, all of them compete.
+ * 2. An explicit `backend` request is a filter, not a score: only variants
  *    listing it compete, the result keeps that backend, and resolve() returns
- *    null when no variant lists it — it never substitutes another backend.
- * 2. A variant with a `recommended` entry matching the requested platform wins;
+ *    null when no competing variant lists it — it never substitutes another backend.
+ * 3. A variant with a `recommended` entry matching the requested platform wins;
  *    matching device_class too ranks higher. When a backend was requested,
  *    only recommendations naming that backend count.
- * 3. Otherwise the smallest variant (by size_bytes), on the requested backend
+ * 4. Otherwise the smallest variant (by size_bytes), on the requested backend
  *    (else its default_backend, else the first listed backend).
  *
  * Ties break toward the smaller file. The resolver never returns a backend
@@ -205,8 +211,12 @@ interface Scored {
  */
 export function resolve(manifest: Manifest, opts: ResolveOptions = {}): Resolution | null {
   const requested = opts.backend;
+  // Absent platforms = every platform. If every variant is made for other platforms, all compete.
+  const onPlatform = manifest.variants.filter(
+    (v) => !v.platforms || (opts.platform !== undefined && v.platforms.includes(opts.platform)),
+  );
   // Also exclude empty lists in manually constructed or subsequently mutated manifests.
-  const candidates = manifest.variants.filter(
+  const candidates = (onPlatform.length > 0 ? onPlatform : manifest.variants).filter(
     (v) => v.backends.length > 0 && (!requested || v.backends.includes(requested)),
   );
   if (candidates.length === 0) return null;

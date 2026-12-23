@@ -1,4 +1,4 @@
-"""Port of readers/ts/test/resolve.test.mjs (25 tests) to unittest.
+"""Port of readers/ts/test/resolve.test.mjs (30 tests) to unittest.
 
 Run from this directory with nothing installed:
 
@@ -49,6 +49,28 @@ def fixture():
         "model": {"display_name": "Fixture"},
         "variants": [{"file": "model.litertlm", "quantization": "int4", "backends": ["cpu"]}],
     }
+
+
+# A repo with one file for every platform and a smaller one made for a Mac's GPU.
+GENERAL = {
+    "file": "model.litertlm",
+    "quantization": "int4",
+    "backends": ["cpu", "gpu"],
+    "default_backend": "cpu",
+    "size_bytes": 1000,
+}
+MAC_FILE = {
+    "file": "model_mac_gpu.litertlm",
+    "quantization": "int4",
+    "backends": ["gpu"],
+    "default_backend": "gpu",
+    "size_bytes": 900,
+    "platforms": ["macos"],
+}
+
+
+def repo_with(*variants):
+    return parse_manifest({**fixture(), "manifest_schema": "0.1.6", "variants": list(variants)})
 
 
 class FakeResponse:
@@ -238,9 +260,11 @@ class ResolveTests(unittest.TestCase):
             parse_manifest({**base, "variants": [{"file": "a.litertlm", "quantization": "q"}]})
 
     def test_parse_checks_string_list_elements_eagerly(self):
-        """parse checks string-list elements eagerly: a non-string in backends, platform_notes or known_issues fails at parse"""
+        """parse checks string-list elements eagerly: a non-string in backends, platforms, platform_notes or known_issues fails at parse"""
         cases = [
             {"file": "a.litertlm", "quantization": "q", "backends": ["cpu", 42]},
+            {"file": "a.litertlm", "quantization": "q", "backends": ["cpu"], "platforms": ["macos", 42]},
+            {"file": "a.litertlm", "quantization": "q", "backends": ["cpu"], "platforms": "macos"},
             {
                 "file": "a.litertlm",
                 "quantization": "q",
@@ -393,6 +417,63 @@ class ResolveTests(unittest.TestCase):
             resolve(m).url,
             "https://huggingface.co/test/nested/resolve/main/int4/model%20v2.litertlm",
         )
+
+    def test_platforms_named_and_in_the_list(self):
+        """0.1.6 platforms: named and in the list, the file competes like any other"""
+        r = resolve(repo_with(GENERAL, MAC_FILE), platform="macos")
+        self.assertEqual(r.file, MAC_FILE["file"])
+        self.assertEqual(r.backend, "gpu")
+        self.assertEqual(r.variant["platforms"], ["macos"])
+        two = {**MAC_FILE, "platforms": ["macos", "ios"]}
+        self.assertEqual(resolve(repo_with(GENERAL, two), platform="ios").file, MAC_FILE["file"])
+        # The list admits the file, it does not prefer it: another file's recommendation still wins.
+        recommended = {**GENERAL, "recommended": [{"platform": "macos", "backend": "cpu"}]}
+        self.assertEqual(
+            resolve(repo_with(recommended, MAC_FILE), platform="macos").file, GENERAL["file"]
+        )
+
+    def test_platforms_named_and_not_in_the_list(self):
+        """0.1.6 platforms: named and not in the list, the file is left out with its recommendations"""
+        others = ("android", "ios", "windows", "linux")
+        misplaced = {**MAC_FILE, "recommended": [{"platform": p, "backend": "gpu"} for p in others]}
+        for platform in others:
+            for v in (MAC_FILE, misplaced):
+                with self.subTest(platform=platform, recommended=v is misplaced):
+                    r = resolve(repo_with(GENERAL, v), platform=platform)
+                    self.assertEqual(r.file, GENERAL["file"])
+                    self.assertEqual(r.backend, "cpu")
+
+    def test_platforms_no_platform_named(self):
+        """0.1.6 platforms: no platform named, the file is left out"""
+        m = repo_with(GENERAL, MAC_FILE)
+        self.assertEqual(resolve(m).file, GENERAL["file"])
+        self.assertEqual(resolve(m, device_class="laptop").file, GENERAL["file"])
+
+    def test_platforms_only_files_made_for_other_platforms(self):
+        """0.1.6 platforms: only files made for other platforms in the repo -> all of them compete"""
+        windows_file = {
+            **MAC_FILE,
+            "file": "model_windows_gpu.litertlm",
+            "size_bytes": 950,
+            "platforms": ["windows"],
+        }
+        m = repo_with(windows_file, MAC_FILE)
+        self.assertEqual(resolve(m, platform="windows").file, windows_file["file"])
+        self.assertEqual(resolve(m, platform="linux").file, MAC_FILE["file"])
+        self.assertEqual(resolve(m).file, MAC_FILE["file"])
+        self.assertIsNone(resolve(m, platform="linux", backend="cpu"))
+
+    def test_platforms_with_an_explicit_backend(self):
+        """0.1.6 platforms: an explicit backend stays a filter, null when only a left-out file lists it"""
+        both = repo_with(GENERAL, MAC_FILE)
+        self.assertEqual(resolve(both, platform="macos", backend="gpu").file, MAC_FILE["file"])
+        self.assertEqual(resolve(both, platform="macos", backend="cpu").file, GENERAL["file"])
+        self.assertEqual(resolve(both, platform="windows", backend="gpu").file, GENERAL["file"])
+        self.assertEqual(resolve(both, backend="gpu").file, GENERAL["file"])
+        cpu_only = repo_with({**GENERAL, "backends": ["cpu"]}, MAC_FILE)
+        self.assertEqual(resolve(cpu_only, platform="macos", backend="gpu").file, MAC_FILE["file"])
+        self.assertIsNone(resolve(cpu_only, platform="windows", backend="gpu"))
+        self.assertIsNone(resolve(cpu_only, backend="gpu"))
 
 
 if __name__ == "__main__":

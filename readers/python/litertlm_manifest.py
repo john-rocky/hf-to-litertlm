@@ -136,6 +136,7 @@ def parse_manifest(text_or_dict: Union[str, bytes, dict[str, Any]]) -> Manifest:
         requirements = v.get("requirements")
         lists = [
             ("backends", backends),
+            ("platforms", v.get("platforms", _MISSING)),
             (
                 "requirements.platform_notes",
                 requirements.get("platform_notes", _MISSING) if isinstance(requirements, dict) else _MISSING,
@@ -176,13 +177,16 @@ def resolve(
 ) -> Optional[Resolution]:
     """Pick the variant + backend for a device. v0.1 algorithm, deterministic:
 
-    1. An explicit ``backend`` request is a filter, not a score: only variants
+    1. A variant with ``platforms`` (manifest 0.1.6+) competes only when the
+       requested platform is in that list; with no platform requested it does not
+       compete. When this leaves no variant at all, all of them compete.
+    2. An explicit ``backend`` request is a filter, not a score: only variants
        listing it compete, the result keeps that backend, and ``resolve`` returns
-       None when no variant lists it. It never substitutes another backend.
-    2. A variant with a ``recommended`` entry matching the requested platform wins;
+       None when no competing variant lists it. It never substitutes another backend.
+    3. A variant with a ``recommended`` entry matching the requested platform wins;
        matching ``device_class`` too ranks higher. When a backend was requested,
        only recommendations naming that backend count.
-    3. Otherwise the smallest variant (by ``size_bytes``), on the requested backend
+    4. Otherwise the smallest variant (by ``size_bytes``), on the requested backend
        (else its ``default_backend``, else the first listed backend).
 
     Ties break toward the smaller file. The resolver never returns a backend
@@ -190,10 +194,14 @@ def resolve(
     an unlisted backend are ignored.
     """
     requested = backend
+    # Absent platforms = every platform. If every variant is made for other platforms, all compete.
+    on_platform = [
+        v for v in manifest.variants if v.get("platforms") is None or platform in v["platforms"]
+    ]
     # Also exclude empty lists in manually constructed or subsequently mutated manifests.
     candidates = [
         v
-        for v in manifest.variants
+        for v in on_platform or manifest.variants
         if len(v["backends"]) > 0 and (not requested or requested in v["backends"])
     ]
     if not candidates:

@@ -3,7 +3,8 @@
 looked up in the source model (generation_config.json, then the card's text,
 then a code example in the card; nothing on a conflict) and the model card's
 `litert_lm:` block (a projection of the manifest, written as YAML that reads
-back as written). The Hub is replaced by a dict of answers. No network.
+back as written; `platforms` with it, 0.1.6). The Hub is replaced by a dict of
+answers. No network.
 
     python manifest/test_card_block.py
 """
@@ -180,6 +181,16 @@ class CardBlock(unittest.TestCase):
     for kept_out in ("sha256", "size_bytes", "reason", "notes", "measured",
                      "known_issues", "sections", "private"):
       self.assertNotIn(kept_out, text)
+
+  def test_platforms(self):
+    # 0.1.6: an app that picks a file from the block needs the list too
+    m = manifest()
+    m["variants"][1]["platforms"] = ["macos"]
+    block = mm.card_block(m)
+    first, second = block["litert_lm"]["variants"]
+    self.assertNotIn("platforms", first)
+    self.assertEqual(second["platforms"], ["macos"])
+    self.assertIn("      platforms: [macos]", mm.yaml_lines(block))
 
   @unittest.skipIf(yaml is None, "pyyaml not installed")
   def test_yaml_reads_back(self):

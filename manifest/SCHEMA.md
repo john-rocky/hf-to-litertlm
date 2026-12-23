@@ -1,6 +1,6 @@
 # litertlm_manifest.json — a deployment manifest for `.litertlm` model repos
 
-**Status: v0.1 draft (2026-08-24; 0.1.5 as of 2026-11-08).** One `litertlm_manifest.json` at the root of a Hugging Face
+**Status: v0.1 draft (2026-08-24; 0.1.6 as of 2026-12-24).** One `litertlm_manifest.json` at the root of a Hugging Face
 model repo describes every `.litertlm` file the repo ships: which backends each file targets,
 which file a given device should pick, what it needs (runtime version, RAM), and how fast it
 actually runs — with measured numbers, not claims.
@@ -162,7 +162,7 @@ Readers treat an absent or unknown value as no statement.
 
 ## `variants[]` — one entry per `.litertlm` file
 
-Order: the curated file's `variants` as it lists them (its first is the default a reader takes), then any other file of the repo by name.
+Order: the curated file's `variants` as it lists them, then any other file of the repo by name. A reader does not pick by this order (see the resolution rule below).
 
 | field | source | meaning |
 |---|---|---|
@@ -172,6 +172,7 @@ Order: the curated file's `variants` as it lists them (its first is the default 
 | `quantization` | curated | recipe, honestly stated (e.g. `int4 block-32 linears, fp32 activations`) |
 | `backends` | curated (checked against bundle `backend_constraint` when present) | backends this file is *verified to generate* on — not merely load |
 | `default_backend` | curated | what to pick with no device knowledge |
+| `platforms` | curated *(0.1.6+)* | the platforms this file is made for, for example `["macos"]` (same names as `recommended[].platform`); absent = every platform — see the rule below |
 | `min_runtime_version` | curated | earliest LiteRT-LM release the file is verified on |
 | `recommended[]` | curated | `{platform, device_class?, soc?, backend, reason}` — the fastest *verified* choice per platform/device class; `soc` *(0.1.5+)* is the chip the row was measured on, see [below](#recommendedsoc--the-chip-a-row-was-measured-on-015) |
 | `requirements` | curated | `{peak_ram_mb?, platform_notes[]}` |
@@ -186,6 +187,15 @@ the caller didn't ask for.
 Variants with no listed backends cannot be candidates, even if a caller constructed or mutated
 the manifest without parsing. Return `null` when no candidates remain; never invent a backend
 from a default or recommendation.
+
+**Files made for some platforms** *(0.1.6+)*: a variant with `platforms` competes only when the
+caller names a platform in that list; when the caller names no platform, it does not compete.
+This is decided first, before backends, recommendations and size. In a repo that has a file without
+`platforms`, adding such a file therefore changes nothing for a caller that does not name one of its
+platforms: a backend that only this file lists still gives that caller `null`. When every variant of
+the repo is left out this way, the field is ignored and all of them compete. `platforms` says what
+the file was made for, not where it was measured: a file made for every platform and measured on one
+carries no list. Readers older than the field ignore it and can still pick such a file.
 
 ## `recommended[].soc` — the chip a row was measured on *(0.1.5+)*
 
@@ -285,8 +295,9 @@ litert_lm:
 - From `model`, at the top level of the block: `session_defaults` (the sampler hints and
   `source`, `max_num_tokens`, `request_timeout_s`, `max_output_tokens_min`), `stateful`, and
   `capabilities.vision`, `.audio`, `.thinking.declared` and `.thinking.control`.
-- From each variant: `file`, `backends`, `default_backend`, `recommended[]` without `reason`,
-  `context_length`, `min_runtime_version` and `checked[]` (an empty list = no check yet).
+- From each variant: `file`, `backends`, `default_backend`, `platforms` *(0.1.6+)*, `recommended[]`
+  without `reason`, `context_length`, `min_runtime_version` and `checked[]` (an empty list = no
+  check yet).
 - Not in the block: `sha256` and `size_bytes` (the Hub's API gives them) and the curated prose
   (`reason`, `notes`, `requirements`, `measured[]`, `known_issues[]`). They stay in the manifest.
 - Strings that YAML would read as something else are quoted (`"0.19.1"`, dates). The generator
@@ -305,7 +316,8 @@ is removed, renamed, or changed in meaning short of `0.2.0`. `0.1.1` adds
 `session_defaults.request_timeout_s`; all are optional, so 0.1.3 manifests stay valid.
 `0.1.5` adds `variants[].recommended[].soc` and declares `session_defaults.source`; both are
 optional, so 0.1.4 manifests stay valid. The model card block of the same release is written
-next to the manifest, not inside it.
+next to the manifest, not inside it. `0.1.6` adds `variants[].platforms`, optional, so 0.1.5
+manifests stay valid.
 Readers should pin a supported range; the JSON Schema enforces the 0.1 line via the `manifest_schema` pattern, so a 0.2
 manifest fails validation rather than half-parsing, and both reference readers refuse it at
 parse time.

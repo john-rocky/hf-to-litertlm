@@ -4,9 +4,9 @@ Three dependency-free readers for [`litertlm_manifest.json`](../manifest/SCHEMA.
 
 | package | where | status |
 |---|---|---|
-| `litertlm-manifest` (TypeScript) | [`ts/`](ts/) | 0.2.3 source; `npm test` (25 tests, including shipped manifests) |
-| `litertlm_manifest` (Dart) | [`dart/`](dart/) | 0.2.3 source; `dart test` (22 tests against the same fixtures, Dart 3.13) |
-| `litertlm_manifest` (Python) | [`python/`](python/) | source only; `python3 -m unittest` (25 tests against the same fixtures, tested on Python 3.10–3.14, standard library only) |
+| `litertlm-manifest` (TypeScript) | [`ts/`](ts/) | 0.2.4 source; `npm test` (30 tests, including shipped manifests) |
+| `litertlm_manifest` (Dart) | [`dart/`](dart/) | 0.2.4 source; `dart test` (27 tests against the same fixtures, Dart 3.14) |
+| `litertlm_manifest` (Python) | [`python/`](python/) | source only; `python3 -m unittest` (30 tests against the same fixtures, tested on Python 3.10–3.14, standard library only) |
 
 Distribution is through this repository's source. As of 2026-09-08, neither reference package name is published on npm or pub.dev; the version fields identify the source, not a registry release. See each package README for local installation and its changelog for the changes in this source version.
 
@@ -78,13 +78,14 @@ The Python names are snake_case (`thinking_markers`, `declared_channels`, `think
 
 ## The v0.1 resolution algorithm (identical in all three readers)
 
-1. An explicit `backend` request is a **filter**, not a score: only variants listing it compete, the result keeps that backend, and resolution returns `null` when no variant lists it — never a substitute backend.
-2. A variant with a `recommended` entry matching the requested platform wins; matching `device_class` too ranks higher. When a backend was requested, only recommendations naming that backend count.
-3. Otherwise the smallest variant (by `size_bytes`), on the requested backend (else its `default_backend`, else the first listed backend).
+1. A variant with `platforms` (manifest 0.1.6+) competes only when the requested platform is in that list; with no platform requested it does not compete. When this leaves no variant at all, all of them compete.
+2. An explicit `backend` request is a **filter**, not a score: only variants listing it compete, the result keeps that backend, and resolution returns `null` when no competing variant lists it — never a substitute backend.
+3. A variant with a `recommended` entry matching the requested platform wins; matching `device_class` too ranks higher. When a backend was requested, only recommendations naming that backend count.
+4. Otherwise the smallest variant (by `size_bytes`), on the requested backend (else its `default_backend`, else the first listed backend).
 
 Ties break toward the smaller file. The resolver never returns a backend absent from the variant's verified `backends` list — that list means *verified to generate*, not merely to load — and a recommendation naming an unlisted backend is ignored.
 
-Parsing requires non-empty string `repo` and variant `file` fields, with a descriptive `Error` in TS or `FormatException` in Dart. It also rejects empty `backends` (the schema's `minItems: 1`) and eagerly checks string-list elements (`backends`, `requirements.platform_notes`, `known_issues`). Resolution skips empty backend lists in manually constructed or subsequently mutated manifests and returns `null` when no candidate remains.
+Parsing requires non-empty string `repo` and variant `file` fields, with a descriptive `Error` in TS or `FormatException` in Dart. It also rejects empty `backends` (the schema's `minItems: 1`) and eagerly checks string-list elements (`backends`, `platforms`, `requirements.platform_notes`, `known_issues`). Resolution skips empty backend lists in manually constructed or subsequently mutated manifests and returns `null` when no candidate remains.
 
 Download URLs use the fetch source repo and revision, including when a fork's copied manifest still names its origin. TS `fetchManifest(repo, rev)` sets both; Dart accepts `sourceRepo` and `revision` in `fromJson`. Without source context, parsing uses the file's required `repo`. A per-resolve `revision` overrides the fetched revision; the default is `main`. Source context does not make a malformed manifest valid.
 

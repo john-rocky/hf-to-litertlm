@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.4 — 2026-12-24 (source release)
+
+- Read `variants[].platforms` (manifest 0.1.6), the platforms a file is made for. `resolve` considers such a file only when the requested platform is in its list, and not when no platform is requested. If that leaves no file at all, the field is ignored.
+- `parseManifest` checks the elements of `platforms` like those of the other string lists.
+- Manifests without the field resolve as before.
+
 ## 0.2.3 — 2026-10-07 (source release)
 
 - Add `thinkingControl(manifest)` for `model.capabilities.thinking.control` (manifest 0.1.3): `"switch"`, `"always"`, `"never"` or `"model"`. An absent value, or one this reader does not know, returns `undefined`; parsing does not fail on it.
