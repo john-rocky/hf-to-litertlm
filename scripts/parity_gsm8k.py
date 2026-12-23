@@ -50,6 +50,9 @@ def load_q(n):
             break
     return out
 
+NUMBER = r"-?\d[\d,]*(?:\.\d+)?"
+
+
 def _trim_num(v):
     """'26.00'->'26', '10.0'->'10', '0.9'->'0.9'. The old inline `rstrip(".0")` stripped
     CHARACTERS, mangling trailing-zero integers ('20.00'->'2') — it scored LiteRT's correct
@@ -60,21 +63,52 @@ def _trim_num(v):
     except Exception:
         return v
 
+
+def _last_box(text):
+    r"""What stands in the last \boxed{...}, inner braces and all; None when there is no box or the last one does not close."""
+    at = text.rfind("\\boxed{")
+    if at < 0:
+        return None
+    depth, start = 1, at + len("\\boxed{")
+    for i in range(start, len(text)):
+        depth += {"{": 1, "}": -1}.get(text[i], 0)
+        if not depth:
+            return text[start:i]
+    return None
+
+
+def _is_sum(s):
+    """Whether what stands between the first number and the last "=" is a calculation: numbers and signs, one operator at least, no words."""
+    s = re.sub(r"\\times|\\cdot|\\div|(?<=[\d\s])x(?=[\s\d])", "*", s)
+    return not re.search(r"[^\W\d_]", s) and bool(re.search(r"[-+*/×÷][\s$\\({]*\d", s))
+
+
 def extract(text):
-    """GSM8K-standard: prefer '#### N', then 'answer is/: N', then the last number."""
+    r"""The number directly behind the last "####" (only spaces, $, \, * or boxed{ between), or of a calculation there
+    ("#### 6,000 - 3,000 = 3,000") the number right behind its last "=" (only spaces, $, \, *, { or ( between; else the first number of the line). A numbered heading is not an answer: a number followed
+    by ".", ")" or ":" and then more words on the same line ("#### 3. Then we add ...") is skipped like "#### Step 2".
+    Without such a number: the one number in the last \boxed{} after the thinking, and without that the last number of the reply.
+    A reply cut at the token limit is read like any other: compare its length with --max-tokens."""
     if not text:
         return None
-    t = text.replace(",", "")
-    m = re.findall(r"####\s*\$?(-?\d+(?:\.\d+)?)", t)
-    if m: return _trim_num(m[-1])
-    m = re.findall(r"\\boxed\{\s*\$?(-?\d+(?:\.\d+)?)", t)  # OLMo-2 etc. mark the final answer with \boxed{}
-    if m: return _trim_num(m[-1])
-    m = re.findall(r"(?:answer|total|result)\s*(?:is|:|=)\s*\$?(-?\d+(?:\.\d+)?)", t, re.I)
-    if m: return _trim_num(m[-1])
-    m = re.findall(r"-?\d+(?:\.\d+)?", t)
-    if not m: return None
-    v = m[-1]
-    return _trim_num(v)
+    text = re.sub(r"(?<=\d)(?:\{,\}|\\[,!])(?=\d{3}(?!\d))", ",", text)   # LaTeX thousands separators: 70{,}000 and 70\,000 are 70000
+    at = text.rfind("####")
+    if at >= 0:
+        rest = re.sub(r"\A(?:\s|\$|\\|\*|boxed\{)+", "", text[at + 4:])
+        m = re.match(NUMBER, rest)
+        if m and not re.match(r"[.):][^\n]*[^\W\d_]", rest[m.end():]):
+            left, _, right = rest[m.end():].split("\n")[0].rpartition("=")
+            result = re.match(r"[\s$\\*{(]*(" + NUMBER + ")", right) if _is_sum(left) else None
+            return _trim_num((result[1] if result else m[0]).replace(",", ""))
+    box = _last_box(text[text.rfind("</think>") + 1:])           # a box in the thinking is not the answer
+    if box is not None:
+        end = re.sub(r"\^\s*\{?\s*\\?circ", "", box).rpartition("=")[2]
+        inside = re.findall(NUMBER, end)
+        if len(inside) == 1 and "^" not in end:      # two numbers, a power or none: as if there were no box
+            return _trim_num(inside[0].replace(",", ""))
+    found = re.findall(NUMBER, text.replace("$", "").replace("\\", ""))
+    return _trim_num(found[-1].replace(",", "")) if found else None
+
 
 def norm(x):
     if x is None: return None
