@@ -5,7 +5,7 @@ template (its role conditions are `'user'` / `'model'` / `'system'`, so a
 conversation created through `create_conversation(messages=[...])` with the
 standard `assistant` role silently loses every assistant turn from the rendered
 prompt). Several of this repo's own published VLM conversions copied that
-template and carry the same defect; they are being re-packed.
+template and carry the same defect.
 
 | file | what it does |
 |---|---|

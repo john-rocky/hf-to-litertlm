@@ -33,15 +33,13 @@ No chat template: the row is `Context:\n<state>\n\nQuestion: …\nOptions:\n(A) 
 
 | form | file | argmax | max |Δp| | p95 | rows > 0.02 |
 |---|---|---|---|---|---|
-| dynamic int8 FC + int8 embedding (house recipe), CPU | 963 MB | 117/120 | 0.160 | 0.068 | 27 |
+| dynamic int8 FC + int8 embedding, CPU | 963 MB | 117/120 | 0.160 | 0.068 | 27 |
 | the same file on Mac Metal GPU, one padded chunk | | 118/119 | 0.073 | 0.025 | 10 |
-| weight-only int8 (float compute), CPU | 965 MB | 119/120 | 0.073 | 0.025 | 10 |
 | fp16 float-casting FC + embedding, CPU | 1.63 GB | 120/120 | 6.6e-6 | 3.1e-6 | 0 |
-| fp16 FC + dynamic int8 lm_head + int8 embedding, Metal GPU | 1.41 GB | 119/119 | 0.0078 | 0.005 | 0 |
 
-The loss of the house int8 recipe on CPU is the dynamic activation quantization of the FC layers; a GPU dequantizes the int8 weights and computes in float, so the same file lands at the weight-only figure there. The vocab table's int8 is harmless (embedding-only: p95 0.0034). fp16 casting is exact but XNNPACK expands it to fp32 on CPU (weight cache 3.0 GB; a Galaxy S26 needs 6.1 GB at 262 tokens and restarted its framework at 503) — the fp16 file is a desktop file. Two forms that look right but are not: fp16 lm_head + int8 embedding on the tied table makes the quantizer store the int8 table once per subgraph (12×, 4.7 GB); weight-only int8 lm_head sharing the table fails to compile on Metal (shape mismatch). The 1.41 GB form (fp16 FCs, dynamic-int8 lm_head, int8 embedding) compiles on Metal and delegates fully on the S26 CL delegate (6.2 GB peak) — built and gated, not published.
+The loss of this int8 recipe on CPU is the dynamic activation quantization of the FC layers; a GPU dequantizes the int8 weights and computes in float. The vocab table's int8 is harmless (embedding-only: p95 0.0034). fp16 casting is exact but XNNPACK expands it to fp32 on CPU (weight cache 3.0 GB; a Galaxy S26 needs 6.1 GB at 262 tokens and restarted its framework at 503) — the fp16 file is a desktop file.
 
-The weight-only int8 file is not published: the Galaxy S26 kernel-panicked about 70 s after engine start on two separate days (`dumpsys dropbox` SYSTEM_LAST_KMSG entries; from the host it looks like a USB drop). The dynamic-int8 file ran four cold S26 legs without incident.
+The dynamic-int8 file ran four cold S26 runs without incident.
 
 ## Device rows (Galaxy S26 SM-S942Q, `litert_lm_advanced_main` v0.16.0, one cold run each — `results/s26_r6_rows.jsonl`)
 

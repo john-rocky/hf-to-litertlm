@@ -37,7 +37,7 @@ and patches in merge-block order (LFM3-VL-2B) is in [vlm_fixed_grid_tower.md](vl
    rank-3 PAD on a non-innermost axis, an int8 FULLY_CONNECTED feeding the residual ADD), not for the rank
    of every activation; this encoder had none of the elementwise form. A static pre-flight that matches these
    forms against a measured compatibility matrix is `edge-lint` in
-   [edge-compat](https://github.com/john-rocky/edge-compat); run it on the `.tflite` before the device leg.
+   [edge-compat](https://github.com/john-rocky/edge-compat); run it on the `.tflite` before the run on the device.
 8. **Contract cost, measured first.** The runtime squares the image to the fixed size and feeds 1-D
    positions. Run the upstream fp32 model three ways before deciding that a derived-position graph is
    needed: processor-native, the fixed square, and the fixed square with 1-D positions. MiniCPM-V-4.7, 9

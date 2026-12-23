@@ -15,8 +15,6 @@ the writer read `rope_theta` from `config.json`. This directory holds what diffe
   tool message with N `tool_response` parts renders N `<tool_response>` blocks, which is what the source's template
   renders for N tool messages; `messages[0]` is read only when there are messages; `loop.previtem` and
   `loop.nextitem` became index reads; variables set inside a loop got new names; every tag trims its whitespace.
-  (The template's first comment calls this list `K/TEMPLATE.md`, a file of the conversion's notes that is not in this
-  repository.)
 - **Tool calls.** The model writes its calls as XML: `<tool_call>`, then `<function=NAME>` with one
   `<parameter=NAME>` block per argument. The metadata declares `supports_function_calling`, the `generic_model` type
   and a `tool_call_config` copied field for field from LiteRT-LM's own `models/qwen3_5/LlmMetadataProto.pbtext` at

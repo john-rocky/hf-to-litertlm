@@ -2,7 +2,7 @@
 
 These scripts made the LiteRT graphs of this repository and ran the checks reported for it, on an Apple M4 Max (128 GB, macOS 27.0) on 2026-11-05 and 2026-11-06. Every LiteRT run goes through the CompiledModel API of `ai_edge_litert` (CPU = XNNPACK, GPU = Metal on the Mac).
 
-They are the scripts that ran. The paths of the machine they ran on are replaced by the folders of one work directory (below), comments and docstrings are edited so that they name no file of that machine, and an export with no fixtures takes a blank sample (see "The graphs"); the code is otherwise the same.
+They are the scripts that ran. The paths of the machine they ran on are replaced by the folders of one work directory (below), comments and docstrings are edited, and an export with no fixtures takes a blank sample (see "The graphs"); the code is otherwise the same.
 
 ## Work directory
 
@@ -119,7 +119,7 @@ for arm in R1 R2 R4; do
 done
 python3 -I conversion/judge.py . red f16s__gpu_default_towerf32
 
-# one timed cell, on a quiet machine: one process per workload (text, formula, table), the single files; for the two multi-signature files with constant tensor sharing add
+# one timing run, on a quiet machine: one process per workload (text, formula, table), the single files; for the two multi-signature files with constant tensor sharing add
 # --multi out/graphs/multi_decide_L4096_f16sfc.tflite --multi-tower out/graphs/multi_tower_N4096_fp16fc.tflite --sharing
 $EXPORT conversion/speed.py . --form f16sfc --tower-form fp16fc --acc gpu_default --tower-acc gpu_f32 --workload text --suffix __towerf32
 ```

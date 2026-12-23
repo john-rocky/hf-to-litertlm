@@ -94,8 +94,8 @@ The model produces step-by-step chain-of-thought and terminates cleanly at
 ## Conversion
 
 Converted with the **official** upstream [`litert-torch`](https://github.com/google-ai-edge/litert)
-`export_hf` (a clean `git worktree` at `upstream/main`, with the dev fork's patches
-excluded). `Olmo2ForCausalLM` rides the stock converter with no custom code: QK-norm
+`export_hf` (at `upstream/main`, without extra
+patches). `Olmo2ForCausalLM` rides the stock converter with no custom code: QK-norm
 and OLMo-2's reordered post-norm lower to generic ops with no flex / no custom kernel.
 The int4 recipe is **blockwise (block 32) + OCTAV** optimal-clipping with the embedding
 kept at INT8 and externalized into its own bundle section. Blockwise (not channelwise)

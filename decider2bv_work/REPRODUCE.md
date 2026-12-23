@@ -2,7 +2,7 @@
 
 This directory converts [Mapika/decider-2b-vision](https://huggingface.co/Mapika/decider-2b-vision) at revision `863e290863655f1d6b69324d77d09ac972d21609` (apache-2.0) into three `.litertlm` bundles for the LiteRT-LM `fast_vlm` path: one 256×256 image first, 64 image tokens, the author's 3-channel M-RoPE positions derived inside the decoder graph from the runtime's 1-D position. Stages 1–4 below are the source-to-bundle chain and its numerical checks, in the order they were run. Every command runs from a clean copy of `decider2bv_work/` that sits inside the repository, next to the repository's `scripts/`, `decider_work/` and `qwen35_work/` directories (section 0 lists the files read from there).
 
-> Public copy. `scripts/make_fixtures*.py` here omit the six internal photo/document rows and the five platformer-style frames, so the fixture and oracle files they write differ from the hashes recorded below; every published row is unchanged (the 42 rows of the model repo's `reference/fixtures/fixtures.json` regenerate byte for byte). The internal report renderers are not included. `deps/` holds the exact hybrid patch (sha256 `0a01e2ae…`) and identity template used here. Stage-6 steps that read the internal rows or belong to the release tooling (`r6_make_public_fixtures.py`, `r6_card_numbers.py`, `r6_public_from_r4.py`, `r6_make_manifest.py`, `r6_manifest_rows.py`, `r6_sha256sums.py`, `r6_verify_card.py`) are listed for the record; those scripts are not in this copy.
+> `scripts/make_fixtures*.py` here write the rows without six photo/document rows and the five platformer-style frames, so the fixture and oracle files they write differ from the hashes recorded below (the 42 rows of the model repo's `reference/fixtures/fixtures.json` regenerate byte for byte). `deps/` holds the exact hybrid patch (sha256 `0a01e2ae…`) and identity template used here.
 
 The work ran on an Apple M4 Max (macOS 27.0, arm64). The checks are CPU numbers from ai-edge-litert CompiledModel or from the fp32 PyTorch oracle; every wall-clock figure recorded in `results/` came from a shared machine and is informational only. Large files (weights, venvs, caches, bundles) live under `out/` and are not tracked.
 
@@ -79,11 +79,11 @@ out/venv-oracle/bin/python -B scripts/make_fixtures.py
 out/venv-oracle/bin/python -B scripts/oracle.py --threads 8 --out fixtures/oracle_fp32.json > logs/oracle.log 2>&1
 # C7, fresh-process rerun of six rows (the row ids are in results/c7_rerun_oracle.json):
 out/venv-oracle/bin/python -B scripts/oracle.py --threads 8 --rows <six row ids> --out results/c7_rerun_oracle.json
-python3 scripts/compare_arms.py        # -> results/contract_cost_r1.json, rounds/r1_tables.generated.md
-python3 scripts/controls.py            # -> results/controls_r1.json, rounds/r1_controls.generated.md
+python3 scripts/compare_arms.py        # -> results/contract_cost_r1.json
+python3 scripts/controls.py            # -> results/controls_r1.json
 ```
 
-- `make_fixtures.py` draws every public image with PIL (no randomness, no external data) and writes `fixtures/fixtures.json` (sha256 `a3364f386496911e5736a1f651db4486b9b640bd6c6bafd3b9b84420ed77b283`) with each image's file and decoded-RGB sha256; it refuses to overwrite a PNG whose pixels differ. Six internal photo/document rows use images that are not distributed; the script writes every public PNG before it reaches them, and the public PNG hashes in the fixture JSON are the check for a rebuild.
+- `make_fixtures.py` draws its images with PIL (no randomness, no external data) and writes `fixtures/fixtures.json` (sha256 `a3364f386496911e5736a1f651db4486b9b640bd6c6bafd3b9b84420ed77b283`) with each image's file and decoded-RGB sha256; it refuses to overwrite a PNG whose pixels differ. The PNG hashes in the fixture JSON are the check for a rebuild.
 - `oracle.py` is the checkpoint's own `decider/vision.py` (`VisionDecisionModel.prepare` + `slot_logits`), fp32, CPU, 8 torch threads, one row per forward, softmax at T = 1. Variants: `author` (original image, the processor's dynamic resolution), `g256_mrope` / `g512_mrope` (PIL BICUBIC to G×G first, lossless PNG in `out/fixtures_resized/g<G>/`), `g256_pos1d` / `g512_pos1d` (same pixels, `get_rope_index` replaced by `arange` on all three channels). `fixtures/oracle_fp32.json` sha256 `1c4940d6fb9b612fe49b5c5d0e2dc21ee3db7c645e8483344c4882583cb9e0b0`.
 
 ## 4. Stage 2 — fp32 graphs at 256: vision tower and the derived-M-RoPE decoder
@@ -95,7 +95,7 @@ out/venv-oracle/bin/python -B scripts/make_fixtures_v2.py      # -> fixtures/fix
 out/venv-oracle/bin/python -B scripts/oracle.py --fixtures fixtures/fixtures_v2.json \
   --rows v2_game_pong_nes_level_multi,v2_game_pong_nes_center_multi,v2_game_breakout_nes_edge_multi,v2_game_pong_atari_near_multi,v2_game_pong_atari_noball,v2_game_breakout_atari_fewbricks,v2_game_breakout_atari_high,v2_color_orange,v2_color_purple,v2_color_cyan,v2_color_split_red_blue \
   --arms author,g256_mrope,g256_pos1d --threads 8 --out fixtures/oracle_fp32_v2add.json
-python3 scripts/compare_arms_r2.py     # -> results/contract_cost_r2.json, rounds/r2_contract_tables.generated.md
+python3 scripts/compare_arms_r2.py     # -> results/contract_cost_r2.json
 ```
 
 `fixtures/fixtures_v2.json` sha256 `6484e46480481495f9b406bb4b1e84bc042092c3eee3144c02de8907a42a113b` (frozen 2026-09-28T14:26:33Z, before any stage-2 inference; `fixtures/fixtures_v2.freeze.json` records both fixture hashes and the added rows' PNG hashes); `fixtures/oracle_fp32_v2add.json` sha256 `d2a0720874842d56ab511f6e94b222c30545a0a78f5e0883a8fa40993a997408`.
@@ -110,7 +110,7 @@ out/venv-oracle/bin/python -B scripts/dump_hf_vision_g256.py --threads 8        
 out/venv-readout/bin/python -B scripts/vision_parity_g256.py --threads 8        # -> results/vision_parity_r2.json
 ```
 
-`convert_vision_g256.py` takes the position-embedding taps from transformers 5.17.0 (the `.npz` above) and calibrates its fp16-safe LayerNorm power-of-two pre-scales on every fixture PNG at 256 plus one uniform-noise image. That calibration set includes the six internal rows; without them the script's image list has to drop those rows, and whether the calibrated scales then change was not measured (the scales used are in `out/vision_g256/result.json` `ln_scales`). fp32 outputs: encoder sha256 `dbbf4bf788e4bf7e9c86155db2dc801705a32d4121d1d432060b6629fe52198e` (1,213,891,408 B), adapter `ef297ea0f0732c48f0e881e2c1cee2acd14d70c0c3eb526df0348a58ddfc3acd` (100,702,864 B).
+`convert_vision_g256.py` takes the position-embedding taps from transformers 5.17.0 (the `.npz` above) and calibrates its fp16-safe LayerNorm power-of-two pre-scales on every fixture PNG at 256 plus one uniform-noise image. That calibration set includes six photo/document rows; without your own images for them, drop those rows from the script's image list. Whether the calibrated scales then change was not measured (the scales used are in `out/vision_g256/result.json` `ln_scales`). fp32 outputs: encoder sha256 `dbbf4bf788e4bf7e9c86155db2dc801705a32d4121d1d432060b6629fe52198e` (1,213,891,408 B), adapter `ef297ea0f0732c48f0e881e2c1cee2acd14d70c0c3eb526df0348a58ddfc3acd` (100,702,864 B).
 
 Derived rotary, unit test and the converter clone (the test writes the HF 5.17.0 reference arrays `out/mrope_ref_5170_*.npy` that the export's pre-check reads, so it runs first):
 
@@ -132,8 +132,7 @@ PYTHONPATH=out/litert-torch-d2bv PYTHONDONTWRITEBYTECODE=1 \
 out/venv-readout/bin/python -B scripts/inspect_decoder_export.py        # -> results/decoder_export_r2.json
 ```
 
-`scripts/mrope_derived.install()` replaces the patch's 1-D rotary forward for the lifetime of the export process only (nothing on disk changes). Export arguments (recorded in `export_driver`): prefill signatures 1024/256/64/16/4/1 + decode, cache 4096, externalized single-token embedder, no quantization recipe. `inspect_decoder_export.py` also measures an op delta against an earlier 1-D-rotary export of the same architecture that is not part of this directory (`../out/qwen35vl-decoder-l6/model.tflite`); that comparison is informational.
-
+`scripts/mrope_derived.install()` replaces the patch's 1-D rotary forward for the lifetime of the export process only (nothing on disk changes). Export arguments (recorded in `export_driver`): prefill signatures 1024/256/64/16/4/1 + decode, cache 4096, externalized single-token embedder, no quantization recipe.
 Graph readout (fp32 vision tflites + decoder, and HF 5.17.0 vision + decoder), then the report:
 
 ```sh
@@ -159,7 +158,7 @@ out/venv-readout/bin/python -B scripts/graph_readout.py --rows synth_teal,text_f
 out/venv-readout/bin/python -B scripts/readout_regression_r3.py                            # -> results/readout_regression_r3.json
 ```
 
-Recipes: decoder and embedder use `build_recipe('wfp16')` from `decider_work/scripts/quantize_decider_ab.py` (weight-only FLOAT_CASTING, 16-bit, CHANNELWISE on FULLY_CONNECTED and EMBEDDING_LOOKUP, float compute); the vision encoder and adapter use a float-casting JSON recipe on FULLY_CONNECTED + CONV_2D; `vision_adapter_int8` is `ai_edge_quantizer.recipe.dynamic_wi8_afp32()` (measured, not shipped). The fp16 vision files written here (`out/fp16_r3/vision_encoder_fp16.tflite`, `out/fp16_r3/vision_adapter_fp16.tflite`) are the vision sections of every stage-4 bundle.
+Recipes: decoder and embedder use `build_recipe('wfp16')` from `decider_work/scripts/quantize_decider_ab.py` (weight-only FLOAT_CASTING, 16-bit, CHANNELWISE on FULLY_CONNECTED and EMBEDDING_LOOKUP, float compute); the vision encoder and adapter use a float-casting JSON recipe on FULLY_CONNECTED + CONV_2D; `vision_adapter_int8` is `ai_edge_quantizer.recipe.dynamic_wi8_afp32()`. The fp16 vision files written here (`out/fp16_r3/vision_encoder_fp16.tflite`, `out/fp16_r3/vision_adapter_fp16.tflite`) are the vision sections of every stage-4 bundle.
 
 Stage-3 bundle (superseded by stage 4; its decoder still carries RELU_0_TO_1) and its checks:
 
@@ -246,7 +245,7 @@ out/venv-readout/bin/python -B scripts/weight_forms_r4.py                  # -> 
 
 ## Stage 6 — public reference, fixture check and Mac measurements
 
-Stage 6 converts nothing. It writes the reference readout that ships in the model repo (`publish/reference/`), cuts the public fixture set, checks the reference against stage 4 bit for bit, and measures one decision on the Mac.
+Stage 6 converts nothing. It writes the reference readout that ships in the model repo (`publish/reference/`), checks the reference against stage 4 bit for bit, and measures one decision on the Mac.
 
 The reference needs only ai-edge-litert, numpy, Pillow and tokenizers (`requirements-lock-reference.txt`, Python 3.12.13). It reads the `.litertlm` header itself (`bundle_cache.py`: magic, version, FlatBuffer section table; TFLite sections copied byte for byte, the HF tokenizer section decompressed), so it needs neither litert-lm nor torch nor transformers.
 
@@ -254,9 +253,6 @@ The reference needs only ai-edge-litert, numpy, Pillow and tokenizers (`requirem
 # the minimal environment
 UV_CACHE_DIR=out/cache/uv uv venv out/venv-ref --python /opt/homebrew/bin/python3.12
 UV_CACHE_DIR=out/cache/uv uv pip install --python out/venv-ref/bin/python ai-edge-litert==2.2.0 numpy==2.5.3 pillow==12.3.0 tokenizers==0.23.2
-
-# the public fixture set: public rows minus the five platformer-style frames; images, 256x256 inputs, three oracle variants
-python3 -B scripts/r6_make_public_fixtures.py        # -> publish/reference/fixtures/{fixtures.json,images/,images_256/}
 
 # the reference on every published row, CPU (exact-fit prefill), then the bit comparison with stage 4's CPU readouts
 scripts/r6_run_checks.sh                             # -> results/r6/check_<v>_cpu.json, results/r6/bit_identity_<v>.json
@@ -266,10 +262,6 @@ scripts/r6_run_gpu_checks.sh                         # -> results/r6/check_<v>_g
 # the card's example
 out/venv-ref/bin/python -B publish/reference/decider_litert.py --bundle out/bundle_r4/v7c/decider-2b-vision_v7c.litertlm \
   --request publish/reference/example_request.json --cache-dir out/ref_cache     # -> results/r6/example_cli_v7c.json
-
-# contract-cost numbers for the card (from the oracle files) and stage-4 readouts restricted to the published rows
-python3 -B scripts/r6_card_numbers.py                # -> results/r6/card_numbers.json
-python3 -B scripts/r6_public_from_r4.py              # -> results/r6/public_from_r4.json
 ```
 
 `check_fixtures.py` rebuilds every request from the original image and the text (PIL bicubic to 256x256; the checkpoint's `build()` -> decode -> encode), asserts that the 256x256 pixels, the token ids and the answer slots equal the oracle's, and reads the letter probabilities. `r6_bit_identity.py` then compares, per published slot, the float32 letter logits and the sha256 of the full-vocabulary logits with `results/readout_r4_<v>.json`, and the text- and vision-embedding hashes per row. Result: 62/62 slots, 42/42 text embeddings and 37/37 vision embeddings identical for fp16 and for v7c, and the extracted sections are byte-identical to the files stage 4 read. The GPU rule gave 62/62 letter logits bit-identical to `results/gpu_readout_r4_<v>_gpu.json` (`results/r6/gpu_vs_round4.json`).
@@ -286,4 +278,4 @@ python3 -B scripts/r6_perf_table.py                  # -> results/r6/perf_summar
 python3 -B scripts/r6_perf_markdown.py               # the card's Performance tables
 ```
 
-The decoder's GPU program cache size in a cache folder was sampled after the GPU runs (`results/r6/gpu_program_cache_growth.json`). The card draft is checked against the result files by `scripts/r6_verify_card.py`, the manifest is generated by `scripts/r6_make_manifest.py` (the repository's `manifest/make_manifest.py`, unmodified, with the Hub file listing answered from the local bundles because the repository does not exist yet; `--public` for the uploadable copy), and `scripts/r6_sha256sums.py` writes `publish/SHA256SUMS`.
+The decoder's GPU program cache size in a cache folder was sampled after the GPU runs (`results/r6/gpu_program_cache_growth.json`).

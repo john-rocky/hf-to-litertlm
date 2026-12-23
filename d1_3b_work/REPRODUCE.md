@@ -1,6 +1,6 @@
 # Reproduce the LiteRT files and the checks
 
-Everything here ran on a Mac (Apple M4 Max, 128 GB, macOS 27.0) and one Galaxy S26 (SM-S942Q, Android 16) on 2026-10-08 and 2026-10-09. The scripts are in [`conversion/`](conversion/README.md), which gives the commands in order, the work-directory layout and the two Python environments.
+Everything here ran on a Mac (Apple M4 Max, 128 GB, macOS 27.0) on 2026-10-08 and 2026-10-09. The scripts are in [`conversion/`](conversion/README.md), which gives the commands in order, the work-directory layout and the two Python environments.
 
 ## Sources
 
@@ -33,7 +33,7 @@ The commands are in `conversion/README.md`.
 4. Shared-state pairs: `d1_shared_state.py --check --embeds` compares the pair with the row form in PyTorch on every question (906 runs, max |Δp| 3.8e-6); `d1_export_pair.py --embeds` exports each pair (two signatures over one copy of the weights); `d1_storage.py --pair --variant v2e` stores it, keeping the rotary-table FULLY_CONNECTED in float32; `d1_check_pair.py` runs the gate with both state hand-overs.
 5. Picture graphs: `d1_vision_graph.py` exports the tower and the projector, `d1v_storage.py` stores their FULLY_CONNECTED weights in float16, and the vision checks compare them with transformers; `d1_run_vision.sh` chains these. A rerun of that chain in a new folder gave the shipped tower and projector files byte for byte.
 6. Contract and host: `d1_contract.py`, `d1v_contract.py`, `d1_image_contract.py` and `d1_export_pair.py --contract-r10` write the contract. `test_d1_host.py` checks the host against the provider's code; `test_d1_vision_real.py` runs the three picture requests end to end; `d1_check_pair.py --host` compares the pair route with the row route.
-7. Timing: `d1_clock_pair.py` (rows and pairs per request) and `d1_image_timing.py` (pictures), on Metal at float32 and on the CPU with 8 threads, each inside a measurement lock that the machine's other heavy jobs waited for.
+7. Timing: `d1_clock_pair.py` (rows and pairs per request) and `d1_image_timing.py` (pictures), on Metal at float32 and on the CPU with 8 threads, each with no other heavy job running on the machine.
 8. The shipped set: `d1_ship_set.py` hashes every file again and compares it with the record that made it. The published files are the work directory's files under new names:
 
 | In this repository | In the work directory |
@@ -54,7 +54,7 @@ The commands are in `conversion/README.md`.
 | `tables/vision_position_table.safetensors` | `cache/real/tables/vision_position_table.safetensors` |
 | `tokenizer/tokenizer.json` | `hf_small/tokenizer.json` |
 
-`contract.json` and `host/*.py` are the work directory's `host/contract.json` and `host/*.py` with this repository's file names: in the contract, every string value that names a shipped file (18 values); in the host, `D1Host.from_dir` reads the tokenizer at the contract's `tokenizer.file`. Their comments and docstrings, one description in the contract, and the scripts in `conversion/` are edited so that they name no path of the machine the conversion ran on and no file of the work directory that is not published; the code is otherwise the same, and `conversion/README.md` lists what the scripts read in place of those files.
+`contract.json` and `host/*.py` are the work directory's `host/contract.json` and `host/*.py` with this repository's file names: in the contract, every string value that names a shipped file (18 values); in the host, `D1Host.from_dir` reads the tokenizer at the contract's `tokenizer.file`. `conversion/README.md` lists what the scripts read from outside the repository.
 
 ## Gate
 
@@ -83,15 +83,11 @@ The reference is the provider's code in float32 on the CPU, one row per question
 
 On Metal at the default precision (float16 storage) every file stays finite and misses the tolerance: max |Δp| 0.044 to 0.086. The pairs gave the same probabilities with both state hand-overs, bit for bit.
 
-The fp16 norm note: float16 storage keeps an RMSNorm's sum of squares in float16, which overflows past 65,504. Over the 415 text rows the largest sum of squares at any norm was 1,050 (`d1_norm_range.py`). Scaling the norms' inputs down before the sum (one factor per site or per layer, `D1_NORM_SCALE`) left the default-precision error of the earlier 256-token row graphs at max |Δp| 0.062 to 0.077, against 0.051 and 0.075 without it. The shipped graphs carry no such scaling, and the GPU runs at float32.
+The fp16 norm note: float16 storage keeps an RMSNorm's sum of squares in float16, which overflows past 65,504. Over the 415 text rows the largest sum of squares at any norm was 1,050 (`d1_norm_range.py`). The shipped graphs carry no scaling of the norms' inputs, and the GPU runs at float32.
 
 Pictures end to end (`test_d1_vision_real.py`, the shipped tower, projector and row graphs, three requests): the token ids, pixel values and insertion order equal the provider's processor bit for bit; max |Δp| 3.4e-5 (mean 1.4e-5) on the CPU and 3.1e-5 (mean 1.4e-5) on Metal at float32, the most likely option kept on all three.
 
 The example of this repository (`examples/run_example.py --check`, run from this repository's files): on the CPU and on Metal at float32, every probability within 1e-5 of the reference, the same input token counts, routes and refusal. The host's unit test (`test_d1_host.py`) on this repository's host: 415 rows equal to the provider's text, ids, read-out groups, option codes and answer slots.
-
-## Galaxy S26
-
-The phone runs used one Galaxy S26 (SM-S942Q, Android 16) and an earlier form of the 256-token row graph: float16 FULLY_CONNECTED weights and an int8 embedding table inside the graph (5.14 GB). On the GPU (OpenCL, FP16_WITH_FP32_ACCUM) and on the CPU (XNNPACK, 4 threads) a memory guard stopped the app 8 s into the compile, when MemAvailable fell below 1,500,000 kB. A form with dynamic int8 FULLY_CONNECTED weights (2.71 GB) loaded on the CPU and moved the probabilities by up to 0.157 on 100 questions. `conversion/results/galaxy_s26.json` holds every sample.
 
 ## Timing
 
@@ -106,10 +102,9 @@ A request's time is the median of 20 requests after 5 warm-up requests; every gr
 | Row-graph gates | `d1_check.py` (through `d1_run_L.sh`) | `results/real_rowprefill_embeds_L<L>_v2e_fp16fc_<cpu, gpu_f32, gpu_default>_check.json` (`gates_mac.json`) |
 | Pair gates | `d1_check_pair.py` | `results/real_sharedstate_embeds_Ls<Ls>_Lq<Lq>_v2e_fp16fc_<accel>_check.json` (`gates_mac.json`) |
 | The pairs against the row form in PyTorch | `d1_shared_state.py --check --embeds` | `results/real_sharedstate_embeds_torch_check.json` (`pair_vs_row_torch.json`) |
-| Pictures end to end | `test_d1_vision_real.py` | `results/real_vision_e2e_ship_cpu.json`, `results/real_vision_e2e_r10_ship_gpu.json`, `results/real_vision_e2e_ship_gpu_default.json` (`picture_e2e_mac.json`) |
+| Pictures end to end | `test_d1_vision_real.py` | `results/real_vision_e2e_ship_cpu.json`, `results/real_vision_e2e_ship_gpu_default.json` (`picture_e2e_mac.json`) |
 | The host's two routes | `d1_check_pair.py --host` | `results/real_sharedstate_embeds_host_check.json` (`host_check.json`) |
-| Mac timing, compile times and memory | `d1_clock_pair.py`, `d1_image_timing.py` | `results/timing_mac_r10.json`, `results/timing_mac_image.json` (`timing_mac.json`) |
-| Galaxy S26 | the measurement app's reports and samples | `results/device_r7_s26.json` (`galaxy_s26.json`) |
+| Mac timing, compile times and memory | `d1_clock_pair.py`, `d1_image_timing.py` | `results/timing_mac_image.json` (`timing_mac.json`) |
 | Operators and storage | `d1_export.py`, `d1_export_pair.py`, `d1_storage.py`, `tflite_scan.py` | `results/real_export_embeds_L<L>.json`, `results/real_sharedstate_embeds_export_*.json`, `results/*_v2e_fp16fc_quant.json` |
 | The fp16 norm note | `d1_norm_range.py`, `d1_check.py` | `results/real_norm_range.json`, `results/realns_rowprefill_L256_*_gpu_default_check.json`, `results/realnsl_rowprefill_L256_*_gpu_default_check.json`, `results/real_rowprefill_L256_*_gpu_default_check.json` |
 | SHA-256 of the published files | `sha256` | `SHA256SUMS` |

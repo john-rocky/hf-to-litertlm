@@ -1,7 +1,7 @@
-# Audio8-TTS-Preview-0.6b -> LiteRT: running notes (2026-09-28, session B)
+# Audio8-TTS-Preview-0.6b -> LiteRT: notes (2026-09-28)
 
 Source: Edge0/Audio8-TTS-Preview-0.6b @ f07040f3 (HF org Edge0; the README's "Audio8/" org does not exist on the Hub).
-Oracle: vendor remote code, transformers 4.57.6 / torch 2.12.1 (~/parakeet-env), CPU fp32, seeded torch.Generator,
+Oracle: vendor remote code, transformers 4.57.6 / torch 2.12.1, CPU fp32, seeded torch.Generator,
 14 cases (6 en + 6 ja with a cloned reference voice, 1 en + 1 ja without reference). audio8_tts_work/oracle_ref.py.
 
 ## Verified facts
@@ -63,7 +63,7 @@ int4/int8/fp16-T128: slow 12.6 ms/frame, RTF 0.96.
 Per frame on CPU: 12.6 (slow) + 10.2 (fast) = 22.8 ms -> AR-only RTF 0.49 at 21.5 frames/s.
 The init footprint of the 3-signature slow graph is ~2.6x its file size (XNNPACK packs FC weights per signature).
 
-## S26 clean legs (frequency caps verified absent before each row; 2-signature slow graphs = the shipped files)
+## S26 clean runs (frequency caps verified absent before each row; 2-signature slow graphs = the shipped files)
 | graph | sig | backend | avg ms | init / overall MB | notes |
 |---|---|---|---|---|---|
 | fast int8 (v3) | step | CPU 4t | 0.97 | 127 / 127 | |
@@ -76,10 +76,10 @@ The init footprint of the 3-signature slow graph is ~2.6x its file size (XNNPACK
 | codec fp16 T256 g2 | decode | GPU | FAIL | | "Dilated im2col buffer size overflowed" (CONV_2D prepare) |
 | codec int8 T128 g2 (native, fp32 codebooks) | decode | CPU 4t | 1959 | 259 / 836 | GPU: int8 conv kernel init fails |
 | codec encoder fp16 10 s g (unpublished build) | encode | CPU 4t | 2287 | 1206 / 1952 | GPU: ARG_MAX/CAST int64 not supported |
-| codec encoder fp16 10 s g2 (= shipped file) | encode | CPU 4t | 2365 (min 2052) | 1206 / 1899 | s26_codec2_bench.log; the card row was corrected to this on 2026-09-28 |
+| codec encoder fp16 10 s g2 (= shipped file) | encode | CPU 4t | 2365 (min 2052) | 1206 / 1899 | |
 Ship smoke (out/ship, Mac 4t): en 95 frames RTF 0.98, ja 72 frames RTF 1.14, register-voice via fp16 encoder = 99.8% codes vs oracle.
 
-## Appendix — tables that only existed in the session transcript (2026-09-28)
+## Appendix: sweep and sensitivity tables (2026-09-28)
 Codec window left-context sweep (T128 windows vs one T256 decode of a 200-frame sequence; error over frames >= 128):
 | ctx frames | max|d| | corr | first new frame max|d| | last frame max|d| |
 |---|---|---|---|---|

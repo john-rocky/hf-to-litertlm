@@ -71,7 +71,3 @@ Peak footprint is ~2.9 GiB (DiT stage, including XNNPACK weight repacking). On 8
 ## Testing
 
 `./gradlew testDebugUnitTest` runs the port-parity suite (skips cleanly if the local golden/fixture artifacts are absent): tokenizer vs the Python golden set, sigma schedule / position ids / Euler+unpatchify vs recorded fixtures, and the noise stream vs Swift-generated values.
-
-## Upstream-contribution notes
-
-If this app moves into a shared samples repository: change `applicationId`/namespace to that repo's convention (e.g. `com.google.ai.edge.samples.bonsai`), adjust license-header attribution, and consider a Compose rewrite of `MainActivity` if the repo standardizes on Compose (the pipeline/tokenizer/math files are UI-independent).

@@ -1,4 +1,4 @@
-# P1 design — Qwen3.5 ring + verify re-export (frozen 2026-08-31, sources read at LiteRT-LM 90f42140 / litert-torch 115a136)
+# Design: Qwen3.5 ring + verify re-export (2026-08-31, sources read at LiteRT-LM 90f42140 / litert-torch 115a136)
 
 Everything below was derived from source. Line refs: `llm_litert_mtp_drafter.cc`,
 `llm_litert_compiled_model_executor.cc` (executor), `litert/state.cc`, all at FETCH_HEAD 90f42140.
@@ -42,7 +42,7 @@ Buffer shapes: `kv_cache_lr_i` [R, 16, 128, 128], `kv_cache_lc_i` [R, 6144, 4], 
 
 ## Drafter teacher-forcing (oracle `fixed` mode, measured E[G=3]=2.95/3.06)
 
-Slot convention (= P0 oracle `teacher_and_step1`): **drafter KV slot q holds k/v of
+Slot convention (= the oracle's `teacher_and_step1`): **drafter KV slot q holds k/v of
 x_q = fc(cat(ne(emb(t_{q+1})), nh(h_q))) at RoPE position q.** Query at round p = x_{p-1} (host concat
 gives emb(t_p)‖h_{p-1}), rope p-1 = runtime input_pos ✓; attends teacher slots ≤ p-2 + own in-graph k/v
 (slot p-1 in the cache is garbage at drafter time — its true pair needs the bonus token; it becomes
@@ -63,7 +63,7 @@ correct when the round's verify runs).
 
 `kv_cache_h_0` [R, 1, 1024] fp32: h_q (post-final-norm) at slot q mod R. Read (input_pos[0]-1) mod R
 (first pair + nothing else); write: prefill = last-valid h only; decode = h_s; verify = all G+1 h's
-(accept point c is unknown at graph time). This is the state the P0 doc didn't spell out; forced by
+(accept point c is unknown at graph time). This state is forced by
 chunk boundaries + verify's first pair.
 
 ## Export decisions
@@ -80,13 +80,12 @@ chunk boundaries + verify's first pair.
   existing conventions. `activations`/`projected_activations` looked up literally.
 - ExecutorMetadata: extend local script classifier for kinds `h` (TYPE_LINEAR_ATTENTION); `k_24`/`v_24`
   classify as global KV automatically. lr/lc stay TYPE_LINEAR_ATTENTION (opaque, shapes free).
-- G=3 → R=5 first; 0.8B then 2B. Dev exports on short ladder; ship exports full ladder.
 
-## Gates (P1 kill-gates)
+## Checks
 
 A. Interpreter-level (ai_edge_litert, float tflite, no runtime): simulate the EXACT runtime call sequence
    (prefill chunks incl. partial, decode, verify rounds with forced rejections) vs patched-HF reference:
    teacher-forced logits + ring state contents + drafter-KV slots. The rewind gate: force wrong drafts,
    check CONTENT of every state after the next round (content, not crash-free).
 B. `scripts/verify_quality.py` on the packed bundle (litert-lm CPU run) — normal path E2E parity.
-C. Hermetic multi-turn (banana sweep pattern) on the bundle.
+C. Hermetic multi-turn on the bundle.

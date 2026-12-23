@@ -32,7 +32,7 @@ litert-lm run mtp_work/out_08b/Qwen3.5-0.8B_mtp_drafter_int8.litertlm --backend 
 
 Environment used: transformers 5.14.1, torch 2.13, ai-edge-quantizer 0.9.0, litert-lm 0.16.0 CLI for `unpack`/`pack`. `export_mtp_drafter.py --topk 32768` builds a top-K drafter head (one sliced tied-head matmul, re-expanded in-graph to full-vocab logits) that cuts the drafter section 278 → 57 MB (0.8B) / 573 → 132 MB (2B) with verify untouched.
 
-## What the patch adds (design: `P1_DESIGN.md`)
+## What the patch adds
 
 - **Ring-addressed gated-delta state** (`ring_size = G+2`) so verify rounds can be rewound by overwrite: the runtime drafts G tokens past the accepted prefix, and the rejected tail's linear-attention state must not survive into the next round. The legacy single-slot path stays untouched for non-MTP exports.
 - **A `verify` signature** — decode-shaped graph over G+1 positions, embeddings in, per-position fp32 logits and `activations` out; `activations` is also added to decode (the drafter consumes the previous hidden state).

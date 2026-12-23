@@ -2,7 +2,7 @@
 
 These scripts made the LiteRT graphs, the tables, the contract and the fixtures of this repository, and ran every check reported for it. They ran on an Apple M4 Max (128 GB, macOS 27.0) from 2026-10-08 to 2026-10-09. Every LiteRT run goes through the CompiledModel API of `ai_edge_litert` (CPU = XNNPACK, GPU = Metal). `REPRODUCE.md` at the repository root lists the sources, the checks and where each published number comes from.
 
-These are the scripts that ran, with comments, docstrings and a few labels edited so that they name no path of the machine they ran on. Their code is the same, except that the inputs that are not published are read from `W/external/` and `W/evidence/`, the GPU lock file from `D1_GPU_LOCK` and the two lock wrappers of the chains from `D1_QW` and `D1_QH` (below), two names are renamed, and `make_d1_fixtures.py` writes the header and provenance text of the published `requests.json` (`fixtures/README.md`).
+The inputs you supply are read from `W/external/` and `W/evidence/`, the GPU lock file from `D1_GPU_LOCK` and the two command wrappers of the chains from `D1_QW` and `D1_QH` (below). `make_d1_fixtures.py` writes the header and provenance text of the published `requests.json` (`fixtures/README.md`).
 
 ## Work directory
 
@@ -23,7 +23,7 @@ W/exports/            the graphs, named real_rowprefill_embeds_L<L>_v2e_fp16fc.t
 W/results/, W/logs/   every result json and log
 W/evidence/           the Hub's safetensors header of model.safetensors (hub_safetensors_header_da1fe36a.json) and the
                       header copy that came with the source files (d1-3b_safetensors_header.json), for --check-header
-W/external/           inputs that are not published: kev/ (the Kev-0.8B LiteRT conversion's fixture file, which
+W/external/           inputs you supply: kev/ (the Kev-0.8B LiteRT conversion's fixture file, which
                       make_d1_fixtures.py reads) and other_conversion/ (another conversion of d1-3B: the fixture file of
                       its two long records, its control file and its reference, which make_d1_fixtures.py and
                       d1_reference.py read; the comparison with that reference is skipped when it is missing)
@@ -42,7 +42,7 @@ The host of this repository needs only `host/requirements-host.txt`.
 
 ## Steps
 
-Run from `W`. Each script refuses to overwrite its outputs. The commands make the files of this repository; the conversion also built and gated forms that are not shipped (an int8 embedding table inside the graph, int8 FULLY_CONNECTED weights), which `REPRODUCE.md` lists.
+Run from `W`. Each script refuses to overwrite its outputs. The commands make the files of this repository.
 
 ```bash
 # 0. The test requests and the control arms (fixtures/README.md of this repository), then their rows
@@ -59,7 +59,7 @@ python3 -I scripts/d1_tables.py $SNAP --out cache/real/tables --full-embed --ver
 $REF scripts/d1_reference.py --source $SNAP --tag real                      # results/reference_real.json + hidden npz
 $REF scripts/d1_reference.py --summarize results/reference_real.json        # results/reference_summary.json
 $REF scripts/d1_vision_host_check.py                                        # the synthetic pictures + the processor's tensors
-$REF scripts/d1v_extra_pictures.py coco_cats:cache/realv/coco_cats.jpg      # the card's photo (fetched, never committed)
+$REF scripts/d1v_extra_pictures.py coco_cats:cache/realv/coco_cats.jpg      # the card's photo (fetched)
 $REF scripts/d1_vision_ref.py --source $SNAP --tag real --threads 8         # results/real_vision_e2e_ref.json
 ```
 
@@ -82,14 +82,14 @@ env $R D1_EMBEDS=1 D1_EMBED_TABLE=cache/real/tables/embed_table.safetensors D1_F
   bash scripts/d1_run_L.sh $SNAP real 128
 ```
 
-`d1_run_L.sh` and `d1_run_vision.sh` wrap the CPU-heavy steps in `$D1_QW -- <command>` and the GPU steps in `$D1_QH <label> -- <command>`: on the conversion's Mac these waited for, or held, a measurement lock so that no two heavy jobs overlapped. Both variables must be set; a wrapper that only runs the command after its `--` will do:
+`d1_run_L.sh` and `d1_run_vision.sh` run the CPU-heavy steps as `$D1_QW -- <command>` and the GPU steps as `$D1_QH <label> -- <command>`. Both variables must be set; a wrapper that only runs the command after its `--` will do:
 
 ```bash
 printf '#!/bin/sh\nwhile [ $# -gt 0 ] && [ "$1" != "--" ]; do shift; done; shift; exec "$@"\n' > run_after_dashes.sh
 chmod +x run_after_dashes.sh
 export D1_QW=$PWD/run_after_dashes.sh D1_QH=$PWD/run_after_dashes.sh
 ```
- The prelint step runs a warning-only lint of the rank-3 operator forms (`W/../tools/rank3_prelint.py`, not in this folder); it changes no file, and with `D1_RESUME=1` a step whose result json exists is skipped. The Metal steps with `--stop-on-bar` stop the chain when a file misses the tolerance.
+The prelint step is a warning-only lint of the rank-3 operator forms and changes no file. With `D1_RESUME=1` a step whose result json exists is skipped. The Metal steps with `--stop-on-bar` stop the chain when a file misses the tolerance.
 
 ```bash
 # 5. The shared-state pairs (embeds form): the pair against the row form in torch on every question, then per pair the
@@ -117,7 +117,7 @@ $EXPORT host/test_d1_vision_real.py --files ship --accel cpu            # and --
 $EXPORT scripts/d1_check_pair.py --host --single --pick-contract       # the pair route against the row route
 $EXPORT scripts/d1_export_pair.py --contract-r10 --host-check results/real_sharedstate_embeds_host_check.json
 
-# 8. Mac timing (each run inside a measurement window): rows and pairs per request, then the pictures
+# 8. Mac timing: rows and pairs per request, then the pictures
 $EXPORT scripts/d1_clock_pair.py --label row-L128-e-gpu-f32 --tflite exports/real_rowprefill_embeds_L128_v2e_fp16fc.tflite --accel gpu_f32
 $EXPORT scripts/d1_clock_pair.py --label pair-Ls64-e-gpu-f32-noshare --tflite exports/real_sharedstate_embeds_Ls64_Lq64_v2e_fp16fc.tflite --accel gpu_f32 --no-share
 $EXPORT scripts/d1_clock_pair.py --merge results/real_sharedstate_embeds_timing_*.json --out results/timing_mac_r10.json
@@ -131,7 +131,7 @@ $EXPORT scripts/d1_ship_set.py                                         # results
 
 The test requests ship in `fixtures/` with the transfer-v4 records by reference; step 0 restores `requests.json` and `red_arms.json`. In the conversion, `make_d1_fixtures.py` (with `own_mid_records.py`) wrote `requests.json` from the fixture file of the Kev-0.8B LiteRT conversion, the source card and three records written for these conversions, and `d1_image_fixture.py` added the card's photo to `card_cats_001` by URL and SHA-256; `d1_reference.py --make-red-arms` wrote `red_arms.json` from another conversion's control file. `build_rows.py` writes `rows.json` and `token_probes.json` with the provider's code and tokenizer: on the restored `requests.json` it gives the same 416 rows (text, ids, answer slots, read-out groups) as the rows the checks read, and only the input file's SHA-256 and the picture field of `card_cats_001` differ.
 
-Step 8 shows two of the timed files; every row graph and pair was timed the same way (`results/timing_mac_r10.json` lists them). `d1_clock_mac.py` holds the timing helpers that `d1_clock_pair.py` imports.
+Step 8 shows two of the timed files; every row graph and pair was timed the same way. `d1_clock_mac.py` holds the timing helpers that `d1_clock_pair.py` imports.
 
 ## Files
 
@@ -155,4 +155,4 @@ Step 8 shows two of the timed files; every row graph and pair was timed the same
 | `make_d1_fixtures.py`, `own_mid_records.py`, `build_rows.py`, `d1_image_fixture.py` | The fixtures |
 | `test_d1_host.py`, `test_d1_vision_real.py` | The host's unit test against the provider's code; the picture path end to end against the provider |
 | `requirements-lt094dev.txt`, `requirements-venv-ref.txt` | The two environments, as frozen |
-| `results/` | Summaries of the records behind the published numbers (gates, timing, the picture path, the pairs in torch, the host check, the Galaxy S26 runs); each names the record and its SHA-256 |
+| `results/` | Summaries of the records behind the published numbers (gates, timing, the picture path, the pairs in torch, the host check); each names the record and its SHA-256 |

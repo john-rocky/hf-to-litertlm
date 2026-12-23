@@ -148,8 +148,8 @@ Check these before starting a run (or an agent that will start one), and do not 
 1. Disk: free space covers the run (graphs, caches, the pulled outputs).
 2. The terminal that hosts the run stays open for the whole run.
 3. An agent that starts the run can keep working for the whole run.
-4. The phone: `adb devices`, the waiting line (`python3 queue_cli.py list <lock file>`) and the scheduled jobs that take a free phone (for example a nightly benchmark).
-5. The clock: no step starts after `SKIP_MIN` (25) minutes under the lock, every step ends by `RUN_END_MIN` (28) and the keeper releases at `END_MIN` (30). When the phone is promised to others for less time, set the three in `lane.env` to that budget. Count the setup in it: every pushed file adds its transfer and its sha256 read-back to the time under the lock (a rows set with dozens of input files takes minutes), so push one set per run or fold inputs into fewer files.
+4. The phone: `adb devices` and the waiting line (`python3 queue_cli.py list <lock file>`).
+5. The clock: no step starts after `SKIP_MIN` (25) minutes under the lock, every step ends by `RUN_END_MIN` (28) and the keeper releases at `END_MIN` (30). For a shorter time budget, set the three in `lane.env` to that budget. Count the setup in it: every pushed file adds its transfer and its sha256 read-back to the time under the lock (a rows set with dozens of input files takes minutes), so push one set per run or fold inputs into fewer files.
 
 Which phone:
 

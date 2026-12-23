@@ -39,7 +39,7 @@ uv venv --python 3.12 .venv-oracle && uv pip install --python .venv-oracle -r sc
 export ORACLE=$W/.venv-oracle/bin/python EXPORT=... HOST=...
 ```
 
-The PyTorch checks start at most 4 workers while the file named by the environment variable `KEV_GPU_LOCK` holds a line with "timing" (a lock another job holds while it times the GPU). Leave it unset to always start the asked number. `r14_timing_mac.py`, `r14_timing_mac_req.py`, `r18_timing_mac.py`, `r18_timing_mac_req.py` and `r17_timing_mac.py` use that file as their GPU lock (`W/gpu.lock` when `KEV_GPU_LOCK` is unset; create it empty) and write such a line while they time; they also take `W/.b_heavy.lock`, the lock that `r14_flock.py` holds around a heavy CPU job, so no such job runs beside them. `r15_timing_mac.py` and `r15_timing_shared.py` take no lock.
+Leave the environment variable `KEV_GPU_LOCK` unset and the PyTorch checks start the asked number of workers. `r14_timing_mac.py`, `r14_timing_mac_req.py`, `r18_timing_mac.py`, `r18_timing_mac_req.py` and `r17_timing_mac.py` lock `W/gpu.lock`, or the file `KEV_GPU_LOCK` names (create it empty), while they time; they also take `W/.b_heavy.lock`, which `r14_flock.py` holds around a CPU-heavy command, so no such command runs beside them. `r15_timing_mac.py` and `r15_timing_shared.py` take no lock.
 
 ## The final kernel
 
@@ -181,7 +181,7 @@ $EXPORT scripts/r18_timing_mac.py --forms CD --Ls 64 128 256 --no-pair --out res
 $EXPORT scripts/r18_timing_mac_req.py --out results/timing_mac_r18_C7_req.json
 $EXPORT scripts/r18_timing_mac.py --forms CD --Ls 64 128 256 --no-pair --accels cpu8 --max-load 2.5 --wait-s 1800 \
   --out results/timing_mac_r18_C7_cpu.json
-#     the pairs' memory on Metal float32, one new process per leg and nothing else on the GPU (two runs, in this order)
+#     the pairs' memory on Metal float32, one new process per measurement and nothing else on the GPU (two runs, in this order)
 for leg in "128 share 1" "128 noshare 1" "256 share 1" "256 noshare 1" \
            "256 noshare 2" "256 share 2" "128 noshare 2" "128 share 2"; do
   set -- $leg; $EXPORT scripts/r14_memory_mac.py --leg pair --Ls $1 --share $2 --run $3
@@ -251,7 +251,7 @@ $HOST scripts/r16_host_parity.py --model 4b --repo $R4 --phase row --accel gpu
 $HOST scripts/r16_host_parity.py --model 4b --repo $R4 --phase pair --accel gpu --share on
 $HOST scripts/r16_host_parity.py --model 4b --repo $R4 --phase row --accel cpu --threads 4 --force-L 128 --limit 20
 
-# Mac timing, one job per command, each with the GPU lock held by the caller. Row graphs (gpu_f16 = Metal's default
+# Mac timing, one run per command, with no other GPU job running. Row graphs (gpu_f16 = Metal's default
 # precision, float16 activations; loopL512 / loopL2048 = the earlier release's files in W/staging/Kev-4B-LiteRT):
 T4=r15R64-sp-ec-dd-vs6-in1-fn5
 $EXPORT scripts/r15_timing_mac.py --accel gpu_f32 --tag $T4 --graphs L128,L256,L512,L1024,L2048,loopL512,loopL2048 \
@@ -332,9 +332,9 @@ $EXPORT scripts/device_compare.py --report device/<tag>.json --hsel device/hsel_
 | `r12_device_compare.py` | The scoring of one phone gate run (its read-out hidden states) against the reference, with the desktop gate's statistics |
 | `r18_burst.py`, `r18_crossover.py` | Phone timing: every timed call classified by the GPU and CPU clock caps at its start; the request table (the row graphs against the pairs) |
 | `r14_timing_mac.py`, `r14_timing_mac_req.py`, `timing_mac_shared.py` | Mac timing of the Kev-0.8B files: each bucket's row and the pair; the request points |
-| `r14_memory_mac.py` | Mac GPU memory of a Kev-0.8B pair or row file, one new process per leg |
+| `r14_memory_mac.py` | Mac GPU memory of a Kev-0.8B pair or row file, one new process per measurement |
 | `r15_timing_mac.py`, `r15_timing_shared.py` | Mac timing of the Kev-4B files: the row graphs; the pairs per request and their GPU memory |
-| `r14_flock.py` | Runs one command under the heavy-job lock (`W/.b_heavy.lock`); the Mac timing scripts take the same lock |
+| `r14_flock.py` | Runs one command under the lock `W/.b_heavy.lock`; the Mac timing scripts take the same lock |
 | `r17_kernel.py`, `r17_export.py`, `r17_torch_parity.py` | The FC rewrites on top of `r13_kernel.py` (`bk1024@in_proj_z.q_proj` = form C7), the export of a row graph with them, and their fp32 invariance on all 402 questions |
 | `r18_host_parity.py` | `r16_host_parity.py` with the gate rows of chosen buckets taken from another form's files (C7 at L64 / L128 / L256) |
 | `r18_head_json.py` | `r16_head_json.py` with the `graph.npu` entry |

@@ -253,7 +253,7 @@ adb shell 'cd /data/local/tmp/voxcpm2 && sha256sum -c SHA256SUMS && chmod 755 vo
 ```
 
 The program writes 48 kHz mono PCM16 and never plays it. It keeps all graphs resident.
-No physical phone was available. On the same Linux host, the native runner and Python
+This was not run on a physical phone. On the same Linux host, the native runner and Python
 runner both produced 107,520 samples on sentence 4. SNR against Python after writing PCM16
 was 78.09 dB for int8 and 81.04 dB for int4. Both native WAVs had zero Whisper errors.
 

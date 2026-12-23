@@ -40,7 +40,7 @@ $P scripts/litert_parity.py --tflite exports/phocinae_L256_ids_v2_fp16fc_i8emb_s
 $P scripts/litert_parity.py --tflite exports/phocinae_L256_embeds_wfp16_shift.tflite --L 256 --accel cpu --threads 8 --table exports/tables/tok_embeddings_fp16.bin
 scripts/mac_gpu_runs.sh 256 exports/phocinae_L256_ids_v2_fp16fc_i8emb_shift.tflite exports/phocinae_L256_embeds_wfp16_shift.tflite
 $P scripts/server_replay.py --tflite exports/phocinae_L512_ids_v2_fp16fc_i8emb_shift.tflite --L 512
-# 7. the phone (Galaxy S26; the debug gate app is a CompiledModel Kotlin activity with the same I/O as the SDK's laya family)
+# 7. the phone (Galaxy S26; the debug gate app is a CompiledModel Kotlin activity)
 for L in 256 384 512; do $P scripts/device_rows.py --L $L; done
 scripts/s26_batch.sh 256 phocinae_L256_ids_v2_fp16fc_i8emb_shift.tflite phocinae_L256_embeds_wfp16_shift.tflite
 scripts/s26_timing.sh

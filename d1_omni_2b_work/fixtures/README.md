@@ -60,8 +60,7 @@ python rebuild_requests.py --out requests.json --kev-repo ../kev   # or reads it
 
 The script checks the file's SHA-256 (`ff374c49c6c9f15f8a56fb274b4a4857d20497eb8dd1ac07ce01560e682a5f2e`) and each listed line's SHA-256, turns each line into a request the way the d1-3B fixture builder did (the line's state and questions, with `label` and `src` taken out of each question, the gold from `label`), and gives each of these requests an empty `media` list. Every request must have its record's `request_sha256`, every gold and note made from a line must equal the listed one, and the script writes nothing unless the whole file has the SHA-256 listed in `requests_public.json` (`rebuild_target_sha256`, `8780853c714d0b9c2b0e450d493ca9be62500755dca5060dfdb7072b26143e6f`). 
 
-The checks read the same 597 records from their own files: the same requests (each has the `request_sha256` listed here), gold and order. This folder rewrote a few note and provenance strings that named files of the machine the conversion ran on or steps of the work (`rewritten` in `requests_public.json`).
-
+The checks read the same 597 records from their own files: the same requests (each has the `request_sha256` listed here), gold and order.
 The licenses of the transfer-v4 sources, as declared on the Hugging Face Hub at the revisions that the author's suite pins:
 
 | Source | Dataset | License (Hub card) |

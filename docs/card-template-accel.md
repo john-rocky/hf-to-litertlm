@@ -10,7 +10,7 @@ Rules for filling it:
   model *name* — join on the exact file name (same-name exports from different sources
   differ).
 - One verdict per model, from the fixed vocabulary below. Verdicts are spelled out in
-  prose on the card; the token goes in the tracking table.
+  prose on the card.
 - The recipe itself is never copied onto a card — cards link the canonical docs:
   - NPU: <https://github.com/john-rocky/hf-to-litertlm/blob/main/docs/android-npu.md>
   - GPU: <https://github.com/john-rocky/hf-to-litertlm/blob/main/docs/android-gpu.md>
@@ -88,7 +88,7 @@ NPU: [recipe](https://github.com/john-rocky/hf-to-litertlm/blob/main/docs/androi
 Drop rows that were not measured; never fill a row from another model or another export
 of the same model. Short-prompt prefill numbers are a floor, not a throughput claim —
 if the prompt was under ~100 tokens, say so in the conditions line. A GPU gate failure is
-recorded as `GPU_FAIL({reason})` (or `OOM`) in the tracking table, and the card keeps the
+recorded as `GPU_FAIL({reason})` (or `OOM`), and the card keeps the
 CPU row.
 
 A check that fails on the CPU backend only while the GPU and the bf16 reference pass (with an int8

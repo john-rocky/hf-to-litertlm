@@ -136,16 +136,15 @@ template now does). The other half on the Galaxy S26 (`--device-groups=midrange`
 two groups, two files, two backends from one manifest. A second pack from `litert-community/LFM2.5-1.2B-JP`
 (flagship = `LFM2.5-1.2B-JP_int8_gpu.litertlm` on gpu, midrange = `LFM2.5-1.2B-JP_int4_gpu.litertlm` on gpu;
 signed AAB 1.70 GB, so it also probes whether Play's 1.5 GB limit counts the whole pack or the delivered
-group) ran its flagship half on the S26: sha256 OK, engine ready 4.5 s (GPU), reply 1.2 s. Both AABs sit
-under `out/play_ai_pack/*/app/build/outputs/bundle/release/` for the Play upload.
+group) ran its flagship half on the S26: sha256 OK, engine ready 4.5 s (GPU), reply 1.2 s.
 
 **Two groups through Google Play (2026-09-05, release 2 = the LFM2.5-1.2B-Instruct pack, versionCode 2).**
-Published to the internal-testing track at 23:0x JST; the Pixel 8a's store page offered the update about
+Published to the internal-testing track; the Pixel 8a's store page offered the update about
 20 minutes later and quoted **746 MB** — the size of *its* group only (the 736 MB int4_gpu file plus the
 base), which is Play's own device-targeting evaluation visible before the download. After the update the
 app logged `group midrange_2023plus`, `LFM2.5-1.2B-Instruct_int4_gpu.litertlm`, backend gpu, sha256 OK,
 engine ready 12.1 s (GPU, no compile cache), reply 1.9 s. The Galaxy S26 took the same release the next
-morning (2026-09-06 08:22 JST): Play served it `group midrange` — the RAM-floor group, since the S26 matches
+day (2026-09-06): Play served it `group midrange` — the RAM-floor group, since the S26 matches
 neither the Pixel 8a device id nor the Tensor G3 SoC — with `LFM2.5-1.2B-Instruct_int4.litertlm` on cpu,
 sha256 OK, engine ready 2.7 s, reply 1.8 s. One release, two phones, two groups, two files, two backends,
 every choice made by Play from the manifest's recommendations.

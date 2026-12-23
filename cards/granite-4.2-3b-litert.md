@@ -76,7 +76,7 @@ The int4 GPU decode range's low end is the second back-to-back run (thermal); it
 
 ## Conversion notes
 
-Converted with [`litert-torch`](https://github.com/google-ai-edge/litert-torch) 0.9.3 / litert-converter 0.4.0 / ai-edge-quantizer 0.9.0 / litert-lm-builder 0.16.1, from a pristine released stack — no patched checkout (reproduction script: [hf-to-litertlm](https://github.com/john-rocky/hf-to-litertlm)).
+Converted with [`litert-torch`](https://github.com/google-ai-edge/litert-torch) 0.9.3 / litert-converter 0.4.0 / ai-edge-quantizer 0.9.0 / litert-lm-builder 0.16.1, from released packages, with no patched checkout (reproduction script: [hf-to-litertlm](https://github.com/john-rocky/hf-to-litertlm)).
 
 - **The think opener is pre-filled by the bundle's prompt template.** IBM's chat template ends the generation prompt with `<|im_start|>assistant\n<think>\n`, and the bundle's assistant prefix reproduces that exactly. This matters at export time: the converter derives the assistant prefix from an assistant *history* message, so a template that only opens `<think>` in its generation branch silently ships without the scaffold — the reasoning discipline is then left to the quantized model's own choice.
 - **A `thought` channel is declared in the metadata** (`<think>` / `</think>`). Without it the runtime streams raw reasoning into the answer and silently ignores any thinking budget. The exporter does not emit it on this path; it was added post-export with the weights verified byte-identical.

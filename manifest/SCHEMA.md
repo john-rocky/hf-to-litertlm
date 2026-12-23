@@ -210,7 +210,7 @@ Every row states its conditions and its provenance; a row without them does not 
   "prompt_tokens": 263, "decode_tokens": 115,
   "prefill_tps": "188.3-192.6", "decode_tps": "21.0-21.2", "ttft_s": "1.41-1.44",
   "max_num_tokens": 4096, "cache": "no", "runs": 3,
-  "date": "2026-08-12", "source": "ship-lane bench log; summarized in the model card"
+  "date": "2026-08-12", "source": "bench log; summarized in the model card"
 }
 ```
 
@@ -223,8 +223,7 @@ Every row states its conditions and its provenance; a row without them does not 
   condition; `peak_memory_mb` (optional, number, 0.1.2+) is the peak resident memory during the
   run, in MB. Both are measured, never estimated.
 - `evidence` (optional, string) points at the primary log; `--public` strips every `evidence` key
-  under a variant (measured rows and any other curated block) and the converter keeps them in its
-  own records.
+  under a variant (measured rows and any other curated block).
 
 ## `checked[]` rows — a device check, not a benchmark *(0.1.4+)*
 

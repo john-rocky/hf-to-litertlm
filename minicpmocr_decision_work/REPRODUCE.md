@@ -1,6 +1,6 @@
 # Reproduce the LiteRT files and the checks
 
-The conversion ran on a Mac (Apple M4 Max, 128 GB, macOS 27.0) on 2026-11-05 and 2026-11-06. The scripts are in [`conversion/`](conversion/README.md), with the commands. They are the scripts that ran, with the machine's paths replaced by the folders of one work directory and the comments edited to name no file of that machine.
+The conversion ran on a Mac (Apple M4 Max, 128 GB, macOS 27.0) on 2026-11-05 and 2026-11-06. The scripts are in [`conversion/`](conversion/README.md), with the commands. They are the scripts that ran, with the machine's paths replaced by the folders of one work directory and the comments edited.
 
 ## Sources
 

@@ -31,7 +31,7 @@ instead: `bash scripts/reproduce_llm.sh <key>` or `bash scripts/reproduce_vlm.sh
 
 ```bash
 pip install litert-torch ai-edge-quantizer "transformers==5.14.*" huggingface_hub litert-lm
-export PY=python    # scripts default to ~/venvs/ltconv040dev/bin/python; override with PY
+export PY=python    # PY overrides the scripts' default Python
 ```
 
 One family needs a different stack: **Qwen3.5** exports only on litert-torch *main*

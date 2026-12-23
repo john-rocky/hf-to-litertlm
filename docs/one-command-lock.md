@@ -2,7 +2,7 @@
 
 Status: implemented 2026-10-19 in `scripts/convert.py`, `scripts/verify_lock.py`, `scripts/check_bundle.py`,
 `scripts/chat_template_dual.py`, `scripts/failure_line.py` + `scripts/failure_hints.json`, `scripts/verify_refs.sh`,
-`pyproject.toml` + `uv.lock`, `locks/refs/`. Three things the first draft of this page did not have: the export runs under a fixed
+`pyproject.toml` + `uv.lock`, `locks/refs/`. Also: the export runs under a fixed
 `PYTHONHASHSEED`, a template the runtime cannot render the way transformers does is edited (`.get` → indexing, the dual form) under a byte-for-byte proof, and the 8-question chat check runs on
 the pinned litert-lm CLI (sections below).
 

@@ -1,6 +1,6 @@
 # Conversion scripts
 
-The scripts that made and checked the files of this repository (2026-10-20 to 2026-10-21, one Mac: Apple M4 Max, 128 GB, macOS 27.0), grouped by what they make; within a group the commands are in the order they ran (the groups overlapped in time). Each one is a copy of the script as it ran; `../REPRODUCE.md` lists the sources, the environments and where each number comes from. A script's name keeps the prefix of the step of the work it belongs to (`r2_` = the row graphs at every length, `r3_` = the pictures, `r5a_` = the host, `r5b_` = this folder).
+The scripts that made and checked the files of this repository (2026-10-20 to 2026-10-21, one Mac: Apple M4 Max, 128 GB, macOS 27.0), grouped by what they make; within a group the commands are in the order they ran (the groups overlapped in time). `../REPRODUCE.md` lists the sources, the environments and where each number comes from. A script's name keeps the prefix of the step of the work it belongs to (`r2_` = the row graphs at every length, `r3_` = the pictures, `r5a_` = the host, `r5b_` = this folder).
 
 ## Work directory
 
@@ -26,7 +26,7 @@ $EXP scripts/host_selftest.py                                                   
 
 `run_dl.sh` reads `results/hub_tree_f0b7d3cd.json`, the Hub's tree listing of that revision (`https://huggingface.co/api/models/Cloudflare/clef-flash/tree/f0b7d3cd65296abfe459e6c228b618f5d8b26d2f`); the command that saved it was not recorded. The small files (`*.json`, `*.py`, `*.jinja`, `LICENSE`, `README.md`, `.gitattributes`) came with `hf download` and one `--include` per pattern; that command line was not recorded either. `clef_ref.py` runs the checkpoint's own `joint_schema_model.py` (`load_release_model(device="cpu", dtype=torch.float32)` and `systemone()`) with 10 threads; it ran in two parts (`--resume`).
 
-The fixture files the scripts read (`fixtures/records.json`, `fixtures/heldout/records.json`, `fixtures/red_arms.json`, `fixtures/images/`, `fixtures/heldout/images/`) are the fixtures of an earlier port of this model in its own file form; `../fixtures/requests_public.json` holds the same requests (the same `request_sha256` for the 214 published ones), `../fixtures/images/` the drawn pictures and `../fixtures/fetch_photos.py` the photographs. Five requests are not published (`../fixtures/README.md`). The held-out reference (`ref/heldout/`, 40 runs) is that earlier port's run of the same code on the same weights; two of its runs were run again here with `clef_ref.py --fixtures fixtures/heldout --records ho_t07,ho_l02 --arms text --no-independent --threads 10` and matched bit for bit. The same re-run over every held-out record would be `clef_ref.py --fixtures fixtures/heldout --out-dir ref/heldout --arms text,g256,g448`, the folder and file name `r2_sets.py`, `r5b_sets.py` and `test_host.py` read here (that command was not run in this conversion).
+The fixture files the scripts read (`fixtures/records.json`, `fixtures/heldout/records.json`, `fixtures/red_arms.json`, `fixtures/images/`, `fixtures/heldout/images/`) are the fixtures of an earlier port of this model in its own file form; `../fixtures/requests_public.json` holds the same requests (the same `request_sha256` for the 214 published ones), `../fixtures/images/` the drawn pictures and `../fixtures/fetch_photos.py` the photographs. The held-out reference (`ref/heldout/`, 40 runs) is that earlier port's run of the same code on the same weights; two of its runs were run again here with `clef_ref.py --fixtures fixtures/heldout --records ho_t07,ho_l02 --arms text --no-independent --threads 10` and matched bit for bit. The same re-run over every held-out record would be `clef_ref.py --fixtures fixtures/heldout --out-dir ref/heldout --arms text,g256,g448`, the folder and file name `r2_sets.py`, `r5b_sets.py` and `test_host.py` read here (that command was not run in this conversion).
 
 ## 2. The row graph in PyTorch and the first file (L1024, float32)
 
@@ -58,7 +58,7 @@ TMPDIR=K/tmp $EXP scripts/r2_check.py --tflite out/r2/clef_rowprefill_L${L}_v2_f
 $REF scripts/r2_score.py --check results/r2_check_v2_fp16fc_L${L}_gpu_f32.json
 ```
 
-`r2_quant.py` applies ai-edge-quantizer's float casting to every FULLY_CONNECTED weight (16 bits, channelwise, explicit DEQUANTIZE) and accepts the file when its 296 FULLY_CONNECTED read float16 weight buffers through DEQUANTIZE (FLOAT16 to FLOAT32): 250 buffers, the 248 linear layers and the two constant matrices of the GatedDeltaNet kernel that 48 of them share, which must stay bit-equal. The drivers also passed `--budget-s` and `--est-call-s` to `r2_check.py` (and `--deadline-s` to the other checks): they only decide when a run stops early, and the scripts resume where they stopped. `r2_check.py` runs the pre-registered set of each length (`r2_sets.py`) and then the timing (5 warm-up and 20 timed calls) in the same process; on Metal (`GpuOptions(enforce_f32=True)`) every node must be delegated in one partition. The float32 files were deleted after their fp16 FC file passed.
+`r2_quant.py` applies ai-edge-quantizer's float casting to every FULLY_CONNECTED weight (16 bits, channelwise, explicit DEQUANTIZE) and accepts the file when its 296 FULLY_CONNECTED read float16 weight buffers through DEQUANTIZE (FLOAT16 to FLOAT32): 250 buffers, the 248 linear layers and the two constant matrices of the GatedDeltaNet kernel that 48 of them share, which must stay bit-equal. `r2_check.py` runs the pre-registered set of each length (`r2_sets.py`) and then the timing (5 warm-up and 20 timed calls) in the same process; on Metal (`GpuOptions(enforce_f32=True)`) every node must be delegated in one partition. The float32 files were deleted after their fp16 FC file passed.
 
 ## 4. The pictures
 
@@ -80,7 +80,7 @@ TMPDIR=K/tmp $EXP scripts/r3_e2e.py --tag L2048 --L 2048 --row out/r2/clef_rowpr
 $REF scripts/r3_score.py --tag L2048
 ```
 
-`r3_metal_bisect.py` found that ai-edge-litert 2.2.0 on Metal computes a FULLY_CONNECTED output plus a constant (the tower's position rows) wrongly while it delegates every node; the shipped towers take the position rows as their second input `pos` (`../tables/vision_pos_g{256,448}.safetensors`). `r3_tower_tfl.py` converts with litert-torch's default path and applies the same fp16 FC recipe as step 3. It also runs a rank-3 prelint tool that is not published; without it the step records the tool's exit code and goes on (its warnings were only recorded).
+`r3_metal_bisect.py` found that ai-edge-litert 2.2.0 on Metal computes a FULLY_CONNECTED output plus a constant (the tower's position rows) wrongly while it delegates every node; the shipped towers take the position rows as their second input `pos` (`../tables/vision_pos_g{256,448}.safetensors`). `r3_tower_tfl.py` converts with litert-torch's default path and applies the same fp16 FC recipe as step 3.
 
 ## 5. The host
 
@@ -111,25 +111,6 @@ python3 scripts/r5b_public_results.py
 
 `r5b_e2e.py` runs the folder's own host package (`ClefLiteRT.decide`) on its graphs, one row-graph length per process, on every fixture run the host can make (the picture runs at the 256 and 448 px tiles), and times one decision request in the same compile.
 
-## Not published
+## Inputs you supply
 
-- The drivers that queued these commands into a machine-wide measurement lock and stopped a job when swap grew (they add no step of their own).
-- The comparison of the reference with the earlier port's reference (`ref/` matched it bit for bit on 214 runs and 405 questions), which reads that port's files.
-- The forms that were measured and not shipped: dynamic int8 FULLY_CONNECTED weights, Metal's default precision with and without a pre-scale of the norms, and two state forms (a chunk step and a pair of graphs).
-
-## Lines of code that differ from the scripts as they ran
-
-Every other difference is in comments and docstrings (the code of each other script is the same: its Python syntax tree without docstrings is equal).
-
-- `clef_ms.py`: the measurement lock's path: the work directory read a file of this machine; the copy reads MEASUREMENT_LOCK_FILE (default /dev/null = an empty line). The line is only recorded, never used for a decision. The recorded key that says whether this run's label held the lock at every timed call is named lock_held_by_this_run_every_timed_call.
-- `r2_sets.py`: the held-out reference: a folder on a disk of this machine (file records_oracle.json, written by the earlier port's copy of clef_ref.py) in the work directory; K/ref/heldout/records_ref.json in the copy = what clef_ref.py --fixtures fixtures/heldout --out-dir ref/heldout writes (conversion/README.md)
-- `r2_check.py`: the measurement lock's path: the work directory read a file of this machine; the copy reads MEASUREMENT_LOCK_FILE (default /dev/null = an empty line). The line is only recorded, never used for a decision. The recorded key that says whether this run's label held the lock at every timed call is named lock_held_by_this_run_every_timed_call.
-- `r3_tower_tfl.py`: the ledger's description string (record text only); the Python that runs the rank-3 prelint (a venv path of this machine -> this interpreter). The prelint tool (../tools/rank3_prelint.py) is not published: without it the step records its exit code and goes on (its warnings were recorded only)
-- `r3_tower_rt.py`: the measurement lock's path: the work directory read a file of this machine; the copy reads MEASUREMENT_LOCK_FILE (default /dev/null = an empty line). The line is only recorded, never used for a decision. The recorded key that says whether this run's label held the lock at every timed call is named lock_held_by_this_run_every_timed_call.
-- `r3b_rt_verdict.py`: the result's description string (record text only)
-- `r3_e2e.py`: the measurement lock's path: the work directory read a file of this machine; the copy reads MEASUREMENT_LOCK_FILE (default /dev/null = an empty line). The line is only recorded, never used for a decision. The recorded key that says whether this run's label held the lock at every timed call is named lock_held_by_this_run_every_timed_call.
-- `r5a_tables.py`: the ledger's description string (record text only)
-- `test_host.py`: the name of one summary key of the result (now four_named); the held-out reference's folder and file name (as r2_sets.py)
-- `r5b_fixtures.py`: the earlier port's published fixture file (its SemIf license notice is copied from it) and the folders of the pinned photo thumbnails as that port fetched them: paths of this machine in the work directory, CLEF_ZOO_FIXTURE (default ./fixtures-clef-flash.json) and CLEF_PHOTOS_SRC (default photos_src:heldout/photos_src) in the copy
-- `r5b_sets.py`: the held-out reference's folder and file name (as r2_sets.py)
-- `r5b_e2e.py`: the measurement lock's path: the work directory read a file of this machine; the copy reads MEASUREMENT_LOCK_FILE (default /dev/null = an empty line). The line is only recorded, never used for a decision. The recorded key that says whether this run's label held the lock at every timed call is named lock_held_by_this_run_every_timed_call.
+- `r5b_fixtures.py` reads the earlier port's published fixture file (its SemIf license notice is copied from it) from `CLEF_ZOO_FIXTURE` (default `./fixtures-clef-flash.json`), and the folders of the pinned photo thumbnails as that port fetched them from `CLEF_PHOTOS_SRC` (default `photos_src:heldout/photos_src`).

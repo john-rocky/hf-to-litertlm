@@ -104,7 +104,7 @@ The block-32 build is at **full parity (−0 pt vs bf16)** — the OCTAV + block
 recipe leaves int4 indistinguishable from bf16 here. (FastContext is a tool-calling
 agent, not a math model, so GSM8K is an *indirect* capability measure; the bf16-vs-int4
 delta is nonetheless the correct test for "did int4 quantization degrade the model" —
-and at block 32 it did not.) Passes the local quality check 8/8 (no degeneracy).
+and at block 32 it did not.) Passes 8/8 quality checks (no degenerate output).
 
 > **Identity:** asked "what is your name?", the model answers "I am Qwen…". FastContext
 > is fine-tuned from Qwen3-4B-Instruct and the SFT does not override the base identity —

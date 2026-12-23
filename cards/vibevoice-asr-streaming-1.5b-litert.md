@@ -124,7 +124,7 @@ Notes:
 
 End-to-end streaming on the fixture set (engine loaded, one conversation per clip, 73 turns): time per 2.93 s turn (encoder + prefill of 28 tokens + ~10 decoded tokens) — int4: **0.33 s with the LM on Metal** (real-time factor 0.13), 0.51 s on CPU (0.20); int8: 0.29 s / 0.48 s. The audio encoder is ~0.15–0.19 s of that (8 threads).
 
-Galaxy S26 (SM-S942Q, Snapdragon SM8850, Adreno), `litert_lm_advanced_main` built from the litert-lm v0.16.1 tag, `--benchmark --benchmark_prefill_tokens=256 --benchmark_decode_tokens=256`, one reading per cell, CPU uncapped and SKIN < 40 °C before each leg (LM only):
+Galaxy S26 (SM-S942Q, Snapdragon SM8850, Adreno), `litert_lm_advanced_main` built from the litert-lm v0.16.1 tag, `--benchmark --benchmark_prefill_tokens=256 --benchmark_decode_tokens=256`, one reading per cell, CPU uncapped and SKIN < 40 °C before each run (LM only):
 
 | File | Backend | Prefill (256) | Decode | TTFT | Peak private footprint (streaming run) |
 |---|---|---|---|---|---|
@@ -135,7 +135,7 @@ Galaxy S26 (SM-S942Q, Snapdragon SM8850, Adreno), `litert_lm_advanced_main` buil
 
 On the phone the streaming loop costs about **1.1 s per 2.93 s turn with the LM on the GPU** and 0.6 s on the CPU (int4 file; int8: 1.1 s / 0.8 s) — the slope of process wall-clock over window count across the 20 clips (intercept = engine load, 3–6 s per process; ±0.2 s on the slope — the per-process walls scatter by 2–3 s), i.e. a real-time factor of roughly 0.2–0.4, so the transcript keeps up with live speech.
 
-Pixel 8a (Tensor G3, Mali-G715), same binary and flags, int4 file only, CPU uncapped before each leg:
+Pixel 8a (Tensor G3, Mali-G715), same binary and flags, int4 file only, CPU uncapped before each run:
 
 | File | Backend | Prefill (256) | Decode | TTFT | Peak private footprint (streaming run) |
 |---|---|---|---|---|---|

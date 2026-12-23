@@ -644,7 +644,7 @@ CohereLabs/cohere-transcribe-2.0-nano at `5c711e69110b7a9759876fe2e1ad4d831ab7bd
   ("UpGuards and Adam" / "up guards and atom").
 - longer audio: 3 files of 64.0, 70.1 and 59.6 s made of consecutive dummy clips (0.3 s gaps), one transcribe call
   each, so the runtime splits each into 2 or 3 windows: 4/151, 4/152 and 1/145 word edits (WER 0.0201).
-- the same export with `--language auto` (before the review changes of the exporter): the 73-clip gate WER 0.0287;
+- the same export with `--language auto` (with an earlier version of the exporter): the 73-clip gate WER 0.0287;
   against the author's model with `language=None` on the first 8 clips, 7 texts the same, 5 word edits of 198.
 
 ## Cohere Transcribe 03-2026 (`cohere_asr`)
@@ -683,10 +683,8 @@ gated):
   says nothing about its own language; `asr/export_cohere_asr.py --language` writes another prompt, refusing a
   language outside the checkpoint's `supported_languages`.
 
-## Not done yet
+## Package and phones
 
-- A GPU form (the LayerNorm composites, the float16 LayerNorm rescale of the parakeet-ultra entry) and any
-  speed comparison against litert-community's file.
 - The PyPI package (`uvx hf-to-litertlm`) carries the route from 0.1.2 on; 0.1.1 does not. A wheel
   built locally from `45e3905` (`pypi/build.py`'s payload) ran `hf-to-litertlm nvidia/parakeet-tdt-0.6b-v3
   --revision 541d1f99… --smoke` to the same bundle bytes (`06547994…`, 0 word errors) and `hf-to-litertlm

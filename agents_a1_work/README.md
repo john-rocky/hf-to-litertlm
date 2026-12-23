@@ -239,8 +239,8 @@ There is no tuned score target for another run: report its measured counts.
 
 ## Optional Mac benchmark
 
-Reserve the GPU on the host before timing; `--lock` can name the host's lock
-file. The default is a lock under the output directory. The script rests at
+Run it with no other GPU job running. `--lock` names the script's lock
+file; the default is a lock under the output directory. The script rests at
 least 300 seconds before each GPU run, checks load <3.0 and matching compute
 processes before every run, waits up to 20 minutes in 60-second polls, and
 then labels the run contended if the host is still busy. `--busy-pattern` can cover other

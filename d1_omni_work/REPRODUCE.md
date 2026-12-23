@@ -25,8 +25,8 @@ The twelve steps of `conversion/README.md`, with what each must produce:
 8. Mac timing: `results/timing_mac_*.json`.
 9. The repository: `ship/` and `results/ship_manifest.json`; `host/tests.py` passes and `host/verify.py --check-files` exits with 0.
 10. The 5 s and 30 s audio buckets, which no reference record fills: the provider's float32 run of a 5 s clip and a 27.15 s clip, and the shipped files against it.
-11. Galaxy S26, measurement app: the input rows, the legs of `device/plan_<round>.tsv` and their scores.
-12. Galaxy S26, C-API runner: the NPU and GPU legs and their scores (the runner and the NPU runtime libraries are not included).
+11. Galaxy S26, measurement app: the input rows, the runs of `device/plan_<round>.tsv` and their scores.
+12. Galaxy S26, C-API runner: the NPU and GPU runs and their scores (you supply the runner and the NPU runtime libraries).
 
 ## Pass criterion
 
@@ -62,9 +62,9 @@ On the Galaxy S26 (LiteRT 2.2.0, GPU through OpenCL), one call, median:
 | vision tower / projector, one crop | 137.1 / 2.88 | 191.6 / — | end to end within the bar |
 | audio T501 / T1001 / T2001 / T3001 | 19.1 / 31.8 / 56.4 / 79.7 | — / 40.3 / — / — | end to end within the bar |
 
-These are the C-API runner's numbers. The measurement app (Kotlin CompiledModel API) gave 39.8 ms on L128 and 75.4 ms on L256 at FP16_WITH_FP32_ACCUM. On the NPU (Qualcomm JIT through LiteRT 2.2.0), L128 takes 29.6 ms with max |Δp| 0.0167 and mean 0.00173 on its 101 gate rows, but on all 210 public L128 rows it reaches 0.038 on 4 rows (mean 0.0032, one argmax change outside near ties); L256 (41.4 ms, mean 0.00204), the vision tower and the T1001 audio encoder fall outside the bar there too, so the NPU is not a recommended path for this model. The shipped L4096 file has not run on the phone.
+These are the C-API runner's numbers. The measurement app (Kotlin CompiledModel API) gave 39.8 ms on L128 and 75.4 ms on L256 at FP16_WITH_FP32_ACCUM. On the NPU (Qualcomm JIT through LiteRT 2.2.0), L128 takes 29.6 ms with max |Δp| 0.0167 and mean 0.00173 on its 101 check rows, but on all 210 public L128 rows it reaches 0.038 on 4 rows (mean 0.0032, one argmax change outside near ties); L256 (41.4 ms, mean 0.00204), the vision tower and the T1001 audio encoder fall outside the bar there too, so the NPU is not a recommended path for this model. The shipped L4096 file has not run on the phone.
 
-A later run (2026-10-09, the demo app on the Kotlin CompiledModel API, the Hub file) of all 210 public L128 text rows: FP16_WITH_FP32_ACCUM max |Δp| 0.040 on one row (`semif_46b7029b9a704138b77a/answer`, argmax unchanged, mean 0.0019; the same scores on five repeats), FP32 max 0.0019 on the same rows; L256 (43 rows) 0.0064 / 0.0012. The conversion lane's per-bucket tables above are its 101 to 108 gate rows. For a guaranteed 0.02 bound on Android use FP32; FP16_WITH_FP32_ACCUM trades a rare 0.04 deviation for speed.
+A later run (2026-10-09, the demo app on the Kotlin CompiledModel API, the Hub file) of all 210 public L128 text rows: FP16_WITH_FP32_ACCUM max |Δp| 0.040 on one row (`semif_46b7029b9a704138b77a/answer`, argmax unchanged, mean 0.0019; the same scores on five repeats), FP32 max 0.0019 on the same rows; L256 (43 rows) 0.0064 / 0.0012. The per-bucket conversion tables above use 101 to 108 check rows. For a guaranteed 0.02 bound on Android use FP32; FP16_WITH_FP32_ACCUM trades a rare 0.04 deviation for speed.
 
 ## Where each number comes from
 

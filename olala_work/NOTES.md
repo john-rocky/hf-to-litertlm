@@ -33,6 +33,6 @@ uv run --frozen python olala_work/olala_parity.py float-graph "$SOURCE" float.tf
 uv run --frozen python olala_work/olala_parity.py tflite float.tflite reference.pt
 ```
 
-On Linux, the two-layer serialized float32 decoder matched the author's top token at 22/22 prompt positions and the packed two-layer GPU recipe passed the graph check. A separate export of the first attention mixer, layer 4, passed the same graph check and reproduced all four cache outputs and the mixer output on full and padded prefill and decode. The full-model build and Galaxy S26 GPU run are pending.
+On Linux, the two-layer serialized float32 decoder matched the author's top token at 22/22 prompt positions and the packed two-layer GPU recipe passed the graph check. A separate export of the first attention mixer, layer 4, passed the same graph check and reproduced all four cache outputs and the mixer output on full and padded prefill and decode.
 
 Routing parity is unresolved when scores tie. The author's `torch.topk` can select expert 10 from a tie across experts 1–10 for six slots. LiteRT's `TOPK_V2` selects experts 1–6 on that input.

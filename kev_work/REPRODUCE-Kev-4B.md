@@ -101,5 +101,5 @@ All paths are in the work directory of `conversion/README.md`. `V4` = `v2_fp16fc
 | Python host agreement | `host_parity.py --model 4b --skip-graph`, `r16_host_parity.py --model 4b` (`results/host_parity_v2_4b_{row,pair}_*.json`) |
 | Rebuild from `conversion/` | the commands of `conversion/README.md` in an empty work directory; SHA-256 against `SHA256SUMS` |
 | Mac timing | `r15_timing_mac.py`, `r15_timing_shared.py` (`results/timing_mac_r15_4b_*.json`, `results/memory_mac_r15_4b_pair*.json`) |
-| Phone runs | the measurement activity's logcat and the host's samples (`device/r6/kev_s26_r6_E_4b_gpu_fp32_L1024_timing.*` with `device/r6/kev_s26_r6_E_4b.kill_lines.txt`; `device/r14/kev_s26_r14_T4B_C_gpu_fp16acc32_L64_timing.*`) |
+| Phone runs | the measurement activity's logcat and the host's samples |
 | SHA-256 of the published files | `SHA256SUMS` |

@@ -123,7 +123,7 @@ Measured with the codec decoders as first published. The rewritten decoders give
 
 Per generated frame the two AR graphs cost 12.3 + 9.7 = 22 ms on the CPU, i.e. an autoregressive real-time factor of about 0.5 at the codec's 21.5 frames/s, before the codec. A 256-frame decoder does not prepare on the S26 GPU (`Dilated im2col buffer size overflowed`) and is not shipped; int8 convolutions do not run on that GPU; the AR graphs stay on the CPU (their codebook gather is not delegated). Memory figures are the benchmark tool's footprint; the multi-signature slow graph packs its weights once per signature.
 
-### Galaxy S26, one call of the codec decoder (a C++ runner on the LiteRT CompiledModel API, not published)
+### Galaxy S26, one call of the codec decoder (a C++ runner on the LiteRT CompiledModel API)
 
 The same phone, LiteRT 2.2.0 CompiledModel API, measured again on 2026-11-08. A value is the median time per call (writing the input codes, running, reading the samples back) of the first calls from a rested phone: one call on one input, then three timed calls, in each of two runs. The number of timed calls and the range are in parentheses. GPU: the LiteRT GPU accelerator (OpenCL) at its default precision (float16), with the CPU (XNNPACK, 4 threads, read from the runner's process in every run) for the operators it does not take.
 

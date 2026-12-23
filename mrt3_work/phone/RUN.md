@@ -1,4 +1,4 @@
-# Run the stage 2 generator on Android CPU
+# Run the generator on Android CPU
 
 The folder contains a mixed float16-weight generator, LiteRT 2.3.2 for Android arm64, and two warm fixtures. Allow 13 GiB of device storage plus headroom for the bundle, packed weights, and results. The runner uses four CPU threads and prints its peak RSS in KiB. A file lock protects cache construction and the successful run publishes the cache for later invocations.
 

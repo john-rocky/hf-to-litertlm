@@ -30,7 +30,7 @@ Checks (2026-12-08, transformers 5.14.1, torch of this repo's `uv.lock`, CPU, fl
 - `check_template.py`: equal on user; system + user; user / assistant / user; thinking on and off; an assistant
   turn with a closed think block before a newer user turn — as text parts and as strings.
   `tools/chat_template_prefix/desk_prefix.py table` passes every cell.
-- `scripts/convert.py KRAFTON/Raon-1-nano --revision b2ad9e4b…` on a rented Linux host: `converted_pass`, the exit
+- `scripts/convert.py KRAFTON/Raon-1-nano --revision b2ad9e4b…` on a Linux host: `converted_pass`, the exit
   gate 8 of 8 on the litert-lm 0.18.0 CLI (bar 6; the author's float32 answers in `reference_8q.json` also score
   8 of 8), the final answers the author's on 7 of 8 (the French one differs in wording); three turns through
   `Conversation` with the file's own sampler, thinking on and off, raise no error.

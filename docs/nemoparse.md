@@ -1,6 +1,6 @@
 # NVIDIA Nemotron Parse 2.0 on a phone CPU
 
-**Go for CPU testing at 1024 × 1280.** The default float32 export took 2.20 GB peak process RSS end to end on Linux. Use int8 when disk space matters. It stored 0.92 GB of graphs and used 2.72 GB peak RSS. Neither number measures Android. The runner processes one page at a time and releases each graph before loading the next.
+The default float32 export took 2.20 GB peak process RSS end to end on Linux. Use int8 when disk space matters. It stored 0.92 GB of graphs and used 2.72 GB peak RSS. Neither number measures Android. The runner processes one page at a time and releases each graph before loading the next.
 
 ## Convert and read one page
 

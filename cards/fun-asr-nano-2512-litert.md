@@ -175,7 +175,7 @@ The prefill signatures are 512, 128 and 32 tokens. At p=256 the runtime runs one
 
 End to end on the Mac (audio in, text out; engine loaded once, one conversation per clip, the 25 clips above, 217.5 s of audio): 0.37 s per clip with the language model on the GPU (real-time factor 0.046), 0.68 s on the CPU (0.091). The audio encoder alone takes 164 ms per 30.24 s window (8 threads). With the runtime cache from earlier runs in place, creating the engine took 0.1 s (CPU) / 0.2 s (GPU), and the first clip 1.45 s / 0.51 s.
 
-Galaxy S26 (SM-S942Q, Snapdragon SM8850), `litert_lm_advanced_main` built from the LiteRT-LM v0.16.1 tag, `--benchmark --benchmark_prefill_tokens=256 --benchmark_decode_tokens=256`, text prompt (language model only), one reading per backend, CPU uncapped and SKIN below 40 °C before each leg:
+Galaxy S26 (SM-S942Q, Snapdragon SM8850), `litert_lm_advanced_main` built from the LiteRT-LM v0.16.1 tag, `--benchmark --benchmark_prefill_tokens=256 --benchmark_decode_tokens=256`, text prompt (language model only), one reading per backend, CPU uncapped and SKIN below 40 °C before each run:
 
 | Backend | Prefill (256) | Decode | TTFT | Peak memory (25-clip run) |
 |---|---|---|---|---|

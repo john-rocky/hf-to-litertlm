@@ -12,7 +12,7 @@ xcodebuild -project BonsaiMac.xcodeproj -scheme Bonsai -configuration Release bu
 
 No LiteRT code is committed here: `prep_resources.sh` downloads the C API headers from the LiteRT repo at the **v2.1.6 release tag** (into `third_party/LiteRT/`, gitignored) and embeds the runtime dylib pair from the ai-edge-litert **2.1.6** wheel — headers and binaries from the same release.
 
-Models are looked up under `~/models/bonsai-image-4b-tflite` (flat, or in `gpu_work/` + `hf_upload/` subdirs; changeable in-app):
+Models are looked up under `~/models/bonsai-image-4b-tflite` (files directly in that folder; changeable in-app):
 
 - `dit_gpu_int4b32.tflite` — the **GPU-shaped** DiT export (rope constants folded, gather-free; `bonsai_image_work/export_dit_gpu.py`). The CPU-shaped `dit_int4b32.tflite` does not run on the Metal delegate.
 - `textenc_int4.tflite`, `vae_dec_fp32.tflite`, `pipeline_meta.json` — as published.
@@ -35,4 +35,4 @@ Prints stage timings and `AUTORUN_DONE <png path>`; images land in `~/Library/Ap
 - The compiler-cache env option does not cover Metal kernels (NPU JIT only) — the ~40 s compile happens every launch; the app keeps all three graphs resident.
 - **Memory**: fp32-forced GPU weights are resident on unified memory — steady state ≈ 22 GB RSS (int4 DiT dequantized to fp32 on the GPU, ~19 GB transient during compile). Comfortable on a 32 GB+ Mac; expect swap pressure below that.
 
-`smoke/` has a standalone CLI (`build.sh` + `bonsai_smoke.mm`) that verifies each stage against `~/models/bonsai-image-4b-tflite/device_fixtures/` — run it before suspecting the app.
+`smoke/` has a standalone CLI (`build.sh` + `bonsai_smoke.mm`) that verifies each stage against the `device_fixtures/` folder under the models folder — run it before suspecting the app.

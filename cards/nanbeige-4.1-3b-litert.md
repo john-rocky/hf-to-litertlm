@@ -28,13 +28,12 @@ rounds of tool invocations), which makes it an interesting on-device agent base.
 
 | | |
 |---|---|
-| **File** | `model.litertlm` (~__SIZE__ GB) |
+| **File** | `model.litertlm` |
 | **Quantization** | int4 weights — **blockwise (block 32) + OCTAV**, symmetric; embeddings INT8 |
 | **Compute** | integer |
 | **Context (KV cache)** | 4096 |
 | **Base model** | Nanbeige/Nanbeige4.1-3B (Apache-2.0) |
 | **Architecture** | `LlamaForCausalLM` — 32 layers, hidden 2560, GQA (20 Q / 4 KV heads, head_dim 128), SwiGLU FFN 10496, RoPE θ=70,000,000, RMSNorm, vocab 166,144, untied embeddings |
-| **Decode speed** | ~__TOKS__ tok/s (Mac, LiteRT-LM, greedy) |
 
 ## Usage
 
@@ -88,7 +87,7 @@ To embed the model in **your own** Android app instead, use the LiteRT-LM Kotlin
 
 Verified on the Mac with the LiteRT-LM runtime (`swift-litert-lm`): the int4 build
 answers a fixed factual/reasoning check set correctly and terminates cleanly at
-`<|im_end|>` (no degenerate looping or special-token spam). __GSM8K_LINE__
+`<|im_end|>` (no degenerate looping or special-token spam).
 
 ## Conversion
 

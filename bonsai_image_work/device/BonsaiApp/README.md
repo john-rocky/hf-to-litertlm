@@ -61,7 +61,3 @@ Source and conversion details: [model card](https://huggingface.co/litert-commun
 |---|---|---|
 | iPhone 17 Pro (CPU/XNNPACK, 6 threads) | 13 s | ~64 s, ~2.9 GiB peak |
 | iOS Simulator on Apple silicon | 6.6 s | ~36 s |
-
-## Upstream-contribution notes
-
-If this app moves into a shared samples repository: switch `PRODUCT_BUNDLE_IDENTIFIER` to that repo's convention (e.g. `com.google.ai.edge.Bonsai`) — note the current id deliberately reuses the local verification container so the model set survives reinstalls; and adjust the license-header attribution to the repo's convention. The LiteRT dependency is already the official from-source `CLiteRT.xcframework` (`bazel build -c opt litert/swift:CLiteRT`), obtained by `prep_clitert.sh`, with no LiteRT code vendored into this repo.
