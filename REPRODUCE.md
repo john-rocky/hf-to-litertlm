@@ -7019,3 +7019,36 @@ The steps are in [`nemotron_cascade3_30b_a3b_work/`](nemotron_cascade3_30b_a3b_w
 What ran: the published file was made on 2026-12-19 by these steps. On 2026-12-21 the README's steps ran end to end from an empty folder on an x86-64 Linux server: steps 0 to 2 with `nemotron3_nano_30b_a3b_work/` as it is here, then step 3 from their `nemotronh.tflite` with `nemotron_cascade3_30b_a3b_work/` as it is here. All four sections of the file it wrote have the sha256 in the table, and the file's own sha256 is another (`12655ec9…`): it differs from the published file only in 41 bytes of the container header, which carry the uuid and the creation time. The README gives that run's record.
 
 - How each part was checked: the README. Speeds and answers: the model card.
+
+## NVIDIA-Nemotron-3.5-Lightning-30B-A3B for LiteRT-LM 0.21.0: int4 experts, int8 for the other linear layers and the token table (2026-12-23)
+
+The steps are in [`nemotron35_lightning_30b_a3b_work/`](nemotron35_lightning_30b_a3b_work/) (its README). They convert [nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16) at revision `a9904d24` (OpenMDW 1.1) into the file `nemotron35_lightning_30b_a3b_mixed_int4_ekv4096.litertlm` of [litert-community/NVIDIA-Nemotron-3.5-Lightning-30B-A3B](https://huggingface.co/litert-community/NVIDIA-Nemotron-3.5-Lightning-30B-A3B). The architecture is that of Nemotron-3-Nano-30B-A3B and Nemotron-Labs-Cascade-3-30B-A3B, so the graph writer, the scale scan and the check of the finished file are the scripts of [`nemotron3_nano_30b_a3b_work/`](nemotron3_nano_30b_a3b_work/), unchanged.
+
+What is different from those two:
+
+- The config names the layer order in `layers_block_type`. The packer reads it there.
+- The checkpoint's draft head (270 `mtp.*` tensors) is left out.
+- The packer has a new option, `--embed int4`. With it the same scripts also write an all-int4 form (17.9 GB, token table and lm_head included). The README has the command. The model page does not have that form.
+- The chat template is the checkpoint's own with four edits, made by `make_template.py`.
+- The metadata says how LiteRT-LM reads a tool call.
+
+| file | bytes | experts | other linear layers | token table, lm_head | sha256 of the published file |
+|---|---:|---|---|---|---|
+| `nemotron35_lightning_30b_a3b_mixed_int4_ekv4096.litertlm` | 20,625,860,800 | int4, blocks of 32 | int8 per channel | int8 per channel | `55d8896bf94aa0cdb127db541d6493369a4fabca0da255e3665efec126cbbdf7` |
+
+(The router stays fp32.)
+
+| section | bytes | sha256 |
+|---|---:|---|
+| LlmMetadataProto (the template, stop tokens 2, 11 and `<\|im_end\|>\n`, the `generic_model` type, the `thought` channel, the tool-call form, `max_num_tokens` 4096) | 11,047 | `3aa25c9154e4922c1ca1aeac5a53eaab0f6ed1688e9f03568e88caf82c23454e` |
+| ExecutorMetadataProto (58 states; the same bytes as the two earlier models') | 3,913 | `52bac6b817d4115bfaf86d0e9895648b9288a8916364442c53f5cbadad7f4e26` |
+| HF_Tokenizer_Zlib (unpacks to the checkpoint's `tokenizer.json`, `623c3456…`) | 2,806,488 | `86d8891c7665ef9237a81ad2debf94159389f38af2798e9dacdbcc4352d2bdc1` |
+| TFLiteModel prefill_decode | 20,622,993,600 | `c524abeecec6e68ed672de7a60f33e2ea633b1e035939b66f4c3f0ee7c083780` |
+
+(The sha256 of each section's bytes as stored in the file; `qwen3_30b_a3b_work/bundle_sections.py` prints them.)
+
+**Which hash to compare.** For a file you built, compare these section hashes. Its whole-file sha256 is a new one at every build, because the header holds a creation time and a uuid. The whole-file sha256 in the first table is for checking a download.
+
+What ran: the published file was built on 2026-12-22 (UTC) with the code of these scripts. On 2026-12-22 and 23 (UTC) the README's commands ran on x86-64 Linux, for both forms, from a new clone and an empty home folder, the build of the graph writer included, with a random 5-layer checkpoint in place of the real weights. The metadata and tokenizer sections it wrote have the sha256 in the table. The README gives the record.
+
+- The commands and the versions: the README. Answers and speeds: the model card.
