@@ -101,6 +101,22 @@ def _load():
     return load()
 
 
+def _refill_buffers(model):
+  """Put back the two tables that from_pretrained leaves unset. Both are non-persistent buffers
+  computed in __init__ (VisionRotaryEmbedding.inv_freq and indicator_token_indices), so they are not
+  in the checkpoint, and a load through empty (meta) weights fills them with whatever the memory held (zeros or random numbers).
+  The vision tower then has no usable positions: it still names the main thing in a photo and cannot
+  read a page. Returns the table as it was loaded, for the log."""
+  rot = model.visual_tokenizer.vit.vision_model.encoder.rotary_pos_emb
+  cfg = model.visual_tokenizer.vit.config
+  dim = cfg.hidden_size // cfg.num_attention_heads // 2
+  loaded = rot.inv_freq.tolist()
+  rot.inv_freq = 1.0 / (10000.0 ** (torch.arange(0, dim, 2, dtype=torch.float) / dim))
+  assert len(loaded) == rot.inv_freq.shape[0], (len(loaded), rot.inv_freq.shape)
+  n = model.vte.weight.shape[0]
+  model.indicator_token_indices = torch.arange(n - N_IND, n, dtype=torch.long)
+  return loaded
+
 def _find_apply_rope():
   for name, mod in sys.modules.items():
     if "modeling_ovis2_5" in name and hasattr(mod, "apply_rotary_pos_emb_vision"):
@@ -173,6 +189,7 @@ def main():
   res = {"ok": False, "stage": "load", "n_tok": N_TOK}
   try:
     model = _load()
+    res["inv_freq_as_loaded"] = _refill_buffers(model)[:4]
     vt = model.visual_tokenizer
     vm = vt.vit.vision_model
     emb = vm.embeddings
