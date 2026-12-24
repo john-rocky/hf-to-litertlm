@@ -9,7 +9,7 @@ Each fixture starts just before frame 15 (zero-based). The default four-step ref
 | libri1 | Soft brushed jazz drums |
 | vibeace | SOLO cello in a stone chapel |
 
-On x86, steps 2–4 took 0.318–0.347 s each. Warm single-step processes took 13.42 s and 11.59 s in repeated measurements. Scaling each pair's subsequent steps by 24 s divided by its warm host time gives an estimated 52 s for the cold libri1 rollout and 26 s for the warm vibeace rollout. Budgeting the full Pixel 8a single-step time for every additional step gives 122 s cold and 96 s warm, or 3 min 38 s for both. The on-device measurements cover single steps. Rollout times are estimates.
+On x86, steps 2–4 took 0.318–0.347 s each. Warm single-step processes took 13.42 s and 11.59 s in repeated measurements.
 
 ## Copy and verify on the Mac
 

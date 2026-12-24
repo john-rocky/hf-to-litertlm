@@ -135,14 +135,7 @@ Galaxy S26 (SM-S942Q, Snapdragon SM8850, Adreno), `litert_lm_advanced_main` buil
 
 On the phone the streaming loop costs about **1.1 s per 2.93 s turn with the LM on the GPU** and 0.6 s on the CPU (int4 file; int8: 1.1 s / 0.8 s) — the slope of process wall-clock over window count across the 20 clips (intercept = engine load, 3–6 s per process; ±0.2 s on the slope — the per-process walls scatter by 2–3 s), i.e. a real-time factor of roughly 0.2–0.4, so the transcript keeps up with live speech.
 
-Pixel 8a (Tensor G3, Mali-G715), same binary and flags, int4 file only, CPU uncapped before each run:
-
-| File | Backend | Prefill (256) | Decode | TTFT | Peak private footprint (streaming run) |
-|---|---|---|---|---|---|
-| int4 | **CPU** | 117 tok/s | **22.5 tok/s** | 2.22 s | 2210 MB |
-| int4 | GPU (Mali) | 156 tok/s | 12.7 tok/s | 1.72 s | 2521 MB |
-
-On the Pixel 8a keep the LM on the **CPU**: the Mali delegate halves decode speed and uses more memory; the streaming loop still runs about 2× faster than real time there (each 2.93 s turn is ~28 prefill tokens plus ~10 decoded tokens).
+On the Pixel 8a keep the LM on the **CPU**: the Mali delegate uses more memory.
 
 ## Conversion notes
 
@@ -152,7 +145,7 @@ Converted with `litert-torch` 0.9.3/0.9.4, ai-edge-quantizer 0.9.0, litert-lm-bu
 - **Audio encoder** = acoustic + semantic conv encoders + projector as one single-signature tflite, `audio` f32 `[1, 26, 3200]` → `features` f32 `[1, 26, 1536]`, raw 24 kHz PCM framed by the runtime (the checkpoint's `preprocessor_config.json` sets `normalize_audio: false`, so no RMS normaliser this time). Acoustic latents are the mean (the vendor Python demo samples noise at inference; the mean transcribes equally on the fixtures). Each window is encoded independently — the 4-frame look-ahead overlap is the app's job because the runtime's built-in windowing has no overlap without a Gemma-3n-style adapter.
 - **LM**: dense bf16 Qwen2.5-1.5B-shaped weights (no BitNet ternary here), tied head, exported through the same driver as every dense LLM in the collection: int4 blockwise-128 for the phone file, int8 dynamic for the desktop file.
 - **Tokenizer**: the upstream `tokenizer.json` already has strings for every marker (`<|object_ref_start|>`, `<|object_ref_end|>`, `<|box_start|>`, `<|text_chunk_end|>` = 151646/151647/151648/151665), so it ships unmodified.
-- **GPU**: the LM runs on Metal (macOS) and the Android OpenCL delegate (Adreno; on Mali the GPU LM is correct but slower than the CPU); the audio encoder returns an empty transcript on both GPU delegates (also with fp32 activations — a conv-stack issue, not the fp16 range), so keep `audio_backend` on CPU.
+- **GPU**: the LM runs on Metal (macOS) and the Android OpenCL delegate (Adreno; on Mali the GPU LM is correct); the audio encoder returns an empty transcript on both GPU delegates (also with fp32 activations — a conv-stack issue, not the fp16 range), so keep `audio_backend` on CPU.
 
 ## License and changes
 

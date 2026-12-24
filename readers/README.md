@@ -40,7 +40,7 @@ const manifest = await fetchManifest("litert-community/LFM2.5-1.2B-Instruct");
 const r = resolve(manifest, { platform: "android", deviceClass: "midrange-2023+" });
 if (!r) throw new Error("No variant supports the requested device/backend");
 // r.url      -> the exact .litertlm to download (sha256 in r.variant.sha256)
-// r.backend  -> "gpu"   (verified-fastest for that class; "cpu" on ios for this model)
+// r.backend  -> "gpu"   ("cpu" on ios for this model)
 // r.thinkingChannel -> the model's exact <think> markers, whitespace included
 // r.sessionDefaults -> e.g. { max_output_tokens_min: 2048 } for reasoning models
 // r.notes    -> platform caveats + known issues to surface to the developer

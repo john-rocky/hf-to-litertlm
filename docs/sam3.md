@@ -57,7 +57,7 @@ The conversion copies the pinned SAM License and tokenizer beside the graphs. Th
 
 ## Pixel 11 Pro
 
-On 2026-12-14 the phone ran every graph with the LiteRT 2.2 runtime shipped in the phone folder, using four CPU threads. One pair across both precisions took **2 m 33 s** of wall time. There are no per-graph timings. GPU execution remains unverified.
+On 2026-12-14 the phone ran every graph with the LiteRT 2.2 runtime shipped in the phone folder, using four CPU threads. GPU execution remains unverified.
 
 The host decoded the Pixel decoder and mask dumps by manifest ordinal, applied the default thresholds and compared both masks with Transformers. All four captured comparisons met the mask limits.
 

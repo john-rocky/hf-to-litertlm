@@ -1,6 +1,6 @@
 # hf-to-litertlm
 
-Convert open-weight Hugging Face LLMs and VLMs into `.litertlm` files for Google's LiteRT-LM runtime (Android, iOS, macOS, Windows, Linux). There are 128 published conversions below, most with speeds measured on a phone and a Mac.
+Convert open-weight Hugging Face LLMs and VLMs into `.litertlm` files for Google's LiteRT-LM runtime (Android, iOS, macOS, Windows, Linux). There are 129 published conversions below, most with speeds measured on a phone and a Mac.
 
 <p align="center">
 <picture>
@@ -104,7 +104,7 @@ The list runs from LFM2.5-230M to Qwen3.5-122B-A10B: chat, reasoning, vision, OC
 <!-- models-table:start -->
 | Model | Params | Task | Phone: decode tok/s | Mac: decode tok/s | Recipe |
 |---|---:|---|---|---|---|
-| [KLM-1.6-Chat](https://huggingface.co/litert-community/KLM-1.6-Chat) | 0.099B | chat, thinking | Pixel 8a CPU 66.3–66.7 | — | [recipe](REPRODUCE.md#klm-16-chat--a-remote-code-hybrid-gated-deltanet-2-attention-every-fourth-block-n-gram-rows-block-attention-residuals-written-again-for-litert-torch-and-converted-by-scriptsconvertpy-without-the-repos-code-2026-12-08) |
+| [KLM-1.6-Chat](https://huggingface.co/litert-community/KLM-1.6-Chat) | 0.099B | chat, thinking | — | — | [recipe](REPRODUCE.md#klm-16-chat--a-remote-code-hybrid-gated-deltanet-2-attention-every-fourth-block-n-gram-rows-block-attention-residuals-written-again-for-litert-torch-and-converted-by-scriptsconvertpy-without-the-repos-code-2026-12-08) |
 | [LFM2.5-230M](https://huggingface.co/litert-community/LFM2.5-230M) | 0.23B | chat | iPhone 17 Pro GPU 161.7 | M4 Max GPU 561.2 | [recipe](REPRODUCE.md#lfm25-230m-the-smallest-decoder--a-template-the-runtime-cannot-parse-and-a-shape-that-kills-the-gpu-shader-compile) |
 | [gemma-3-270m-it-NPU](https://huggingface.co/mlboydaisuke/gemma-3-270m-it-NPU-LiteRT) | 0.268B | chat, Qualcomm NPU only (compiled on the device) | Galaxy S26 NPU 190.8–192.9 | — | [recipe](REPRODUCE.md#gemma-3-270m-it-qualcomm-npu-srq-compiled-on-the-device--the-rope-ranges-raised-to-the-cache-end) |
 | [MNN-Pocket-0.3B](https://huggingface.co/litert-community/MNN-Pocket-0.3B) | 0.303B | chat (en, zh), tool calls as JSON text | Galaxy S26 NPU 157.4–158.0 | M5 Max GPU 569.8 | [recipe](REPRODUCE.md#mnn-pocket-03b--a-03b-chatml-model-as-one-int8-file-litert-torchs-stock-export_hf-with-gpu-composites-prefill-signatures-of-128-and-1024-tokens-a-4096-token-kv-cache-the-source-tokenizerjson-and-a-chat-template-that-takes-content-parts-2026-11-06) |
@@ -143,6 +143,7 @@ The list runs from LFM2.5-230M to Qwen3.5-122B-A10B: chat, reasoning, vision, OC
 | [Ornith-1.0-9B](https://huggingface.co/litert-community/Ornith-1.0-9B) | 8.95B | agentic coding | — | M4 Max GPU 44.9 | [recipe](REPRODUCE.md#2026-10-16--ornith-10-9b-a-qwen35-9b-finetune-on-the-9b-hybrid-recipe-with-thinking-off-in-the-template) |
 | [Ornith-1.5-9B](https://huggingface.co/litert-community/Ornith-1.5-9B) | 8.95B | agentic coding | — | M4 Max GPU 45.6 | [recipe](REPRODUCE.md#2026-10-16--ornith-15-9b-the-same-9b-hybrid-recipe-plus-one-step-that-puts-the-model-repos-tokenizerjson-in-the-file) |
 | [Qwen3.5-9B](https://huggingface.co/litert-community/Qwen3.5-9B) | 8.95B | chat | — | M4 Max GPU 46.1 | [recipe](REPRODUCE.md#2026-10-16--qwen35-9b-the-9b-hybrid-recipe-the-repos-tokenizerjson-in-the-tokenizer-section-the-qwen35-4b-thinking-switch-in-the-metadata) |
+| [Ministral-3-14B-Instruct-2512](https://huggingface.co/litert-community/Ministral-3-14B-Instruct-2512) | 13.5B | chat | — | M5 Max GPU 61.5 | [recipe](tools/fast/README.md) |
 | [MiniCPM5-15B-A2.5B-GPU](https://huggingface.co/mlboydaisuke/MiniCPM5-15B-A2.5B-GPU-LiteRT) | 15B | chat, Mac GPU | — | M4 Max GPU 124.9–138.7 | [recipe](REPRODUCE.md#minicpm5-15b-a25b-gpu-files-made-from-openbmbs-litert-lm-file-2026-12-08-and-2026-12-15-utc) |
 | [Qwen3.8-27B](https://huggingface.co/litert-community/Qwen3.8-27B) | 26.9B | chat | — | M4 Max GPU 18.2 | [recipe](REPRODUCE.md#2026-10-22--qwen38-27b-the-9b-hybrid-recipe-at-27b-exported-from-an-f32-copy-of-the-checkpoint-and-quantized-from-the-float-tflite-without-a-float-litertlm) |
 | [granite-4.2-30b](https://huggingface.co/litert-community/granite-4.2-30b) | 29.3B | chat, thinking, tool calls | — | M5 Max GPU 25.4 | [recipe](dense_30b_work/README.md) |
@@ -182,7 +183,7 @@ The list runs from LFM2.5-230M to Qwen3.5-122B-A10B: chat, reasoning, vision, OC
 | [Spark-X2.6-4B](https://huggingface.co/litert-community/Spark-X2.6-4B) | 4.11B | reasoning | Galaxy S26 CPU 5.3 | M4 Max GPU 91.2 | [recipe](REPRODUCE.md#spark-x26-17b--4b-sparkllm-team-thinking--the-x25-recipe-on-new-weights-a-mixed-int4-17b-file-and-a-gpu-graph-rewrite) |
 | [DeepSeek-R1-Distill-Qwen-7B](https://huggingface.co/litert-community/DeepSeek-R1-Distill-Qwen-7B) | 7B | reasoning | Galaxy S26 GPU 8.5–10.3 | M4 Max GPU 79.1 | [card](cards/r1-distill-qwen-7b-litert.md) |
 | [Olmo-3-7B-Think](https://huggingface.co/litert-community/Olmo-3-7B-Think) | 7.3B | reasoning | Galaxy S26 GPU 7.0 | M4 Max GPU 79.9 | [recipe](REPRODUCE.md#olmo-3-7b-think--a-sliding-window-dense-7b-whose-int4-scales-need-a-lower-bound-and-a-gpu-composite-rewrite-that-does-not-apply) |
-| [Falcon-H1R-7B](https://huggingface.co/litert-community/Falcon-H1R-7B) | 7.59B | reasoning | — | M4 Max GPU 39.7 | [recipe](REPRODUCE.md#2026-10-15--falcon-h1r-7b-the-familys-reasoning-7b-on-the-same-patch-a-lightweight-export-and-int4-scales-clamped-before-quantizing) |
+| [Falcon-H1R-7B](https://huggingface.co/litert-community/Falcon-H1R-7B) | 7.59B | reasoning | — | M5 Max GPU 70.0 | [recipe](REPRODUCE.md#2026-10-15--falcon-h1r-7b-the-familys-reasoning-7b-on-the-same-patch-a-lightweight-export-and-int4-scales-clamped-before-quantizing) |
 | [NVIDIA-Nemotron-3.5-Bolt-E4B](https://huggingface.co/litert-community/NVIDIA-Nemotron-3.5-Bolt-E4B) | 8B | chat, optional thinking | Galaxy S26 GPU 15.2 | M4 Max GPU 89.2 | [recipe](REPRODUCE.md#nvidia-nemotron-35-bolt-e4b--nvidias-post-trained-gemma-4-e4b-as-a-text-only-int4-file-with-a-2048-token-cache-and-prefill-signatures-of-128-512-and-1024-tokens-int4-block-scales-floored-at-2-14-gpu-composites-with-the-options-that-flag-would-add-passed-off-and-a-snapdragon-sm8850-npu-file-2026-10-26) |
 | [NVIDIA-Nemotron-Nano-9B-v2](https://huggingface.co/litert-community/NVIDIA-Nemotron-Nano-9B-v2) | 8.89B | reasoning | — | M4 Max GPU 45.5 | [recipe](REPRODUCE.md#nvidia-nemotron-nano-9b-v2--the-9b-on-the-nemotron-h-recipe-nvidias-dt-limit-instead-of-transformers-lower-clamp-and-a-template-litert-lm-018-can-parse) |
 | [granite-docling-258M](https://huggingface.co/litert-community/granite-docling-258M) | 0.26B | document to DocTags | Galaxy S26 CPU 28.6–33.5 | M4 Max CPU 64.0 | [card](cards/granite-docling-258m-litert.md) |
@@ -252,7 +253,7 @@ The phone check compares each page's first 32 tokens with the source model's. Te
 
 The 2B bundle has six prefill signatures and one decode signature. On x86-64 with LiteRT-LM v0.19.0 (2026-12-15), CPU decoding with CPU vision peaked at 17.65 GiB RSS on the paragraph with caching disabled. The CPU phone check now shares packed weights across signatures in its temporary remote directory. The same host run peaked at 5.24 GiB building the cache and 6.22 GiB reopening it. Allow space for the 3.21 GiB bundle plus the cache (3.28 GiB on x86-64).
 
-For either 2B decoder, the script requires 7 GiB of `MemAvailable` before transfer and before each page. This rounds up the host CPU measurement. Android and GPU memory use can differ. With the GPU decoder and CPU vision, the Pixel 11 Pro passed all four pages at 149–158 prefill and about 4 decode tokens/s. The uncached 11 Pro CPU run and the 8a GPU run both rebooted under memory pressure. The 8a started with 1.28 GB available and would now refuse the run.
+For either 2B decoder, the script requires 7 GiB of `MemAvailable` before transfer and before each page. This rounds up the host CPU measurement. Android and GPU memory use can differ. With the GPU decoder and CPU vision, the Pixel 11 Pro passed all four pages. The uncached 11 Pro CPU run and the 8a GPU run both rebooted under memory pressure. The 8a started below the script's free-memory threshold, so the script would now refuse the run.
 
 ## Qwen3.5 image bundles
 
@@ -391,7 +392,7 @@ With the original 96-position profile, float32 matched all 783 reference codeboo
 | Please take a seat. | 2.5473e-05 |
 | See you tomorrow. | 1.1987e-05 |
 
-On a Pixel 11 Pro (96-position profile, LiteRT CPU, 2 threads, 2026-12-14), each of the five graphs ran once on the “Good morning.” fixture inputs and matched the host LiteRT outputs within 5e-5 (the largest difference was in the decoder-step logits, and the DAC waveform matched within 4e-7), with 7.4 s of wall time for all five graphs including process starts.
+On a Pixel 11 Pro (96-position profile, LiteRT CPU, 2 threads, 2026-12-14), each of the five graphs ran once on the “Good morning.” fixture inputs and matched the host LiteRT outputs within 5e-5 (the largest difference was in the decoder-step logits, and the DAC waveform matched within 4e-7).
 
 Int8 is unavailable because its decoder already picks a different first token for “Good morning.” The source model’s own PyTorch dynamic int8 decoder also diverges.
 

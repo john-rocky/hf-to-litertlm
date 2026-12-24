@@ -70,7 +70,7 @@ The conversion is checked by feeding **the identical rendered prompt** to this b
 
 Two honest caveats, both measured rather than assumed:
 
-- **Pixel 8a on the GPU scores 9 of those 12.** Two differences are harmless near-ties ("Hm," for "Hmm,", and prose where the reference chose bullets — the same choice the bf16 PyTorch model makes). One is real: the number-dense example loses a date separator, `"…due on March 3rd, 2026."` becoming `"…due on March 32026."`, deterministically on repeat runs. Use the CPU backend on this phone when exactness matters, and the GPU when time-to-first-token matters.
+- **Pixel 8a on the GPU scores 9 of those 12.** Two differences are harmless near-ties ("Hm," for "Hmm,", and prose where the reference chose bullets — the same choice the bf16 PyTorch model makes). One is real: the number-dense example loses a date separator, `"…due on March 3rd, 2026."` becoming `"…due on March 32026."`, deterministically on repeat runs. Use the CPU backend on this phone when exactness matters.
 - **The released checkpoint itself drifts from its own card's example table** — it keeps discourse markers ("Hmm,", "So") that the card's expected outputs drop. This conversion reproduces the checkpoint, not the card; that is why the parity claim above is stated against HF fp32 rather than against the published examples.
 
 ## Performance
@@ -82,14 +82,7 @@ Two honest caveats, both measured rather than assumed:
 | GPU (Metal) | 3673 tok/s | 144.6 tok/s | 0.077 s | 2.8 s |
 | CPU | 427 tok/s | 33.3 tok/s | 0.63 s | 6.4 s |
 
-Pixel 8a (Tensor G3), `litert_lm_advanced_main` from the v0.16.0 kit, 205-token prompt, `--benchmark`:
-
-| Backend | Prefill (205) | Decode | TTFT |
-|---|---|---|---|
-| GPU (OpenCL, LiteRT `CompiledModel` / `LITERT_CL`) | 434 tok/s | 12.3 tok/s | 0.67 s |
-| CPU (XNNPACK) | 40 tok/s | 5.8 tok/s | 6.5 s |
-
-The GPU takes all 1247 decode nodes on that phone (full delegation, no XNNPACK fallback).
+The GPU takes all 1247 decode nodes on the Pixel 8a (Tensor G3), with `litert_lm_advanced_main` of LiteRT-LM v0.16.0 (full delegation, no XNNPACK fallback).
 
 iPhone 17 Pro, single 180-token prompt, cold start:
 
@@ -100,13 +93,11 @@ iPhone 17 Pro, single 180-token prompt, cold start:
 
 Every iPhone run above was recorded with the device reporting a `serious` thermal state, so read them as floors rather than peaks. The Metal row is the pair of runs that agreed (32.02 and 32.01 tok/s); an earlier Metal run of the same build read 30.2 tok/s.
 
-In practice a short dictation turn — one or two sentences in, one or two out — completes in about 3 seconds on a Pixel 8a CPU.
-
 ## Running it on Android
 
 Import the file into Google's [AI Edge Gallery](https://github.com/google-ai-edge/gallery) (Models → Import model → local file) and set **TopK 1 / temperature 0.00** in the import dialog: the defaults are sampling values (TopK 64, temperature 1.0), which are wrong for a greedy single-task model.
 
-Note that Gallery builds current as of 2026-08 offer **no accelerator choice for imported models** and run them on the CPU. That is a limitation of the app's import path, not of this file — the same bundle delegates fully to the GPU through the LiteRT-LM CLI on the same phone, at the speeds in the table above.
+Note that Gallery builds current as of 2026-08 offer **no accelerator choice for imported models** and run them on the CPU. That is a limitation of the app's import path, not of this file — the same file delegates fully to the GPU through the LiteRT-LM CLI on a Pixel 8a.
 
 ## Conversion notes
 

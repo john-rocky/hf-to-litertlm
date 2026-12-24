@@ -63,10 +63,9 @@ Source and conversion details: [model card](https://huggingface.co/litert-commun
 
 | Device | text enc | DiT step | VAE | total (4 steps, 512×512) | outcome |
 |---|---|---|---|---|---|
-| Pixel 8a (Tensor G3, 8 GB) | 11.7 s | 78–88 s | 69 s | **~7.1 min** | completes; foreground survives, but the OS evicts essentially every background app during the DiT stage |
 | iPhone 17 Pro (A19 Pro, 12 GB) — iOS app | 1.9 s | 12–13 s | 3.0 s | ~62 s | comfortable |
 
-Peak footprint is ~2.9 GiB (DiT stage, including XNNPACK weight repacking). On 8 GB devices the run completes as the foreground app but puts the whole system under memory pressure — treat 8 GB as a proof-of-run floor, and 12 GB+ as the practical target.
+On the Pixel 8a (Tensor G3, 8 GB) the run completes; foreground survives, but the OS evicts essentially every background app during the DiT stage. On 8 GB devices the run completes as the foreground app but puts the whole system under memory pressure — treat 8 GB as a proof-of-run floor, and 12 GB+ as the practical target.
 
 ## Testing
 

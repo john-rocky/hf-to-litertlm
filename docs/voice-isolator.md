@@ -67,11 +67,11 @@ Use `--recipe int8` with a separate output directory to try `dynamic_wi8_afp32`.
 
 On 2026-12-16 a separate test build ran the realtime float32 graph on a Pixel 11 Pro with LiteRT 2.4.1 CompiledModel. It fed the 22 blocks of sample 14 with the state carried on the phone and compared each `output_0` with the Linux LiteRT output.
 
-| Accelerator | Max error | Min cosine | Median ms per 500 ms block |
-|---|---:|---:|---:|
-| CPU, 4 threads | 4.80e-06 | 0.9999999999999 | 3,137 |
-| GPU | 2.46 | 0.949 | 16,134 |
+| Accelerator | Max error | Min cosine |
+|---|---:|---:|
+| CPU, 4 threads | 4.80e-06 | 0.9999999999999 |
+| GPU | 2.46 | 0.949 |
 
-The CPU output matches Linux but takes about 6 s per second of audio, so the realtime graph cannot keep up with live input on this phone. The GPU accelerator placed 1,629 of 6,952 nodes on the GPU in three partitions and returned wrong values.
+The CPU output matches Linux, but the realtime graph cannot keep up with live input on this phone. The GPU accelerator placed 1,629 of 6,952 nodes on the GPU in three partitions and returned wrong values.
 
 Inworld AI's code and weights are Apache-2.0. See the [upstream notice](../voice_isolator_work/NOTICE). The examples mix generated noise with LibriSpeech recordings © 2014 Vassil Panayotov, [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The check copies the source attribution into its output.

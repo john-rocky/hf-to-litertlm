@@ -479,6 +479,11 @@
     "group": 1,
     "recipe": "REPRODUCE.md#ministral-3-8b-instruct-2512--a-text-tower-out-of-a-vision-checkpoint-the-lightweight-export-path-for-an-8b-and-the-gpu-composite-graph-by-rewrite"
   },
+  "Ministral-3-14B-Instruct-2512": {
+    "task": "chat",
+    "group": 1,
+    "recipe": "tools/fast/README.md"
+  },
   "NVIDIA-Nemotron-Nano-9B-v2": {
     "task": "reasoning",
     "group": 2,

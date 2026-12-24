@@ -103,7 +103,7 @@ No clip came back empty. WER counts words after uppercasing and removing punctua
 
 ### Response time per clip (both files)
 
-One clip, warm process (the model loaded and the runtime caches present), greedy, the answer complete: the seconds cover the audio encoder, the prefill and the decoding of the transcript. The clip is the 6.4 s English FLEURS sentence 1698 shown above (23 output tokens); the Mandarin (9.7 s, 25 tokens) and Japanese (11.0 s, 38 tokens) clips of the same sentence are in parentheses. Mac: median of 5 calls in one process, LiteRT-LM 0.18.0 (Python), with other processes running on the machine. Phones: the LiteRT-LM v0.18.0 prebuilt command-line tool, one process per clip, the phone rested to an unthrottled state before each process; on the phones the audio encoder runs on the CPU and its share moves with the phone's thermal state (on the S26, 0.25–0.76 s for the same clip and bytes within one session), so the phone rows are ranges over the processes measured. On the phones the Mandarin clip's process ran first in each session and wrote the runtime caches.
+One clip, warm process (the model loaded and the runtime caches present), greedy, the answer complete: the seconds cover the audio encoder, the prefill and the decoding of the transcript. The clip is the 6.4 s English FLEURS sentence 1698 shown above (23 output tokens); the Mandarin (9.7 s, 25 tokens) and Japanese (11.0 s, 38 tokens) clips of the same sentence are in parentheses. Mac: median of 5 calls in one process, LiteRT-LM 0.18.0 (Python), with other processes running on the machine. Galaxy S26: the LiteRT-LM v0.18.0 prebuilt command-line tool, one process per clip, the phone rested to an unthrottled state before each process; the audio encoder runs on the CPU and its share moves with the phone's thermal state (0.25–0.76 s for the same clip and bytes), so its rows are ranges over the processes measured. The Mandarin clip's process ran first each time and wrote the runtime caches. On the Pixel 8a, both files ran with the LiteRT-LM v0.18.0 prebuilt command-line tool on the CPU (4 threads) and with the LM on the GPU (OpenCL), audio encoder CPU.
 
 | Device | Backend | 15 s file | 30 s file |
 |---|---|---|---|
@@ -111,8 +111,6 @@ One clip, warm process (the model loaded and the runtime caches present), greedy
 | Apple M4 Max | CPU, 4 threads | 0.85 s (0.89 / 1.14) | 1.19 s (1.24 / 1.50) |
 | Galaxy S26 (SM-S942Q) | LM on the GPU (OpenCL), audio encoder CPU | 1.40–1.51 s (1.60 / 2.07) | 2.11–2.81 s (2.82 / 2.77) |
 | Galaxy S26 (SM-S942Q) | CPU, 4 threads | 1.55 s (2.18 / 2.17) | 2.11 s (2.18 / 2.70) |
-| Pixel 8a | LM on the GPU (OpenCL), audio encoder CPU | 5.03–6.33 s (7.03 / 6.49) | 9.86–9.98 s (11.89 / 10.01) |
-| Pixel 8a | CPU, 4 threads | 5.10 s (6.85 / 6.21) | 8.39 s (11.95 / 9.48) |
 
 Galaxy S26, the 15 s file, LiteRT-LM v0.18.0 command-line tool with `--benchmark`, one process per clip, the prompt 203 tokens (195 audio + 8 text), the weight caches present:
 

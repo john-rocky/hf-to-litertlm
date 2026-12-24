@@ -30,7 +30,7 @@ Versions: Python 3.12.11, litert-torch 0.10.0, ai-edge-quantizer 0.10.0, ai-edge
 
 - Before the export, the text checkpoint was checked against the source model's own LLM on probe sequences (`make_text_dir.py --prove`; the probes come from a PyTorch reference run that is not in this directory).
 - The vision rewrite in fp32 against the source resampler output per slice, then the TFLite form on the CPU and the GPU.
-- The files: 12 questions (8 text, 4 photos) against the source model in PyTorch fp32 on the CPU (greedy), correct answers and teacher-forced top-1 agreement; 12 text questions about a passage, in prompts of 88 to 701 tokens; Benchmark 1,024 / 256 on a Mac M4 Max, a Galaxy S26 and a Pixel 11 Pro. Results: below.
+- The files: 12 questions (8 text, 4 photos) against the source model in PyTorch fp32 on the CPU (greedy), correct answers and teacher-forced top-1 agreement; 12 text questions about a passage, in prompts of 88 to 701 tokens; Benchmark 1,024 / 256 on a Mac M4 Max and a Galaxy S26. Results: below.
 
 ## Results
 
@@ -40,11 +40,10 @@ LiteRT-LM's `Benchmark` (Python API): a 1,024-token prompt, then 256 decoded tok
 |---|---|---|---:|---:|---:|
 | Mac, Apple M4 Max | int8 | `litert-lm-api` 0.19.0 (PyPI, macOS), GPU = WebGPU | 1,270.5 tok/s | 90.3 tok/s | 3.6 s |
 | Galaxy S26 (Snapdragon SM8850, 12 GB) | mixed int4 | `litert-lm-api` 0.19.0 Android wheel (PyPI), GPU = OpenCL | 354.6 tok/s | 15.0 tok/s | 19.9 s |
-| Pixel 11 Pro (Tensor G6) | mixed int4 | `litert-lm-api` 0.19.0 Android wheel (PyPI), GPU = OpenCL | 206.2 tok/s | 8.47 tok/s | 35.2 s |
 
 - Mac (2026-11-02): the best of 3 runs on one engine; the three decode speeds were 89.0, 90.3 and 46.9 tok/s.
-- Phones (2026-11-03): the median of 3 processes, each reporting the second of its two runs, on an engine loaded from the GPU cache that a cold first process wrote. The Galaxy S26 reported thermal status 2 to 3 during the runs, the Pixel 11 Pro 1 to 2. Engine creation took 19 to 34 s on the Galaxy S26 and 28 to 67 s on the Pixel 11 Pro with that cache, 25 s and 23 s when built cold.
-- The last column is 1,024 / prefill + 256 / decode. On the Pixel 11 Pro, for a use that is mostly decoding (short prompts, long answers): the int8 file with only its 16-token prefill signature callable decoded 14 % faster in the same session (9.66 against 8.47 tok/s), but prefilled at 64.9 tok/s, so it took 42.3 s against 35.2 s for this workload. That file is not shipped.
+- Galaxy S26 (2026-11-03): the median of 3 processes, each reporting the second of its two runs, on an engine loaded from the GPU cache that a cold first process wrote. The Galaxy S26 reported thermal status 2 to 3 during the runs. Engine creation took 19 to 34 s with that cache, 25 s when built cold.
+- The last column is 1,024 / prefill + 256 / decode. On the Pixel 11 Pro (Tensor G6), the mixed int4 file ran with the `litert-lm-api` 0.19.0 Android wheel (PyPI), GPU = OpenCL.
 
 We compared the files with the source model in PyTorch (fp32, CPU, transformers 4.51.0, greedy decoding, the model's own prompt assembly and image slicing) on 12 questions: 8 short text questions with one right answer each, and 4 COCO photos (count the cats, read a stop sign, name the room and three objects in it, and the color of a bedspread in a photo upscaled 2× to 1280×966). *Correct* counts the answers that meet each question's rule. *Same answer* is the share of the file's answer tokens that the reference model also picks as its top token when it reads the same prompt and that answer (teacher forcing), pooled per set; our bar is 0.90. The *passage set* is 12 text-only questions about a passage, in prompts of 88 to 701 tokens, so the prompts go through all four prefill sizes, alone or in sequence; an answer passes when it gives the passage's number of cats, or names the room and at least two objects the passage mentions.
 

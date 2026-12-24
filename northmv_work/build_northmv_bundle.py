@@ -144,8 +144,8 @@ def main():
   # DEC_ACT: prefer_activation_type declared on the decoder section. The Cohere decoder
   # develops register-scale activations at the 256 image-token positions; Mali-CL fp16
   # (fp16 accumulation, unlike Apple Metal) overflows there and the model answers as if
-  # blind (echoes the question). fp32_fp16 = mixed precision fixes it while keeping most
-  # of the fp16 speed; measured on Pixel 8a (northmv_work/FINDINGS.md).
+  # blind (echoes the question). fp32_fp16 = mixed precision fixes it
+  # (seen on a Pixel 8a, northmv_work/FINDINGS.md).
   dec_act = os.environ.get("DEC_ACT", "fp32_fp16")
   b.add_tflite_model(prefill_decode, model_type("prefill_decode"),
                      prefer_activation_type=dec_act or None)

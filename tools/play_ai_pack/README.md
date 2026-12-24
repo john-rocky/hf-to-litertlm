@@ -115,20 +115,20 @@ about 72 % here — the 1.5 GB cap has more room than `size_bytes` suggests), th
 sidecar, verified the sha256, loaded the file on CPU in 12.3 s and answered in 1.1 s.
 
 **Second device through Google Play (2026-09-05, Pixel 8a).** The same internal-testing release,
-installed from the Play Store on a Pixel 8a (Google Tensor G3, 7.75 GB RAM, Android 16). Play matched
+installed from the Play Store on a Pixel 8a (Google Tensor G3, 8 GB RAM, Android 16). Play matched
 the phone to the same `baseline` group (its selectors are the 6.8 GB RAM floor or the device id
 `google/akita`; the phone meets both, so this run does not show which one Play used) and delivered the
-fast-follow pack within about 40 s of the install; the app read the sidecar (`group baseline`,
-`Qwen3.5-0.8B_int8.litertlm`, backend cpu), verified the sha256, loaded the file on CPU in 34.2 s (no
-compile cache) and answered in 2.0 s. Two phones, one release, the group chosen by Play on each.
+fast-follow pack; the app read the sidecar (`group baseline`,
+`Qwen3.5-0.8B_int8.litertlm`, backend cpu), verified the sha256, loaded the file on CPU (no
+compile cache) and answered. Two phones, one release, the group chosen by Play on each.
 
 **Two groups, two files (local testing, 2026-09-05).** `generate litert-community/LFM2.5-1.2B-Instruct
 --host-app` yields two groups from that manifest: `midrange_2023plus` (Pixel 8a device id + Tensor G3
 SoC) carrying `LFM2.5-1.2B-Instruct_int4_gpu.litertlm` on gpu, and `midrange` (RAM >= 6.8 GB) carrying
 `LFM2.5-1.2B-Instruct_int4.litertlm` on cpu; signed AAB 1.28 GB. bundletool `install-apks
 --device-groups=midrange_2023plus` on the Pixel 8a: sidecar `group midrange_2023plus`, the int4_gpu
-file, backend gpu, sha256 OK, engine ready 12.8 s (GPU compile cache warm from a first run), reply
-2.7 s. The first run on that phone failed at the first message with "Can not find OpenCL library on
+file, backend gpu, sha256 OK, engine ready, and a reply.
+The first run on that phone failed at the first message with "Can not find OpenCL library on
 this device" until the host app declared `libOpenCL.so` / `libOpenCL-pixel.so` with
 `<uses-native-library>` (Android 12+ hides vendor libraries from apps that do not declare them; the
 template now does). The other half on the Galaxy S26 (`--device-groups=midrange`): sidecar `group midrange`,
@@ -139,11 +139,11 @@ signed AAB 1.70 GB, so it also probes whether Play's 1.5 GB limit counts the who
 group) ran its flagship half on the S26: sha256 OK, engine ready 4.5 s (GPU), reply 1.2 s.
 
 **Two groups through Google Play (2026-09-05, release 2 = the LFM2.5-1.2B-Instruct pack, versionCode 2).**
-Published to the internal-testing track; the Pixel 8a's store page offered the update about
-20 minutes later and quoted **746 MB** — the size of *its* group only (the 736 MB int4_gpu file plus the
+Published to the internal-testing track; the Pixel 8a's store page offered the update
+and quoted **746 MB** — the size of *its* group only (the 736 MB int4_gpu file plus the
 base), which is Play's own device-targeting evaluation visible before the download. After the update the
 app logged `group midrange_2023plus`, `LFM2.5-1.2B-Instruct_int4_gpu.litertlm`, backend gpu, sha256 OK,
-engine ready 12.1 s (GPU, no compile cache), reply 1.9 s. The Galaxy S26 took the same release the next
+engine ready (GPU, no compile cache), and a reply. The Galaxy S26 took the same release the next
 day (2026-09-06): Play served it `group midrange` — the RAM-floor group, since the S26 matches
 neither the Pixel 8a device id nor the Tensor G3 SoC — with `LFM2.5-1.2B-Instruct_int4.litertlm` on cpu,
 sha256 OK, engine ready 2.7 s, reply 1.8 s. One release, two phones, two groups, two files, two backends,

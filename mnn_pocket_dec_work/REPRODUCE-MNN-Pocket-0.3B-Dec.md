@@ -1,6 +1,6 @@
 # How the LiteRT files were built and checked
 
-Everything here ran on 2026-11-07 and 2026-11-08 on a Mac (Apple M4 Max, 128 GB, macOS 27.0), one Samsung Galaxy S26 (SM-S942Q, Qualcomm SM8850, MemTotal 11,389,756 kB, Android 16, build BP4A.251205.006) and one Google Pixel 11 Pro (Tensor G6, MemTotal 16,030,796 kB, Android 17, build CD1A.260905.001.B1). The scripts and the commands in order are in [`conversion/`](conversion/README.md).
+Everything here ran on 2026-11-07 and 2026-11-08 on a Mac (Apple M4 Max, 128 GB, macOS 27.0), one Samsung Galaxy S26 (SM-S942Q, Qualcomm SM8850, MemTotal 11,389,756 kB, Android 16, build BP4A.251205.006) and one Google Pixel 11 Pro (Tensor G6, 16 GB of RAM, Android 17, build CD1A.260905.001.B1). The scripts and the commands in order are in [`conversion/`](conversion/README.md).
 
 ## Sources
 
@@ -308,22 +308,20 @@ The host takes up to 2,048 tokens, the longest graph. A request of exactly 2,048
 
 ## Timing
 
-A call is: write the four inputs, run, read back `hidden`. Each number is the median of 20 calls after 5 warm-up calls in one process, except the median of 8 calls after 2 warm-up calls in the first table below, in the Pixel 11 Pro's row of the second, and in the README's `long_request` (1,024 tokens) numbers on the Galaxy S26's GPU at FP32, its GPU at FP16 with FP32 accumulation, the Pixel 11 Pro's GPU at FP32 and its CPU at 5 threads.
+A call is: write the four inputs, run, read back `hidden`. Each number is the median of 20 calls after 5 warm-up calls in one process, except the median of 8 calls after 2 warm-up calls in the first table below, and in the README's `long_request` (1,024 tokens) numbers on the Galaxy S26's GPU at FP32, and its GPU at FP16 with FP32 accumulation.
 
 - Mac: through the Python `CompiledModel`, with no other model job running. The host's own time (tokenize, build the inputs, head) is measured apart.
-- Phones: the C++ program copies the inputs into the locked input buffers, calls `LiteRtRunCompiledModel` and copies `hidden` out. CPU and GPU clocks were sampled every 1 to 3 seconds while each run ran. A run whose samples show a CPU cap or a raised GPU thermal level is marked as capped.
+- Galaxy S26: the C++ program copies the inputs into the locked input buffers, calls `LiteRtRunCompiledModel` and copies `hidden` out. CPU and GPU clocks were sampled every 1 to 3 seconds while each run ran. A run whose samples show a CPU cap or a raised GPU thermal level is marked as capped.
 
-The typed-decisions test row `customer_service_000006` (586 tokens) on the `L768_fp16w` file, through the phones' CPU and GPU. Each runtime ran it two or three times; the table shows the fastest run without a cap, or the fastest run, marked "(capped)", when every run shows one.
+The typed-decisions test row `customer_service_000006` (586 tokens) on the `L768_fp16w` file, through the Galaxy S26's CPU and GPU. Each runtime ran it two or three times; the table shows the fastest run without a cap, or the fastest run, marked "(capped)", when every run shows one.
 
 | Phone | Runtime | File | d (ms) |
 |---|---|---|---:|
 | Galaxy S26 | CPU, 4 threads | `L768_fp16w` | 673.48 (capped) |
 | Galaxy S26 | GPU, FP32 | `L768_fp16w` | 352.43 |
 | Galaxy S26 | GPU, FP16 with FP32 accumulation | `L768_fp16w` | 247.84 |
-| Pixel 11 Pro | CPU, 5 threads | `L768_fp16w` | 1,900.88 |
-| Pixel 11 Pro | GPU, FP32 | `L768_fp16w` | 716.41 |
 
-The Pixel 11 Pro's GPU at FP16 with FP32 accumulation is left out: it does not pass on that phone (above).
+The Pixel 11 Pro's GPU at FP16 with FP32 accumulation does not pass on that phone (above).
 
 d on the L1024 and L768 files, one run after the other in the order L1024, L768, L768, L1024 (A1, B1, B2, A2) on each runtime:
 
@@ -332,7 +330,6 @@ d on the L1024 and L768 files, one run after the other in the order L1024, L768,
 | Mac | CPU, 4 threads | 392.63 | 222.24 | 221.45 | 382.04 | −43.40 % | −42.03 % |
 | Mac | GPU (Metal), float32 | 89.76 | 60.34 | 60.05 | 89.66 | −32.78 % | −33.03 % |
 | Galaxy S26 | NPU, SM8850 file | 204.21 (capped) | 140.30 (capped) | 140.07 | 205.10 (capped) | −31.30 % | −31.71 % |
-| Pixel 11 Pro | GPU, FP32 | 1,032.34 | 718.48 | 716.41 | 1,033.25 | −30.40 % | −30.66 % |
 
 On each runtime both pairs move the same way, by more than 3 % and by more than its two L1024 runs differ. The Metal row is a second session: in the first, the second L1024 run took 47 % longer than the first.
 

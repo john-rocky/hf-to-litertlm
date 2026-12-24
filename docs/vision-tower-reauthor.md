@@ -28,8 +28,8 @@ and patches in merge-block order (LFM3-VL-2B) is in [vlm_fixed_grid_tower.md](vl
 6. **Quantization.** Keep the adapter fp16. A dynamic-int8 adapter loses accuracy on the CPU through
    run-time activation quantization (end to end 0.9969–0.9989); weight-only int8 keeps it (0.99974–0.99991)
    but its DEQUANTIZE → fp32 FC form fails at GPU engine creation. An int8 encoder is the 8 GB-phone form:
-   on a Pixel 8a (CPU) it encodes in 1.3–1.6 s and peaks at 2.3–2.6 GB where the fp16 encoder takes
-   5.3–7.0 s and 3.9–4.3 GB, and a Mali phone rebooted on an fp16 encoder in an earlier conversion
+   on a Pixel 8a (CPU) it uses less peak memory than the fp16 encoder,
+   and a Mali phone rebooted on an fp16 encoder in an earlier conversion
    (Qwen3.5-2B-VL).
 7. **Ranks.** Converters lower Linear, mean(keepdim) and 4-D matmul to rank-2 or rank-3 tensors even when
    the module keeps a leading batch axis (537 such float activations in this encoder). Read them for the

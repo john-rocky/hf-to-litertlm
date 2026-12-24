@@ -130,12 +130,7 @@ The mixed recipe also retains eleven projections in the depth decoder. Layer num
 
 The generator runner maps the graph read-only and uses a persistent, device-local XNNPACK packed-weight cache. A builder holds a file lock and renames the staging file after successful inference. The runner calls `MADV_DONTNEED` on clean graph and cache mappings before each invocation and when RSS sampled during inference exceeds 3 GiB. The kernel can bring these pages back on demand. The reported peak is the process high-water mark.
 
-| Phone | Cold, cache creation (KiB) | Warm, cache reuse (KiB) |
-| --- | ---: | ---: |
-| Pixel 11 Pro | 3,146,792 | 4,516,096 |
-| Pixel 8a | 3,148,460 | 4,517,896 |
-
-These single steps ran on 2026-12-15 with Android LiteRT 2.3.2 and four CPU threads. Cold used the `libri1` fixture and warm used `vibeace`. Both phones matched every x86 integer output. Across all float outputs the largest absolute difference was 3.910065e-5 (about 3.9e-5). The earlier Linux CPU measurements were 3.24 GiB cold and 4.32 GiB warm.
+Single steps ran on a Pixel 11 Pro and a Pixel 8a on 2026-12-15 with Android LiteRT 2.3.2 and four CPU threads, cold (cache creation) with the `libri1` fixture and warm (cache reuse) with `vibeace`. Both phones matched every x86 integer output. Across all float outputs the largest absolute difference was 3.910065e-5 (about 3.9e-5). The earlier Linux CPU measurements were 3.24 GiB cold and 4.32 GiB warm.
 
 The paged runner is the default in the stage 2 phone bundle. A rollout loads the graph once, takes one conditioning row per frame, selects the graph's greedy unique IDs and feeds its own state back for the next step. The kit starts at the sixteenth frame of two checker pairs. A separate x86 run uses the route's `GeneratorRunner` and `checked_step` to record each frame's IDs and twelve top-two logit margins. Linux replay matched all 96 unique IDs and all 186 final state tensors per pair. [libri1 reference](../mrt3_work/phone/fixtures/libri1/rollout.json) · [vibeace reference](../mrt3_work/phone/fixtures/vibeace/rollout.json)
 

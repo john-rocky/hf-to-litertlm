@@ -75,7 +75,7 @@ A value that reads as a number once its commas are removed becomes that number. 
 A card, three result files and the table (the table's columns are separated by tabs):
 
 ```text
-card/README.md     On a Pixel 8a the median step took 41.7 ms (the mean of two runs) over 1,200 steps per run.
+card/README.md     In this example the median step took 41.7 ms (the mean of two runs) over 1,200 steps per run.
                    The file is 1.19 GB.
 runs/a1.json       {"p50_ms": 41.52}
 runs/a2.json       {"p50_ms": 41.88}

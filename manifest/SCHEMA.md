@@ -215,12 +215,12 @@ Every row states its conditions and its provenance; a row without them does not 
 
 ```json
 {
-  "device": "Pixel 8a (Tensor G3)", "backend": "gpu",
-  "runtime": "litert-lm v0.16.0 (litert_lm_main, release-tag build)",
-  "prompt_tokens": 263, "decode_tokens": 115,
-  "prefill_tps": "188.3-192.6", "decode_tps": "21.0-21.2", "ttft_s": "1.41-1.44",
-  "max_num_tokens": 4096, "cache": "no", "runs": 3,
-  "date": "2026-08-12", "source": "bench log; summarized in the model card"
+  "device": "Galaxy S26 (SM-S942Q, Qualcomm SM8850, Adreno)", "backend": "gpu",
+  "runtime": "litert_lm_advanced_main v0.16.0, LiteRT CL delegate",
+  "prompt_tokens": 205, "decode_tokens": 159,
+  "prefill_tps": 1018.3, "decode_tps": 54.5, "ttft_s": 0.22, "load_s": 6.6, "peak_memory_mb": 618,
+  "cache": "no", "runs": 2,
+  "date": "2026-09-05", "source": "bench log; summarized in the model card"
 }
 ```
 

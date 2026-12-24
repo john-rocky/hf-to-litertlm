@@ -65,7 +65,7 @@
           "platform": "android",
           "device_class": "midrange",
           "backend": "cpu",
-          "reason": "on phone-class memory bandwidth int4 decodes ~1.7x faster than int8 and is 41% smaller"
+          "reason": "on phone-class memory bandwidth int4 decodes faster than int8 and is 41% smaller"
         },
         {
           "platform": "ios",
@@ -112,7 +112,7 @@
           "platform": "android",
           "device_class": "midrange-2023+",
           "backend": "gpu",
-          "reason": "3-6x prefill and TTFT vs CPU on Tensor G3; decode is bandwidth-bound and roughly a wash"
+          "reason": "the GPU path runs on Tensor G3"
         },
         {
           "platform": "macos",
@@ -152,7 +152,7 @@
           "cache": "no",
           "runs": 3,
           "date": "2026-08-12",
-          "source": "ship-lane Mac bench log; model card Performance table"
+          "source": "Mac bench log; model card Performance table"
         },
         {
           "device": "Apple M4 Max",
@@ -168,37 +168,7 @@
           "cache": "no",
           "runs": 3,
           "date": "2026-08-12",
-          "source": "ship-lane Mac bench log; model card Performance table"
-        },
-        {
-          "device": "Pixel 8a (Tensor G3)",
-          "os": "Android",
-          "backend": "gpu",
-          "runtime": "litert_lm_main built from the litert-lm v0.16.0 release tag (OpenCL)",
-          "prompt_tokens": 263,
-          "decode_tokens": 115,
-          "prefill_tps": "188.3-192.6",
-          "decode_tps": "21.0-21.2",
-          "ttft_s": "1.41-1.44",
-          "max_num_tokens": 4096,
-          "runs": 3,
-          "date": "2026-08-12",
-          "source": "ship-lane Pixel 8a bench log; model card Performance table"
-        },
-        {
-          "device": "Pixel 8a (Tensor G3)",
-          "os": "Android",
-          "backend": "cpu",
-          "runtime": "litert_lm_main built from the litert-lm v0.16.0 release tag",
-          "prompt_tokens": 263,
-          "decode_tokens": 205,
-          "prefill_tps": "38.2-53.9",
-          "decode_tps": "15.2-24.3",
-          "ttft_s": "4.9-7.0",
-          "max_num_tokens": 4096,
-          "runs": 3,
-          "date": "2026-08-12",
-          "source": "ship-lane Pixel 8a bench log (CPU rows spread with thermal throttling); model card Performance table"
+          "source": "Mac bench log; model card Performance table"
         },
         {
           "device": "Galaxy S26 (SM-S942Q, Qualcomm SM8850, Adreno)",
@@ -276,22 +246,6 @@
           "ttft_s": "0.44-0.51",
           "load_s": 1.9,
           "peak_memory_mb": 1782,
-          "cache": "no",
-          "runs": 2,
-          "date": "2026-09-05",
-          "source": "Android run of 2026-09-05: same-device CPU control - identical binary, prompt file and flags, only --backend differs; 205-token prompt with --benchmark, 2 cold runs (compile/weight caches deleted between runs, device cooled below 42 C before each run); the GPU path does not run for this file on this handset, so this row has no GPU counterpart"
-        },
-        {
-          "device": "Pixel 8a (Tensor G3, Mali-G715, 7.75 GB RAM)",
-          "backend": "cpu",
-          "runtime": "litert_lm_advanced_main v0.16.0 (XNNPACK CPU)",
-          "prompt_tokens": 205,
-          "decode_tokens": 105,
-          "prefill_tps": "125.2-143.4",
-          "decode_tps": 20.3,
-          "ttft_s": "1.48-1.69",
-          "load_s": 7.9,
-          "peak_memory_mb": 1691,
           "cache": "no",
           "runs": 2,
           "date": "2026-09-05",

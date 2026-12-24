@@ -16,7 +16,7 @@ library_name: litert-lm
 base_model_relation: quantized
 ---
 
-Measured on device (edge-compat): Galaxy S26 · LiteRT-LM 0.16.0 · GPU · decode 10.4 tok/s · prefill 280 tok/s · TTFT 810 ms · all 1380 ops delegated (2026-08-24); Pixel 8a · LiteRT-LM 0.16.1 · GPU · decode 4.3 tok/s · prefill 124 tok/s · TTFT 2.41 s · all 1380 ops delegated (2026-08-19); iPhone 17 Pro · LiteRT-LM 0.16.0 · GPU · decode 13.6 tok/s · prefill 244 tok/s · TTFT 685 ms (2026-08-19). Record: https://github.com/john-rocky/edge-compat/blob/main/cards/north-micro-vision-instruct-wi8/CARD.md
+Measured on device (edge-compat): Galaxy S26 · LiteRT-LM 0.16.0 · GPU · decode 10.4 tok/s · prefill 280 tok/s · TTFT 810 ms · all 1380 ops delegated (2026-08-24); Pixel 8a · LiteRT-LM 0.16.1 · GPU · all 1380 ops delegated (2026-08-19); iPhone 17 Pro · LiteRT-LM 0.16.0 · GPU · decode 13.6 tok/s · prefill 244 tok/s · TTFT 685 ms (2026-08-19). Record: https://github.com/john-rocky/edge-compat/blob/main/cards/north-micro-vision-instruct-wi8/CARD.md
 
 # North-Micro-Vision-Instruct — LiteRT-LM (on-device Vision-Language Model)
 
@@ -46,14 +46,8 @@ Apple M4 Max, litert-lm 0.16.0, `litert-lm benchmark -p 256 -d 256 --runs 3 --ca
 
 (GPU rows verified with a real image generation on `--backend gpu --vision-backend gpu`, not benchmark-only.)
 
-Pixel 8a (litert-lm v0.16.1 CLI, `--disable_cache`), wi8 bundle — the decoder fully delegates to the OpenCL GPU (1380/1380 prefill, 1204/1204 decode nodes):
-
-| Config | Prefill (tok/s) | Decode (tok/s) |
-|---|---|---|
-| decoder GPU + vision CPU, image turn (271-token prefill) | 124.5 | 4.3–4.4 |
-| decoder GPU, text-only (255-token prefill) | 181.1 | 6.4 |
-
-Run the decoder on the GPU on 8 GB-class phones — the CPU backend pages against the 2.5 GB decoder (0.6 tok/s).
+Pixel 8a (litert-lm v0.16.1 CLI, `--disable_cache`), wi8 bundle — the decoder fully delegates to the OpenCL GPU (1380/1380 prefill, 1204/1204 decode nodes).
+Run the decoder on the GPU on 8 GB-class phones — the CPU backend pages against the 2.5 GB decoder.
 
 iPhone 17 Pro (Metal decoder + Metal vision, cold, this exact 3.07 GB file): peak resident **2.9–3.0 GB** with the vision executor loaded (2.1 GB text-only); decode **13.6 tok/s** on a 39-token text turn; vision time-to-first-token 2.3–5.0 s cold (302-token image prompt, prefill 322–362 tok/s). Same phone, same model through Apple's Core AI runtime (own measurement, 2026-08-14, int8 decoder + fp16 tower): **18.2 tok/s** decode, 21.5 tok/s prefill, image oracle 24/24. Read it as "same class, Core AI ahead on decode (~1.3×), LiteRT-LM ahead on prefill and vision TTFT"; both numbers are cold single runs on the same device and the same day-class build, not a tuned benchmark.
 
@@ -84,7 +78,7 @@ GPU wiring, including the Gallery import toggle: [GPU guide](https://github.com/
 | **Q:** Describe this image.<br>**A:** "The image shows two cats lying on a pink surface, which appears to be a couch or a cushion. Both cats are in a relaxed position, with their bodies stretched out and their heads resting on the surface. They are both wearing collars, indicating they are pets. The cats are positioned close to each other, suggesting a sense of companionship…" | **Q:** What is in this image? Mention the colors.<br>**A:** "The image shows a vintage Volkswagen Beetle car parked in front of a building with a yellow wall and two wooden doors. The car is painted in a light teal or turquoise color, and it has a classic design with round wheels and a rounded body shape. The building behind the car has a weathered appearance… The ground is paved with rectangular tiles." |
 | **Q:** How many cats are there, and what is between them?<br>**A:** "There are two cats in the image, and they are both lying on a pink surface. Between them, there are two remote controls." | **Q:** Where is the car parked, and what is behind it?<br>**A:** "The car is parked on a paved street, and behind it is a yellow wall with two wooden doors. The setting appears to be an urban or semi-urban area." |
 
-Verbatim outputs from `litert_lm_advanced_main` (litert-lm v0.16.1, `--backend=gpu --vision_backend=cpu --disable_cache`, greedy, 80-token cap) on a Pixel 8a; per turn: TTFT 2.5–2.8 s (≈270-token image prompt, prefill 110–128 tok/s), decode 2.9–3.6 tok/s. The photos are the Hugging Face documentation sample images (COCO cats / Beetle), resized by the runtime to the bundle's 512×512.
+Verbatim outputs from `litert_lm_advanced_main` (litert-lm v0.16.1, `--backend=gpu --vision_backend=cpu --disable_cache`, greedy, 80-token cap) on a Pixel 8a. The photos are the Hugging Face documentation sample images (COCO cats / Beetle), resized by the runtime to the bundle's 512×512.
 
 ## Quality
 

@@ -19,4 +19,4 @@ Published: [litert-community/Vela-1.0-Encoder-307M-Embedding-LiteRT](https://hug
 | `conversion/table_int8_analysis.py` | Why the int8 table fails: the per-row rounding error of every vocabulary row and the tokens of the failing texts. |
 | `card/README.md`, `card/snippet_check.py` | The published card and its Python usage block as a runnable script. |
 
-The numbers and conditions of the phone measurements (Galaxy S26 GPU / CPU through a CompiledModel gate app, HTP through the LiteRT C-API runner; Pixel 8a GPU / CPU) are in `REPRODUCE.md` and on the card.
+The results and conditions of the phone checks and Galaxy S26 timings (Galaxy S26 GPU / CPU through a CompiledModel test app, HTP through the LiteRT C-API runner; Pixel 8a GPU / CPU) are in `REPRODUCE.md` and on the card.
