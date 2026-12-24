@@ -7052,3 +7052,71 @@ What is different from those two:
 What ran: the published file was built on 2026-12-22 (UTC) with the code of these scripts. On 2026-12-22 and 23 (UTC) the README's commands ran on x86-64 Linux, for both forms, from a new clone and an empty home folder, the build of the graph writer included, with a random 5-layer checkpoint in place of the real weights. The metadata and tokenizer sections it wrote have the sha256 in the table. The README gives the record.
 
 - The commands and the versions: the README. Answers and speeds: the model card.
+
+## North-Mini-Code-1.0 for LiteRT-LM 0.21.0: int4 experts and attention, int8 token table, written straight from the checkpoint (2026-12-23)
+
+The steps are in [`north_mini_k2_mova_work/`](north_mini_k2_mova_work/) (its README), with `M=nm`. They convert [CohereLabs/North-Mini-Code-1.0](https://huggingface.co/CohereLabs/North-Mini-Code-1.0) at revision `d11e61a8` (Apache 2.0) into `North-Mini-Code-1.0_mixed_int4_ekv4096.litertlm` of [litert-community/North-Mini-Code-1.0](https://huggingface.co/litert-community/North-Mini-Code-1.0). `build.py` reads the checkpoint shard by shard and writes the quantized weights and the graph straight into the `.litertlm`; there is no PyTorch export.
+
+What is particular to this model:
+
+- Attention and experts run side by side from one norm. The experts of a layer are one `moe` custom op with SiLU.
+- Only the sliding-window layers and layer 0 have rotary positions. The window (4,096 tokens) is as long as the cache.
+- The query and key rows are reordered inside each head, because the author's code rotates neighbouring pairs and `odml.rope` the two halves. This changes no result.
+- The output head is the token table.
+- The chat template is the author's with the changes that `nm_template.py` lists. It uses `{% break %}`, which LiteRT-LM 0.20.1 cannot read.
+- The metadata names the sampling that the author recommends, temperature 1.0 and top-p 0.95. The top-k of 64 is our choice.
+- After `build.py`, [`tools/gpu_graph/moe_form.py`](tools/gpu_graph/moe_form.py) changes the `decode` graph with `--steps qkv,order`: fewer GPU operations for each new token, same weights. The hashes below are those of the file after it.
+
+| file | bytes | experts, attention, dense layer | token table = head | sha256 of the published file |
+|---|---:|---|---|---|
+| `North-Mini-Code-1.0_mixed_int4_ekv4096.litertlm` | 17,513,807,872 | int4, blocks of 32 | int8 per row | `4b7e04137dba6701185d5236c64d6e800bb802e3fff372cb2f6913b94ef81f8a` |
+
+(The routers and norms stay fp32. `FORM=int4` makes an all-int4 file with the same script.)
+
+| section | bytes | sha256 |
+|---|---:|---|
+| LlmMetadataProto | 14,644 | `101159bc6ce01fcc97ae83fc5483c1695d7b6cfb183a6ea7998bb68b5e8ced5d` |
+| HF_Tokenizer_Zlib (unpacks to the author's `tokenizer.json`) | 4,387,856 | `37caa6e857556c4de837d679bc25577769076ce28fefcdcd3cfef23f7eec83fa` |
+| TFLiteModel prefill_decode | 17,509,384,192 | `293a593648bc9a9b406682fef2090a909ccf87b3b8b8a06e6354df5bbde80885` |
+
+(The header holds these sums, and `check_sections.py` compares them with the bytes.)
+
+**Which hash to compare.** For a file you built, compare these section hashes. Its whole-file sha256 is a new one at every build, because the header holds a creation time and a uuid. The whole-file sha256 in the first table is for checking a download.
+
+What ran: the four steps for `mixed_int4` with the real weights, from a new clone (Linux, 2026-12-24). All three section hashes came out as above.
+
+- The commands and the versions: the README. Answers and speeds: the model card.
+
+## K2-Horizon-MoVA-36B-A4B for LiteRT-LM 0.21.0: int4 experts and attention, int8 token table and head, with the value experts as a second moe op (2026-12-23)
+
+The steps are in [`north_mini_k2_mova_work/`](north_mini_k2_mova_work/) (its README), with `M=k2`. They convert [IFM/K2-Horizon-MoVA-36B-A4B](https://huggingface.co/IFM/K2-Horizon-MoVA-36B-A4B) at revision `920c221b` (Apache 2.0) into `K2-Horizon-MoVA-36B-A4B_mixed_int4_ekv4096.litertlm` of [litert-community/K2-Horizon-MoVA-36B-A4B](https://huggingface.co/litert-community/K2-Horizon-MoVA-36B-A4B). `build.py` reads the checkpoint shard by shard and writes the quantized weights and the graph straight into the `.litertlm`; there is no PyTorch export.
+
+What is particular to this model:
+
+- From layer 3 on, 64 "value experts", 4 per token, take the place of the value projection. They are a second `moe` op: its input gets 32 more channels, the first of them the constant 1; "up" reads that constant and "down" is the identity.
+- The attention output is multiplied by `log2(1 + 2^gate(x))`, and the norms work in two groups of 1,280 channels.
+- The chat template is the author's with the changes that `k2_template.py` lists. The model has three thinking efforts (high, medium, low) and no way to turn thinking off. High and medium have a channel each. At low, the thought and its closing mark come in the text, because in a test, one of 16 replies at low closed its thought with the mark of another effort, and a channel ends at one fixed mark.
+- The metadata names the sampling that the author recommends, temperature 1.0 and top-p 0.95. The top-k of 50 is our choice.
+- On the CPU, LiteRT-LM 0.20.1 takes no 16-bit scales in the `moe` op, so the file needs 0.21.0.
+- After `build.py`, [`tools/gpu_graph/moe_form.py`](tools/gpu_graph/moe_form.py) changes the `decode` graph with `--steps order,pick,dummies`: fewer GPU operations for each new token, same weights. The hashes below are those of the file after it.
+- `build.py` runs the modeling code of the model's repository, at the pinned revision, to compare the file with the author's model.
+
+| file | bytes | experts, attention, dense and shared layers | token table, head | sha256 of the published file |
+|---|---:|---|---|---|
+| `K2-Horizon-MoVA-36B-A4B_mixed_int4_ekv4096.litertlm` | 22,021,701,632 | int4, blocks of 32 | int8 per row | `1101c9bbb0b399a02cd684a180e9c06bd44f77abb94fb26d9062501f66ed9115` |
+
+(The routers and norms stay fp32. `FORM=int4` makes an all-int4 file with the same script.)
+
+| section | bytes | sha256 |
+|---|---:|---|
+| LlmMetadataProto | 50,780 | `a71594c06189cf81b8ade71dad66caf376c8d2a2f654e34af99f63ca4bb89cda` |
+| HF_Tokenizer_Zlib (unpacks to the author's `tokenizer.json`) | 4,641,885 | `3e644d094f03795019703a3d9a87dc1f248b5f9d1497ac710c645f685ea13da3` |
+| TFLiteModel prefill_decode | 22,016,966,656 | `1915150b7ab8241328d505bedb52e5313456dc04640242b605e67acf55b9c3f8` |
+
+(The header holds these sums, and `check_sections.py` compares them with the bytes.)
+
+**Which hash to compare.** For a file you built, compare these section hashes. Its whole-file sha256 is a new one at every build, because the header holds a creation time and a uuid. The whole-file sha256 in the first table is for checking a download.
+
+What ran: the four steps with a small random checkpoint (Linux, 2026-12-24); the metadata and tokenizer hashes came out as above. With K2's real weights the steps were not run again from this page.
+
+- The commands and the versions: the README. Answers and speeds: the model card.
