@@ -54,7 +54,6 @@ litert-community/Spark-X2.5-1.7B
 litert-community/Spark-X2.5-4B
 litert-community/Spark-X2.6-1.7B
 litert-community/Spark-X2.6-4B
-litert-community/VibeThinker-3B
 litert-community/VibeVoice-ASR-BitNet
 litert-community/Zamba2-1.2B-instruct
 mlboydaisuke/MiniCPM5-2B-LiteRT

@@ -1,6 +1,6 @@
 # hf-to-litertlm
 
-Convert open-weight Hugging Face LLMs and VLMs into `.litertlm` files for Google's LiteRT-LM runtime (Android, iOS, macOS, Windows, Linux). There are 127 published conversions below, most with speeds measured on a phone and a Mac.
+Convert open-weight Hugging Face LLMs and VLMs into `.litertlm` files for Google's LiteRT-LM runtime (Android, iOS, macOS, Windows, Linux). There are 126 published conversions below, most with speeds measured on a phone and a Mac.
 
 <p align="center">
 <picture>
@@ -168,7 +168,6 @@ The list runs from LFM2.5-230M to Qwen3.5-122B-A10B: chat, reasoning, vision, OC
 | [Nanbeige4.1-3B](https://huggingface.co/litert-community/Nanbeige4.1-3B) | 3B | reasoning | Galaxy S26 GPU 21.9 | M4 Max GPU 90.1 | [card](cards/nanbeige4.1-3b-litert.md) |
 | [Nanbeige4.2-3B](https://huggingface.co/litert-community/Nanbeige4.2-3B) | 3B | reasoning | Galaxy S26 CPU 4.1 | M4 Max GPU 39.7 | [card](cards/nanbeige4.2-3b-litert.md) |
 | [SmolLM3-3B](https://huggingface.co/litert-community/SmolLM3-3B) | 3B | chat, optional thinking | iPhone 18 Pro GPU 43.9 | M4 Max GPU 131.8 | [card](cards/smollm3-3b-litert.md) |
-| [VibeThinker-3B](https://huggingface.co/litert-community/VibeThinker-3B) | 3B | math reasoning | Galaxy S26 GPU 24.2–25.3 | M4 Max GPU 125.6 | [card](cards/vibethinker-3b-litert.md) |
 | [Mordant-3B-Think](https://huggingface.co/mlboydaisuke/Mordant-3B-Think-LiteRT) | 3.4B | image-prompt writing, thinking | Galaxy S26 GPU 9.6–10.1 | M4 Max GPU 71.9 | [recipe](REPRODUCE.md#granite-41-finetune-conversion--the-bos-guard-goes-generic-and-the-family-fact-meets-its-first-exception) |
 | [granite-4.2-3b](https://huggingface.co/litert-community/granite-4.2-3b) | 3.66B | reasoning | iPhone 18 Pro GPU 47.8 | M5 Max GPU 173.5 | [card](cards/granite-4.2-3b-litert.md) |
 | [Phi-4-mini-reasoning](https://huggingface.co/litert-community/Phi-4-mini-reasoning) | 3.8B | math reasoning | Galaxy S26 GPU 12.8–19.1 | M4 Max GPU 114.9 | [card](cards/phi4-mini-reasoning-litert.md) |

@@ -375,11 +375,6 @@
     "group": 4,
     "recipe": "REPRODUCE.md#granite-40-h-finetune-conversion-tashkeel-350m-v2--the-recipe-rides-derivatives-unchanged"
   },
-  "VibeThinker-3B": {
-    "task": "math reasoning",
-    "group": 2,
-    "recipe": "cards/vibethinker-3b-litert.md"
-  },
   "VibeVoice-ASR-BitNet": {
     "task": "speech to text",
     "group": 4,
