@@ -15,7 +15,7 @@ UPDATE = "custom operator gated_delta_update"
 KEY_WIDTH, VALUE_WIDTHS = 128, range(16, 129, 16)  # the only ones that the parser takes
 ATTRIBUTES = {"eps", "norm_eps", "mode"}  # another name is ignored by the parser, without a word
 GAP = 3e-6  # of the largest number of a head. All is computed in 64 bits, but a_log is the logarithm of a constant, both held in 32
-OPERATORS = COMPUTE | {"REDUCE_MAX": reduce(np.max)}
+OPERATORS = COMPUTE | {"REDUCE_MAX": reduce(np.max), "SELECT": COMPUTE["SELECT_V2"]}
 PLAIN = {"mode": 0, "state_dtype": "float32"}  # token by token, with a state in 32 bits
 KNOWN = set()  # the kinds of layers that were computed with a full prompt
 ROOM = 25  # how far above dt_bias the decay is tried; in the files on Hugging Face the product in front of it has a spread of 3.4 at most
@@ -114,15 +114,32 @@ def kernel(a, joined, zba, a_log, dt_bias, gain, state, mask=None):
 def update(q, k, v, take, keep, state):
     """The recurrence, token by token, with all inputs as [tokens, heads, ...] and state [heads, numbers of k, numbers of v]."""
     out, s = np.zeros_like(v), state.copy()
-    for t in range(len(q)):
-        if (keep[t] != 1).any():
-            s *= keep[t][:, None, None]
-        if take[t].any():
-            new = (v[t] - (k[t][:, None] @ s)[:, 0]) * take[t][:, None]
-            s += k[t][:, :, None] * new[:, None]
-        if q[t].any():
-            out[t] = (q[t][:, None] @ s)[:, 0]
+    # Each head has its own matrix. Keep about half a megabyte of them hot
+    # across a long prompt, instead of reading several megabytes per token.
+    heads = max(1, (1 << 19) // state[0].nbytes) if len(q) > 16 else len(state)
+    for i in range(0, len(state), heads):
+        group = slice(i, i + heads)
+        _update(q[:, group], k[:, group], v[:, group], take[:, group], keep[:, group], s[group], out[:, group])
     return out, s
+
+
+def _update(q, k, v, take, keep, s, out):
+    change = np.empty_like(s, dtype=np.result_type(k, v, take, s))
+    # Find the empty rows for the whole group at once. The decisions still
+    # apply to one token at a time, including a partly masked group of heads.
+    fade = (keep != 1).any(axis=1)
+    write = take.any(axis=1)
+    read = q.any(axis=(1, 2))
+    for t in range(len(q)):
+        if fade[t]:
+            s *= keep[t][:, None, None]
+        if write[t]:
+            new = (v[t] - (k[t][:, None] @ s)[:, 0]) * take[t][:, None]
+            # One outer product per head, without a reduction or a change in rounding.
+            np.einsum("hi,hj->hij", k[t], new, out=change)
+            s += change
+        if read[t]:
+            out[t] = (q[t][:, None] @ s)[:, 0]
 
 
 def custom_update(o, q, k, v, take, decay, state, count=None):
@@ -137,7 +154,7 @@ def custom_update(o, q, k, v, take, decay, state, count=None):
     return [y.swapaxes(0, 1)[None], state]
 
 
-def compute(graph, inputs, inside=False):
+def compute(graph, inputs, inside=False, operators=OPERATORS):
     """Runs the body of a composite in 64 bits. `inside` is one in the body of another."""
     values = {id(t): x for t, x in zip(graph.inputs, inputs, strict=True)}
 
@@ -149,13 +166,13 @@ def compute(graph, inputs, inside=False):
     for o in graph.operators:
         x = [value(t) for t in o.inputs]
         if o.body is not None:
-            out = compute(graph.model.graph(o.body), x, inside=True)
+            out = compute(graph.model.graph(o.body), x, True, operators)
         elif o.kind == UPDATE and not inside:
             out = custom_update(o, *x)
-        elif o.kind in OPERATORS:
-            out = OPERATORS[o.kind](o, *x)
+        elif o.kind in operators:
+            out = operators[o.kind](o, *x)
         else:
-            raise wrong(f"its body holds {o.kind}, which this tool does not know")
+            raise Refused(f"The body of a composite holds {o.kind}, and this tool does not know what that computes.")
         for t, y in zip(o.outputs, out if isinstance(out, list | tuple) else [out], strict=True):
             values[id(t)] = y
     return [value(t) for t in graph.outputs]

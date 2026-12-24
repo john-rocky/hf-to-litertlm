@@ -21,7 +21,7 @@ HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE.parent), str(HERE)]
 import tiny_file  # noqa: E402
 
-from fast import fields, inplace, precision, run_inplace  # noqa: E402
+from fast import fields, forms, inplace, precision, run_inplace  # noqa: E402
 from fast.check_file import Line  # noqa: E402
 from fast.check_inplace import Claim  # noqa: E402
 from fast.container import HEADER_AT, MAGIC, Container  # noqa: E402
@@ -171,6 +171,14 @@ def constant_left(model, g):
     b = tfl.BufferT()
     b.data = np.zeros(4, "u1")
     model.buffers.append(b)
+
+
+class Names(unittest.TestCase):
+    def test_what_the_ledger_makes_a_default_does_not_wait_to_be_asked(self):
+        defaults = {e["id"] for e in forms.load()["forms"] if e["status"] == "default"}
+        for edit in inplace.EDITS:
+            with self.subTest(edit.name):
+                self.assertEqual(edit.asked, bool(edit.form) and edit.form not in defaults)
 
 
 class EditInPlace(unittest.TestCase):

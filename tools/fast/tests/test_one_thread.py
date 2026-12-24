@@ -28,7 +28,7 @@ class OneThread(unittest.TestCase):
         """`runs` gives {(file, threads): what the run tells}."""
         self.ran = []
 
-        def lines_of(command, path, used):
+        def lines_of(command, path, used, turned=()):
             self.ran.append((path, used))
             return runs[path, used]
 

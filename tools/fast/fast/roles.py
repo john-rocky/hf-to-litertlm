@@ -12,11 +12,14 @@ import numpy as np
 
 from .errors import Refused
 from .flow import ROOTS
-from .rotation import given, looked_up
+from .rotation import angles, given, looked_up
 from .simulate import COMPUTE
 
+STATE = re.compile(r"kv_cache_l?c_(\d+)$")
+RUNNING = re.compile(r"kv_cache_(l?)r_(\d+)$")
 PORT = re.compile(r"kv_cache_([kv])_(\d+)$")
 ACTIVATIONS = {"LOGISTIC", "GELU", "RELU", "TANH"}
+GATES = {"LOGISTIC": "silu", "GELU": "gelu"}  # by this operator the gate of a feed-forward part is told from the other matrix
 MOVES = {"RESHAPE", "TRANSPOSE", "SLICE", "STRIDED_SLICE", "SPLIT", "SPLIT_V", "SQUEEZE", "EXPAND_DIMS"}  # operators that only move numbers
 
 
@@ -166,7 +169,7 @@ class Roles:
 
     def turned_row(self, row):
         """(the turned row, the partner of each of its numbers) where a joined row is turned before it is cut: row * cosine + partners * sine,
-        with both factors from a table, or given by operators in front of the layers. None for every other row."""
+        with both factors from a table, from COS and SIN, or given by operators in front of the layers. None for every other row."""
         flow, readers = self.flow, self.flow.readers[row]
         gather = next((s for s in readers if s.kind == "GATHER" and s.inputs[0] == row and s.inputs[1] in flow.fixed), None)
         if gather is None or len(readers) != 2 or flow.size(gather.inputs[1]) != flow.size(row):
@@ -174,16 +177,18 @@ class Roles:
         products = [s for x in (row, gather.outputs[0]) for s in flow.readers[x] if s.kind == "MUL"]
         sums = [s for s in flow.steps if s.kind == "ADD" and set(s.inputs) == {x for p in products for x in p.outputs}]
         factors = self.positions.intersection(x for s in products for x in s.inputs)
-        if [len(x) for x in (products, sums, factors)] != [2, 1, 2] or not given(flow, factors) and looked_up(flow, factors) is None:
+        if [len(x) for x in (products, sums, factors)] != [2, 1, 2] or not (given(flow, factors) or angles(flow, factors) or looked_up(flow, factors)):
             return None
         return sums[0].outputs[0], flow.values(gather.inputs[1]).astype(np.int64)
 
     def _kind_in_attention(self, value, step):
+        if self.linear and step.kind == "LOGISTIC":
+            return "channel_gate"
         ports = {self.flow.outputs[x] for x in self.flow.forward(step.outputs, {s.index for s in self.matrices})[2] | set(step.outputs) if x in self.flow.outputs}
         return "k" if any(p.startswith("kv_cache_k") for p in ports) else "v" if any(p.startswith("kv_cache_v") for p in ports) else "q"
 
     def _kind_in_feed_forward(self, value, step):
-        return "gate" if any(s.kind == "LOGISTIC" for s in self.flow.readers[value]) else "up"
+        return "gate" if any(s.kind in GATES for s in self.flow.readers[value]) else "up"
 
     def bias(self, name, step, rows=None):
         if (value := self.biases.pop(step.index, None) or self.taken.get(step.index)) is not None:
@@ -199,23 +204,40 @@ class Roles:
         for name, x in self.flow.inputs.items():
             if m := PORT.match(name):
                 ports[m[1], int(m[2])] = self.flow.tensors[x].shape
-        self.layers = len(ports) // 2
-        if not ports or set(ports) != {(w, i) for w in "kv" for i in range(self.layers)}:
+        self.conv = tuple(sorted(int(m[1]) for name in self.flow.inputs if (m := STATE.match(name))))
+        self.linear = {int(m[2]): m[1] for name in self.flow.inputs if (m := RUNNING.match(name))}
+        if self.linear and (set(self.linear) != set(self.conv) or len(set(self.linear.values())) != 1):
+            raise Refused("Each layer of linear attention needs a convolution and a running matrix.")
+        self.layers = len(ports) // 2 + len(self.conv)
+        self.attentions = [i for i in range(self.layers) if i not in self.conv]
+        if not ports or set(ports) != {(w, i) for w in "kv" for i in self.attentions}:
             raise Refused("The decoder has no cache of keys and values for each layer.")
-        shape = ports["k", 0]
+        self.first = f"{self.attentions[0]}."
+        shape = ports["k", self.attentions[0]]
         if len(shape) != 4 or shape[0] != 1:
             raise Refused("The cache of the keys has an order of sizes that this tool does not know.")
         _, self.kv_heads, self.cache, self.head_dim = shape
         for (which, i), s in ports.items():
             if s != (shape if which == "k" else (1, self.kv_heads, self.head_dim, self.cache)):
-                raise Refused(f"The cache of layer {i} differs in size or order from that of the keys of layer 0.")
+                raise Refused(f"The cache of layer {i} differs in size or order from that of the keys of layer {self.attentions[0]}.")
 
     def attention(self):
         d, j = self.head_dim, self.kv_heads
         self.output, self.sources = {}, {}
+        if self.linear:
+            from . import recurrent
+
+            recurrent.projections(self)
         for s in self.matrices:
             ports, matrices, _ = self.reach[s.index]
             layers = {(m[1], int(m[2])) for p in ports if (m := PORT.match(p))}
+            states = [int(m[1]) for p in ports if (m := STATE.match(p))]
+            if states and not self.linear:
+                if layers or len(states) != 1 or len(matrices) != 1 or states[0] not in self.conv:
+                    raise Refused("A convolution does not lead to one state and one output matrix.")
+                p = f"{states[0]}."
+                self.name(p + "abc", s)
+                self.name(p + "o", matrices[0])
             if not layers:
                 continue
             if len({i for _, i in layers}) != 1 or len(matrices) != 1:
@@ -225,7 +247,7 @@ class Roles:
             if o is not matrices[0]:
                 raise Refused(f"Keys and values of layer {layer} go to two different matrices.")
             self.sources.setdefault(layer, []).append((s, {w for w, _ in layers}))
-        for layer in range(self.layers):
+        for layer in self.attentions:
             p, sources = f"{layer}.", self.sources.get(layer, [])
             o = self.output.get(layer)
             if o is None and (made := [s for s in self.flow.steps if s.kind == "FULLY_CONNECTED" and s.inputs[1] not in self.flow.fixed]):
@@ -236,7 +258,11 @@ class Roles:
             for s, kinds in sources:
                 if kinds == {"k", "v"}:
                     parts = self.cut(s, self._kind_in_attention)
-                    if self.shape(s)[0] != wide + 2 * j * d or not holds(parts, {"q": wide, "k": j * d, "v": j * d}):
+                    sizes = {"q": wide, "k": j * d, "v": j * d}
+                    if "channel_gate" in parts:
+                        sizes["channel_gate"] = wide
+                        self.name(p + "channel_gate", s, rows=parts["channel_gate"])
+                    if self.shape(s)[0] != sum(sizes.values()) or not holds(parts, sizes):
                         raise Refused(f"Layer {layer} has a joined matrix that does not hold the rows of q, k and v.")
                     if (found := self.turned_row(s.outputs[0])) and not inside_heads(found[1], d, parts["v"]):
                         raise Refused(f"Layer {layer} turns q, k and v as one row, but not each head of q and k by itself.")
@@ -246,12 +272,26 @@ class Roles:
                 else:
                     self.name(p + min(kinds), s)
                     self.bias(p + min(kinds), s)
-            others = [s for s in self.matrices if self.reach[s.index][1] == [o] and not self.reach[s.index][0]]
-            if any("LOGISTIC" in self.reach[s.index][2] for s in others):
-                raise Refused(f"Layer {layer} multiplies the result of its attention by a gate, which this tool does not write.")
-            for s in others:
-                self.name(p + "q", s)
-                self.bias(p + "q", s)
+            for s in self.matrices:
+                ports, met, between = self.reach[s.index]
+                if met != [o] or ports:
+                    continue
+                if self.linear and "SOFTMAX" in between and "LOGISTIC" in between:
+                    parts = self.cut(s, self._kind_in_attention)
+                    if self.shape(s)[0] != 2 * wide or not holds(parts, {"q": wide, "channel_gate": wide}):
+                        raise Refused(f"The rows of q and of the gate of layer {layer} do not fit its heads.")
+                    for n in parts:
+                        self.name(p + n, s, rows=parts[n])
+                elif "LOGISTIC" in between and "SOFTMAX" not in between:  # it multiplies what the attention has found
+                    if self.linear and self.shape(s)[0] == wide:
+                        self.name(p + "channel_gate", s)
+                        continue
+                    if self.shape(s)[0] == wide:
+                        raise Refused(f"The attention of layer {layer} has a gate for every number of its result; this tool writes only gates for whole heads.")
+                    self.name(p + "head_gate", s)
+                else:
+                    self.name(p + "q", s)
+                    self.bias(p + "q", s)
             self.name(p + "o", o)
 
     def feed_forward(self):
@@ -270,27 +310,35 @@ class Roles:
             order.append((downs[index], groups[index]))
         if len(order) != self.layers:
             raise Refused(f"The graph has {self.layers} layers of attention and {len(order)} feed-forward parts that this tool knows.")
+        if any(s.kind == "GELU" and s.operator.option(0, "?", False) for s in self.flow.steps):
+            raise Refused("The graph uses the GELU with tanh; this tool writes only SiLU and the GELU with the error function.")
+        activations = {}
         for layer, (down, group) in enumerate(order):
             p, wide = f"{layer}.", self.shape(down)[1]
-            unknown = {k for _, kinds in group for k in kinds & ACTIVATIONS} - {"LOGISTIC"}
-            if unknown:
-                raise Refused(f"The feed-forward part of layer {layer} uses {min(unknown)}; this tool writes only the one with SiLU.")
+            used = {k for _, kinds in group for k in kinds & ACTIVATIONS}
+            if unknown := used - set(GATES):
+                raise Refused(f"The feed-forward part of layer {layer} uses {min(unknown)}; this tool writes only those with SiLU or GELU.")
+            activations.setdefault(tuple(sorted(GATES[k] for k in used)), layer)
             if len(group) == 1 and self.shape(group[0][0])[0] == 2 * wide:
                 parts = self.cut(group[0][0], self._kind_in_feed_forward)
                 if not holds(parts, {"gate": wide, "up": wide}):
                     raise Refused(f"The feed-forward part of layer {layer} does not cut its joined matrix into gate and up.")
                 for n in ("gate", "up"):
                     self.name(p + n, group[0][0], rows=parts[n])
-            elif len(group) == 2 and sum("LOGISTIC" in kinds for _, kinds in group) == 1:
+            elif len(group) == 2 and sum(not kinds.isdisjoint(GATES) for _, kinds in group) == 1:
                 for s, kinds in group:
-                    self.name(p + ("gate" if "LOGISTIC" in kinds else "up"), s)
+                    self.name(p + ("up" if kinds.isdisjoint(GATES) else "gate"), s)
             else:
                 raise Refused(f"The feed-forward part of layer {layer} is not made of the matrices gate, up and down.")
             self.name(p + "down", down)
+        if len(activations) != 1 or len(names := min(activations)) != 1:
+            raise Refused("The feed-forward parts of the layers do not all have the same activation.")
+        self.activation = names[0]
 
     def norms(self):
         """A gain belongs to the matrices that read it, or, where a norm stands behind a part, to the one matrix it follows."""
         back = {s.index: name for name, s in self.steps.items() if not name.endswith("_bias")}
+        self.side_by_side = False  # whether the matrices of the attention and those of the feed-forward part read one norm
         between = {}  # the gains that stand behind a layer and in front of the next one
         for index, value in self.gains.items():
             step = self.flow.steps[index]
@@ -311,10 +359,9 @@ class Roles:
                 name = f"{layer}.{'kn' if ports else 'qn'}"
                 if any(p.startswith("kv_cache_v") for p in ports) and len(ports) == 1:
                     raise Refused(f"Layer {layer} has a norm on its values, which this tool does not write.")
-            elif kinds <= {"q", "k", "v"} and len({n.split(".")[0] for n in ahead}) == 1:
-                name = f"{min(ahead).split('.')[0]}.in_norm"
-            elif kinds <= {"gate", "up"} and len({n.split(".")[0] for n in ahead}) == 1 and kinds:
-                name = f"{min(ahead).split('.')[0]}.post_norm"
+            elif kinds <= {"q", "k", "v", "head_gate", "channel_gate", "abc", "channels", "z", "b", "a", "gate", "up"} and len({n.split(".")[0] for n in ahead}) == 1:
+                name = f"{min(ahead).split('.')[0]}.{'post_norm' if kinds <= {'gate', 'up'} else 'in_norm'}"
+                self.side_by_side |= name.endswith("in_norm") and not kinds.isdisjoint({"gate", "up"})
             elif not ahead and behind - {"?"}:  # no matrix reads it, only the norms of the layers behind it
                 between[max(int(n.split(".")[0]) for n in behind - {"?"})] = value
                 continue
@@ -342,12 +389,26 @@ class Roles:
             if value not in self.flow.fixed or np.any(self.flow.values(value)):
                 name = next(n for n, s in self.steps.items() if s.index == index)
                 raise Refused(f"The matrix {name} has a bias; this tool knows a bias on q, k and v only.")
-        behind = "0.attn_post_norm" in self.tensors
-        front = ("attn_post_norm", "ffn_post_norm") if behind else ("in_norm", "post_norm")
-        want = {f"{i}.{n}" for i in range(self.layers) for n in ("q", "k", "v", "o", "gate", "up", "down", *front)} | {"norm", "head"}
-        own = {"qn", "kn"} if "0.qn" in self.tensors else set()
-        own |= {"q_bias", "k_bias", "v_bias"} if "0.q_bias" in self.tensors else set()
-        want |= {f"{i}.{n}" for i in range(self.layers) for n in own}
+        post = "0.attn_post_norm" in self.tensors
+        self.extra_norms = bool(self.conv and post and "0.in_norm" in self.tensors)
+        behind = post and not self.extra_norms
+        norms = [] if behind else ["in_norm"] if self.side_by_side else ["in_norm", "post_norm"]
+        if post:
+            norms += ["attn_post_norm", "ffn_post_norm"]
+        want = {f"{i}.{n}" for i in range(self.layers) for n in ("o", "gate", "up", "down", *norms)} | {"norm", "head"}
+        own = {"q", "k", "v"}
+        if self.first + "qn" in self.tensors:
+            own |= {"qn", "kn"}
+        if self.first + "q_bias" in self.tensors:
+            own |= {"q_bias", "k_bias", "v_bias"}
+        if self.first + "head_gate" in self.tensors:
+            own.add("head_gate")
+        if self.first + "channel_gate" in self.tensors:
+            own.add("channel_gate")
+        want |= {f"{i}.{n}" for i in self.attentions for n in own}
+        rate = "a_log" if self.conv and f"{self.conv[0]}.a_log" in self.tensors else "rate"
+        mixed = ("channels", "z", "b", "a", "a_bias", rate, "out_norm", "filter") if self.linear else ("abc",)
+        want |= {f"{i}.{n}" for i in self.conv for n in mixed}
         if "tokens" in self.flow.inputs:
             want.add("embed")
         if missing := want - set(self.tensors):

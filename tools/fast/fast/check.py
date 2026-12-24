@@ -56,17 +56,13 @@ def _run(arguments):
     return report["exit"]
 
 
-def test_files(old, new, gpu=False, threads=8, tell=print):
-    """Compares the files, tells each line as soon as it is known, and returns the exit code."""
-    return test_report(old, new, gpu, threads, tell)["exit"]
-
-
 def test_report(old, new, gpu=False, threads=8, tell=print):
-    """The same as data: {"exit", "passed", "finished", "verdict", "gpu", "checks": [{"name", "passed", "sentence", "seconds", numbers}]}.
+    """Compares the files, tells each line as soon as it is known, and returns all of it as data: {"exit", "passed", "finished", "verdict", "gpu", "checks": [{"name", "passed", "sentence", "seconds", numbers}]}.
     "finished" is False when the machine stopped a run: then nothing is known about the new file."""
     report = {"old": str(old), "new": str(new), "gpu": gpu, "checks": []}
     code, verdict = _test(old, new, gpu, threads, tell, report["checks"])
-    if code == PASSED and report["checks"][0]["name"] == "weights":  # else the file was edited in place, and all of it was compared
+    # A file that was edited in place has no line "weights", and all of it was compared; the line "pictures" may have asked at every position.
+    if code == PASSED and report["checks"][0]["name"] == "weights" and not any(check.get("every_position") for check in report["checks"]):
         verdict += f" {NOT_ASKED}"
     tell(verdict)
     return report | {"exit": code, "passed": code == PASSED, "finished": all(check.get("finished", True) for check in report["checks"]), "verdict": verdict}
@@ -112,8 +108,9 @@ def _test(old, new, gpu, threads, tell, checks):
 def _lines(old, new, gpu, threads):
     """Yields (name, check_file.Line)."""
     from . import progress
+    from .check_advice import KEEP, OLD_ANGLES
     from .check_answers import compare_answers
-    from .check_file import layers
+    from .check_file import layers, source_of_angles
     from .check_weights import compare_weights
 
     for file in (old, new):
@@ -126,7 +123,11 @@ def _lines(old, new, gpu, threads):
     slots = min(file.decoder.slots() for file in (old, new))
     for backend in ("cpu", "gpu") if gpu else ("cpu",):
         progress.step(f"the check answers: the released runtime answers with the new file on {'this CPU' if backend == 'cpu' else 'the GPU backend'}, and with the old one where that is needed", progress.BY_SIZE)
-        yield "answers", compare_answers(old.path, new.path, slots, backend, threads)
+        line = compare_answers(old.path, new.path, slots, backend, threads)
+        other_angles = [source_of_angles(file.decoder) for file in (old, new)] == ["COS", "table"]  # the same angles, but for the last digits
+        if line.passed is False and backend == "cpu" and "now" not in line.details and other_angles:
+            line.details["now"] = f"{KEEP}. {OLD_ANGLES}"
+        yield "answers", line
 
 
 def _pictures(old, new):
@@ -146,10 +147,13 @@ def _pictures(old, new):
         other = read(new)
         if set(other.model.signature_names) != set(front.handed):
             raise Refused("the two files have prompt graphs of other lengths")
+        front.computed = any(o.kind == "COS" for o in other.model.signature("decode").graph.operators)  # the operators of `--form rotation.computed`, and no table of what they give
         found = front.compare(other.model, open_graph(other.container, other.section))
     except (Refused, Unusable, LookupError, ValueError) as why:
         return Line(False, f"the operators in front of the layers, which place a picture among the tokens, are not those of the old file: {str(why).rstrip('.')}", {})
-    return Line(True, f"the {found['decode']} operators in front of the layers, which place a picture among the tokens, are those of the old file, in every graph", {"operators": found})
+    said = [f"the {found['decode']} operators in front of the layers, which place a picture among the tokens, are those of the old file, in every graph"] if found["decode"] else []
+    said += ["cosine and sine, by which the heads are turned as the place of a picture asks for, are those of the old file at every position, in every graph"] if front.looks_up else []
+    return Line(True, "; ".join(said), {"operators": found, "every_position": front.looks_up})
 
 
 @contextmanager
@@ -209,8 +213,13 @@ def tell_lines(make, alone=False):
 
     try:
         comparison = make()
-        kernels = compare_conditions(None if alone else comparison.old, comparison.new)
-        kernels = kernels or compare_kernels(comparison.programs[comparison.new].values(), comparison.threads)
+        conditions = compare_conditions(None if alone else comparison.old, comparison.new)
+        if conditions is not None and not conditions.passed:
+            kernels = conditions
+        else:
+            kernels = compare_kernels(comparison.programs[comparison.new].values(), comparison.threads)
+            if conditions is not None and kernels.passed:
+                kernels = Line(True, f"{kernels.sentence}. {conditions.sentence}", kernels.details | conditions.details)
         tell("kernels", kernels)
         if not kernels.passed:
             return

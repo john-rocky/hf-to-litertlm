@@ -147,7 +147,10 @@ def shapes(c):
     """{name: shape} of every weight that a decoder with these sizes has."""
     q, k = c.heads * c.head_dim, c.kv_heads * c.head_dim
     layer = dict(q=(q, c.hidden), k=(k, c.hidden), v=(k, c.hidden), o=(c.hidden, q), gate=(c.ffn, c.hidden), up=(c.ffn, c.hidden), down=(c.hidden, c.ffn))
-    layer |= {name: (c.hidden,) for name in (("attn_post_norm", "ffn_post_norm") if c.norms_behind else ("in_norm", "post_norm"))}
+    if c.head_gates:
+        layer["head_gate"] = c.heads, c.hidden
+    norms = ("attn_post_norm", "ffn_post_norm") if c.norms_behind else ("in_norm",) if c.side_by_side else ("in_norm", "post_norm")
+    layer |= {name: (c.hidden,) for name in norms}
     if c.qk_norm != "none":
         layer |= dict(qn=(q,), kn=(k,)) if c.qk_norm == "whole" else dict(qn=(c.head_dim,), kn=(c.head_dim,))
     if c.qkv_bias:

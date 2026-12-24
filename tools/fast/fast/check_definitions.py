@@ -81,6 +81,45 @@ def cache_update(a, k, v, live, cache_k, cache_v, *_):
     return [cache_k, cache_v]
 
 
+def short_conv_step(a, joined, state, w, count=None):
+    """The kernel keeps the last L - 1 real products, even if a prompt is shorter than that."""
+    length = a.get("conv_L_cache")
+    _, t, width = joined.shape
+    if a.get("is_gated") is False:
+        if (length not in (4, 5) or type(length) is not int or a.get("use_silu") is not True
+                or state.shape != (1, length - 1, width) or w.shape != (1, length, width)
+                or (count is None) != (t == 1) or count is not None and (count.shape != (1,) or count.dtype != np.int32)):
+            raise Disagree("the convolution does not fit the linear attention layer")
+        rows = np.concatenate([state, joined.astype("f8")], axis=1)
+        first = 1 if count is None else int(count[0])
+        y = sum(rows[:, j : j + t] * w[:, j] for j in range(length))
+        return [y / (1 + np.exp(-y)), rows[:, first : first + length - 1]]
+    if "is_gated" in a or "use_silu" in a:
+        raise Disagree("the short convolution has unknown gate settings")
+    n = width // 3
+    if (type(length) is not int or length not in (3, 7) or joined.shape != (1, t, 3 * n)
+            or state.shape != (1, length - 1, n) or w.shape != (1, length, n)
+            or (count is None) != (t == 1) or count is not None and (count.shape != (1,) or count.dtype != np.int32)):
+        raise Disagree("the inputs do not fit the length of the short convolution")
+    left, gate, right = np.split(joined.astype("f8"), 3, axis=2)
+    rows = np.concatenate([state, left * right], axis=1)
+    first = 1 if count is None else int(count[0])
+    y = sum(rows[:, j : j + t] * w[:, j] for j in range(length))
+    return [gate * y, rows[:, first : first + length - 1]]
+
+
+def gated_delta_block(a, *inputs):
+    from . import gated_delta
+
+    if a.get("mode") != 0 or not all(isinstance(a.get(n), float) and a[n] > 0 for n in ("eps", "norm_eps")):
+        raise Disagree("the block needs mode zero and two positive epsilons")
+    if inputs[0].shape[1] > 1 and len(inputs) < 7:
+        raise Disagree("nobody tells the block which tokens of a prompt are real, so it takes the empty places into its state")
+    _, heads, _, value = inputs[5].shape
+    gated_delta.sizes([list(x.shape) for x in inputs], [[1, inputs[0].shape[1], heads * value], list(inputs[5].shape)])
+    return gated_delta.kernel(a, *(x.astype("f8") for x in inputs))
+
+
 def _unit(x, epsilon):
     return x / np.sqrt(np.mean(np.square(x, dtype="f8"), -1, keepdims=True) + epsilon)
 
@@ -88,6 +127,8 @@ def _unit(x, epsilon):
 # {name: (definition, number of inputs, the attributes that it takes in)}. All others are refused.
 TURN = ("min_timescale", "max_timescale", "proportion")
 DEFINITIONS = {
+    "odml.short_conv_step": (short_conv_step, (3, 4), ("conv_L_cache", "is_gated", "use_silu")),
+    "odml.gated_delta_block": (gated_delta_block, (6, 7), ("eps", "norm_eps", "mode")),
     "odml.rms_norm": (rms_norm, 2, ("epsilon",)),
     "odml.rope": (rope, 2, TURN),
     "odml.qkv_norm_rope": (qkv_norm_rope, 4, (*TURN, "num_heads", "num_kv_heads", "head_dim", "epsilon", "has_v_norm")),
@@ -103,7 +144,7 @@ def definition(name, attributes, inputs):
     if name not in DEFINITIONS:
         raise Refused(f"the operator {name}: this test does not know what a GPU makes of it.")
     function, count, known = DEFINITIONS[name]
-    if inputs != count:
+    if inputs not in (count if isinstance(count, tuple) else (count,)):
         raise Refused(f"{name} with {inputs} inputs: this test knows it with {count}.")
     if unknown := sorted(set(attributes) - set(known)):
         raise Refused(f"{name} with the attribute {unknown[0]}: this test does not know what a GPU makes of it.")

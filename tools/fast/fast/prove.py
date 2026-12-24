@@ -7,11 +7,13 @@ wrong size, a wrong scale, a wrong epsilon or an operator that was overlooked ch
 What this can not show: that a GPU's kernel for a composite does what the body of the composite does.
 """
 import zlib
+from itertools import islice
 
 import numpy as np
 
-from . import progress
+from . import convolutions, progress
 from .errors import Differs, Refused
+from .lengths import settled
 from .reference import decoder
 from .simulate import StandIn, gain, random, run
 
@@ -34,7 +36,8 @@ class Weights:
         if name not in self.made:
             rows, columns = self.shapes[name]
             size = SMALL if name == "embed" or name.endswith((".o", ".down")) else 1.0
-            self.made[name] = gain(name, columns) if rows == 1 else StandIn(name, (rows, columns), size)
+            gate = name.endswith((".head_gate", ".a", ".b"))
+            self.made[name] = gain(name, columns) if rows == 1 and not gate else StandIn(name, (rows, columns), size)
         return self.made[name]
 
 
@@ -54,45 +57,86 @@ def difference(a, b):
     return float(np.abs(a - b).max() / max(np.abs(b).max(), 1e-30)) if a.shape == b.shape else np.inf
 
 
+def keeping_history(plain, c, start):
+    """Keep the rows that can reach a state. A view would hold all projected tokens of every layer until the proof ends."""
+    for i, result in enumerate(plain):
+        if c.linear_heads and i in c.conv_layers:
+            rows, before, after = result
+            yield rows[start:].copy(), before, after
+        else:
+            yield result
+
+
+def prompt_tokens(signature, c, count):
+    """Draw real tokens. Where layers keep a state, some old graphs reserve one token number for the
+    empty suffix. That number is exercised as padding in prove_padded."""
+    ids = np.abs(random("tokens", count) * 1000).astype(np.int64) % c.vocab
+    padding = None
+    if c.conv_layers:
+        for op in signature.graph.operators:
+            if op.kind == "NOT_EQUAL" and op.inputs[0] is signature.inputs.get("tokens"):
+                padding = int(op.inputs[1].values().item())
+                ids[ids == padding] = (padding + 1) % c.vocab
+                break
+    return ids, padding
+
+
 class Slots:
-    """What the cache holds before, with a key in slot 0 that is made so large that the scores of this slot reach LOWEST.
+    """What the cache holds before, with a key in the slot `low` that is made so large that the scores of this slot reach LOWEST.
 
     Real models have heads whose best score is below -10,000 (Qwen2.5-1.5B, layer 0). A graph that hides a slot with a number like -10,000
     then reads the hidden slots instead. With small keys nobody would see that. A graph for a GPU can not take any number it likes: in
     16 bits there is none below -65,504 but minus infinity, and a softmax over nothing else is no number.
-    `alone` marks the tokens that see nothing but slot 0. Without it the key stays as it is.
-    `hidden` is the number that a graph hides with. Where a score of slot 0 falls next to it by chance, the softmax of the two magnifies the
-    rounding of 64 bits by up to 10,000, in every such layer again (K2 Horizon 7B, two layers: 1e-15 becomes 1e-11). The key is then made a
-    little smaller."""
+    `alone` marks the tokens that see nothing but this slot. Without it the key stays as it is.
+    `hidden` is the number that a graph hides with, or the two of them. Where a score of this slot falls next to it by chance, the softmax of the
+    two magnifies the rounding of 64 bits by up to 10,000, in every such layer again (K2 Horizon 7B, two layers: 1e-15 becomes 1e-11). The key
+    is then made a little smaller."""
 
-    def __init__(self, config, alone, hidden=-np.inf):
-        self.config, self.alone, self.hidden, self.sizes = config, alone, hidden, {}
+    def __init__(self, config, alone, hidden=-np.inf, low=0):
+        self.config, self.alone, self.low, self.sizes = config, alone, low, {}
+        self.hidden = np.array([n for n in np.atleast_1d(hidden) if np.isfinite(n)])
 
     def keys(self, layer, q=None):
-        """[key heads, slots, width]. The first call for a layer brings q, and sets the size of the key in slot 0."""
+        """[key heads, slots, width]. The first call for a layer brings q, and sets the size of the key in the slot `low`."""
         c = self.config
         k = cache(f"kv_cache_k_{layer}", (1, c.kv_heads, c.cache, c.head_dim))()[0]
         if self.alone is None:
             return k
         if layer not in self.sizes:
-            scores = np.einsum("htd,hd->ht", q, np.repeat(k[:, 0], c.heads // c.kv_heads, axis=0))
+            scores = np.einsum("htd,hd->ht", q, np.repeat(k[:, self.low], c.heads // c.kv_heads, axis=0))
             seen = scores[:, self.alone] if self.alone.any() else scores
             strongest = seen.flat[np.abs(seen).argmax()]
             size = np.sign(strongest) * LOWEST / np.abs(scores).max()
-            if np.isfinite(self.hidden):
-                distance = lambda s: min(np.abs(seen * size * s - self.hidden).min(), APART)
+            if self.hidden.size:
+                distance = lambda s: min(np.abs(np.subtract.outer(seen * size * s, self.hidden)).min(), APART)
                 size *= max(np.linspace(1, 0.9, 41), key=distance)  # the largest size that is far enough, else the one that is farthest
             self.sizes[layer] = size
-        k[:, 0] *= self.sizes[layer]
+        k[:, self.low] *= self.sizes[layer]
         return k
 
     def values(self, layer):
         c = self.config
         return cache(f"kv_cache_v_{layer}", (1, c.kv_heads, c.head_dim, c.cache))()[0].swapaxes(1, 2)
 
-    def port(self, name, shape):
+    def history(self, layer):
+        c = self.config
+        if c.linear_heads:
+            from .gated_delta import KEY_WIDTH
+
+            conv, state = c.states(layer)
+            return cache(conv, (c.conv_length - 1, c.channels))(), cache(state, (c.linear_heads, KEY_WIDTH, c.linear_value))()
+        return cache(f"kv_cache_c_{layer}", (c.conv_length - 1, c.hidden))()
+
+    def port(self, name, tensor):
         """The value of an input of a graph; it is made when the graph asks for it."""
-        layer = int(name.rsplit("_", 1)[1])
+        c, layer = self.config, int(name.rsplit("_", 1)[1])
+        if c.linear_heads and layer in c.conv_layers:
+            if name == c.states(layer)[1]:
+                return lambda: self.history(layer)[1][None]
+            return lambda: self.history(layer)[0][None] if tensor.shape[-1] == c.channels else self.history(layer)[0].T[None]
+        if name.startswith("kv_cache_c_"):
+            return lambda: self.history(layer)[None] if tensor.shape[-1] == c.hidden else self.history(layer).T[None]
+        shape = settled(tensor.shape, c.kv_heads * c.cache * c.head_dim, tensor.model.unsure)
         if name.startswith("kv_cache_k_"):
             return lambda: self.keys(layer).reshape(shape)
         return cache(name, shape)
@@ -104,50 +148,78 @@ def prove(signature, config, weights, stand_in, start, kernels=None, limit=LIMIT
     The position may lie behind the end of the cache. The tokens are then written into its last slots, as DYNAMIC_UPDATE_SLICE does.
 
     weights(name) gives the stand-in of a name, stand_in(tensor) that of a constant of the graph. `hidden` is the score that the graph gives
-    to a slot that may not be read; a right graph takes one that no score can reach.
+    to a slot that may not be read; a right graph takes one that no score can reach. A pair is this score and the number that the graph adds to the
+    scores outside a window, see `outside` in reference.py.
     With `used` the mask shows no slot behind the last token, as in the runtime.
-    With `full` every token sees all slots up to its own, as in a text, and slot 0 is one like the others. A graph that shuts out the
-    first slots by itself is noticed so.
+    With `full` every token sees all slots up to its own, as in a text, and no slot is unlike the others. A graph that shuts out the
+    first slots by itself is noticed so, and a window that is a slot longer or shorter. Where layers have a window, every second token sees only
+    the first slot of it, whose score is so low, and all slots in front of it: the window has to hide these, whatever the scores are.
     `front`: for a model whose layers get more than the vector of a token and its position, what they get (front.py).
     Raises Refused with the first place where the two differ.
     """
     c, t = config, signature.inputs["input_pos"].shape[0]
+    hidden, outside = hidden if isinstance(hidden, tuple) else (hidden, None)
     positions = np.arange(start, start + t)
     slots = np.arange(t) + min(start, c.cache - t)
     allowed = random("mask", (t, c.cache)) > 0
     allowed[np.arange(t), slots] = True
-    alone = np.arange(t) % 2 == 1 if t > 1 else np.array([start == 1])
+    if c.window:  # some graphs hide what lies as far behind a token as well; the runtime lets no token see a later one, so both kinds are right
+        allowed &= np.arange(c.cache) < positions[:, None] + c.window
+    alone = np.arange(t) % 2 == 1 if t > 1 else np.array([start in (1, c.window)])
+    low = max(0, slots[-1] - c.window + 1) if c.window else 0  # the first slot that lies in the windows of all these tokens
     if full:
-        allowed, alone = np.arange(c.cache) <= slots[:, None], None
-    elif 0 in slots:
+        allowed = np.arange(c.cache) <= slots[:, None]
+        alone = alone if c.window and low not in slots and alone.any() else None
+    elif low in slots:
         alone[:] = False
-    else:  # some tokens see nothing but slot 0, and from the others it is hidden
-        allowed[:, 0] = alone
-        allowed[alone, 1:] = False
-    before = Slots(c, alone, hidden)
+    if alone is not None and low not in slots:  # some tokens see nothing but the slot `low`, and from the others it is hidden
+        allowed[alone] = full & (np.arange(c.cache) <= positions[alone, None] - c.window)
+        allowed[:, low] = alone
+    before = Slots(c, alone, hidden if outside is None else (hidden, outside), low)
     if used:
         allowed[:, slots[-1] + 1 :] = False
     given = {
         "input_pos": positions,
         "param_tensor": np.array([start, start + t, start + t, 0, 0, 0, 0]),
         "embeddings": random("embeddings", (t, c.input_width or c.hidden)) * SMALL,
-        "tokens": np.abs(random("tokens", t) * 1000).astype(np.int64) % c.vocab,
+        "tokens": prompt_tokens(signature, c, t)[0],
     }
     h = weights("embed").take(given["tokens"]) if "tokens" in signature.inputs else given["embeddings"]
     h, handed = front.values(h, positions) if front else (h, {})
-    progress.part(f"{signature.name}, the plain decoder")
+    plain = decoder(c, weights, h, positions, slots, allowed, before.keys, before.values, hidden, outside, history=before.history, last_only=True, **handed)
+    plain = progress.counted(keeping_history(plain, c, t), c.layers, "layer")
+    layers, lazy = [], c.linear_heads and signature.graph.model.unsure
+
+    def through(i):
+        """A trial cache length can make a reshape ambiguous in the very first attention.
+        In that case compute the reference only as far as the graph can run."""
+        if i >= len(layers):
+            progress.part(f"{signature.name}, the plain decoder")
+            layers.extend(plain if i == c.layers else islice(plain, i + 1 - len(layers)))
+            progress.part(signature.name)
+
+    def cache_input(name, port):
+        value = before.port(name, port)
+        if lazy and name.startswith("kv_cache_k_"):
+            def keys():
+                # The reference sets the scale of the low slot just after yielding k and v.
+                through(int(name.rsplit("_", 1)[1]) + 1)
+                return value()
+
+            return keys
+        return value
+
     port_names = {id(p): name for name, p in signature.inputs.items()}
     inputs = []
     for port in signature.graph.inputs:
         name = port_names[id(port)]
         if name.startswith("kv_cache_"):
-            inputs.append(before.port(name, port.shape))
-        elif name == "mask":
-            inputs.append((allowed if port.type == "BOOL" else np.where(allowed, 0.0, HIDDEN)).reshape(port.shape))
-        else:
-            inputs.append(given[name].reshape(port.shape))
-    plain = decoder(c, weights, h, positions, slots, allowed, before.keys, before.values, hidden, **handed)
-    *layers, scores = progress.counted(plain, c.layers, "layer")
+            inputs.append(cache_input(name, port))
+            continue
+        x = given[name] if name != "mask" else allowed if port.type == "BOOL" else np.where(allowed, 0.0, HIDDEN)
+        inputs.append(x.reshape(settled(port.shape, x.size, port.model.unsure)))
+    if not lazy:
+        through(c.layers)
     others = np.setdiff1d(np.abs(random("slots", 97) * c.cache).astype(int) % c.cache, slots)
     names = {id(p): name for name, p in signature.outputs.items()}
     worst, seen = 0.0, set()
@@ -158,14 +230,28 @@ def prove(signature, config, weights, stand_in, start, kernels=None, limit=LIMIT
         if name is None:
             return
         seen.add(name)
+        if lazy:
+            through(c.layers if name == "logits" else int(name.rsplit("_", 1)[1]) + 1)
         if name == "logits":
-            d, place = difference(value.reshape(-1, c.vocab)[-1], scores[-1]), "The scores of the next token"
+            d, place = difference(value.reshape(-1, c.vocab)[-1], layers[-1][-1]), "The scores of the next token"
+        elif c.linear_heads and (layer := int(name.rsplit("_", 1)[1])) in c.conv_layers:
+            if name == c.states(layer)[0]:
+                d = difference(convolutions.history(c, value)[0], layers[layer][0])
+                place = f"The convolution rows of layer {layer}"
+            else:
+                d = difference(value[0], layers[layer][2])
+                place = f"The running matrices of layer {layer}"
+        elif name.startswith("kv_cache_c_"):
+            layer = int(name.rsplit("_", 1)[1])
+            d = difference(convolutions.history(c, value)[0], layers[layer][t:])
+            place = f"The convolution rows of layer {layer}"
         else:
             which, layer = name[len("kv_cache_")], int(name.rsplit("_", 1)[1])
             value = value[0] if which == "k" else value[0].swapaxes(1, 2)
             held = (before.keys if which == "k" else before.values)(layer)
             d = difference(value[:, slots], layers[layer][which == "v"])
-            d = max(d, difference(value[:, others], held[:, others]))
+            if others.size:  # a prompt can fill the whole cache
+                d = max(d, difference(value[:, others], held[:, others]))
             place = f"The {'keys' if which == 'k' else 'values'} of layer {layer}"
         worst = max(worst, d)
         if not d <= limit:
@@ -173,6 +259,7 @@ def prove(signature, config, weights, stand_in, start, kernels=None, limit=LIMIT
 
     progress.part(signature.name)
     run(signature.graph, inputs, stand_in, kernels, watch, keep=False, copied=front.operators(signature) if front else ())
+    through(c.layers)  # a prompt without logits still runs the entire reference
     if missing := set(signature.outputs) - seen:
         raise Refused(f"The signature {signature.name} does not compute {sorted(missing)[0]}.")
     return worst

@@ -14,8 +14,11 @@ def form_name(text):
     """The name of a form, as the ledger spells it. A slip of the finger ends here, and does not look like a model that this tool can not take."""
     from .forms import load
 
-    names = sorted({entry["id"] for entry in load()["forms"]})
     place, _, name = text.rpartition(":")
+    entries = load()["forms"]
+    names = sorted({entry["id"] for entry in entries if entry["status"] != "model"})
+    if name not in names and any(entry["id"] == name for entry in entries):
+        raise argparse.ArgumentTypeError(f"{name} is a model part and cannot be selected with --form.")
     if name not in names or place not in ("", "prompt", "decode"):
         near = difflib.get_close_matches(name.strip().lower(), names, 1, 0.5)
         raise argparse.ArgumentTypeError(f"there is no form {text!r}; " + (f"did you mean {near[0]}?" if near else f"the forms are {', '.join(names)}"))

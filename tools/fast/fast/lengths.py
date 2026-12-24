@@ -3,8 +3,12 @@
 The number of tokens of a prompt graph, and the number of slots of the cache, only stand in the shapes and in the constants that hold
 sizes. Where such a length has a value of its own it can be renamed everywhere (`short_sizes`). Where it equals another size of the
 model, two prompt graphs of the same file tell the two apart: what differs between them is the length, what is equal is not (`rename`).
+No file has a second graph with another cache. Where the length of the cache equals another size, say that of a row of all heads, the shapes stay
+as they are written, and what a number means is settled where the value is made (`Unsure`, `settled`).
 """
 import numpy as np
+
+from .errors import Refused
 
 SHORT = 16  # prompts up to this length are run as they are
 
@@ -13,13 +17,35 @@ class NotAlike(Exception):
     """Two prompt graphs differ in more than their length."""
 
 
+class Unsure(int):
+    """A shorter length for a number that also stands for something else in the shapes of a graph."""
+
+
+def settled(shape, count, unsure):
+    """The shape that a value of `count` numbers has when some sizes in it may stand for a length that was made short. There has to be one way only."""
+    if not unsure:
+        return shape
+    ways = [()]
+    for n in shape:
+        ways = [w + (m,) for w in ways for m in dict.fromkeys((n, unsure.get(n, n)))]
+    fit = [w for w in ways if np.prod(w, dtype=np.int64) == count]
+    if len(fit) != 1:
+        raise Refused(f"A value of {count} numbers does not fit the shape {list(shape)} in one way only.")
+    return fit[0]
+
+
 def other_sizes(c):
     """The sizes of a decoder that do not change with the length of a prompt or of the cache, and may stand in its shapes and constants."""
     d, h, j = c.head_dim, c.heads, c.kv_heads
     heads = {h, j, h + j, h + 2 * j}
     groups = {h // j, c.norm_groups, c.hidden // c.norm_groups}
     wide = set(range(0, c.input_width + 1, c.hidden)) | {c.input_width}  # where the vectors of a wide input begin
-    return heads | {n * d for n in heads} | groups | wide | {c.hidden, c.ffn, 2 * c.ffn, c.vocab, d, d // 2, 2 * d, c.turned, c.turned // 2, d - c.turned}
+    parts = {n for turned in (c.turned, 2 * len(c.frequencies)) for n in (turned, turned // 2, d - turned)}
+    if c.conv_layers:
+        wide.update((2 * c.hidden, 3 * c.hidden, c.conv_length, c.conv_length - 1))
+    if c.linear_heads:
+        wide.update((c.linear_heads, c.linear_keys, c.linear_value, c.channels, c.linear_heads * c.linear_value, 128 * c.linear_keys, 256 * c.linear_keys))
+    return heads | {n * d for n in heads} | groups | wide | parts | {c.hidden, c.ffn, 2 * c.ffn, c.vocab, d, d // 2, 2 * d, c.window}
 
 
 def free(c, start, taken=frozenset()):
@@ -29,11 +55,13 @@ def free(c, start, taken=frozenset()):
 
 
 def short_cache(c, tokens):
-    """{slots: fewer slots} where the length of the cache has a value of its own and no table has as many rows."""
-    prompt = {tokens, tokens - 1, c.heads // c.kv_heads * tokens}  # the numbers that a prompt of this length puts into its graph
-    if c.cache in other_sizes(c) | prompt or c.tables or c.cache <= 2 * tokens + 134:
+    """{slots: fewer slots}, Unsure where the length of the cache is another size as well. Slots have to stay outside a window. A table with a row
+    for every position keeps its rows, for the positions stay those of the long cache."""
+    prompt, beside = {tokens, tokens - 1, c.heads // c.kv_heads * tokens}, tokens + 67  # `prompt`: what a prompt of this length puts into its graph
+    if c.cache <= c.window + 2 * beside:
         return {}
-    return {c.cache: free(c, tokens + 67, prompt)}
+    kind = Unsure if c.cache in other_sizes(c) | prompt else int
+    return {c.cache: kind(free(c, c.window + beside, prompt))}
 
 
 def short_sizes(c, tokens):
@@ -50,7 +78,7 @@ def holds_numbers(tensor):
     return tensor.place is not None and tensor.place[1] > 0
 
 
-def rename(graph, other, tokens, others, few):
+def rename(graph, other, tokens, others, few, kept=0):
     """Gives a prompt graph for `tokens` tokens the length `few`. `other` is the graph of the same file for `others` tokens.
 
     Raises NotAlike where the graphs do not have the same operators, or differ in a number that does not go with the length."""
@@ -58,6 +86,8 @@ def rename(graph, other, tokens, others, few):
     def new(a, b):
         if a == b:
             return a
+        if kept and a - tokens == b - others and a - tokens in (kept - 1, kept):
+            return few + a - tokens
         if a % tokens == 0 and a // tokens * others == b:
             return a // tokens * few
         if a == tokens - 1 and b == others - 1:
@@ -74,6 +104,11 @@ def rename(graph, other, tokens, others, few):
             raise NotAlike
         if holds_numbers(x) and x.type in ("INT32", "INT64"):
             a, b = x.values(), y.values()
+            if kept and a.shape == (tokens + kept, 1) and b.shape == (others + kept, 1):
+                if not all(np.array_equal(z[:, 0], np.arange(len(z))) for z in (a, b)):
+                    raise NotAlike
+                a = b = a[: few + kept]
+                x.values = lambda: a
             if a.shape != b.shape:
                 raise NotAlike
             numbers = np.array([new(int(m), int(n)) for m, n in zip(a.reshape(-1), b.reshape(-1))], a.dtype).reshape(a.shape)

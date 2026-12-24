@@ -31,6 +31,7 @@ def compare_kernels(programs, threads):
         try:
             name = "the cache"
             _compare_slots(program, made, threads)
+            _compare_counts(program, made, threads)
             for op in program.sub.operators:
                 name = program.graph.name(op)
                 if op.builtinOptions2 is None:
@@ -84,12 +85,27 @@ def _difference(program, made, op, random, threads):
     place = {"slots": program.slots, "written": cache is not None and program.graph.name(cache) == WRITE}
     size = told["epsilon"] ** 0.5 if 0 < told.get("epsilon", 0) < 1 else 4  # numbers so small that the epsilon of a norm counts
     values = {i: _value(program, i, random, size) for i in inputs}
+    ways = [{}]
+    if name == "odml.gated_delta_block":
+        if (any(values[i].dtype != np.float32 for i in inputs)
+                or [program.constant(program.sub, i) is not None for i in inputs] != [j in (2, 3, 4) for j in range(len(inputs))]):
+            raise Disagree("the block needs 32-bit numbers and constant rates, biases and gains")
+        if len(inputs) == 7:
+            values[inputs[6]].flat[:] = np.arange(program.count) < (program.count + 1) // 2
+    if name == "odml.short_conv_step":
+        if program.constant(program.sub, inputs[2]) is None or any(values[i].dtype != np.float32 for i in inputs[:3]):
+            raise Disagree("the filter must be constant and the numbers must be 32-bit floats")
+        if len(inputs) == 4:
+            # behind fewer real tokens than the state holds, its last rows have to stay
+            ways = [{inputs[3]: np.full_like(values[inputs[3]], real)} for real in sorted({1, min(3, program.count), max(1, program.count // 2), program.count})]
     if name == WRITE:
         start = int(random.integers(0, program.slots - program.count + 1))
         values |= dict(zip((inputs[n] for n in TOLD[WRITE]), _expected(program, start)))
-    expected = compute(told | place, *(values[i] for i in inputs))
-    out = _run(program, [op], [int(i) for i in op.outputs], values, threads)
-    gaps = [float(np.abs(x - y).max() / np.abs(y).max()) if x.shape == y.shape else np.inf for x, y in zip(out, expected)]
+    gaps = []
+    for way in ways:
+        expected = compute(told | place, *((values | way)[i] for i in inputs))
+        out = _run(program, [op], [int(i) for i in op.outputs], values | way, threads)
+        gaps += [float(np.abs(x - y).max() / np.abs(y).max()) if x.shape == y.shape else np.inf for x, y in zip(out, expected)]
     return max(gap if np.isfinite(gap) else np.inf for gap in gaps)
 
 
@@ -136,7 +152,28 @@ def _compare_slots(program, made, threads):
                     raise Disagree(f"{name} is told that a token sees all tokens before it, and its mask says something else; a GPU does not read that mask")
 
 
-def _computed(program, made, wanted, start, threads):
+def _numbers(rows):
+    """How many real tokens a prompt graph is tried with: every number in a short one, the two ends and the middle of a long one."""
+    return range(1, rows + 1) if rows <= 16 else sorted({1, 2, 3, rows // 2, rows - 2, rows - 1, rows})
+
+
+def _compare_counts(program, made, threads):
+    """The count comes from the mask, also when a real token has the same number as the padding."""
+    counts = {int(op.inputs[3]) for op in program.sub.operators if program.graph.name(op) == "odml.short_conv_step" and len(op.inputs) == 4}
+    masks = {int(op.inputs[6]) for op in program.sub.operators if program.graph.name(op) == "odml.gated_delta_block" and len(op.inputs) == 7}
+    if not counts and not masks:
+        return
+    for real in _numbers(program.count):
+        got = _computed(program, made, sorted(counts | masks), 0, threads, real)
+        for i in masks:
+            if not np.array_equal(got[i].reshape(-1), np.arange(program.count) < real):
+                raise Disagree("the mask of a gated delta block counts the wrong tokens")
+        for i in counts:
+            if got[i].dtype != np.int32 or got[i].tolist() != [real]:
+                raise Disagree(f"a short convolution is told to keep {got[i].tolist()} tokens where the mask has {real} real rows")
+
+
+def _computed(program, made, wanted, start, threads, real=None):
     """{tensor: its value} for these tensors, computed by the graph from the inputs that the runtime gives it for tokens from `start` on."""
     chain, todo, ports = set(), list(wanted), {i: name for name, i in program.inputs.items()}
     values, question, text = {}, Question(program, start, program.count), Text(np.zeros(program.slots, "i4"))
@@ -146,6 +183,8 @@ def _computed(program, made, wanted, start, threads):
             if ports[i] not in ("mask", "input_pos", "param_tensor"):
                 raise Disagree(f"which slots are in use depends on {ports[i]}")
             values[i] = text.port(question, ports[i])
+            if real is not None and ports[i] == "mask":
+                values[i][..., real:, :] = False if values[i].dtype == bool else np.finfo("f4").min
         elif i in made and id(made[i]) not in chain:
             chain.add(id(made[i]))
             todo += [int(n) for n in made[i].inputs if n >= 0]
@@ -155,13 +194,19 @@ def _computed(program, made, wanted, start, threads):
     return values | dict(zip(results, _run(program, [op for op in program.sub.operators if id(op) in chain], results, values, threads)))
 
 
-def _run(program, operators, results, values, threads):
+def _run(program, operators, results, values, threads, cache=None):
     """The values of these results after these operators of a program."""
     if not operators:
         return []
-    part = _Part(program, operators, results)
-    run = Interpreter(model_content=_Copy(part, 0).serialize(), num_threads=threads).get_signature_runner("run")
-    out = run(**{f"t{i}": values[i] for i in part.needs(0)})
+    if cache is None:
+        cache = {}
+    key = id(program.sub), tuple(map(id, operators)), tuple(results)
+    if key not in cache:
+        part = _Part(program, operators, results)
+        run = Interpreter(model_content=_Copy(part, 0).serialize(), num_threads=threads).get_signature_runner("run")
+        cache[key] = run, part.needs(0)
+    run, needs = cache[key]
+    out = run(**{f"t{i}": values[i] for i in needs})
     return [out[f"t{i}"] for i in results]
 
 

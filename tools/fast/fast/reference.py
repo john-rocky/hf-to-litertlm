@@ -6,12 +6,16 @@ and a new graph is right when it does so too.
 import numpy as np
 
 from .errors import Refused
-from .graph import frequencies
+from .graph import erf, frequencies
+
+ACTIVATIONS = {"silu": lambda x: x / (1 + np.exp(-x)), "gelu": lambda x: 0.5 * x * (1 + erf(x / 2**0.5))}
 
 
-def norm(x, gain, epsilon, groups=1, by_sum=False):
-    """RMS norm. `by_sum`: the graph multiplies the sum of the squares by 1 / n, and it holds 1 / n in 32 bits."""
+def norm(x, gain, epsilon, groups=1, by_sum=False, centered=False):
+    """RMS norm, or, `centered`, a layer norm without a bias. `by_sum`: the graph multiplies the sum of the squares by 1 / n, and it holds 1 / n in 32 bits."""
     parts = x.reshape(*x.shape[:-1], groups, -1)
+    if centered:
+        parts = parts - parts.mean(-1, keepdims=True)
     squares = parts * parts
     mean = squares.sum(-1, keepdims=True) * float(np.float32(1 / parts.shape[-1])) if by_sum else squares.mean(-1, keepdims=True)
     return (parts / np.sqrt(mean + epsilon)).reshape(x.shape) * gain
@@ -38,18 +42,54 @@ def rotations(c, weight, positions, in_32_bits=False):
         angle = angle.astype(np.float32).astype(np.float64) if in_32_bits else angle
         return np.cos(angle) * factor, np.sin(angle) * factor
 
-    width = c.turned or c.head_dim
-    by_theta = computed(frequencies(c.theta, width), 1.0)
+    by_theta = computed(frequencies(c.theta, c.turned or c.head_dim), 1.0)
     if c.tables:  # these numbers hold the factor already
         tables = [weight(n) for n in ("cos", "sin")]
         if positions.max() >= len(tables[0]):
             raise Refused(f"The table for the rotation of the heads ends at position {len(tables[0])}, before the end of the context.")
-        return by_theta, tuple(t[positions][:, : width // 2] for t in tables)
+        return by_theta, tuple(t[positions][:, : len(c.frequencies) or by_theta[0].shape[1]] for t in tables)
     return by_theta, computed(c.frequencies, c.rope_gain) if c.frequencies else by_theta
 
 
-def decoder(config, weight, h, positions, slots, allowed, keys, values, hidden=-np.inf, given=None, between=None, in_32_bits=False):
-    """Yields (k, v) of every layer, the numbers that go into the cache, and at last the scores of the next token.
+def linear(c, weight, x, p, initial, epsilon):
+    """Convolve the projected channels, then read the updated matrix of each value head."""
+    from .gated_delta import KEY_WIDTH, update
+
+    previous, state = initial
+    rows = np.concatenate([previous, weight(p + "channels").times(x)])
+    w = weight(p + "filter").reshape(4, c.channels)
+    first = len(previous) - 3
+    mixed = sum(rows[first + i : first + i + len(x)] * part for i, part in enumerate(w))
+    k_width = c.linear_keys * KEY_WIDTH
+    q, k, v = np.split(ACTIVATIONS["silu"](mixed), [k_width, 2 * k_width], axis=1)
+
+    def heads(y, query):
+        y = y.reshape(len(x), c.linear_keys, KEY_WIDTH)
+        scale = float(np.float32(KEY_WIDTH ** -0.5))
+        if c.linear_mean:
+            y = y / np.sqrt((y * y).mean(-1, keepdims=True) + epsilon / KEY_WIDTH)
+            y *= 1 / KEY_WIDTH if query else scale
+        else:
+            y = y / np.sqrt((y * y).sum(-1, keepdims=True) + epsilon)
+            if query:
+                y *= scale
+        return np.repeat(y, c.linear_heads // c.linear_keys, axis=1)
+
+    q, k = heads(q, True), heads(k, False)
+    v = v.reshape(len(x), c.linear_heads, c.linear_value)
+    b = 1 / (1 + np.exp(-weight(p + "b").times(x)))
+    a = weight(p + "a").times(x) + weight(p + "a_bias")
+    rate = -np.exp(weight(p + "a_log")) if c.log_rate else weight(p + "rate")
+    keep = np.exp(rate * np.logaddexp(0, a))
+    # Keep both ends for the proof of a short prompt followed by one token.
+    y, before = update(q[:-1], k[:-1], v[:-1], b[:-1], keep[:-1], state)
+    last, after = update(q[-1:], k[-1:], v[-1:], b[-1:], keep[-1:], before)
+    y = norm(np.concatenate([y, last]), weight(p + "out_norm"), epsilon)
+    return (rows, before, after), y.reshape(len(x), -1) * ACTIVATIONS["silu"](weight(p + "z").times(x))
+
+
+def decoder(config, weight, h, positions, slots, allowed, keys, values, hidden=-np.inf, outside=None, given=None, between=None, in_32_bits=False, history=None, last_only=False):
+    """Yields (k, v) or the convolution history of every layer, the numbers that go into the cache, and at last the scores of the next token.
 
     weight(name)  the stand-in of a matrix, or the numbers of a gain
     h             [tokens, hidden]
@@ -57,48 +97,77 @@ def decoder(config, weight, h, positions, slots, allowed, keys, values, hidden=-
     allowed       [tokens, cache], true where a slot may be read
     keys, values  keys(layer, q) and values(layer) give [key heads, cache, width], what the cache holds before. q [heads, tokens, width] is what the
                   scores are made with
+    history       history(layer) gives the preceding rows of a * c, oldest first
     hidden        the score of a slot that may not be read
+    outside       what is added to the score of a slot outside the window of a layer; None: such a slot is one that may not be read
     given         cosine and sine [tokens, width] where the Config says that they come from outside
     between       {layer: [tokens, hidden]}, what is added to the hidden state behind a layer
     in_32_bits    see rotations
     """
     c, t = config, len(positions)
     epsilon = float(np.float32(c.norm_eps))
-    unit = lambda x, name, groups=1: norm(x, weight(name), epsilon, groups, c.mean_by_sum)
+    unit = lambda x, name: norm(x, weight(name), epsilon, by_sum=c.mean_by_sum)
+    stream = lambda x, name: norm(x, weight(name), epsilon, c.norm_groups, c.mean_by_sum, c.centered_norms)  # on the hidden state
     by_theta, by_own = rotations(c, weight, positions, in_32_bits)
     heads = lambda x, n: x.reshape(t, n, c.head_dim).swapaxes(0, 1)
     h = h * c.embed_scale
+    near = np.arange(allowed.shape[1]) > positions[:, None] - c.window  # with the slots behind a token, which `allowed` leaves out
     for layer in range(c.layers):
         p = f"{layer}."
-        x = h if c.norms_behind else unit(h, p + "in_norm", c.norm_groups)
-        row = lambda n: weight(p + n).times(x) + (weight(p + n + "_bias") if c.qkv_bias else 0.0)
-        q, k, v = heads(row("q"), c.heads), heads(row("k"), c.kv_heads), heads(row("v"), c.kv_heads)
-        if c.qk_norm == "whole":  # over all heads at once
-            q, k = (heads(unit(x.swapaxes(0, 1).reshape(t, -1), p + n), len(x)) for x, n in ((q, "qn"), (k, "kn")))
-        if c.qk_norm == "before":
-            q, k = unit(q, p + "qn"), unit(k, p + "kn")
-        if layer not in c.unrotated:
-            waves = given if c.given_rotation else by_own if not c.frequency_layers or layer in c.frequency_layers else by_theta
-            q, k = turn(q, *waves), turn(k, *waves)
-        if c.qk_norm == "after":
-            q, k = unit(q, p + "qn"), unit(k, p + "kn")
-        yield k, v
-        scale = c.unrotated_q_scale or c.q_scale if layer in c.unrotated else c.q_scale
-        all_k, all_v = keys(layer, q * scale), values(layer)
-        all_k[:, slots], all_v[:, slots] = k, v
-        share = c.heads // c.kv_heads
-        scores = q * scale @ np.repeat(all_k, share, axis=0).swapaxes(1, 2)
-        scores = np.where(allowed, scores, hidden)
-        scores = np.exp(scores - scores.max(-1, keepdims=True))
-        a = scores / scores.sum(-1, keepdims=True) @ np.repeat(all_v, share, axis=0)
-        a = weight(p + "o").times(a.swapaxes(0, 1).reshape(t, -1))
-        h = h + (unit(a, p + "attn_post_norm") if c.norms_behind else a)
-        x = h if c.norms_behind else unit(h, p + "post_norm", c.norm_groups)
-        gate = weight(p + "gate").times(x)
-        a = weight(p + "down").times(gate / (1 + np.exp(-gate)) * weight(p + "up").times(x))
-        h = h + (unit(a, p + "ffn_post_norm") if c.norms_behind else a)
+        x = h if c.norms_behind else stream(h, p + "in_norm")
+        if c.linear_heads and layer in c.conv_layers:
+            states, y = linear(c, weight, x, p, history(layer), epsilon)
+            yield states
+            a = weight(p + "o").times(y)
+        elif layer in c.conv_layers:
+            left, gate, right = np.split(weight(p + "abc").times(x), 3, axis=-1)
+            rows = np.concatenate([history(layer), left * right])
+            yield rows
+            w = weight(p + "filter").reshape(c.conv_length, c.hidden)
+            y = np.stack([(w * rows[i : i + c.conv_length]).sum(0) for i in range(t)])
+            a = weight(p + "o").times(gate * y)
+        else:
+            row = lambda n: weight(p + n).times(x) + (weight(p + n + "_bias") if c.qkv_bias else 0.0)
+            q, k, v = heads(row("q"), c.heads), heads(row("k"), c.kv_heads), heads(row("v"), c.kv_heads)
+            if c.qk_norm == "whole":  # over all heads at once
+                q, k = (heads(unit(x.swapaxes(0, 1).reshape(t, -1), p + n), len(x)) for x, n in ((q, "qn"), (k, "kn")))
+            if c.qk_norm == "before":
+                q, k = unit(q, p + "qn"), unit(k, p + "kn")
+            if layer not in c.unrotated:
+                waves = given if c.given_rotation else by_own if not c.frequency_layers or layer in c.frequency_layers else by_theta
+                q, k = turn(q, *waves), turn(k, *waves)
+            if c.qk_norm == "after":
+                q, k = unit(q, p + "qn"), unit(k, p + "kn")
+            yield k, v
+            scale = c.unrotated_q_scale or c.q_scale if layer in c.unrotated else c.q_scale
+            all_k, all_v = keys(layer, q * scale), values(layer)
+            all_k[:, slots], all_v[:, slots] = k, v
+            share = c.heads // c.kv_heads
+            scores = q * scale @ np.repeat(all_k, share, axis=0).swapaxes(1, 2)
+            if layer not in c.window_layers:
+                scores = np.where(allowed, scores, hidden)
+            elif c.position_window:
+                scores = np.where(near & (np.arange(c.cache) <= positions[:, None]), scores, hidden)
+            elif outside is None:
+                scores = np.where(allowed & near, scores, hidden)
+            else:
+                scores = np.where(allowed, scores, hidden) + np.where(near, 0.0, outside)
+            scores = np.exp(scores - scores.max(-1, keepdims=True))
+            a = scores / scores.sum(-1, keepdims=True) @ np.repeat(all_v, share, axis=0)
+            if c.head_gates:
+                a = a / (1 + np.exp(-weight(p + "head_gate").times(x))).T[:, :, None]
+            a = a.swapaxes(0, 1).reshape(t, -1)
+            if c.channel_gates:
+                a = a / (1 + np.exp(-weight(p + "channel_gate").times(x)))
+            a = weight(p + "o").times(a)
+        h = h + (stream(a, p + "attn_post_norm") if c.norms_behind or c.extra_norms else a)
+        if not c.side_by_side:
+            x = h if c.norms_behind else stream(h, p + "post_norm")
+        a = weight(p + "down").times(ACTIVATIONS[c.activation](weight(p + "gate").times(x)) * weight(p + "up").times(x))
+        h = h + (stream(a, p + "ffn_post_norm") if c.norms_behind or c.extra_norms else a)
         if layer in c.norms_between:
-            h = unit(h, "norm", c.norm_groups)
+            h = stream(h, "norm")
         if layer in c.vectors_between:
             h = h + between[layer]
-    yield weight("head").times(unit(h, "norm", c.norm_groups)) * c.logit_scale
+    # A proof compares the last row. The others can take gigabytes for a long prompt.
+    yield weight("head").times(stream(h[-1:] if last_only else h, "norm")) * c.logit_scale

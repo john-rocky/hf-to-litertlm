@@ -185,9 +185,9 @@ class Graph:
     def cast(self, x, type=FLOAT32):
         return self.op(OP.CAST, [x], self.shapes[x], type)
 
-    def each(self, code, x):
+    def each(self, code, x, options=None):
         """An operator on every element, such as OP.COS."""
-        return self.op(code, [x], self.shapes[x])
+        return self.op(code, [x], self.shapes[x], options=options)
 
     def softmax(self, x):
         return self.op(OP.SOFTMAX, [x], self.shapes[x], options=filled(tfl.SoftmaxOptionsT(), beta=1.0))
@@ -213,6 +213,11 @@ def encoded(attributes):
 def single(x):
     """The number as 32 bits store it."""
     return float(np.float32(x))
+
+
+def erf(x):
+    """The error function of every number of x, which numpy does not have."""
+    return np.fromiter(map(math.erf, x.ravel().tolist()), "f8", x.size).reshape(x.shape)
 
 
 def frequencies(theta, width):

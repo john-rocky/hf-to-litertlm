@@ -11,7 +11,6 @@ import struct
 from functools import cached_property, lru_cache
 from typing import NamedTuple
 
-import numpy as np
 from litert_lm_builder import tflite_schema_py_generated as tfl
 
 from .container import Source
@@ -181,6 +180,22 @@ def content(table, link=lambda kind, field, value: value):
             value = plain(read(), link)
         out.append((field, link(kind, field, value)))
     return kind, tuple(out)
+
+
+def without(kind, *fields):
+    """For `content`: some fields of one kind of table do not count."""
+    return lambda k, field, value: None if k == kind and field in fields else value
+
+
+def blank(tensor):
+    """What two tensors have in common that differ in their rows only."""
+    cut = {"Tensor": ("name", "shape", "shapeSignature", "buffer", "externalBuffer"), "QuantizationParameters": ("scale", "zeroPoint")}
+    return content(tensor, lambda kind, field, value: None if field in cut.get(kind, ()) else value)
+
+
+def nameless(tensor, *more):
+    """A tensor without its name and its numbers."""
+    return content(tensor, without("Tensor", "name", "buffer", "externalBuffer", "isVariable", *more))
 
 
 def plain(value, link):

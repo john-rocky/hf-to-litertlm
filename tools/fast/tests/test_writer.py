@@ -11,7 +11,7 @@ its graph, and fast/contract.py looks for what else a GPU would refuse or misrea
 A case ends as proven, as refused by the writer with a sentence, or as wrong. A wrong case is made smaller: every setting that can go back
 to its default without the fault going away does so, and what is left is shown.
 
-The test takes about half a minute with 4 free threads. It needs what the tool needs, no model and no download.
+The test takes about a minute with 4 free threads. It needs what the tool needs, no model and no download.
 """
 import argparse
 import os
@@ -43,23 +43,28 @@ from fast.prove import Weights, prove  # noqa: E402
 from fast.record import Config  # noqa: E402
 from fast.rewrite import stand_in_by_name  # noqa: E402
 
-COUNT, JOBS = 160, 4
+COUNT, JOBS = 390, 4
 LIMIT = 3e-6  # of the largest number: the constants of a graph have 32 bits, those of the plain decoder 64, which made 8e-7 in 750 cases
 SIZES = dict(layers=2, hidden=64, heads=8, kv_heads=2, head_dim=16, ffn=96, vocab=50, cache=40, theta=1e4, norm_eps=1e-5)
 STRETCHED = "stretched"  # stands for frequencies that no theta gives; how many there are depends on the head
 WIDE = dict(input_width="wide", decode_input="embeddings")  # how wide depends on the model
+SHORT = "short"  # stands for frequencies that turn only 8 numbers of a head, and so another part of it than the other layers do
 # What models differ in. A case has another value than the default in about every third line, and each value has its turn.
 MODELS = {
     "heads": [dict(kv_heads=1), dict(heads=4, kv_heads=4), dict(heads=9, kv_heads=3), dict(heads=1, kv_heads=1), dict(head_dim=8), dict(head_dim=24)],
     "sizes": [dict(layers=1), dict(layers=3), dict(hidden=128), dict(cache=37), dict(cache=48)],
     "frequencies": [dict(frequencies=STRETCHED), dict(frequencies=STRETCHED, frequency_layers=(1,)), dict(frequencies=STRETCHED, rope_gain=1.25),
-                    dict(frequencies=STRETCHED, exact_angles=True)],  # fmt: skip
+                    dict(frequencies=STRETCHED, exact_angles=True), dict(frequencies=SHORT, frequency_layers=(1,))],  # fmt: skip
+    "window": [dict(window=12, window_layers=(0,)), dict(window=5, window_layers=(1,)), dict(window=30, window_layers=(0, 1))],
+    "head_gates": [dict(head_gates=True)],
+    "activation": [dict(activation="gelu")],
     "turned": [dict(turned=8)],
     "unrotated": [dict(unrotated=(1,)), dict(unrotated=(0,), unrotated_q_scale=1.0), dict(unrotated=(0, 1))],
     "q_scale": [dict(q_scale=0.015625)],
     "qk_norm": [dict(qk_norm="before"), dict(qk_norm="after"), dict(qk_norm="whole")],
     "qkv_bias": [dict(qkv_bias=True)],
-    "norms": [dict(norms_behind=True), dict(norm_groups=4), dict(norms_between=(0,))],
+    "norms": [dict(norms_behind=True), dict(norm_groups=4), dict(norms_between=(0,)), dict(centered_norms=True)],
+    "side_by_side": [dict(side_by_side=True)],
     "embed_scale": [dict(embed_scale=12.0)],
     "logit_scale": [dict(logit_scale=0.125)],
     "prefill_input": [dict(prefill_input="tokens")],
@@ -78,7 +83,9 @@ VALUES = [(line, i) for line, values in MODELS.items() for i in range(len(values
 def config(settings):
     """The Config of a model with these settings."""
     given = SIZES | settings
-    if "frequencies" in given:
+    if given.get("frequencies") == SHORT:
+        given["frequencies"] = tuple(float(x) for x in frequencies(5e6, 8))
+    elif "frequencies" in given:
         half = (given.get("turned") or given["head_dim"]) // 2
         given["frequencies"] = tuple(float(x) / 2 ** min(3, 8 * i // half) for i, x in enumerate(frequencies(given["theta"], 2 * half)))
     if "input_width" in given:
@@ -124,7 +131,7 @@ def random_form(rng):
 
 def random_case(seed):
     rng = random.Random(seed)
-    model = {line: rng.randrange(len(values)) for line, values in MODELS.items() if rng.random() < 0.3}
+    model = {line: rng.randrange(len(values)) for line, values in MODELS.items() if rng.random() < 0.2}
     return Case(model | dict([VALUES[seed % len(VALUES)]]), random_form(rng))
 
 
@@ -136,7 +143,7 @@ def random_weights(c):
     d, q, k = c.head_dim, c.heads * c.head_dim, c.kv_heads * c.head_dim
     whole = c.qk_norm == "whole"
     shapes = dict(q=(q, c.hidden), k=(k, c.hidden), v=(k, c.hidden), o=(c.hidden, q), gate=(c.ffn, c.hidden), up=(c.ffn, c.hidden), down=(c.hidden, c.ffn))
-    shapes |= dict(q_bias=(1, q), k_bias=(1, k), v_bias=(1, k), qn=(1, q if whole else d), kn=(1, k if whole else d))
+    shapes |= dict(q_bias=(1, q), k_bias=(1, k), v_bias=(1, k), qn=(1, q if whole else d), kn=(1, k if whole else d), head_gate=(c.heads, c.hidden))
     shapes |= {name: (1, c.hidden) for name in ("in_norm", "post_norm", "attn_post_norm", "ffn_post_norm")}
     model = {"embed": (c.vocab, c.hidden), "head": (c.vocab, c.hidden), "norm": (1, c.hidden)}
     weights = Weights(model | {f"{layer}.{name}": shape for layer in range(c.layers) for name, shape in shapes.items()})
@@ -250,9 +257,9 @@ def seeing(method, when=lambda *_: True, **changes):
 
 
 def without_scale_where_stretched(attend):
-    def wrong(self, q, k, v):
+    def wrong(self, q, k, v, *more, **named):
         self.q_has_scale |= self.stretched
-        return attend(self, q, k, v)
+        return attend(self, q, k, v, *more, **named)
 
     return wrong
 

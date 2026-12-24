@@ -26,6 +26,7 @@ from .check_stopped import NotFinished, was_stopped, why_stopped
 from .container import Container
 from .errors import Refused, Unusable
 from .fields import open_graph
+from .folded import TURN
 from .inplace import find_decoder
 from .prompt_graphs import called, left_out, not_reached, room_for, sizes_of, text_of, tokens_with
 from .regraph import read_tables, written
@@ -79,8 +80,9 @@ def given(details, states, start, vocab, made_up):
     return out, count
 
 
-def run_prompt(path, threads, tell):
-    """Calls every prompt graph and `decode`, and tells the sha256 of each output but the scores of the prompt."""
+def run_prompt(path, threads, tell, turned=()):
+    """Calls every prompt graph and `decode`, and tells the sha256 of each output but the scores of the prompt. The states named in `turned`
+    lie the other way in this file, and count as in the old one."""
     from ai_edge_litert.interpreter import Interpreter
 
     with tempfile.TemporaryDirectory(prefix="fast-states-") as folder:
@@ -109,7 +111,7 @@ def run_prompt(path, threads, tell):
                 "signature": name,
                 "tokens": count,
                 "end": start,
-                "outputs": {n: hashlib.sha256(v.tobytes()).hexdigest() for n, v in sorted(outputs.items()) if name == "decode" or n != SCORES},
+                "outputs": {n: hashlib.sha256((v.transpose(TURN) if n in turned else v).tobytes()).hexdigest() for n, v in sorted(outputs.items()) if name == "decode" or n != SCORES},
                 "changed": sum(before[n].tobytes() != states[n].tobytes() for n in own),
                 "finite": bool(all(np.isfinite(v).all() for v in states.values() if v.dtype.kind == "f")),
                 "made_up": sorted(made_up),
@@ -119,8 +121,8 @@ def run_prompt(path, threads, tell):
 LOG = re.compile(r"\s*(INFO|WARNING|[IW]\d{4} )")  # what the runtime tells besides, also behind an error
 
 
-def lines_of(command, path, threads):
-    call = [sys.executable, "-m", __name__, command, str(Path(path).resolve()), str(threads)]
+def lines_of(command, path, threads, turned=()):
+    call = [sys.executable, "-m", __name__, command, str(Path(path).resolve()), str(threads), *turned]
     done = subprocess.run(call, capture_output=True, text=True, cwd=Path(__file__).resolve().parents[1])
     lines = [json.loads(x) for x in done.stdout.splitlines() if x.startswith("{")]
     if done.returncode or not lines:
@@ -134,9 +136,10 @@ def lines_of(command, path, threads):
     return lines
 
 
-def same_states(old, new, threads=4):
-    """Raises Refused where a cache, a state or a score of `decode` differs in a single bit. Returns what was compared."""
-    a, _, used, how = same_lines("states", old, new, threads, _other_numbers)
+def same_states(old, new, threads=4, turned=()):
+    """Raises Refused where a cache, a state or a score of `decode` differs in a single bit. Returns what was compared. The states named in
+    `turned` lie the other way in the new file."""
+    a, _, used, how = same_lines("states", old, new, threads, _other_numbers, turned)
     if not all(x["changed"] for x in a if x["signature"] != "decode"):
         raise Refused("A prompt graph of the old file changes none of its caches, so nothing can be learned from a run.")
     return {
@@ -151,7 +154,7 @@ def same_states(old, new, threads=4):
     }
 
 
-def same_lines(command, old, new, threads, difference):
+def same_lines(command, old, new, threads, difference, turned=()):
     """Runs both files and returns (lines of the old one, those of the new one, threads, words for the report). `difference(a, b)` is what
     to say where they differ, or None.
 
@@ -160,7 +163,7 @@ def same_lines(command, old, new, threads, difference):
     for used in dict.fromkeys((threads, 1)):
         a = lines_of(command, old, used)
         try:
-            b = lines_of(command, new, used)
+            b = lines_of(command, new, used, turned)
         except NoSuchOperator:
             raise
         except Unusable as why:
@@ -251,11 +254,11 @@ def _another_answer(a, b):
             return f"The new file gives another answer to {x['question']!r}: {y['answer'][:80]!r}, and the old one {x['answer'][:80]!r}."
 
 
-def run_both(old, new, threads=4):
+def run_both(old, new, threads=4, turned=()):
     """Both comparisons. The library may lack an operator that the runtime brings along itself; then the scores must do for the caches."""
     try:
         progress.step("the check states: every graph of both files runs on this CPU", progress.BY_SIZE)
-        states = same_states(old, new, threads)
+        states = same_states(old, new, threads, turned)
     except NoSuchOperator as why:
         states = {"what": str(why), "passed": None}
     progress.step("the check answers: the released runtime answers with both files on this CPU", progress.BY_SIZE)
@@ -267,12 +270,12 @@ def run_both(old, new, threads=4):
     return {"states": states, "answers": answers | {"graphs_not_called": missing}, "passed": True}
 
 
-def run_on_gpu(old, new, slots, threads=4):
+def run_on_gpu(old, new, slots, threads=4, old_on_cpu=False):
     """Small tasks and the chances of an ordinary text on the GPU of this machine. 16 and 32 bits never give the same bits, so the new file
     has to get right what the old one gets right. "gpu" is False where a software driver took the place of a GPU."""
     from .check_answers import compare_answers
 
-    line = compare_answers(old, new, slots, "gpu", threads)
+    line = compare_answers(old, new, slots, "gpu", threads, old_on_cpu)
     if not line.details.get("finished", True):
         raise NotFinished(line.sentence, line.details.get("again", True))
     if not line.passed:
@@ -280,10 +283,10 @@ def run_on_gpu(old, new, slots, threads=4):
     return {"what": line.sentence, "passed": True, "gpu": False} | line.details
 
 
-def _main(command, path, threads):
+def _main(command, path, threads, *turned):
     tell = lambda line: print(json.dumps(line), flush=True)
     if command == "states":
-        run_prompt(path, int(threads), tell)
+        run_prompt(path, int(threads), tell, turned)
     else:
         answer_all(path, int(threads), tell)
 

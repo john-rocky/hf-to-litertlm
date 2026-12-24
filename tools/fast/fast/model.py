@@ -26,10 +26,10 @@ from .prove import Weights
 from .quantize import rounded
 from .read_lm import read
 from .next_steps import try_it
+from .prompt_lengths import LENGTHS
 from .report import ROLES, form_in_words, peak_memory, scheme, weights_hash
 from .rewrite import prove_graph
 
-LENGTHS = 1024, 256, 64, 16, 4, 1  # how many tokens of a prompt are read at once
 # What begins behind a line of the test and can take minutes. Nothing is printed while it runs, so it is said before.
 NEXT = {
     "numbers": "weights: every number of the file is compared with the original's",
@@ -152,6 +152,8 @@ class Plan:
         self.lengths = [t for t in LENGTHS if t < self.config.cache]
         try:
             self.form, self.reasons = forms.choose(self.config, self.kind, a.bits, a.path, a.runtime, [*a.form, *names])
+            if any(parts.get("rotation") == "computed" for parts in self.form.values()):
+                raise Unusable("rotation.computed keeps the angles as an old file computes them, and here there is no old file")
             self.graph = write_graph(self.config, self.form, self.lengths)
         except forms.LedgerError as e:
             raise Unusable(str(e)) from None

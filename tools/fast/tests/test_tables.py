@@ -14,6 +14,7 @@ from test_hidden_slots import parts  # noqa: E402
 from fast.decoder import Call  # noqa: E402
 from fast.errors import Refused  # noqa: E402
 from fast.graph import OP, frequencies  # noqa: E402
+from fast.lengths import short_cache  # noqa: E402
 from fast.rewrite import prove_graph  # noqa: E402
 from fast.rotation import Tables, both_of, read_tables, waves  # noqa: E402
 from fast.tables import check_rows  # noqa: E402
@@ -112,6 +113,14 @@ class LargeTables(unittest.TestCase):
 
     def test_a_large_table_is_read(self):
         self.assertLess(prove_graph(*parts("one_operator", **self.CONFIG)), 1e-11)
+
+    def test_a_new_graph_on_a_short_cache(self):
+        """The proof gives a long cache fewer slots. The two tables of a new graph keep a row for every position."""
+        graph, c, weights = parts("one_operator", heads=8, cache=4096, tables=True)
+        self.assertTrue(short_cache(c, 1))
+        angles = np.outer(np.arange(c.cache), np.tile(np.float64(frequencies(c.theta, c.head_dim)), 2))
+        weights.made |= {"cos": np.cos(angles), "sin": np.sin(angles)}
+        self.assertLess(prove_graph(graph, c, weights), 1e-11)
 
     def test_a_large_matrix_is_not(self):
         """A matrix of 1,049,600 numbers that no part of the model needs, multiplied in front of the last norm."""

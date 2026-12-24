@@ -31,7 +31,7 @@ class Marks(unittest.TestCase):
             time.sleep(1.1)  # lines after 0.2, 0.5 and 0.8 seconds, or a little later
 
         lines = self.said(work)
-        self.assertGreaterEqual(len(lines), 2, lines)  # more when the machine is full and the sleep runs long
+        self.assertIn(len(lines), (2, 3), lines)
         for line in lines:
             self.assertRegex(line, r"^working   comparing the graph: prefill_128, operator 7 of 90 \(\d seconds so far\)$")
 

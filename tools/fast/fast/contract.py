@@ -14,6 +14,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from .forms import OLDEST_RUNTIME
 from .given import WINDOW, Given, before, opened
 from .old_graph import NUMPY, constant
 
@@ -27,6 +28,7 @@ WRITE, PRODUCT, ATTENTION = "odml.cache_update", "odml.runtime_bmm", "odml.sdpa_
 WHOLE, MASK, FLOATS = {"INT32"}, {"BOOL", "FLOAT32", "FLOAT16"}, {"FLOAT32", "FLOAT16", "BFLOAT16"}
 NUMBERS, SUMS = FLOATS | {"INT16", "INT8", "INT4", "UINT8"}, ("ADD", "SUB", "MINIMUM", "MAXIMUM")
 WHOLE_ATTENTION = {ATTENTION, "odml.scaled_dot_product_attention"}  # as one operator, in the newer and the older spelling
+LONG_STEP = "0.21.0"  # from this version on a GPU takes a short convolution over 7 tokens as one operator, before it over 2 to 4
 TWO_LIBRARIES = "0.21.0"  # from this version on LiteRT-LM chooses between two libraries of kernels on a CPU
 KINDS = {  # name: (numbers of inputs and outputs, types of the inputs, {attribute that is read: what a GPU does without it})
     NORM: ([(2, 1)], [NUMBERS, NUMBERS], {"epsilon": None}),
@@ -64,7 +66,7 @@ def broken(model):
     found = []
     for name in model.signature_names:
         net = Net(model.signature(name))
-        found += [Break(*b, name) for around in (net.shapes, net.places) for b in around()]
+        found += [Break(*b, name) for around in (net.shapes, net.places, net.norms) for b in around()]
         for i, o in enumerate(net.graph.operators):
             if o.body is not None and o.kind not in NOT_JUDGED:
                 found += [Break(*b, f"{name}, operator {i} ({o.kind})") for b in net.operator(o)]
@@ -79,6 +81,12 @@ def with_bodies(graph):
     yield graph
     for body in {o.body for o in graph.operators} - {None}:
         yield from with_bodies(graph.model.graph(body))
+
+
+def oldest_runtime(model):
+    """The first version of LiteRT-LM whose GPU takes the graph. One before 0.21.0 refuses a short convolution over more than 4 tokens as one operator."""
+    found = [o.attributes for name in model.signature_names for o in model.signature(name).graph.operators if o.kind == "odml.short_conv_step"]
+    return LONG_STEP if any(a.get("conv_L_cache", 0) > 4 for a in found) else OLDEST_RUNTIME
 
 
 def newer_library(model):
@@ -238,10 +246,11 @@ class Net(Given):
             yield "whole_blocks", OTHER, f"its cache has {slots} slots, no multiple of 4, so a GPU takes it apart into single operators."
             return
         if dropped := causal and ranged and mask is not None and mask.type == "BOOL":
-            sees, hides = self.value(mask, 7), np.arange(slots) > 7 + np.arange(self.count)[:, None]
-            if sees is None:
+            at = 7, slots - self.count  # at the end of the cache as well: a window hides nothing from the first tokens
+            both = [(self.value(mask, first), np.arange(slots) > first + np.arange(self.count)[:, None]) for first in at]
+            if any(sees is None for sees, _ in both):
                 yield "causal_mask", UNREAD, "with is_causal a GPU ignores its mask of BOOL. What that hides does not follow from the graph."
-            elif not np.all(np.atleast_2d(sees)[..., : self.count, :] ^ hides):
+            elif not all(np.all(np.atleast_2d(sees)[..., : self.count, :] ^ hides) for sees, hides in both):
                 yield "causal_mask", WRONG, "with is_causal a GPU ignores its mask of BOOL, which hides not only later tokens."
         if rows > 2 and width <= 128 and (mask is None or dropped or len(mask.shape) < 4 or mask.shape[1] == 1):  # the kernel of Metal for a prompt
             if causal and not ranged:
@@ -278,6 +287,32 @@ class Net(Given):
             if side is not None and (floating and g is self.graph or moved and not (t.type in NUMPY and len(np.unique(t.values())) == 1)):
                 text = f"the constant {t.name} has a side of {n}, for which the runtime puts in the real length, and its numbers do not fit that one."
                 yield "open_length", REFUSED if floating and g is self.graph else WRONG, text
+
+    def norms(self):
+        """A norm made of ordinary operators squares the hidden state, in 16 bits on most GPUs, where the square of 256 is infinite and the norm then gives
+        zeros. One kind is safe, because a GPU makes a single kernel of it that adds up in 32 bits: y / sqrt(mean(y^2) + epsilon) with y = x - mean(x),
+        in this order, with no other reader and no reshape in between (common/kernels/mean_stddev_normalization_parser.cc of ML Drift)."""
+        made = lambda t, *kinds: o if (o := self.maker.get(id(t))) is not None and o.kind in kinds else None
+        unshaped = lambda t: unshaped(o.inputs[0]) if (o := made(t, "RESHAPE")) else t
+        follow = lambda *chain: all(any(t is a.outputs[0] for t in b.inputs) for a, b in zip(chain, chain[1:]))
+        alone = lambda t, count=1: len({id(o) for o in self.readers[id(t)]}) == count and id(t) not in self.exits
+        across = lambda o: o is not None and len(o.inputs) == 2 and self.value(o.inputs[1], 0) is not None and (
+            [int(n) % len(o.inputs[0].shape) for n in self.value(o.inputs[1], 0).ravel()] == [len(o.inputs[0].shape) - 1])
+        for root in (o for o in self.graph.operators if o.kind in ("RSQRT", "SQRT")):
+            add = made(unshaped(root.inputs[0]), "ADD")
+            mean = next((o for t in (add or root).inputs if (o := made(unshaped(t), "MEAN", "SUM"))), None)
+            square = made(unshaped(mean.inputs[0]), "MUL", "SQUARE") if across(mean) else None
+            if square is None or square.inputs[0] is not square.inputs[-1]:
+                continue  # no norm
+            y = made(unshaped(square.inputs[0]), "SUB")
+            first = made(unshaped(y.inputs[1]), "MEAN") if y else None
+            ends = self.readers[id(root.outputs[0])]
+            epsilon = next((t for t in add.inputs if constant(self.graph, t)), None) if add else None
+            if not (across(first) and first.inputs[0] is y.inputs[0] and root.kind == "RSQRT" and mean.kind == "MEAN" and epsilon is not None and np.prod(epsilon.shape) == 1
+                    and follow(first, y, square, mean, add, root) and all(alone(o.outputs[0]) for o in (first, square, mean, add, root)) and alone(y.outputs[0], 2)
+                    and ends[0].kind == "MUL" and any(t is y.outputs[0] for t in ends[0].inputs)):
+                yield "written_norm", UNREAD, f"the norm that ends with {ends[0].outputs[0].name if ends else root.outputs[0].name} is written out in a way of which " \
+                    "a GPU makes no single kernel. In 16 bits it gives zeros where a number of the hidden state lies beyond 255."
 
     def places(self):
         """What ordinary operators do with rows and positions. No GPU looks whether a table has the row (common/kernels/gather.cc of ML Drift), and

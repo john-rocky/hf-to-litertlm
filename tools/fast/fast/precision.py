@@ -1,4 +1,4 @@
-"""16-bit floats on a GPU, asked for by one note in the header of the file. Graph and weights stay as they are.
+"""16-bit floats on a GPU, asked for by one note in the header of the file.
 
     why_not(section, skim)   a sentence if the decoder in `section` can not be switched, None if it can
     fact(section)            a sentence if the file asks for 32 bits, None if it does not
@@ -11,7 +11,7 @@ from litert_lm_builder import tflite_schema_py_generated as tfl
 
 FORM = "activations.fp16"
 NOTE, FULL, HALF = "prefer_activation_type", ("fp32", "float32"), "fp16"
-WHAT = "The file asks a GPU for 16-bit floats in place of 32-bit ones. Graph and weights stay as they are."
+WHAT = "The file asks a GPU for 16-bit floats in place of 32-bit ones."
 WARNING = (
     "Whether the answers of this model stay as good in 16 bits has not been tested, and neither the file nor a CPU can show it: "
     "there are models that answer with nothing but \"!!!\". Score the answers of both files on a GPU before you use or share the new one."

@@ -7,20 +7,26 @@ none      neither, and one sentence says why
 Both kinds of plan have the same methods: report, words, output_bytes, write, compare, test. A test gives None when it did not get to its
 end. `needs_gpu` says that a CPU can not show what the plan changes.
 """
-from . import precision
+from . import contract, lift, precision
 from .check_stopped import NotFinished
 from .container import Container, Table
 from .errors import Refused
 from .lists import each_once
+from .old_graph import Model
 from .pack import PAGE, oldest_runtime, write_sections
+from .recurrent import ByName, ProofError, SizeError
 from .report import describe, in_words, model_type, tool, versions
-from .rewrite import PRODUCTS, Rewrite, kinds
+from .rewrite import BLOCK, HAS_BLOCK, PRODUCTS, Rewrite, kinds
 from .weight_map import by_content, opened, whole_map
+
+COMPUTED = "rotation.computed"  # the angles as the old graph computes them
 
 
 def plan_for(where, switches=(), path=None, runtime=None):
     try:
         plan = Whole(where, switches, path, runtime)
+    except (SizeError, lift.Unsafe):
+        raise
     except Refused as why:
         in_place = [name.rpartition(":")[2] for name in switches]
         from .inplace import forms_in_place  # here and not above: a model that is understood does not need it
@@ -28,22 +34,46 @@ def plan_for(where, switches=(), path=None, runtime=None):
         if set(in_place) - forms_in_place():  # a form of the layers was asked for, and that needs the whole model
             raise
         try:
-            return InPlace(where, str(why), in_place)
+            return InPlace(where, why, in_place)
+        except lift.Unsafe:
+            raise
         except Refused as also:
-            if set(in_place) - {precision.FORM}:  # what was asked for is the answer, and not why the graph is not written anew
+            if isinstance(why, ProofError):
+                raise why from None
+            if str(why) == HAS_BLOCK and not switches and (own := finished(where, path, runtime)):
+                return own
+            if not isinstance(why, ByName) and set(in_place) - {precision.FORM, BLOCK}:  # say why the requested edit failed
                 raise
-            raise Refused(str(why) if str(why) == str(also) else f"{why} {also}") from None
-    second_round = [f"prompt:{PRODUCTS}"]
-    if not switches and not plan.is_fast and plan.prompts_have_products and plan.looks_like(second_round):  # this tool may have written the file
-        other = Whole(where, second_round, path, runtime)
+            kind = ByName if isinstance(why, ByName) else Refused
+            raise kind(str(why) if str(why) == str(also) else f"{why} {also}") from None
+    return plan if switches or plan.automatic_block else as_written(plan, where, path, runtime)
+
+
+def as_written(plan, where, path, runtime, **more):
+    """This tool may have written the file with a form that only goes in by name. Then the plan with that form, else the same plan."""
+    asked_for = plan.signs_of_a_switch
+    if not plan.is_fast and asked_for and plan.looks_like(asked_for):
+        other = Whole(where, asked_for, path, runtime, **more)
         return other if other.is_fast else plan
     return plan
 
 
+def finished(where, path, runtime):
+    """The plan for a file that is in the form of this tool already, or None."""
+    try:
+        plan = as_written(Whole(where, (), path, runtime, anyway=True), where, path, runtime, anyway=True)
+    except Refused:
+        return None
+    return plan if plan.stays else None
+
+
 class Whole(Rewrite):
     @property
-    def prompts_have_products(self):
-        return any(kinds(self.old.model, f"prefill_{n}")["odml.runtime_bmm"] for n in self.old.lengths)
+    def signs_of_a_switch(self):
+        """The forms that `file` only takes by name and that the old graphs may have."""
+        products = any(kinds(self.old.model, f"prefill_{n}")["odml.runtime_bmm"] for n in self.old.lengths)
+        computed = self.computes_waves and self.before["odml.qkv_norm_rope"] > 0
+        return [f"prompt:{PRODUCTS}"] * products + [COMPUTED] * computed
 
     def report(self):
         return describe(self)
@@ -67,10 +97,11 @@ class InPlace:
     def __init__(self, where, why, forms=()):
         from .inplace import plan_edits
 
-        self.why, self.container, self.asked_for = why, Container(where), list(forms)
+        self.why, self.container, self.asked_for = str(why), Container(where), list(forms)
+        self.by_name = isinstance(why, ByName)
         self.plan = plan_edits(self.container, forms)
         self.needs_gpu = self.plan.needs_gpu
-        self.oldest_runtime = oldest_runtime(self.container)
+        self.oldest_runtime = oldest_runtime(self.container, contract.oldest_runtime(Model(self.container.source, self.plan.section.begin)))
         self.hashes_checked = 0
 
     def report(self):
@@ -97,7 +128,7 @@ class InPlace:
         }
 
     def words(self, report, why=False):
-        yield f"what      a model that this tool can not write anew: {self.why}"
+        yield f"what      {self.why}" if self.by_name else f"what      a model that this tool can not write anew: {self.why}"
         for edit in report["edits"]:
             yield f"in place  {edit['what']}"
         for name, count in report["operators_of_all_graphs"].items():
@@ -110,6 +141,8 @@ class InPlace:
 
     def output_bytes(self):
         """The size of the new file, or a little more: an edit only takes away."""
+        if self.plan.lifts:
+            return PAGE + sum(PAGE + (self.plan.lifts.size if s is self.plan.section else s.end - s.begin) for s in self.container.sections)
         return self.container.source.size + PAGE
 
     def write(self, path):

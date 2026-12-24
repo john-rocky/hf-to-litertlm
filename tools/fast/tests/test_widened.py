@@ -1,6 +1,6 @@
 """The test of two files where a DEQUANTIZE stands between a product, or the table of the tokens, and its stored numbers of 16 bits. The runtime has no
 product with 16 bits (tflite/kernels/fully_connected.cc), so files hold such matrices in this way. The test has to find the stored numbers behind it, and
-it may not pass over a matrix that it can not find. Small random files, and the released runtime. No download; about a minute.
+it may not pass over a matrix that it can not find. Small random files, and the released engine. No download; about a minute.
 
     python -m unittest tests.test_widened        or        python tests/test_widened.py"""
 import subprocess

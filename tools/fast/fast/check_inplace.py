@@ -16,7 +16,7 @@ from litert_lm_builder import tflite_schema_py_generated as tfl
 
 from .errors import Refused, Unusable
 from .fields import Place, chosen, content, known, numbers, open_graph, readers, schema
-from .folded import Parts
+from .folded import TURN, Parts
 from .forms import version
 from .pack import notes_about_model
 from .skim import EFFECTS, MOE, NAMES
@@ -32,7 +32,8 @@ class Claim(NamedTuple):
     gone: frozenset = frozenset()  # numbers of operators of the old graph that the new one does not have
     added: frozenset = frozenset()  # numbers of operators of the new graph that the old one does not have
     closed: tuple = ()  # names of outputs that the new graph does not have
-    proofs: tuple = ()  # Join, Row and Fold of folded.py: how every added operator stands for old ones
+    proofs: tuple = ()  # Join, Row, Fold and Turned of folded.py: how every added operator stands for old ones
+    turned: tuple = ()  # names of states, [1, a, b] in the old graph and [1, b, a] in the new one
 
 
 # Two graphs
@@ -79,6 +80,7 @@ class Comparison:
         if list(old) != list(new) or set(self.claims) - set(old):
             self.differ("the graphs that can be called")
         used = Counter(s.SubgraphIndex() for s in old.values())
+        turned = {name for claim in self.claims.values() for name in claim.turned}  # a state goes through all graphs, so it lies the same way in all
         for name, s in old.items():
             claim = self.claims.get(name, Claim())
             if claim != Claim() and used[s.SubgraphIndex()] > 1:
@@ -92,7 +94,10 @@ class Comparison:
             if len(closed) != len(claim.closed):
                 self.differ(f"{name} did not have each of the outputs {', '.join(claim.closed)} once")
             ports[2] = [(n, t) for n, t in ports[2] if n not in claim.closed]
-            pairs = self.graph(s.SubgraphIndex(), new[name].SubgraphIndex(), claim, closed, name)
+            if any({n for n, _ in p if n in turned} != set(claim.turned) for p in (ports[0], ports[2])):
+                self.differ(f"a state of {name} does not lie as in the other graphs")
+            states = {t for n, t in (*ports[0], *ports[2]) if n in turned}
+            pairs = self.graph(s.SubgraphIndex(), new[name].SubgraphIndex(), claim, closed, name, states)
             for a, b, word in ((*ports[:2], "inputs"), (*ports[2:], "outputs")):
                 if [n for n, _ in a] != [n for n, _ in b] or any(pairs.get(i) != j for (_, i), (_, j) in zip(a, b)):
                     self.differ(f"the {word} of {name}")
@@ -110,8 +115,9 @@ class Comparison:
                 raise Refused("An operator of this graph has its options behind the tables, where a copy would lose them.")
         return found[index]
 
-    def graph(self, i, j, claim, closed, where):
-        """Compares two graphs, operator by operator. Returns {tensor of the old one: tensor of the new one}."""
+    def graph(self, i, j, claim, closed, where, states=frozenset()):
+        """Compares two graphs, operator by operator. Returns {tensor of the old one: tensor of the new one}. `states` are the tensors of the
+        old one that lie the other way in the new one."""
         (old, old_tensors, before), (new, new_tensors, after) = self.read(0, i), self.read(1, j)
         if old.Name() != new.Name() or old.DebugMetadataIndex() != new.DebugMetadataIndex():
             self.differ(f"the name of {where}")
@@ -120,7 +126,7 @@ class Comparison:
         def pair(a, b):
             if a not in pairs and b not in back:
                 pairs[a], back[b] = b, a  # first, because the scales of a tensor may be a tensor themselves
-                x, y = self.tensor(old_tensors[a]), self.tensor(new_tensors[b])
+                x, y = self.tensor(old_tensors[a], a in states), self.tensor(new_tensors[b])
                 if x[0] != y[0]:
                     self.differ(f"the tensor {old_tensors[a].Name().decode()} in {where}")
                 if len(x[1]) != len(y[1]) or not all(pair(m, n) for m, n in zip(x[1], y[1])):
@@ -149,7 +155,7 @@ class Comparison:
         for t in closed:
             outputs.remove(t)
         all_pair(outputs, numbers(new, "Outputs"), f"the outputs of {where}")
-        values = Parts(self, (old, old_tensors, before), (new, new_tensors, after), pair, back, where).prove(claim.proofs)
+        values = Parts(self, (old, old_tensors, before), (new, new_tensors, after), pair, back, where, states).prove(claim.proofs)
         cut, remade = ({t for k in some for t in numbers(ops[k], "Outputs")} for some, ops in ((claim.gone, before), (claim.added, after)))
         for a, b in pairs.items():
             if (a in cut or b in remade) and values.get(b) != a:  # what stays reads something that nobody makes any more, or another thing
@@ -189,8 +195,8 @@ class Comparison:
                         out += numbers(options, read) if is_list else [getattr(options, read)()]
         return [i for i in out if i >= 0]
 
-    def tensor(self, tensor):
-        """(what a tensor is without its links, [tensors that hold its scales])."""
+    def tensor(self, tensor, turned=False):
+        """(what a tensor is without its links, [tensors that hold its scales]). `turned`: what it is with its last two axes exchanged."""
         links = []
 
         def link(kind, field, value):
@@ -199,6 +205,8 @@ class Comparison:
             if kind in ("BlockwiseQuantization", "MultiAxisQuantization") and field in ("scales", "zeroPoints"):
                 links.append(value)
                 return None
+            if turned and kind == "Tensor" and field in ("shape", "shapeSignature") and value:
+                return value[0], np.frombuffer(value[1], value[0])[TURN].tobytes()
             return value
 
         return content(tensor, link), links
@@ -387,7 +395,12 @@ def compare_files(old, new, graph_of, claims, changed_notes={}, runtime=""):
             continue
         if digest(old, a) != digest(new, b) and not (runtime and a.kind == ABOUT and only_later(old.data(a), new.data(b), a.number, runtime)):
             raise Refused(f"The section {a.kind} of the new file is not that of the old one.")
-    return compare_graphs(open_graph(old, changed[0]), open_graph(new, changed[1]), claims) | {"sections": len(old.sections)}
+    graph = open_graph(new, changed[1])
+    if changed_notes:
+        from .check_lift import Restored
+
+        graph = Restored(graph).tables()
+    return compare_graphs(open_graph(old, changed[0]), graph, claims) | {"sections": len(old.sections)}
 
 
 def only_later(old, new, kind, runtime):

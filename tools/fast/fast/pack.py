@@ -30,13 +30,15 @@ from .errors import Refused, Unusable
 from .forms import OLDEST_RUNTIME, version
 from .graph import WEIGHT
 from .old_graph import OUTSIDE
+from .stored import StoredFilter
 
 VERSION = 1, 9, 0  # of the container: the one that knows sections of weights
 PAGE = 16384  # a section begins at a multiple of this
 ALIGN = 64  # and a matrix inside the section of weights at a multiple of this
 RUN = 1 << 26  # bytes that are held in memory at once
 FIRST_ID = 1 << 31  # outside weights are numbered from here
-JOINED = {"qkv": ("q", "k", "v"), "gu": ("gate", "up"), "qkv_bias": ("q_bias", "k_bias", "v_bias")}
+JOINED = {"qkv": ("q", "k", "v"), "gu": ("gate", "up"), "qkv_bias": ("q_bias", "k_bias", "v_bias"),
+          "zba": ("z", "b", "a"), "ba": ("b", "a")}
 STORED = {4: tfl.TensorType.INT4, 8: tfl.TensorType.INT8, 16: tfl.TensorType.FLOAT16, 32: tfl.TensorType.FLOAT32}
 SHARED = "<f4", "<i8"  # scales and zero points
 LONGEST_SHAPE = 8  # a list that is no longer may be one of sizes or places
@@ -84,7 +86,7 @@ class Weight:
             raise Unusable(f"the graph asks for the weight {name}, which the model does not have")
         self.parts = [matrices[n] for n in names]
         self.schemes = {(m.bits, m.block, m.scale_bits) for m in self.parts}
-        self.is_row = all(m.shape[0] == 1 for m in self.parts)
+        self.is_row = role not in ("a", "b", "ba") and all(m.shape[0] == 1 for m in self.parts)
         widths = {m.shape[1] for m in self.parts}
         if len(self.schemes) != 1 or (len(widths) != 1 and not self.is_row):
             raise Refused(f"{' and '.join(n.split('.')[-1] for n in names)} of layer {layer} are stored in different ways, so they can not be joined.")
@@ -107,14 +109,36 @@ class Weight:
         return b"".join(bytes(m.scales(0, m.shape[0])) for m in self.parts)
 
 
+class Pile:
+    """Matrices that lie one behind the other, each at a multiple of ALIGN."""
+
+    def __init__(self):
+        self.size, self.chunks = 0, []
+
+    def add(self, w):
+        """Where the matrix begins."""
+        gap = -self.size % ALIGN
+        self.chunks.append((bytes(gap), w))
+        self.size += gap + w.size
+        return self.size - w.size
+
+    def pieces(self):
+        for gap, w in self.chunks:
+            yield gap
+            yield from w.codes()
+
+
 class Binder:
-    """Puts the weights into a graph. Rows of numbers and scales go into the graph, matrices into a section of their own."""
+    """Puts the weights into a graph. Rows of numbers and scales go into the graph, matrices into a section of their own.
+
+    A matrix of 16 bits goes behind the graph, into the same section, and a DEQUANTIZE makes 32 bits of it. That is the one way that both a CPU
+    and a GPU take: no kernel multiplies with 16 bits as they are, and a GPU does not find the numbers of another section behind a DEQUANTIZE."""
 
     def __init__(self, graph, matrices, elsewhere=None):
         self.model = m = tfl.ModelT.InitFromPackedBuf(graph, 0)
         self.matrices, self.elsewhere = matrices, elsewhere or {}
-        self.groups, self.outside, self.outside_of = [OUTSIDE], [], {}
-        self.stored, self.buffers, self.chunks, self.size = {}, {}, [], 0
+        self.groups, self.outside, self.outside_of, self.weights = [OUTSIDE], [], {}, Pile()
+        self.stored, self.buffers, self.behind, self.tail = {}, {}, [], Pile()
         for g in m.subgraphs:
             for t in g.tensors:
                 if t.shape is None:  # reading drops the empty shape of a scalar, and some runtimes refuse a scalar without it
@@ -128,7 +152,7 @@ class Binder:
                     self.bind(g, t, t.name[len(WEIGHT) :].decode())
         m.externalBuffers = self.outside
         m.externalBufferGroups = []
-        for name in self.groups:
+        for name in self.groups if self.outside else ():
             group = tfl.ExternalBufferGroupT()
             group.name = name
             m.externalBufferGroups.append(group)
@@ -147,18 +171,82 @@ class Binder:
         return self.buffers[key]
 
     def bind(self, graph, tensor, name):
+        if name.endswith(".a_log") and name not in self.matrices:
+            rate = self.weight(name.removesuffix("a_log") + "rate")
+            values = np.frombuffer(b"".join(rate.codes()), "<f4")
+            if tuple(tensor.shape) != values.shape or not np.all(values < 0):
+                raise Refused("The block needs one negative rate for each head.")
+            tensor.buffer = self.buffer((rate.identity, "log"), lambda: np.log(-values.astype("f8")).astype("<f4").tobytes())
+            tensor.name = name
+            return
         w = self.weight(name)
         shape = tuple(int(n) for n in tensor.shape)
-        if shape != w.shape and not (w.is_row and shape[-1] == w.shape[1] and set(shape[:-1]) <= {1}):
+        if isinstance(w.parts[0], StoredFilter):
+            self.filter(graph, tensor, w, shape)
+            return
+        # A four-row history has one row too many for a four-tap filter. Keep the whole
+        # history, with zero weight on the oldest row, in both the CPU and GPU operators.
+        if name.endswith(".filter") and w.is_row and shape[1] == 5 and w.shape[1] == 4 * shape[-1]:
+            tensor.buffer = self.buffer((w.identity, "extended"), lambda: bytes(4 * shape[-1]) + b"".join(w.codes()))
+            tensor.name = name
+            return
+        filter_shape = name.endswith(".filter") and w.is_row and len(shape) in (3, 4) and shape[0] == 1
+        if filter_shape:
+            filter_shape = shape[2:-1] in ((), (1,)) and shape[1] * shape[-1] == w.shape[1]
+        if shape != w.shape and not filter_shape and not (w.is_row and shape[-1] == w.shape[1] and set(shape[:-1]) <= {1}):
             raise Unusable(f"the graph wants {name} as {list(shape)}, and the model has {list(w.shape)}")
+        if w.bits == 16:
+            tensor = self.widened(graph, tensor, name)
         tensor.name, tensor.type = name, STORED[w.bits]
         tensor.quantization = tfl.QuantizationParametersT()
         if w.scale_bits:
             self.scale(graph, tensor, w)
         if w.is_row:
             tensor.buffer = self.buffer((w.identity, "codes"), lambda: b"".join(map(bytes, w.codes())))
+        elif w.bits == 16:
+            tensor.buffer = self.behind_the_graph(w)
         else:
             tensor.externalBuffer = self.place(w)
+
+    def filter(self, graph, tensor, w, shape):
+        """The CPU body widens the original bytes. The kernel takes a constant of 32 bits."""
+        f, = w.parts
+        width = f.tensor.shape[-1]
+        if shape == (1, 4, width):
+            tensor.name = w.name
+            tensor.buffer = self.buffer((w.identity, "float"), lambda: f.floats().tobytes())
+            return
+        if shape != (1, 4, 1, width):
+            raise Refused("A convolution with a filter of signed bytes needs a history of three projections.")
+        stored = self.widened(graph, tensor, w.name, 5)
+        stored.name, stored.type = w.name, STORED[8]
+        stored.buffer = self.buffer((w.identity, "codes"), lambda: f.codes(0, 1))
+        q = stored.quantization = tfl.QuantizationParametersT()
+        q.quantizedDimension, q.zeroPoint, q.scale = 3, np.zeros(width, "<i8"), np.frombuffer(f.scales(0, 1), "<f4")
+
+    def widened(self, graph, tensor, name, version=3):
+        """A new tensor and the DEQUANTIZE that makes the 32 bits of `tensor` from it: see read_directly in old_graph.py."""
+        half, op, codes = tfl.TensorT(), tfl.OperatorT(), self.model.operatorCodes
+        half.shape, half.hasRank, tensor.name = tensor.shape, True, name + "_as_32_bits"
+        if codes[-1].builtinCode != tfl.BuiltinOperator.DEQUANTIZE or codes[-1].version != version:
+            code = tfl.OperatorCodeT()
+            code.builtinCode = code.deprecatedBuiltinCode = tfl.BuiltinOperator.DEQUANTIZE
+            code.version = version  # 3 for half precision, 5 for one scale per channel
+            codes.append(code)
+        op.opcodeIndex, op.inputs, op.outputs = len(codes) - 1, [len(graph.tensors)], [next(i for i, t in enumerate(graph.tensors) if t is tensor)]
+        graph.tensors.append(half)
+        graph.operators.insert(0, op)
+        return half
+
+    def behind_the_graph(self, w):
+        """The number of the buffer of a matrix that lies in the section of the graph, behind it."""
+        if w.identity not in self.buffers:
+            b = tfl.BufferT()
+            b.offset, b.size = ALIGN + self.tail.add(w), w.size  # counted from the end of the graph, until `graph` knows where that is
+            self.behind.append(b)
+            self.model.buffers.append(b)
+            self.buffers[w.identity] = len(self.model.buffers) - 1
+        return self.buffers[w.identity]
 
     def scale(self, graph, tensor, w):
         q = tensor.quantization
@@ -187,22 +275,22 @@ class Binder:
                     self.groups.append(group)
                 x.group = self.groups.index(group)
             else:
-                gap = -self.size % ALIGN
-                x.group, x.offset = 0, self.size + gap
-                self.chunks.append((bytes(gap), w))
-                self.size += gap + w.size
+                x.group, x.offset = 0, self.weights.add(w)
             self.outside.append(x)
             self.outside_of[w.identity] = x.id
         return self.outside_of[w.identity]
 
     def graph(self):
-        return packed(self.model, b"TFL3")
-
-    def weights(self):
-        """The section of the matrices, in pieces."""
-        for gap, w in self.chunks:
-            yield gap
-            yield from w.codes()
+        """The section of the graph, in pieces."""
+        graph = packed(self.model, b"TFL3")
+        if self.behind:
+            size = -(-len(graph) // ALIGN) * ALIGN
+            for b in self.behind:
+                b.offset += size - ALIGN
+            graph = packed(self.model, b"TFL3")  # a place takes the same room whatever it is, so the graph is as long as before
+            graph += bytes(size - len(graph))
+        yield graph
+        yield from self.tail.pieces()
 
 
 def pair(key, value):
@@ -215,31 +303,34 @@ def pair(key, value):
 
 
 def notes_about_model(kind, data):
-    """The notes about the model as a message, or None for a section of another kind."""
+    """The notes about the model as a message, or None for a section of another kind. Only an engine for embeddings reads the notes for one: where other bytes
+    stand under that name, as in one public file, a text model is not damaged."""
     proto = {"LlmMetadataProto": LlmMetadata, "EmbeddingMetadataProto": EmbeddingMetadata}.get(KIND_NAMES.get(kind, kind))
     if proto is None:
         return None
     try:
         return proto.FromString(bytes(data))
     except DecodeError:
+        if proto is EmbeddingMetadata:
+            return None
         raise Unusable("the file is damaged: its notes about the model can not be read") from None
 
 
-def oldest_runtime(container):
-    """The first runtime that can open the new file: the one that this tool writes for, or a later one if the old file asks for it."""
+def oldest_runtime(container, first=OLDEST_RUNTIME):
+    """The first runtime that can open the new file: `first`, for its graph, or a later one if the old file asks for it."""
     found = (notes_about_model(s.number, container.data(s)) for s in container.sections if "MetadataProto" in s.kind)
     asked = [notes.min_runtime_version for notes in found if notes is not None and notes.min_runtime_version]
-    return max([OLDEST_RUNTIME, *asked], key=version)
+    return max([first, *asked], key=version)
 
 
-def with_oldest_runtime(kind, data):
+def with_oldest_runtime(kind, data, first=OLDEST_RUNTIME):
     """The notes about the model, with the first runtime that can open the file."""
     notes = notes_about_model(kind, data)
     if notes is None:
         return data
-    if notes.min_runtime_version and version(notes.min_runtime_version) >= version(OLDEST_RUNTIME):
+    if notes.min_runtime_version and version(notes.min_runtime_version) >= version(first):
         return data
-    notes.min_runtime_version = OLDEST_RUNTIME
+    notes.min_runtime_version = first
     return notes.SerializeToString(deterministic=True)
 
 
@@ -257,25 +348,33 @@ def head(system, sections):
     return packed(h)
 
 
-def write_file(path, graph, matrices, sections, items=None, at=None, system=None, elsewhere=None, describe=None):
+def write_file(path, graph, matrices, sections, items=None, at=None, system=None, elsewhere=None, describe=None, runtime=OLDEST_RUNTIME):
     """Writes the file and returns {"bytes": size, "sha256": hash}.
 
     items      the notes of the graph's section; its model type names the section of the weights too
-    at         the place of the graph among the sections; the last one if none is given. The weights follow it.
+    at         the place of the graph among the sections; the last one if none is given. The weights follow it, if some lie outside.
     system     notes about the whole file, {key: value}
     elsewhere  {name: (model type, offset)} for matrices that lie in the weights of another model, in one of `sections`
     describe   describe(model) may add what the old graph says about its origin
+    runtime    the first version of LiteRT-LM that takes the graph
     """
+    parts = file_parts(graph, matrices, sections, items, at, elsewhere, describe, runtime)
+    return write_sections(path, parts, system)
+
+
+def file_parts(graph, matrices, sections, items, at, elsewhere, describe, runtime):
+    """The sections ready to write, with the matrices joined as the graph asks for them."""
     items = dict(items or {"model_type": "tf_lite_prefill_decode"})
     bound = Binder(graph, matrices, elsewhere)
     if describe:
         describe(bound.model)
-    model = bound.graph()
-    parts = [(kind, dict(notes), lambda d=with_oldest_runtime(kind, data): (d,)) for kind, notes, data in sections]
-    own = [("TFLiteModel", items, lambda: (model,)), ("TFLiteWeights", {"model_type": items["model_type"]}, bound.weights)]
+    parts = [(kind, dict(notes), lambda d=with_oldest_runtime(kind, data, runtime): (d,)) for kind, notes, data in sections]
+    own = [("TFLiteModel", items, bound.graph)]
+    if bound.weights.chunks:
+        own.append(("TFLiteWeights", {"model_type": items["model_type"]}, bound.weights.pieces))
     at = len(parts) if at is None else at
     parts[at:at] = own
-    return write_sections(path, parts, system)
+    return parts
 
 
 def write_sections(path, parts, system=None, container_version=VERSION):

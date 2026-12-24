@@ -12,16 +12,22 @@ from litert_lm_builder import tflite_schema_py_generated as tfl
 
 OP, TYPE, OPTIONS = tfl.BuiltinOperator, tfl.TensorType, tfl.BuiltinOptions
 VOCABULARY = 258  # one token a byte, <s> and </s>
-SIZES = dict(layers=2, hidden=48, heads=4, kv_heads=2, head_dim=16, ffn=96, cache=512, prompts=(32, 8), theta=10000.0, eps=1e-6, vectors=False, far=0, far_tokens=None, between="", values_like_keys=False, equal=())
+SIZES = dict(layers=2, hidden=48, heads=4, kv_heads=2, head_dim=16, ffn=96, cache=512, prompts=(32, 8), theta=10000.0, eps=1e-6, vectors=False, far=0, far_tokens=None, far_for_all=False, between="", values_like_keys=False, equal=(),
+             head_gates=False, windows={}, partly={}, activation="silu", centered=False, side_by_side=False)
 
 
 def write_tiny_file(path, bits=8, seed=0, **sizes):
     """`bits`: 8 = one scale a row, 4 = one scale for every 16 columns. `vectors`: the decoder does not look its tokens up itself, a
     second graph does it, for one token and for the longest prompt graph. `far`: a score, such as -8000, that one head of the first
-    layer gives every token, or only the `far_tokens`, for itself (8 bits only). `between`: the name of a norm that stands behind every
+    layer gives every token, or only the `far_tokens`, for itself (8 bits only), and with
+    `far_for_all` also for everything in front of it, as a bias of the keys does. `between`: the name of a norm that stands behind every
     layer but the last, "norm" for the last norm itself; all layers then have the same weights, as in a model that runs its layers more
     than once. `values_like_keys`: the values lie in the cache in the order of the keys, [1, heads, slots, width], and a section of the
-    file names the axis along which each cache grows. `equal`: the names of the norms whose gain is 1 everywhere."""
+    file names the axis along which each cache grows. `equal`: the names of the norms whose gain is 1 everywhere. `head_gates`: what each head finds is
+    multiplied by a sigmoid, or, with "every number", each number of it by one of its own. `windows`: {layer: how many of the last tokens it sees}.
+    `partly`: {layer: (how many numbers of a head turn, the base)}. `activation`: silu, gelu or gelu_tanh. `centered`: the norms take the mean away
+    first, and are ordinary operators. `side_by_side`: the feed-forward part reads the norm of the attention, or, with "two norms", the same hidden state
+    behind a norm of its own."""
     sizes = SIZES | sizes
     weights = _random_weights(sizes, bits, np.random.default_rng(seed))
     if sizes["far"]:
@@ -67,13 +73,15 @@ def _far_scores(weights, s):
     some = list(s["far_tokens"] or range(VOCABULARY))
     codes[:, 0] = 0
     codes[some, 0] = 127
-    seen = 127 * 127 / np.sqrt(np.mean(np.square(codes[some[0]], dtype="f8"))) * weights["0.in_norm"][0]
+    if s["far_for_all"]:
+        codes[:, 1] = 127  # every key reads this one
+    size = np.sqrt(np.mean(np.square(codes[some[0]], dtype="f8")))
     row = s["head_dim"] // 2 - 1
-    for name, sign in (("0.q", 1), ("0.k", -1)):
+    for name, sign, column in (("0.q", 1, 0), ("0.k", -1, int(s["far_for_all"]))):
         codes, scales = weights[name]
         codes[row] = 0
-        codes[row, 0] = sign * 127
-        scales[row] = np.sqrt(-s["far"] * s["head_dim"] ** 0.5) / seen
+        codes[row, column] = sign * 127
+        scales[row] = np.sqrt(-s["far"] * s["head_dim"] ** 0.5) / (127 * 127 / size * weights["0.in_norm"][column])
 
 
 def _embedder(weights, sizes):
@@ -103,6 +111,8 @@ def _random_weights(s, bits, random):
     shapes = {"embed": (VOCABULARY, n), "head": (VOCABULARY, n)}
     for layer in range(s["layers"]):
         shapes |= {f"{layer}.{k}": v for k, v in dict(q=(heads, n), k=(kv, n), v=(kv, n), o=(n, heads), gate=(ffn, n), up=(ffn, n), down=(n, ffn)).items()}
+        if s["head_gates"]:
+            shapes[f"{layer}.head_gate"] = heads if s["head_gates"] == "every number" else s["heads"], n
     weights = {}
     for name, (rows, columns) in shapes.items():
         four = bits == 4 and name != "embed"
@@ -110,7 +120,7 @@ def _random_weights(s, bits, random):
         codes = np.clip(np.round(random.normal(0, limit / 3, (rows, columns))), -limit, limit).astype("i1")
         # Rows with a scale of their own each: a shift by one row has to show.
         weights[name] = codes, (random.uniform(0.5, 1.5, (rows, columns // 16 if four else 1)) * 3 / limit / columns**0.5).astype("<f2" if four else "<f4")
-    for name in ["norm"] + [f"{layer}.{k}" for layer in range(s["layers"]) for k in ("in_norm", "post_norm")]:
+    for name in ["norm"] + [f"{layer}.{k}" for layer in range(s["layers"]) for k in ("in_norm", "post_norm")[: 1 if s["side_by_side"] is True else 2]]:
         weights[name] = random.uniform(0.7, 1.3, n).astype("<f4")
     weights |= {name: np.full(n, 1, "<f4") for name in s["equal"]}
     if s["between"]:
@@ -246,6 +256,14 @@ class _Graph:
     def plus(self, a, b):
         return self.add(OP.ADD, [a, b], np.broadcast_shapes(self.shapes[a], self.shapes[b]), options="AddOptions")
 
+    def centered_norm(self, x, name, eps):
+        """The same as `norm` for x - mean(x), as ordinary operators."""
+        shape = tuple(self.shapes[x])
+        mean = lambda y: self.add(OP.MEAN, [y, self.ints(len(shape) - 1)], [*shape[:-1], 1], options="ReducerOptions", keepDims=True)
+        x = self.add(OP.SUB, [x, mean(x)], shape, options="SubOptions")
+        root = self.add(OP.RSQRT, [self.plus(mean(self.mul(x, x)), self.floats(eps, []))], [*shape[:-1], 1])
+        return self.mul(self.mul(x, root), self.floats(self.model.weights[name], [1] * (len(shape) - 1) + [shape[-1]]))
+
     def norm(self, x, name, eps):
         """x * gain / sqrt(mean(x^2) + eps), as a composite operator with a body."""
         shape = tuple(self.shapes[x])
@@ -282,30 +300,41 @@ class _Decoder:
         self.mask = self.port("mask", [1, 1, t, s["cache"]])
         self.angles()
         for layer in range(s["layers"]):
-            y = self.attention(g.norm(x, f"{layer}.in_norm", s["eps"]), layer)
-            x = g.plus(x, g.product(y, f"{layer}.o"))
-            y = g.norm(x, f"{layer}.post_norm", s["eps"])
+            first, y = x, self.norm(x, f"{layer}.in_norm")
+            x = g.plus(x, g.product(self.attention(y, layer), f"{layer}.o"))
+            if s["side_by_side"] is not True:
+                y = self.norm(first if s["side_by_side"] else x, f"{layer}.post_norm")
             gate = g.product(y, f"{layer}.gate")
-            gate = g.mul(gate, g.add(OP.LOGISTIC, [gate], g.shapes[gate]))
+            if s["activation"] == "silu":
+                gate = g.mul(gate, g.add(OP.LOGISTIC, [gate], g.shapes[gate]))
+            else:
+                gate = g.add(OP.GELU, [gate], g.shapes[gate], options="GeluOptions", approximate=s["activation"] == "gelu_tanh")
             x = g.plus(x, g.product(g.mul(gate, g.product(y, f"{layer}.up")), f"{layer}.down"))
             if s["between"] and layer < s["layers"] - 1:
-                x = g.norm(x, s["between"], s["eps"])
+                x = self.norm(x, s["between"])
         if self.tokens is None:
-            self.outputs["logits"] = g.product(g.norm(x, "norm", s["eps"]), "head")
+            self.outputs["logits"] = g.product(self.norm(x, "norm"), "head")
         g.sign(signature, self.inputs, self.outputs)
+
+    def norm(self, x, name):
+        """A norm of the hidden state."""
+        return (self.g.centered_norm if self.s["centered"] else self.g.norm)(x, name, self.s["eps"])
 
     def port(self, name, shape, kind=TYPE.FLOAT32):
         self.inputs[name] = self.g.input(shape, kind, name)
         return self.inputs[name]
 
     def angles(self):
-        g, half = self.g, self.s["head_dim"] // 2
-        turns = self.s["theta"] ** (-np.arange(half) / half)
+        self.cos, self.sin = self.waves(self.s["head_dim"], self.s["theta"])
+
+    def waves(self, width, base):
+        g, half = self.g, width // 2
+        turns = base ** (-np.arange(half) / half)
         at = g.reshape(self.positions, 1, self.t, 1)
         at = g.add(OP.CAST, [at], [1, self.t, 1], options="CastOptions", inDataType=TYPE.INT32, outDataType=TYPE.FLOAT32)
         angle = g.mul(at, g.floats(turns, [half]))
         angle = g.concat([angle, angle], 2)
-        self.cos, self.sin = (g.add(op, [angle], g.shapes[angle]) for op in (OP.COS, OP.SIN))
+        return tuple(g.add(op, [angle], g.shapes[angle]) for op in (OP.COS, OP.SIN))
 
     def turned(self, x):
         g, half = self.g, self.s["head_dim"] // 2
@@ -314,6 +343,23 @@ class _Decoder:
         other = g.concat([g.mul(right, g.floats(-1, [])), left], 3)
         return g.plus(g.mul(x, self.cos), g.mul(other, self.sin))
 
+    def partly_turned(self, x, width, base):
+        """The first `width` numbers of each head turned by themselves, and put back in front of the others."""
+        g, (*front, d), (cos, sin) = self.g, self.g.shapes[x], self.waves(width, base)
+        left, right = (g.slice(x, [0, 0, 0, at], [*front, width // 2]) for at in (0, width // 2))
+        first = g.plus(g.mul(g.concat([left, right], 3), cos), g.mul(g.concat([g.mul(right, g.floats(-1, [])), left], 3), sin))
+        return g.concat([first, g.slice(x, [0, 0, 0, width], [*front, d - width])], 3)
+
+    def near(self, count):
+        """The mask of a layer that sees `count` tokens, as some exporters write it: the graph compares positions and adds -10,000 outside."""
+        g, t, slots = self.g, self.t, self.s["cache"]
+        whole = lambda *numbers: g.tensor([1, 1, len(numbers)] if len(numbers) > 1 else [], TYPE.INT32, data=np.array(numbers, "<i4").tobytes())
+        at, every = g.reshape(self.positions, 1, t, 1), whole(*range(slots))
+        ends = [g.add(op, [at, whole(count)], [1, t, 1], TYPE.INT32, options=o) for op, o in ((OP.SUB, "SubOptions"), (OP.ADD, "AddOptions"))]
+        inside = [g.add(op, [every, end], [1, t, slots], TYPE.BOOL) for op, end in zip((OP.GREATER, OP.LESS), ends)]
+        inside = g.add(OP.LOGICAL_AND, inside, [1, t, slots], TYPE.BOOL)
+        return g.plus(g.add(OP.SELECT_V2, [inside, g.floats(0, []), g.floats(-1e4, [])], [1, t, slots], options="SelectV2Options"), self.mask)
+
     def attention(self, x, layer):
         g, s, t = self.g, self.s, self.t
         h, j, d, group = s["heads"], s["kv_heads"], s["head_dim"], s["heads"] // s["kv_heads"]
@@ -321,8 +367,9 @@ class _Decoder:
         def heads_first(y, n):
             return g.reshape(y, 1, n, 1, d) if t == 1 else g.transpose(g.reshape(y, 1, t, n, d), 0, 2, 1, 3)
 
-        q = self.turned(heads_first(g.product(x, f"{layer}.q"), h))
-        k = self.turned(heads_first(g.product(x, f"{layer}.k"), j))
+        turned = (lambda x: self.partly_turned(x, *s["partly"][layer])) if layer in s["partly"] else self.turned
+        q = turned(heads_first(g.product(x, f"{layer}.q"), h))
+        k = turned(heads_first(g.product(x, f"{layer}.k"), j))
         v = g.product(x, f"{layer}.v")
         like_keys = s["values_like_keys"]
         if like_keys:
@@ -333,9 +380,13 @@ class _Decoder:
         v = self.cache(f"kv_cache_v_{layer}", v, [1, j, s["cache"], d] if like_keys else [1, j, d, s["cache"]], 2 if like_keys else 3)
         q = g.reshape(g.mul(q, g.floats(d**-0.5, [])), 1, j, group * t, d)
         scores = g.add(OP.BATCH_MATMUL, [q, k], [1, j, group * t, s["cache"]], options="BatchMatMulOptions", adjY=True)
-        scores = g.plus(scores, g.concat([self.mask] * group, 2))
+        scores = g.plus(scores, g.concat([self.near(s["windows"][layer]) if layer in s["windows"] else self.mask] * group, 2))
         shares = g.add(OP.SOFTMAX, [scores], g.shapes[scores], options="SoftmaxOptions", beta=1.0)
         y = g.add(OP.BATCH_MATMUL, [shares, v], [1, j, group * t, d], options="BatchMatMulOptions", adjY=not like_keys)
+        if s["head_gates"]:
+            gate = g.product(x, f"{layer}.head_gate")
+            gate = g.reshape(g.add(OP.LOGISTIC, [gate], g.shapes[gate]), 1, t, h, g.shapes[gate][-1] // h)
+            return g.reshape(g.mul(g.transpose(g.reshape(y, 1, h, t, d), 0, 2, 1, 3), gate), 1, t, h * d)
         if t == 1:
             return g.reshape(y, 1, 1, h * d)
         return g.reshape(g.transpose(g.reshape(y, 1, h, t, d), 0, 2, 1, 3), 1, t, h * d)

@@ -38,7 +38,8 @@ from fast.errors import Refused, Unusable
 
 DONE, FAILED, UNUSABLE, REFUSED, FAULT = 0, 1, 2, 3, 4
 PACKAGES = {"numpy": "numpy", "flatbuffers": "flatbuffers", "google.protobuf": "protobuf", "litert_lm_builder": "litert-lm-builder"}
-BEFORE = "reading   the old file, and comparing its graph with a plain decoder; with a large model this takes minutes"
+BEFORE = "reading   the old file. A comparison of the whole graph with a plain decoder can take minutes."
+CAN_NOT = "This tool can not make this file faster; it stays as it is. "
 ONLY_A_GPU = (
     "nothing is wrong so far, but no GPU has answered with this file in 16 bits, and a CPU can not show that. On a machine with the GPU that "
     "it is for: python fast.py test {old} {new} --gpu. If it passes, give the file its name."
@@ -133,17 +134,17 @@ def rewrite(a, report):
     report |= plan.report()
     report["input"] = {"path": a.old, "bytes": os.path.getsize(a.old), "sha256": digest_of(a.old)}
     if not report["changed"]:
-        print(f"{FAST_ALREADY} Nothing was written.")
+        print(f"{report.get('why_not') or FAST_ALREADY} Nothing was written.")
         return DONE
     print("\n".join(plan.words(report, a.why)), flush=True)
     passed = write_and_test(a, plan, report)
     if passed is False and (line := low_scores(report.get("test", {}).get("checks", []))):
         passed = second_round(a, line, report)
     print("written   {path}, {bytes} bytes, sha256 {sha256}".format(**report["output"]))
-    if a.no_test:
+    if a.no_test and passed is not None:
         print(f"answers   not tested: python fast.py test {a.old} {a.new}")
     if passed is None:
-        why = report["why_not"] = (ONLY_A_GPU if report["test"]["passed"] else NOT_FINISHED).format(old=a.old, new=report["output"]["path"])
+        why = report["why_not"] = (ONLY_A_GPU if a.no_test or report["test"]["passed"] else NOT_FINISHED).format(old=a.old, new=report["output"]["path"])
         print(f"unchecked {why}")
     elif not passed:
         report["why_not"] = why_failed(report)
@@ -181,9 +182,12 @@ def write_and_test(a, plan, report):
 def second_round(a, line, report):
     """The same file with another attention, for a model whose scores are too low for the kernels of a GPU. The first file goes away."""
     from fast.plans import other_attention
+    from fast.rewrite import BLOCK
 
     forms = other_attention(line)
     print(f"again     that form is not for this model, so the file is written once more with {' and '.join(forms)}", flush=True)
+    if not a.form and report["form"]["decode"].get("linear_attention") == "block":
+        forms.insert(0, BLOCK)
     try:
         plan = plan_of(a, a.old, forms)
     except (Refused, Unusable) as e:
@@ -203,7 +207,10 @@ def is_right(a, plan, path, report):
     try:
         progress.step("reading the new file again")
         same = report["same_weights"] = plan.compare(path)
-        print(f"numbers   the new file, read again: {'every byte of the weights as before' if same['same'] else 'the weights are NOT as before'}", flush=True)
+        what = "every byte of the weights as before" if same["same"] else "the weights are NOT as before"
+        if same.get("lifted"):
+            what = "the same codes and the same weights after undoing the powers of two"
+        print(f"numbers   the new file, read again: {what}", flush=True)
         if same["same"] and a.json:
             progress.step("listing where every weight lies in both files")
             report["where"] = plan.where(path)
@@ -279,7 +286,9 @@ def main():
         if a.command == "look" and a.json:
             print(json.dumps({"taken": False} | no_change(str(e), exit_code(e)), indent=1))
         else:
-            front = "This tool can not make this file faster; it stays as it is. " if isinstance(e, Refused) and a.command in ("look", "file") else ""
+            front, asked = "", " and ".join(getattr(a, "form", None) or ())
+            if isinstance(e, Refused) and a.command in ("look", "file"):  # without the forms the tool may still find something to change
+                front = CAN_NOT.replace("This tool", f"With {asked} this tool") if asked else getattr(e, "front", CAN_NOT)
             print(f"{front}{e}", file=sys.stderr)
         return exit_code(e)
 

@@ -2,7 +2,12 @@
 
     Join(new, old)     one matrix product in place of several of the same vector; their rows stand behind each other
     Row(new, of)      results behind each other, as one
-    Fold(new, old)     a composite whose body holds old operators, in their order
+    Fold(new, old)     a composite whose body holds old operators, in their order; behind them it may lay a result in another way
+    Shape(new)         a RESHAPE that gives such a result of a composite the shape back that it had in the old graph
+    Lay(new, of)       a RESHAPE that gives a tensor of the old graph another shape for a composite, whose body gives it the old one back
+    Turned(new, old)   an old composite with a state that lies the other way: its body is the old operator between two TRANSPOSEs
+
+A product with a RELU behind it may stand in a body as a RELU of its own, where another product is the same but for that and its result is there.
 
 Everything is compared as in check_inplace.py: kind, version and options of every operator, name, type, shape and scales of every tensor,
 every number. A CPU without a kernel for the composite computes its body, and so the very same.
@@ -11,18 +16,22 @@ A kernel goes by the name, the attributes and the inputs of a composite and neve
 here. So a composite passes only when MEANINGS has a check for its name: check(attributes, constants, body) raises Refused where a kernel
 would compute something else than the body.
 """
+from collections import Counter
 from typing import Callable, NamedTuple
 
 import numpy as np
 from flatbuffers import flexbuffers
 from litert_lm_builder import tflite_schema_py_generated as tfl
 
-from . import gated_delta
+from . import gated_delta, short_conv
 from .errors import Refused
-from .fields import chosen, content, numbers
+from .fields import blank, chosen, content, nameless, numbers, without
 
-MEANINGS = {gated_delta.NAME: gated_delta.check}  # {name of a composite: check(Folded)}
+MEANINGS = {gated_delta.NAME: gated_delta.check, short_conv.NAME: short_conv.check}  # {name of a composite: check(Folded)}
+AGAIN = {"ADD", "SUB", "MUL", "SUM", "RESHAPE", "CAST"}  # what a body may compute once more, for operators that work for several layers
+SIZES = "shape", "shapeSignature"
 FLOAT, HALF_BYTES = tfl.TensorType.FLOAT32, tfl.TensorType.INT4
+TURN, WEIGHT = [0, 2, 1], [1, 2, 0]  # the axes of a state that lies the other way, and those of the weights that go with it
 
 
 class Join(NamedTuple):
@@ -33,6 +42,23 @@ class Join(NamedTuple):
 class Fold(NamedTuple):
     new: int  # the number of the composite in the new graph
     old: tuple  # the numbers of the operators in the old graph, in the order of the body
+
+
+class Shape(NamedTuple):
+    new: int  # the number of a RESHAPE in the new graph
+    old = ()  # it stands for no operator
+
+
+class Lay(NamedTuple):
+    new: int  # the number of a RESHAPE in the new graph
+    of: int  # the tensor of the old graph that it lays in another shape
+    old = ()  # it stands for no operator
+
+
+class Turned(NamedTuple):
+    new: int  # the number of a composite in the new graph
+    old: tuple  # the number of the same one in the old graph, alone. A state goes in and comes out, [1, a, b] there and [1, b, a] here
+    weight: object = None  # its weights, for the edit that turns them; the proof reads its own
 
 
 class Row(NamedTuple):
@@ -57,17 +83,24 @@ class Folded(NamedTuple):
 class Parts:
     """The proofs of one graph. `values` gives for tensors of the new graph the tensor of the old one that has the same value."""
 
-    def __init__(self, comparison, old, new, pair, back, where):
-        self.c, self.pair, self.back, self.where = comparison, pair, back, where
+    def __init__(self, comparison, old, new, pair, back, where, states=frozenset()):
+        self.c, self.pair, self.back, self.where, self.states = comparison, pair, back, where, states
         (_, self.old_tensors, self.before), (_, self.new_tensors, self.after) = old, new
         self.makes = {t: op for op in self.before for t in numbers(op, "Outputs")}
         self.makes_new = {t: op for op in self.after for t in numbers(op, "Outputs")}
         self.values = {}
-        self.joined, self.results = {}, set()  # {result of a Join or a Row: {(first number, count): old tensor}}, and all such results
+        self.joined = {}  # {a tensor that holds results behind each other: {(first number, count): old tensor}}
+        self.shaped = {}  # {a result of a composite: the old tensor with the same numbers in another shape}
+        self.laid = {}  # {an input of a composite, or of a Row: the same}
+        self.results = set()  # all tensors of both kinds
 
     def prove(self, proofs):
         for p in proofs:
-            (self.join if isinstance(p, Join) else self.row if isinstance(p, Row) else self.fold)(p)
+            {Join: self.join, Row: self.row, Shape: self.old_shape, Lay: self.lay, Turned: self.turned}.get(type(p), self.fold)(p)
+        ends = Counter(t for op in self.before for get in ("Inputs", "Outputs") for t in numbers(op, get) if t in self.states)
+        own = [t for p in proofs if isinstance(p, Turned) for get in ("Inputs", "Outputs") for t in numbers(self.before[p.old[0]], get) if t in self.states]
+        if sorted(own) != sorted(self.states) or ends != Counter(own):
+            self.differ("somebody else reads or makes a state that lies the other way")
         for t, parts in self.joined.items():
             if parts:
                 self.differ(f"nothing cuts the tensor {self.new_tensors[t].Name().decode()} into its old parts")
@@ -86,9 +119,22 @@ class Parts:
         return t, types
 
     def truth(self, t):
-        """Whether a tensor of the new graph holds nothing but 0 and 1: RESHAPE and CAST alone have made it, out of truth values."""
-        old = self.back.get(t, -1)
-        return old >= 0 and self.origin(old)[1][-1] == tfl.TensorType.BOOL
+        """Whether a tensor of the new graph holds nothing but 0 and 1: it is made of truth values, and of constants that are 0 or 1, and nothing has
+        changed them on the way."""
+        old = self.laid.get(t, self.back.get(t, -1))
+        return old >= 0 and self._only_truth(old)
+
+    def _only_truth(self, t):
+        op, tensor = self.makes.get(t), self.old_tensors[t]
+        if tensor.Type() == tfl.TensorType.BOOL:
+            return True
+        if op is None:
+            have = self.floats(self.c.old, tensor)
+            return have is not None and set(have.tolist()) in ({0.0}, {1.0}, {0.0, 1.0})
+        kind, ins = self.c.old.codes[op.OpcodeIndex()], numbers(op, "Inputs")
+        if kind == "CONCATENATION":
+            return not chosen(op, "builtinOptions", "BuiltinOptions").FusedActivationFunction() and all(map(self._only_truth, ins))
+        return kind in ("RESHAPE", "CAST") and self._only_truth(ins[0])
 
     def added(self, t):
         """What the matrix product that makes a tensor of the new graph adds to each row, or None; for a Row the numbers of all its parts."""
@@ -104,6 +150,25 @@ class Parts:
         return have
 
     # Several products become one
+
+    def same_but_relu(self, plain, other):
+        """Whether two products of the old graph have the same options and inputs, but for a RELU behind the second one."""
+        c, relu = self.c, tfl.ActivationFunctionType.RELU
+        one, two = (chosen(op, "builtinOptions", "BuiltinOptions") for op in (plain, other))
+        if c.old.codes[plain.OpcodeIndex()] != "FULLY_CONNECTED" or one is None or two is None or (one.FusedActivationFunction(), two.FusedActivationFunction()) != (0, relu):
+            return False
+        but = lambda kind, field, value: None if field == "fusedActivationFunction" or kind == "Operator" and field in ("inputs", "outputs", "intermediates") else value
+        a, b = numbers(plain, "Inputs"), numbers(other, "Inputs")
+        if content(plain, but) != content(other, but) or len(a) != len(b) or a[0] != b[0]:
+            return False
+        return all(x == y or x >= 0 and y >= 0 and self._same_constant(self.old_tensors[x], self.old_tensors[y]) for x, y in zip(a[1:], b[1:]))
+
+    def _same_constant(self, x, y):
+        c = self.c
+        if nameless(x) != nameless(y) or c.tensor(x)[1] or c.tensor(y)[1] or bool(x.ExternalBuffer()) != bool(y.ExternalBuffer()):
+            return False
+        a, b = self._weight(c.old, x), self._weight(c.old, y)
+        return a is not None and b is not None and (a == b or a.count == b.count and all(bytes(p) == bytes(q) for p, q in zip(a.pieces(), b.pieces())))
 
     def join(self, p):
         c, new = self.c, self.after[p.new]
@@ -172,6 +237,23 @@ class Parts:
         if not np.array_equal(bits(np.concatenate(parts)), bits(have)):
             self.differ(f"{what}: the numbers that they add")
 
+    def same_constant(self, old, new):
+        """Whether a constant in a body is this one of the old graph."""
+        c, name = self.c, old.Name().decode()
+        if not any(p for p in (c.old.inside[old.Buffer()], old.ExternalBuffer())):
+            return False
+        x, y = c.tensor(old), c.tensor(new)
+        if x != y or x[1]:  # scales that are tensors themselves are not followed into a body
+            return False
+        c.constant(old.Buffer(), new.Buffer(), name)
+        c.weight(old.ExternalBuffer(), new.ExternalBuffer(), name)
+        return True
+
+    def whole_numbers(self, tensor):
+        """The numbers of a constant of the new graph, or None if it holds none of this type."""
+        place = self.c.new.inside[tensor.Buffer()]
+        return None if tensor.Type() != tfl.TensorType.INT32 or place is None else np.frombuffer(b"".join(bytes(p) for p in place.pieces()), "<i4").tolist()
+
     @staticmethod
     def floats(graph, tensor):
         """The numbers of a constant of 32-bit floats, else None."""
@@ -190,11 +272,12 @@ class Parts:
         if self.c.new.codes[op.OpcodeIndex()] != "CONCATENATION" or not last:
             self.differ(f"{what} does not put its inputs behind each other")
         for t in numbers(op, "Inputs"):
-            inside = self.joined.pop(t, None) if t in self.results else {(0, shape(self.new_tensors[t])[-1]): left[0] if left else -1}
+            size = shape(self.new_tensors[t])[-1]
+            inside = {(0, size): self.laid[t]} if t in self.laid else self.joined.pop(t, None) if t in self.results else {(0, size): left[0] if left else -1}
             if not inside:
                 self.differ(f"{what} holds a joined result that is used already")
             for (start, size), old in sorted(inside.items()):
-                if not left or left.pop(0) != old or t not in self.results and not self.pair(old, t):
+                if not left or left.pop(0) != old or t not in self.results and t not in self.laid and not self.pair(old, t):
                     self.differ(f"{what} holds something else")
                 parts[at + start, size] = old
             at += shape(self.new_tensors[t])[-1]
@@ -204,6 +287,37 @@ class Parts:
             self.differ(f"{what} is not complete")
         self.joined[out] = parts
         self.results.add(out)
+
+    # A result gets its old shape back
+
+    def old_shape(self, p):
+        op, what = self.after[p.new], f"the RESHAPE {p.new}"
+        ins, outs = numbers(op, "Inputs"), numbers(op, "Outputs")
+        old = self.shaped.get(ins[0]) if len(ins) == 2 else None
+        if self.c.new.codes[op.OpcodeIndex()] != "RESHAPE" or len(outs) != 1 or old is None or not self.pair(old, outs[0]):
+            self.differ(f"{what} does not give an old result back")
+        self._says_its_shape(ins[1], outs[0], what)
+        self.values[outs[0]] = old
+
+    def lay(self, p):
+        """For a composite or a row; not the old shape again, so that nobody can take the one for the other."""
+        op, what = self.after[p.new], f"the RESHAPE {p.new}"
+        ins, outs = numbers(op, "Inputs"), numbers(op, "Outputs")
+        if self.c.new.codes[op.OpcodeIndex()] != "RESHAPE" or len(ins) != 2 or len(outs) != 1 or not self.pair(p.of, ins[0]):
+            self.differ(f"{what} does not take the old tensor {self.old_tensors[p.of].Name().decode()}")
+        a, b = self.old_tensors[p.of], self.new_tensors[outs[0]]
+        if nameless(a, *SIZES) != nameless(b, *SIZES) or np.prod(shape(a)) != np.prod(shape(b)) or shape(a) == shape(b):
+            self.differ(f"{what}: the type or the size of its result")
+        self._says_its_shape(ins[1], outs[0], what)
+        self.laid[outs[0]] = p.of
+
+    def _says_its_shape(self, t, out, what):
+        """The shape that a RESHAPE is told is that of its result."""
+        size, place = self.new_tensors[t], self.c.new.inside[self.new_tensors[t].Buffer()]
+        if size.Type() != tfl.TensorType.INT32 or place is None or t in self.makes_new:
+            self.differ(f"{what} has no constant for its shape")
+        if np.frombuffer(b"".join(bytes(x) for x in place.pieces()), "<i4").tolist() != shape(self.new_tensors[out]):
+            self.differ(f"{what} gives another shape than it says")
 
     # Operators become the body of a composite
 
@@ -220,18 +334,73 @@ class Parts:
         for n, b in zip(ins, inner):
             if nameless(self.new_tensors[n]) != nameless(tensors[b]):
                 self.differ(f"{what} and its body do not have the same input {b}")
-        reader = _Body(self, dict(zip(inner, ins)), tensors, p.old, what)
-        left = list(p.old)
+        left = [*getattr(p, "again", ()), *p.old]
+        if any(c.old.codes[self.before[i].OpcodeIndex()] not in AGAIN for i in getattr(p, "again", ())):
+            self.differ(f"{what} computes something once more that may be there only once")
+        reader, last = _Body(self, dict(zip(inner, ins)), tensors, left, what), set(numbers(body, "Outputs"))
         for number, inside in enumerate(operators):
             kind = c.new.codes[inside.OpcodeIndex()]
-            if not reader.cuts(inside, kind) and not reader.again(inside, kind):
-                if not left:
-                    self.differ(f"{what} has in its body the operator {number}, which the old graph does not have there")
-                reader.same(self.before[left.pop(0)], inside)
+            if reader.cuts(inside, kind) or reader.again(inside, kind) or not left and reader.lays(inside, kind, last):
+                continue
+            if not left:
+                self.differ(f"{what} has in its body the operator {number}, which the old graph does not have there")
+            old = self.before[left.pop(0)]
+            if not reader.apart(old, inside, kind):
+                reader.same(old, inside)
         if left:
             self.differ(f"{what} leaves out the operators {', '.join(map(str, left))}")
         reader.finish(numbers(body, "Outputs"), numbers(op, "Outputs"))
         self._meaning(name, options, ins, [k for k, b in enumerate(inner) if b not in reader.read])
+
+    # A state lies the other way
+
+    def turned(self, p):
+        """The same composite with the same attributes. In its body stands the old operator, which reads and makes the state in the old order.
+        Its weights are a constant there; outside they lie in the order that goes with the state."""
+        c, old, op, what = self.c, self.before[p.old[0]], self.after[p.new], f"operator {p.new}"
+        options = chosen(op, "builtinOptions2", "BuiltinOptions2")
+        if len(p.old) != 1 or not isinstance(options, tfl.StableHLOCompositeOptions) or c.operator(c.old, old) != c.operator(c.new, op):
+            self.differ(f"{what} is not the composite in whose place it stands")
+        name = options.Name().decode()
+        what, (body, tensors, operators) = f"the composite {name} ({what})", c.read(1, options.DecompositionSubgraphIndex())
+        kinds = [c.new.codes[o.OpcodeIndex()] for o in operators]
+        if kinds != ["TRANSPOSE", "STABLEHLO_COMPOSITE", "TRANSPOSE"] or c.operator(c.new, operators[1]) != c.operator(c.old, old):
+            self.differ(f"the body of {what} is not the old operator between two TRANSPOSEs")
+        for x, y in zip(c.bodies_of(old), c.bodies_of(operators[1]), strict=True):
+            c.body(x, y, what)
+        ends = [[numbers(o, get) for o in (old, op, body, operators[1])] for get in ("Inputs", "Outputs")]
+        places = [[k for k, t in enumerate(some[0]) if t in self.states] for some in ends]
+        if any(len({*map(len, some)}) != 1 or len(at) != 1 or min(map(min, some)) < 0 for some, at in zip(ends, places)):
+            self.differ(f"{what} does not fit its body")
+        (before, after, ports, middle), (made, makes, results, inner), ((i,), (o,)) = *ends, places
+        (x, came), (goes, y) = ([numbers(operators[n], get) for get in ("Inputs", "Outputs")] for n in (0, 2))
+        turns = (x[0], came) == (ports[i], [middle[i]]) and (goes[0], y) == (inner[o], [results[o]])
+        if not turns or any(len(t) != 2 or self.whole_numbers(tensors[t[1]]) != TURN for t in (x, goes)):
+            self.differ(f"{what} does not exchange the axes of its state on the way in and out")
+        alike = [(self.new_tensors[t], tensors[b]) for t, b in zip(after + makes, ports + results)]
+        alike += [(self.old_tensors[before[i]], tensors[middle[i]]), (self.old_tensors[made[o]], tensors[inner[o]])]
+        if any(nameless(a) != nameless(b) for a, b in alike) or any(a != b for n, (a, b) in enumerate(zip(inner, results)) if n != o):
+            self.differ(f"{what} and its body do not have the same inputs and results")
+        weights = [n for n, (a, b) in enumerate(zip(middle, ports)) if n != i and a != b]
+        for n, (a, b) in enumerate(zip(before + made, after + makes)):
+            if n in weights:
+                if not self.same_constant(self.old_tensors[a], tensors[middle[n]]) or not self._same_weights(self.old_tensors[a], self.new_tensors[b]):
+                    self.differ(f"{what}: its weights {self.old_tensors[a].Name().decode()}")
+            elif not self.pair(a, b):
+                self.differ(f"{what} reads or makes something else than {self.old_tensors[a].Name().decode()}")
+        self.values |= dict(zip(makes, made))
+        once = [*ports, *came, *inner, *y]  # what comes in and what an operator makes
+        if len(set(once)) != len(once) or len({*once, *middle, x[1], goes[1]}) != len(tensors):
+            self.differ(f"{what} has a tensor in its body that nothing uses, or one that is made twice")
+        self._meaning(name, options, after, weights)
+
+    def _same_weights(self, old, new):
+        """Whether a constant holds the numbers of the old one, with its axes in the order WEIGHT."""
+        place, have, sizes = self._weight(self.c.old, old), self.floats(self.c.new, new), ("shape", "shapeSignature")
+        if old.Type() != FLOAT or place is None or have is None or nameless(old, *sizes) != nameless(new, *sizes):
+            return False
+        want = np.frombuffer(b"".join(bytes(p) for p in place.pieces()), "<f4").reshape(shape(old)).transpose(WEIGHT)
+        return shape(new) == list(want.shape) and want.tobytes() == have.tobytes()
 
     def _meaning(self, name, options, ins, unread):
         if name not in MEANINGS:
@@ -252,6 +421,8 @@ class _Body:
     def __init__(self, parts, outer, tensors, old, what):
         self.p, self.c, self.outer, self.tensors, self.what = parts, parts.c, outer, tensors, what
         self.value, self.read, self.used = {}, set(), set(outer)
+        self.rows, self.shaped = {}, {}  # results of the body that are laid in another way than in the old graph, see `lays`
+        self.laid = {}  # {a part that was cut out of a row: the old tensor with the same numbers in another shape}
         made = {t for i in old for t in numbers(parts.before[i], "Outputs")}
         self.wanted = {t for i in old for t in numbers(parts.before[i], "Inputs")} - made - {-1}  # what the old operators read from outside
 
@@ -270,12 +441,26 @@ class _Body:
             self.p.differ(f"{self.what} cuts a joined result at another place")
         self.read.add(ins[0])
         self.used |= {*ins, *outs}
-        self._made(old, outs[0])
+        laid = next((t for t, of in self.p.laid.items() if of == old), None)
+        if laid is None:
+            self._made(old, outs[0])
+        elif nameless(self.tensors[outs[0]]) == nameless(self.p.new_tensors[laid]):
+            self.laid[outs[0]] = old  # it has the shape of the row, and a RESHAPE has to follow
+        else:
+            self.p.differ(f"{self.what} cuts a part in another shape than it has")
         return True
 
     def again(self, op, kind):
-        """Whether this is a RESHAPE that gives an input the shape of another old tensor with the same numbers, as one mask in two shapes."""
+        """Whether this is a RESHAPE that gives an input the shape of another old tensor with the same numbers, as one mask in two shapes, or gives a laid one its shape back."""
         ins, outs = numbers(op, "Inputs"), numbers(op, "Outputs")
+        laid = self.laid.get(ins[0], self.p.laid.get(self.outer.get(ins[0]))) if ins else None
+        if kind == "RESHAPE" and (len(ins), len(outs)) == (2, 1) and laid is not None:
+            if self._whole_numbers(ins[1]) != shape(self.tensors[outs[0]]):
+                self.p.differ(f"{self.what} gives an input another shape than it says")
+            self.read.add(ins[0])
+            self.used |= {*ins, *outs}
+            self._made(laid, outs[0])
+            return True
         same = self.p.back.get(self.outer.get(ins[0]) if ins else None)  # the old tensor of this input
         if kind != "RESHAPE" or (len(ins), len(outs)) != (2, 1) or same is None or same < 0:
             return False
@@ -292,11 +477,43 @@ class _Body:
                 return True
         return False
 
+    def lays(self, op, kind, results):
+        """Whether this is an operator behind all old ones that only lays their results in another way: behind each other, or in another shape."""
+        ins, outs = numbers(op, "Inputs"), numbers(op, "Outputs")
+        if kind not in ("CONCATENATION", "RESHAPE") or len(outs) != 1 or outs[0] not in results or outs[0] in self.value:
+            return False
+        parts, out = ins if kind == "CONCATENATION" else ins[:1], self.tensors[outs[0]]
+        size, sizes = shape(out), [shape(self.tensors[t]) for t in parts]
+        if any(t not in self.value or t in self.outer or nameless(self.tensors[t], *SIZES) != nameless(out, *SIZES) for t in parts):
+            self.p.differ(f"{self.what} gives back something that the old operators did not make")
+        if kind == "RESHAPE":
+            if len(ins) != 2 or self._whole_numbers(ins[1]) != size or np.prod(size) != np.prod(sizes[0]):
+                self.p.differ(f"{self.what} gives a result another shape than it says")
+            self.shaped[outs[0]] = self.value[ins[0]]
+        else:
+            options = chosen(op, "builtinOptions", "BuiltinOptions")
+            last = isinstance(options, tfl.ConcatenationOptions) and options.Axis() in (-1, len(size) - 1) and not options.FusedActivationFunction()
+            ends = np.cumsum([0] + [s[-1] for s in sizes]).tolist()
+            if not last or any(s[:-1] != size[:-1] for s in sizes) or ends[-1] != size[-1]:
+                self.p.differ(f"{self.what} does not put its results behind each other")
+            self.rows[outs[0]] = {(at, s[-1]): self.value[t] for at, s, t in zip(ends, sizes, parts)}
+        self.used |= {*ins, *outs}
+        return True
+
+    def apart(self, old, op, kind):
+        """Whether this is the RELU behind an old product as an operator of its own. It takes the result of another product, which is the same but for the RELU."""
+        ins, outs = numbers(op, "Inputs"), numbers(op, "Outputs")
+        if kind != "RELU" or self.c.old.codes[old.OpcodeIndex()] != "FULLY_CONNECTED" or (len(ins), len(outs)) != (1, 1):
+            return False
+        plain = self.p.makes.get(self.value.get(ins[0]))
+        if plain is None or not self.p.same_but_relu(plain, old):
+            self.p.differ(f"{self.what}: the RELU in its body does not stand behind the product of the old graph")
+        self.used |= {*ins, *outs}
+        self._made(numbers(old, "Outputs")[0], outs[0])
+        return True
+
     def _whole_numbers(self, t):
-        place = self.c.new.inside[self.tensors[t].Buffer()]
-        if self.tensors[t].Type() != tfl.TensorType.INT32 or place is None or t in self.outer:
-            return None
-        return np.frombuffer(b"".join(bytes(p) for p in place.pieces()), "<i4").tolist()
+        return None if t in self.outer else self.p.whole_numbers(self.tensors[t])
 
     def same(self, old, new):
         c, what = self.c, f"{self.what}: {self.c.old.codes[old.OpcodeIndex()]} in its body"
@@ -322,23 +539,12 @@ class _Body:
         self.used.add(new)
         if new not in self.value:
             if (n := self.outer.get(new)) is None:  # a constant of the body
-                if not self._constant(self.p.old_tensors[old], self.tensors[new]):
+                if not self.p.same_constant(self.p.old_tensors[old], self.tensors[new]):
                     return False
             elif n in self.p.results or self.p.values.get(n, old) != old or not self.p.pair(old, n):
                 return False
             self.value[new] = old
         return self.value[new] == old
-
-    def _constant(self, old, new):
-        c, name = self.c, old.Name().decode()
-        if not any(p for p in (c.old.inside[old.Buffer()], old.ExternalBuffer())):
-            return False
-        x, y = c.tensor(old), c.tensor(new)
-        if x != y or x[1]:  # scales that are tensors themselves are not followed into a body
-            return False
-        c.constant(old.Buffer(), new.Buffer(), name)
-        c.weight(old.ExternalBuffer(), new.ExternalBuffer(), name)
-        return True
 
     def _made(self, old, new):
         if new in self.value or new in self.outer or self.c.tensor(self.p.old_tensors[old]) != self.c.tensor(self.tensors[new]):
@@ -346,9 +552,16 @@ class _Body:
         self.value[new] = old
 
     def finish(self, inner, outer):
-        if len(inner) != len(outer) or not outer or any(b not in self.value or b in self.outer for b in inner):
+        laid = self.rows | self.shaped
+        if len(inner) != len(outer) or not outer or len(set(inner)) != len(inner) or any(b not in self.value and b not in laid or b in self.outer for b in inner):
             self.p.differ(f"{self.what} does not fit the results of its body")
         for b, n in zip(inner, outer):
+            if b in laid:
+                if nameless(self.p.new_tensors[n]) != nameless(self.tensors[b]):
+                    self.p.differ(f"{self.what}: its result {self.p.new_tensors[n].Name().decode()}")
+                (self.p.joined if b in self.rows else self.p.shaped)[n] = laid[b]
+                self.p.results.add(n)
+                continue
             if not self.p.pair(self.value[b], n):
                 self.p.differ(f"{self.what}: its result {self.p.new_tensors[n].Name().decode()}")
             self.p.values[n] = self.value[b]
@@ -362,22 +575,6 @@ def shape(tensor):
 
 def bits(values):
     return np.asarray(values).view("u1")
-
-
-def without(kind, *fields):
-    """For `content`: some fields of one kind of table do not count."""
-    return lambda k, field, value: None if k == kind and field in fields else value
-
-
-def blank(tensor):
-    """What two tensors have in common that differ in their rows only."""
-    cut = {"Tensor": ("name", "shape", "shapeSignature", "buffer", "externalBuffer"), "QuantizationParameters": ("scale", "zeroPoint")}
-    return content(tensor, lambda kind, field, value: None if field in cut.get(kind, ()) else value)
-
-
-def nameless(tensor, *more):
-    """A tensor without its name and its numbers."""
-    return content(tensor, without("Tensor", "name", "buffer", "externalBuffer", "isVariable", *more))
 
 
 def same_rows(olds, new):

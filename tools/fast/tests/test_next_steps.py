@@ -6,7 +6,7 @@ import sys
 import tempfile
 import unittest
 import urllib.error
-from contextlib import redirect_stderr
+from contextlib import nullcontext, redirect_stderr
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -139,9 +139,25 @@ class Names(unittest.TestCase):
 class Server(unittest.TestCase):
     """A server that gives a few bytes now and then, and one that has no time."""
 
-    def reply(self, pieces):
+    @staticmethod
+    def reply(pieces):
         pieces = iter([*pieces, b""])
         return SimpleNamespace(read1=lambda size: next(pieces))
+
+    @classmethod
+    def ranges(cls, data, reads):
+        """Serve byte ranges of a file and record the intervals sent."""
+        def serve(request, timeout):
+            first, last = map(int, request.headers["Range"].removeprefix("bytes=").split("-"))
+            end = min(last + 1, len(data))
+            reads.append((first, end))
+            reply = cls.reply([data[first:end]])
+            reply.status = 206
+            reply.headers = {"Content-Range": f"bytes {first}-{end - 1}/{len(data)}"}
+            reply.geturl = request.get_full_url
+            return nullcontext(reply)
+
+        return mock.patch("fast.container.urllib.request.urlopen", side_effect=serve)
 
     def test_in_time(self):
         self.assertEqual(in_time(self.reply([b"ab", b"c"])), b"abc")

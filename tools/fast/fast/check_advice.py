@@ -2,6 +2,7 @@
 
 ISSUE = "if this tool wrote the new one, open an issue with the output of: python fast.py test OLD NEW --json"
 KEEP = f"keep the old file; {ISSUE}"
+OLD_ANGLES = "`--form rotation.computed` keeps the old way of computing the angles; in this test the new file then gives the same scores as the old one"
 MODEL_ISSUE = "open an issue with the name of the model and the report that --json REPORT writes"
 
 FOR_TWO_FILES = {

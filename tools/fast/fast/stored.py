@@ -92,6 +92,27 @@ class StoredMatrix(Stored):
         return self._rows(self.scales_at, (self.shape[1] // self.block if self.block else 1) * self.scale_bits // 8, start, count)
 
 
+class StoredFilter(StoredMatrix):
+    """Four time rows of signed bytes. Each scale belongs to one channel across the four rows."""
+
+    def _scales(self, graph, whole):
+        t = self.tensor
+        q = t.quantization
+        if (t.type != "INT8" or len(t.shape) != 4 or t.shape[:3] not in ((1, 1, 4), (1, 4, 1))
+                or not q or q.number(4, "B") or q.number(6) != 3 or q.vector(2)[1] != t.shape[-1]
+                or q.vector(3)[1] not in (0, t.shape[-1]) or np.any(q.numbers(3, "<i8"))):
+            raise Refused("The convolution filter needs four rows of signed bytes with one scale per channel and zero points of zero.")
+        scales = q.numbers(2, "<f4")
+        if not (np.isfinite(scales) & (scales > 0)).all():
+            raise Refused("The scales of the convolution filter must be positive finite numbers.")
+        self.block, self.scale_bits = 4, 32
+        self.scales_at, _ = q.vector(2)
+
+    def floats(self):
+        channels = np.frombuffer(self.scales(0, 1), "<f4")
+        return (np.frombuffer(self.codes(0, 1), "i1").reshape(4, -1) * channels).ravel()
+
+
 class StoredRow(Stored):
     """A row of 32-bit numbers: the gain of a norm or a bias. `runs` counts its numbers, as if each were a row."""
 

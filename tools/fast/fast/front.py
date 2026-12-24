@@ -6,10 +6,15 @@ to the hidden state behind some layers. So the layers get from outside the hidde
 vectors that are added. The operators are not understood here, and need not be: they are copied one by one, with their numbers, and only the
 layers are written anew.
 
+Where the position alone decides on cosine and sine, the operators that make them are not copied: they are run for every position, and the new graph
+looks up what they give. A GPU that computes in 16 bits keeps the digits of a cosine, but not those of a large angle.
+
     front = Front(model, tables, config)
     front.values(rows, places)     what the layers get for some tokens, by the operators of the old graph `decode`, as reference.decoder takes it
     front.prove()                  every other graph of the file gives them the same, at every position
     front.copy(name, g, ports)     the same operators in a new graph
+    front.table                    cosine and sine for every position, where a new graph can look them up
+    front.of_new(model)            what the layers of a new model get
     front.compare(model, tables)   finds every operator in the finished graph, number by number, and that the layers there take what these make
 """
 import hashlib
@@ -25,7 +30,7 @@ from .flow import Flow
 from .graph import NUMPY
 from .old_graph import constant
 from .roles import PORT, first_state, hidden_values, products
-from .rotation import factors_of
+from .rotation import LOOKUPS, both_of, factors_of
 from .simulate import Part, random
 
 LARGE = 1 << 20  # bytes of a constant from which on it is a weight of the model, and no number of an operator in front of the layers
@@ -87,6 +92,7 @@ class Handed:
         self.hidden = tensors([start]) if config.input_width else []
         turn = heads_turned_by(flow, factors_of(flow, hidden_values(flow)[1]), config.head_dim) if config.given_rotation else ()
         self.turn = tensors(sorted(turn))
+        self.in_one_row = len(turn) == 1 and flow.maker[min(turn)].kind in LOOKUPS  # as the writer looks up cosine and sine for q and k in one
         between = {layer: flow.tensors[x] for layer, x in sorted(vectors_between(flow).items())}
         last = config.layers - 1  # nobody reads the hidden state behind the last layer of a prompt
         if {*between, last} != {*config.vectors_between, last}:
@@ -97,13 +103,19 @@ class Handed:
 
     def _cosine_first(self, head_dim):
         """At position 0, and for a vector of zeros, the cosine is 1 and the sine 0."""
-        if len(self.turn) != 2 or any(t.shape[-1] != head_dim or np.prod(t.shape) != self.tokens * head_dim for t in self.turn):
+        widths = [head_dim // 2 * 3 + 4] if self.in_one_row else [head_dim] * 2
+        if [t.shape[-1] for t in self.turn] != widths or any(np.prod(t.shape) != self.tokens * t.shape[-1] for t in self.turn):
             raise Refused(f"The layers of {self.signature.name} do not all turn their heads by the same cosine and sine, one row for every token.")
-        a, b = Part(self.signature, self.turn).values(embeddings=np.zeros((self.tokens, self.width)), input_pos=np.zeros(self.tokens, np.int64))
+        a, b = self.pair(Part(self.signature, self.turn).values(embeddings=np.zeros((self.tokens, self.width)), input_pos=np.zeros(self.tokens, np.int64)))
         if np.all(a == 0) and np.all(b == 1):
             self.turn.reverse()
         elif not (np.all(a == 1) and np.all(b == 0)):
             raise Refused("The heads are turned by numbers that are not 1 and 0 at position 0, so they are not the cosine and sine of an angle.")
+
+    def pair(self, turn):
+        """Cosine and sine [T, D] from the values of `self.turn`."""
+        rows = [x.reshape(self.tokens, -1) for x in turn]
+        return both_of(rows[0]) if self.in_one_row else rows
 
     @cached_property
     def part(self):
@@ -118,8 +130,10 @@ class Handed:
 
     def everything(self, rows, places, at):
         """What it makes for its tokens from position `at` on, as one list."""
-        some = slice(at, at + self.tokens)
-        return [x.reshape(self.tokens, -1) for x in self.part.values(embeddings=rows[some], input_pos=places[some])]
+        some, first, end = slice(at, at + self.tokens), len(self.hidden), len(self.hidden) + len(self.turn)
+        found = self.part.values(embeddings=rows[some], input_pos=places[some])
+        found[first:end] = self.pair(found[first:end])
+        return [x.reshape(self.tokens, -1) for x in found]
 
     def values(self, rows, places):
         """(hidden state [T, N] or None, (cosine, sine) [T, D] or None, {layer: [T, N]}) for as many tokens as the graph takes."""
@@ -135,11 +149,43 @@ class Front:
     def __init__(self, model, tables, config):
         self.config, self._open = config, tables
         self.handed = {name: Handed(model.signature(name), config) for name in model.signature_names}
+        self.computed = False  # `--form rotation.computed`: the operators that make cosine and sine are copied even where a table could hold what they give
         self.asked = None, ()  # the last graph that operators() was asked about: the proof asks for each several times, one after the other
 
     @cached_property
     def tables(self):
         return self._open()
+
+    @cached_property
+    def table(self):
+        """Cosine and sine [positions, D / 2] as numbers of 32 bits, where the position alone decides on them, so that a new graph can look them up; else None."""
+        c, decode = self.config, self.handed["decode"]
+        part = Part(decode.signature, decode.turn)
+        if set(part.ports) != {"input_pos"} or c.cache % 2:  # an odd length only holds the place of another one, and a table needs one of its own
+            return None
+        rows = [decode.pair(part.values(input_pos=np.array([at]))) for at in range(c.cache)]
+        return tuple(np.concatenate(x)[:, : c.head_dim // 2].astype("f4").astype("f8") for x in zip(*rows))
+
+    @property
+    def looks_up(self):
+        """Whether the new graphs look them up."""
+        return self.table is not None and not self.computed
+
+    def of_new(self, model):
+        """What the layers of a new model get: the same, or cosine and sine of `table`. It is shown here that every graph looks up these, at every position; the
+        comparison with the plain decoder runs it at a few of them only."""
+        if not self.looks_up:
+            return self
+        self.prove(model)
+        return LookedUp(self)
+
+    def _kept(self, handed):
+        """The hidden state, and cosine and sine if a new graph does not look them up."""
+        return [*handed.hidden, *(() if self.looks_up else handed.turn)]
+
+    def _copied(self, handed):
+        """The operators that go into a new graph as they are."""
+        return Part(handed.signature, [*self._kept(handed), *handed.between.values()]).operators
 
     @property
     def kinds(self):
@@ -163,11 +209,14 @@ class Front:
         c, text = self.config, []
         if c.input_width:
             text.append(f"The input `embeddings` has {c.input_width:,} numbers for a token: its vector of {c.hidden:,}, and behind it more, as in models that read pictures.")
-        if c.given_rotation:
+        if self.looks_up:
+            text.append("The heads are turned by angles that are no position times a frequency, as for a picture that always stands at the same place. The new graph looks up their cosine and sine.")
+        elif c.given_rotation:
             text.append("The heads are turned by a cosine and sine that operators in front of the layers make, and not by the position times a frequency.")
         if c.vectors_between:
             text.append(f"Further vectors of the input are added behind the layers {', '.join(map(str, c.vectors_between))}.")
-        text.append(f"This tool does not know these {len(self.kinds)} operators: it copies them one by one and writes only the layers anew.")
+        if copied := self._copied(self.handed["decode"]):
+            text.append(f"This tool does not know these {len(copied)} operators: it copies them one by one and writes only the layers anew.")
         return " ".join([*text, "Ask both files about a picture before you use the new one."])
 
     def values(self, rows, places):
@@ -185,16 +234,19 @@ class Front:
         if any(np.abs(x[:, :half] - x[:, half:]).max() > CLOSE for x in (cosine, sine)):
             raise Refused("The graph turns the two halves of a head by different numbers, so they are not the cosine and sine of an angle.")
 
-    def prove(self):
+    def prove(self, new=None):
         """Shows that every graph makes the same for a token, at every position of the context: these operators may tell positions apart by comparisons,
         so no position speaks for another. A flag may be one of the numbers behind the vector, so these are random numbers first, and then all
         of them 0 or 1. Graphs of a few tokens have to be run very often; with 0 and 1 they only see some of the positions.
+        `new` is a model that was written anew: its graphs are held against the old ones, and what they look up against `table`.
         Returns the largest difference."""
         progress.part("the operators in front of the layers, at every position")
         c, worst = self.config, 0.0
         places, rows = np.arange(c.cache), random("rows in front", (c.cache, c.input_width or c.hidden))
         longest = max(self.handed.values(), key=lambda handed: handed.tokens)
-        for fill in (None, 0.0, 1.0):
+        graphs = {name: Handed(new.signature(name), c) for name in new.signature_names} if new else self.handed
+        turn = slice(len(longest.hidden), len(longest.hidden) + 2)
+        for fill in (None, 0.0, 1.0) if c.input_width else (None,):
             if fill is not None:
                 rows[:, c.hidden :] = fill
             right = [np.empty((c.cache, x.shape[1])) for x in longest.everything(rows, places, 0)]
@@ -202,12 +254,14 @@ class Front:
                 for all_of_it, x in zip(right, longest.everything(rows, places, at)):
                     all_of_it[at : at + len(x)] = x
             if longest.turn:
-                self._halves(*right[len(longest.hidden) :][:2])
-            for name, handed in self.handed.items():
+                self._halves(*right[turn])
+            if new and self.looks_up:
+                right[turn] = [np.tile(t, 2) for t in self.table]
+            for name, handed in graphs.items():
                 often = 1 if fill is None or handed.tokens >= FEW else max(1, c.cache // handed.tokens // SOME)
                 for at in handed.starts(c.cache)[::often]:
                     found = handed.everything(rows, places, at)
-                    worst = max(worst, *(float(np.abs(x - y[at : at + len(x)]).max()) for x, y in zip(found, right)))
+                    worst = max([worst, *(float(np.abs(x - y[at : at + len(x)]).max()) for x, y in zip(found, right, strict=True))])
                     if not worst <= CLOSE:
                         raise Refused(f"In front of its layers the graph {name} makes something else than {longest.signature.name} (positions from {at} on).")
         return worst
@@ -224,18 +278,31 @@ class Front:
         found = {}
         for name, handed in self.handed.items():
             old, new = (Fingerprints(t, name) for t in (self.tables, tables))
-            own, there = {id(o) for o in handed.part.operators}, set(new.of_operators.values())
+            own, there = {id(o) for o in self._copied(handed)}, set(new.of_operators.values())
             wanted = [o.at for o in handed.signature.graph.operators if id(o) in own]
             for i in wanted:
                 if old.of_operators.get(i) not in there:
                     raise Refused(f"Operator {i} of {name}, {self.tables.codes[old.graph.Operators(i).OpcodeIndex()]}, is not in the new graph as it was.")
             taken = Handed(model.signature(name), self.config)
-            pairs = zip([*handed.hidden, *handed.turn], [*taken.hidden, *taken.turn], strict=True)
+            pairs = zip(self._kept(handed), self._kept(taken), strict=True)
             pairs = [*pairs, *((t, taken.between[layer]) for layer, t in handed.between.items() if layer in taken.between)]
             if any(old.values[a.index] != new.values.get(b.index) for a, b in pairs):
                 raise Refused(f"The layers of {name} do not get what the operators in front of them make.")
             found[name] = len(wanted)
+        if self.looks_up:  # no operator to find again: the numbers themselves, at every position
+            self.prove(model)
         return found
+
+
+class LookedUp:
+    """The front of a graph that looks up cosine and sine: rounded to 32 bits."""
+
+    def __init__(self, front):
+        self.front, self.operators = front, front.operators
+
+    def values(self, rows, places):
+        first, handed = self.front.values(rows, places)
+        return first, handed | {"given": tuple(t[places] for t in self.front.table)}
 
 
 class Copy:

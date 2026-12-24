@@ -10,6 +10,7 @@ from litert_lm_builder import tflite_schema_py_generated as tfl
 
 from .container import Table
 from .errors import Refused, Unusable
+from .lengths import Unsure
 
 OPERATORS = {v: k for k, v in vars(tfl.BuiltinOperator).items() if isinstance(v, int)}
 TYPES = {v: k for k, v in vars(tfl.TensorType).items() if isinstance(v, int)}
@@ -36,7 +37,8 @@ class Tensor:
         return self.model.buffer(self.table.number(2, "I"))
 
     def values(self):
-        """The numbers of a small constant, in the shape that it has in the file: `sizes` changes the shapes of what is computed, not of what is stored."""
+        """The numbers of a small constant, in the shape that it has in the file: `sizes` changes the shapes of what is computed, not of what is stored.
+        Only of the row 0, 1, 2 and so on, the numbers of the slots, the front is taken, as the runtime does where it puts in another length."""
         if self.type not in NUMPY:
             raise Refused(f"The constant {self.name} has the type {self.type}, which this tool does not know.")
         at, count, _ = self.place
@@ -47,6 +49,8 @@ class Tensor:
         if self.type == "INT32" and numbers.size <= 8:  # a longer one says no shape: its numbers are places, not lengths
             for old, new in self.model.sizes.items():
                 numbers = np.where(numbers == old, new, numbers)
+        elif self.type == "INT32" and (short := (self.model.sizes | self.model.unsure).get(numbers.size)) and np.array_equal(numbers.reshape(-1), np.arange(numbers.size)):
+            numbers = numbers[..., :short]
         return numbers
 
     @property
@@ -64,6 +68,9 @@ class Operator:
         code = model.codes[table.number(0, "I")]
         self.options, self.body, self.attributes = table.table(4), None, {}
         self.kind = code
+        if code == "custom operator gated_delta_update":
+            raw = bytes(table.numbers(5, "u1"))
+            self.attributes = flexbuffers.Loads(raw) if raw else {}
         if code == "STABLEHLO_COMPOSITE":
             details = table.table(12)
             raw = bytes(details.numbers(2, "u1"))
@@ -105,7 +112,7 @@ class Graph:
         tensors = [Tensor(model, t, i) for i, t in enumerate(table.tables(0))]
         self.inputs = [tensors[i] for i in table.numbers(1).tolist()]
         self.outputs = [tensors[i] for i in table.numbers(2).tolist()]
-        self.operators = [Operator(model, tensors, t, i) for i, t in enumerate(table.tables(3))]
+        self.operators = read_directly([Operator(model, tensors, t, i) for i, t in enumerate(table.tables(3))])
         self.tensors = tensors
         self.ports = {}  # those that `exchange` has made
 
@@ -124,6 +131,21 @@ class Graph:
     @cached_property
     def made(self):
         return {id(t) for o in self.operators for t in o.outputs} | {id(t) for t in self.inputs}
+
+
+def read_directly(operators):
+    """The operators of a graph, with every matrix of 16 bits read as it is stored. The runtime has no product with such a matrix (tflite/kernels/
+    fully_connected.cc), so in a file a DEQUANTIZE makes 32 bits of it. A CPU and a GPU work that out once, when they open the file."""
+    half = {id(o.outputs[0]): o.inputs[0] for o in operators if o.kind == "DEQUANTIZE" and o.inputs[0].type == "FLOAT16" and o.inputs[0].place}
+    filters = {o.inputs[1] for o in operators if o.kind == "DEPTHWISE_CONV_2D"}
+    for o in operators:
+        if o.kind == "DEQUANTIZE" and o.outputs[0] in filters and o.inputs[0].type == "INT8" and o.inputs[0].place:
+            if o.inputs[0].shape != o.outputs[0].shape or o.outputs[0].type != "FLOAT32":
+                raise Refused("The convolution must widen its filter to 32 bits without changing its shape.")
+            half[id(o.outputs[0])] = o.inputs[0]
+    for o in operators:
+        o.inputs = [half.get(id(t), t) for t in o.inputs]
+    return [o for o in operators if id(o.outputs[0]) not in half]
 
 
 SAME_PORT = {"token_ids": "tokens"}  # another name that some exporters give to an input
@@ -151,11 +173,13 @@ class Model:
     """One TFLite model at position `base` of a source. `sections` maps the name of a group of outside weights to a Section.
 
     `sizes` replaces sizes in all shapes: {32771: 331} gives the model a cache of 331 slots, as the runtime does with the length of the
-    context that it is asked for.
+    context that it is asked for. One that is Unsure is not replaced here: simulate.py settles its places as it runs the graph.
     """
 
     def __init__(self, source, base=0, sections=None, sizes=None):
-        self.source, self.base, self.sections, self.sizes = source, base, sections or (lambda group: None), sizes or {}
+        self.source, self.base, self.sections = source, base, sections or (lambda group: None)
+        self.unsure = {n: short for n, short in (sizes or {}).items() if isinstance(short, Unsure)}
+        self.sizes = {n: short for n, short in (sizes or {}).items() if n not in self.unsure}
         self.table = Table.root(source, base)
         self.codes = []
         for c in self.table.tables(1):
@@ -195,10 +219,14 @@ class Model:
         groups = [g.text(0) for g in self.table.tables(8)]
         return {t.number(0, "I"): (groups[t.number(1, "I")], t.number(2, "Q"), t.number(3, "Q")) for t in self.table.tables(9)}
 
-    def outside(self, number):
+    def outside_at(self, number):
+        """(group, offset, bytes) of outside weights, as the graph lists them; the section that holds them need not be there."""
         if number not in self._outside:
             raise Unusable("the graph is damaged: it names outside weights that it does not list")
-        group, offset, count = self._outside[number]
+        return self._outside[number]
+
+    def outside(self, number):
+        group, offset, count = self.outside_at(number)
         section = self.sections(group)
         if section is None or section.begin + offset + count > section.end:
             raise Unusable(f"the weights of the group {group} are not in the file")

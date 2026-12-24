@@ -155,24 +155,35 @@ class Anew(unittest.TestCase):
                 self.assertEqual(([task for task, *_ in found][7:], silent), ([check_answers.THROUGH + name for name in more], missing))
 
     def test_the_old_file_is_asked_the_same(self):
-        """`said`: what (the new, the old) file gets right of two numbers through graphs."""
+        """The old file copies and scores the numbers through the same graphs."""
         graphs = [["prefill_256", 256, 1024], ["prefill_1024", 1024, 1089]]
-        for new, old, passed, words in (
-            ((1, 1), None, True, "gets 9 of 9 small tasks right (3 sentences, 1 chat question, 3 long numbers up to 1,024 tokens, 1 number through prefill_256, 1 number through prefill_1024); no prompt"),
-            ((1, 0), (None, 1), False, "gets this one right: a number of 24 digits through prefill_1024"),
-            ((0, 1), (1, None), False, "gets this one right: a number of 24 digits through prefill_256"),
-            ((0, 0), (0, 0), True, "gets the others wrong too, in the same words; no prompt was found that makes the runtime call prefill_2048"),
+        numbers = {check_answers.THROUGH + graph: (f"The prompt for {graph}", f"{low:04}" * 6) for graph, low, _ in graphs}
+        for new, old, distance, passed, words in (
+            ((1, 1), None, None, True, "gets 9 of 9 small tasks right (3 sentences, 1 chat question, 3 long numbers up to 1,024 tokens, "
+                                      "1 number through prefill_256, 1 number through prefill_1024); no prompt"),
+            ((1, 0), (None, 1), 0.02, True, "gets this one right: a number of 24 digits through prefill_1024"),
+            ((0, 1), (1, None), 0.21, False, "gets this one right: a number of 24 digits through prefill_256"),
+            ((0, 0), (0, 0), None, True, "gets the others wrong too, in the same words; no prompt was found that makes the runtime call prefill_2048"),
         ):
             asked = []
+            missed = [g for g, right in zip(graphs, new) if not right]
 
-            def run(command, **_):
-                path, _, backend, _, tasks, wanted = command[3:]
+            def run(command, input, **_):
+                path, _, _, _, tasks, wanted = command[3:]
                 file, wanted = Path(path).name, json.loads(wanted)
                 asked.append((file, tasks, wanted))
-                lines = [{"task": f"task {n}", "right": True, "text": "yes"} for n in tasks]
-                right = new if file == "new" else old
-                lines += [{"task": check_answers.THROUGH + g[0], "graph": g[0], "right": bool(right[graphs.index(g)]), "text": "1"} for g in (graphs if wanted is None else wanted)]
-                lines += [{check_answers.GRAPHS: {"asked": graphs if wanted is None else wanted, "not_reached": ["prefill_2048"]}}]
+                if tasks == check_answers.SCORE_NUMBERS:
+                    task = check_answers.THROUGH + missed[0][0]
+                    self.assertEqual(json.loads(input), {task: list(numbers[task])})
+                    lines = [{"task": task, "right": True, "text": [-1 - (distance if file == "new" else 0)] * 24}]
+                else:
+                    lines = [{"task": f"task {n}", "right": True, "text": "yes"} for n in tasks]
+                    right = new if file == "new" else old
+                    for graph in graphs if wanted is None else wanted:
+                        task = check_answers.THROUGH + graph[0]
+                        copied = bool(right[graphs.index(graph)])
+                        lines.append({"task": task, "graph": graph[0], "right": copied, "text": numbers[task][1] if copied else "1", check_answers.NUMBERS: numbers[task]})
+                    lines += [{check_answers.GRAPHS: {"asked": graphs if wanted is None else wanted, "not_reached": ["prefill_2048"]}}]
                 return subprocess.CompletedProcess(command, 0, "\n".join(map(json.dumps, lines)), "")
 
             with self.subTest(new=new, old=old), mock.patch("fast.check_answers.subprocess.run", side_effect=run):
@@ -180,7 +191,13 @@ class Anew(unittest.TestCase):
                 self.assertEqual(line.passed, passed, line.sentence)
                 self.assertIn(words, line.sentence)
                 self.assertEqual(line.details["graphs_not_called"], ["prefill_2048"])
-                self.assertEqual(asked, [("new", "0123456", None)] + ([("old", "", [g for g, right in zip(graphs, new) if not right])] if old else []))
+                expected = [("new", "0123456", None)] + ([("old", "", missed)] if old else [])
+                if distance is not None:
+                    expected += [("new", check_answers.SCORE_NUMBERS, None), ("old", check_answers.SCORE_NUMBERS, missed)]
+                    scored, = [task for task in line.details["tasks"] if "apart" in task]
+                    self.assertAlmostEqual(scored["apart"], distance)
+                    self.assertEqual(scored["limit"], check_answers.APART)
+                self.assertEqual(asked, expected)
 
 
 if __name__ == "__main__":

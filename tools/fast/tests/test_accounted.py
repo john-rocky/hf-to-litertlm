@@ -65,13 +65,13 @@ def decoder_with(how, norm=None, operator=None, graphs=("prefill_32", "prefill_8
     return Decoder
 
 
-def hidden_by_a_choice(decoder, x):
+def hidden_by_a_choice(decoder, x, number=-1e9):
     """The scores once more, with a number of its own in the place of each hidden one, behind a CAST that changes nothing."""
     g, group = decoder.g, decoder.s["heads"] // decoder.s["kv_heads"]
     x = g.add(OP.CAST, [x], g.shapes[x], options="CastOptions", inDataType=TYPE.FLOAT32, outDataType=TYPE.FLOAT32)
     seen = g.add(OP.EQUAL, [decoder.mask, g.floats([0.0], [])], g.shapes[decoder.mask], TYPE.BOOL)
     seen = g.add(OP.CONCATENATION, [seen] * group, [1, 1, group * decoder.t, decoder.s["cache"]], TYPE.BOOL, options="ConcatenationOptions", axis=2)
-    return g.add(OP.SELECT_V2, [seen, x, g.floats([-1e9], [])], g.shapes[x])
+    return g.add(OP.SELECT_V2, [seen, x, g.floats([number], [])], g.shapes[x])
 
 
 class Accounted(unittest.TestCase):

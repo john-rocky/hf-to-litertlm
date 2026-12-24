@@ -163,7 +163,7 @@ def _renumber_graph(g, tensors, buffers, graphs):
 # The new bytes
 
 
-def written(model, places):
+def written(model, places, *, size_only=False):
     """The bytes of a graph as a list of pieces: the tables, and behind them the numbers of its constants, each of them once.
 
     places[i] is the Place of the numbers of buffer i, or None for one that is empty, or new and holds its numbers itself. Whether they
@@ -185,7 +185,8 @@ def written(model, places):
         if key not in starts:
             head = b"" if apart[i] else struct.pack("<I", place.count)
             gap = bytes(-(at + len(head)) % ALIGN)
-            pieces += [gap + head, *place.pieces()]
+            if not size_only:  # Estimating the size needs no bytes of the old constants.
+                pieces += [gap + head, *place.pieces()]
             starts[key] = at + len(gap)
             at += len(gap) + len(head) + place.count
         if apart[i]:
@@ -194,7 +195,7 @@ def written(model, places):
         else:
             field = table.Pos + table.Offset(4)
             struct.pack_into("<I", tables, field, starts[key] - field)
-    return [bytes(tables), *pieces]
+    return at if size_only else [bytes(tables), *pieces]
 
 
 class _Builder(Builder):

@@ -22,6 +22,8 @@ def width_of(hidden, vectors):
 class SmallFront:
     """What fast/front.py makes of an old file, as far as the writer and the proof ask for it."""
 
+    table = None  # its cosine and sine are copied, as where they do not come from the position alone
+
     def __init__(self, config):
         self.c = config
 
@@ -31,6 +33,9 @@ class SmallFront:
         angles = np.tile((places[:, None] - lower) * frequencies(c.theta, c.head_dim).astype("f8"), 2)
         between = {layer: rows[:, n * i : n * (i + 1)] for i, layer in enumerate(c.vectors_between, 1)}
         return rows[:, :n], {"given": (np.cos(angles), np.sin(angles)), "between": between}
+
+    def of_new(self, model):
+        return self  # there is no old model to hold the new one against
 
     def operators(self, signature):
         return ()  # no activation is built into any of them

@@ -13,21 +13,20 @@ compares both graphs afterwards, operator by operator and number by number, and 
 """
 import re
 from functools import cached_property
-from types import SimpleNamespace
 from typing import Callable, NamedTuple
 
 import numpy as np
 
-from . import linear, precision
+from . import contract, conv_state, empty_places, lift, linear, linear_counts, linear_rows, precision
 from .check_inplace import ABOUT, PROMPT, SCORES, Claim, compare_files, compare_graphs, only_prompt_ends
 from .container import Container
 from .errors import Refused
-from .fields import Graph, Rows, open_graph, readers
+from .fields import Rows, open_graph, readers
 from .forms import version
 from .kinds import check_notes, compiled, no_decoder
 from .old_graph import OUTSIDE, Model
 from .pack import PAGE, with_oldest_runtime
-from .regraph import Pieces, Stretch, Uses, read_tables, sweep, take_out, written
+from .regraph import Stretch, Uses, read_tables, sweep, take_out, written
 from .report import other_senses
 from .skim import Skim
 
@@ -178,7 +177,35 @@ EDITS = [
         "0.20.0",
         "linear_attention.block",
         linear.NAME,
-        asked=True,  # until it has been timed on a GPU
+    ),
+    Edit(
+        "linear_rows",
+        "Each layer with linear attention is one operator, for which a GPU has a kernel, and the convolution in front of it computes its SiLU too; two of its small matrices lie behind each other in a new one.",
+        lambda skim: linear_rows.find(skim, prompt_ends(skim)),
+        linear_rows.change,
+        linear.only_layers,
+        "0.20.0",
+        "linear_attention.block",
+        linear.NAME,
+    ),
+    Edit(
+        "linear_counts",
+        "Each layer with linear attention is one operator, for which a GPU has a kernel; two of its small matrices lie behind each other in a new one.",
+        lambda skim: linear_counts.find(skim, prompt_ends(skim)),
+        linear_counts.change,
+        linear.only_layers,
+        "0.20.0",
+        "linear_attention.block",
+        linear.NAME,
+    ),
+    Edit(
+        "conv_state",
+        "The state of each short convolution lies the way that a GPU takes it since LiteRT-LM 0.20.0. The old file does not open on a GPU there.",
+        conv_state.find,
+        conv_state.change,
+        conv_state.only_states,
+        "0.20.0",
+        operator=conv_state.NAME,
     ),
 ]
 
@@ -221,6 +248,10 @@ class Plan:
         """`without`: names of edits that are not made by themselves, but only where `forms` has them."""
         self.container, self.section = container, find_decoder(container)
         self.skim = Skim(Model(container.source, self.section.begin))
+        if self.section.items.get(precision.NOTE) == precision.HALF:
+            # The plain layer reader can mistake the extra factors for a change to the model.
+            if precision.FORM in forms or any(t.text(3).startswith(lift.PREFIX.decode()) for g in self.skim.model._subgraphs for t in g.tables(0)):
+                raise lift.Unsafe("The decoder already asks for 16-bit floats. This tool leaves its scales and operators as they are.")
         if "decode" not in self.skim.signatures:
             raise no_decoder(container.sections)
         for note in self.skim.model.table.tables(6):
@@ -231,7 +262,7 @@ class Plan:
         self.notes = self._precision(forms)
         if idle := sorted(set(forms) - {precision.FORM} - {edit.form for edit, _ in found}):
             raise Refused(f"{', '.join(idle)} was asked for, and this file has nothing that it could change.")
-        self.facts = [x for x in (unread_scores(self.skim), precision.fact(self.section)) if x]
+        self.facts = [x for x in (conv_state.fact(self.skim), empty_places.fact(self.container, self.skim), unread_scores(self.skim), precision.fact(self.section)) if x]
         self.facts += [f"Only for those who ask, with --form {edit.form}: {edit.what}" for edit, _ in every if edit.asked and edit.form not in forms]
         if not found and not self.notes:
             raise NothingToEdit(" ".join(["The prompt graphs of this file end at the caches already; there is nothing that can be edited in place.", *self.facts]))
@@ -244,7 +275,13 @@ class Plan:
         self.runtime = max((edit.runtime for edit, _ in found if edit.runtime), key=version, default="")
         if self.notes:
             self.edits.append({"name": precision.FORM, "what": precision.WHAT, "warning": precision.WARNING})
-        self.report = self._report()
+        self.lifts = lift.inspect(container, self.section) if self.notes else None
+        self.report = {}
+        # A cut can drop a reader and a join can change the power. Check the final rows while planning.
+        self.prepared = self._new_graph() if self.lifts and self.found else None
+        if self.notes:
+            self.facts.append(lift.fact(self.lifts.rows if self.lifts else 0))
+        self.report.update(self._report())
 
     def _precision(self, forms):
         """The notes of the header that change."""
@@ -263,6 +300,8 @@ class Plan:
         for name, call in self.skim.signatures.items():
             claim = self.claims.get(name, Claim())
             out[name] = {"before": call.graph.count, "after": call.graph.count - len(claim.gone) + len(claim.added)}
+            if self.lifts:
+                out[name]["after"] += self.lifts.count(name).total()
         return out
 
     def _report(self):
@@ -295,15 +334,19 @@ class Plan:
     @cached_property
     def sections(self):
         """[(kind number, {note: value} without the sha256, bytes or a list of pieces)]. Raises Refused where the proof fails."""
-        graph, weights = self._new_graph() if self.found else (None, None)
+        graph, weights = self.prepared or (self._new_graph() if self.found else (None, None))
         out = []
         for s in self.container.sections:
             notes = {k: v for k, v in s.items.items() if k != "sha256"}
             own = s.kind == "TFLiteWeights" and s.model_type == self.section.model_type
             new = graph if s is self.section else weights if own else None
+            if s is self.section and self.lifts:
+                new = self.lifts.write()
+                if "bytes_saved" in self.report:
+                    self.report["bytes_saved"] += self.lifts.graph.size - sum(map(len, new))
             data = self.container.data(s) if new is None else new
             if self.runtime and s.kind == ABOUT:
-                data = with_oldest_runtime(s.number, data)
+                data = with_oldest_runtime(s.number, data, contract.oldest_runtime(Model(self.container.source, self.section.begin)))
             out.append((s.number, notes | self.notes if s is self.section else notes, data))
         return out
 
@@ -368,23 +411,29 @@ class Plan:
 
     def _prove(self, model, graph, weights):
         """Reads the new graph from its bytes, with the weights where the new file will have them, and compares it with the old one."""
-        pieces, places, saved = list(graph), {}, 0
+        groups, saved = {}, 0
         for group in {g.name.decode() for g in model.externalBufferGroups or []}:
             name, _, other = group.partition(":")
             if name == OUTSIDE:
                 s = self.container.weights_of(other.lower() or self.section.model_type)
                 data = weights if weights and s.model_type == self.section.model_type else [Stretch(self.container.source, s.begin, s.end)]
-                begin, size = sum(map(len, pieces)), sum(map(len, data))
-                pieces += data
-                places[group] = SimpleNamespace(begin=begin, end=begin + size)
-                saved += s.end - s.begin - size
+                groups[group] = data
+                saved += s.end - s.begin - sum(map(len, data))
         size = sum(map(len, graph))
-        self.report["proof"] = compare_graphs(self.old, Graph(Pieces(pieces), 0, size, places.get), self.claims)
+        graph = lift.assembled(graph, groups)
+        if self.lifts:
+            self.lifts = lift.Lifts(graph)
+            if not self.lifts.rows:
+                self.lifts = None
+        self.report["proof"] = compare_graphs(self.old, graph, self.claims)
         self.report["bytes_saved"] = saved + self.section.end - self.section.begin - size
 
     def check(self, path):
         """Reads the finished file and compares it with the old one: every section, every table, every number."""
-        return compare_files(self.container, Container(path), find_decoder, self.claims, self.notes, self.runtime)
+        result = compare_files(self.container, Container(path), find_decoder, self.claims, self.notes, self.runtime)
+        if self.lifts:
+            result.update(lifted=True, what="Every code is unchanged and the graph undoes each change of scale exactly.")
+        return result
 
     @property
     def needs_gpu(self):
@@ -396,7 +445,7 @@ class Plan:
         Needs ai-edge-litert and litert-lm. {line: {"what", "passed"}}, "passed" (nothing failed) and "checked" (nothing is missing)."""
         from .run_inplace import run_both
 
-        result = run_both(self.container.source.name, path, threads)
+        result = run_both(self.container.source.name, path, threads, sorted({state for claim in self.claims.values() for state in claim.turned}))
         if operators := " and ".join(edit.operator for edit, _ in self.found if edit.operator):
             result["answers"]["what"] += f"; a CPU ran the plain operators inside {operators}: what a GPU has in their place was compared with them by its formula, and a run on a GPU (--gpu) shows it"
         if gpu:
@@ -406,7 +455,7 @@ class Plan:
     def run_on_gpu(self, path, threads=4):
         from .run_inplace import run_on_gpu
 
-        return run_on_gpu(self.container.source.name, path, slots_of(self.skim) or 1024, threads)
+        return run_on_gpu(self.container.source.name, path, slots_of(self.skim) or 1024, threads, any(claim.turned for claim in self.claims.values()))
 
 
 def together(count, claims):
@@ -429,7 +478,7 @@ def together(count, claims):
     place = {x: k for k, x in enumerate(order)}
     proofs = tuple(p._replace(new=place[e, p.new]) for e, c in enumerate(claims) for p in c.proofs)
     added = frozenset(place[x] for x in order if x[0] is not None)
-    return Claim(gone, added, tuple(name for c in claims for name in c.closed), proofs), order
+    return Claim(gone, added, tuple(name for c in claims for name in c.closed), proofs, tuple(name for c in claims for name in c.turned)), order
 
 
 def lowest_bit(number):

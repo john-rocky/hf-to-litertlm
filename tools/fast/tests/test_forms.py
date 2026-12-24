@@ -1,4 +1,5 @@
 """The ledger of forms: what it chooses, and that it refuses a ledger that breaks its own rules. No model, no download."""
+import argparse
 import copy
 import json
 import sys
@@ -7,9 +8,11 @@ import unittest
 from dataclasses import replace
 from datetime import date, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from fast import forms  # noqa: E402
+from fast.arguments import form_name  # noqa: E402
 from fast.record import Config  # noqa: E402
 
 EIGHT = Config(layers=2, hidden=2048, heads=16, kv_heads=2, head_dim=128, ffn=6144, vocab=1000, cache=4099, theta=5e6, norm_eps=1e-6)
@@ -30,11 +33,11 @@ def entry(id_, status, evidence=(), where="decode", **applies):
 
 FORMS = [
     entry(ONE, "default", [line([ONE], "webgpu", 100, 104, "few heads")], heads_per_key_head=[1, 7]),
-    entry(PRODUCTS, "default", [line([PRODUCTS], "webgpu", 163.8, 201.3), line([PRODUCTS], "webgpu", 408, 300, "few heads"), line([PRODUCTS], "metal", 110, 100),
-                                line([PRODUCTS], "opencl", 100, 99)], heads_per_key_head=[8, 1024]),
+    entry(PRODUCTS, "default", [line([PRODUCTS], "webgpu", 163.8, 201.3), line([PRODUCTS], "webgpu", 408, 300, "few heads"), line([PRODUCTS], "metal", 211, 194),
+                                line([PRODUCTS], "opencl", 20, 19.8)], heads_per_key_head=[8, 1024]),
     entry(ONE, "default", [line([ONE], "webgpu", 3000, 3300, timed="prompt")], where="prompt"),
     entry(ROWS, "switch", [line([ROWS], "webgpu", 163.8, 202.6)], paths=["webgpu"]),
-    entry("projection.split_v", "rejected", [line(["projection.split_v"], "webgpu", 5, 10, unit="ms")]),
+    entry("projection.split_v", "rejected", [line(["projection.split_v"], "webgpu", 6.1, 9.4, unit="ms")]),
 ]
 
 
@@ -87,6 +90,35 @@ class Forms(unittest.TestCase):
             with self.assertRaisesRegex(forms.LedgerError, words):
                 forms.choose(EIGHT, "llama", 4, path=path, switches=[name], ledger=ledger)
 
+    def test_a_model_part_needs_proofs_and_no_limits(self):
+        part = entry("attention.window", "model", where="both") | {"proofs": ["weights"]}
+        self.assertEqual(self.load([part])["forms"], [part])
+        self.refused(r"attention\.window: leave applies empty for a model part\.$", [part | {"applies": {"bits": [4]}}])
+        self.refused(r"attention\.window: list the proofs for this model part\.$", [part | {"proofs": []}])
+
+    def test_a_model_part_is_not_chosen_or_suggested(self):
+        part = entry("attention.window", "model", where="both") | {"proofs": ["weights"]}
+        ledger = self.load([*FORMS, part])
+        self.assertEqual(forms.choose(EIGHT, "", 4, ledger=ledger), forms.choose(EIGHT, "", 4, ledger=self.load(FORMS)))
+        for name in ("attention.window", "prompt:attention.window", "decode:attention.window"):
+            with self.subTest(name=name), self.assertRaisesRegex(forms.LedgerError, r"attention\.window is a model part and cannot be selected with --form\.$"):
+                forms.choose(EIGHT, "", 4, switches=[name], ledger=ledger)
+        with self.assertRaises(forms.LedgerError) as error:
+            forms.choose(EIGHT, "", 4, switches=["attention.none"], ledger=ledger)
+        self.assertNotIn(part["id"], str(error.exception))
+        with self.assertRaisesRegex(forms.LedgerError, r"name one of attention\.one_operator$"):
+            forms.choose(EIGHT, "", 4, ledger=self.load([FORMS[0], part]))
+
+    def test_the_form_argument_refuses_model_parts(self):
+        for name in ("attention.window", "prompt:attention.window", "decode:rotation.by_layer"):
+            with self.subTest(name=name), self.assertRaisesRegex(argparse.ArgumentTypeError, r"is a model part and cannot be selected with --form\.$"):
+                form_name(name)
+        with self.assertRaises(argparse.ArgumentTypeError) as error:
+            form_name("zzz")
+        for name in ("attention.window", "rotation.by_layer"):
+            self.assertNotIn(name, str(error.exception))
+        self.assertEqual(form_name(ONE), ONE)
+
     def test_a_limit_on_the_length_of_the_cache(self):
         fused = entry(FUSED, "default", [line([FUSED], "webgpu", 100, 120)])
         written = entry("rotation.written", "switch", cache_places=[1, 2048])
@@ -114,8 +146,8 @@ class Forms(unittest.TestCase):
                 self.refused(f"{PRODUCTS}: a default needs a measured gain on webgpu", changed(1, **new))
 
     def test_a_default_must_not_lose(self):
-        self.refused(f"{PRODUCTS}: a default must not lose on opencl", changed(1, 3, after=90))
-        elsewhere = changed(1, 3, after=90)
+        self.refused(f"{PRODUCTS}: a default must not lose on opencl", changed(1, 3, after=18))
+        elsewhere = changed(1, 3, after=18)
         elsewhere[1]["applies"]["paths"] = ["webgpu"]  # where it is not the default, a loss says nothing against it
         self.load(elsewhere)
         self.refused(f"{PRODUCTS}: a default must not lose on webgpu", changed(1, 1, model="many heads"))
@@ -132,7 +164,7 @@ class Forms(unittest.TestCase):
 
     def test_a_default_for_one_path(self):
         """Without a name the path and the runtime of the head count. A default for another path needs its gain there."""
-        fast_on_metal = line([ONE], "metal", 100, 110, runtime="0.22.0")
+        fast_on_metal = line([ONE], "metal", 194, 211, runtime="0.22.0.dev1")
         two = [entry(PRODUCTS, "default", [line([PRODUCTS], "webgpu", 100, 120)], paths=["webgpu", "opencl"]), entry(ONE, "default", [fast_on_metal], paths=["metal"])]
         ledger = self.load(two)
         for path, want in ((None, "two_products"), ("webgpu", "two_products"), ("opencl", "two_products"), ("metal", "one_operator"), ("cpu", "two_products")):
@@ -143,16 +175,16 @@ class Forms(unittest.TestCase):
 
     def test_one_form_for_two_kinds_of_models(self):
         """The same form may stand twice when nothing can lie inside the limits of both; asked for by name, the entry for this model gives the reason."""
-        few, metal = line([ONE], "webgpu", 100, 104, "few heads"), line([ONE], "metal", 100, 110, runtime="0.22.0")
+        few, metal = line([ONE], "webgpu", 100, 104, "few heads"), line([ONE], "metal", 194, 211, runtime="0.22.0.dev1")
         both = [entry(ONE, "default", [few], heads_per_key_head=[1, 7]), entry(ONE, "default", [metal], heads_per_key_head=[8, 1024], paths=["metal"]),
                 entry(PRODUCTS, "default", [line([PRODUCTS], "webgpu", 163.8, 201.3)], heads_per_key_head=[8, 1024], paths=["webgpu", "opencl"])]
         ledger = self.load(both)
-        for config, path, want, words in ((EIGHT, None, "two_products", "163.8"), (EIGHT, "metal", "one_operator", "100 to 110"), (TWO, "metal", "one_operator", "100 to 104")):
+        for config, path, want, words in ((EIGHT, None, "two_products", "163.8"), (EIGHT, "metal", "one_operator", "194"), (TWO, "metal", "one_operator", "100 to 104")):
             form, reasons = forms.choose(config, "", 4, path=path, ledger=ledger)
             self.assertEqual(form["decode"], {"attention": want})
             self.assertIn(words, reasons[0])
         self.assertIn("100 to 104", forms.choose(TWO, "", 4, switches=[ONE], ledger=ledger)[1][0])
-        self.assertIn("100 to 110", forms.choose(EIGHT, "", 4, path="metal", switches=[ONE], ledger=ledger)[1][0])
+        self.assertIn("194 to 211", forms.choose(EIGHT, "", 4, path="metal", switches=[ONE], ledger=ledger)[1][0])
 
     def test_a_default_from_a_later_version(self):
         old, new = {"runtime": ["0.20.0", "0.22.0"]}, {"runtime": ["0.22.0", None]}
@@ -191,6 +223,17 @@ class Forms(unittest.TestCase):
         self.refused("twice", FORMS + [FORMS[3]])
         self.refused("release", FORMS, {"runtime": "0.21.0"})
 
+    def test_a_part_that_not_every_model_has(self):
+        """A model with linear attention gets the default form of it. No other model hears of it, unless somebody names it."""
+        block = "linear_attention.block"
+        ledger = self.load([*FORMS, entry(block, "default", [line([block], "webgpu", 300, 400, timed=place) for place in ("decode", "prompt")], where="both")])
+        self.assertEqual(forms.choose(EIGHT, "", 4, ledger=ledger), forms.choose(EIGHT, "", 4, ledger=self.load(FORMS)))
+        with_it = SimpleNamespace(**vars(EIGHT) | dict(linear_heads=16))
+        for form in forms.choose(with_it, "", 4, ledger=ledger)[0], forms.choose(EIGHT, "", 4, switches=[block], ledger=ledger)[0]:
+            self.assertEqual({parts["linear_attention"] for parts in form.values()}, {"block"})
+        with self.assertRaisesRegex(forms.LedgerError, "no form of linear_attention is the default for the decode on opencl"):
+            forms.choose(with_it, "", 4, path="opencl", switches=[ONE], ledger=self.load([*FORMS, entry(block, "default", [line([block], "webgpu", 300, 400)], paths=["webgpu"])]))
+
     def test_versions(self):
         self.assertLess(forms.version("0.21.0"), forms.version("0.22.0.dev1"))
         self.assertLess(forms.version("0.22.0.dev1"), forms.version("0.22.0"))
@@ -205,7 +248,7 @@ class Forms(unittest.TestCase):
         for config in (EIGHT, TWO):
             for bits in (4, 8):
                 form, reasons = forms.choose(config, "llama", bits)
-                self.assertEqual(set(form["prompt"]) - set(form["decode"]), {"end"})
+                self.assertEqual(set(form["prompt"]) - set(form["decode"]), {"end", "prompt"})
                 self.assertEqual(set(form["decode"]) - set(form["prompt"]), set())
                 self.assertTrue(reasons)
         dates = [x["date"] for e in forms.load()["forms"] for x in e["evidence"] if x["date"] != "unverified"]

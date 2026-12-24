@@ -3,11 +3,14 @@ import numpy as np
 
 from .errors import Refused
 from .old_graph import OUTSIDE, Model, constant
+from .pack import RUN
 from .prove import LIMIT, difference
 from .simulate import StandIn, random, run
 from .stored import StoredMatrix
 
 EMBEDDER = "tf_lite_embedder"
+FORM = "input.tokens"
+SAMPLE_ROWS = 64
 
 
 def table_of(container, config):
@@ -38,6 +41,19 @@ def same_numbers(a, b):
     """Whether two matrices of a file have the same numbers, scales included."""
     alike = (a.at, a.shape, a.bits, a.block, a.scale_bits) == (b.at, b.shape, b.bits, b.block, b.scale_bits)
     return alike and (a.scale_bits == 0 or a.scales_at == b.scales_at or a.scales(0, a.shape[0]) == b.scales(0, b.shape[0]))
+
+
+def equal(a, b, *, sample=False):
+    """Compare the layout, all scales and all codes, or only evenly spaced rows of codes for a file at an address."""
+    if (a.shape, a.bits, a.block, a.scale_bits) != (b.shape, b.bits, b.block, b.scale_bits):
+        return False
+    rows = max(1, RUN * 8 // (a.shape[1] * a.bits))
+    parts = [(start, min(rows, a.shape[0] - start)) for start in range(0, a.shape[0], rows)]
+    if not all(bytes(a.scales(*p)) == bytes(b.scales(*p)) for p in parts):
+        return False
+    if sample and a.shape[0] > SAMPLE_ROWS:
+        parts = [(i * (a.shape[0] - 1) // (SAMPLE_ROWS - 1), 1) for i in range(SAMPLE_ROWS)]
+    return all(bytes(a.codes(*p)) == bytes(b.codes(*p)) for p in parts)
 
 
 def prove_table(name, graph, table):

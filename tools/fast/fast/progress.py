@@ -54,8 +54,38 @@ def part(name):
     _step.part, _step.place = name, ""
 
 
+_stop = _notices = _watcher = None
+_next = 0
+
+
+def worker(stop, notices):
+    """Report one position per second. A worker need not wait for its last notice to be read."""
+    global _stop, _notices
+    _stop, _notices = stop, notices
+    notices.cancel_join_thread()
+
+
 def place(number, of, what="operator"):
+    global _next
     _step.place = f"{what} {number} of {of}"
+    if _stop is not None:
+        if _stop.value:
+            raise InterruptedError
+        if _told and time.monotonic() >= _next:
+            _notices.put((_step.part, _step.place))
+            _next = time.monotonic() + 1
+
+
+def read(notices):
+    """The main process prints a single line even when several graphs run together."""
+    import queue
+    while True:
+        try:
+            _step.part, _step.place = notices.get_nowait()
+        except queue.Empty:
+            break
+    if _told and _step.name and (line := _step.due()):
+        say(line)
 
 
 def counted(results, of, what):
@@ -67,22 +97,45 @@ def counted(results, of, what):
 
 
 @contextmanager
+def paused():
+    """While the caller runs the progress check itself, leave no watcher thread behind."""
+    if _watcher:
+        _watcher(False)
+    try:
+        yield
+    finally:
+        if _watcher:
+            _watcher(True)
+
+
+@contextmanager
 def told(look_every=1.0):
     """While this runs, the lines are said."""
-    global _told
+    global _told, _watcher
     over, _told = threading.Event(), True
+    thread = None
 
     def watch():
         while not over.wait(look_every):
             if _step.name and (line := _step.due()):
                 say(line)
 
-    watcher = threading.Thread(target=watch, daemon=True)
-    watcher.start()
+    def toggle(start):
+        nonlocal thread
+        if start:
+            over.clear()
+            thread = threading.Thread(target=watch, daemon=True)
+            thread.start()
+        else:
+            over.set()
+            thread.join()
+
+    _watcher = toggle
+    toggle(True)
     try:
         yield
     finally:
-        over.set()
-        watcher.join()
+        toggle(False)
         step("")
+        _watcher = None
         _told = False

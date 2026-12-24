@@ -11,6 +11,7 @@ import math
 import numpy as np
 
 from .graph import BOOL, OP, filled, frequencies, single, tfl
+from .rotation import partial
 
 # `odml.qkv_norm_rope` always puts a norm on q and k: x * gain / sqrt(mean(x^2) + epsilon). With epsilon = PASS^2, far above any
 # mean square of a real model, the norm does nothing but multiply by gain / PASS. 16 bits hold PASS exactly.
@@ -63,6 +64,16 @@ def unit(g, x, epsilon, keep=False, by_sum=False):
     return g.multiply(x, g.each(OP.RSQRT, mean if keep else g.reshape(mean, short)))
 
 
+def layer_norm(g, x, gain, epsilon):
+    """A norm that takes the mean away first: y * gain / sqrt(mean(y^2) + epsilon) with y = x - mean(x), over the last axis. It needs no operator of its
+    own: a GPU finds these eight in this order and makes one kernel of all but the gain, with its sums in 32 bits, see `norms` in contract.py."""
+    s = g.shapes[x]
+    mean = lambda y: g.op(OP.MEAN, [y, g.integers([len(s) - 1])], s[:-1] + [1], options=filled(tfl.ReducerOptionsT(), keepDims=True))
+    y = g.subtract(x, mean(x))
+    root = g.each(OP.RSQRT, g.add(mean(g.multiply(y, y)), g.number(epsilon)))
+    return g.multiply(g.multiply(y, root), gain)
+
+
 def rms_norm(g, x, gain, c):
     one_token = len(g.shapes[x]) <= 3 and g.shapes[x][1] == 1
 
@@ -77,12 +88,15 @@ def rms_norm(g, x, gain, c):
 
 def timescales(c, rotated=True):
     """With a proportion of 0 the kernels leave q and k as they are."""
-    return {"min_timescale": 1.0, "max_timescale": single(c.max_timescale), "proportion": 1.0 if rotated else 0.0}
+    turn = partial(c.frequencies) if c.frequencies and not c.frequency_layers else None
+    proportion = turn[1] if turn else 1.0
+    return {"min_timescale": 1.0, "max_timescale": single(c.max_timescale), "proportion": proportion if rotated else 0.0}
 
 
-def turned_width(c):
-    """How many numbers of a head the positions turn, the first ones. The others pass as they are."""
-    return c.turned or c.head_dim
+def turned_width(c, stretched=False):
+    """How many numbers of a head the positions turn, the first ones. The others pass as they are. The `stretched` layers, which turn by frequencies
+    of their own, may turn another part than the layers that go by theta."""
+    return 2 * len(c.frequencies) if stretched and c.frequencies else c.turned or c.head_dim
 
 
 def own_frequencies(c):
@@ -244,6 +258,13 @@ def runtime_bmm(g, a, cache, live, values):
 
 
 # Feed-forward
+
+
+def activated(g, gate, kind):
+    """gate * sigmoid(gate), or the GELU with the error function. `odml.swiglu` knows SiLU and the GELU with tanh, and takes SiLU for any other."""
+    if kind == "gelu":
+        return g.each(OP.GELU, gate, filled(tfl.GeluOptionsT(), approximate=False))
+    return g.multiply(gate, g.each(OP.LOGISTIC, gate))
 
 
 def swiglu(g, x):

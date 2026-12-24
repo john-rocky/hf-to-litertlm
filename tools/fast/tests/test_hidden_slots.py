@@ -14,12 +14,17 @@ from unittest import mock
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE.parent), str(HERE)]
 import numpy as np  # noqa: E402
+import tiny_file  # noqa: E402
+from test_accounted import decoder_with, hidden_by_a_choice  # noqa: E402
 from tiny_file import write_tiny_file  # noqa: E402
 
-from fast import decoder, operators, padded, rewrite  # noqa: E402
+from fast import check_logits, decoder, operators, padded, rewrite  # noqa: E402
 from fast import prove as proving  # noqa: E402
+from fast.check_file import File  # noqa: E402
+from fast.check_logits import Comparison  # noqa: E402
 from fast.container import Source  # noqa: E402
 from fast.errors import Refused  # noqa: E402
+from fast.graph import INT32, OP, Graph  # noqa: E402
 from fast.old_graph import Model  # noqa: E402
 from fast.prove import PASSING, Weights, prove  # noqa: E402
 from fast.read_lm import expected, prove_model, read  # noqa: E402
@@ -68,6 +73,8 @@ class HiddenSlots(unittest.TestCase):
     def test_minus_infinity_in_16_bits(self):
         with mock.patch.object(decoder, "HIDDEN_16", -1e30):
             self.refused("no number .*16 bits", "two_products", **SHARED)
+            with self.assertRaisesRegex(Refused, "no number .*16 bits"):  # also where the file asks for 32 bits
+                prove_graph(*parts("two_products", **SHARED), rounded=False)
 
     def test_only_the_run_in_16_bits_shows_it(self):
         with mock.patch.object(decoder, "HIDDEN_16", -1e30):
@@ -91,16 +98,16 @@ class OldFiles(unittest.TestCase):
     """The graphs of one file may hide in different ways, such as -10,000 in the body of the operator for a prompt, and -1e30 between the two
     products of decode."""
 
-    def written(self, body, graph, forms=("prompt:attention.one_operator", "decode:attention.two_products")):
+    def written(self, body, graph, forms=("prompt:attention.one_operator", "decode:attention.two_products"), **sizes):
         """A small file from a writer with these numbers; the proof of its own graph would stop it."""
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
-        old, new = (Path(folder.name) / name for name in ("old.litertlm", "new.litertlm"))
-        write_tiny_file(old)
+        old, self.path = (Path(folder.name) / name for name in ("old.litertlm", "new.litertlm"))
+        write_tiny_file(old, **sizes)
         numbers = mock.patch.object(operators, "HIDDEN", body), mock.patch.object(decoder, "HIDDEN_16", graph)
         with numbers[0], numbers[1], mock.patch.object(rewrite, "prove_graph", return_value=0.0):
-            rewrite.Rewrite(old, forms).write(new)
-        return read(new)
+            rewrite.Rewrite(old, forms).write(self.path)
+        return read(self.path)
 
     def test_every_graph_has_its_own_number(self):
         for body, graph, hides in ((-1e4, -1e30, -1e4), (-1e30, -1e4, -1e4), (-1e4, -5e3, -5e3), (-1e4, -1e4, -1e4), (-1e30, -65504.0, None)):
@@ -115,6 +122,53 @@ class OldFiles(unittest.TestCase):
                 old = self.written(body, -65504.0, ("attention.one_operator",))
                 self.assertLess(old.prove(), PASSING)
                 self.assertEqual(old.hides, hides)
+
+    def test_tokens_that_the_old_file_reads_wrong(self):
+        """All true scores of eight entries of the vocabulary are lower than the number with which the old file hides a slot, so it reads hidden ones for
+        them. The new file is right, and the line logits has to leave those tokens out."""
+        self.written(-1e4, -1e4, ("attention.one_operator",), far=-12000, far_tokens=[*range(1, 9)], far_for_all=True)
+        for forms in (), ("prompt:attention.two_products",):
+            new = self.path.with_name(f"right{len(forms)}.litertlm")
+            rewrite.Rewrite(self.path, forms).write(new)
+            compare = lambda: Comparison(File(self.path), File(new), 1).run()[0]
+            with self.subTest(forms=forms):
+                line = compare()
+                self.assertTrue(line.passed, line)
+                self.assertRegex(line.sentence, r"without [1-9]\d* of the \d+ tokens, whose own scores are lower than the -10,000 with")
+                with mock.patch.object(check_logits, "_hides_with", return_value=None):
+                    self.assertFalse(compare().passed)
+
+    def test_the_same_with_ordinary_operators(self):
+        """Only the operator for the attention tells the scores. In the second round of the command `file` just decode has it, where the old graphs are
+        written in small steps."""
+        weak = decoder_with(lambda d, x: hidden_by_a_choice(d, x, -1e4), operator=tiny_file.OP.SOFTMAX)
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(tiny_file, "_Decoder", weak):
+            old, new = (Path(folder) / name for name in ("old.litertlm", "new.litertlm"))
+            write_tiny_file(old, far=-12000, far_tokens=[*range(1, 9)], far_for_all=True)
+            for forms in (), ("prompt:attention.two_products",):
+                new.unlink(missing_ok=True)
+                rewrite.Rewrite(old, forms).write(new)
+                comparison = Comparison(File(old), File(new), 1)
+                with self.subTest(forms=forms):
+                    self.assertGreater(comparison.exchanged, 0)
+                    line = comparison.run()[0]
+                    self.assertTrue(line.passed, line)
+
+    def test_one_token_again_and_again(self):
+        """Every entry but the letter e has such scores. A text of that letter alone would pass a prompt graph that reads its tokens in the reversed order."""
+        self.written(-1e4, -1e4, ("attention.one_operator",), far=-12000, far_tokens=[n for n in range(258) if n != ord("e")], far_for_all=True)
+        new, op = self.path.with_name("wrong.litertlm"), Graph.op
+
+        def reverse(g, kind, inputs, *rest, **more):
+            if kind == OP.EMBEDDING_LOOKUP and (n := g.shapes[inputs[0]][0]) > 1:
+                inputs = [op(g, OP.GATHER, [inputs[0], g.integers(range(n - 1, -1, -1))], [n], INT32), *inputs[1:]]
+            return op(g, kind, inputs, *rest, **more)
+
+        with mock.patch.object(Graph, "op", reverse), mock.patch.object(rewrite, "prove_graph", return_value=0.0):
+            rewrite.Rewrite(self.path, ("prompt:attention.two_products",)).write(new)
+        comparison = Comparison(File(self.path), File(new), 1)
+        self.assertEqual(comparison.exchanged, 0)
+        self.assertFalse(comparison.run()[0].passed)
 
     def test_no_single_number_is_right_for_both(self):
         old = self.written(-1e4, -1e30)

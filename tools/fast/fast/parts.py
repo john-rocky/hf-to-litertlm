@@ -1,6 +1,6 @@
 """The parts of a graph, and the ways in which each of them can be written.
 
-All ways compute the same in 32 bits, and all but one in 16 bits, as most GPUs work: see `rotation`. They differ in speed, from GPU to GPU and
+All ways compute the same in 32 bits, and all but two in 16 bits, as most GPUs work: see `rotation`. They differ in speed, from GPU to GPU and
 from one version of the runtime to the next, so a caller chooses.
 """
 from dataclasses import dataclass, fields, replace
@@ -8,7 +8,7 @@ from dataclasses import dataclass, fields, replace
 CHOICES = {
     "input": ("as_is", "tokens", "embeddings"),
     "projection": ("joined", "apart"),
-    "rotation": ("fused", "operator", "written"),
+    "rotation": ("fused", "computed", "operator", "written"),
     "cache": ("operator", "written"),
     "attention": ("one_operator", "two_products", "rows", "written"),
     "feed_forward": ("joined", "apart"),
@@ -29,7 +29,10 @@ class Form:
     projection    joined    q, k and v from one matrix
                   apart     from three
     rotation      fused     `odml.qkv_norm_rope` cuts the joined row, turns q and k, and scales q; a layer whose frequencies do not follow
-                            from theta, which the operator can not turn, turns the joined row in front of it and lets it cut and scale
+                            from theta, which the operator can not turn, turns the joined row in front of it and lets it cut and scale;
+                            its cosine and sine come from a table
+                  computed  the same, but such a layer gets cosine and sine from COS and SIN in the graph, as most published graphs do: the
+                            same last digits as theirs where the same library of a CPU computes both, and the same coarse angles in 16 bits
                   operator  `odml.rope` on q and on k
                   written   ordinary operators, with one table of angles for all layers. They take the positions as floating
                             point numbers, and 16 bits can not tell all positions beyond 2,048 apart
@@ -39,7 +42,7 @@ class Form:
                   two_products  two `odml.runtime_bmm`, which stop at the last used slot, with the mask and the softmax between them
                   rows          one_operator, with the query heads that share a key head as rows of one head
                   written       ordinary operators over the whole cache
-    feed_forward  joined    gate and up from one matrix, then `odml.swiglu`
+    feed_forward  joined    gate and up from one matrix, then `odml.swiglu`; that operator knows SiLU, so another activation is written `apart`
                   apart     from two, then ordinary operators
     end           cache     a prompt ends where the last layer has written the cache
                   logits    it returns the scores of its last token as well
@@ -64,7 +67,7 @@ class Form:
             raise ValueError("cache and attention are written out together or not at all")
         if self.attention == "written" and self.mask != "float":
             raise ValueError("an attention that is written out adds a float mask")
-        if self.rotation == "fused" and (self.projection, self.cache) != ("joined", "operator"):
+        if self.rotation in ("fused", "computed") and (self.projection, self.cache) != ("joined", "operator"):
             raise ValueError("a fused rotation takes q, k and v from one matrix and hands v to the operator of the cache")
 
 
@@ -80,12 +83,13 @@ FORMS = {  # the form of the prompt signatures, and that of decode
 
 def forms_of(form):
     """The forms of prompt and decode. `form` is a name from FORMS, or a dictionary that changes parts of a named form:
-    {"form": "max", "prompt": {"end": "logits"}, "decode": {"attention": "rows"}}. "published" is the name if none is given."""
+    {"form": "max", "prompt": {"end": "logits"}, "decode": {"attention": "rows"}}. "published" is the name if none is given. A prompt can
+    have one part more, "prompt": which prompt graphs there are (prompt_lengths.py). It says nothing about how one is written and is passed over."""
     given = {"form": form} if isinstance(form, str) else dict(form)
     name = given.pop("form", "published")
     if name not in FORMS:
         raise ValueError(f"form: {name!r} is not one of {', '.join(FORMS)}")
-    parts = given.pop("prompt", {}), given.pop("decode", {})
+    parts = {part: name for part, name in given.pop("prompt", {}).items() if part != "prompt"}, given.pop("decode", {})
     if given:
         raise ValueError(f"a form has no entry {', '.join(sorted(given))}")
     if unknown := {*parts[0], *parts[1]} - {f.name for f in fields(Form)}:

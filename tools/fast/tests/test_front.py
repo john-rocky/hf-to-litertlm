@@ -1,7 +1,7 @@
 """Models whose layers get more than the vector of a token and its position: operators in front of the layers find the place of a token in a picture,
 and further vectors of a picture are added behind some layers (Qwen3-VL and what is made of it), or a table holds the angles of a picture at a fixed
-place (PaddleOCR-VL-1.8). The tool copies these operators and writes the layers anew. Small random files are written, read again and compared, the
-released runtime answers with them, and wrong ones have to be refused. No download; about two minutes.
+place (PaddleOCR-VL-1.8). The tool copies these operators, or looks up what they give for each position, and writes the layers anew. Small random
+files are written, read again and compared, the released engine answers with them, and wrong ones have to be refused. No download; about two minutes.
 
     python -m unittest tests.test_front        or        python tests/test_front.py"""
 import json
@@ -22,12 +22,13 @@ import wrong_files  # noqa: E402
 from tiny_file import OP, TYPE  # noqa: E402
 
 from fast import decoder as writer  # noqa: E402
-from fast import front, graph, rewrite  # noqa: E402
+from fast import check, front, graph, rewrite  # noqa: E402
 from fast.check import _pictures  # noqa: E402
 from fast.container import Source  # noqa: E402
-from fast.errors import Refused  # noqa: E402
+from fast.errors import Refused, Unusable  # noqa: E402
 from fast.fields import Graph  # noqa: E402
 from fast.old_graph import Model  # noqa: E402
+from fast.plans import plan_for  # noqa: E402
 
 SIDE, FIRST = 4, 3  # a picture has 4 x 4 pieces, and the first of them stands at position 3
 MIDDLE = 300  # a position in the middle of the cache of 512; no comparison number by number looks there
@@ -177,9 +178,12 @@ class WithFront(unittest.TestCase):
                 plan.write(self.new)
                 line = _pictures(self.old, self.new)
                 self.assertTrue(line.passed, line.sentence)
+                with mock.patch("fast.check_answers.compare_answers", return_value=line._replace(details={})), mock.patch.object(check, "run_lines", return_value=[]):
+                    verdict = check.test_report(self.old, self.new, tell=lambda line: None)["verdict"]
+                self.assertEqual(check.NOT_ASKED in verdict, not fixed)  # the line has asked for every row of a table
                 file = wrong_files.File(self.new)
                 g = file.graphs["prefill_8"]
-                found = [(op, k, v) for op in file.operators(g, "SUB", "GATHER") for k, i in enumerate(op.inputs) if (v := file.values(g, i)) is not None and v.dtype == "f4"]
+                found = [(op, k, v) for op in file.operators(g, "SUB", "GATHER", "EMBEDDING_LOOKUP") for k, i in enumerate(op.inputs) if (v := file.values(g, i)) is not None and v.dtype == "f4"]
                 op, at, value = max(found, key=lambda x: x[2].size)  # a table of angles, or a number that places a picture
                 op.inputs = np.array(op.inputs)
                 value = value.copy()
@@ -194,31 +198,69 @@ class WithFront(unittest.TestCase):
         self.assertIsNone(_pictures(self.old.with_name("plain.litertlm"), self.new))
 
     def test_picture_at_a_fixed_place(self):
-        """Its table of angles is no position times a frequency, so it is copied too; without norms on q and k the joined row is turned as a whole."""
-        for norms in (True, False):
-            with self.subTest(norms=norms):
-                plan = self.plan(fixed=True, norms=norms)
+        """Its table of angles is no position times a frequency. The new graph has a table of their cosine and sine instead; without norms on q and k
+        the joined row is turned as a whole. The new file holds the same table when it is read again, and leaves nothing to do. With rotation.computed
+        the four operators are copied."""
+        for norms, *forms in ((True,), (False,), (False, "rotation.operator"), (False, "rotation.computed"), (True, "rotation.computed")):
+            computed = "rotation.computed" in forms
+            with self.subTest(norms=norms, forms=forms):
+                plan = self.plan(forms, fixed=True, norms=norms)
                 c = plan.old.config
                 self.assertEqual((c.input_width, c.given_rotation, c.vectors_between), (0, True, ()))
                 self.assertEqual(sorted(plan.old.front.kinds), ["CONCATENATION", "COS", "GATHER", "SIN"])
-                self.assertEqual(plan.after["GATHER"], 1 if norms else 3 + c.layers)  # the copied one, two for the factors, and the partners in each layer
+                self.assertEqual((plan.after["COS"], plan.after["EMBEDDING_LOOKUP"], plan.copied["decode"]), (1, 0, 4) if computed else (0, 1, 0))
+                whole = 0 if norms or "rotation.operator" in forms else 2 + c.layers  # two for the factors, and the partners in each layer
+                self.assertEqual(plan.after["GATHER"], computed + whole)
                 plan.write(self.new)
                 self.assertTrue(plan.compare(self.new)["same"])
-                again = rewrite.Rewrite(self.new)
-                self.assertEqual((again.old.config, again.before, again.copied), (c, again.after, plan.copied))
+                again = rewrite.Rewrite(self.new, forms)
+                self.assertEqual((again.old.config, again.before, again.is_fast), (c, again.after, True))
+                self.assertEqual(plan_for(self.new).is_fast, "rotation.operator" not in forms)  # left alone without a word
+                self.assertTrue(all(map(np.array_equal, again.old.front.table, plan.old.front.table)))
+                if not computed:
+                    again.old.front.table = [np.roll(x, 1) for x in again.old.front.table]
+                    self.assertRaisesRegex(Refused, "makes something else than", again.compare, self.new)
+        self.assertRaisesRegex(Unusable, "goes into all graphs of this file at once", rewrite.Rewrite, self.old, ["decode:rotation.computed"])
+
+    def test_wrong_table(self):
+        """The last digit of one number in the middle, a row that stands at the place of the next one, or one graph with another table than the rest."""
+        for forms in ((), ("rotation.operator",)):
+            plan = self.plan(forms, fixed=True)
+            old, c = plan.old, plan.old.config
+            right, weights, look_up = old.front.table, old.stand_ins()[0], writer.Call.look_up
+
+            def prove(table, only=None):
+                def another(call, parts):
+                    if only in (None, call.g.sub.name):
+                        parts = [table[0], table[1], -table[1], parts[3]] if parts[2] is not parts[3] else [table[0], table[0], table[1], table[1]]
+                    return look_up(call, parts)
+
+                with mock.patch.object(writer.Call, "look_up", another):
+                    graph = rewrite.write_graph(c, plan._graph_form(), old.lengths, old.front)
+                return rewrite.prove_graph(graph, c, weights, front=old.front)
+
+            self.assertLess(prove(right), 1e-11)
+            digit, row = [[x.copy() for x in right] for _ in range(2)]
+            digit[0][MIDDLE, 3] = np.nextafter(np.float32(digit[0][MIDDLE, 3]), np.float32(2))
+            for x in row:
+                x[MIDDLE + 1] = x[MIDDLE]
+            for name, table, only in (("a digit", digit, None), ("a row", row, None), ("one graph", digit, "prefill_8")):
+                with self.subTest(name, forms=forms):
+                    self.assertRaisesRegex(Refused, "In front of its layers the graph prefill_.* makes something else", prove, table, only)
 
     def test_engine(self):
-        """The released runtime gives the same scores with both files: the command `file` with its own test. The report has a sentence for each part."""
-        for name, how in (("a wide input", dict(norms=True)), ("a fixed place", dict(fixed=True))):
+        """The released engine gives the same scores with both files: the command `file` with its own test. The report has a sentence for each part."""
+        for name, how, forms in (("a wide input", dict(norms=True), []), ("a fixed place", dict(fixed=True), []), ("computed", dict(fixed=True), ["--form", "rotation.computed"])):
             with self.subTest(name):
                 report = self.old.with_name("report.json")
                 self.new.unlink(missing_ok=True), report.unlink(missing_ok=True)
                 self.write_old(**how)
-                command = [sys.executable, "-B", HERE.parent / "fast.py", "file", self.old, self.new, "--json", report, "--threads", "2"]
+                command = [sys.executable, "-B", HERE.parent / "fast.py", "file", self.old, self.new, *forms, "--json", report, "--threads", "2"]
                 done = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
                 told = json.loads(report.read_text())
                 self.assertEqual((done.returncode, told["rewrite"], told["test"]["passed"]), (0, "whole", True), done.stdout)
-                self.assertIn("a cosine and sine that operators in front of the layers make", done.stdout)
+                words = "as for a picture that always stands at the same place" if name == "a fixed place" else "a cosine and sine that operators in front of the layers make"
+                self.assertIn(words, done.stdout)
                 self.assertEqual("Further vectors of the input are added behind the layers 0, 1." in done.stdout, "fixed" not in how)
 
     def test_writer_makes_a_mistake(self):
@@ -321,7 +363,9 @@ class WithFront(unittest.TestCase):
             return make(call, g.multiply(rows, factor))
 
         with mock.patch.object(writer.Call, "factors", changed):
-            self.assertRaisesRegex(Refused, "own proof: The layers of .* do not all turn their heads by the same cosine and sine", self.plan)
+            for fixed in (False, True):
+                with self.subTest(fixed=fixed):
+                    self.assertRaisesRegex(Refused, "own proof: The layers of .* do not all turn their heads by the same cosine and sine", self.plan, fixed=fixed)
 
     def test_layers_get_something_else_at_one_position(self):
         """A new graph that changes at one position what the copied operators make, before the layers take it. All of these are in it as they were, and the

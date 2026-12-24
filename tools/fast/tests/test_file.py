@@ -15,7 +15,7 @@ sys.path[:0] = [str(HERE.parent), str(HERE)]
 from tiny_file import write_tiny_file  # noqa: E402
 
 from fast import pack  # noqa: E402
-from fast.container import Container  # noqa: E402
+from fast.container import KIND, Container  # noqa: E402
 from fast.errors import Refused  # noqa: E402
 from fast.forms import OLDEST_RUNTIME  # noqa: E402
 from fast.pack import write_sections  # noqa: E402
@@ -62,6 +62,20 @@ class Written(Folder):
                 code, text = fast("file", self.new, self.folder / "again.litertlm", "--no-test")
                 self.assertEqual((code, "fast form already" in text, len(self.left())), (0, True, 3), text)
                 self.new.unlink(), self.report.unlink()
+
+    def test_notes_that_can_not_be_read(self):
+        """Those for an engine of embeddings stay as they are, for this runtime does not read them. Those about the model itself have to be sound."""
+        write_tiny_file(plain := self.folder / "plain.litertlm")
+        c, cut = Container(plain), b"\x0a\x05ab"
+        sections = [(s.number, s.items, lambda s=s: [c.data(s)]) for s in c.sections]
+        write_sections(self.old, [*sections, (KIND.EmbeddingMetadataProto, {}, lambda: [cut])], c.system, c.version)
+        code, text, _ = self.write()
+        self.assertEqual(code, 0, text)
+        self.assertEqual([bytes(Container(self.new).data(s)) for s in Container(self.new).sections if s.kind == "EmbeddingMetadataProto"], [cut])
+        self.old.unlink()
+        write_sections(self.old, [(n, items, (lambda: [cut]) if n == KIND.LlmMetadataProto else data) for n, items, data in sections], c.system, c.version)
+        code, text = fast("look", self.old)
+        self.assertEqual((code, "notes about the model can not be read" in text), (2, True), text)
 
     def test_gains_of_equal_numbers(self):
         """The gain of a norm begins as a row of ones, and a model that was not trained keeps it."""
@@ -126,6 +140,11 @@ class Asked(Folder):
         self.assertEqual(self.left(), ["new.unchecked.litertlm", "old.litertlm", "plain.litertlm", "report.json"])
         new = next(s for s in Container(self.folder / "new.unchecked.litertlm").sections if s.kind == "TFLiteModel")
         self.assertEqual(new.items["prefer_activation_type"], "fp16")
+        for name in ("new.unchecked.litertlm", "report.json"):
+            (self.folder / name).unlink()
+        code, text, report = self.write("--form", "activations.fp16", "--no-test")  # nobody asked for the test, and still only a GPU can tell
+        self.assertEqual((code, report["test"], "unchecked nothing is wrong so far" in text, "not tested" in text), (1, "not run", True, False), text)
+        self.assertEqual(self.left(), ["new.unchecked.litertlm", "old.litertlm", "plain.litertlm", "report.json"])
 
 
 class Packed(Folder):

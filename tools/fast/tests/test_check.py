@@ -63,6 +63,9 @@ REFUSED_BY_FAST = {
     "long_context": "weights",
 }
 LINES = ["weights", "kernels", "logits", "control", "limits", "answers"]
+COMPUTED = "rotation.computed"
+THETA = (10000.0,) * 7 + (20000.0,)
+COARSE = "Beyond 2,048 a GPU that computes in 16 bits turns the heads as coarsely as with the old file."
 
 
 class Check(unittest.TestCase):
@@ -159,6 +162,52 @@ class Check(unittest.TestCase):
         wrong_files.make(new, "hidden_too_low", self.new("hidden_too_low"))
         self.assertIn("minus infinity", self.refused(self.old[8], self.new("hidden_too_low"), "kernels"))
 
+    def test_computed_rotation_at_short_and_long_contexts(self):
+        for slots in (1024, 4096):
+            old, new = self.new(f"waves{slots}"), self.new(f"computed{slots}")
+            with self.subTest(slots=slots):
+                write_tiny_file(old, cache=slots, prompts=(128, 32), theta=THETA)
+                self.faster(old, new, "--form", COMPUTED)
+                for other in (new, old) if slots == 4096 else (new,):
+                    with self.subTest(new=other.name):
+                        code, lines, text = self.run_test(old, other)
+                        self.assertEqual((code, lines), (PASSED, dict.fromkeys(LINES, True)), text)
+                        self.assertEqual(COARSE in text, slots == 4096, text)
+
+    def test_computed_rotation_needs_the_same_kind_of_graph(self):
+        old, table, prompt, decode = (self.new(name) for name in ("waves", "waves_table", "prompt_waves", "decode_waves"))
+        write_tiny_file(old, cache=4096, theta=THETA)
+        wrong_files.make(old, "right_table", table)
+        for path, names in ((prompt, ("decode",)), (decode, ("prefill_32", "prefill_8"))):
+            file = wrong_files.File(old)
+            wrong_files.rotation_table(file, signatures=names)
+            file.write(path)
+        words = "MUL takes positions as FLOAT32, not exact beyond 2,048 in the 16 bits of most GPUs."
+        for before, after, where in (
+            (table, prompt, "prefill_"), (decode, prompt, "prefill_"), (prompt, decode, "decode:"),
+            (decode, old, "prefill_"), (prompt, old, "decode:"),
+        ):
+            with self.subTest(old=before.name, new=after.name):
+                text = self.refused(before, after, "kernels")
+                self.assertIn(f"a GPU computes something else: {where}", text)
+                self.assertIn(words, text)
+        line = compare_conditions(None, File(decode))
+        self.assertFalse(line.passed)
+        self.assertEqual(line.sentence, f"a GPU computes something else: decode: {words}")
+
+    def test_computed_rotation_still_checks_the_angles_and_kernels(self):
+        old = self.new("right_waves")
+        write_tiny_file(old, cache=4096, theta=THETA)
+        changed = self.new("another_base")
+        write_tiny_file(changed, cache=4096, theta=(*THETA[:-1], 40000.0))
+        computed = self.faster(changed, self.new("other_waves"), "--form", COMPUTED)
+        self.assertIn(COARSE, self.refused(old, computed, "logits"))
+        for fault, words in (("no_head_size", "the attribute head_size is missing"), ("norm_epsilon", "its body computes on a CPU")):
+            with self.subTest(fault=fault):
+                bad = self.new(f"computed_{fault}")
+                wrong_files.make(computed, fault, bad)
+                self.assertIn(words, self.refused(bad, bad, "kernels"))
+
     def test_a_run_that_was_stopped(self):
         """A closed laptop is no fault of the file: the run is made once more, and a second stop ends without a verdict."""
         right = "\n".join(json.dumps({"task": f"task {n}", "right": True, "text": "yes"}) for n in range(7))
@@ -253,6 +302,16 @@ class Check(unittest.TestCase):
             programs = check_logits.Comparison(File(path), File(path), 2).programs
             for by_name in programs.values():
                 self.assertEqual({name: program.slots != cache for name, program in by_name.items()}, {name: changed and name != "last" for name in by_name})
+
+    def test_a_constant_as_long_as_a_placeholder(self):
+        """A layer that sees only the last tokens compares their place with the number of every slot, a row as long as the cache. The runtime
+        cuts this row with the cache, and so has a test with a shorter cache to do."""
+        path = self.new("window")
+        write_tiny_file(path, cache=2053, windows={0: 12})
+        comparison = check_logits.Comparison(File(path), File(path), 2)
+        self.assertLess(comparison.programs[comparison.new]["decode"].slots, 2053)
+        for line in comparison.run():
+            self.assertTrue(line.passed, line.sentence)
 
     def test_multiples_of_a_placeholder_change_too(self):
         shapes = {(1, 53): 53, (106, 2): 106, (1, 48): None, (0,): None, (41, 53): 41}

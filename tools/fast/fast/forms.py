@@ -1,8 +1,8 @@
 """Chooses the form of a graph from the ledger forms.json, and says why.
 
 A form is one way to write one part of the graph. Its id is "part.name", for example "attention.one_operator". For each part the ledger
-holds its defaults, switches and rejected forms, with the timings or source lines they rest on, where there are any. Nothing about a form is
-decided in the code: a new timing is a new line in the ledger.
+holds its defaults, switches and rejected forms, each with the timings or source lines it rests on. Nothing about a form is decided in
+the code: a new timing is a new line in the ledger.
 
 The head of the ledger:
     release    for whom the defaults are chosen: the runtime that people use today, the GPU paths on which a default must have been measured
@@ -13,10 +13,12 @@ The head of the ledger:
                of the form.
 
 An entry of the ledger, under "forms":
-    id         "part.name"; parts and names are those that decoder.write_graph takes
+    id         "part.name"; parts and names are those that decoder.write_graph takes, but for two that do not say how a graph is written:
+               "activations" is a note in the head of the file (precision.py), "prompt" is which prompt graphs there are (prompt_lengths.py)
     where      "decode", "prompt" or "both"
     does       what it changes in the graph, one sentence
-    status     "default", "switch" (used only when it is asked for by name) or "rejected" (kept with the reason, never written)
+    status     "default", "switch" (used only when it is asked for by name) or "rejected" (kept with its numbers, never written)
+               "model" records a part a model may have. It requires proofs, takes no limits, needs no timing and cannot be selected.
     applies    where it is the default, or where a switch may be used; a key that is missing sets no limit:
                    heads_per_key_head   [lowest, highest]
                    cache_places         [lowest, highest], how many tokens the cache of the file has room for; a timing says nothing about it
@@ -41,6 +43,7 @@ LINE = ("changes", "timed", "model", "bits", "device", "path", "runtime", "befor
 RANGES = ("heads_per_key_head", "cache_places")
 LIMITS = (*RANGES, "bits", "paths", "runtime")
 PLACES = {"decode": ("decode",), "prompt": ("prompt",), "both": ("decode", "prompt")}
+WRITABLE = ("default", "switch")
 PATHS, UNITS, MARKS = ("webgpu", "metal", "opencl", "cpu"), ("tok/s", "ms"), ("read", "calculated", "measured")
 ON_A_CPU = "attention.two_products"  # in every graph, see choose
 NOISE = 0.03  # two timings of one file can lie this far apart; a gain or a loss counts only beyond it
@@ -50,6 +53,10 @@ VERSION = re.compile(r"\d+\.\d+(\.\d+)?((\.dev|\.post|rc)\d+)?")
 
 class LedgerError(ValueError):
     pass
+
+
+class Unavailable(LedgerError):
+    """The ledger has no form for this model, path or runtime without another choice."""
 
 
 def version(text):
@@ -65,7 +72,7 @@ def wanted(runtime):
     if not VERSION.fullmatch(runtime):
         raise LedgerError(f"{runtime} is not a version of LiteRT-LM; write it like 0.21.0")
     if version(runtime) < version(OLDEST_RUNTIME):
-        raise LedgerError(f"the files that this tool writes need LiteRT-LM {OLDEST_RUNTIME} or later, not {runtime}")
+        raise Unavailable(f"the files that this tool writes need LiteRT-LM {OLDEST_RUNTIME} or later, not {runtime}")
     return runtime
 
 
@@ -170,8 +177,13 @@ def check(ledger):
         name = e.get("id", "an entry without id")
         if set(e) != set(KEYS) or name.count(".") != 1:
             raise LedgerError(f"{name}: the fields must be {', '.join(KEYS)}, and the id part.name")
-        if e["status"] not in ("default", "switch", "rejected") or e["where"] not in PLACES:
+        if e["status"] not in (*WRITABLE, "rejected", "model") or e["where"] not in PLACES:
             raise LedgerError(f"{name}: unknown status or place")
+        if e["status"] == "model":
+            if e["applies"]:
+                raise LedgerError(f"{name}: leave applies empty for a model part.")
+            if not e["proofs"]:
+                raise LedgerError(f"{name}: list the proofs for this model part.")
         if unknown := set(e["applies"]) - set(LIMITS):
             raise LedgerError(f"{name}: unknown limits {sorted(unknown)}")
         if wrong := [k for k in RANGES if k in e["applies"] and not is_range(e["applies"][k])]:
@@ -248,9 +260,12 @@ def asked_for(name, entries, config, bits, paths, runtime):
     place, _, bare = name.rpartition(":")
     if place not in ("", *PLACES["both"]):
         raise LedgerError(f"{name}: in front of the name of a form stands decode: or prompt: or nothing")
-    found = [e for e in entries if e["id"] == bare]
+    found = [e for e in entries if e["id"] == bare and e["status"] != "model"]
     if not found:
-        raise LedgerError(f"there is no form {bare}; the forms are {', '.join(sorted({e['id'] for e in entries}))}")
+        if any(e["id"] == bare for e in entries):
+            raise LedgerError(f"{bare} is a model part and cannot be selected with --form.")
+        names = sorted({e["id"] for e in entries if e["status"] != "model"})
+        raise LedgerError(f"there is no form {bare}; the forms are {', '.join(names)}")
     found = sorted((e for e in found if place in ("", *PLACES[e["where"]])), key=lambda e: fits(e, config, bits, paths, runtime))
     if not found:
         raise LedgerError(f"{bare} is not a form of the {place}")
@@ -300,30 +315,35 @@ def not_timed(taken, defaults, path, models):
             yield f"not timed on {path} for the {place} so far: {', '.join(bare)}"
 
 
-def choose(config, kind, bits, path=None, runtime=None, switches=(), ledger=None):
+def choose(config, kind, bits, path=None, runtime=None, switches=(), ledger=None, without=()):
     """Returns {"decode": {part: name}, "prompt": {part: name}} and lines for a person: the reason for each chosen form, what was left for a
     form that was asked for, and what has not been timed yet.
 
     A switch is an id; it replaces the default of its part, with "prompt:" or "decode:" in front of it in one place only. Without a path and
     a runtime the form is chosen for those in the head of the ledger. For a CPU the attention is two products in every graph: one joined attention
     operator anywhere in a file moves the whole decoder to another CPU library of the runtime, and the speed there was not measured. The name of the model type, `kind`, plays no part: only what the model
-    looks like does.
+    looks like does. `without` holds the ids of forms that this file can not have.
     """
     ledger = load() if ledger is None else ledger
-    release, entries, models = ledger["release"], ledger["forms"], ledger["models"]
+    release, entries, models = ledger["release"], [e for e in ledger["forms"] if e["id"] not in without], ledger["models"]
     paths, runtime = [path] if path else release["must_gain"], wanted(runtime) if runtime else release["runtime"]
+    absent = set() if config.linear_heads else {"linear_attention"}  # parts that no layer of this model has: nobody chooses a form for them
     defaults = {}  # {(place, part): entry}; the rules of `check` leave at most one for each
     for e in entries:
         if e["status"] == "default" and fits(e, config, bits, paths, runtime):
-            defaults |= parts_of(e)
+            defaults |= {key: e for key in parts_of(e) if key[1] not in absent}
     if path == "cpu":
         defaults |= asked_for(ON_A_CPU, entries, config, bits, paths, runtime)
     taken = dict(defaults)
     for name in switches:
         taken |= asked_for(name, entries, config, bits, paths, runtime)
-    for place, part in sorted({key for e in entries if e["status"] == "default" for key in parts_of(e)} - set(taken)):
-        names = sorted({e["id"] for e in entries if (place, part) in parts_of(e) and e["status"] != "rejected"})
-        raise LedgerError(f"no form of {part} is the default for the {place} on {', '.join(paths)} with {runtime}: name one of {', '.join(names)}")
+    for place, part in sorted({key for e in entries if e["status"] == "default" for key in parts_of(e) if key[1] not in absent} - set(taken)):
+        names = sorted({e["id"] for e in entries if e["status"] in WRITABLE and (place, part) in parts_of(e)})
+        raise Unavailable(
+            f"no form of {part} is the default for the {place} on {', '.join(paths)} with {runtime}: name one of {', '.join(names)}"
+        )
+    if apart := config.activation != "silu":
+        taken = {key: e for key, e in taken.items() if key[1] != "feed_forward"}
     form = {place: {part: e["id"].split(".")[1] for (at, part), e in taken.items() if at == place} for place in PLACES["both"]}
 
     def once(found):
@@ -334,6 +354,8 @@ def choose(config, kind, bits, path=None, runtime=None, switches=(), ledger=None
         reasons.append(f"{ON_A_CPU} for a CPU: one joined attention operator anywhere in a file moves the whole decoder to another CPU library; the speed there was not measured")
     for new, old in once((e, defaults[key]) for key, e in taken.items() if key in defaults and defaults[key]["id"] != e["id"]):
         reasons.append(f"asked for: {new['id']} instead of {old['id']}{timing_of(old, bits, paths, models)}")
+    if apart:
+        reasons.append("feed_forward: from two matrices and with ordinary operators, because no GPU has an operator of its own for a gate with this activation")
     for p in paths if path else [*paths, *release["must_not_lose"]]:
         reasons += not_timed(taken, defaults, p, models)
     return form, reasons

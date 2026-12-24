@@ -17,6 +17,8 @@ from litert_lm_builder import tflite_schema_py_generated as tfl
 from .check_file import TYPE, Refused
 
 AT_ONCE = 512  # so many rows of a matrix a thread unpacks and multiplies at once
+HISTORY = ("kv_cache_c_", "kv_cache_lc_")
+RUNNING = ("kv_cache_r_", "kv_cache_lr_")
 
 
 class Product:
@@ -41,27 +43,61 @@ class Program:
         self.spelled = int(self.sub.tensors[self.inputs["mask"]].shape[-1]) if "mask" in self.inputs else -1
         self.slots = slots or self.spelled
         self.count = int(np.prod(self.sub.tensors[self.inputs["input_pos"]].shape)) if "input_pos" in self.inputs else 0
+        # For an open convolution keep the concatenation too: it shows every row that passed through the short state.
+        self.histories = {name: int(op.outputs[0]) for name, i in self.inputs.items() if name.startswith(HISTORY)
+                          for op in self.sub.operators if graph.name(op) == "CONCATENATION" and op.inputs[0] == i}
         self._sort()
         self.ready = None, None  # a depth, and the interpreter for it
+
+    def empty_token(self):
+        """The token by which the graph knows an empty place of a prompt, or None where it goes by something else."""
+        numbers = [self.graph.constant(self.sub.tensors[op.inputs[1]]) for op in self.sub.operators
+                   if self.graph.name(op) == "NOT_EQUAL" and op.inputs[0] == self.inputs.get("tokens")]
+        return int(numbers[0].item()) if numbers else None
+
+    def _steps(self, depth):
+        """Return the steps in file order and leave the depth of every result in depth."""
+        steps = []
+        for op in self.sub.operators:
+            d = max((depth[int(i)] for i in op.inputs if int(i) in depth), default=0)
+            product = self.graph.name(op) in ("FULLY_CONNECTED", "EMBEDDING_LOOKUP") and self.has_matrix(op)
+            steps.append((op, d, product))
+            depth.update({int(i): d + int(product) for i in op.outputs})
+        return steps
 
     def _sort(self):
         """Gives every operator its depth: how many products lie one behind the other before it. Operators of one depth run together,
         then the products of that depth. Tokens and vectors differ by one lookup, so that all graphs of a file count alike."""
         depth = {i: 0 for i in self.inputs.values()} | ({self.inputs["embeddings"]: 1} if "embeddings" in self.inputs else {})
+        if self.histories:
+            # Questions run one depth at a time. A short prompt can take slices directly from the old state.
+            # They must wait until the preceding prompt has written that layer, just as the concatenation does.
+            ready = depth.copy()
+            self._steps(ready)
+            depth.update({self.inputs[name]: ready[i] for name, i in self.histories.items()})
+            # A reshape of the running state can stand far ahead of the layer that updates it.
+            for name, i in self.histories.items():
+                state = name.replace("c_", "r_")
+                if state in self.inputs:
+                    depth[self.inputs[state]] = ready[i]
         operators, products, attentions = defaultdict(list), defaultdict(list), defaultdict(list)
-        for op in self.sub.operators:
-            d = max((depth[int(i)] for i in op.inputs if int(i) in depth), default=0)
-            if self.graph.name(op) in ("FULLY_CONNECTED", "EMBEDDING_LOOKUP") and self.has_matrix(op):
+        for op, d, product in self._steps(depth):
+            if product:
                 products[d].append(Product(self, op))
-                d += 1
             else:
                 operators[d].append(op)
                 if self.graph.name(op) == "odml.sdpa_transposed":
                     attentions[d].append((op, bool(attributes(op).get("is_causal"))))
-            depth.update({int(i): d for i in op.outputs})
         read = {int(i) for some in operators.values() for op in some for i in op.inputs}  # a product widens its matrix by itself
         operators[0] = [op for op in operators[0] if self.graph.name(op) != "DEQUANTIZE" or int(op.outputs[0]) in read]
         self.attentions = attentions
+        self.bodies = {}
+        for op in self.sub.operators:
+            if self.graph.name(op) == "odml.gated_delta_block":
+                body = self.graph.model.subgraphs[op.builtinOptions2.decompositionSubgraphIndex]
+                if any(self.graph.name(step) == "CUSTOM" for step in body.operators):
+                    self.bodies[id(op)] = body
+        self.custom = {d for d, group in operators.items() if any(id(op) in self.bodies or self.graph.name(op) == "CUSTOM" for op in group)}
         self.products, self.operators, self.depths = products, operators, max([*products, *operators]) + 1
         self.last_use = {}
         for d in range(self.depths):
@@ -105,18 +141,66 @@ class Program:
 
     def gives(self, d):
         """The tensors that something else needs."""
-        ends = set(self.outputs.values()) | {p.source for p in self.products[d]}
+        ends = set(self.outputs.values()) | set(self.histories.values()) | {p.source for p in self.products[d]}
         ends |= {int(i) for op, _ in self.attentions[d] for i in op.inputs[:4]}  # for check_limits
+        ends |= {int(op.inputs[1]) for op in self.operators[d] if self.graph.name(op) == "odml.gated_delta_block"}
         return [int(i) for op in self.operators[d] for i in op.outputs if self.last_use.get(int(i), -1) > d or i in ends]
 
     def run(self, d, values, threads):
         """{tensor: value} of what the operators of a depth give."""
         if not self.operators[d]:
             return {}
+        if d in self.custom:
+            return self.custom_layer(d, values, threads)
         if self.ready[0] != d:  # only one at a time: the memory of all of them together would be that of a much larger model
             self.ready = d, Interpreter(model_content=_Copy(self, d).serialize(), num_threads=threads)
         out = self.ready[1].get_signature_runner("run")(**{f"t{i}": values[i] for i in self.needs(d)})
         return {int(name[1:]): value for name, value in out.items()}
+
+    def custom_layer(self, d, values, threads, packed=None):
+        """The interpreter has no registration for gated_delta_update. Run just that step
+        by its definition, with the operators on either side still in the interpreter."""
+        if self.ready[0] != d:
+            self.ready = d, {}  # reuse the interpreters of this depth across questions
+        return self._parts(self.operators[d], self.gives(d), values.copy(), threads, packed)
+
+    def _parts(self, ops, ends, have, threads, packed=None):
+        from . import gated_delta
+        from .check_kernels import _run
+
+        cuts = {"CUSTOM"} if packed is None else {"CUSTOM", "DEPTHWISE_CONV_2D"}
+        while ops:
+            at = next((i for i, op in enumerate(ops) if id(op) in self.bodies or self.graph.name(op) in cuts), len(ops))
+            part, ops = ops[:at], ops[at:]
+            wanted = set(ends) | {i for op in ops for i in op.inputs}
+            result = [int(i) for op in part for i in op.outputs if i in wanted]
+            have.update(zip(result, _run(self, part, result, have, threads, self.ready[1]), strict=True))
+            if ops:
+                op, ops = ops[0], ops[1:]
+                if id(op) in self.bodies:
+                    have.update(self._block(op, have, threads))
+                    continue
+                if self.graph.name(op) == "DEPTHWISE_CONV_2D":
+                    have[op.outputs[0]] = packed.depthwise(self, op, have[op.inputs[0]])
+                    continue
+                options = flexbuffers.Loads(op.customOptions.tobytes()) if op.customOptions is not None and len(op.customOptions) else {}
+                if self.graph.model.operatorCodes[op.opcodeIndex].customCode != b"gated_delta_update" or not options.items() <= gated_delta.PLAIN.items():
+                    raise Refused("These checks need the ordinary token-by-token gated delta update.")
+                update = gated_delta.custom_update if packed is None else packed.update
+                out = update(op, *(have[i] for i in op.inputs))
+                have.update(zip(op.outputs, (x.astype("f4") for x in out), strict=True))
+        return {i: have[i] for i in ends}
+
+    def _block(self, op, have, threads):
+        """The old file may put the update inside the block. Run the actual body, including both branches of the decay."""
+        inner = copy.copy(self)
+        body = inner.sub = self.bodies[id(op)]
+        given = {}
+        for i, j in zip(op.inputs, body.inputs, strict=True):
+            tensor = self.sub.tensors[i]
+            given[j] = have[i] if i in have else self.graph.constant(tensor).reshape(tensor.shape)
+        found = inner._parts(body.operators, body.outputs, given, threads)
+        return dict(zip(op.outputs, (found[j] for j in body.outputs), strict=True))
 
 
 def attributes(op):
@@ -184,7 +268,12 @@ class _Copy:
         new.inputs = np.array([place(int(i)) for i in inputs], "i4")
         for op in operators:
             op = copy.copy(op)
-            op.inputs, op.outputs = (np.array([place(int(i)) for i in ports], "i4") for ports in (op.inputs, op.outputs))
+            filters = [1] if self.program.graph.name(op) == "DEPTHWISE_CONV_2D" and sub.tensors[op.inputs[1]].type == TYPE.INT8 else []
+            wide = [self._widened(sub, int(op.inputs[n])) for n in filters]
+            op.inputs, op.outputs = (np.array([place(int(i)) for i in ports], "i4") for ports in (np.delete(op.inputs, filters), op.outputs))
+            if wide:
+                op.inputs = np.insert(op.inputs, 1, len(new.tensors))
+                new.tensors += wide
             if getattr(op.builtinOptions, "newShape", None) is not None:
                 op.builtinOptions = copy.copy(op.builtinOptions)
                 op.builtinOptions.newShape = np.array(self.program.resized(op.builtinOptions.newShape), "i4")
@@ -208,14 +297,27 @@ class _Copy:
     def _tensor(self, sub, i):
         old, new = sub.tensors[i], tfl.TensorT()
         new.name, new.type, new.hasRank, new.buffer = b"t%d" % i, old.type, old.hasRank, 0
+        if old.type == TYPE.INT8:
+            new.quantization = old.quantization
         shape, data = [] if old.shape is None else [int(n) for n in old.shape], self.program.constant(sub, i)
         if data is None:
             shape = self.program.resized(shape)
         else:
             if old.type == TYPE.INT32 and data.size <= 32:  # a shape or a size that is spelled with the length of the cache
                 data = np.array(self.program.resized(data.view("<i4")), "<i4").view("u1")
+            if (opened := self.program.resized(shape)) != shape:  # the runtime cuts such a constant with the cache and keeps its front (LiteRT, magic_number_utils.cc)
+                data, shape = data[: data.size * int(np.prod(opened)) // int(np.prod(shape))], opened
             new.buffer = self._buffer(data)
         new.shape = np.array(shape, "i4")
+        return new
+
+    def _widened(self, sub, i):
+        """A convolution filter in 8 bits as floating point. With the 8 bits the interpreter would round the numbers that go through the filter to 8 bits as
+        well. These checks leave that out for a matrix too, because no other backend does it."""
+        new, q = self._tensor(sub, i), sub.tensors[i].quantization
+        codes = self.program.constant(sub, i).view("i1").reshape(sub.tensors[i].shape)
+        numbers = codes * q.scale.reshape([-1 if axis == q.quantizedDimension else 1 for axis in range(codes.ndim)])
+        new.type, new.quantization, new.buffer = TYPE.FLOAT32, None, self._buffer(numbers.astype("<f4").reshape(-1).view("u1"))
         return new
 
     def _buffer(self, data):

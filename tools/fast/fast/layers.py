@@ -5,7 +5,8 @@ from functools import cached_property
 import numpy as np
 
 from .errors import Refused
-from .rotation import given, looked_up, read_tables
+from .rotation import COMPARES, computed_row, given, looked_up, of_its_own, read_tables
+from .simulate import COMPUTE
 
 
 class Layer:
@@ -49,6 +50,40 @@ class Layer:
         rows = [self.flow.values(x) for x in step.inputs if x in self.flow.fixed and self.flow.size(x) == self.roles.head_dim]
         return [float(r.reshape(-1)[0]) for r in rows if r.min() == r.max()]
 
+    @cached_property
+    def mask(self):
+        """The values that hide slots of this layer. A window may come from the positions alone."""
+        flow = self.flow
+        known = (flow.forward([flow.inputs["mask"]])[2] | self.roles.positions) - self.roles.tokens
+        return {x for s in self.scores if s.kind in ("ADD", "SELECT_V2") for x in s.inputs if x in known}
+
+    @cached_property
+    def window(self):
+        """How many slots up to its own a token sees, where the graph works that out from the position; 0 = all of them, or as many as another rule says.
+        It is worked out here for the tokens in the last two slots, with whom a window has to move, and a mask that hides nothing. Whether the graph
+        does the same at every other place is for the proof to show."""
+        flow, slots, mask = self.flow, self.roles.cache, self.flow.inputs["mask"]
+        ends = self.mask
+        steps = sorted(flow.backward(ends)[0], key=lambda s: s.index)
+        if not any(s.kind in COMPARES for s in steps):
+            return 0
+        port = flow.tensors[mask]
+        nothing = np.full(port.shape, port.type == "BOOL", bool if port.type == "BOOL" else float)
+
+        def first_slot(position):
+            values = {flow.inputs["input_pos"]: np.array([position]), mask: nothing}
+            for s in steps:
+                out = COMPUTE[s.kind](s.operator, *(values[x] if x in values else flow.values(x) for x in s.inputs))
+                values |= zip(s.outputs, out if isinstance(out, list) else [out])
+            shown = np.all([(values[x] if values[x].dtype == bool else values[x] > -100).reshape(-1, slots)[0] for x in ends], axis=0)
+            return int(shown.argmax()) if shown.any() else 0
+
+        try:
+            first = first_slot(slots - 1)
+            return slots - first if first and first_slot(slots - 2) == first - 1 else 0
+        except (KeyError, TypeError, ValueError):  # it takes more than the position and the mask
+            return 0
+
     # The rotation
 
     @cached_property
@@ -58,13 +93,13 @@ class Layer:
 
     @cached_property
     def given(self):
-        """Whether they come from operators that are taken as they are."""
-        return given(self.flow, self._angles)
+        """Whether no frequencies stand behind them: they come from operators that are taken as they are, or from a table of other angles."""
+        return given(self.flow, self._angles) or self.tables is not None and of_its_own(self.tables)
 
     @cached_property
     def tables(self):
         """The tables in which the graph looks them up, else None."""
-        if self.given:
+        if given(self.flow, self._angles):
             return None
         if self._angles not in self.known:
             self.known[self._angles] = looked_up(self.flow, self._angles)
@@ -107,11 +142,7 @@ class Layer:
             return ()
         if self.tables:
             return self._from_tables[0]
-        fixed = [x for x in self.flow.backward(self._angles)[2] if x in self.flow.fixed and self.flow.tensors[x].type == "FLOAT32" and self.flow.size(x) > 1]
-        rows = {tuple(self.flow.values(x).astype("<f4").reshape(-1).tolist()) for x in fixed if self.flow.size(x) <= self.roles.head_dim // 2}
-        if len(rows) != 1:
-            raise Refused("The rotation of the heads does not come from one row of frequencies, which is the only kind this tool knows.")
-        return rows.pop()
+        return computed_row(self.flow, self._angles, self.roles.head_dim)
 
     @property
     def turned(self):
@@ -128,8 +159,14 @@ class Layer:
     def epsilon(self):
         found = self.flow.numbers_of(self._inside(self.norm), ("ADD", "MAXIMUM"))
         if not found or found[0][0].kind != "ADD":
-            raise Refused("The norms of the hidden state are not RMS norms with an epsilon.")
+            raise Refused("The norms of the hidden state have no epsilon under their root, as RMS norms and layer norms have it.")
         return found[0][1]
+
+    @cached_property
+    def centered(self):
+        """Whether the norm takes the mean away before it divides: x - mean(x)."""
+        means = {s.outputs[0]: s.inputs[0] for s in self._inside(self.norm) if s.kind == "MEAN"}
+        return any(s.kind == "SUB" and means.get(s.inputs[1]) == s.inputs[0] for s in self._inside(self.norm))
 
     @cached_property
     def by_sum(self):

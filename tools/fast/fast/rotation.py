@@ -60,11 +60,32 @@ def candidates(row, width):
         yield from sorted(range(math.floor(estimate) - 32, math.ceil(estimate) + 33), key=lambda n: abs(n - estimate))
 
 
+def partial(row):
+    """Where the last frequencies are zero, the head still pairs across its full width. Return the base and the fraction that turns."""
+    n = int(np.count_nonzero(row))
+    if 1 < n < len(row) and n % 4 == 0 and not any(row[n:]) and min(row[:n]) > 0:
+        for base in candidates(row[:n], 2 * len(row)):
+            if base > 1 and np.array_equal(frequencies(base, 2 * len(row))[:n], row[:n]):
+                return float(base), n / len(row)
+        # A composite can use its own 32-bit max_timescale to make the row.
+        # A large round base may lose digits before exponentiation.
+        for base in candidates(row[:n], 2 * len(row)):
+            if 1 < base <= np.finfo("f4").max:
+                rounded = float(np.float32(base))
+                if np.array_equal(frequencies(rounded, 2 * len(row))[:n], row[:n]):
+                    return rounded, n / len(row)
+    return None
+
+
 def base_of(row, width):
     """The base of a row of rotary frequencies, and whether the row follows from it to the last bit.
 
     Where it does not, the base is the one that fits all of the row best if that fits as well as 32 bits can, and else, as for a model
     with a stretched context, the one that its highest frequencies speak of."""
+    if min(row) <= 0:
+        if found := partial(row):
+            return found[0], False
+        raise Refused("The frequencies of the rotation have zeros or negative numbers that this tool does not know.")
     for base in candidates(row, width):
         if base > 1 and np.array_equal(frequencies(base, width), row):
             return float(base), True
@@ -103,6 +124,61 @@ def both_of(table):
     return np.split(table, 2, axis=1)
 
 
+def angles(flow, values):
+    """What the graph takes the cosine and the sine of on the way to `values`; empty where it does not compute them."""
+    return {x for s in flow.backward(values)[0] if s.kind in ("COS", "SIN") for x in s.inputs}
+
+
+def prefix(flow, cut, join, pairs, kind):
+    """The number of columns kept from one wave. Check every row of the constant, including the last token of a prompt."""
+    x, start, size = cut.inputs
+    first, tail = join.inputs
+    shape = flow.tensors[x].shape
+    if first != cut.outputs[0] or join.operator.option(0) not in (-1, len(shape) - 1) or not {start, size, tail} <= flow.fixed:
+        raise Refused("The graph does not put a constant after the first columns of the rotation.")
+    part = flow.tensors[first].shape
+    sizes = flow.values(size)
+    if (not part or shape != (*part[:-1], pairs) or not 0 < part[-1] < pairs
+            or not np.array_equal(flow.values(start), np.zeros(len(shape)))
+            or sizes.shape != (len(shape),) or not np.array_equal(np.where(sizes == -1, shape, sizes), part)):
+        raise Refused("The graph does not keep the first columns of the rotation at every position.")
+    if flow.tensors[tail].shape != (*shape[:-1], pairs - part[-1]) or not np.all(flow.values(tail) == (1 if kind == "COS" else 0)):
+        raise Refused("The graph does not fill the remaining columns with ones for cosine and zeros for sine.")
+    return part[-1]
+
+
+def kept_columns(flow, steps, pairs):
+    """Replacing both tails by 1 and 0 leaves the pairs in place, at angle zero."""
+    waves = {s.outputs[0]: s.kind for s in steps if s.kind in ("COS", "SIN")}
+    cut_waves, widths = set(), set()
+    for join in steps:
+        if join.kind != "CONCATENATION" or len(join.inputs) != 2 or not flow.fixed.intersection(join.inputs):
+            continue
+        for cut in map(flow.maker.get, join.inputs):
+            if cut and cut.kind == "SLICE" and cut.inputs[0] in waves:
+                x = cut.inputs[0]
+                cut_waves.add(x)
+                widths.add(prefix(flow, cut, join, pairs, waves[x]))
+    if not widths:
+        return pairs
+    if cut_waves != waves.keys() or len(widths) != 1 or set(waves.values()) != {"COS", "SIN"}:
+        raise Refused("The graph does not keep the same columns of cosine and sine for the rotation of the heads.")
+    return widths.pop()
+
+
+def computed_row(flow, factors, head_dim):
+    """Frequencies that actually turn the pairs, including zeros for columns replaced after COS and SIN."""
+    steps = flow.backward(factors)[0]
+    inputs = {x for s in steps if s.kind in ("COS", "SIN") for x in s.inputs}
+    fixed = [x for x in flow.backward(inputs)[2] if x in flow.fixed and flow.tensors[x].type == "FLOAT32" and 1 < flow.size(x) <= head_dim // 2]
+    rows = {tuple(flow.values(x).reshape(-1).tolist()) for x in fixed}
+    if len(rows) != 1:
+        raise Refused("The rotation of the heads does not come from one row of frequencies, which is the only kind this tool knows.")
+    row = rows.pop()
+    n = kept_columns(flow, steps, len(row))
+    return row[:n] + (0.0,) * (len(row) - n)
+
+
 def looked_up(flow, values):
     """The Tables in which the graph looks up `values`; None where it computes them."""
     found = {}
@@ -125,9 +201,17 @@ def looked_up(flow, values):
 def given(flow, factors):
     """Whether cosine and sine come from operators in front of the layers that are taken as they are (front.py): from more than the position, or from a
     table of angles, which is how a graph writes down where the pieces of a picture at a fixed place stand."""
-    steps, _, values = flow.backward(factors)
-    kinds = {s.kind for s in steps}
-    return bool({flow.inputs.get(n) for n in ("tokens", "embeddings")} & values) or "COS" in kinds and bool(kinds & LOOKUPS.keys())
+    values = flow.backward(factors)[2]
+    ahead = {s.kind for s in flow.backward(angles(flow, factors))[0]}
+    return bool({flow.inputs.get(n) for n in ("tokens", "embeddings")} & values) or bool(ahead & LOOKUPS.keys())
+
+
+def of_its_own(tables):
+    """Whether tables hold the cosine and sine of angles that are no position times a frequency: these would grow by the same angle from each row
+    to the next. A picture at a fixed place has such angles, with a time, a row and a column for each of its pieces."""
+    cosine, sine = tables.cosine, tables.sine
+    angles = np.abs(cosine * cosine + sine * sine - 1).max() < 2e-6 and np.all(cosine[0] == 1) and np.all(sine[0] == 0)
+    return bool(angles and np.abs(cosine[:-1] * cosine[1] - sine[:-1] * sine[1] - cosine[1:]).max() > 0.02)
 
 
 def to_the_last_digit(tables, row, gain):
@@ -175,23 +259,26 @@ def read_tables(tables, width):
     return tuple(row.tolist()), gain, exact
 
 
-def in_config(layers, width):
-    """How these layers turn their heads, in the fields of Config: by theta, by a row of frequencies of their own, or some by each."""
+def in_config(layers, head_dim):
+    """How these layers turn their heads, in the fields of Config: by theta, by a row of frequencies of their own, or some by each. Of two kinds
+    that both follow from a base, the one that turns more of a head goes by theta: a GPU has one operator for whole heads."""
     kinds = {}
     for x in layers:
         kinds.setdefault((x.frequencies, x.rope_gain), []).append(x.layer)
-    out, own = {}, []
-    for (row, gain), who in kinds.items():
-        theta, exact = base_of(np.array(row, "<f4"), width)
+    out, own, turned = {}, [], 0
+    for (row, gain), who in sorted(kinds.items(), key=lambda kind: -len(kind[0][0])):
+        theta, exact = base_of(np.array(row, "<f4"), 2 * len(row))
         if exact and gain == 1.0 and "theta" not in out:
-            out["theta"] = theta
+            out["theta"], turned = theta, 2 * len(row)
         else:
             own.append((row, gain, who, theta))
     if len(own) > 1:
-        raise Refused("The layers turn their heads by more than two rows of frequencies, which this tool does not write.")
+        many = "more than two rows of frequencies" if len(kinds) > 2 else "two rows of frequencies, and neither follows from a base to the last digit"
+        raise Refused(f"The layers turn their heads by {many}, which this tool does not write.")
     if own:
         row, gain, who, theta = own[0]
         out = {"theta": theta, **out, "frequencies": row, "rope_gain": gain}
+        turned = turned or 2 * len(row)
         if len(kinds) > 1:
             out["frequency_layers"] = tuple(who)
-    return out
+    return out if turned == head_dim else {**out, "turned": turned}

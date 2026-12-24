@@ -10,6 +10,8 @@ Names of the weights:
     N.q_bias  N.k_bias  N.v_bias                                          where q, k and v have biases: 32 bits, one row
     cos  sin                                                              where the file holds tables of the rotation: 32 bits, a row a position
     N.attn_post_norm  N.ffn_post_norm                                     where a norm stands behind the attention or the feed-forward part
+                      without N.post_norm                                 where attention and feed-forward part read the same norm
+    N.head_gate                                                           where a gate stands behind the attention: a row for each query head
 The graph writer may ask for two joined matrices: N.qkv holds the rows of q, then k, then v; N.gu the rows of gate, then up.
 In the same order N.qkv_bias holds the three biases.
 """
@@ -31,14 +33,20 @@ class Config:
     q_scale: float = 0.0             # what the scores are multiplied by; 0 = 1 / sqrt(head_dim)
     max_timescale: float = 0.0       # the same base as the GPU's rotary operators carry it; 0 = theta
     frequencies: tuple = ()          # the rotary frequencies themselves, where they do not follow from theta to the last digit
-    frequency_layers: tuple = ()     # the layers that turn by `frequencies`, the others follow theta; () = all layers (Olmo 3: every fourth)
+    frequency_layers: tuple = ()     # the layers that turn by `frequencies`, two numbers of a head for each; the others follow theta; () = all layers (Olmo 3: every fourth)
     rope_gain: float = 1.0           # factor on cosine and sine of those layers (YaRN)
     turned: int = 0                  # how many numbers of a head the positions turn, the first ones; 0 = all (Phi-4-mini: 96 of 128)
     unrotated: tuple = ()            # layers that leave q and k unturned (SmolLM3: every fourth)
     unrotated_q_scale: float = 0.0   # what q of those layers is multiplied by; 0 = q_scale, 1 = the old file's matrix holds it already
     qk_norm: str = "none"            # none | before | after the rotation, head by head | whole: in front of it, over all heads at once
     qkv_bias: bool = False           # q, k and v have a bias each (Qwen 2)
+    head_gates: bool = False         # what each query head finds is multiplied by the sigmoid of a row of its own times the input of the layer
+    window: int = 0                  # how many tokens, its own one included, a token sees in the layers `window_layers`
+    window_layers: tuple = ()        # (Olmo 3: 4,096 tokens in three layers of every four); in the others a token sees all tokens up to its own
+    activation: str = "silu"         # what the gate of the feed-forward part goes through: silu | gelu, the exact one with the error function
     norms_behind: bool = False       # norms behind attention and feed-forward, none in front (Olmo 2 and 3)
+    side_by_side: bool = False       # the feed-forward part reads the norm that the attention reads, so a layer has one norm (Cohere's Compass)
+    centered_norms: bool = False     # a norm of the hidden state takes the mean away first, as LayerNorm does; it has a gain and no bias (Cohere's Compass)
     norms_between: tuple = ()        # layers behind which the last norm stands as well (Nanbeige 4.2 runs its 22 layers twice)
     norm_groups: int = 1             # norms of the residual stream run over groups of channels (K2 Horizon)
     embed_scale: float = 1.0         # factor behind the embedding table (Granite 4.0 and 4.1; 1 when the matrix holds it already)
@@ -61,6 +69,9 @@ class Config:
     mean_by_sum: bool = False        # a norm takes sum(x^2) times 1 / n, not the mean
     passing_norm: bool = False       # the body of the old file's odml.qkv_norm_rope computes the constant norm as well
 
+    conv_layers, conv_length, extra_norms, position_window = (), 0, False, False
+    linear_heads, channel_gates = 0, False
+
     def __post_init__(self):
         if min(self.heads, self.kv_heads, self.head_dim) < 1 or not self.theta > 0:
             raise ValueError("heads, kv_heads and head_dim must be 1 or more, and theta more than 0")
@@ -68,7 +79,9 @@ class Config:
             object.__setattr__(self, "q_scale", self.head_dim ** -0.5)
         if not self.max_timescale:
             object.__setattr__(self, "max_timescale", self.theta)
-        pairs, numbered = (self.turned or self.head_dim) // 2, (*self.frequency_layers, *self.unrotated, *self.norms_between, *self.vectors_between)
+        pairs = (self.turned or self.head_dim) // 2
+        numbered = *self.frequency_layers, *self.unrotated, *self.norms_between, *self.vectors_between, *self.window_layers
+        own = range(self.head_dim // 2 + 1) if self.frequency_layers else (0, pairs)  # these layers may turn another part of a head than the others
         for ok, what in (
             (min(self.layers, self.hidden, self.ffn, self.vocab, self.cache) > 0, "layers, hidden, ffn, vocab and cache must be 1 or more"),
             (self.heads % self.kv_heads == 0, "heads must be a multiple of kv_heads"),
@@ -77,12 +90,14 @@ class Config:
             (self.prefill_input in ("tokens", "embeddings") and self.decode_input in ("tokens", "embeddings"), "prefill_input and decode_input are tokens or embeddings"),
             (self.split in ("heads", "width") and self.rope_order in ("early", "late"), "split is heads or width, and rope_order early or late"),
             (self.rope_gain == 1 or len(self.frequencies) > 0, "rope_gain needs frequencies"),
-            (len(self.frequencies) in (0, pairs), f"{pairs} pairs of numbers turn in a head, but there are {len(self.frequencies)} frequencies"),
+            (len(self.frequencies) in own, f"{max(own)} pairs of numbers turn in a head, but there are {len(self.frequencies)} frequencies"),
             (len(self.frequencies) > 0 or not self.frequency_layers, "frequency_layers needs frequencies"),
             (all(0 <= i < self.layers for i in numbered), f"the layers are numbered from 0 to {self.layers - 1}, but a list names {max(numbered, default=0)}"),
             (0 <= self.turned <= self.head_dim and self.turned % 2 == 0, "turned must be an even part of a head"),
             (self.input_width == 0 or self.input_width > self.hidden, "input_width is more than hidden, or 0"),
             (not self.given_rotation or not (self.tables or self.frequencies or self.turned), "a rotation that is given has no table, no frequencies and turns whole heads"),
+            (self.window >= 0 and (self.window > 0) == (len(self.window_layers) > 0), "window and window_layers need each other"),
+            (self.activation in ("silu", "gelu"), f"activation: {self.activation!r} is not one of silu, gelu"),
         ):
             if not ok:
                 raise ValueError(what)
@@ -97,6 +112,10 @@ class Config:
 
     @classmethod
     def from_dict(cls, d):
+        if cls is Config and "linear_heads" in d:
+            return LinearConfig.from_dict(d)
+        if cls is Config and "conv_layers" in d:
+            return MixedConfig.from_dict(d)
         known = {f.name for f in fields(cls)}
         if unknown := set(d) - known:
             raise ValueError(f"unknown fields: {sorted(unknown)}")
@@ -124,3 +143,70 @@ class Matrix:
     def scales(self, start, count):
         """The scales of whole rows as bytes, in the order of the rows."""
         raise NotImplementedError
+
+
+@dataclass(frozen=True)
+class MixedConfig(Config):
+    """Layers with a short convolution in place of attention. Their weights are abc, filter (oldest row first) and o."""
+
+    conv_layers: tuple = ()
+    conv_length: int = 0
+    extra_norms: bool = False  # a norm both before and after each part of a layer
+    position_window: bool = False  # both ends of the window come from the position alone
+
+    def __post_init__(self):
+        super().__post_init__()
+        if not self.conv_layers or self.conv_length not in (3, 7) or self.norms_behind:
+            raise ValueError("a mixed decoder needs short convolutions of length 3 or 7 and norms in front")
+        if not set(self.conv_layers) < set(range(self.layers)) or len(set(self.conv_layers)) != len(self.conv_layers):
+            raise ValueError("list the convolution layers once each and leave at least one layer for attention")
+
+
+@dataclass(frozen=True)
+class LinearConfig(Config):
+    """Linear attention layers keep a convolution history and a matrix for each value head.
+
+    The projection `channels` holds q, k and v. The filter has four rows, oldest first. Some graphs
+    keep four previous rows, though only three enter the product. conv_length includes the new token.
+    The other weights are z, b, a, a_bias, rate (negative), out_norm and o.
+    """
+
+    conv_layers: tuple = ()
+    conv_length: int = 4
+    linear_heads: int = 0
+    linear_keys: int = 0
+    linear_value: int = 0
+    state_prefix: str = ""
+    channel_gates: bool = False
+    gate_groups: tuple = ("z", "b", "a")
+    log_rate: bool = False  # a_log in the file, with minus exp(a_log) computed in the graph
+    linear_mean: bool = False  # q and k are normalized by the mean square and scaled afterwards
+
+    def as_dict(self):
+        fields = super().as_dict()
+        for name in ("log_rate", "linear_mean"):
+            if not fields[name]:
+                del fields[name]
+        return fields
+
+    def __post_init__(self):
+        super().__post_init__()
+        from .gated_delta import VALUE_WIDTHS
+
+        if self.conv_length not in (4, 5) or self.state_prefix not in ("", "l") or self.norms_behind:
+            raise ValueError("linear attention needs three or four previous rows and norms in front")
+        if not self.conv_layers or tuple(sorted(set(self.conv_layers))) != self.conv_layers or not set(self.conv_layers) < set(range(self.layers)):
+            raise ValueError("list the linear layers once each in order and leave at least one layer for attention")
+        if min(self.linear_heads, self.linear_keys) < 1 or self.linear_heads % self.linear_keys or self.linear_value not in VALUE_WIDTHS:
+            raise ValueError("the sizes of the linear attention heads do not fit the kernel")
+        if self.gate_groups not in (("z", "b", "a"), ("z", "ba"), ("zba",)):
+            raise ValueError("the gate projections must give z, b and a in that order")
+
+    @property
+    def channels(self):
+        from .gated_delta import KEY_WIDTH
+
+        return 2 * self.linear_keys * KEY_WIDTH + self.linear_heads * self.linear_value
+
+    def states(self, layer):
+        return tuple(f"kv_cache_{self.state_prefix}{kind}_{layer}" for kind in "cr")

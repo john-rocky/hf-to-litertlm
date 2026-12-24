@@ -1,0 +1,395 @@
+"""Small scales in a table and in products, through both writers and the checks on the finished file."""
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import numpy as np
+from ai_edge_litert.interpreter import Interpreter
+
+HERE = Path(__file__).resolve().parent
+sys.path[:0] = [str(HERE.parent), str(HERE)]
+import tiny_file
+from test_file import fast
+from test_inplace import OddDecoder, no_angles, weights_inside
+
+from fast import check, lift, precision
+from fast.check_file import File, TYPE
+from fast.check_inplace import compare_graphs
+from fast.check_lift import Restored
+from fast.check_logits import LIMIT
+from fast.check_weights import compare_weights
+from fast.container import Container
+from fast.errors import Refused
+from fast.inplace import find_decoder, plan_edits, plan_of_pair
+from fast.pack import packed, write_sections
+from fast.plans import plan_for
+
+
+def changed(source, target, change, note=False):
+    """Plant a fault in one graph only, and give the file fresh hashes."""
+    c = Container(source)
+    parts = []
+    for s in c.sections:
+        data, notes = c.data(s), dict(s.items)
+        if s.kind == "TFLiteModel":
+            model = tiny_file.tfl.ModelT.InitFromPackedBuf(data, 0)
+            if change(model, s.model_type):
+                data = packed(model, b"TFL3")
+            if note and s.model_type.endswith("prefill_decode"):
+                notes[precision.NOTE] = note if isinstance(note, str) else "fp32"
+        parts.append((s.number, notes, lambda data=data: [data]))
+    write_sections(target, parts, c.system, c.version)
+
+
+def small(path, bits=8, vectors=False, power=17, decoder=tiny_file._Decoder, zero_only=False, packed_table=False, tied=False):
+    generate = tiny_file._random_weights
+
+    def weights(*args):
+        data = generate(*args)
+        codes, scales = data["embed"]
+        scales[:] /= 4
+        codes[1], scales[1] = 0, 2.0**-50
+        if not zero_only:
+            scales[0] = 2.0**(-14 - power)
+            data["0.q"][1][2, 0] = 2.0**-16
+        if packed_table:
+            codes[0] = 0
+            codes[0, 1] = -8  # the only nonzero code lies in the high nibble
+            scales[1] = 2.0**-22
+            data["embed"] = np.clip(codes, -8, 7), np.repeat(scales.astype("<f2"), 3, axis=1)
+        if tied:
+            data["head"] = data["embed"]
+        return data
+
+    with patch.object(tiny_file, "_random_weights", weights), patch.object(tiny_file, "_Decoder", decoder):
+        tiny_file.write_tiny_file(path, bits, vectors=vectors, prompts=(16, 4), cache=64)
+
+
+def first(model, kind, graph=0):
+    sub = model.subgraphs[graph]
+    return next(op for op in sub.operators if model.operatorCodes[op.opcodeIndex].builtinCode == kind)
+
+
+class Precision(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.source, self.old, self.new, self.wrong = [Path(folder.name) / f"{n}.litertlm" for n in ("source", "old", "new", "wrong")]
+
+    def test_product_bits(self):
+        """Let the CPU delegate run the complete product, including its own rounding of the input."""
+
+        def run(data, x):
+            cpu = Interpreter(model_content=data, num_threads=1)
+            cpu.allocate_tensors()
+            self.assertIn("DELEGATE", [op["op_name"] for op in cpu._get_ops_details()])
+            return cpu.get_signature_runner("run")(x=x)["y"]
+
+        for bits in (8, 4):
+            for k in (1, 4):
+                with self.subTest(bits=bits, k=k):
+                    rng = np.random.default_rng(57)
+                    limit = 2**(bits - 1)
+                    codes = rng.integers(-limit, limit, (32, 128), dtype="i1")
+                    scales = rng.uniform(.001, .01, (32, 1 if bits == 8 else 4)).astype("f4" if bits == 8 else "f2")
+                    scales[0, 0] = 2.0**(-14 - k)
+                    model = tiny_file._Model({"w": (codes, scales)})
+                    g = tiny_file._Graph(model, "run")
+                    x = g.input([7, 128])
+                    g.sign("run", {"x": x}, {"y": g.product(x, "w")})
+                    before = model.serialize()
+                    graph = lift.assembled([before], {})
+                    plan = lift.Lifts(graph)
+                    self.assertEqual(list(plan.changes.values()), [k])
+                    after = b"".join(plan.write())
+                    compare_graphs(graph, Restored(lift.assembled([after], {})).tables(), {})
+                    data = rng.normal(size=(7, 128)).astype("f4")
+                    a, b = run(before, data), run(after, data)
+                    self.assertEqual(a.tobytes(), b.tobytes(), np.abs(a - b).max())
+
+    def test_shared_input(self):
+        weights = tiny_file._random_weights(tiny_file.SIZES, 8, np.random.default_rng(7))
+        for name, k in (("0.q", 1), ("0.k", 1), ("0.v", 2)):
+            weights[name][1][0] = 2.0**(-14 - k)
+        model = tiny_file._Model(weights)
+        g = tiny_file._Graph(model, "run")
+        x = g.input([1, 48])
+        g.sign("run", {"x": x}, {n: g.product(x, n) for n in ("0.q", "0.k", "0.v", "1.q")})
+        old = lift.assembled([model.serialize()], {})
+        plan = lift.Lifts(old)
+        self.assertEqual(plan.count("run"), {"MUL": 2})
+        graph = lift.assembled(plan.write(), {})
+        sub = lift.read_tables(graph).subgraphs[0]
+        a, q, key, b, v, plain = sub.operators
+        self.assertEqual((a.inputs[0], b.inputs[0], plain.inputs[0]), (x, x, x))
+        self.assertEqual((q.inputs[0], key.inputs[0], v.inputs[0]), (a.outputs[0], a.outputs[0], b.outputs[0]))
+        compare_graphs(old, Restored(graph).tables(), {})
+
+    def test_selected_rows(self):
+        codes, scales = np.ones((64, 32), "i1"), np.full((64, 1), .01, "f4")
+        scales[1], scales[4], scales[55] = 2.0**-15, 2.0**-30, 300
+        codes[[4, 10, 38]] = 0
+        scales[38] = 40000  # It would overflow if the tool raised the scale of this empty row.
+        model = tiny_file._Model({"w": (codes, scales)})
+        g = tiny_file._Graph(model, "run")
+        x = g.input([1, 32])
+        g.sign("run", {"x": x}, {"y": g.product(x, "w")})
+        for kind in (TYPE.INT8, TYPE.INT4):
+            i = g.tensor([4, 4], kind, data=bytes(16 if kind == TYPE.INT8 else 8))
+            g.sub.tensors[i].quantization = tiny_file.tfl.QuantizationParametersT()
+        graph = lift.assembled([model.serialize()], {})
+        buffer = g.sub.tensors[g.sub.operators[0].inputs[1]].buffer
+        p = graph.inside[buffer]
+        with patch.object(graph.source, "read", wraps=graph.source.read) as read:
+            plan = lift.Lifts(graph)
+            size = plan.size
+        self.assertEqual(plan.rows, 1)
+        self.assertEqual([(at - p.at, n) for (at, n), _ in read.call_args_list if p.at <= at < p.at + p.count],
+                         [(32, 32), (4 * 32, 32), (38 * 32, 32), (55 * 32, 32)])
+        pieces = plan.write()
+        self.assertEqual(size, sum(map(len, pieces)))
+        compare_graphs(graph, Restored(lift.assembled(pieces, {})).tables(), {})
+        codes[55, -1] = -128
+        model.schema.buffers[buffer].data = codes.view("u1").ravel()
+        with self.assertRaisesRegex(Refused, "range of 16 bits"):
+            lift.Lifts(lift.assembled([model.serialize()], {}))
+
+    def test_again(self):
+        small(self.source)
+        changed(self.source, self.old, lambda *_: False, True)
+        plan = plan_for(self.old, [precision.FORM])
+        plan.write(self.new)
+        self.assertTrue(plan.compare(self.new)["same"])
+        data = self.new.read_bytes()
+        for args in (("look", self.new), ("file", self.new, self.wrong, "--no-test")):
+            for forms in ((), ("--form", precision.FORM)):
+                code, words = fast(*args, *forms)
+                self.assertEqual(code, 3, words)
+                self.assertIn("already asks for 16-bit floats", words)
+                self.assertEqual(self.new.read_bytes(), data)
+                self.assertFalse(self.wrong.exists())
+
+    def test_table_for_a_gpu_in_16_bits(self):
+        """A file that computes in 16 bits already: its table may not move from the processor to the GPU while it has such a row."""
+        for note, zero_only, passes in (("fp16", False, False), (False, False, False), ("fp16", True, True), ("fp32", False, True)):
+            with self.subTest(note=note, zero_only=zero_only):
+                for path in (self.source, self.old):
+                    path.unlink(missing_ok=True)
+                small(self.source, 4, vectors=True, zero_only=zero_only)
+                changed(self.source, self.old, lambda *_: False, note)
+                code, words = fast("look", self.old, "--form", "input.tokens")
+                self.assertEqual((code, "1 of its rows has a scale below 2^-14" in words), (0, False) if passes else (3, True), words)
+
+    def test_whole(self):
+        """One low block in q lifts all of qkv. The CPU table stays as it is."""
+        small(self.source, 4, vectors=True)
+        changed(self.source, self.old, lambda *_: False, True)
+        plan = plan_for(self.old, [precision.FORM])
+        self.assertIn("1 row of the decoder's matrices has", " ".join(plan.report()["facts"]))
+        plan.write(self.new)
+        self.assertTrue(plan.compare(self.new)["same"])
+        a, b = File(self.old), File(self.new)
+
+        def table_section(file):
+            return [file.bytes[start:end].tobytes() for _, name, start, end in file.sections if name == "tf_lite_embedder"]
+
+        self.assertEqual(table_section(a), table_section(b))
+        for file in (a, b):
+            graph = file.helpers[0]
+            table = graph.matrix(graph.subgraph("decode_embedder"), first(graph.model, tiny_file.OP.EMBEDDING_LOOKUP))
+            self.assertEqual(table.scales[1, 0], 2.0**-50)
+            self.assertEqual(table.scales[0, 0], 2.0**-31)
+        graph = b.decoder
+        sub = graph.subgraph("decode")
+        qkv = next(t for t in sub.tensors if t.name == b"0.qkv")
+        self.assertEqual(qkv.type, TYPE.INT4)
+        scales = graph.constant(sub.tensors[qkv.quantization.details.scales])
+        old = a.decoder
+        tensors = {t.name: t for t in old.subgraph("decode").tensors}
+        before = np.concatenate([old.constant(tensors[n]) for n in (b"0.q_scales", b"0.k_scales", b"0.v_scales")])
+        np.testing.assert_array_equal(scales, 4 * before)
+        report = check.test_report(self.old, self.new, threads=1, tell=lambda _: None)
+        self.assertTrue(report["passed"], report)
+        self.assertEqual(next(x for x in report["checks"] if x["name"] == "logits")["limit"], LIMIT)
+
+        def other_table(model, name):
+            if name.endswith("embedder"):
+                model.description = b"changed"
+                return True
+
+        changed(self.new, self.wrong, other_table)
+        self.assertFalse(compare_weights(a, File(self.wrong), 1).passed)
+        self.wrong.unlink()
+
+        def one_block(model, name):
+            if name.endswith("prefill_decode"):
+                sub = model.subgraphs[0]
+                t = next(t for t in sub.tensors if t.name == b"0.qkv")
+                b = model.buffers[sub.tensors[t.quantization.details.scales].buffer]
+                b.data = b.data.copy()
+                b.data.view("<f2")[-1] *= 2
+                return True
+
+        changed(self.new, self.wrong, one_block)
+        self.assertFalse(compare_weights(a, File(self.wrong), 1).passed)
+
+    def test_in_place(self):
+        """A prompt cut and an inline table, with a second lookup in another signature."""
+        small(self.source, decoder=OddDecoder)
+        weights_inside(self.source, self.old, no_angles, {precision.NOTE: "fp32"})
+        plan = plan_edits(Container(self.old), [precision.FORM])
+        write_sections(self.new, [(k, n, lambda d=d: d if isinstance(d, list) else [d]) for k, n, d in plan.sections], plan.container.system)
+        self.assertTrue(plan_of_pair(self.old, self.new).check(self.new)["passed"])
+        self.assertIn("2 rows of the decoder", " ".join(plan.facts))
+        graph = File(self.new).decoder
+        sub = graph.subgraph("decode")
+        i = next(i for i, op in enumerate(sub.operators) if graph.name(op) == lift.LOOKUP)
+        table = graph.matrix(sub, sub.operators[i])
+        self.assertEqual((table.scales[0, 0], table.scales[1, 0]), (2.0**-14, 2.0**-50))
+        self.assertEqual([graph.name(op) for op in sub.operators[i + 1:i + 4]], ["MUL", "MINIMUM", "MUL"])
+
+        def plant(model, name):
+            sub = model.subgraphs[0]
+            table = first(model, tiny_file.OP.EMBEDDING_LOOKUP)
+            index = sub.operators.index(table)
+            if fault == "MINIMUM":
+                op = first(model, tiny_file.OP.MINIMUM)
+                model.buffers[sub.tensors[op.inputs[1]].buffer].data = np.array([0.125], "<f4").view("u1")
+            elif fault == "power":
+                factor = sub.tensors[sub.operators[index + 1].inputs[1]]
+                model.buffers[factor.buffer].data = np.array([2.0**-7], "<f4").view("u1")
+            elif fault == "missing":
+                del sub.operators[index + 1]
+            elif fault == "code":
+                buffer = model.buffers[sub.tensors[table.inputs[1]].buffer]
+                buffer.data = buffer.data.copy()
+                buffer.data[-1] ^= 1
+            else:
+                tensor = next(t for t in sub.tensors if t.name == b"0.k")
+                tensor.quantization.scale = tensor.quantization.scale.copy()
+                tensor.quantization.scale[-1] *= 2
+            return True
+
+        for fault in ("power", "missing", "one row", "code", "MINIMUM"):
+            with self.subTest(fault):
+                changed(self.new, self.wrong, plant)
+                with self.assertRaises(Refused):
+                    plan.check(self.wrong)
+                self.wrong.unlink()
+
+        def product_fault(model, name):
+            sub = model.subgraphs[0]
+            product = first(model, tiny_file.OP.FULLY_CONNECTED)
+            index = sub.operators.index(product)
+            mul = sub.operators[index - 1]
+            self.assertEqual(model.operatorCodes[mul.opcodeIndex].builtinCode, tiny_file.OP.MUL)
+            self.assertEqual(mul.outputs[0], product.inputs[0])
+            if fault == "missing":
+                del sub.operators[index - 1]
+            elif fault == "power":
+                model.buffers[sub.tensors[mul.inputs[1]].buffer].data = np.array([0.5], "<f4").view("u1")
+            elif fault == "unlifted":
+                other = next(op for op in sub.operators[index + 1:] if op.opcodeIndex == product.opcodeIndex)
+                other.inputs = other.inputs.copy()
+                other.inputs[0] = mul.outputs[0]
+            elif fault == "reader":
+                other = next(op for op in sub.operators[index + 1:] if op.opcodeIndex != product.opcodeIndex)
+                other.inputs = other.inputs.copy()
+                other.inputs[0] = mul.outputs[0]
+            elif fault == "input":
+                x = mul.inputs[0]
+                shape = sub.tensors[x].shape
+                other = next(i for i, t in enumerate(sub.tensors) if i != x and t.type == TYPE.FLOAT32 and np.array_equal(t.shape, shape))
+                mul.inputs = np.array([other, mul.inputs[1]], "<i4")
+            else:
+                sub.operators[index - 1:index + 1] = [product, mul]
+                product.inputs = np.array([mul.inputs[0], *product.inputs[1:]], "<i4")
+                product.outputs, mul.outputs = mul.outputs, product.outputs
+                sub.tensors[product.outputs[0]].shape = sub.tensors[mul.outputs[0]].shape
+                mul.inputs = np.array([product.outputs[0], mul.inputs[1]], "<i4")
+            return True
+
+        for fault in ("missing", "power", "unlifted", "reader", "input", "behind"):
+            with self.subTest(product=fault):
+                changed(self.new, self.wrong, product_fault)
+                with self.assertRaises(Refused):
+                    plan.check(self.wrong)
+                self.wrong.unlink()
+
+    def test_packed_lookup(self):
+        small(self.source, power=3, packed_table=True)
+        weights_inside(self.source, self.old, no_angles, {precision.NOTE: "fp32"})
+        plan = plan_edits(Container(self.old), [precision.FORM])
+        write_sections(self.new, [(k, n, lambda d=d: d if isinstance(d, list) else [d]) for k, n, d in plan.sections], plan.container.system)
+        self.assertTrue(plan.check(self.new)["passed"])
+        graph = File(self.new).decoder
+        sub = graph.subgraph("decode")
+        op = next(op for op in sub.operators if graph.name(op) == "EMBEDDING_LOOKUP")
+        table = graph.matrix(sub, op)
+        self.assertEqual((table.bits, table.scales[0, 0], table.scales[1, 0]), (4, 2.0**-14, 2.0**-19))
+        self.assertEqual(table.codes[0, 0], 128)
+
+    def test_tied(self):
+        small(self.source, power=2, vectors=True, tied=True)
+        changed(self.source, self.old, lambda *_: False, True)
+        # Only the product runs in the decoder until the lookup moves there too.
+        plan = plan_for(self.old, [precision.FORM])
+        plan.write(self.wrong)
+        self.assertTrue(plan.compare(self.wrong)["same"])
+        self.assertTrue(compare_weights(File(self.old), File(self.wrong), 1).passed)
+        with self.assertRaisesRegex(Refused, "Two kinds"):
+            plan_for(self.old, [precision.FORM, "input.tokens"])
+        self.assertFalse(self.new.exists())
+
+    def test_zero_only(self):
+        small(self.source, zero_only=True)
+        weights_inside(self.source, self.old, no_angles, {precision.NOTE: "fp32"})
+        plan = plan_edits(Container(self.old), [precision.FORM])
+        self.assertIn("0 rows of the decoder", " ".join(plan.facts))
+        self.assertEqual(plan.sections[-1][2], plan.container.data(find_decoder(plan.container)))
+
+    def test_no_lift(self):
+        """With only a low zero row, the header is the sole difference between the two whole rewrites."""
+        small(self.source, zero_only=True)
+        changed(self.source, self.old, lambda *_: False, True)
+        plan_for(self.old).write(self.new)
+        plan_for(self.old, [precision.FORM]).write(self.wrong)
+        a, b = Container(self.new), Container(self.wrong)
+        self.assertEqual(len(a.sections), len(b.sections))
+        for x, y in zip(a.sections, b.sections):
+            self.assertEqual((x.kind, x.model_type, bytes(a.data(x))), (y.kind, y.model_type, bytes(b.data(y))))
+
+    def test_refused(self):
+        small(self.source, power=2)
+
+        def unsafe(model):
+            no_angles(model)
+            sub = model.subgraphs[0]
+            product = first(model, tiny_file.OP.FULLY_CONNECTED)
+            table = first(model, tiny_file.OP.EMBEDDING_LOOKUP)
+            if fault == "tied":
+                product.inputs = np.array([product.inputs[0], table.inputs[1], -1], "<i4")
+            elif fault in ("unbounded", "fifth"):
+                t = sub.tensors[product.inputs[1]]
+                t.quantization.scale = t.quantization.scale.copy()
+                t.quantization.scale[2] = 2.0**(-19 if fault == "fifth" else -29)
+            elif fault == "activation":
+                product.builtinOptions.fusedActivationFunction = 1
+            elif fault == "bias":
+                product.inputs = np.array([*product.inputs[:2], 0], "<i4")
+            else:
+                t = sub.tensors[table.inputs[1]]
+                t.quantization.scale = t.quantization.scale.copy()
+                t.quantization.scale[2] = 40000
+
+        for fault in ("tied", "activation", "bias", "range", "unbounded", "fifth"):
+            with self.subTest(fault):
+                weights_inside(self.source, self.old, unsafe, {precision.NOTE: "fp32"})
+                with self.assertRaises(Refused):
+                    plan_edits(Container(self.old), [precision.FORM])
+
+
+if __name__ == "__main__":
+    unittest.main()

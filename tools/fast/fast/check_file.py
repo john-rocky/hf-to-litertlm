@@ -242,11 +242,30 @@ def matrices(graph, signature):
     return found
 
 
+def source_of_angles(graph):
+    """Where decode gets cosine and sine from: "COS" where it computes them, "table" where it looks them up by the position, None where an operator of the
+    runtime takes care of both."""
+    sub, positions, table = graph.subgraph("decode"), {graph.ports("decode")[0].get("input_pos")}, False
+    for op in sub.operators:
+        if graph.name(op) in ("RESHAPE", "CAST", "SQUEEZE", "EXPAND_DIMS") and op.inputs[0] in positions:
+            positions.add(op.outputs[0])
+        table |= graph.name(op) == "EMBEDDING_LOOKUP" and op.inputs[0] in positions
+    return "COS" if any(graph.name(op) == "COS" for op in sub.operators) else "table" if table else None
+
+
 def layers(graph):
-    """How many layers the cache of a graph has. Every layer has to keep keys and values, and nothing else."""
+    """How many layers the cache of a graph has, counting each pair of linear states once."""
     names = {n for n in graph.ports("decode")[0] if n.startswith("kv_cache")}
-    count = len(names) // 2
-    if not names or names != {f"kv_cache_{part}_{layer}" for part in "kv" for layer in range(count)}:
+    if any(n.startswith(("kv_cache_lr_", "kv_cache_r_")) for n in names):
+        prefix = "l" if any(n.startswith("kv_cache_lr_") for n in names) else ""
+        count = len(names) // 2
+        kinds = ["kv" if f"kv_cache_k_{i}" in names else "cr" for i in range(count)]
+        if "kv" in kinds and names == {f"kv_cache_{prefix if parts == 'cr' else ''}{p}_{i}" for i, parts in enumerate(kinds) for p in parts}:
+            return count
+    states = {n for n in names if n.startswith("kv_cache_c_") and n[11:].isdigit()}
+    count = len(states) + (len(names) - len(states)) // 2
+    keys = {i for i in range(count) if f"kv_cache_c_{i}" not in states}
+    if not keys or len(keys) + len(states) != count or names != states | {f"kv_cache_{part}_{layer}" for part in "kv" for layer in keys}:
         raise Refused(f"{graph.file.path}: not all of its layers work with a cache of keys and values. The test takes such a file only beside the one that it was edited from.")
     return count
 

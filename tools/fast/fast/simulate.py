@@ -10,6 +10,8 @@ import numpy as np
 
 from . import progress
 from .errors import Refused
+from .graph import erf
+from .lengths import settled
 from .old_graph import constant
 
 RANK = 6
@@ -60,10 +62,16 @@ def number_type(tensor):
     raise Refused(f"The graph computes with numbers of type {tensor.type}, which this tool does not know.")
 
 
-def fits(written, made, body):
+def fits(tensor, made, body):
     """Whether the shape that a graph writes for a value is the one it has. One body can serve several operators, for q and for k: it then
     writes 1 where the numbers of heads differ, and a runtime works the shape out itself."""
-    return made == written or body and len(made) == len(written) and all(w in (1, m) for w, m in zip(written, made))
+    written, unsure = tensor.shape, tensor.model.unsure
+    return made == written or len(made) == len(written) and all(m in (w, unsure.get(w)) or body and w == 1 for w, m in zip(written, made))
+
+
+def shaped(o, y):
+    """The numbers of y in the shape that the graph writes for the first output of an operator."""
+    return y.reshape(settled(o.outputs[0].shape, y.size, o.outputs[0].model.unsure))
 
 
 def half(x):
@@ -81,6 +89,15 @@ def run(graph, inputs, weights, kernels=None, watch=None, keep=True, body=False,
     a comparison would not always show one: the hidden state is kept small there, and some activations only cut what is large.
     """
     values = {id(t): v for t, v in zip(graph.inputs, inputs, strict=True)}
+    rounded = set()
+    # The triangular selector for a history row is relu(1 - abs(index - position)).
+    if any(o.kind == "CUMSUM" for o in graph.operators):
+        absolute = {o.outputs[0] for o in graph.operators if o.kind == "ABS"}
+        selectors = {o.inputs[1] for o in graph.operators if o.kind == "BATCH_MATMUL" and o.outputs[0] in graph.outputs}
+        masks = {o.inputs[0] for o in graph.operators if o.kind == "RESHAPE" and o.outputs[0] in selectors}
+        copied = set(copied) | {id(o) for o in graph.operators if o.kind == "SUB" and o.option(0, "b") == 1
+                               and o.outputs[0] in masks and o.inputs[1] in absolute and constant(graph, o.inputs[0])
+                               and o.inputs[0].values().size == 1 and o.inputs[0].values().item() == 1}
     last = {id(t): i for i, o in enumerate(graph.operators) for t in o.inputs if t is not None}
     if keep:
         last.update({id(t): len(graph.operators) for t in graph.outputs})
@@ -121,10 +138,14 @@ def run(graph, inputs, weights, kernels=None, watch=None, keep=True, body=False,
         else:
             raise Refused(f"The graph uses {o.kind}, an operator that this tool does not know.")
         for t, v in zip(o.outputs, out if isinstance(out, (list, tuple)) else [out], strict=True):
-            if not fits(t.shape, v.shape, body):
+            if not fits(t, v.shape, body):
                 raise Refused(f"The graph contradicts itself: {o.kind} makes {list(v.shape)} where {list(t.shape)} is written.")
-            if half_width:
+            # Merely moving a rounded result cannot change any of its bits.
+            if half_width and not (o.kind in ("RESHAPE", "TRANSPOSE", "SLICE", "SQUEEZE", "EXPAND_DIMS")
+                                   and o.inputs[0] in rounded):
                 v = half(v)
+            if half_width:
+                rounded.add(t)
             if watch:
                 watch(t, v)
             if id(t) in last:
@@ -195,11 +216,11 @@ def fully_connected(o, x, w, bias=None):
         raise Refused("The graph has a matrix with shuffled weights, which this tool does not know.")
     x = x.reshape(-1, w.shape[1])
     y = w.times(x) if hasattr(w, "times") else x @ w.T
-    return (y if bias is None else y + bias).reshape(o.outputs[0].shape)
+    return shaped(o, y if bias is None else y + bias)
 
 
 def lookup(o, rows, table):
-    return (table.take(rows) if hasattr(table, "take") and not isinstance(table, np.ndarray) else table[rows]).reshape(o.outputs[0].shape)
+    return shaped(o, table.take(rows) if hasattr(table, "take") and not isinstance(table, np.ndarray) else table[rows])
 
 
 def matrix_product(o, a, b):
@@ -220,10 +241,15 @@ def reduce(function):
 
 
 def reshape(o, x, shape=None):
-    return x.reshape(o.outputs[0].shape if shape is None else tuple(int(n) for n in np.atleast_1d(shape)))
+    if shape is None:
+        return shaped(o, x)
+    shape = tuple(int(n) for n in np.atleast_1d(shape))
+    return x.reshape(shape if -1 in shape else settled(shape, x.size, o.outputs[0].model.unsure))
 
 
 def cut(o, x, start, size):
+    unsure = o.outputs[0].model.unsure
+    size = [unsure[int(s)] if s > n and unsure.get(int(s)) == n else s for n, s in zip(x.shape, size, strict=True)]  # the whole of an axis that was made short
     for n, a, s in zip(x.shape, start, size, strict=True):
         if a < 0 or a + max(s, 0) > n:
             raise Refused("The graph cuts out more than there is.")
@@ -261,7 +287,7 @@ def gather(o, x, rows):
     if not isinstance(x, np.ndarray):
         if axis:
             raise Refused("The graph gathers columns of a matrix, which this tool does not know.")
-        return x.take(rows.reshape(-1)).reshape(o.outputs[0].shape)
+        return shaped(o, x.take(rows.reshape(-1)))
     if rows.size and (rows.min() < 0 or rows.max() >= x.shape[axis]):
         raise Refused(f"A table of the graph ends at row {x.shape[axis]}, before the end of the context.")
     return np.take(x, rows, axis=axis)
@@ -274,10 +300,49 @@ def write_slice(o, x, part, start):
     return y
 
 
+def depthwise(o, x, w, bias):
+    """A valid convolution over time, one filter per channel, with no bias. Time is the height or the width, and the other one is 1."""
+    options = (o.option(0, "b"), o.option(1), o.option(2), o.option(3), o.option(5, "i", 1), o.option(6, "i", 1))
+    plain(o, 4)
+    time = 1 if x.shape[2] == 1 else 2
+    if options != (1,) * 6 or x.shape[3 - time] != 1 or w.shape[time] not in (3, 4, 5, 7) or w.size != w.shape[time] * w.shape[3] or w.shape[3] != x.shape[3]:
+        raise Refused("This tool takes only a valid short convolution with unit stride, dilation and multiplier.")
+    if bias is None or bias.shape != (x.shape[-1],) or np.any(bias):
+        raise Refused("The bias of a short convolution must be zero.")
+    t = x.shape[time] - w.shape[time] + 1
+    # A slice reads the rows from the transposed history directly. take would
+    # first copy the whole history for each row of the filter.
+    def product(i, row):
+        part = x[:, i : i + t] if time == 1 else x[:, :, i : i + t]
+        return np.multiply(part, row, order="C")
+
+    return sum(product(i, row) for i, row in enumerate(w.reshape(-1, w.shape[3])))
+
+
+def cumulative(o, x, axis):
+    if o.option(0, "?") or o.option(1, "?"):
+        raise Refused("The graph needs an inclusive forward sum for linear attention.")
+    return np.cumsum(x, axis=int(axis.item()))
+
+
+def delta(o, *inputs):
+    from . import gated_delta
+
+    counted = len(inputs) == 7 and o.inputs[6].type == "INT32" and inputs[6].shape == (1,)
+    if not o.attributes.items() <= gated_delta.PLAIN.items() or len(inputs) != 6 and not counted:
+        raise Refused("Linear attention needs a token-by-token update with a 32-bit state.")
+    return gated_delta.custom_update(o, *inputs)
+
+
+def gather_nd(o, x, indices):
+    if indices.ndim != 2 or indices.shape[-1] != 1 or np.any(indices < 0) or np.any(indices >= len(x)):
+        raise Refused("This tool takes GATHER_ND only for rows inside the convolution history.")
+    return x[indices[:, 0]]
+
+
 def gelu(o, x):
-    if not o.option(0, "?", False):
-        raise Refused("The graph uses GELU with the error function, which this tool does not know.")
-    return 0.5 * x * (1 + np.tanh((2 / np.pi) ** 0.5 * (x + 0.044715 * x**3)))
+    """With the error function, or, where the option says `approximate`, with tanh."""
+    return 0.5 * x * (1 + (np.tanh((2 / np.pi) ** 0.5 * (x + 0.044715 * x**3)) if o.option(0, "?", False) else erf(x / 2**0.5)))
 
 
 COMPUTE = {
@@ -291,11 +356,13 @@ COMPUTE = {
     "SOFTMAX": softmax,
     "MEAN": reduce(np.mean),
     "SUM": reduce(np.sum),
+    "CUMSUM": cumulative,
+    "custom operator gated_delta_update": delta,
     "REDUCE_MAX": reduce(np.max),
     "REDUCE_MIN": reduce(np.min),
     "RESHAPE": reshape,
-    "SQUEEZE": lambda o, x: x.reshape(o.outputs[0].shape),
-    "EXPAND_DIMS": lambda o, x, axis: x.reshape(o.outputs[0].shape),
+    "SQUEEZE": shaped,
+    "EXPAND_DIMS": lambda o, x, axis: shaped(o, x),
     "TRANSPOSE": lambda o, x, order: np.transpose(x, [int(i) for i in order]),
     "BROADCAST_TO": lambda o, x, shape: np.broadcast_to(x, tuple(int(n) for n in shape)),
     "TILE": lambda o, x, times: np.tile(x, [int(n) for n in times]),
@@ -306,6 +373,11 @@ COMPUTE = {
     "SPLIT": split,
     "SPLIT_V": split_sizes,
     "GATHER": gather,
+    "GATHER_ND": gather_nd,
+    "DEPTHWISE_CONV_2D": depthwise,
+    "SELECT": lambda o, c, a, b: np.where(c, a, b),
+    "REDUCE_ALL": reduce(np.all),
+    "REDUCE_ANY": reduce(np.any),
     "PAD": lambda o, x, sizes: np.pad(x, [(int(a), int(b)) for a, b in np.reshape(sizes, (-1, 2))]),
     "DYNAMIC_UPDATE_SLICE": write_slice,
     "CAST": lambda o, x: x.astype(number_type(o.outputs[0])),

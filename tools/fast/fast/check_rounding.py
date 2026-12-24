@@ -20,7 +20,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .check_file import TYPE, Line, Refused, layers, matrices, tables
+from .check_file import TYPE, Line, layers, matrices, tables
 from .quantize import LEAST, LEAST_BLOCK_SCALE
 
 HALF = 0.5 + 1e-3  # of a step; the rest is for the rounding of x / scale itself

@@ -15,3 +15,7 @@ class Differs(Refused):
     def __init__(self, text, difference):
         super().__init__(text)
         self.difference = difference
+
+    def __reduce__(self):
+        # A worker has to send both the sentence and the distance back to the caller.
+        return type(self), (str(self), self.difference)

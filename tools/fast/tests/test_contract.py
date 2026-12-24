@@ -28,7 +28,8 @@ SMALL = dict(layers=2, hidden=64, heads=8, kv_heads=2, head_dim=16, ffn=96, voca
 STRETCHED = dict(frequencies=tuple(1e4 ** (-i / 8) / (1 + i // 3) for i in range(8)), rope_gain=1.25)
 FLOAT_MASK = {"form": "products", "prompt": {"mask": "float"}, "decode": {"mask": "float"}}
 FORMS = {form: form for form in ("plain", "published", "max", "products", "rows")} | {"float mask": FLOAT_MASK}
-CONFIGS = ({}, STRETCHED, dict(cache=4099), dict(cache=4099, **STRETCHED), dict(head_dim=24), dict(qk_norm="before"), dict(kv_heads=8))
+CENTERED = dict(centered_norms=True)
+CONFIGS = ({}, STRETCHED, dict(cache=4099), dict(cache=4099, **STRETCHED), dict(head_dim=24), dict(qk_norm="before"), dict(kv_heads=8), CENTERED)
 KNOWN = {("plain", 4099): {("float_positions", WRONG)}}  # this form computes its angles with ordinary operators, so it is one for short contexts
 LIVE, MASK, KEYS, VALUES = [1, 1, 1, 7], [1, 1, 1, 40], [1, 2, 40, 16], [1, 2, 16, 40]
 
@@ -132,6 +133,18 @@ def through(g, kind, i, number, constant, shape, type=TYPE.FLOAT32, *options):
     """What an operator takes as its input i goes through another one, which also takes a constant: a tensor, or a list for a new shape."""
     o, constant = g.first(kind), constant if isinstance(constant, int) else g.tensor([len(constant)], TYPE.INT32, constant)
     g.connect(o, i, g.add(o, number, [o.inputs[i], constant], shape, type, *options))
+
+
+def with_epsilon(g, shape, *numbers):
+    """Another epsilon in the first norm that is written out."""
+    sums = g.first(OP.RSQRT).inputs[0]
+    g.connect(next(o for o in g.all(OP.ADD) if o.outputs[0] == sums), 1, g.tensor(shape, values=numbers))
+
+
+def read_once_more(g, kind, shape):
+    """The numbers that the first norm makes with an operator of this kind go to another operator as well."""
+    x = next(o.outputs[0] for o in g.all(kind) if g.graph.tensors[o.outputs[0]].type == TYPE.FLOAT32)
+    g.add(g.graph.operators[-1], OP.COS, [x], shape, TYPE.FLOAT32)
 
 
 def range_of_positions(g, kind, tokens):
@@ -260,6 +273,10 @@ case("what no GPU reads", {"attributes": UNREAD}, lambda g: g.tell(NORM, groups=
 case("nobody reads q", {"every_output_read": OTHER}, lambda g: g.connect(g.all(ATTENTION)[1], 0, g.first(ATTENTION).inputs[0]))
 
 # Norms, rotation, gate
+right("an epsilon in a row of one", lambda g: with_epsilon(g, [1, 1, 1], 1e-5), **CENTERED)
+case("an epsilon for each token", {"written_norm": UNREAD}, lambda g: with_epsilon(g, [1, 4, 1], *[1e-5] * 4), signature="prefill_4", **CENTERED)
+case("a mean that is read twice", {"written_norm": UNREAD}, lambda g: read_once_more(g, OP.MEAN, [1, 1, 1]), **CENTERED)
+case("the inside of a norm read by another operator", {"written_norm": UNREAD}, lambda g: read_once_more(g, OP.SUB, [1, 1, 64]), **CENTERED)
 case("a gain as a row", {"gain": WRONG}, lambda g: g.change(FUSED, 2, shape=[1, 16]))
 case("a gain beyond 16 bits", {"gain": WRONG}, lambda g: g.connect(FUSED, 2, g.tensor([16], values=np.full(16, 7e4))))
 case("a gain in two rows", {"gain": REFUSED}, lambda g: g.change(NORM, 1, shape=[2, 64]))

@@ -73,7 +73,7 @@ def with_tables(model, config, weights, old=False):
             raise Refused(f"The graph {name} turns the heads by other numbers than decode.")
     if config.tables:
         return config, weights, rows
-    width = config.turned or config.head_dim
+    width = 2 * len(config.frequencies) or config.turned or config.head_dim
     if not agrees(pairs_of(tables, width), config.frequencies or frequencies(config.theta, width), config.rope_gain):
         if find is table_of:
             raise Refused("The table for the rotation of the heads does not hold the cosine and sine of the model's frequencies.")

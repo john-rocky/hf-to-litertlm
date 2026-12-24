@@ -300,9 +300,45 @@ def change(model, claims):
     return writer.made
 
 
-class _Writer:
+class Tables:
+    """Puts new parts into the tables of a model."""
+
     def __init__(self, model):
-        self.model, self.made, self.buffers = model, {}, {}
+        self.model, self.buffers = model, {}
+
+    def tensor(self, graph, like, **values):
+        t = copy.copy(like)
+        for name, value in values.items():
+            setattr(t, name, value)
+        graph.tensors.append(t)
+        return len(graph.tensors) - 1
+
+    def buffer(self, numbers):
+        """The number of a buffer with these numbers; equal ones are stored once."""
+        data = numbers.tobytes()
+        if data not in self.buffers:
+            self.buffers[data] = len(self.model.buffers)
+            b = tfl.BufferT()
+            b.data = np.frombuffer(data, "u1")
+            self.model.buffers.append(b)
+        return self.buffers[data]
+
+    def code(self, name):
+        kind = getattr(tfl.BuiltinOperator, name)
+        for i, c in enumerate(self.model.operatorCodes):
+            if max(c.builtinCode, c.deprecatedBuiltinCode) == kind:
+                return i
+        c = tfl.OperatorCodeT()
+        c.builtinCode = c.deprecatedBuiltinCode = kind
+        c.version = 1
+        self.model.operatorCodes.append(c)
+        return len(self.model.operatorCodes) - 1
+
+
+class _Writer(Tables):
+    def __init__(self, model):
+        super().__init__(model)
+        self.made = {}
 
     def graph(self, g, claim):
         """Puts the new operators in their places between those that stay."""
@@ -322,24 +358,7 @@ class _Writer:
         """The name of a new tensor. The layers of a graph are counted."""
         return f"linear_{self.count}.{part}".encode()
 
-    # Tables
-
-    def tensor(self, graph, like, **values):
-        t = copy.copy(like)
-        for name, value in values.items():
-            setattr(t, name, value)
-        graph.tensors.append(t)
-        return len(graph.tensors) - 1
-
-    def buffer(self, numbers):
-        """The number of a buffer with these numbers; equal ones are stored once."""
-        data = numbers.tobytes()
-        if data not in self.buffers:
-            self.buffers[data] = len(self.model.buffers)
-            b = tfl.BufferT()
-            b.data = np.frombuffer(data, "u1")
-            self.model.buffers.append(b)
-        return self.buffers[data]
+    # Constants and results
 
     def floats(self, like, name, numbers):
         """A constant of 32-bit floats in the graph."""
@@ -364,7 +383,8 @@ class _Writer:
         size = np.array([sum(rows), matrices[0].shape[1]], "<i4")
         outside = self.outside(tuple(m.externalBuffer for m in matrices))
         matrix = self.tensor(g, matrices[0], name=self.called("matrix"), shape=size, shapeSignature=None, quantization=q, externalBuffer=outside)
-        bias = self.floats(g.tensors[products[-1].inputs[2]], self.called("bias"), [0.0] * sum(rows[:-1]) + [*layer.bias])
+        added = products[-1].inputs[2]
+        bias = self.floats(g.tensors[added], self.called("bias"), [0.0] * sum(rows[:-1]) + [*layer.bias]) if added >= 0 else -1
         op = copy.copy(products[0])
         op.inputs = np.array([products[0].inputs[0], matrix, bias], "<i4")
         op.outputs = np.array([self.last(g.tensors[outs[0]], self.called("products"), [g.tensors[t] for t in outs])], "<i4")
@@ -398,17 +418,6 @@ class _Writer:
         op.outputs = np.array([self.last(self.g.tensors[parts[0]], self.called("z_b_a"), [self.g.tensors[t] for t in parts])], "<i4")
         result[tuple(parts)] = int(op.outputs[0])
         return op
-
-    def code(self, name):
-        kind = getattr(tfl.BuiltinOperator, name)
-        for i, c in enumerate(self.model.operatorCodes):
-            if max(c.builtinCode, c.deprecatedBuiltinCode) == kind:
-                return i
-        c = tfl.OperatorCodeT()
-        c.builtinCode = c.deprecatedBuiltinCode = kind
-        c.version = 1
-        self.model.operatorCodes.append(c)
-        return len(self.model.operatorCodes) - 1
 
     # The composite
 

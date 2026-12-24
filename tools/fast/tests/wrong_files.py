@@ -218,9 +218,10 @@ def swapped_heads(file):
     _reorder(file, place, order)
 
 
-def rotation_table(file, missing=0):
-    """Cosine and sine come from tables with a row for every slot. With missing=0 the file is right."""
-    for name, graph in file.graphs.items():
+def rotation_table(file, missing=0, signatures=None):
+    """Cosine and sine come from tables with a row for every slot, in all graphs or the given signatures. With missing=0 the file is right."""
+    for name in file.graphs if signatures is None else signatures:
+        graph = file.graphs[name]
         slots = int(graph.tensors[file.ports[name]["mask"]].shape[-1])
         found = file.operators(graph, "COS", "SIN")
         if not found:

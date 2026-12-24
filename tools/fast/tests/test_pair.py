@@ -38,12 +38,12 @@ class Pairs(unittest.TestCase):
         tiny_file.write_tiny_file(cls.plain, cache=2048, prompts=(256, 16))
 
     def edited(self, name, forms=(), wrong=None, old=None):
-        """The new file, written without its proof where something is wrong with it."""
+        """The new file with the edits that `forms` names, written without its proof where something is wrong with it."""
         edits = [e._replace(change=wrong) if wrong and e is inplace.EDITS[0] else e for e in inplace.EDITS]
         new = self.at / f"{name}.litertlm"
         prove = mock.patch.object(inplace.Plan, "_prove", lambda *_: None) if wrong else mock.patch.dict({}, {})
         with prove, mock.patch.object(inplace, "EDITS", edits):
-            plan = inplace.plan_edits(Container(old or self.old), forms)
+            plan = inplace.Plan(Container(old or self.old), forms, without={BLOCK})
             write_sections(new, plan.sections, plan.container.system)
         return new
 

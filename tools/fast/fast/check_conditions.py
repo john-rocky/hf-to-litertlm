@@ -13,7 +13,7 @@ LOWEST = -65504.0  # of 16 bits. A lower number is minus infinity there
 
 
 def compare_conditions(old, new):
-    """A line that fails, or None. `old` is None when there is no older file."""
+    """A failure or a note about the rotation, or None. `old` is None when there is no older file."""
     if spoiled := shared_lists(new):
         length, shape, other = spoiled[0]
         more = f" ({len(spoiled) - 1:,} more of this kind)" if len(spoiled) > 1 else ""
@@ -21,16 +21,33 @@ def compare_conditions(old, new):
         return Line(False, text + more, {"shared_lists": spoiled})
     model = _open(new)
     faults = [fault for fault in contract.broken(model) if fault.effect in (contract.REFUSED, contract.WRONG)]
+    previous, shared_positions = None, set()
+    if old and any(f.check == "float_positions" for f in faults):
+        previous = _open(old)
+        kinds = {
+            _graph_kind(name) for name in previous.signature_names
+            if any(check == "float_positions" for check, _, _ in contract.Net(previous.signature(name)).places())
+        }
+        shared_positions = {f.where for f in faults if f.check == "float_positions" and _graph_kind(f.where) in kinds}
+        faults = [f for f in faults if f.check != "float_positions" or f.where not in shared_positions]
     if faults:
         does = "does not open it" if faults[0].effect == contract.REFUSED else "computes something else"
         more = f" ({len(faults) - 1:,} more of this kind)" if len(faults) > 1 else ""
         text = f"a GPU {does}: {faults[0]}{more}"
         return Line(False, text, {"conditions": [{"check": f.check, "effect": f.effect, "where": f.where, "text": f.text} for f in faults]})
-    if (where := _hides_too_low(model)) and not (old and _hides_too_low(_open(old))):
+    if (where := _hides_too_low(model)) and not (old and _hides_too_low(previous or _open(old))):
         name, number = where
         text = f"{name} hides slots of the cache with {number:.0e}, which is minus infinity in the 16 bits of most GPUs"
         return Line(False, f"{text}; a row that sees no slot, as they stand behind a short prompt, has no result there")
+    if shared_positions:
+        text = "Beyond 2,048 a GPU that computes in 16 bits turns the heads as coarsely as with the old file."
+        return Line(True, text, {"float_positions": sorted(shared_positions)})
     return None
+
+
+def _graph_kind(signature):
+    """The kind of graph, regardless of how many tokens a prompt graph takes."""
+    return "decode" if signature == "decode" else "prompt"
 
 
 def _open(file):

@@ -75,14 +75,6 @@ TALKS = {
     "a second question": [USER, ASSISTANT, AGAIN],
     "a system message and a second question": [SYSTEM, USER, ASSISTANT, AGAIN],
 }
-TOOL = {
-    "type": "function",
-    "function": {
-        "name": "get_weather",
-        "description": "Tells the weather of a city.",
-        "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]},
-    },
-}
 
 
 class TemplateError(Exception):

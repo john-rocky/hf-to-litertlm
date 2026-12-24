@@ -5,13 +5,15 @@ it goes by the attributes and never reads the body. The proof runs the bodies. S
 bodies gives other answers on another machine, and nobody can say which of them the author meant: it is refused.
 """
 import math
+from types import SimpleNamespace
 
 import numpy as np
 
+from . import contract
 from .errors import Refused
+from .flow import Flow
 from .graph import frequencies
-from .old_graph import constant
-from .rotation import base_of
+from .rotation import base_of, computed_row, partial
 
 
 def near(a, b, part=1e-5):
@@ -23,11 +25,12 @@ def turned_by(body, c):
     for one of the two, and its body holds the frequencies of that one."""
     ways = [(frequencies(c.theta, c.turned or c.head_dim), 1.0)] if c.frequency_layers or not c.frequencies else []
     ways += [(c.frequencies, c.rope_gain)] if c.frequencies else []
-    if len(ways) > 1:
-        rows = [t.values().ravel() for t in body.tensors if constant(body, t) and t.type == "FLOAT32"]
-        ways = [way for way in ways if any(len(x) == len(way[0]) and np.allclose(x, way[0], rtol=1e-6, atol=0) for x in rows)]
+    if any(s.kind in ("COS", "SIN") for s in body.operators):
+        flow = Flow(SimpleNamespace(graph=body, inputs={}, outputs=dict(enumerate(body.outputs))))
+        row = computed_row(flow, flow.outputs, c.head_dim)
+        ways = [way for way in ways if len(row) == len(way[0]) and np.allclose(row, way[0], rtol=1e-6, atol=0)]
     if len(ways) != 1:
-        raise Refused("The layers of the model turn their heads in two ways, and an operator for it does not show in its body which of them it computes.")
+        raise Refused("The rotation in the body of an operator does not match one row of frequencies of the model.")
     return ways[0]
 
 
@@ -52,7 +55,14 @@ def wanted(o, c):
         if o.kind == "odml.qkv_norm_rope" and c.turned not in (0, c.head_dim):
             return say("max_timescale", False, "a rotation of a part of each head")
         say("min_timescale", lambda x: x == 1, 1.0)
-        row, gain = turned_by(body, c)  # a partly turned head is cut, and only its first part goes through the operator
+        row, gain = turned_by(body, c)
+        if gain == 1 and (turn := partial(row)):
+            equal("max_timescale", turn[0])
+            equal("proportion", turn[1])
+            # Without a proportion a GPU turns every pair. odml.rope also accepts another name for it.
+            if "proportion" not in a and contract.attributes(o).get("proportion", 1.0) != turn[1]:
+                raise Refused(f"The body of {o.kind} turns a fraction {turn[1]} of the pairs, but the operator does not give that proportion.")
+            return
         fits = lambda base: base > 1 and gain == 1 and np.allclose(frequencies(base, 2 * len(row)), row, rtol=1e-6, atol=0)
         base = c.theta if fits(c.theta) else base_of(np.array(row, "<f4"), 2 * len(row))[0]
         say("max_timescale", fits, base if fits(base) else "a rotation that no base describes")

@@ -64,14 +64,15 @@ class TurnedRow(unittest.TestCase):
 
     def test_read_again(self):
         """The new file holds the weights of the old one, says the same about the model, and leaves nothing to do."""
-        for width, gain, forms in ((16, 1.0, ()), (8, 1.19, ()), (8, 1.19, ("attention.two_products",)), (8, 1.19, ("rotation.operator",)), (16, 1.0, ("rotation.written",))):
+        cases = (16, 1.0, ()), (8, 1.19, ()), (8, 1.19, ("attention.two_products",)), (8, 1.19, ("rotation.operator",)), (16, 1.0, ("rotation.written",))
+        for width, gain, forms in (*cases, (16, 1.0, ("rotation.computed",)), (8, 1.19, ("rotation.computed",))):
             with self.subTest(width=width, gain=gain, forms=forms):
                 plan = self.plan(width, gain, forms)
                 config = plan.old.config
                 np.testing.assert_array_equal(np.float32(config.frequencies), stretched(width // 2))
                 self.assertEqual((config.turned or config.head_dim, round(config.rope_gain, 5)), (width, gain))
                 plan.write(self.new)
-                self.assertEqual(plan.after["GATHER"] > 0, not any(x.startswith("rotation") for x in forms))
+                self.assertEqual(plan.after["GATHER"] > 0, not {"rotation.operator", "rotation.written"} & set(forms))
                 self.assertTrue(plan.compare(self.new)["same"])
                 again = rewrite.Rewrite(self.new, forms)
                 self.assertAlmostEqual(again.old.config.rope_gain, config.rope_gain, places=8)  # a table holds it in 32 bits

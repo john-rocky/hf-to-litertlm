@@ -5,6 +5,7 @@ A faster graph stacks matrices: q, k and v become one matrix, gate and up anothe
 matrix works (see check_file.matrices): the matrices of a place in one file are cut out of those in the other. Where that does not
 work, because a file has stacked them head by head, every row is looked for by itself. Whether the graph takes the rows in the right
 order is then left to the line logits."""
+import copy
 import hashlib
 from concurrent.futures import ThreadPoolExecutor
 
@@ -19,8 +20,25 @@ STEPS = {1: "the matrix behind the attention", 2: "gate and up", 3: "down", 4: "
 
 
 def compare_weights(old, new, threads):
+    from .check_lift import for_weights
+
+    try:
+        new = for_weights(old, new)
+    except Refused as why:
+        return Line(False, str(why))
+    seen = {old: set(), new: set()}
+    filters = _filters(old.decoder, "decode", seen[old])
+    if filters != _filters(new.decoder, "decode", seen[new]):
+        return Line(False, "the convolution filters of decode differ in their bytes or their layers")
     for file in (old, new):
-        _refuse_other_matrices(file.decoder)
+        if filters and (file is new or seen[file]):
+            for signature in file.decoder.signatures:
+                if signature == "decode":
+                    continue
+                for port, data in _filters(file.decoder, signature, seen[file]).items():
+                    if data != filters.get(port):
+                        return Line(False, f"the convolution filter for {port} of {signature} differs from that of decode")
+        _refuse_other_matrices(file.decoder, seen[file])
     reference, decode = _by_place(old.decoder, "decode"), _by_place(new.decoder, "decode")
     jobs = [(_words(place, reference), reference.get(place, []), decode.get(place, []), True) for place in sorted({*reference, *decode} - {TABLE})]
     jobs.append(("the tables of the token vectors", tables(old), tables(new), None))
@@ -43,12 +61,76 @@ def compare_weights(old, new, threads):
     rows = sum(m.rows for whole, _ in pairs for m, *_ in whole)
     reordered = sum(len(parts) > 1 and any(stop - start < m.rows for m, start, stop in parts) for _, parts in pairs)
     note = f"; {reordered} of them with the rows in another order" if reordered else ""
+    note += f"; all {len(filters)} convolution filters byte for byte" if filters else ""
     note += f"; changed settings: {', '.join(changed)}" if changed else ""
     return Line(
         True,
         f"all {len(pairs)} matrices of the old file are in the new one, {rows:,} rows with their scales{note}",
         {"matrices": len(pairs), "rows": rows, "sha256_of_the_weights": {"old": before, "new": after}, "reordered": reordered, "changed_settings": changed},
     )
+
+
+def _channels(graph, tensor, expanded=None):
+    """Keep both bytes and scales. Check the kernel's float copy against their product."""
+    data, q = graph.stored(tensor), tensor.quantization
+    if (tensor.type != TYPE.INT8 or data is None or q is None or q.quantizedDimension != 3
+            or q.scale is None or len(q.scale) != tensor.shape[-1] or data.size != 4 * len(q.scale)
+            or not (np.isfinite(q.scale) & (q.scale > 0)).all() or np.any(q.zeroPoint)):
+        raise Refused("The convolution needs four signed bytes per channel with one positive scale.")
+    if expanded is not None and (data.view("i1").reshape(4, -1) * q.scale).tobytes() != expanded.tobytes():
+        raise Refused("The convolution filter of the body and its copy for a GPU differ.")
+    return data.tobytes(), q.scale.tobytes()
+
+
+def _filters(graph, signature, seen):
+    """The bytes for each state in time order. Decode uses one filter, even when a prompt uses separate rows."""
+    sub, result = graph.subgraph(signature), {}
+    ports = {i: name for name, i in graph.ports(signature)[0].items() if name.startswith(("kv_cache_c_", "kv_cache_lc_"))}
+    if not ports:
+        return result
+    for op in sub.operators:
+        if graph.name(op) == "odml.short_conv_step":
+            name, tensor = ports.get(op.inputs[1]), sub.tensors[op.inputs[2]]
+            data = graph.stored(tensor)
+            if name is None or name in result or data is None or tensor.type != TYPE.FLOAT32:
+                raise Refused(f"The short convolutions of {signature} need one constant filter per state.")
+            body = graph.model.subgraphs[op.builtinOptions2.decompositionSubgraphIndex]
+            widened = {p.outputs[0]: p for p in body.operators if graph.name(p) == "DEQUANTIZE"}
+            for part in body.operators:
+                if graph.name(part) == "DEPTHWISE_CONV_2D":
+                    if part.inputs[1] in widened:
+                        expand = widened[part.inputs[1]]
+                        result[name] = _channels(graph, body.tensors[expand.inputs[0]], data)
+                        seen.add((id(expand), 0))
+                    inside = graph.stored(body.tensors[part.inputs[1]])
+                    if inside is not None and inside.tobytes() != data.tobytes():
+                        raise Refused(f"The body for {name} has a different filter from the one a GPU reads.")
+            if tensor.shape[1] == 5:
+                first = 4 * int(tensor.shape[-1])
+                if data[:first].any():
+                    raise Refused(f"The oldest row of the extended filter of {name} has to be zero.")
+                data = data[first:]
+            result.setdefault(name, data.tobytes())
+        elif (signature == "decode" or seen) and graph.name(op) == "CONCATENATION" and op.inputs[0] in ports:
+            # Follow the history through changes of shape to the filter product.
+            uses = {op.outputs[0]}
+            for part in sub.operators:
+                if not len(part.inputs) or part.inputs[0] not in uses:
+                    continue
+                kind = graph.name(part)
+                if kind in ("RESHAPE", "TRANSPOSE"):
+                    uses.add(part.outputs[0])
+                if kind in ("DEPTHWISE_CONV_2D", "MUL"):
+                    tensor = sub.tensors[part.inputs[1]]
+                    if tensor.type == TYPE.INT8 and kind == "DEPTHWISE_CONV_2D":
+                        result[ports[op.inputs[0]]] = _channels(graph, tensor)
+                        seen.add((id(part), 1))
+                        continue
+                    rows = graph.constant(tensor).reshape(tensor.shape)
+                    result[ports[op.inputs[0]]] = (rows[0].T if kind == "MUL" else rows).tobytes()
+    if (signature == "decode" or result) and set(result) != set(ports.values()):
+        raise Refused(f"The convolution filters of {signature} do not match its states.")
+    return result
 
 
 def _digest(wholes):
@@ -64,9 +146,50 @@ def _digest(wholes):
 
 def _by_place(graph, signature):
     places = {}
+    gates = _gates(graph, signature)
     for place, matrix in matrices(graph, signature):
-        places.setdefault(place, []).append(matrix)
+        places.setdefault(place, []).extend(gates.get(matrix, [matrix]))
     return places
+
+
+def _gates(graph, signature):
+    """Put the kernel's time bias back with its projection, where the open graph stores it.
+    Split a stack into views so that all three sets of rows and scales are checked separately."""
+    sub = graph.subgraph(signature)
+    made = {i: op for op in sub.operators for i in op.outputs}
+    found = {}
+    for op in sub.operators:
+        if graph.name(op) != "odml.gated_delta_block":
+            continue
+        gate = made[op.inputs[1]]
+        if graph.name(gate) == "CONCATENATION":
+            gate = made[gate.inputs[-1]]
+        if graph.name(gate) != "FULLY_CONNECTED":
+            raise Refused("The gate of a linear layer needs a matrix product.")
+        matrix = graph.matrix(sub, gate)
+        bias = graph.constant(sub.tensors[op.inputs[3]])
+        if matrix.bias is not None:
+            if bias.any():
+                raise Refused("The time bias stands in both the projection and the linear layer.")
+            continue
+        h = len(bias)
+        if matrix.rows not in (h, 2 * h, h * (2 + int(sub.tensors[op.inputs[5]].shape[-1]))):
+            raise Refused("The rows of the gates do not fit the time bias.")
+        parts = found[matrix] = []
+        at = 0
+        for end in (matrix.rows - 2 * h, matrix.rows - h, matrix.rows):
+            if end <= 0:
+                continue
+            part = copy.copy(matrix)
+            part.rows, part.codes = end - at, matrix.codes[at:end]
+            if matrix.scales is not None:
+                part.scales = matrix.scales[at:end]
+            if end == matrix.rows:
+                part.bias = bias.reshape(h, 1)
+            part.identity = matrix.identity, at, end, bias.tobytes()
+            parts.append(part)
+            at = end
+    return found
 
 
 def _words(place, reference):
@@ -173,16 +296,18 @@ def _unequal_rows(a, b, at_once=1 << 24):
     return sum(int(np.any(a[i : i + step] != b[i : i + step], axis=1).sum()) for i in range(0, len(a), step))
 
 
-def _refuse_other_matrices(graph):
+def _refuse_other_matrices(graph, filters):
     """A stored matrix that some other operator reads, or one that a graph computes first, would pass without a comparison."""
     products = [(sub, op) for sub in map(graph.subgraph, graph.signatures) for op in sub.operators if graph.name(op) == "FULLY_CONNECTED"]
     if computed := [sub.tensors[op.outputs[0]].name.decode() for sub, op in products if graph.stored(graph.source(sub, op.inputs[1])) is None]:
         raise Refused(f"{graph.file.path}: {len(computed)} products multiply with a matrix that is not stored as it is (the first gives {computed[0]}); these checks compare stored ones.")
     for sub in graph.model.subgraphs:
         for op in sub.operators:
-            for i in op.inputs if op.inputs is not None else []:
+            for position, i in enumerate(op.inputs if op.inputs is not None else []):
                 tensor = sub.tensors[i]
                 if i >= 0 and tensor.type in (TYPE.INT8, TYPE.INT4) and graph.name(op) not in ("FULLY_CONNECTED", "EMBEDDING_LOOKUP"):
+                    if (id(op), position) in filters:  # exactly the filters compared above, including the scales
+                        continue
                     raise Refused(f"{graph.file.path}: the operator {graph.name(op)} works on 8-bit or 4-bit numbers; these checks compare products and tables.")
 
 

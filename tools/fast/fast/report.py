@@ -5,11 +5,11 @@ import platform
 import sys
 from pathlib import Path
 
-from . import __version__, forms, precision
+from . import __version__, forms, precision, prompt_lengths
 from .pack import RUN, notes_about_model, oldest_runtime
 from .read_lm import loses_length
 
-ROLES = "0.q", "0.o", "0.gate", "0.down", "head", "embed"
+ROLES = "0.q", "0.head_gate", "0.o", "0.gate", "0.down", "head", "embed"
 FAST_ALREADY = "This file is in the fast form already."
 FOR_TEST = 1_500_000_000  # what the runtime takes beside the two files, a little more than was seen; its copy of the weights lies on the disk
 
@@ -43,23 +43,31 @@ def model_type(container):
 def describe(plan):
     """All that is known before a file is written, as numbers and names."""
     c, m = plan.old.config, plan.old.matrices
+    names = ROLES
+    if c.conv_layers:
+        first = plan.old.roles.first
+        conv = f"{c.conv_layers[0]}."
+        names = first + "q", first + "head_gate", conv + "abc", conv + "filter", *ROLES[2:]
+        if c.linear_heads:
+            names = first + "q", first + "channel_gate", conv + "channels", conv + "filter", conv + "z", conv + "b", conv + "a", *ROLES[2:]
     return {
         "tool": tool(),
         "versions": versions(),
         "taken": True,
-        "changed": not plan.is_fast,
-        "rewrite": "none" if plan.is_fast else "whole",
-        "why_not": FAST_ALREADY if plan.is_fast else None,
+        "changed": not plan.stays,
+        "rewrite": "none" if plan.stays else "whole",
+        "why_not": FAST_ALREADY if plan.stays else None,
         "keeps_its_length": not loses_length(plan.old.model, plan.new, c.cache),
         "old_graph_hides_with": getattr(plan.old, "hides", None),
         "old_table_ends": getattr(plan.old, "table_ends", None),
         "old_graph_rounds_positions": plan.rounds_positions,
         "model_type": model_type(plan.old.container),
-        "bits": {n: m[n].bits for n in ROLES if n in m},
+        "bits": {n: m[n].bits for n in names if n in m},
         "heads_per_key_head": c.heads // c.kv_heads,
         "config": c.as_dict(),
         "prompt_lengths": plan.old.lengths,
-        "weights": {n: scheme(m[n]) for n in ROLES if n in m},
+        "new_prompt_lengths": plan.lengths,
+        "weights": {n: scheme(m[n]) for n in names if n in m},
         "slow": plan.slow_parts(),
         "operators": {"before": sum(plan.before.values()), "after": sum(plan.after.values())},
         "matrix_products": {"before": plan.before["FULLY_CONNECTED"], "after": plan.after["FULLY_CONNECTED"]},
@@ -69,7 +77,7 @@ def describe(plan):
         "asked_for_outside_its_limits": forms.outside_limits(plan.asked_for, c, plan.bits, plan.path, plan.runtime),
         "proven_on": forms.proven_on(plan.form, c, plan.bits),
         "reasons": plan.reasons,
-        "meant_for": {"path": plan.path or "any", "runtime": plan.runtime or "any", "oldest_runtime": oldest_runtime(plan.old.container)},
+        "meant_for": {"path": plan.path or "any", "runtime": plan.runtime or "any", "oldest_runtime": oldest_runtime(plan.old.container, plan.oldest_runtime)},
         "needs": needs(plan),
         "graph_checks": {
             "what": "decode at both ends of the context and every prompt graph, with random weights, against a plain decoder in 64 bits",
@@ -112,11 +120,35 @@ def other_senses(container):
     return f"This model also takes {what}. Only its text part is written anew; the other parts stay byte for byte, and no check {checks}: ask the new file about one of your own."
 
 
+def parts_in_words(c):
+    """What this model has and most decoders do not, a sentence for each, from the Config as a dict."""
+    some = lambda layers: f"in {len(layers)} of {c['layers']} layers"
+    if c.get("conv_layers"):
+        if c.get("linear_heads"):
+            yield f"{some(c['conv_layers'])} linear attention mixes the last four tokens and keeps a matrix for each of {c['linear_heads']} heads"
+        else:
+            yield f"{some(c['conv_layers'])} a convolution mixes the last {c['conv_length']} tokens"
+    if c["window"]:
+        yield f"{some(c['window_layers'])} a token sees only the last {c['window']:,} tokens"
+    if c["frequency_layers"]:
+        turned, others = 2 * len(c["frequencies"]), c["turned"] or c["head_dim"]
+        yield f"{some(c['frequency_layers'])} the heads turn by other frequencies" + (f", and {turned} numbers of each instead of {others}" if turned != others else "")
+    if c["head_gates"]:
+        yield "what each query head finds is multiplied by a gate of its own"
+    if c["activation"] == "gelu":
+        yield "the feed-forward part has GELU with the error function where most models have SiLU"
+    if c["side_by_side"]:
+        yield "the attention and the feed-forward part stand side by side behind one norm"
+    if c["centered_norms"]:
+        yield "the norms of the hidden state take the mean away first, as LayerNorm does"
+
+
 def in_words(r, why=False):
     """The report as the lines of the command `look`."""
     c = r["config"]
     heads = f"{c['heads']} query heads on {c['kv_heads']} key heads of {c['head_dim']} numbers"
     yield f"what      a decoder of {c['layers']} layers, {c['hidden']} wide, {heads}, {c['vocab']} tokens, a cache of {c['cache']}"
+    yield from (f"part      {text}" for text in parts_in_words(c))
     groups = {}
     for name, text in r["weights"].items():
         groups.setdefault(text, []).append({"embed": "table"}.get(name, name.split(".")[-1]))
@@ -126,6 +158,8 @@ def in_words(r, why=False):
     before, after = ((r["operators"][k], r["matrix_products"][k]) for k in ("before", "after"))
     line = f"operators {before[0]} for one token, {before[1]} of them with a matrix"
     yield f"{line}; in the new file {after[0]} and {after[1]}" if r["changed"] else f"{line}; {FAST_ALREADY[0].lower()}{FAST_ALREADY[1:-1]}"
+    if r["new_prompt_lengths"] != r["prompt_lengths"] or prompt_lengths.named(r["asked_for"]):
+        yield f"prompt    {prompt_lengths.in_words(r['prompt_lengths'], r['new_prompt_lengths'])}"
     if r["changed"]:
         yield from form_in_words(r["form"], r["reasons"], why)
         yield f"runtime   LiteRT-LM {r['meant_for']['oldest_runtime']} or later opens the new file"
@@ -140,7 +174,8 @@ def in_words(r, why=False):
         which, then = ("the old graph", "; the new one hides it whatever the scores are, and is the more exact one there") if r["changed"] else ("this graph", "")
         if r["changed"] and r["form"]["prompt"]["attention"] == "one_operator":  # its kernels for a prompt have a number as well, see check_limits.py
             then = "; on a CPU the new one hides it whatever the scores are, and on a GPU the operator for a prompt has such a number, too: the test looks for scores that low"
-        yield f"exact     {which} gives a hidden slot the score {hides:,.0f}, which a real score can fall below{then}"
+        what = f"adds {hides:,.0f} to the score of a slot outside a window" if c["window"] and not c.get("position_window") else f"gives a hidden slot the score {hides:,.0f}"
+        yield f"exact     {which} {what}, which a real score can fall below{then}"
     yield from (f"warning   {text}" for text in r["warnings"])
     yield from (f"fact      {text}" for text in r["facts"])
 

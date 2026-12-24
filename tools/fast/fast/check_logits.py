@@ -7,14 +7,14 @@ last slot of the cache. The slots behind the position in question hold the rest 
 
 The control asks one of these questions again with a wrong copy of the new graph: in one matrix the scales of every second row are
 1 % too large. If all of them were, a model with a norm behind this matrix would divide the fault out again. Where even this copy
-stays below the limit, the limit is lowered to half of what it does: the comparison has to notice it."""
+stays below the limit (4.6e-05 in one model of 52 layers), the limit is lowered to half of what it does: the comparison has to notice it."""
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 
 from .check_file import TYPE, Line, Refused, layers, matrices, tables
-from .check_limits import Limits
-from .check_run import Program, look_up, multiply
+from .check_limits import NEAR, Limits
+from .check_run import HISTORY, RUNNING, Program, look_up, multiply
 from .check_text import ordinary_tokens
 
 LIMIT = 1e-4  # a larger difference is a fault, measured against the largest number in the same scores or the same cache
@@ -31,8 +31,9 @@ class Broken(Exception):
 class Question:
     """One run of a graph: it reads `count` tokens of the text from `start` on."""
 
-    def __init__(self, program, start, count=1, writes=False, wrong=False):
+    def __init__(self, program, start, count=1, writes=False, wrong=False, filled=None):
         self.program, self.start, self.count, self.writes, self.wrong = program, start, count, writes, wrong
+        self.filled = count if filled is None else filled
         self.values, self.answers, self.rows, self.gaps = {}, {}, {}, {}
 
     def __str__(self):
@@ -48,12 +49,15 @@ class Text:
 
     def of(self, question):
         """The tokens of a question. A position behind the text gets one from its beginning again."""
-        return np.take(self.tokens, np.arange(question.start, question.start + question.count), mode="wrap").astype("i4")
+        tokens = np.take(self.tokens, np.arange(question.start, question.start + question.count), mode="wrap").astype("i4")
+        if question.filled < question.count:
+            tokens[question.filled:] = question.program.empty_token() or 0
+        return tokens
 
     def port(self, question, name):
         """The value of an input of the graph, as the runtime would give it."""
         kind, shape = question.program.port(name)
-        start, end = question.start, question.start + question.count
+        start, end = question.start, question.start + question.filled
         if name in ("tokens", "token_ids"):
             return self.of(question).reshape(shape)
         if name == "input_pos":
@@ -64,22 +68,47 @@ class Text:
             return value
         if name == "mask":
             may_look = self.may_look(question, shape[-1])
+            may_look[question.filled:] = False
             value = may_look if kind == TYPE.BOOL else np.where(may_look, 0, np.finfo("f4").min).astype("f4")
             return value.reshape(shape)
         if not name.startswith("kv_cache_"):
             raise Refused(f"{question.program.graph.file.path}: these checks do not know the input {name}.")
         value = np.zeros(shape, "f4")
+        if name.startswith(RUNNING):
+            return self.cache[name][min(start, len(self.tokens))] if start else value
+        if name.startswith(HISTORY):
+            if name in self.cache:
+                state = history(value)
+                stop = min(start, len(self.cache[name]))
+                rows = self.cache[name][max(0, stop - len(state)) : stop]
+                state[len(state) - len(rows) :] = rows
+            return value
         if name in self.cache:
             slots_first(value, question.program.slots)[: len(self.cache[name])] = self.cache[name]
         return value
 
+    def separate(self, program, d, values):
+        """A single text needs no break in the history."""
+
+    def run(self, program, d, values, threads):
+        return program.run(d, values, threads)
+
     def positions(self, question):
-        return np.arange(question.start, question.start + question.count)
+        positions = np.arange(question.start, question.start + question.count)
+        positions[question.filled:] = 0
+        return positions
 
     def may_look(self, question, slots):
         """[tokens, slots]: which slots a token sees."""
         slots, places = np.arange(slots)[None], self.positions(question)[:, None]
         return (slots <= places) & ((slots < len(self.tokens)) | (slots >= question.start))  # no look at slots that were never filled
+
+
+def history(cache):
+    """[previous tokens, channels] for either layout of a short convolution state."""
+    if cache.ndim != 3 or cache.shape[0] != 1 or min(cache.shape[1:]) not in (2, 3, 4, 6):
+        raise Refused(f"These checks do not know a convolution history of shape {list(cache.shape)}.")
+    return cache[0].T if cache.shape[1] > cache.shape[2] else cache[0]
 
 
 def slots_first(cache, slots):
@@ -107,6 +136,20 @@ def ask(questions, text, threads, on_cache=None, wrong_matrix=None, on_attention
                 _finish(question, d)
 
 
+def _attention_inputs(question, op, values):
+    """Keep the physical cache and kernel size, but report scores for actual queries.
+    A blank row has no allowed key and hence no best score. Its state is checked
+    with the state returned by the full graph, including the blank suffix."""
+    n = question.filled
+    if n == question.count:
+        return values
+    query, mask = map(int, (op.inputs[0], op.inputs[3]))
+    blank = values[mask][..., n:, :]
+    if (blank if blank.dtype == bool else blank > -1).any():
+        raise Broken(f"{question} lets the empty rows read the cache.")
+    return values | {i: values[i][..., :n, :] for i in (query, mask)}
+
+
 def _run(question, d, text, threads, on_cache, on_attention):
     program, values = question.program, question.values
     names = {i: name for name, i in program.inputs.items()}
@@ -114,13 +157,34 @@ def _run(question, d, text, threads, on_cache, on_attention):
     values.update({i: text.port(question, names[i]) for i in wanted if i in names and i not in values})
     before = {names[i]: values[i] for i in wanted if i in names}
     try:
-        values.update(program.run(d, values, threads))
+        values.update(text.run(program, d, values, threads))
+        text.separate(program, d, values)
     except (RuntimeError, ValueError) as error:
         raise Broken(f"{question}: {' '.join(str(error).split())[:200]}") from error
     for op, causal in program.attentions[d] if on_attention and not question.wrong else ():
-        on_attention(question, op, causal, values)
+        on_attention(question, op, causal, _attention_inputs(question, op, values))
     for name, i in program.outputs.items():
         if i in values and name.startswith("kv_cache_"):
+            if name.startswith(RUNNING):
+                on_cache(question, name, before[name], values.pop(i))
+                continue
+            if name.startswith(HISTORY):
+                old, new = history(before[name]), history(values.pop(i))
+                if question.writes:
+                    if name in program.histories:
+                        rows = values[program.histories[name]][0].T[len(old) :]
+                    else:
+                        op = next(op for op in program.sub.operators if i in op.outputs)
+                        rows = values[op.inputs[0]][0]
+                        if rows.shape[1] != old.shape[1]:
+                            left, _, right = np.split(rows, 3, axis=-1)
+                            rows = left * right
+                    rows = rows[:question.filled]
+                    if not np.array_equal(new, np.concatenate([old, rows])[-len(old) :]):
+                        raise Broken(f"{question} writes the wrong rows to {name}")
+                    question.rows[name] = rows.copy()
+                on_cache(question, name, old, new)
+                continue
             on_cache(question, name, *(slots_first(cache, program.slots) for cache in (before[name], values.pop(i))))
 
 
@@ -190,12 +254,35 @@ class Comparison:
         tokens = np.random.default_rng(0).integers(0, self.rows, self.size)
         ordinary = ordinary_tokens(old, min(ORDINARY, self.size * 5 // 8))
         tokens[: len(ordinary)] = ordinary
+        for empty in {self.programs[old][name].empty_token() for name in prompts[old]} - {None}:
+            tokens[tokens == empty] = (empty + 1) % self.rows  # the old graphs would leave it out of their states, and no text has it
+        self.hides = _hides_with(old.decoder)
+        self.exchanged = self._exchange(tokens, len(ordinary))
         self.text = Text(tokens)
 
         def reads(position):
             return "ordinary" if position < len(ordinary) else "random", int(tokens[position % len(tokens)])
 
         self.limits = {file: Limits(reads, self.programs[file]["decode"]) for file in (old, new)}
+
+    def _exchange(self, tokens, ordinary):
+        """An old graph may hide a slot with a score such as -10,000. Where all true scores of a token are lower, that graph reads the hidden slots instead,
+        and its numbers are no measure for the new file. A token whose own score is higher is safe; the others, mostly entries that no text has, are
+        exchanged for ordinary ones. Returns how many. Where most of an ordinary text would have to go, the text stays as it is: with one token again and again
+        a prompt graph that reads its tokens in another order would pass."""
+        programs = [self.programs[file][name] for file in (self.old, self.new) for name in [*self.counts[file], "decode"]]
+        programs = [p for p in programs if any(p.attentions.values())]
+        if self.hides is None or not programs:
+            return 0
+        from .check_short import Beginning, own_scores
+
+        program = max(programs, key=lambda p: p.count)
+        sunk = own_scores(Beginning(program.graph, program.signature, program.slots), tokens, self.threads) < self.hides + NEAR
+        right = tokens[:ordinary][~sunk[:ordinary]]
+        if len(right) <= ordinary // 2:
+            return 0
+        tokens[sunk] = np.resize(right, int(sunk.sum()))
+        return int(sunk.sum())
 
     def _programs(self, file, prompts, slots):
         """The graphs of a file by signature, and decode a second time as "last", with the cache as long as the file spells it.
@@ -204,8 +291,9 @@ class Comparison:
         opens the file. The checks do the same with a short one, which saves most of the time. A length that is not prime is fixed: the
         runtime never changes it, and other numbers of the graph may be made of it."""
         short = _place_holder(slots) and self.size + 64 < slots
-        length = self.size + 64 if short else slots
-        cache = file.decoder.subgraph("decode").tensors[file.decoder.ports("decode")[0]["kv_cache_k_0"]].shape
+        room = min(prompts.values()) if any(n.startswith(RUNNING) for n in file.decoder.ports("decode")[0]) else 0
+        length = min(self.size + max(64, room), slots) if short else slots
+        cache = file.decoder.subgraph("decode").tensors[next(i for n, i in file.decoder.ports("decode")[0].items() if n.startswith("kv_cache_k_"))].shape
         while short and length in cache:
             length += 1
         programs = {name: Program(file.decoder, name, length) for name in [*prompts, "decode"]}
@@ -229,9 +317,12 @@ class Comparison:
         ran = f"prompt graphs of {prompts} tokens from the start and behind others, single tokens up to the last slot {self.last:,}"
         if self.reach[self.old] < self.slots[self.old]:
             ran += f" that both files reach (the old one has a table of {self.reach[self.old]:,} positions for {self.slots[self.old]:,} slots, and fails behind them)"
+        if self.exchanged:
+            ran += f", without {self.exchanged} of the {self.size:,} tokens, whose own scores are lower than the {self.hides:,.0f} with which the old file hides a slot"
         details = {
             "largest_difference": worst,
             "limit": limit,
+            "tokens_left_out": self.exchanged,
             "questions": [
                 {"graph": q.program.signature, "position": q.start, "tokens": q.count, "largest_difference": max(q.gaps.values())} for q in self.questions
             ],
@@ -264,22 +355,45 @@ class Comparison:
         """The old file reads the text. Its cache and its scores are the measure for the new file."""
         programs, counts, questions, at = self.programs[self.old], self.counts[self.old], [], 0
         by_size = sorted(counts, key=counts.get, reverse=True)
-        while at < self.size:
-            name = next((n for n in by_size if counts[n] <= self.size - at), by_size[-1])
-            start = min(at, self.size - counts[name])  # the last graph may read some tokens a second time
-            questions.append(Question(programs[name], start, counts[name], writes=True))
-            at = start + counts[name]
         new = self.programs[self.new]
         ends = {at + new[name].count - 1 for at, name in self.places if "logits" in new[name].outputs}
         self.measure = {at: Question(programs["decode"], at) for at in sorted({0, self.size // 2, self.size - 1} | ends)}
         self.measure[self.last] = Question(programs["last"], self.last)
+        # A running matrix has no slot axis. Stop and save it at both ends of each
+        # question. The last part may be shorter than the smallest prompt graph.
+        running = any(n.startswith(RUNNING) for n in programs["decode"].inputs)
+        stops = {self.size}
+        if running:
+            stops |= {p for start, n in self.places for p in (start, start + new[n].count)}
+            stops |= {p for start in self.measure for p in (start, start + 1) if p <= self.size}
+        for stop in sorted(stops):
+            while at < stop:
+                name = next((n for n in by_size if counts[n] <= stop - at), by_size[-1])
+                start = at if running else min(at, self.size - counts[name])
+                if running and start + counts[name] > programs[name].slots:
+                    # Even the blank rows must fit in the physical key cache.
+                    questions.append(Question(programs["decode"], at, writes=True))
+                    at += 1
+                    continue
+                filled = min(stop - start, counts[name])
+                questions.append(Question(programs[name], start, counts[name], writes=True, filled=filled))
+                at = start + filled
         ask([*questions, *self.measure.values()], self.text, self.threads, self._keep, None, self.limits[self.old].look)
 
     def _keep(self, question, name, before, after):
-        rows = after[question.start : question.start + question.count]
+        end = question.start + question.filled
+        if name.startswith(RUNNING):
+            if question.writes:
+                self.text.cache.setdefault(name, {})[end] = after
+            else:
+                question.rows[name] = after
+            return
+        rows = after[question.start : end]
+        if name.startswith(HISTORY):
+            rows = question.rows.pop(name) if question.writes else after
         if question.writes:
             cache = self.text.cache.setdefault(name, np.zeros((self.size, *after.shape[1:]), "f4"))
-            cache[question.start : question.start + question.count] = rows
+            cache[question.start : end] = rows
         else:
             question.rows[name] = rows.copy()
 
@@ -300,9 +414,29 @@ class Comparison:
         """The new rows of a cache must be those of the old file, and the graph must leave all other rows alone."""
         start, end = question.start, question.start + question.count
         known = self.text.cache[name]
+        if name.startswith(RUNNING):
+            expected = known[end] if end <= self.size else self.measure[start].rows[name]
+            question.gaps[name] = _gap(expected, after)
+            return
+        if name.startswith(HISTORY):
+            expected = np.concatenate([before, known[start:end]])[-len(before) :] if end <= self.size else self.measure[start].rows[name]
+            question.gaps[name] = _gap(expected, after, np.abs(known).max())
+            return
         rows = known[start:end] if end <= self.size else self.measure[start].rows[name]
         untouched = np.array_equal(before[:start], after[:start]) and np.array_equal(before[end:], after[end:])
         question.gaps[name] = _gap(rows, after[start:end], np.abs(known).max()) if untouched else np.inf
+
+
+def _hides_with(graph):
+    """The highest number with which an operator of the file hides a slot, when a true score can be as low, or None. The largest models have scores of -11,000."""
+    found = []
+    for sub in graph.model.subgraphs:
+        for op in sub.operators:
+            for i in op.inputs[1:] if graph.name(op) in ("SELECT", "SELECT_V2") else ():
+                numbers = graph.stored(sub.tensors[i]) if sub.tensors[i].type == TYPE.FLOAT32 else None
+                if numbers is not None and len(numbers) == 4:
+                    found.append(float(numbers.view("<f4")[0]))
+    return max((n for n in found if -65504 < n <= -1000), default=None)
 
 
 def _prompt_graphs(file):
