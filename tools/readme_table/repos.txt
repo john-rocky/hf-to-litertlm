@@ -124,3 +124,5 @@ litert-community/Nemotron-Labs-Cascade-3-30B-A3B
 litert-community/NVIDIA-Nemotron-3.5-Lightning-30B-A3B
 litert-community/North-Mini-Code-1.0
 litert-community/K2-Horizon-MoVA-36B-A4B
+litert-community/granite-4.2-30b
+litert-community/K2-Horizon-0.9B

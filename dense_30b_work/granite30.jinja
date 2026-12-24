@@ -1,0 +1,117 @@
+{%- macro text(content) -%}
+  {%- if content is string -%}
+    {{- content -}}
+  {%- elif content is mapping -%}
+    {{- content | tojson -}}
+  {%- elif content -%}
+    {%- for part in content -%}
+      {%- if part.type == 'text' and part.text is string -%}
+        {{- part.text -}}
+      {%- elif part.type == 'tool_response' -%}
+        {{- part.response if part.response is string else part.response | tojson -}}
+      {%- else -%}
+        {{- raise_exception('Expected text parts') -}}
+      {%- endif -%}
+    {%- endfor -%}
+  {%- endif -%}
+{%- endmacro -%}
+{%- macro value(v) -%}
+  {%- if v is string -%}
+    {{- v -}}
+  {%- elif v is boolean -%}
+    {{- 'True' if v else 'False' -}}
+  {%- elif v is none -%}
+    {{- 'None' -}}
+  {%- elif v is mapping or v is sequence -%}
+    {{- v | tojson -}}
+  {%- else -%}
+    {{- v | string -}}
+  {%- endif -%}
+{%- endmacro -%}
+{%- macro tool_json(tool) -%}
+  {%- set ns = namespace(sep='') -%}
+  {{- '{' -}}
+  {%- for k, v in tool | items -%}
+    {%- if k != 'defer_loading' and k != 'strict' -%}
+      {{- ns.sep ~ '"' ~ k ~ '": ' ~ (v | tojson) -}}
+      {%- set ns.sep = ', ' -%}
+    {%- endif -%}
+  {%- endfor -%}
+  {{- '}' -}}
+{%- endmacro -%}
+{%- set thinking = enable_thinking if enable_thinking is defined else true -%}
+{%- if low_effort or reasoning_effort == 'low' -%}{{- raise_exception('Low effort is unsupported') -}}{%- endif -%}
+{%- set rest = messages -%}
+{%- set system = '' -%}
+{%- if messages and messages[0].role == 'system' -%}
+  {%- set system = text(messages[0].content) -%}
+  {%- set rest = messages[1:] -%}
+{%- endif -%}
+{{- '<|im_start|>system\n' ~ system -}}
+{%- if tools -%}
+  {%- if system -%}{{- '\n\n' -}}{%- endif -%}
+  {{- '# Tools\n\nYou have access to the following functions:\n\n<tools>' -}}
+  {%- for t in tools -%}
+    {%- set tool = t.function if t.function is defined else t -%}
+    {%- if not tool.defer_loading -%}{{- '\n' ~ tool_json(tool) -}}{%- endif -%}
+  {%- endfor -%}
+  {{- '\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>' -}}
+{%- endif -%}
+{{- '<|im_end|>\n' -}}
+{%- set ns = namespace(open=false, role='') -%}
+{%- for m in rest -%}
+  {%- if m.role not in ['system', 'user', 'assistant', 'tool'] -%}{{- raise_exception('Unknown role') -}}{%- endif -%}
+  {%- if ns.role == 'tool' and m.role != 'tool' -%}{{- '<|im_end|>\n' -}}{%- endif -%}
+  {%- if ns.open -%}{{- '\n' -}}{%- endif -%}
+  {%- set ns.open = m.role == 'assistant' -%}
+  {%- if m.role == 'assistant' -%}
+    {%- set body = text(m.content) -%}
+    {%- if m.channels and m.channels.thought is string and m.channels.thought | trim | length > 0 -%}
+      {%- set body = '<think></think>\n' ~ (body | trim) -%}
+    {%- elif m.reasoning_content is string and m.reasoning_content | trim | length > 0 -%}
+      {%- set body = '<think></think>\n' ~ body -%}
+    {%- elif '<think>' not in body and '</think>' not in body -%}
+      {%- set body = '<think></think>' ~ body -%}
+    {%- elif '<think>' in body and '</think>' in body -%}
+      {%- set body = '<think></think>' ~ body.split('</think>')[-1] -%}
+    {%- endif -%}
+    {{- '<|im_start|>assistant\n' -}}
+    {%- if m.tool_calls -%}
+      {{- '<think></think>' ~ (body.split('</think>')[-1] | trim) ~ '\n' -}}
+      {%- for c in m.tool_calls -%}
+        {%- set call = c.function if c.function is defined else c -%}
+        {{- '<tool_call>\n<function=' ~ call.name ~ '>\n' -}}
+        {%- if call.arguments -%}
+          {%- for k, v in call.arguments | items -%}
+            {{- '<parameter=' ~ k ~ '>\n' ~ value(v) ~ '\n</parameter>\n' -}}
+          {%- endfor -%}
+        {%- endif -%}
+        {{- '</function>\n</tool_call>\n' -}}
+      {%- endfor -%}
+    {%- else -%}
+      {{- body | trim -}}
+    {%- endif -%}
+    {{- '<|im_end|>' -}}
+  {%- elif m.role == 'tool' -%}
+    {%- if ns.role != 'tool' -%}{{- '<|im_start|>user\n' -}}{%- endif -%}
+    {%- if m.content is not string and m.content is not mapping and m.content and m.content[0].type == 'tool_response' -%}
+      {%- for part in m.content -%}
+        {{- '<tool_response>\n' ~ text([part]) ~ '\n</tool_response>\n' -}}
+      {%- endfor -%}
+    {%- else -%}
+      {{- '<tool_response>\n' ~ text(m.content) ~ '\n</tool_response>\n' -}}
+    {%- endif -%}
+  {%- else -%}
+    {{- '<|im_start|>' ~ m.role ~ '\n' ~ text(m.content) ~ '<|im_end|>\n' -}}
+  {%- endif -%}
+  {%- set ns.role = m.role -%}
+{%- endfor -%}
+{%- if ns.role == 'tool' -%}{{- '<|im_end|>\n' -}}{%- endif -%}
+{%- if add_generation_prompt -%}
+  {%- if ns.open -%}{{- '\n' -}}{%- endif -%}
+  {%- if thinking -%}
+    {{- '<|im_start|>assistant\n<think>\n' -}}
+  {%- else -%}
+    {{- '<|im_start|>assistant\n<think></think>' -}}
+  {%- endif -%}
+{%- endif -%}

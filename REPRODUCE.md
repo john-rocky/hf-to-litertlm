@@ -7122,3 +7122,47 @@ What is particular to this model:
 What ran: the four steps with a small random checkpoint (Linux, 2026-12-24); the metadata and tokenizer hashes came out as above. With K2's real weights the steps were not run again from this page.
 
 - The commands and the versions: the README. Answers and speeds: the model card.
+
+## granite-4.2-30b for LiteRT-LM 0.21.0
+
+The [recipe](dense_30b_work/README.md) converts the Apache 2.0 [Granite 4.2 30B checkpoint at `9e668ce1`](https://huggingface.co/ibm-granite/granite-4.2-30b/tree/9e668ce1c538387ef24d3644e9b0606647762636). Run `bash build.sh granite work-granite` in the recipe folder. It exports the graph over one layer's weights and then quantizes the checkpoint shard by shard. The file is on the [model page](https://huggingface.co/litert-community/granite-4.2-30b).
+
+- Prefill takes embeddings for 1,024, 256, 64, 16, 4 or 1 tokens. Decode takes a token ID. The file declares a minimum runtime version of 0.20.0.
+- The [decode rewrite](tools/gpu_graph/decode_form.py) combines the split, rotation and scaling of the attention projection. [`halves_form.py`](dense_30b_work/halves_form.py) then splits the gate, up and down projections across all graphs.
+- The template supports turning thinking off and drops thoughts from earlier turns.
+
+| file | bytes | layers | token table and head | SHA-256 of the published file |
+|---|---:|---|---|---|
+| `granite-4.2-30b_mixed_int4.litertlm` | 16,873,160,704 | int4, blocks of 32 | int8, one scale per token | `af93b670be135d220373542999d1d1cdeb94d8f086d62d60486cb13cf4ba9258` |
+
+| recorded check | bytes | SHA-256 prefix |
+|---|---:|---|
+| First bytes of the published file after both graph rewrites | 37,148,528 | `29a58b93` |
+
+The final check compares the whole file with the published SHA-256. A rebuild has its own header (a random ID and the build time), so the check takes the published one and keeps it only if the whole file then has the published SHA-256.
+
+A build in a fresh clone on December 24, 2026 gave the published file, byte for byte, with the published header. On a Linux server with two Intel Xeon E5-2620 v2 processors (12 cores) it took 4 hours 23 minutes, up to 46 GB of memory and 50 GB of disk space, the Python environment included.
+
+The model page records a run of the published file on a Mac GPU with LiteRT-LM 0.21.0.
+
+## K2-Horizon-0.9B for LiteRT-LM 0.21.0
+
+The [recipe](dense_30b_work/README.md) converts the Apache 2.0 [K2 Horizon 0.9B checkpoint at `d667db32`](https://huggingface.co/IFM/K2-Horizon-0.9B/tree/d667db32e733f611f7451679bda97bbd1baa710f). Run `bash build.sh k2xs work-k2xs` in the recipe folder. It exports the graph over one layer's weights and then quantizes the checkpoint shard by shard. The file is on the [model page](https://huggingface.co/litert-community/K2-Horizon-0.9B).
+
+- Prefill takes 1,024 or 128 token IDs. Decode takes one token ID. The file declares a minimum runtime version of 0.19.0.
+- [`table_form.py`](dense_30b_work/table_form.py) rewrites decode using the YaRN cosine and sine tables.
+- High, medium and low thinking each have a channel. Earlier thoughts stay in the chat.
+
+| file | bytes | layers | token table and head | SHA-256 of the published file |
+|---|---:|---|---|---|
+| `K2-Horizon-0.9B_int8.litertlm` | 1,105,969,152 | int8 per output channel | int8, one scale per token | `83afa2182992467f1ad3196b8f2e7ef76feb4a04042838f2402c1efc5407bac6` |
+
+| recorded check | SHA-256 prefix |
+|---|---|
+| Prefill and decode graph section after the rewrite | `1272fbde` |
+
+The final check compares the whole file with the published SHA-256. A rebuild has its own header (a random ID and the build time), so the check takes the published one and keeps it only if the whole file then has the published SHA-256.
+
+A build in a fresh clone on December 24, 2026 gave the published file, byte for byte, with the published header. On a Linux server with two Intel Xeon E5-2620 v2 processors (12 cores) it took 18 minutes, up to 5.1 GB of memory and 15.4 GB of disk space, the Python environment included.
+
+The model page records runs of the published file with LiteRT-LM 0.21.0 on the GPUs of two Macs and two Android phones and on an x86-64 CPU (Ubuntu in WSL 2).

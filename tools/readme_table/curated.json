@@ -544,6 +544,16 @@
     "group": 1,
     "recipe": "north_mini_k2_mova_work/README.md"
   },
+  "granite-4.2-30b": {
+    "task": "chat, thinking, tool calls",
+    "group": 1,
+    "recipe": "dense_30b_work/README.md"
+  },
+  "K2-Horizon-0.9B": {
+    "task": "chat, thinking, tool calls",
+    "group": 1,
+    "recipe": "dense_30b_work/README.md"
+  },
   "NVIDIA-Nemotron-3.5-Bolt-E4B": {
     "task": "chat, optional thinking",
     "group": 2,
