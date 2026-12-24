@@ -54,13 +54,18 @@ Where to get them:
   and `qualcomm_runtime_v81/`. The script beside it, `fetch_qualcomm_library.sh`, leaves out
   the three libraries that are only needed for compiling on the phone.
 - **Qualcomm's libraries must be at least as new as those your LiteRT was built with:**
-  QAIRT 2.50.0 for LiteRT 2.3.x, 2.52.0 for 2.4.x, 2.53.0 for 2.5.0. Both scripts download
-  2.50.0.260828 (as of 24 December 2026). So for LiteRT 2.4.x, change `QAIRT_URL` and
-  `QAIRT_CONTENT_DIR` in the script to 2.52.0.261104, for 2.5.0 to 2.53.0.261127. With older
-  libraries the NPU does not start, and the log says so, for LiteRT 2.5.0 with QAIRT 2.50.0:
+  QAIRT 2.50.0 for LiteRT 2.3.x, 2.52.0 for 2.4.x, 2.53.0 for 2.5.0. With LiteRT-LM 0.20.0 or
+  later, your LiteRT is the one its Android package brings in: 2.4.0 with LiteRT-LM 0.20.0,
+  2.4.1 with 0.20.1, 2.5.0 with 0.21.0. Take LiteRT's two libraries in that version; they make
+  this check.
+  Both scripts download 2.50.0.260828 (as of 24 December 2026). So for LiteRT 2.4.x, change
+  `QAIRT_URL` and `QAIRT_CONTENT_DIR` in the script to 2.52.0.261104, for 2.5.0 to
+  2.53.0.261127. With older libraries the NPU does not start, and the log says so, for LiteRT
+  2.5.0 with QAIRT 2.50.0:
   `Qnn System library version 1.14.0 is mismatched. The minimum supported version is 1.16.0.`
-  Newer ones are accepted, with a warning. (These numbers are read from LiteRT's source and its
-  published libraries; we have not tried the older ones on a phone.)
+  Newer ones are accepted, with a warning. (These numbers are read from LiteRT's source and
+  from the published packages of LiteRT and LiteRT-LM; we have not tried the older ones on a
+  phone.)
 - QAIRT (Qualcomm AI Runtime SDK) is Qualcomm's download. In the table, the sizes and hashes of
   the two LiteRT libraries are those of LiteRT 2.2.0, the other eight those of QAIRT 2.47.0.
 
@@ -144,7 +149,7 @@ The LLM runtime currently has **no compile cache wired up**, so **every load rec
 the model**: ≈16 s for gemma-3-270m, ≈43 s for a 0.6B model (SM8850, LiteRT-LM 0.16-line
 build). This is per process start, not per prompt. Plan your UX around it.
 
-**Compiling ahead of time for the SoC removes the compile.** MNN-Pocket-0.3B on a Galaxy S26 (SM8850; the command-line tools of LiteRT-LM v0.19.1 built from the tag, QAIRT 2.47): the NPU file created its engine in 27.6–29.2 s over two sessions and peaked at 3.43 GB (VmHWM); the same file compiled ahead of time for the SM8850 (`mnn_pocket_work/npu/aot_sm8850.sh`) created it in 0.27 s, peaked at 0.17 GB, and gave the NPU file's replies character for character (blank lines at the end of a reply not compared) on 8 short questions, two three-turn conversations and 40 GSM8K questions. In one session it decoded 157.7 tokens/s after a 1,024-token prompt against the NPU file's 147.5; part of that may come from the CPU, capped harder while the NPU file compiled, or from the two compiles, which differ (one context with weight sharing at O3 against the phone's two). We ship both: the NPU file, which the phone compiles for its own NPU (we have run it only on the Galaxy S26), and the SoC file for the phone we measured. Run the SoC file without the compiler plugin: left in the folder, it gave the same reply, but the plugin tried to compile the small graphs, QNN printed errors, and the engine took 0.37 s instead of 0.27 s (one run each). To check a rebuild, `mnn_pocket_work/npu/aot_compare.py A B` reads two files section by section and prints `SAME BYTES`, `SAME COMPUTATION` or `DIFFERENT`; the SM8850 file rebuilt `SAME BYTES` on every section (the file's own sha256 differs in the header) (REPRODUCE.md, 2026-11-07).
+**Compiling ahead of time for the SoC removes the compile.** MNN-Pocket-0.3B on a Galaxy S26 (SM8850; the command-line tools of LiteRT-LM v0.19.1 built from the tag with QAIRT 2.47): the NPU file created its engine in 27.6–29.2 s over two sessions and peaked at 3.43 GB (VmHWM); the same file compiled ahead of time for the SM8850 (`mnn_pocket_work/npu/aot_sm8850.sh`) created it in 0.27 s, peaked at 0.17 GB, and gave the NPU file's replies character for character (blank lines at the end of a reply not compared) on 8 short questions, two three-turn conversations and 40 GSM8K questions. In one session it decoded 157.7 tokens/s after a 1,024-token prompt against the NPU file's 147.5; part of that may come from the CPU, capped harder while the NPU file compiled, or from the two compiles, which differ (one context with weight sharing at O3 against the phone's two). We ship both: the NPU file, which the phone compiles for its own NPU (we have run it only on the Galaxy S26), and the SoC file for the phone we measured. Run the SoC file without the compiler plugin: left in the folder, it gave the same reply, but the plugin tried to compile the small graphs, QNN printed errors, and the engine took 0.37 s instead of 0.27 s (one run each). To check a rebuild, `mnn_pocket_work/npu/aot_compare.py A B` reads two files section by section and prints `SAME BYTES`, `SAME COMPUTATION` or `DIFFERENT`; the SM8850 file rebuilt `SAME BYTES` on every section (the file's own sha256 differs in the header) (REPRODUCE.md, 2026-11-07).
 
 ### App wiring
 
