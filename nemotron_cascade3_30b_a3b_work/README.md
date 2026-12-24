@@ -106,7 +106,10 @@ none and points the weight to the tensor of that name, here the `moe` op's input
 
 This change has been in LiteRT's main branch since commit
 [`058e8f16`](https://github.com/google-ai-edge/LiteRT/commit/058e8f165e1d1fbf2655f2027358a056c7716136) (2026-12-07). Use
-`dcb657e8` for the steps below: on `058e8f16` the patch does not apply, and `overlay.sh` stops.
+`dcb657e8` for the steps below. Steps 1 to 3 also ran on `058e8f16` without the patch and gave a file with the
+published file's four sections (same sha256). To do the same, check out `058e8f16` in step 2 and use
+`ln -s "$(cd $N/graph && pwd)" LiteRT/tensor/examples/nemotronh` in place of the `overlay.sh` line, because
+`overlay.sh`, which also makes this link, stops on that commit: the patch does not apply.
 
 **The `moe` op and relu².** The routed experts of a layer are one custom op, `moe`, which LiteRT's XNNPACK and GPU
 delegates run. It computes `act(x·Wg) ⊙ (x·W1) · W2` with a GELU activation. These experts compute
