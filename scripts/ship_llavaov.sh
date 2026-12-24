@@ -16,8 +16,9 @@ cat "$VISO/result.json" | $PY -c "import sys,json;d=json.load(sys.stdin);print('
 echo "### 2. extract Qwen2-0.5B decoder"
 $PY scripts/prep_llavaov_decoder.py "$SRC" "$LLM" 2>&1 | grep -vE "$G" | tail -3
 
-echo "### 3. export decoder (BOCTAV4 + externalize + single_token_embedder)"
-CACHE=2048 PREFILL=128,1024 $PY scripts/export_internvl_decoder.py "$LLM" "$DECO" 2>&1 | grep -vE "$G" | tail -3
+# int8 by default: with the int4 decoder (RECIPE=BOCTAV4) the model reads only part of a page of text
+echo "### 3. export decoder (RECIPE + externalize + single_token_embedder)"
+CACHE=2048 PREFILL=128,1024 RECIPE="${RECIPE:-dynamic_wi8_afp32}" $PY scripts/export_internvl_decoder.py "$LLM" "$DECO" 2>&1 | grep -vE "$G" | tail -3
 
 echo "### 4. SP tokenizer"
 $PY - <<PYEOF 2>&1 | grep -vE "$G" | tail -2
