@@ -1,0 +1,44 @@
+"""Every operator that works on the numbers of the tokens has to belong to a part of the decoder that this tool writes.
+
+The comparison number by number (prove.py) does not show this. It keeps the hidden state small, so that the epsilon of the norms counts, and a layer
+that cuts its numbers at 1,000 computes the same there as one that does not. The new graph would have no such cut. So the kinds of the operators are
+looked at as well: one that no part of the decoder has is refused, however well the numbers agree.
+"""
+from .errors import Refused
+from .flow import Flow
+from .roles import hidden_values
+
+# What a decoder of this family does with the numbers of the tokens, and the operators that exporters write for it. All of them are smooth in the
+# numbers, or only put them into another order, so what they do shows at small numbers too. CAST and SELECT_V2 are looked at more closely below.
+PARTS = {
+    "the table of the tokens": {"EMBEDDING_LOOKUP", "GATHER"},
+    "a matrix": {"FULLY_CONNECTED"},
+    "a norm": {"SQUARE", "MUL", "MEAN", "SUM", "ADD", "SQRT", "RSQRT", "POW", "DIV"},
+    "the rotation": {"MUL", "NEG", "ADD", "SUB"},
+    "the cache": {"DYNAMIC_UPDATE_SLICE"},
+    "the scores": {"BATCH_MATMUL", "MUL", "DIV", "PAD", "ADD", "SELECT_V2", "SOFTMAX"},
+    "SiLU": {"LOGISTIC", "MUL"},
+    "another order": {"RESHAPE", "SQUEEZE", "EXPAND_DIMS", "TRANSPOSE", "SLICE", "STRIDED_SLICE", "SPLIT", "SPLIT_V", "CONCATENATION", "PACK", "GATHER", "BROADCAST_TO", "TILE", "CAST"},
+}  # fmt: skip
+KNOWN = set().union(*PARTS.values())
+
+
+def check(model):
+    """Raises Refused for a model with an operator on the hidden state, on q, k and v, on a cache or on the scores that belongs to no part."""
+    for name in model.signature_names:
+        _check(name, Flow(model.signature(name)))
+
+
+def _check(graph, flow):
+    caches = [x for name, x in flow.inputs.items() if name.startswith("kv_cache_")]
+    numbers = hidden_values(flow)[0] | flow.forward(caches)[2]
+    products = {s.index for s in flow.steps if s.kind == "BATCH_MATMUL"}
+    scores = {s.index for s in flow.backward([s.inputs[0] for s in flow.steps if s.kind == "SOFTMAX"], products)[0]}
+    for s in flow.steps:
+        if not numbers.intersection(s.inputs):
+            continue
+        whole = s.kind == "CAST" and any(not flow.tensors[x].type.startswith("FLOAT") for x in (*s.inputs, *s.outputs))
+        if s.kind not in KNOWN or whole:
+            raise Refused(f"The layers have an operator {s.kind} (graph {graph}), which is no part of a decoder that this tool writes: the new graph would leave it out.")
+        if s.kind == "SELECT_V2" and s.index not in scores:
+            raise Refused(f"The layers choose between numbers (SELECT_V2, graph {graph}), and not to hide a score, so this is no part of a decoder that this tool writes.")

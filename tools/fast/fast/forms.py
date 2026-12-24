@@ -1,0 +1,339 @@
+"""Chooses the form of a graph from the ledger forms.json, and says why.
+
+A form is one way to write one part of the graph. Its id is "part.name", for example "attention.one_operator". For each part the ledger
+holds its defaults, switches and rejected forms, with the timings or source lines they rest on, where there are any. Nothing about a form is
+decided in the code: a new timing is a new line in the ledger.
+
+The head of the ledger:
+    release    for whom the defaults are chosen: the runtime that people use today, the GPU paths on which a default must have been measured
+               faster (must_gain), and those on which it must not have been measured slower (must_not_lose). "machine" is what the
+               name of a device begins with when its gain counts. When a later version drives a GPU in another way, only this head
+               changes, and every default that lacks a timing there is named.
+    models     the shape of every model that a timing was made on. A timing speaks for a form only when its model lies inside the limits
+               of the form.
+
+An entry of the ledger, under "forms":
+    id         "part.name"; parts and names are those that decoder.write_graph takes
+    where      "decode", "prompt" or "both"
+    does       what it changes in the graph, one sentence
+    status     "default", "switch" (used only when it is asked for by name) or "rejected" (kept with the reason, never written)
+    applies    where it is the default, or where a switch may be used; a key that is missing sets no limit:
+                   heads_per_key_head   [lowest, highest]
+                   cache_places         [lowest, highest], how many tokens the cache of the file has room for; a timing says nothing about it
+                   bits                 [4, 8]
+                   paths                "webgpu", "metal", "opencl", "cpu"
+                   runtime              [first version, first version that no longer holds, or null]
+    why        why it is faster, one sentence
+    evidence   lines with: changes (the ids of all forms that were changed at once in this comparison), timed ("decode" or "prompt"), model,
+               bits, device, path, runtime, before, after, unit ("tok/s" or "ms"), mark ("measured", "calculated", "read"), recounted (true
+               when somebody who did not make it counted it again), source_kind ("published_file", "mlx", "litert_code", "own_timing"), source, date
+    pitfalls   what goes wrong when it is written carelessly
+    proofs     names of the checks that a file with this form has to pass
+"""
+import json
+import re
+from datetime import date
+from pathlib import Path
+
+LEDGER = Path(__file__).with_name("forms.json")
+KEYS = ("id", "where", "does", "status", "applies", "why", "evidence", "pitfalls", "proofs")
+LINE = ("changes", "timed", "model", "bits", "device", "path", "runtime", "before", "after", "unit", "mark", "recounted", "source_kind", "source", "date")
+RANGES = ("heads_per_key_head", "cache_places")
+LIMITS = (*RANGES, "bits", "paths", "runtime")
+PLACES = {"decode": ("decode",), "prompt": ("prompt",), "both": ("decode", "prompt")}
+PATHS, UNITS, MARKS = ("webgpu", "metal", "opencl", "cpu"), ("tok/s", "ms"), ("read", "calculated", "measured")
+ON_A_CPU = "attention.two_products"  # in every graph, see choose
+NOISE = 0.03  # two timings of one file can lie this far apart; a gain or a loss counts only beyond it
+OLDEST_RUNTIME = "0.20.0"  # 0.19 opens a new file as well when the embedding comes from outside, but not one whose graph takes the token itself
+VERSION = re.compile(r"\d+\.\d+(\.\d+)?((\.dev|\.post|rc)\d+)?")
+
+
+class LedgerError(ValueError):
+    pass
+
+
+def version(text):
+    """Turns "0.21.0" or "0.22.0.dev1" into numbers that can be compared; a development build comes before its release."""
+    parts = text.split(".")
+    numbers = [int(p) for p in parts if p.isdigit()]
+    build = next((int(p[3:]) for p in parts if p.startswith("dev") and p[3:].isdigit()), None)
+    return (*(numbers + [0, 0, 0])[:3], 1 if build is None else 0, build or 0)
+
+
+def wanted(runtime):
+    """The version that a user names, when it is one that a file of this tool can run on."""
+    if not VERSION.fullmatch(runtime):
+        raise LedgerError(f"{runtime} is not a version of LiteRT-LM; write it like 0.21.0")
+    if version(runtime) < version(OLDEST_RUNTIME):
+        raise LedgerError(f"the files that this tool writes need LiteRT-LM {OLDEST_RUNTIME} or later, not {runtime}")
+    return runtime
+
+
+def speedup(line):
+    """How many times as fast the changed file was."""
+    return line["before"] / line["after"] if line["unit"] == "ms" else line["after"] / line["before"]
+
+
+def holds_at(limits, runtime):
+    first, end = limits.get("runtime", (runtime, None))
+    return version(first) <= version(runtime) and not (end and version(runtime) >= version(end))
+
+
+def inside(limits, key, number):
+    low, high = limits.get(key, (number, number))
+    return low <= number <= high
+
+
+def within(limits, heads_per_key_head, bits, runtime):
+    """Does a model, or a timing, lie inside the limits of an entry? The path and the cache are compared elsewhere."""
+    return inside(limits, "heads_per_key_head", heads_per_key_head) and bits in limits.get("bits", [bits]) and holds_at(limits, runtime)
+
+
+def timings(entry, path, models):
+    """The measured lines on one GPU path that speak for an entry: this form was among the changes, the part of the work was timed that the
+    form changes, and the model lies inside the limits."""
+    return [x for x in entry["evidence"] if x["mark"] == "measured" and x["path"] == path and entry["id"] in x["changes"]
+            and x["timed"] in PLACES[entry["where"]] and within(entry["applies"], models[x["model"]]["heads_per_key_head"], x["bits"], x["runtime"])]
+
+
+def apart(a, b):
+    """True when no model, runtime or machine can meet the limits of both."""
+    for key in LIMITS:
+        if key not in a or key not in b:
+            continue
+        x, y = a[key], b[key]
+        if key in RANGES:
+            if x[1] < y[0] or y[1] < x[0]:
+                return True
+        elif key == "runtime":
+            for p, q in ((x, y), (y, x)):
+                if p[1] and version(p[1]) <= version(q[0]):
+                    return True
+        elif not set(x) & set(y):
+            return True
+    return False
+
+
+def is_date(text):
+    try:
+        return bool(date.fromisoformat(text))
+    except ValueError:
+        return False
+
+
+def is_range(x):
+    return isinstance(x, list) and len(x) == 2 and all(type(n) is int for n in x) and 0 < x[0] <= x[1]
+
+
+def check_line(name, line, ids, models):
+    if set(line) != set(LINE):
+        raise LedgerError(f"{name}: a line of evidence must have {', '.join(LINE)}")
+    if line["path"] not in PATHS or line["unit"] not in UNITS or line["mark"] not in MARKS or line["timed"] not in PLACES["both"]:
+        raise LedgerError(f"{name}: a line of evidence has an unknown path, unit, mark or timed")
+    if unknown := set(line["changes"]) - ids:
+        raise LedgerError(f"{name}: a line of evidence names forms that the ledger does not have: {sorted(unknown)}")
+    if line["model"] not in models:
+        raise LedgerError(f"{name}: the head of the ledger does not know the model {line['model']}")
+    if line["mark"] == "measured" and not all(type(line[k]) in (int, float) and line[k] > 0 for k in ("before", "after")):
+        raise LedgerError(f"{name}: a measured line needs two numbers above zero")
+    if not is_date(line["date"]) and line["date"] != "unverified":
+        raise LedgerError(f"{name}: the date of a line is written as 2026-12-23, or \"unverified\"")
+    if not VERSION.fullmatch(line["runtime"]) and line["runtime"] != "unverified":
+        raise LedgerError(f"{name}: the runtime of a line is written as 0.21.0, or \"unverified\"")
+
+
+def check_default(entry, release, models):
+    """A default needs a gain that somebody else has counted again. The gain has to be on the runtime, the machine and the paths of the head;
+    a default whose limits leave these out needs it on each of its own paths. And no timing inside its limits may show a loss there or on a
+    phone, on whatever version or machine: where a later version is slower with it, its limits have to say so."""
+    name, limits = entry["id"], entry["applies"]
+    own = limits.get("paths", release["must_gain"])
+    of_head = [p for p in release["must_gain"] if p in own] if holds_at(limits, release["runtime"]) else []
+    for path in of_head or own:
+        lines, where = timings(entry, path, models), path
+        if of_head:
+            lines = [x for x in lines if version(x["runtime"]) == version(release["runtime"]) and x["device"].startswith(release["machine"])]
+            where = f"{path} with {release['runtime']} on a {release['machine']}"
+        if not any(speedup(x) > 1 + NOISE and x["recounted"] is True and is_date(x["date"]) for x in lines):
+            raise LedgerError(f"{name}: a default needs a measured gain on {where}, more than {NOISE:.0%} and counted again")
+    for path in PATHS:
+        if path in own or (path in release["must_not_lose"] and path in limits.get("paths", PATHS)):
+            for x in timings(entry, path, models):
+                if speedup(x) < 1 - NOISE:
+                    raise LedgerError(f"{name}: a default must not lose on {path}, but {x['model']} did with {x['runtime']} ({x['source']})")
+
+
+def check(ledger):
+    """Refuses a ledger that breaks its own rules, and names the entry."""
+    seen, defaults, ids = [], [], {e.get("id") for e in ledger["forms"]}
+    for e in ledger["forms"]:
+        name = e.get("id", "an entry without id")
+        if set(e) != set(KEYS) or name.count(".") != 1:
+            raise LedgerError(f"{name}: the fields must be {', '.join(KEYS)}, and the id part.name")
+        if e["status"] not in ("default", "switch", "rejected") or e["where"] not in PLACES:
+            raise LedgerError(f"{name}: unknown status or place")
+        if unknown := set(e["applies"]) - set(LIMITS):
+            raise LedgerError(f"{name}: unknown limits {sorted(unknown)}")
+        if wrong := [k for k in RANGES if k in e["applies"] and not is_range(e["applies"][k])]:
+            raise LedgerError(f"{name}: {wrong[0]} is written as [lowest, highest]")
+        if any((name, e["where"], e["status"]) == (x["id"], x["where"], x["status"]) and not apart(e["applies"], x["applies"]) for x in seen):
+            raise LedgerError(f"{name} stands twice for the same place, and some models lie inside the limits of both")
+        seen.append(e)
+        for line in e["evidence"]:
+            check_line(name, line, ids, ledger["models"])
+        if e["status"] != "default":
+            continue
+        check_default(e, ledger["release"], ledger["models"])
+        for other in defaults:
+            same_place = set(PLACES[e["where"]]) & set(PLACES[other["where"]])
+            if same_place and other["id"].split(".")[0] == name.split(".")[0] and not apart(e["applies"], other["applies"]):
+                raise LedgerError(f"{name} and {other['id']} are both the default of the same part for some models")
+        defaults.append(e)
+
+
+def load(path=LEDGER):
+    ledger = json.loads(Path(path).read_text(encoding="utf-8"))
+    if set(ledger) != {"release", "models", "forms"} or set(ledger["release"]) != {"runtime", "machine", "must_gain", "must_not_lose"}:
+        raise LedgerError("the ledger must have release (with runtime, machine, must_gain and must_not_lose), models and forms")
+    check(ledger)
+    return ledger
+
+
+def fits(entry, config, bits, paths, runtime):
+    a = entry["applies"]
+    return within(a, config.heads // config.kv_heads, bits, runtime) and inside(a, "cache_places", config.cache) and set(paths) <= set(a.get("paths", PATHS))
+
+
+def why_not(entry, config):
+    """In words, which limit of an entry this model does not keep; where that is none of its numbers, all limits as they stand in the ledger."""
+    a, heads = entry["applies"], config.heads // config.kv_heads
+    for key, number, words in (("heads_per_key_head", heads, "query heads on a key head"), ("cache_places", config.cache, "places in the cache")):
+        if not inside(a, key, number):
+            low, high = a[key]
+            return f"is only for {f'{low:,} to ' if low > 1 else 'up to '}{high:,} {words}, and this model has {number:,}"
+    return f"is not meant for this model, runtime or machine: {json.dumps(a)}"
+
+
+def in_words(line):
+    return f"{line['before']} to {line['after']} {line['unit']}"
+
+
+def timing_of(entry, bits, paths, models):
+    """The line of evidence that says most about this choice, in words; "" when there is none. A timing on the wanted path with a clear gain
+    comes first, then one in which nothing else was changed, then one with the same bits, then the newest. What was changed at the same time
+    is named, because its gain is in the number too; where there is a timing of this form alone, that one is given beside it."""
+
+    def rank(x):
+        clear = x["mark"] == "measured" and speedup(x) > 1 + NOISE
+        return MARKS.index(x["mark"]), x["path"] in paths, clear, x["changes"] == [entry["id"]], x["bits"] == bits, x["date"]
+
+    if not entry["evidence"]:
+        return ""
+    x = max(entry["evidence"], key=rank)
+    others = [c for c in x["changes"] if c != entry["id"]]
+    runtime = "" if x["runtime"] == "unverified" else f" with {x['runtime']}"
+    text = f"{x['model']}, {x['bits']} bits, {x['device']}, {x['path']}{runtime}, {x['timed']}: {in_words(x)}"
+    if others:
+        text += f", together with {', '.join(others)}"
+        alone = [y for y in timings(entry, x["path"], models) if y["changes"] == [entry["id"]]]
+        if alone:
+            y = max(alone, key=rank)
+            text += f"; alone {in_words(y)} on {y['model']}"
+    return f" ({text}; {x['mark']}, {x['date']})"
+
+
+def asked_for(name, entries, config, bits, paths, runtime):
+    """{(place, part): entry} for a name given by the user, "attention.rows", or "prompt:attention.rows" for one place only. Where the name has
+    two entries for one place, the one meant for this model counts. A form that is a default elsewhere may be asked for anywhere."""
+    place, _, bare = name.rpartition(":")
+    if place not in ("", *PLACES["both"]):
+        raise LedgerError(f"{name}: in front of the name of a form stands decode: or prompt: or nothing")
+    found = [e for e in entries if e["id"] == bare]
+    if not found:
+        raise LedgerError(f"there is no form {bare}; the forms are {', '.join(sorted({e['id'] for e in entries}))}")
+    found = sorted((e for e in found if place in ("", *PLACES[e["where"]])), key=lambda e: fits(e, config, bits, paths, runtime))
+    if not found:
+        raise LedgerError(f"{bare} is not a form of the {place}")
+    usable = [e for e in found if e["status"] == "default" or (e["status"] == "switch" and fits(e, config, bits, paths, runtime))]
+    if not usable and all(e["status"] == "rejected" for e in found):
+        raise LedgerError(f"{bare} is not written any more: {found[0]['why']}")
+    if not usable:
+        raise LedgerError(f"{bare} {why_not(found[0], config)}")
+    return {key: e for e in usable for key in parts_of(e) if place in ("", key[0])}
+
+
+def outside_limits(names, config, bits, path=None, runtime=None):
+    """The ids of the forms that were asked for by name although this model does not lie inside their limits."""
+    ledger = load()
+    release = ledger["release"]
+    paths, runtime = [path] if path else release["must_gain"], runtime or release["runtime"]
+    found = [e for name in names for e in asked_for(name, ledger["forms"], config, bits, paths, runtime).values()]
+    return sorted({e["id"] for e in found if not fits(e, config, bits, paths, runtime)})
+
+
+def proven_on(form, config, bits):
+    """{id: [[path, runtime], ...]}: where each part of a form has a measured line in the ledger that speaks for this model."""
+    ledger, out = load(), {}
+    for place, parts in form.items():
+        for part, name in parts.items():
+            lines = out.setdefault(f"{part}.{name}", set())
+            for e in ledger["forms"]:
+                if e["id"] == f"{part}.{name}" and place in PLACES[e["where"]] and inside(e["applies"], "heads_per_key_head", config.heads // config.kv_heads):
+                    lines |= {(path, x["runtime"]) for path in PATHS for x in timings(e, path, ledger["models"]) if x["timed"] == place}
+    return {name: [list(x) for x in sorted(lines)] for name, lines in sorted(out.items())}
+
+
+def parts_of(entry):
+    return {(place, entry["id"].split(".")[0]): entry for place in PLACES[entry["where"]]}
+
+
+def not_timed(taken, defaults, path, models):
+    """Which chosen forms have no timing on a path, for each part of the work that they change. A form that was asked for by name counts as
+    timed where the default that it replaces was: that timing is the comparison of the two."""
+
+    def timed(entry, place):
+        return any(x["timed"] == place for x in timings(entry, path, models))
+
+    for place in PLACES["both"]:
+        bare = [e["id"] for key, e in taken.items() if key[0] == place and not timed(e, place) and not (key in defaults and timed(defaults[key], place))]
+        if bare:
+            yield f"not timed on {path} for the {place} so far: {', '.join(bare)}"
+
+
+def choose(config, kind, bits, path=None, runtime=None, switches=(), ledger=None):
+    """Returns {"decode": {part: name}, "prompt": {part: name}} and lines for a person: the reason for each chosen form, what was left for a
+    form that was asked for, and what has not been timed yet.
+
+    A switch is an id; it replaces the default of its part, with "prompt:" or "decode:" in front of it in one place only. Without a path and
+    a runtime the form is chosen for those in the head of the ledger. For a CPU the attention is two products in every graph: one joined attention
+    operator anywhere in a file moves the whole decoder to another CPU library of the runtime, and the speed there was not measured. The name of the model type, `kind`, plays no part: only what the model
+    looks like does.
+    """
+    ledger = load() if ledger is None else ledger
+    release, entries, models = ledger["release"], ledger["forms"], ledger["models"]
+    paths, runtime = [path] if path else release["must_gain"], wanted(runtime) if runtime else release["runtime"]
+    defaults = {}  # {(place, part): entry}; the rules of `check` leave at most one for each
+    for e in entries:
+        if e["status"] == "default" and fits(e, config, bits, paths, runtime):
+            defaults |= parts_of(e)
+    if path == "cpu":
+        defaults |= asked_for(ON_A_CPU, entries, config, bits, paths, runtime)
+    taken = dict(defaults)
+    for name in switches:
+        taken |= asked_for(name, entries, config, bits, paths, runtime)
+    for place, part in sorted({key for e in entries if e["status"] == "default" for key in parts_of(e)} - set(taken)):
+        names = sorted({e["id"] for e in entries if (place, part) in parts_of(e) and e["status"] != "rejected"})
+        raise LedgerError(f"no form of {part} is the default for the {place} on {', '.join(paths)} with {runtime}: name one of {', '.join(names)}")
+    form = {place: {part: e["id"].split(".")[1] for (at, part), e in taken.items() if at == place} for place in PLACES["both"]}
+
+    def once(found):
+        return list({(id(new), id(old)): (new, old) for new, old in found}.values())
+
+    reasons = [f"{e['id']}: {e['why']}{timing_of(e, bits, paths, models)}" for e, _ in once((e, e) for e in taken.values())]
+    if path == "cpu" and {parts.get("attention") for parts in form.values()} == {"two_products"}:
+        reasons.append(f"{ON_A_CPU} for a CPU: one joined attention operator anywhere in a file moves the whole decoder to another CPU library; the speed there was not measured")
+    for new, old in once((e, defaults[key]) for key, e in taken.items() if key in defaults and defaults[key]["id"] != e["id"]):
+        reasons.append(f"asked for: {new['id']} instead of {old['id']}{timing_of(old, bits, paths, models)}")
+    for p in paths if path else [*paths, *release["must_not_lose"]]:
+        reasons += not_timed(taken, defaults, p, models)
+    return form, reasons

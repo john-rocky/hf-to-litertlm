@@ -1,0 +1,29 @@
+# The tests of tools/fast. They need no model and no download beside the packages.
+name: tools/fast
+on:
+  push:
+    branches: [main]
+    paths: ["tools/fast/**", ".github/workflows/tools-fast.yml"]
+  pull_request:
+    paths: ["tools/fast/**", ".github/workflows/tools-fast.yml"]
+permissions:
+  contents: read
+jobs:
+  tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        python: ["3.12", "3.14"]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    defaults:
+      run:
+        working-directory: tools/fast
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+      - run: pip install -r requirements.txt
+      - run: python tests/run.py --all

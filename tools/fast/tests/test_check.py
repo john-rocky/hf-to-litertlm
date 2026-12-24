@@ -1,0 +1,387 @@
+"""The command `test` on small random models: right files pass, and every kind of wrong file is refused by the line that should see
+it. No download; the whole takes about a minute.
+
+    python -m unittest tests.test_check        or        python tests/test_check.py"""
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+HERE = Path(__file__).resolve().parent
+sys.path[:0] = [str(HERE.parent), str(HERE)]
+import wrong_files  # noqa: E402
+from tiny_file import write_tiny_file  # noqa: E402
+
+from fast import check_answers, check_logits, pack  # noqa: E402
+from fast.check import FAILED, PASSED, UNSUPPORTED, UNUSABLE, test_report  # noqa: E402
+from fast.check_advice import advised  # noqa: E402
+from fast.check_answers import _adapter, _place  # noqa: E402
+from fast.check_conditions import compare_conditions  # noqa: E402
+from fast.check_file import File, Line  # noqa: E402
+from fast.check_lists import changed_number  # noqa: E402
+from fast.check_run import Program  # noqa: E402
+from fast.check_short import conversations  # noqa: E402
+from fast.check_stopped import guarded  # noqa: E402
+from fast.check_text import Vocabulary, ordinary_tokens  # noqa: E402
+from fast.rewrite import Rewrite  # noqa: E402
+
+REFUSED_BY = {
+    "q_scale": "logits",
+    "swapped_layers": "weights",
+    "shifted_scales": "weights",
+    "larger_scales": "weights",
+    "swapped_heads": "logits",
+    "short_table": "kernels",
+    "norm_epsilon": "kernels",
+    "norm_body": "kernels",
+    "mask_of_some_heads": "logits",
+    "one_prompt_graph": "logits",
+    "stop_token": "weights",
+    "long_context": "weights",
+}
+# In the fast form a GPU reads the scale of q and the angles from the operator of the rotation, and a CPU does not.
+REFUSED_BY_FAST = {
+    "q_scale": "kernels",
+    "kernel_attributes": "kernels",
+    "norm_epsilon": "kernels",
+    "norm_body": "kernels",
+    "slots_in_use": "kernels",
+    "slots_near_the_start": "kernels",
+    "no_head_size": "kernels",
+    "hidden_slot": "kernels",
+    "swapped_layers": "weights",
+    "shifted_scales": "weights",
+    "larger_scales": "weights",
+    "q_and_k_exchanged": "logits",
+    "swapped_heads": "logits",
+    "one_prompt_graph": "logits",
+    "stop_token": "weights",
+    "long_context": "weights",
+}
+LINES = ["weights", "kernels", "logits", "control", "limits", "answers"]
+
+
+class Check(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.folder = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls.folder.cleanup)
+        cls.old = {}
+        for bits in (8, 4):
+            cls.old[bits] = Path(cls.folder.name) / f"old{bits}.litertlm"
+            write_tiny_file(cls.old[bits], bits)
+
+    def run_test(self, old, new):
+        text = []
+        report = test_report(old, new, threads=2, tell=text.append)
+        return report["exit"], {check["name"]: check["passed"] for check in report["checks"]}, "\n".join(text)
+
+    def refused(self, old, new, line):
+        """The file is refused, and by this line: those before it have to pass."""
+        code, lines, text = self.run_test(old, new)
+        self.assertEqual((code, lines), (FAILED, {name: name != line for name in LINES[: LINES.index(line) + 1]}), text)
+        self.assertNotIn("ended with exit", text)  # a crash of the test itself is no refusal
+        return text
+
+    def new(self, name):
+        return Path(self.folder.name) / f"{name}.litertlm"
+
+    def test_right_files_pass(self):
+        for bits, old in self.old.items():
+            wrong_files.make(old, "right_table", self.new("right_table"))
+            with self.subTest(bits=bits):
+                code, lines, text = self.run_test(old, self.new("right_table"))
+                self.assertEqual(code, PASSED, text)
+                self.assertEqual(lines, dict.fromkeys(LINES, True), text)
+
+    def test_wrong_files_are_refused(self):
+        self.assertEqual({*REFUSED_BY, *REFUSED_BY_FAST}, set(wrong_files.WRONG) - {"ring_buffer", "other_graph", "hidden_too_low"})
+        for bits, old in self.old.items():
+            for name, line in REFUSED_BY.items():
+                wrong_files.make(old, name, self.new(name))
+                with self.subTest(bits=bits, wrong=name):
+                    text = self.refused(old, self.new(name), line)
+                    self.assertEqual("rows in another order" in text, name == "swapped_heads")
+
+    def test_an_old_file_with_a_short_table(self):
+        """The fault of the old file is told, and does not stand in the way of a new file without it."""
+        wrong_files.make(self.old[8], "short_table", self.new("short_table"))
+        code, _, text = self.run_test(self.new("short_table"), self.old[8])
+        self.assertEqual(code, PASSED, text)
+        self.assertIn("fails behind them", text)
+
+    def test_a_second_graph_for_the_vectors(self):
+        old = self.new("vectors")
+        write_tiny_file(old, vectors=True)
+        wrong_files.make(old, "right_table", self.new("right_table"))
+        code, lines, text = self.run_test(old, self.new("right_table"))
+        self.assertEqual((code, lines), (PASSED, dict.fromkeys(LINES, True)), text)
+        wrong_files.make(old, "other_graph", self.new("other_graph"))
+        self.refused(old, self.new("other_graph"), "weights")
+
+    def faster(self, old, new, *arguments):
+        """Writes the new file with the command `file`."""
+        done = subprocess.run([sys.executable, str(HERE.parent / "fast.py"), "file", str(old), str(new), "--no-test", *arguments], capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        return new
+
+    def test_scores_that_a_gpu_takes_for_hidden_ones(self):
+        """One head gives true scores near a number. Some kernels hide with -6,931, others with -10,000, a CPU with much less."""
+        for far, tokens, words in (
+            (-5000, None, None),
+            (-8000, None, "in every conversation"),
+            (-8000, [257], "the special token '</s>'"),
+            (-8000, [7, 8], "in a plain text with '\\x07' or one of 1 other entries"),
+        ):
+            name = f"far{-far}_{len(tokens or [])}"
+            old = self.new(name)
+            write_tiny_file(old, far=far, far_tokens=tokens)
+            new = self.faster(old, self.new(f"{name}_new"))
+            with self.subTest(far=far, tokens=tokens):
+                if words is None:
+                    code, lines, text = self.run_test(old, new)
+                    self.assertEqual((code, lines), (PASSED, dict.fromkeys(LINES, True)), text)
+                else:
+                    text = self.refused(old, new, "limits").split("limits ")[1]
+                    self.assertIn(words, text)
+                    self.assertIn("in layer 0", text)
+                    self.assertNotIn("WebGPU", text)
+
+    def test_a_number_too_low_for_16_bits(self):
+        """Two products with the softmax between them. The number that hides a slot stands in the graph then, and a GPU reads it."""
+        new = self.faster(self.old[8], self.new("products"), "--form", "prompt:attention.two_products")
+        code, lines, text = self.run_test(self.old[8], new)
+        self.assertEqual((code, lines), (PASSED, dict.fromkeys(LINES, True)), text)
+        wrong_files.make(new, "hidden_too_low", self.new("hidden_too_low"))
+        self.assertIn("minus infinity", self.refused(self.old[8], self.new("hidden_too_low"), "kernels"))
+
+    def test_a_run_that_was_stopped(self):
+        """A closed laptop is no fault of the file: the run is made once more, and a second stop ends without a verdict."""
+        right = "\n".join(json.dumps({"task": f"task {n}", "right": True, "text": "yes"}) for n in range(7))
+        good = subprocess.CompletedProcess([], 0, right, "")
+        late = subprocess.CompletedProcess([], 1, "", "RuntimeError: DEADLINE_EXCEEDED: Session 4 made no progress for 10m")
+        killed, crash = subprocess.CompletedProcess([], -9, "", ""), subprocess.CompletedProcess([], -11, "", "")
+        for runs, passed, finished in (([late, good], True, True), ([late, late], False, False), ([late, killed], False, False), ([crash, good], False, True)):
+            with self.subTest(runs=[run.returncode for run in runs]), mock.patch("fast.check_answers.subprocess.run", side_effect=runs):
+                line = check_answers.compare_answers("old", "new", 512, "cpu", 2)
+                self.assertEqual((line.passed, line.details.get("finished", True)), (passed, finished), line.sentence)
+        with mock.patch("fast.check._lines", return_value=[("answers", line._replace(details={"finished": False}))]):
+            report = test_report(self.old[8], self.old[8], tell=lambda text: None)
+        self.assertEqual((report["exit"], report["finished"]), (FAILED, False))
+        self.assertIn("nothing is known", report["verdict"])
+
+    def test_a_fault_of_the_test_itself(self):
+        """An error in the program of the test is told as such, and not laid to the file."""
+        ended = subprocess.CompletedProcess([], 4, "", "IndexError: list index out of range")
+        with mock.patch("fast.check_answers.subprocess.run", return_value=ended), self.assertRaisesRegex(RuntimeError, "list index"):
+            check_answers.compare_answers("old", "new", 512, "cpu", 2)
+        with self.assertRaises(SystemExit) as end:
+            guarded({}.__getitem__, ["no such key"])
+        self.assertEqual(end.exception.code, 4)
+
+    def test_the_capital_of_italy(self):
+        said = {"Rome": True, "Roma.": True, "**ROMA**": True, "The capital is Rome": True, "Romania": False, "aroma": False, "Milan": False, "": False}
+        self.assertEqual({text: bool(check_answers.ROME.search(text)) for text in said}, said)
+
+    def test_the_chances_of_a_text(self):
+        """What --gpu asks beside the small tasks, here on a CPU: with the whole length that a GPU gets, and with a short one."""
+        long = self.new("long")
+        write_tiny_file(long, cache=4096)
+        for path, context in ((long, check_answers.CONTEXT["gpu"]), (self.old[8], 512)):
+            with self.subTest(context=context):
+                found, error, _ = check_answers._ask_once(path, context, "cpu", 2, check_answers.CHANCES)
+                self.assertIsNone(error)
+                self.assertGreater(len(found["chances"][1]), 100)  # a token is one letter here
+                self.assertEqual(check_answers._apart(*[found["chances"][1]] * 2), 0)
+
+    def test_every_refusal_says_what_to_do_now(self):
+        fault = {"part": "prompt", "path": "Metal", "layer": 0}
+        for name, details, model, words in (
+            ("weights", {}, False, "keep the old file"),
+            ("control", {}, False, "can not judge"),
+            ("limits", {"faults": [fault, fault]}, False, "fast.py file OLD NEW does so by itself (or with --form prompt:attention.two_products)"),
+            ("limits", {"faults": [fault]}, True, "fast.py model MODEL NEW does so by itself"),
+            ("answers", {"backend": "cpu"}, False, "keep the old file;"),
+            ("answers", {"backend": "gpu"}, False, "for this GPU"),
+            ("answers", {"backend": "gpu", "now": check_answers.NEWER}, False, "update litert-lm"),
+            ("prompts", {}, True, "open an issue"),
+        ):
+            with self.subTest(name=name, details=details, model=model):
+                line = advised(name, Line(False, "wrong", details), model)
+                self.assertRegex(line.sentence, "^wrong. Now: ")
+                self.assertIn(words, line.sentence)
+        for line in (Line(True, "right", {}), Line(False, "stopped", {"finished": False})):
+            self.assertEqual(advised("logits", line), line)
+
+    def test_which_file_goes_wrong_on_a_gpu(self):
+        """When the chances on a GPU do not agree, the old file on a CPU tells which file is wrong there."""
+        nan = float("nan")
+        for old, new, old_on_cpu, passed, words in (
+            (-3.0, -3.05, None, True, "as likely as the old one"),  # nobody asks the CPU
+            (-4.6, -3.0, -3.2, True, "2,784 tokens of text the OLD file goes wrong"),
+            (nan, -3.0, -3.2, True, "OLD file goes wrong"),
+            (-3.0, -4.6, -3.2, False, "old 0.2, new 1.4"),
+            (-4.6, -6.0, -3.2, False, "old 1.4, new 2.8"),
+            (-3.0, -3.3, -3.2, False, "0.3 apart"),  # both near the CPU, and still too far apart
+            (-3.0, nan, None, False, "the new file has no result"),
+            (nan, -3.0, nan, False, "no result on a CPU either"),
+        ):
+
+            def run(command, **_):
+                path, _, backend, _, tasks = command[3:]
+                chance = old_on_cpu if backend == "cpu" else old if path.endswith("old") else new
+                self.assertFalse(backend == "cpu" and (tasks != check_answers.CHANCES or path.endswith("new") or chance is None))
+                said = [{"task": f"task {n}", "right": True, "text": "yes"} for n in tasks if n != check_answers.CHANCES]
+                said += [{"task": "chances", "right": True, "text": [chance] * 16}] if check_answers.CHANCES in tasks else []
+                return subprocess.CompletedProcess(command, 0, "\n".join(map(json.dumps, said)), "")
+
+            with self.subTest(old=old, new=new, cpu=old_on_cpu), mock.patch("fast.check_answers.subprocess.run", side_effect=run):
+                line = check_answers.compare_answers("old", "new", 4096, "gpu", 2)
+                self.assertEqual(line.passed, passed, line.sentence)
+                self.assertIn(words, line.sentence)
+                json.dumps(line.details, allow_nan=False)
+
+    def test_only_a_placeholder_gets_another_length(self):
+        """The runtime changes a length that is a prime number, and no other: a graph for 2,048 slots runs with 2,048."""
+        for cache, changed in ((2053, True), (2048, False)):
+            path = self.new(f"cache{cache}")
+            write_tiny_file(path, cache=cache)
+            programs = check_logits.Comparison(File(path), File(path), 2).programs
+            for by_name in programs.values():
+                self.assertEqual({name: program.slots != cache for name, program in by_name.items()}, {name: changed and name != "last" for name in by_name})
+
+    def test_multiples_of_a_placeholder_change_too(self):
+        shapes = {(1, 53): 53, (106, 2): 106, (1, 48): None, (0,): None, (41, 53): 41}
+        self.assertEqual({shape: changed_number(shape, {53, 41}) for shape in shapes}, shapes)
+        graph = SimpleNamespace(spelled=4099, slots=1300)
+        self.assertEqual(Program.resized(graph, [1, 4099, 8198, 4096, 0, -1]), [1, 1300, 2600, 4096, 0, -1])
+
+    def test_one_list_for_a_shape_and_an_operator(self):
+        """A writer that stores equal lists once is right as long as the runtime changes none of them. With a prompt graph of 53 tokens it
+        puts another length over the 53 of a shape, and the operator that reads tensor 53 has the same bytes."""
+        first = pack.Builder.CreateNumpyVector
+
+        def once(builder, x):
+            if x.dtype.itemsize == 1:
+                return first(builder, x)
+            key = x.dtype.str, x.tobytes()
+            if key not in builder.seen:
+                builder.seen[key] = super(pack.Builder, builder).CreateNumpyVector(x)
+            return builder.seen[key]
+
+        for prompts, spoiled in (((53, 41), True), ((32, 8), False)):
+            old, new = self.new(f"lists{prompts[0]}"), self.new(f"lists{prompts[0]}_new")
+            write_tiny_file(old, cache=2048, prompts=prompts)
+            Rewrite(old).write(new)
+            self.assertIsNone(compare_conditions(File(old), File(new)))
+            with mock.patch.object(pack.Builder, "CreateNumpyVector", once):
+                Rewrite(old).write(self.new(f"lists{prompts[0]}_once"))
+            line = compare_conditions(File(old), File(self.new(f"lists{prompts[0]}_once")))
+            self.assertEqual(line is not None, spoiled, line)
+            if spoiled:
+                self.assertRegex(line.sentence, "over the (53|41|106|82) in the shape of tensor .* takes another tensor")
+
+    def test_what_runs_the_kernels(self):
+        """The runtime names the adapter in its log. A software driver is not called a GPU."""
+        line = "I0000 environment.cc:565] Selected adapter: {}, arch={}, vendor=x, backend={}, adapterType={}\n"
+        for name, arch, backend, kind, gpu in (
+            ("llvmpipe (LLVM 20.1.2, 256 bits)", "software", "Vulkan", "CPU / Software", False),
+            ("Apple M4 Max", "metal-3", "Metal", "Integrated GPU", True),
+        ):
+            place, found = _place("gpu", _adapter(line.format(name, arch, backend, kind)))
+            self.assertEqual((name in place, "software driver" in place, found), (True, not gpu, gpu))
+        self.assertEqual(_place("gpu", _adapter("nothing"))[1], False)
+
+    def test_ordinary_text(self):
+        tokens = ordinary_tokens(File(self.old[8]), 40)
+        self.assertEqual(tokens, [256, *b"The old lighthouse stood at the end of "])
+        words = Vocabulary(File(self.old[8]))
+        self.assertEqual(words.cut("<s>a b</s>\n"), [256, *b"a b", 257, 10])
+        self.assertEqual([words.word(n) for n in (256, 32, 97)], ["'<s>'", "' '", "'a'"])
+
+    def test_a_conversation(self):
+        prompts, common = conversations(File(self.old[8]), Vocabulary(File(self.old[8])))
+        self.assertEqual(bytes(prompts[0][1:]), b"user: What is the capital of France? ")
+        self.assertEqual(bytes(prompts[1][1:])[:36], b"system: You are a helpful assistant.")
+        self.assertTrue({256, *b"user:"} <= common and 63 not in common, common)
+
+    def test_other_weights(self):
+        write_tiny_file(self.new("other_seed"), seed=1)
+        self.refused(self.old[8], self.new("other_seed"), "weights")
+
+    def test_files_that_can_not_be_used(self):
+        wrong_files.make(self.old[8], "cut_short", self.new("cut_short"))
+        self.new("no_model").write_bytes(b"not a model")
+        for name, words in (("cut_short", "cut short"), ("no_model", "does not hold what"), ("missing", "there is no file")):
+            code, _, text = self.run_test(self.old[8], self.new(name))
+            self.assertEqual(code, UNUSABLE, text)
+            self.assertIn(words, text)
+
+    def test_the_control_can_fail(self):
+        """With a control that changes nothing the test has to say that it proves nothing."""
+        file, factor = File(self.old[8]), check_logits.WRONG
+        check_logits.WRONG = 1.0
+        try:
+            logits, control = check_logits.Comparison(file, file, 2).run()
+        finally:
+            check_logits.WRONG = factor
+        self.assertTrue(logits.passed, logits.sentence)
+        self.assertFalse(control.passed, control.sentence)
+
+    def test_the_limit_of_a_model_in_which_one_matrix_does_little(self):
+        """The limit goes down to half of what the wrong copy does, and never to what rounding does. Here the copy is made less wrong instead."""
+        file, factor = File(self.old[8]), check_logits.WRONG
+        other = wrong_files.File(self.old[8])
+        wrong_files.larger_scales(other, 1 + 6e-5)
+        other.write(self.new("a_little_wrong"))
+
+        def compare(new, wrong):
+            check_logits.WRONG = wrong
+            try:
+                return check_logits.Comparison(file, new, 2).run()
+            finally:
+                check_logits.WRONG = factor
+
+        logits, control = compare(file, 1.0001)
+        bent = control.details["largest_difference"]
+        self.assertTrue(2 * check_logits.ROUNDING < bent < check_logits.LIMIT, bent)
+        self.assertTrue(logits.passed and control.passed, logits.sentence + control.sentence)
+        self.assertEqual(logits.details["limit"], bent / 2)
+        self.assertIn("lower than usual", logits.sentence)
+        # A file that is wrong by more than the lowered limit and less than the usual one: only the lowered limit refuses it.
+        wrong = File(self.new("a_little_wrong"))
+        logits, control = compare(wrong, 1.0001)
+        self.assertTrue(bent / 2 < logits.details["largest_difference"] < check_logits.LIMIT, logits.sentence)
+        self.assertFalse(logits.passed, logits.sentence)
+        self.assertIn("lower than usual", logits.sentence)
+        self.assertTrue(compare(wrong, factor)[0].passed)
+        # A copy that does no more than rounding: the usual limit, and the control says that it proves nothing.
+        logits, control = compare(file, 1 + 1e-6)
+        self.assertLessEqual(control.details["largest_difference"], 2 * check_logits.ROUNDING)
+        self.assertEqual(logits.details["limit"], check_logits.LIMIT)
+        self.assertFalse(control.passed, control.sentence)
+
+    def test_the_faster_file(self):
+        """The file that the command `file` writes: it passes, and wrong copies of it are refused."""
+        for bits, old in self.old.items():
+            new = self.faster(old, self.new(f"new{bits}"))
+            with self.subTest(bits=bits):
+                code, _, text = self.run_test(old, new)
+                self.assertEqual(code, PASSED, text)
+            for name, line in REFUSED_BY_FAST.items():
+                wrong_files.make(new, name, self.new(name))
+                with self.subTest(bits=bits, wrong=name):
+                    self.refused(old, self.new(name), line)
+            wrong_files.make(new, "ring_buffer", self.new("ring_buffer"))
+            with self.subTest(bits=bits, wrong="ring_buffer"):  # nobody here knows what a GPU makes of it, so there is no verdict
+                code, _, text = self.run_test(old, self.new("ring_buffer"))
+                self.assertEqual(code, UNSUPPORTED, text)
+                self.assertIn("is_ring_buffer", text)
+
+
+if __name__ == "__main__":
+    unittest.main()

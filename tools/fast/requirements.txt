@@ -1,0 +1,12 @@
+# Python 3.12, 3.13 or 3.14. Exact versions, because the limits of the checks were set with them, and because the same input gives the
+# same file only with the same versions.
+numpy==2.5.5
+flatbuffers==26.12.11
+protobuf==7.37.1
+litert-lm-builder==0.21.0
+# For the command `model`; the test of a new file reads the chat template with jinja2.
+huggingface-hub==2.8.0
+jinja2==3.1.6
+# The tests of a new file, with the released runtime. There is no package for a Mac with an Intel processor: `look` works there, and `file` with --no-test.
+ai-edge-litert==2.5.0; sys_platform != "darwin" or platform_machine == "arm64"
+litert-lm==0.21.0; sys_platform != "darwin" or platform_machine == "arm64"

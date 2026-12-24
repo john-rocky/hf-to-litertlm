@@ -1,0 +1,308 @@
+"""What a GPU would refuse or misread in a graph, found without a GPU.
+
+An operator such as `odml.rope` has a name and a body. A CPU runs the body. A GPU has a kernel for the name: it goes by the attributes, the
+shapes, the types and the neighbours of the operator. So a file can be right on a CPU, and on a GPU be refused, or be wrong without an error.
+check_kernels compares the numbers of kernel and body. Here stand the conditions under which a GPU takes a graph as it is meant.
+
+    broken(model)       a list of Break, empty when nothing was found
+
+No graph shows whether a true score is so low that a GPU takes it for a hidden one: check_limits works that out from the weights.
+The conditions were read in LiteRT e12b78b3, the one of LiteRT-LM 0.21.0, and in ML Drift 22c0ba79. Files named below without a folder
+lie in ml_drift_delegate/delegate/composite of LiteRT."""
+from collections import defaultdict
+from dataclasses import dataclass
+
+import numpy as np
+
+from .given import WINDOW, Given, before, opened
+from .old_graph import NUMPY, constant
+
+REFUSED = "refused"  # a GPU does not open the file
+WRONG = "wrong"  # it opens the file and computes something else, without an error
+OTHER = "other way"  # right, but a GPU takes another way than the one that the graph was written for
+UNREAD = "unread"  # no fault was found, but this release does not read what is odd here, or the graph does not show enough
+
+NORM, TURN, FUSED, GATE = "odml.rms_norm", "odml.rope", "odml.qkv_norm_rope", "odml.swiglu"
+WRITE, PRODUCT, ATTENTION = "odml.cache_update", "odml.runtime_bmm", "odml.sdpa_transposed"
+WHOLE, MASK, FLOATS = {"INT32"}, {"BOOL", "FLOAT32", "FLOAT16"}, {"FLOAT32", "FLOAT16", "BFLOAT16"}
+NUMBERS, SUMS = FLOATS | {"INT16", "INT8", "INT4", "UINT8"}, ("ADD", "SUB", "MINIMUM", "MAXIMUM")
+WHOLE_ATTENTION = {ATTENTION, "odml.scaled_dot_product_attention"}  # as one operator, in the newer and the older spelling
+TWO_LIBRARIES = "0.21.0"  # from this version on LiteRT-LM chooses between two libraries of kernels on a CPU
+KINDS = {  # name: (numbers of inputs and outputs, types of the inputs, {attribute that is read: what a GPU does without it})
+    NORM: ([(2, 1)], [NUMBERS, NUMBERS], {"epsilon": None}),
+    TURN: ([(2, 1), (3, 2)], [NUMBERS, NUMBERS | WHOLE, NUMBERS | WHOLE],
+           {"max_timescale": 10000, "min_timescale": None, "proportion": None, "kernel_type": None}),
+    FUSED: ([(4, 3), (3, 1)], [NUMBERS, NUMBERS | WHOLE, NUMBERS, NUMBERS], {"max_timescale": 1000000, "epsilon": 1e-6}
+            | dict.fromkeys(("num_heads", "num_kv_heads", "head_dim", "min_timescale", "proportion", "has_v_norm"))),
+    GATE: ([(1, 1), (2, 1)], [NUMBERS, NUMBERS], {"gate_size": None, "activation": None}),
+    WRITE: ([(3, 2), (7, 2)], [NUMBERS, NUMBERS, WHOLE], {"kv_cache_batch_size": REFUSED, "cache_size": REFUSED, "head_size": REFUSED}
+            | dict.fromkeys(("is_ring_buffer", "scale_k", "scale_v", "k_cache_ts_idx", "v_cache_ts_idx", "k_update_ts_idx", "v_update_ts_idx"))),
+    PRODUCT: ([(3, 1)], [NUMBERS, NUMBERS, WHOLE], {"is_global": REFUSED, "is_src": REFUSED, "rhs_cache_update": None, "scale": None}),
+    ATTENTION: ([(3, 1), (4, 1), (5, 1)], [FLOATS | {"INT8"}, *[FLOATS | {"INT8", "INT4"}] * 2, MASK | WHOLE, WHOLE],
+                dict.fromkeys(("from_cache_update", "is_causal", "k_ts_idx", "v_ts_idx", "softcap", "logit_cap"))),
+}
+SAME = {"base": "max_timescale", "rope_theta": "max_timescale", "theta": "max_timescale", "partial_rotary_factor": "proportion"}  # to odml.rope
+# Operators with a kernel for which no condition stands here (custom_parsers.cc, and tflite/model_builder.cc of the delegate).
+NOT_JUDGED = {"odml.group_norm", "odml.scaled_dot_product_attention", "custom_call.rotary_positional_embedding", "moe", "odml.short_conv_step",
+              "odml.l2_clip", "gated_delta_update", "odml.gated_delta_block", "odml.fused_sdpa_cache_update", "odml.blocked_ffw",
+              "odml.block_ffw", "odml.qsa_indexer_update", "odml.sparse_sdpa_transposed", "odml.rotated_linear"}
+
+
+@dataclass(frozen=True)
+class Break:
+    check: str  # the name of the condition
+    effect: str
+    text: str
+    where: str
+
+    def __str__(self):
+        return f"{self.where}: {self.text}"
+
+
+def broken(model):
+    """Every condition that a graph of the model breaks."""
+    found = []
+    for name in model.signature_names:
+        net = Net(model.signature(name))
+        found += [Break(*b, name) for around in (net.shapes, net.places) for b in around()]
+        for i, o in enumerate(net.graph.operators):
+            if o.body is not None and o.kind not in NOT_JUDGED:
+                found += [Break(*b, f"{name}, operator {i} ({o.kind})") for b in net.operator(o)]
+    return found
+
+
+def attributes(o):
+    return {SAME.get(n, n): x for n, x in o.attributes.items()} if o.kind == TURN else o.attributes
+
+
+def with_bodies(graph):
+    yield graph
+    for body in {o.body for o in graph.operators} - {None}:
+        yield from with_bodies(graph.model.graph(body))
+
+
+def newer_library(model):
+    """Whether the runtime runs this decoder with the newer one of its two libraries on a CPU when nobody chooses: it does as soon as any graph has the
+    attention as one operator (runtime/executor/llm_executor_settings_utils.cc in LiteRT-LM 0.21.0, 355-367). iOS and every Gemma keep the older one, and
+    a build for Windows has no other (.bazelrc, 275-286)."""
+    kinds = {o.kind for name in model.signature_names for graph in with_bodies(model.signature(name).graph) for o in graph.operators}
+    return bool(kinds & WHOLE_ATTENTION) and "odml.fused_sdpa_cache_update" not in kinds
+
+
+def holds(graph, number):
+    """Whether a constant of the graph, or of a body in it, is this number, or the frequencies that belong to this base."""
+    own = [t.values().ravel() for g in with_bodies(graph) for t in g.tensors if constant(g, t) and t.type == "FLOAT32" and 0 < np.prod(t.shape) < 1e3]
+    return any(np.allclose(x, number ** -(np.arange(x.size) / x.size) if x.size > 1 else number, rtol=1e-6) for x in own)
+
+
+class Net(Given):
+    """The graph of a signature and the conditions on it. Each condition gives (name, effect, sentence) for what it finds."""
+
+    def __init__(self, signature):
+        super().__init__(signature)
+        self.name, self.outputs = signature.name, signature.outputs
+        self.exits = {id(t): name for name, t in self.outputs.items()}
+        self.readers = defaultdict(list)
+        for o, t in ((o, t) for o in self.graph.operators for t in o.inputs):
+            self.readers[id(t)].append(o)
+
+    def made_by(self, tensor):
+        return self.maker[id(tensor)].kind if id(tensor) in self.maker else None
+
+    def operator(self, o):
+        """IsSupported() in *_parser.cc: when a GPU refuses one operator, the runtime does not open the file. Then what the kernels assume."""
+        if o.kind not in KINDS:
+            yield "known_operator", REFUSED, "no GPU has a kernel of this name."
+            return
+        (counts, types, without), has = KINDS[o.kind], set(attributes(o))
+        if (len(o.inputs), len(o.outputs)) not in counts or None in o.inputs:
+            yield "inputs", REFUSED, f"its kernel does not take {len(o.inputs)} inputs with {len(o.outputs)} outputs."
+        elif wrong := [f"{t.type} for input {i}" for i, (t, allowed) in enumerate(zip(o.inputs, types)) if t.type not in allowed]:
+            yield "inputs", REFUSED, f"its kernel does not take {' and '.join(wrong)}."
+        elif missing := [n for n in without if without[n] == REFUSED and n not in has]:
+            yield "attributes", REFUSED, f"the attribute {missing[0]} is missing."
+        else:
+            for n in (n for n in without if n not in has and without[n] is not None and not holds(self.graph.model.graph(o.body), without[n])):
+                yield "attributes", WRONG, f"the attribute {n} is missing. A GPU takes {without[n]:g} for it, its body another number."
+            for n in sorted(has - set(without)):
+                yield "attributes", UNREAD, f"no GPU reads its attribute {n}."
+            try:
+                for condition in CONDITIONS[o.kind]:
+                    yield from condition(self, o)
+            except (IndexError, ValueError):  # fewer axes than any graph we know has here
+                yield "inputs", UNREAD, f"its shapes {[list(t.shape) for t in o.inputs]} are unusual, so its conditions were not checked."
+            for i, t in enumerate(o.outputs):  # it gets memory of its own (delegate/delegate_kernel.cc)
+                if not self.readers[id(t)] and id(t) not in self.exits:
+                    yield "every_output_read", OTHER, f"nobody reads its output {i}, {list(t.shape)}, and a GPU computes it all the same."
+
+    def gains(self, o):
+        """CompositeRmsNormParser in tflite/model_builder.cc of the delegate, and qkv_norm_rope_kernel.cc"""
+        width = o.outputs[0].shape[-1]
+        for t in o.inputs[2:] if o.kind == FUSED else o.inputs[1:]:
+            if o.kind == FUSED and t.shape != (width,):
+                yield "gain", WRONG, f"a gain has the shape {list(t.shape)}, and a GPU reads it right only as [{width}]."
+            if o.kind == NORM and (id(t) in self.graph.made or t.shape[-1:] != (width,) or np.prod(t.shape) != width):
+                yield "gain", REFUSED, f"its gain {list(t.shape)} has to be a constant with one number for each of the {width} columns."
+            if t.type == "FLOAT32" and constant(self.graph, t) and np.abs(t.values()).max() > 65504:
+                yield "gain", WRONG, "a gain is larger than 65,504, the largest number of the 16 bits in which a GPU keeps it."
+
+    def rotation(self, o):
+        """rope_parser.cc, qkv_norm_rope_kernel.cc, and common/kernels/rope.cc of ML Drift"""
+        fused, a, (*_, tokens, columns) = o.kind == FUSED, attributes(o), o.inputs[0].shape
+        at, width = (o.inputs[1], o.outputs[0].shape[-1]) if fused else (o.inputs[-1], columns * (len(o.inputs) - 1))
+        sizes = [("num_heads", 16, o.outputs[0].shape[1]), ("head_dim", 128, width), ("num_kv_heads", 8, o.outputs[-1].shape[1])] if fused else []
+        for n, default, real in sizes if len(o.outputs) == 3 else sizes[:2]:  # one that is missing counts as 16, 128 or 8, and has to fit as well
+            if a.get(n, default) != real:
+                yield "attributes", REFUSED, f"a GPU takes {n} as {a.get(n, default)}, and the result has {real}."
+        count = at.shape[-1] if len(at.shape) == 2 else at.shape[-2] if len(at.shape) in (3, 4) else 0
+        if count != tokens and not (fused and count == 1):  # there one position stands for all tokens
+            yield "positions", WRONG if fused else REFUSED, f"its positions {list(at.shape)} have to be one for each token, [1, {tokens}]."
+        if at.type not in WHOLE and self.slots > 2048:
+            yield "positions", WRONG, f"its positions are {at.type}, not exact beyond 2,048 in the 16 bits of most GPUs. Pass them as INT32."
+        pairs = a.get("proportion", 1) * width / 2
+        if width % 8 or round(pairs, 3) % 4:
+            yield "whole_groups", WRONG, f"it turns {pairs:g} pairs in a head of {width} columns. A GPU needs multiples of 4 pairs and of 8 columns."
+        if fused and width & (width - 1) and a.get("epsilon", 0) < 1e6:  # an epsilon beyond that lets the numbers pass the norm
+            yield "power_of_two", WRONG, f"a head has {width} columns, no power of two: the norm of a GPU then leaves some of them out."
+
+    def gate(self, o):
+        """glu_parser.cc and glu_kernel.cc"""
+        columns, name = o.inputs[0].shape[-1], o.attributes.get("activation", "silu")
+        size = o.attributes.get("gate_size") or columns // 2
+        if len(o.inputs) == 1 and (size * 2 != columns or size % 4):
+            yield "gate", WRONG, f"gate_size is {size} in a row of {columns}, and a GPU needs the half of the row and a multiple of 4."
+        if name not in ("silu", "swish", "gelu_tanh", "gelu_pytorch_tanh"):
+            yield "gate", WRONG, f"no GPU knows the activation {name}: it takes SiLU for it."
+        elif len(o.inputs) == 2 and name.startswith("gelu"):
+            yield "gate", REFUSED, f"with two inputs a GPU knows SiLU only, and not {name}."
+
+    def live_range(self, o):
+        """A kernel is told the first slot to write, the end of those in use, twice, and the number of new tokens, which is read for a ring only.
+        The runtime gives the first three. A cache shorter than the context is a ring, for which the graph has to work them out."""
+        t, a, count = o.inputs[-1] if o.kind == ATTENTION else o.inputs[2], o.attributes, self.count
+        if t.type not in WHOLE:
+            return  # an attention that is told no slots
+        if t.shape not in ((1, 1, 1, 7), (1, 1, 7), (1, 7)):
+            yield "live_range", REFUSED if o.kind == PRODUCT else WRONG, f"its range of slots has the shape {list(t.shape)}, and not [1, 1, 1, 7]."
+            return
+        cache = a["cache_size"] if o.kind == WRITE else o.inputs[1].shape[3 if a.get("is_src") else 2]
+        short, ring, old = cache < self.slots, bool(a.get("is_ring_buffer")), WRITE not in (o.kind, self.made_by(o.inputs[1]))
+        early = max(min(7, cache - count), 0)
+        for first in (early, cache + early) if short else (early,):
+            if (told := self.value(t, first)) is None:
+                yield "live_range", UNREAD, "its range of slots follows from more than the inputs that the runtime fills, so it was not checked."
+                return
+            (*live, new), end = told.flat[:4].tolist(), min(first + count, cache)
+            least, most = min(first, cache) if old else end, min(first + max(self.tokens, 1), cache)  # old: k and v without the new tokens
+            if live[0] != first % cache or live[1] != live[2] or not least <= live[1] <= most:
+                yield "live_range", WRONG, f"for {count} tokens from position {first} on it is told {live}, and right is {[first % cache, end, end]}."
+                return
+        if o.kind == WRITE and (ring != short or short and new != count):
+            text = f"is_ring_buffer is {ring} for {cache} slots in a context of {self.slots}, and its range counts {new} new tokens, not {count}."
+            yield "ring", WRONG if short or new != count else UNREAD, text
+        elif new != count and (new or o.kind == ATTENTION):
+            yield "live_range", UNREAD, f"the fourth number of its range is {new} and not {count}, the number of new tokens."
+
+    def cache(self, o):
+        """Only under a name with kv_cache_ in it the kernel writes into the memory that the runtime keeps (delegate/litert_op_selector.cc). There
+        the numbers lie as those of weights do (add_values_to_cache_kernel.cc), which only the operators for attention know."""
+        if names := [n for t in o.outputs if (n := self.exits.get(id(t))) and "kv_cache_" not in n]:
+            yield "cache_name", WRONG, f"the name of its cache, {names[0]}, has to contain kv_cache_, or what it writes is lost."
+        if (o.attributes.get("k_cache_ts_idx", 2), o.attributes.get("v_cache_ts_idx", 3)) != (2, 3):
+            yield "cache_order", REFUSED, "a GPU keeps the slots of k on axis 2 and those of v on axis 3, and takes no other order."
+        caches = [*o.outputs, *(self.inputs[n] for t in o.outputs if (n := self.exits.get(id(t))) in self.inputs)]  # the new one and the old one
+        for reader in (r for t in caches for r in self.readers[id(t)]):
+            if reader.body is None and reader.kind != "RESHAPE" and any(self.readers[id(x)] or id(x) in self.exits for x in reader.outputs):
+                effect = REFUSED if reader.kind == "BATCH_MATMUL" else WRONG
+                yield "cache_readers", effect, f"{reader.kind} reads its cache in the order of the shape, and a GPU keeps it in another one."
+
+    def cache_order(self, o):
+        """odml.cache_update keeps k and v in an order of its own. The kernel that reads them learns of it by an attribute, or by the operator
+        in front of it (sdpa_transposed_parser.cc, runtime_batched_matmul_parser.cc)."""
+        a, made = o.attributes, self.made_by(o.inputs[1]) == WRITE
+        name, caches = ("from_cache_update", o.inputs[1:3]) if o.kind == ATTENTION else ("rhs_cache_update", o.inputs[1:2])
+        makers = {self.made_by(self.outputs.get(self.ports.get(id(t)), t)) for t in caches} - {None, "RESHAPE"}  # an input goes by its output
+        told = a.get(name, made) or caches[0].type in ("INT8", "INT4") if o.kind == ATTENTION else a.get(name) or "scale" in a or made
+        if any((maker == WRITE) != bool(told) for maker in makers):
+            yield "cache_order", REFUSED, f"its cache is {'not ' if told else ''}in the order of {WRITE}, and {name} says otherwise."
+
+    def attention(self, o):
+        """sdpa_transposed_parser.cc, _kernel.cc and _support.cc. One kernel does it all where the cache is one of odml.cache_update in floats. With
+        is_causal and the slots in use it drops a mask of BOOL and hides only what comes behind a token. For a prompt it takes each row of q for
+        a token, and the one of Metal writes zeros from the row on where the new tokens end."""
+        (*_, rows, width), k, causal, ranged = o.inputs[0].shape, o.inputs[1], o.attributes.get("is_causal"), o.inputs[-1].type in WHOLE
+        mask, slots = next((t for t in o.inputs[3:4] if t.type not in WHOLE), None), k.shape[2]
+        if k.type not in FLOATS or not o.attributes.get("from_cache_update", self.made_by(k) == WRITE):
+            return
+        if slots % 4 and opened(slots) == slots:
+            yield "whole_blocks", OTHER, f"its cache has {slots} slots, no multiple of 4, so a GPU takes it apart into single operators."
+            return
+        if dropped := causal and ranged and mask is not None and mask.type == "BOOL":
+            sees, hides = self.value(mask, 7), np.arange(slots) > 7 + np.arange(self.count)[:, None]
+            if sees is None:
+                yield "causal_mask", UNREAD, "with is_causal a GPU ignores its mask of BOOL. What that hides does not follow from the graph."
+            elif not np.all(np.atleast_2d(sees)[..., : self.count, :] ^ hides):
+                yield "causal_mask", WRONG, "with is_causal a GPU ignores its mask of BOOL, which hides not only later tokens."
+        if rows > 2 and width <= 128 and (mask is None or dropped or len(mask.shape) < 4 or mask.shape[1] == 1):  # the kernel of Metal for a prompt
+            if causal and not ranged:
+                yield "causal_mask", WRONG, "is_causal is set without the slots in use, and Metal then takes the first token of a prompt for slot 0."
+            elif ranged and self.tokens and rows != self.tokens:
+                yield "rows_of_heads", WRONG, f"q has {rows} rows for {self.tokens} tokens, and Metal takes each row for a token."
+
+    def mask_behind_product(self, o):
+        """A product writes only the slots in use, rounded up to 32. An operator right behind it that works number by number becomes a part of
+        its kernel (common/transformations/merge_nodes.cc of ML Drift), and the other slots keep what was in memory until something hides them."""
+        t, added = o.outputs[0], False
+        while len(self.readers[id(t)]) == 1:
+            reader = self.readers[id(t)][0]
+            if reader.kind not in (*SUMS, "MUL", "DIV", "TANH", "CAST", "RESHAPE") or not added and reader.outputs[0].shape != t.shape:
+                break
+            t, added = reader.outputs[0], added or reader.kind in SUMS
+        if added and "SOFTMAX" in {r.kind for r in self.readers[id(t)]}:
+            yield "mask_behind_product", WRONG, "a mask added right behind it does not reach the unused slots. Choose by it with SELECT_V2."
+
+    def shapes(self):
+        """The runtime puts the real length into every shape that holds a multiple of the place holder, and leaves the numbers of a constant as
+        they are (litert/runtime/magic_number_utils.cc). A row or a front of them is still right, and so are numbers that are all the same."""
+        tensors = [(g, t) for g in with_bodies(self.graph) for t in g.tensors]
+        if missing := [t for _, t in tensors if t.table.vector(0)[0] is None and not t.table.number(8, "B")]:  # core/model/verifier.cc wants one
+            yield "written_shape", UNREAD, f"the tensor {missing[0].name} has no shape. A single number should have an empty one."
+        for name in set(WINDOW) & set(self.inputs):  # this one is about speed only (llm_litert_compiled_model_executor.cc of LiteRT-LM)
+            yield "window_input", OTHER, f"with the input {name} the runtime does not start the next token on the GPU ahead of time."
+        lengths = {t.shape[-1] for name, t in self.inputs.items() if "mask" in name or "pos" in name and self.name.startswith("prefill")}
+        for n, g, t in ((n, g, t) for n in lengths if opened(n) != n for g, t in tensors if constant(g, t) and t.place[1]):
+            side = next((i for i, x in enumerate(t.shape) if x and x % n == 0), None)
+            floating = t.type in ("FLOAT32", "FLOAT16")  # a GPU wants as many bytes as the shape says (tflite/model_builder.cc of the delegate)
+            table = any(o.kind == "EMBEDDING_LOOKUP" and o.inputs[1] is t for o in g.operators)  # a CPU divides its bytes by the number of rows
+            moved = table or max(t.shape[:side], default=1) > 1 or not floating and t.type not in ("INT32", "BOOL")
+            if side is not None and (floating and g is self.graph or moved and not (t.type in NUMPY and len(np.unique(t.values())) == 1)):
+                text = f"the constant {t.name} has a side of {n}, for which the runtime puts in the real length, and its numbers do not fit that one."
+                yield "open_length", REFUSED if floating and g is self.graph else WRONG, text
+
+    def places(self):
+        """What ordinary operators do with rows and positions. No GPU looks whether a table has the row (common/kernels/gather.cc of ML Drift), and
+        most compute in 16 bits (common/gpu_model_util.cc there), in which no number beyond 2,048 is odd: two tokens in a row get one angle."""
+        angles = before(self.graph, "COS", "SIN")
+        for o in self.graph.operators:
+            if o.kind in ("GATHER", "EMBEDDING_LOOKUP"):
+                table, rows, axis = (*o.inputs, o.option(0)) if o.kind == "GATHER" else (*o.inputs[::-1], 0)
+                fits = rows.type in WHOLE and len(rows.shape) == 1 and len(table.shape) <= 4 and table.type == o.outputs[0].type != "INT64"
+                if o.kind == "GATHER" and not fits:
+                    yield "gather", REFUSED, f"no GPU takes a GATHER from {list(table.shape)} in {table.type} at {list(rows.shape)} in {rows.type}."
+                for slots, effect in ((opened(self.slots), WRONG), (self.slots, UNREAD)):
+                    at = self.value(rows, max(slots - self.count, 0))
+                    if at is not None and np.any(outside := (at < 0) | (at >= table.shape[axis])):
+                        text = f"reads the row {at[outside][0]} of {table.name}, which has {table.shape[axis]}, and a GPU does not notice"
+                        yield "table_rows", effect, f"with a context of {slots} {o.kind} {text}."
+                        break
+            elif o.kind in ("MUL", "DIV", "BATCH_MATMUL", "FULLY_CONNECTED") and id(o.outputs[0]) in angles:
+                for t in (t for t in o.inputs if id(t) in self.known and t.type in FLOATS):
+                    at = self.value(t, max(self.slots - self.count - 1, 0) | 1)
+                    if at is not None and np.any((at > 2048) & (at % 2 == 1)):
+                        yield "float_positions", WRONG, f"{o.kind} takes positions as {t.type}, not exact beyond 2,048 in the 16 bits of most GPUs."
+
+
+CONDITIONS = {
+    NORM: (Net.gains,), TURN: (Net.rotation,), FUSED: (Net.gains, Net.rotation), GATE: (Net.gate,), WRITE: (Net.live_range, Net.cache),
+    PRODUCT: (Net.live_range, Net.cache_order, Net.mask_behind_product), ATTENTION: (Net.live_range, Net.cache_order, Net.attention),
+}

@@ -1,0 +1,72 @@
+"""Asks the released runtime itself, before the weights are loaded, whether it writes the prompts of the chat template.
+
+Its template engine is not the one of the transformers library: `none is iterable` is true there, and a text has no method title. What
+the template of the file writes in Python therefore says too little. So a model of one small layer is written, with the tokenizer and the
+template of the new file, and the runtime writes every conversation with it."""
+import importlib.util
+import json
+import sys
+import tempfile
+from pathlib import Path
+
+import numpy as np
+
+from . import forms, metadata, pack, read_hf
+from .check_original import in_own_process
+from .decoder import write_graph
+from .errors import Refused
+from .record import Config, Matrix
+
+SMALL = dict(layers=1, hidden=16, heads=1, kv_heads=1, head_dim=16, ffn=16, prefill_input="tokens", decode_input="tokens")
+LENGTHS = 16, 4, 1
+
+
+class Ones(Matrix):
+    """A matrix of ones; nobody asks this model for an answer."""
+
+    def __init__(self, shape):
+        self.shape = shape if len(shape) == 2 else (1, *shape)
+        self.bits = 8 if len(shape) == 2 else 32
+
+    def codes(self, start, count):
+        return np.ones((count or self.shape[0], self.shape[1]), "i1" if self.bits == 8 else "<f4").tobytes()
+
+    def scales(self, start, count):
+        return np.ones(count or self.shape[0], "<f4").tobytes()
+
+
+def check_template(folder, config, template, chat):
+    """Refuses a template that the runtime writes in another way than its author. Returns a sentence for the user."""
+    if importlib.util.find_spec("litert_lm") is None:
+        return "not asked, because litert-lm is not installed: whether the runtime writes the prompts of this chat template as its author does"
+    small = Config(**SMALL, vocab=config.vocab, cache=config.cache, theta=10000.0, norm_eps=1e-6)
+    with tempfile.TemporaryDirectory(prefix="fast-template-") as place:
+        path = Path(place) / "small.litertlm"
+        form, _ = forms.choose(small, "llama", 8, None, None, [])
+        weights = {name: Ones(shape) for name, shape in read_hf.shapes(small).items()}
+        pack.write_file(path, write_graph(small, form, LENGTHS), weights, metadata.describe(folder, small, template)[0])
+        cases = chat.cases()
+        written, error = in_own_process(__name__, path, data=json.dumps([(messages, context) for _, messages, context, _ in cases]))
+    if error:
+        error = error.partition("Failed to apply template: ")[2] or error
+        raise Refused(f"The released runtime can not use the chat template: {error}. Give another one with --template FILE.")
+    for (what, _, _, wanted), got in zip(cases, written):
+        if got != wanted:
+            raise Refused(f"The released runtime writes the chat template in another way. For {what} it writes {got[:150]!r}, and the author's library {wanted[:150]!r}. Give another one with --template FILE.")
+    return f"the released runtime writes all {len(cases)} prompts of the chat template as its author does; asked with a model of one small layer"
+
+
+def main(path):
+    import litert_lm as lm
+
+    prompts = []
+    with tempfile.TemporaryDirectory(prefix="fast-template-") as cache, lm.Engine(path, backend=lm.Backend.CPU(), max_num_tokens=512, cache_dir=cache) as engine:
+        for messages, context in json.load(sys.stdin):
+            thinking = lm.ThinkingConfig(context["enable_thinking"]) if context else None
+            with engine.create_conversation(messages=messages[:-1], thinking_config=thinking) as talk:
+                prompts.append(talk.render_message_to_string(messages[-1]))
+    print(json.dumps(prompts))
+
+
+if __name__ == "__main__":
+    main(*sys.argv[1:])

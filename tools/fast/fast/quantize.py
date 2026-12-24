@@ -1,0 +1,177 @@
+"""Rounds the matrices of an original model to 8 or 4 bits, a run of rows at a time.
+
+8 bits   one scale a row: the largest value of the row / 127
+4 bits   one scale for every 32 columns of a row: the largest value of the block / 7, or the smaller scale that a search finds, because
+         cutting off the few largest values often costs less than coarser steps for all the others
+
+Every step is taken in 32 bits, so the same weights give the same bytes. 8 bits give the bytes of LiteRT's own quantizer, and so do 4 bits
+with its own search, which is here as "clip" for the comparison with files that were made by it. A row does not depend on its neighbours:
+it is the same number for number whether a matrix is read whole, in runs, or joined with another one.
+"""
+import numpy as np
+
+from .errors import Refused, Unusable
+from .record import Matrix
+
+LEAST = np.float32(1e-9)  # a row of zeros gets the scale of a row whose largest value is this one
+LEAST_BLOCK_SCALE = np.float32(2.0**-14)  # the smallest 16 bit number with full precision; a scale of zero is an error in a runtime
+LARGEST_BLOCK_SCALE = 65280.0  # a matrix that needs a larger one is refused
+RUN = 1 << 19  # weights that one thread takes at a time: few enough to stay in the cache of a processor
+
+# The search for a scale: which parts of the largest value / 7 are tried, and how often the best of them is improved afterwards.
+PARTS = (1.0, 0.94, 0.88, 0.82, 0.76, 0.7)
+IMPROVEMENTS = 2
+
+# The search of LiteRT's own quantizer: STEPS is what the rounding noise is reckoned with, SEARCHES how often the clip is improved.
+STEPS = 8
+SEARCHES = 10
+
+
+def to_bfloat16(x):
+    """32 bit numbers rounded to the 8 leading bits that bfloat16 keeps, ties to the even one."""
+    bits = x.view("<u4")
+    return ((bits + 0x7FFF + ((bits >> 16) & 1)) & 0xFFFF0000).view("<f4")
+
+
+def as_stored(scale):
+    """Scales as a runtime will use them. A CPU keeps only the 8 leading bits of a scale, so the search weighs just such scales."""
+    return np.maximum(to_bfloat16(scale), LEAST_BLOCK_SCALE)
+
+
+def block_codes(x, scale):
+    codes = np.rint(x / scale)
+    return np.clip(codes, -8, 7, out=codes)
+
+
+def squared_error(x, scale):
+    error = block_codes(x, scale)
+    error *= scale
+    error -= x
+    error *= error
+    return error.sum(1, keepdims=True)
+
+
+def search_scale(x, plain):
+    """The scale of every block that leaves the least squared error. x is [blocks, columns], plain [blocks, 1].
+
+    Parts of the plain scale are tried first. Then the codes of the best one are kept, and the scale that fits these codes best,
+    sum(codes * x) / sum(codes * codes), takes its place wherever that lowers the error.
+    """
+    best = as_stored(plain * np.float32(PARTS[0]))
+    least = squared_error(x, best)
+
+    def keep_better(scale):
+        nonlocal best, least
+        error = squared_error(x, scale)
+        better = error < least
+        best, least = np.where(better, scale, best), np.where(better, error, least)
+
+    for part in PARTS[1:]:
+        keep_better(as_stored(plain * np.float32(part)))
+    for _ in range(IMPROVEMENTS):
+        codes = block_codes(x, best)
+        size = (codes * codes).sum(1, keepdims=True)
+        fitted = (codes * x).sum(1, keepdims=True) / np.maximum(size, np.float32(1))
+        keep_better(as_stored(np.where(size > 0, fitted, best)))
+    return best
+
+
+def better_clip(x, clip):
+    """One step from a clip towards the one with the least squared error. x is [blocks, columns], clip [blocks, 1].
+
+    Values beyond the clip lose what lies beyond it; all values lose what rounding takes, which grows with the clip.
+    """
+    noise = np.float32(1 / (12 * STEPS**2))
+    above, below = np.greater_equal(x, clip), np.less_equal(x, -clip)
+    beyond = np.sum(x, axis=1, where=above, keepdims=True) - np.sum(x, axis=1, where=below, keepdims=True)
+    count = np.count_nonzero(above, axis=1, keepdims=True).astype("<f4") + np.count_nonzero(below, axis=1, keepdims=True).astype("<f4")
+    return beyond / (count * (1 - noise) + noise * x.shape[1])
+
+
+def search_clip(x):
+    """The clip of every block. A block whose clip no longer moves is done; it would stay the same in every further step."""
+    clip, moving = np.ones((len(x), 1), "<f4"), np.arange(len(x))
+    for _ in range(SEARCHES):
+        new = better_clip(x, clip[moving])
+        moved = (new != clip[moving])[:, 0]
+        clip[moving] = new
+        x, moving = x[moved], moving[moved]
+        if not len(moving):
+            break
+    return clip
+
+
+def row_scales(w):
+    return np.maximum(np.abs(w).max(1, keepdims=True), LEAST) / np.float32(127)
+
+
+def block_scales(w, block, search):
+    """`search`: "error" for the least squared error, "clip" for the search of LiteRT's own quantizer, None for the largest value / 7."""
+    x = w.reshape(-1, block)
+    largest = np.maximum(np.abs(x).max(1, keepdims=True), LEAST)
+    if search == "clip":
+        largest = np.minimum(largest, search_clip(x))
+    plain = largest / np.float32(7)
+    scale = search_scale(x, plain) if search == "error" else as_stored(plain)
+    return scale.reshape(len(w), -1)
+
+
+class Rounded(Matrix):
+    """A matrix whose numbers are rounded when they are asked for. The scales are kept, the weights are read again for the codes.
+
+    `weights` has a shape and a method rows(start, count) that returns 32 bit numbers.
+    """
+
+    def __init__(self, weights, bits, pool, block=0, search=None):
+        self.weights, self.shape, self.bits, self.block, self.search = weights, weights.shape, bits, block, search
+        self.scale_bits = 16 if block else 32
+        self.pool, self.found = pool, None
+        if (bits, bool(block)) not in ((8, False), (4, True)):
+            raise ValueError("8 bits go with one scale a row, 4 bits with one scale a block")
+        if block and self.shape[1] % block:
+            raise Refused(f"A matrix has {self.shape[1]} columns; 4 bits need a multiple of {block}. Use --bits 8.")
+
+    def runs(self, start, count):
+        step = max(1, RUN // self.shape[1])
+        return [(a, min(step, start + count - a)) for a in range(start, start + count, step)]
+
+    def find_scales(self, run):
+        w = self.weights.rows(*run)
+        scales = block_scales(w, self.block, self.search) if self.block else row_scales(w)
+        if not np.isfinite(scales).all():
+            raise Unusable(f"{self.weights.name} holds values that are not finite numbers.")
+        if self.block and scales.max() > LARGEST_BLOCK_SCALE:
+            raise Refused(f"{self.weights.name} holds values too large for 16 bit scales. Use --bits 8.")
+        return scales.astype("<f2") if self.block else scales
+
+    def scales(self, start, count):
+        if self.found is None:
+            self.found = np.concatenate(list(self.pool.map(self.find_scales, self.runs(0, self.shape[0]))))
+        return self.found[start : start + count].tobytes()
+
+    def round_run(self, run):
+        start, count = run
+        w, scale = self.weights.rows(start, count), self.found[start : start + count].astype("<f4")
+        x = (w.reshape(count, -1, self.block) / scale[:, :, None]).reshape(w.shape) if self.block else w / scale
+        low, high = (-8, 7) if self.bits == 4 else (-127, 127)
+        x = np.clip(np.rint(x, out=x), low, high, out=x).astype("i1")
+        if self.bits == 4:
+            x = (x[:, 0::2] & 15) | (x[:, 1::2] << 4)
+        return x.tobytes()
+
+    def codes(self, start, count):
+        self.scales(0, 0)
+        return b"".join(self.pool.map(self.round_run, self.runs(start, count)))
+
+
+def rounded(weights, bits, pool, search="error"):
+    """{name: Matrix} for {name: weights}. With 4 bits every matrix of a product has blocks of 32; the token table keeps 8 bits.
+
+    Two names for the same weights get the same Matrix as long as they have the same bits: a tied table is stored once.
+    """
+    made = {}
+    for name, w in weights.items():
+        small = bits == 4 and name != "embed"
+        key = id(w), small
+        made[key] = made.get(key) or Rounded(w, 4 if small else 8, pool, 32 if small else 0, search if small else None)
+        yield name, made[key]

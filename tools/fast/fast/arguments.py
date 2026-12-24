@@ -1,0 +1,39 @@
+"""The arguments that several commands have in common."""
+import argparse
+import difflib
+import os
+
+
+def above_zero(text):
+    if not text.isdigit() or int(text) == 0:
+        raise argparse.ArgumentTypeError(f"{text} is not a number above 0")
+    return int(text)
+
+
+def form_name(text):
+    """The name of a form, as the ledger spells it. A slip of the finger ends here, and does not look like a model that this tool can not take."""
+    from .forms import load
+
+    names = sorted({entry["id"] for entry in load()["forms"]})
+    place, _, name = text.rpartition(":")
+    if name not in names or place not in ("", "prompt", "decode"):
+        near = difflib.get_close_matches(name.strip().lower(), names, 1, 0.5)
+        raise argparse.ArgumentTypeError(f"there is no form {text!r}; " + (f"did you mean {near[0]}?" if near else f"the forms are {', '.join(names)}"))
+    if place:
+        from .inplace import forms_in_place
+
+        if name in forms_in_place():
+            raise argparse.ArgumentTypeError(f"{name} goes into all graphs of a file at once; ask for it without {place}: in front of it")
+    return text
+
+
+def add_forms(parser):
+    """The arguments that choose how the graph is written."""
+    parser.add_argument("--form", type=form_name, action="append", default=[], metavar="NAME", help="a form other than the default, by its name in fast/forms.json, for example attention.one_operator; with prompt: or decode: in front of it only there; may be given more than once")
+    parser.add_argument("--path", choices=("webgpu", "metal", "opencl", "cpu"), help="make the file for one way of computing. The released runtime uses webgpu on a Mac, on Windows and on Linux, and opencl on Android; for cpu the attention is written as two products in every graph")
+    parser.add_argument("--runtime", metavar="VERSION", help="make the file for this version of LiteRT-LM, for example 0.21.0")
+    parser.add_argument("--why", action="store_true", help="give the reason for each chosen form, with its timing, and what has not been timed")
+
+
+def add_threads(parser):
+    parser.add_argument("--threads", type=above_zero, default=min(8, os.cpu_count() or 1), metavar="N", help="threads of the processor for the test; default here: %(default)s")

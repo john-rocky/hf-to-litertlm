@@ -1,0 +1,167 @@
+"""What the commands say to the reader: what to do with a file that has passed, what a file takes besides text, and what a server does."""
+import io
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+import urllib.error
+from contextlib import redirect_stderr
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+HERE = Path(__file__).resolve().parent
+sys.path[:0] = [str(HERE.parent), str(HERE)]
+from litert_lm_builder import tflite_schema_py_generated as tfl  # noqa: E402
+from tiny_file import write_tiny_file  # noqa: E402
+
+from fast import container, next_steps, progress, report  # noqa: E402
+from fast.container import Container, Source, in_time  # noqa: E402
+from fast.errors import Unusable  # noqa: E402
+from fast.new_file import check_names, named_by_result, waiting_name  # noqa: E402
+from fast.pack import packed, write_sections  # noqa: E402
+
+
+def fast(*arguments):
+    done = subprocess.run([sys.executable, "-B", str(HERE.parent / "fast.py"), *map(str, arguments)], capture_output=True, text=True)
+    return done.returncode, done.stdout, done.stderr
+
+
+def no_decoder():
+    """A model without a single operator, in the place of one for pictures or sound."""
+    model = tfl.ModelT()
+    model.version, model.subgraphs, model.buffers, model.operatorCodes = 3, [tfl.SubGraphT()], [tfl.BufferT()], []
+    return packed(model, b"TFL3")
+
+
+class Commands(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.old, self.new = (Path(folder.name) / name for name in ("old file.litertlm", "new.litertlm"))
+
+    def copy(self, notes=None, more=()):
+        """The small file once more, with other notes in the header or with more sections."""
+        plain = self.old.with_name("plain.litertlm")
+        write_tiny_file(plain)
+        c = Container(plain)
+        parts = [(s.number, {**s.items, **(notes or {} if s.kind == "TFLiteModel" else {})}, lambda s=s: [c.data(s)]) for s in c.sections]
+        model = next(s.number for s in c.sections if s.kind == "TFLiteModel")
+        write_sections(self.old, parts + [(model, {"model_type": name}, lambda: [no_decoder()]) for name in more], c.system, c.version)
+
+    def test_the_last_lines(self):
+        write_tiny_file(self.old)
+        code, text, _ = fast("file", self.old, self.new, "--threads", 2)
+        self.assertEqual(code, 0, text)
+        for words in (f"run {self.new} --prompt \"Hello\"", f"benchmark '{self.old}' --backend gpu, then the same with {self.new}"):
+            self.assertIn(words, text)
+        failed = self.new.with_name("new.failed.litertlm")
+        shutil.move(self.new, failed)
+        code, text, _ = fast("test", self.old, failed, "--threads", 2)
+        self.assertEqual(code, 0, text)
+        self.assertIn(f"rename it   mv -n {failed} {self.new}", text)
+        self.assertIn(f"run {self.new} --prompt", text)
+        self.assertTrue(failed.exists() and not self.new.exists())  # it is only said
+        self.new.write_bytes(b"a file of somebody else")
+        said = list(next_steps.after_a_test(self.old, failed, True))
+        self.assertEqual(said[0], f"its name    {self.new} is another file already; give this one a name of its own, so that neither is lost")
+        self.assertEqual((any("mv" in line.split() for line in said), f"run {failed} --prompt" in said[1]), (False, True), said)
+
+    def test_a_file_that_only_a_gpu_can_judge(self):
+        self.copy({"prefer_activation_type": "fp32"})
+        code, text, _ = fast("file", self.old, self.new, "--threads", 2, "--form", "activations.fp16")
+        self.assertEqual(code, 1, text)
+        code, text, _ = fast("test", self.old, self.new.with_name("new.unchecked.litertlm"), "--threads", 2)
+        self.assertEqual((code, "add --gpu" in text, "rename it" in text), (0, True, False), text)
+
+    def test_the_name_of_a_form(self):
+        write_tiny_file(self.old)
+        for name, words in (
+            ("linear_attention.blok", "did you mean linear_attention.block?"),
+            ("LINEAR_ATTENTION.BLOCK", "did you mean linear_attention.block?"),
+            ("linear_attention.block ", "did you mean linear_attention.block?"),
+            ("linear_attention", "did you mean linear_attention.block?"),
+            ("", "the forms are activations.fp16, attention.one_operator"),
+            ("answer:attention.one_operator", "there is no form"),
+            ("prompt:linear_attention.block", "goes into all graphs of a file at once"),
+            ("decode:activations.fp16", "goes into all graphs of a file at once"),
+        ):
+            with self.subTest(name=name):
+                code, _, errors = fast("look", self.old, "--form", name)
+                self.assertEqual((code, words in errors), (2, True), errors)
+        code, _, errors = fast("look", self.old, "--form", "linear_attention.block")  # a model without such layers
+        self.assertEqual(code, 3, errors)
+        self.assertIn("it stays as it is. linear_attention.block was asked for, and this file has nothing that it could change.", errors)
+
+    def test_more_than_text(self):
+        for more, words in (((), None), (("tf_lite_vision_encoder", "tf_lite_vision_adapter"), "also takes pictures. "), (("tf_lite_audio_encoder_hw",), "also takes sound. "), (("tf_lite_vision_encoder", "tf_lite_audio_adapter"), "also takes pictures and sound. ")):
+            with self.subTest(more=more):
+                self.copy(more=more)
+                code, text, errors = fast("look", self.old)
+                self.assertEqual(code, 0, text + errors)
+                self.assertEqual("This model also takes" in text, words is not None, text)
+                self.assertIn(words or "", text)
+                self.old.unlink(), self.old.with_name("plain.litertlm").unlink()
+
+
+class Names(unittest.TestCase):
+    def test_own_name(self):
+        for name, own in (("a.litertlm", None), ("a.failed.litertlm", "a.litertlm"), ("a.failed.tests.litertlm", None), ("a.unchecked.litertlm", "a.litertlm")):
+            self.assertEqual(next_steps.own_name(f"/x/{name}"), own and Path("/x", own))
+
+    def test_every_name_can_be_opened(self):
+        """Whatever the checks say, the name ends with .litertlm, and a second run does not write over the file."""
+        for passed, name in ((True, "new.litertlm"), (False, "new.failed.litertlm"), (None, "new.unchecked.litertlm")):
+            with self.subTest(passed=passed), tempfile.TemporaryDirectory() as folder:
+                new, output = Path(folder, "new.litertlm"), {}
+                Path(waiting_name(new)).write_bytes(b"x")
+                with named_by_result(new, output):
+                    output["passed"] = passed
+                self.assertEqual(([path.name for path in Path(folder).iterdir()], Path(output["path"]).name), ([name], name))
+                self.assertRaisesRegex(Unusable, "is there already", check_names, new)
+
+    def test_another_end(self):
+        with tempfile.TemporaryDirectory() as folder:
+            old, other = Path(folder, "old.litertlm"), Path(folder, "new.litertlm.failed")
+            write_tiny_file(old)
+            shutil.copy(old, other)
+            code, text, errors = fast("test", old, other)
+            self.assertEqual(code, 2, text + errors)
+            self.assertIn("new.litertlm.failed has to end with .litertlm: the runtime goes by it", text + errors)
+
+    def test_senses(self):
+        model = lambda *names: SimpleNamespace(sections=[SimpleNamespace(model_type=name) for name in names])
+        self.assertIsNone(report.other_senses(model("", "tf_lite_prefill_decode", "tf_lite_embedder")))
+        self.assertIn("no check looks at a picture or listens to a sound", report.other_senses(model("tf_lite_audio_adapter", "tf_lite_vision_adapter")))
+
+
+class Server(unittest.TestCase):
+    """A server that gives a few bytes now and then, and one that has no time."""
+
+    def reply(self, pieces):
+        pieces = iter([*pieces, b""])
+        return SimpleNamespace(read1=lambda size: next(pieces))
+
+    def test_in_time(self):
+        self.assertEqual(in_time(self.reply([b"ab", b"c"])), b"abc")
+        with mock.patch.object(container, "PATIENCE", -1), self.assertRaises(TimeoutError):
+            in_time(self.reply([b"a"] * 9))
+
+    def said(self, fault):
+        with mock.patch("fast.container.urllib.request.urlopen", side_effect=fault), mock.patch("fast.container.time.sleep"), redirect_stderr(io.StringIO()) as out:
+            with progress.told(), self.assertRaisesRegex(Unusable, "can not be downloaded"):
+                Source("https://example.com/a.litertlm")
+        return out.getvalue().splitlines()
+
+    def test_no_data(self):
+        for silent in (TimeoutError(), urllib.error.URLError(TimeoutError("timed out"))):  # the second one before there is a connection
+            self.assertEqual(self.said(silent), [f"reading   the server does not answer; trying again ({n} of 6)" for n in range(2, 7)])
+
+    def test_a_busy_server(self):
+        fault = container.urllib.error.HTTPError("https://example.com", 429, "Too Many Requests", {"retry-after": "7"}, None)
+        self.assertEqual(self.said(fault), [f"reading   the server is busy (429); trying again in 7 seconds ({n} of 6)" for n in range(2, 7)])
+
+
+if __name__ == "__main__":
+    unittest.main()

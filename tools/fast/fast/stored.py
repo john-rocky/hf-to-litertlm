@@ -1,0 +1,116 @@
+"""The weights of an old file as Matrix objects: where their numbers lie, and how they are stored. Nothing is read before it is asked for."""
+import numpy as np
+
+from .errors import Refused, Unusable
+from .old_graph import BITS
+from .record import Matrix
+
+BLOCKWISE = 2  # the number of this kind of quantisation in the schema
+
+
+class Stored(Matrix):
+    """Rows of a tensor. `runs` lists them as (first row, number of rows), one behind the other; None takes the whole tensor.
+
+    A joined matrix does not always hold all rows of q, then those of k, then those of v. Some files join them key head by key head."""
+
+    def _take(self, runs, rows):
+        self.runs = ((0, rows),) if runs is None else tuple(runs)
+        if any(first < 0 or first + count > rows for first, count in self.runs):
+            raise Unusable(f"the weight {self.tensor.name} has {rows} rows, and the graph takes more from it")
+        return sum(count for _, count in self.runs)
+
+    @property
+    def identity(self):
+        """Two weights with the same identity are the same numbers in the file."""
+        return self.at, self.runs, self.shape
+
+    def _pieces(self, at, size, start, count):
+        """`count` rows of `size` bytes from the row `start` on, as they lie in the file."""
+        for first, rows in self.runs:
+            take = min(rows - start, count)
+            if take > 0:
+                yield self.source.read(at + (first + start) * size, take * size)
+                count, start = count - take, 0
+            else:
+                start -= rows
+
+    def _rows(self, at, size, start, count):
+        pieces = list(self._pieces(at, size, start, count))
+        return pieces[0] if len(pieces) == 1 else b"".join(map(bytes, pieces))
+
+
+class StoredMatrix(Stored):
+    def __init__(self, graph, tensor, runs=None):
+        self.tensor, self.source = tensor, graph.model.source
+        whole = tensor.shape if len(tensor.shape) == 2 else (1, int(np.prod(tensor.shape)))
+        self.shape = self._take(runs, whole[0]), whole[1]
+        if tensor.type not in ("FLOAT32", "FLOAT16", "INT8", "INT4"):
+            raise Refused(f"The weights are stored as {tensor.type}; this tool takes 4 bits, 8 bits and floating point numbers.")
+        self.bits = BITS[tensor.type]
+        self.at, count, self.section = tensor.place
+        if count * 8 != whole[0] * whole[1] * self.bits or whole[1] * self.bits % 8:
+            raise Unusable(f"the weight {tensor.name} has {count} bytes, which does not fit its size {list(whole)}")
+        if tensor.type in ("FLOAT32", "FLOAT16"):
+            self.block = self.scale_bits = 0
+            return
+        self._scales(graph, whole)
+
+    def _scales(self, graph, whole):
+        q = self.tensor.quantization
+        if q is None:
+            raise Unusable(f"the weight {self.tensor.name} has no scales")
+        if q.number(4, "B") == BLOCKWISE:
+            details = q.table(5)
+            scale, self.block = graph.tensors[details.number(0)], details.number(2)
+            if details.number(1) > 0 or details.vector(3)[1] or self.block < 1 or whole[1] % self.block:
+                raise Refused("The weights have blocks of a kind that this tool does not know.")
+            if scale.type not in ("FLOAT16", "FLOAT32"):
+                raise Refused(f"The scales of the weights are stored as {scale.type}, which this tool does not know.")
+            self.scale_bits, (self.scales_at, count, _) = BITS[scale.type], scale.place
+            if count * 8 != whole[0] * (whole[1] // self.block) * self.scale_bits:
+                raise Unusable(f"the weight {self.tensor.name} has too few or too many scales")
+            return
+        self.block, self.scale_bits = 0, 32
+        self.scales_at, count = q.vector(2)
+        if count != whole[0] or q.number(6) != 0:
+            raise Refused(f"The weights have {count} scales for {whole[0]} rows; this tool takes one scale a row, or blocks.")
+        if q.vector(3)[1] and np.any(q.numbers(3, "<i8")):
+            raise Refused("The weights have zero points, which this tool does not know.")
+
+    def _check(self, start, count):
+        if start < 0 or count < 0 or start + count > self.shape[0]:
+            raise IndexError("rows outside the matrix")
+
+    def codes(self, start, count):
+        self._check(start, count)
+        return self._rows(self.at, self.shape[1] * self.bits // 8, start, count)
+
+    def scales(self, start, count):
+        self._check(start, count)
+        if not self.scale_bits:
+            return b""
+        return self._rows(self.scales_at, (self.shape[1] // self.block if self.block else 1) * self.scale_bits // 8, start, count)
+
+
+class StoredRow(Stored):
+    """A row of 32-bit numbers: the gain of a norm or a bias. `runs` counts its numbers, as if each were a row."""
+
+    bits, block, scale_bits = 32, 0, 0
+
+    def __init__(self, graph, tensor, runs=None):
+        self.tensor, self.source = tensor, graph.model.source
+        whole = int(np.prod(tensor.shape))
+        self.at, size, self.section = tensor.place
+        if tensor.type != "FLOAT32":
+            raise Refused(f"The gains and biases of the model are stored as {tensor.type}; this tool takes 32-bit numbers.")
+        if size != 4 * whole:
+            raise Unusable(f"the weight {tensor.name} has {size} bytes for {whole} numbers")
+        self.shape = 1, self._take(runs, whole)
+
+    def codes(self, start, count):
+        if (start, count) not in ((0, 0), (0, 1), (1, 0)):
+            raise IndexError("rows outside the matrix")
+        return self._rows(self.at, 4, 0, self.shape[1]) if count else b""
+
+    def scales(self, start, count):
+        return b""

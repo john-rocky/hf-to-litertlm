@@ -1,0 +1,258 @@
+"""The operators for which the GPU paths have kernels of their own, each with a body that computes the same thing.
+
+Every function adds one operator to the graph `g` and returns the tensor, or the tensors, that hold the result. A GPU goes by the
+name and the attributes of an operator and never reads its body. The body is what runs where no kernel for the name exists, on a
+CPU for instance. It follows the arithmetic of the file that a model comes from, so that a CPU gives the same bits as before.
+
+Letters in the shapes: T tokens, H query heads, J key heads, D numbers a head, C slots in the cache. `c` is the Config.
+"""
+import math
+
+import numpy as np
+
+from .graph import BOOL, OP, filled, frequencies, single, tfl
+
+# `odml.qkv_norm_rope` always puts a norm on q and k: x * gain / sqrt(mean(x^2) + epsilon). With epsilon = PASS^2, far above any
+# mean square of a real model, the norm does nothing but multiply by gain / PASS. 16 bits hold PASS exactly.
+PASS = 36928.0
+
+# What a slot that must not be seen gets for a score, so that the softmax gives it nothing. Some heads of Qwen 2.5 have true scores below
+# -10,000, the number that many graphs and the kernels of LiteRT's GPU delegate take for it.
+HIDDEN = -1e30  # in the body of an operator, which only a CPU reads
+# In the graph itself, where a GPU reads it: the lowest number of 16 bits. A lower one is minus infinity there, and the softmax of a row that may
+# see no slot, as the runtime puts them behind a short prompt, is no number, unless the program asks the GPU to cap infinities.
+HIDDEN_16 = -65504.0
+
+
+# The order of the axes
+
+
+def heads_last(g, x, width):
+    """[1, T, n D] to [1, T, n, D]. What is cut into heads already stays as it is."""
+    s = g.shapes[x]
+    return x if len(s) == 4 else g.reshape(x, [1, s[1], s[2] // width, width])
+
+
+def heads_first(g, x, width):
+    """[1, T, n D] or [1, T, n, D] to [1, n, T, D]. For one token that is a single reshape."""
+    _, t, *rest = g.shapes[x]
+    if t == 1:
+        return g.reshape(x, [1, math.prod(rest) // width, 1, width])
+    return g.transpose(heads_last(g, x, width), [0, 2, 1, 3])
+
+
+def time_first(g, x):
+    """[1, n, T, D] to [1, T, n, D]."""
+    _, n, t, width = g.shapes[x]
+    return g.reshape(x, [1, 1, n, width]) if t == 1 else g.transpose(x, [0, 2, 1, 3])
+
+
+# Norms
+
+
+def unit(g, x, epsilon, keep=False, by_sum=False):
+    """x / sqrt(mean(x^2) + epsilon), the mean over the last axis. `by_sum`: the mean is the sum times 1 / n."""
+    s = g.shapes[x]
+    short = s[:-1] + [1]
+    scalar = short if keep else ()
+    options = filled(tfl.ReducerOptionsT(), keepDims=keep)
+    mean = g.op(OP.SUM if by_sum else OP.MEAN, [g.multiply(x, x), g.integers([len(s) - 1])], short if keep else s[:-1], options=options)
+    if by_sum:
+        mean = g.multiply(mean, g.number(np.float32(1) / np.float32(s[-1]), scalar))
+    mean = g.add(mean, g.number(epsilon, scalar))
+    return g.multiply(x, g.each(OP.RSQRT, mean if keep else g.reshape(mean, short)))
+
+
+def rms_norm(g, x, gain, c):
+    one_token = len(g.shapes[x]) <= 3 and g.shapes[x][1] == 1
+
+    def body(b, x, gain):
+        return [b.multiply(unit(b, x, c.norm_eps, one_token, c.mean_by_sum), gain)]
+
+    return g.composite("odml.rms_norm", [x, gain], [g.shapes[x]], {"epsilon": single(c.norm_eps)}, body)[0]
+
+
+# Rotary positions
+
+
+def timescales(c, rotated=True):
+    """With a proportion of 0 the kernels leave q and k as they are."""
+    return {"min_timescale": 1.0, "max_timescale": single(c.max_timescale), "proportion": 1.0 if rotated else 0.0}
+
+
+def turned_width(c):
+    """How many numbers of a head the positions turn, the first ones. The others pass as they are."""
+    return c.turned or c.head_dim
+
+
+def own_frequencies(c):
+    """The frequencies of the layers that turn by theta: the numbers of the file, where it holds them, for they differ from the formula in
+    the last digit. In a model where only some layers are stretched the numbers belong to those."""
+    return c.frequencies if c.frequencies and not c.frequency_layers else frequencies(c.theta, turned_width(c))
+
+
+def phase(g, positions, c):
+    """Cosine and sine [1, T, n] of position * frequency for the n pairs that turn. The product is taken in 32 bits from the whole position."""
+    t, half = g.shapes[positions][1], turned_width(c) // 2
+    if c.tables:
+        rows = g.reshape(positions, [t])
+        parts = (g.gather(g.weight(name, [c.cache, 2 * half]), rows) for name in ("cos", "sin"))
+        return tuple(g.reshape(g.slice(x, [0, 0], [t, half]), [1, t, half]) for x in parts)
+    p = g.cast(g.reshape(positions, [1, t, 1]))
+    angle = g.op(OP.MUL, [p, g.constant(own_frequencies(c), [1, 1, half])], [1, t, half])
+    return g.each(OP.COS, angle), g.each(OP.SIN, angle)
+
+
+def turn(g, x, positions, c):
+    """Turns x [1, n, T, D] by its positions [1, T], all numbers of it."""
+    t, half = g.shapes[positions][1], turned_width(c) // 2
+    cosine, sine = phase(g, positions, c)
+    if t > 1:
+        cosine, sine = g.reshape(cosine, [1, t, 1, half]), g.reshape(sine, [1, t, 1, half])
+    x = time_first(g, x)
+    part = g.shapes[x][:3] + [half]
+    a, b = g.slice(x, [0, 0, 0, 0], part), g.slice(x, [0, 0, 0, half], part)
+    first = g.subtract(g.multiply(a, cosine), g.multiply(b, sine))
+    second = g.multiply(b, cosine)
+    second = g.add(second, g.multiply(a, sine))
+    return heads_first(g, g.concat([first, second], 3), 2 * half)
+
+
+def rope(g, x, positions, c):
+    return g.composite("odml.rope", [x, positions], [g.shapes[x]], timescales(c), lambda b, x, p: [turn(b, x, p, c)])[0]
+
+
+def cut(g, row, c, with_q=True):
+    """The joined row [1, T, (H + 2 J) D] as q, k and v; q is None where nothing reads it."""
+    t, d, by_head = g.shapes[row][1], c.head_dim, c.split == "heads" and c.qk_norm != "whole"
+    if by_head:
+        row = g.reshape(row, [1, t, c.heads + 2 * c.kv_heads, d])
+    parts = []
+    for at, n in ((0, c.heads), (c.heads, c.kv_heads), (c.heads + c.kv_heads, c.kv_heads)):
+        if at == 0 and not with_q:
+            parts.append(None)
+        elif by_head:
+            parts.append(g.slice(row, [0, 0, at, 0], [1, t, n, d]))
+        else:
+            parts.append(g.slice(row, [0, 0, at * d], [1, t, n * d]))
+    return parts
+
+
+def qkv_norm_rope(g, row, positions, c, q_scale, rotated, gains):
+    """Cuts the joined row into q, k and v with their heads first, puts a norm with a gain on q and k, and turns them.
+
+    A model without norms on q and k: the norm lets the numbers pass, and the scale of q sits in its gain.
+    A model with such norms in front of the rotation: `gains` are the two gains, and q leaves the operator without its scale.
+    A model with such norms behind the rotation: a rotation keeps the mean square, so the operator may divide first. The gains are
+    ones here, and the caller multiplies by the real ones: they differ between the two halves of a turned pair."""
+    t, h, j, d = g.shapes[row][1], c.heads, c.kv_heads, c.head_dim
+    if c.qk_norm == "none":
+        gains = np.float32(PASS) * np.float32([q_scale, 1])
+        if c.passing_norm:  # the body multiplies by them too, and the old file holds them in 16 bits
+            gains = gains.astype("f2").astype("f4")
+        gains = [g.constant(np.full(d, x), [d]) for x in gains]
+    elif c.qk_norm == "after":
+        gains = [g.constant(np.ones(d), [d], shared=False) for _ in range(2)]
+    epsilon = PASS * PASS if c.qk_norm == "none" else single(c.norm_eps)
+    attributes = {**timescales(c, rotated), "num_heads": h, "num_kv_heads": j, "head_dim": d, "epsilon": epsilon, "has_v_norm": False}
+
+    def body(b, row, positions, *gains):
+        q, k, v = cut(b, row, c)
+        pair = []
+        for x, gain in zip((q, k), gains):
+            x = heads_first(b, x, d)
+            if c.qk_norm == "before":
+                x = rms_norm(b, x, gain, c)
+            elif c.qk_norm == "none" and c.passing_norm:
+                x = b.multiply(unit(b, x, epsilon), gain)
+            pair.append(turn(b, x, positions, c) if rotated else x)
+        if c.qk_norm == "after":
+            pair = [unit(b, x, c.norm_eps, by_sum=c.mean_by_sum) for x in pair]
+        v = heads_first(b, v, d)
+        if c.qk_norm == "none" and not c.passing_norm and q_scale != 1:
+            pair[0] = b.multiply(pair[0], b.number(q_scale))
+        return [*pair, v]
+
+    shapes = [[1, h, t, d], [1, j, t, d], [1, j, t, d]]
+    return g.composite("odml.qkv_norm_rope", [row, positions, *gains], shapes, attributes, body)
+
+
+# Cache and attention
+
+
+def cache_update(g, k, v, live, k_cache, v_cache, k_at, v_at):
+    """Writes k [1, J, T, D] into the cache [1, J, C, D], and v, transposed, into the cache [1, J, D, C]."""
+    _, j, slots, d = g.shapes[k_cache]
+    one_token = g.shapes[k][2] == 1
+
+    def body(b, k, v, live, k_cache, v_cache, k_at, v_at):
+        k = b.update(k_cache, k, k_at)
+        v = b.reshape(v, [1, j, d, 1]) if one_token else b.transpose(v, [0, 1, 3, 2])
+        return [k, b.update(v_cache, v, v_at)]
+
+    attributes = {"cache_size": slots, "head_size": d, "is_ring_buffer": False, "kv_cache_batch_size": j}
+    inputs = [k, v, live, k_cache, v_cache, k_at, v_at]
+    return g.composite("odml.cache_update", inputs, [g.shapes[k_cache], g.shapes[v_cache]], attributes, body)
+
+
+def live_range(g, params):
+    """The runtime gives [start, end, end, 0, ...]. The published graphs put the count of new tokens in the fourth place. A kernel reads it only
+    where the cache is a ring, and no graph of this package has one."""
+    end = g.slice(params, [0, 0, 0, 1], [1, 1, 1, 1])
+    count = g.subtract(end, g.slice(params, [0, 0, 0, 0], [1, 1, 1, 1]))
+    front = g.slice(params, [0, 0, 0, 0], [1, 1, 1, 3])
+    return g.concat([front, count, g.slice(params, [0, 0, 0, 4], [1, 1, 1, 3])], 3)
+
+
+def mask_rows(g, mask, group):
+    """The mask [1, 1, T, C] once for every query head that shares a key head: [1, 1, group T, C]."""
+    if group == 1:
+        return mask
+    s = g.shapes[mask]
+    every = g.concat([g.cast(mask)] * group, 1)
+    return g.reshape(g.op(OP.NOT_EQUAL, [every, g.number(0)], g.shapes[every], BOOL), [1, 1, group * s[2], s[3]])
+
+
+def mask_heads(g, mask, heads):
+    """The mask [1, 1, 1, C] once for every key head: [1, J, 1, C]."""
+    every = g.concat([g.cast(mask)] * heads, 1)
+    return g.op(OP.NOT_EQUAL, [every, g.number(0)], g.shapes[every], BOOL)
+
+
+def sdpa(g, q, k, v, mask, live, causal):
+    """softmax(q k^T, masked) v with q [1, H, T, D] and the two caches; q is scaled already.
+
+    The query heads that share a key head may also come as the rows of one head, [1, J, H / J, D]. The mask is then [1, J, 1, C]: with one mask
+    for all heads a GPU would take these rows for the tokens of a prompt."""
+
+    def body(b, q, k, v, mask, live):
+        s, j = b.shapes[q], b.shapes[k][1]
+        group = s[1] // j
+        q, mask = b.reshape(q, [1, j, group * s[2], s[3]]), mask_rows(b, mask, group)
+        scores = b.softmax(b.select(mask, b.product(q, k), b.number(HIDDEN)))
+        return [b.reshape(b.product(scores, v), s)]
+
+    attributes = {"from_cache_update": True, "is_causal": causal, "k_ts_idx": 2, "v_ts_idx": 3}
+    return g.composite("odml.sdpa_transposed", [q, k, v, mask, live], [g.shapes[q]], attributes, body)[0]
+
+
+def runtime_bmm(g, a, cache, live, values):
+    """a times the transposed cache of k, or, with `values`, of v. A kernel stops at the last used slot; the body takes all of them."""
+    attributes = {"is_global": True, "is_src": values, "rhs_cache_update": True}
+    shape = g.shapes[a][:-1] + [g.shapes[cache][2]]
+    return g.composite("odml.runtime_bmm", [a, cache, live], [shape], attributes, lambda b, a, cache, live: [b.product(a, cache)])[0]
+
+
+# Feed-forward
+
+
+def swiglu(g, x):
+    """gate * sigmoid(gate) * up, for the joined row [1, T, 2 W] that holds gate, then up."""
+    *front, both = g.shapes[x]
+    shape = [*front, both // 2]
+
+    def body(b, x):
+        gate, up = b.slice(x, [0, 0, 0], shape), b.slice(x, [0, 0, both // 2], shape)
+        return [b.multiply(b.multiply(gate, b.each(OP.LOGISTIC, gate)), up)]
+
+    return g.composite("odml.swiglu", [x], [shape], {"gate_size": both // 2}, body)[0]

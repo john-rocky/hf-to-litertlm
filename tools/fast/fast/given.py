@@ -1,0 +1,76 @@
+"""The numbers of a graph that follow from what the runtime gives alone: positions, masks, the slots in use. No weights, no run.
+
+    Given(signature).value(tensor, first)       for a few new tokens that go to the slots from `first` on
+
+What the runtime gives was read in LiteRT-LM 0.21.0 (runtime/executor/litert_compiled_model_executor_utils.cc)."""
+import numpy as np
+
+from .errors import Refused, Unusable
+from .old_graph import NUMPY, constant
+from .simulate import COMPUTE
+
+PLACES, CONTEXT, WINDOW = ("input_pos", "positions"), ("mask", "attn_mask"), ("local_mask", "attn_mask_local", "local_attn_mask")  # names of inputs
+RANGE = "param_tensor"
+
+
+def opened(length):
+    """The length that a graph has once it is opened. A prime from 11 on is only a place holder: the runtime puts the length that is asked for
+    in its place, never a longer one, and by itself the multiple of 256 below (magic_number_configs_helper.cc of LiteRT-LM)."""
+    if length < 11 or any(length % n == 0 for n in range(2, int(length**0.5) + 1)):
+        return length
+    return length // 256 * 256 or 1 << length.bit_length() - 1
+
+
+def before(graph, *kinds):
+    """The ids of all tensors from which an operator of these kinds follows."""
+    found = set()
+    for o in reversed(graph.operators):
+        if o.kind in kinds or any(id(t) in found for t in o.outputs):
+            found |= {id(t) for t in o.inputs}
+    return found
+
+
+class Given:
+    """The graph of a signature with its tokens, its slots, and the values that need nothing but the runtime."""
+
+    def __init__(self, signature):
+        self.graph, self.inputs = signature.graph, signature.inputs
+        self.ports = {id(t): name for name, t in self.inputs.items()}
+        self.maker = {id(t): o for o in self.graph.operators for t in o.outputs}
+        positions, mask = (self.inputs.get(a) or self.inputs.get(b) for a, b in (PLACES, CONTEXT))
+        self.tokens, self.slots = int(np.prod(positions.shape)) if positions else 0, mask.shape[-1] if mask else 0
+        self.count, self.numbers = min(self.tokens or 1, 5), {}  # so many tokens are new, also in a longer prompt
+        self.known = {id(t) for name, t in self.inputs.items() if name in (*PLACES, *CONTEXT, *WINDOW, RANGE)}
+        for o in self.graph.operators:  # and what follows from these inputs alone
+            if o.kind in COMPUTE and any(id(t) in self.known for t in o.inputs) and all(id(t) in self.known or self.small(t) for t in o.inputs):
+                self.known |= {id(t) for t in o.outputs}
+
+    def small(self, tensor):
+        return constant(self.graph, tensor) and tensor.type in NUMPY and np.prod(tensor.shape) <= 1 << 20
+
+    def value(self, tensor, first):
+        """The numbers of a tensor. None where they follow from more than the runtime gives."""
+        if (id(tensor), first) not in self.numbers and (id(tensor) in self.known or self.small(tensor)):
+            o = self.maker.get(id(tensor))
+            try:
+                out = COMPUTE[o.kind](o, *(self.value(t, first) for t in o.inputs)) if o else self.given(tensor, first)
+            except (AttributeError, IndexError, TypeError, ValueError, Refused, Unusable):
+                out = None  # an operator that simulate does not know in this form
+            out = out if isinstance(out, (list, tuple)) else [out]
+            self.numbers |= {(id(t), first): x for t, x in zip(o.outputs if o else [tensor], out)}
+        return self.numbers.get((id(tensor), first))
+
+    def given(self, tensor, first):
+        """What the runtime puts into an input, or the numbers of a constant."""
+        name, shape, end = self.ports.get(id(tensor)), tensor.shape, first + self.count
+        if name == RANGE:
+            return np.reshape([first, end, end, 0, 0, 0, 0], shape)
+        if name in PLACES:  # a prompt that is too short for its graph is filled up with 0
+            return np.where(np.arange(self.tokens) < self.count, first + np.arange(self.tokens), 0).reshape(shape)
+        if name in CONTEXT + WINDOW:
+            row, slot = np.ogrid[: shape[-2], : shape[-1]]
+            sees = (row < self.count) & (slot <= first + row)
+            if name in WINDOW and shape[-1] == self.slots:
+                sees &= slot > 0  # a window that has moved on. In a ring the slots of the old tokens are used again
+            return np.broadcast_to(sees if tensor.type == "BOOL" else np.where(sees, 0.0, -45824.0), shape)
+        return tensor.values()

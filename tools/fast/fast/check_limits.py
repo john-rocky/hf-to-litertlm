@@ -1,0 +1,134 @@
+"""A line of the test for low scores: would a GPU take a true score of an attention for a hidden one?
+
+An attention hides a slot of the cache by giving it a score so low that it gets no weight. The body of odml.sdpa_transposed can use a
+number that no true score reaches. Some kernels use -10,000, one of them for scores that it has multiplied by 1 / ln 2 before. A model
+with large queries and keys can have true scores as low as that. Then hidden slots get weight, on a GPU only.
+
+So the queries, the cache and the mask of every attention are taken from the run for the line logits, with the real weights, and the
+result of each kernel is computed from them. What the kernels do was read in the source of LiteRT (e12b78b3,
+ml_drift_delegate/delegate/composite, sdpa_transposed_kernel.cc and sdpa_transposed_support.cc).
+
+Measured on 2026-12-23 with small random models in which one head gives every token a score near one number, against the plain graph:
+LiteRT-LM 0.21.0, WebGPU, Apple M4 Max         right down to -9,500, no number at all at -10,500 and -12,000
+LiteRT-LM 0.21.0, WebGPU, software driver      the same (llvmpipe)
+Two products with the softmax between them were right everywhere. A file has to pass the limit
+that the source gives for Metal, too: a later version may open it with Metal."""
+import math
+
+import numpy as np
+
+from .check_file import Line
+
+LIMIT = 1e-4  # a larger difference, as a part of the largest number in v, is a fault
+NEAR = 25  # a score that is higher than the limit by so much leaves no weight for the hidden slots
+METAL, OTHERS = "Metal", "WebGPU and OpenCL"
+HIDE_METAL, HIDE_OTHERS, CUT_METAL = -10000 * math.log(2), -10000.0, -9000.0
+
+
+class Limits:
+    """What the kernels would make of the attentions of one file. `lowest` holds {(path, part): score}, where the part is "prompt" or
+    "decode", and `faults` holds the worst fault of every kind of text: {(path, part, text): fault}."""
+
+    def __init__(self, reads, decode):
+        """`reads(position)` gives (the kind of text, the token) there. `decode`: the program of the graph for one token."""
+        self.reads, self.lowest, self.faults = reads, {}, {}
+        shapes = {(decode.sub.tensors[op.inputs[0]].shape[2], causal) for ops in decode.attentions.values() for op, causal in ops}
+        self.decode = {kernel for rows, causal in shapes for kernel in _kernels(rows, causal)}
+
+    def kernels(self, program, attention):
+        """[(kernel, part)] for an attention of a program. A token gets the same scores in a prompt and alone, so the rows of a prompt
+        are held against the kernels of decode as well."""
+        op, causal = attention
+        kernels = [(kernel, "decode") for kernel in sorted(self.decode)]
+        if program.signature != "decode":
+            kernels += [(kernel, "prompt") for kernel in _kernels(program.sub.tensors[op.inputs[0]].shape[2], causal)]
+        return kernels
+
+    def look(self, question, op, causal, values, pool):
+        """`op` is an odml.sdpa_transposed that has just run, and `values` hold its inputs and results."""
+        q, k, v, mask = (values[int(i)] for i in op.inputs[:4])
+        kernels = self.kernels(question.program, (op, causal))
+        if not kernels:
+            return
+        end = question.start + question.count
+        layer = next(int(name.rsplit("_", 1)[1]) for name, i in question.program.outputs.items() if i == op.inputs[1])
+        heads, group = k.shape[1], q.shape[1] // k.shape[1]
+        allowed = mask[..., :end] if mask.dtype == bool else mask[..., :end] > -1
+        allowed = np.broadcast_to(allowed[0], (*q.shape[1:3], end))
+
+        def rows(part):
+            head, first = part
+            some = slice(first, first + 256)
+            scores = q[0, head, some] @ k[0, head // group, :end].T
+            best = np.where(allowed[head, some], scores, -np.inf).max(1)
+            return [self._judge(kernel, scores, allowed[head, some], best, v[0, head // group, :, :end]) for kernel, _ in kernels]
+
+        parts = [(head, first) for head in range(heads * group) for first in range(0, q.shape[2], 256)]
+        for (head, first), found in zip(parts, pool.map(rows, parts)):
+            for ((path, limit, _), part), (lowest, rows_off) in zip(kernels, found):
+                self.lowest[path, part] = min(self.lowest.get((path, part), 0.0), lowest)
+                for row, score, gap in rows_off:
+                    position = question.start + (first + row if question.count > 1 else 0)
+                    text, token = self.reads(position)
+                    if gap > self.faults.get((path, part, text), {"difference": 0})["difference"]:
+                        fault = {"path": path, "part": part, "layer": layer, "lowest_score": score, "limit": limit, "difference": gap}
+                        self.faults[path, part, text] = fault | {"position": position, "text": text, "token": token}
+
+    @staticmethod
+    def _judge(kernel, scores, allowed, best, v):
+        """(the lowest score that is the best one of its row, [(row, its best score, how far its result is off)] for the faults)."""
+        _, limit, cuts = kernel
+        rows = np.flatnonzero(best < limit + NEAR)
+        if not len(rows):
+            return float(best.min()), []
+        scores, allowed, best = scores[rows], allowed[rows], best[rows, None]
+        right = np.where(allowed, np.exp(np.minimum(scores - best, 0)), 0)
+        if cuts:
+            shares = np.where(scores >= limit, right, 0)
+        else:
+            shares = np.exp(np.where(allowed, scores, limit) - np.maximum(best, limit))
+        total = shares.sum(1, keepdims=True)
+        change = np.divide(shares, total, out=np.zeros_like(shares), where=total > 0) - right / right.sum(1, keepdims=True)
+        gaps = np.abs(change @ v.T).max(1) / np.abs(v).max()
+        return float(best.min()), [(int(rows[n]), float(best[n, 0]), float(gaps[n])) for n in np.flatnonzero(gaps >= LIMIT)]
+
+
+def _kernels(rows, causal):
+    """[(path, limit, whether scores below it are cut away instead)]. Three rows and more go to the kernels for prompts."""
+    if rows > 2:
+        return [(METAL, HIDE_METAL, False), (OTHERS, HIDE_OTHERS, False)]
+    return [] if causal else [(METAL, CUT_METAL, True)]  # a causal operator gets no mask there, and then nothing is cut
+
+
+WHERE = {  # the kinds of text, the most common one first
+    "conversation": "in every conversation, at {word}",
+    "ordinary": "in an ordinary text, at {word}",
+    "special": "in a text with the special token {word}, when nothing in front of it scores higher",
+    "vocabulary": "in a plain text with {word}{others}, when nothing in front of it scores higher",
+    "random": "in a text of random tokens, at {word}",
+}
+
+
+def compare_limits(old, new, word=str, read=""):
+    """The line for the Limits of both files. A fault that the old file has as well does not count against the new one. `word` gives the
+    text of a token, and `read` says what the new file has read besides the text of the line logits."""
+    if not new.lowest:
+        return Line(True, "no operator of the new file goes to a kernel that hides slots with a number")
+    lowest, known = min(new.lowest.values()), {(path, part) for path, part, _ in old.faults}
+    news = [fault for (path, part, _), fault in new.faults.items() if (path, part) not in known]
+    both = [fault for (path, part, _), fault in new.faults.items() if (path, part) in known]
+    details = {"lowest_score": lowest, "limit": LIMIT, "read": read, "faults": news, "faults_of_both_files": both}
+    if not new.faults:
+        limits = f"on {METAL} {HIDE_METAL:,.0f}, on {OTHERS} {HIDE_OTHERS:,.0f}"
+        text = f"no score of an attention is so low that a GPU takes it for a hidden one: the lowest is {lowest:,.0f}, the limit {limits}"
+        return Line(True, text + (f"; read: {read}" if read else ""), details)
+    text = min((fault["text"] for fault in news or both), key=list(WHERE).index)
+    told = [fault for fault in news or both if fault["text"] == text]
+    first = min(told, key=lambda fault: fault["lowest_score"])
+    others = f" or one of {first['entries'] - 1:,} other entries of the vocabulary" if first.get("entries", 1) > 1 else ""
+    where = WHERE[text].format(word=word(first["token"]), others=others)
+    limits = " and ".join(dict.fromkeys(f"on {fault['path']} below {fault['limit']:,.0f}" for fault in told))
+    why = f"its best score in layer {first['layer']} is {first['lowest_score']:,.0f}, and there hidden slots get weight or true ones lose it {limits}"
+    if news:
+        return Line(False, f"right on a CPU, but a GPU would answer differently {where}: {why}", details)
+    return Line(True, f"a GPU answers differently from a CPU {where}, but with the old file as well: {why}", details)

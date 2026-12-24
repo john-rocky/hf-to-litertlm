@@ -1,0 +1,187 @@
+"""One prompt more for each prompt graph that the questions of the test leave out: a fault in such a graph shows, and one that no prompt
+reaches is named. Small random models, no download; about half a minute.
+
+    python -m unittest tests.test_prompt_graphs        or        python tests/test_prompt_graphs.py"""
+import importlib.util
+import json
+import random
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import numpy as np
+
+HERE = Path(__file__).resolve().parent
+sys.path[:0] = [str(HERE.parent), str(HERE)]
+import tiny_file  # noqa: E402
+from litert_lm_builder import tflite_schema_py_generated as tfl  # noqa: E402
+from test_inplace import weights_inside  # noqa: E402
+
+from fast import check_answers, run_inplace  # noqa: E402
+from fast.errors import Refused  # noqa: E402
+from fast.prompt_graphs import AFTER, called, left_out, not_reached, opened, room_for, sizes_of, text_of  # noqa: E402
+
+HAS_RUNTIME = importlib.util.find_spec("litert_lm") is not None
+NAMES = lambda *sizes: {f"prefill_{n}": n for n in sizes}
+
+
+class Lengths(unittest.TestCase):
+    def test_which_run(self):
+        sizes = NAMES(1024, 512, 256, 128, 64, 32, 16, 8)
+        run = lambda *prompts, **more: {int(name[8:]) for name in called(sizes | more, prompts, 2048)}
+        self.assertEqual(run(545), {512, 32, 8})
+        self.assertEqual(run(3), {8})
+        self.assertEqual(run(1024, 40), {1024, 32, 8})
+        self.assertEqual(run(1024, 40, prefill_1024b=1024), {32, 8})  # nothing tells which of the two it was
+        self.assertEqual(called(sizes, [900], 600), ["prefill_512", "prefill_256", "prefill_128"] + ["prefill_8"])
+
+    def test_place_holders(self):
+        """Primes from 11 on. The runtime opens such a graph with a rounder length."""
+        for tokens, real in ((1031, 1024), (521, 512), (257, 256), (131, 128), (67, 64), (17, 16), (11, 8), (7, 7), (2, 2), (1, 1), (1024, 1024), (121, 121), (1023, 1023)):
+            self.assertEqual(opened(tokens), real, tokens)
+
+    def test_every_length_reaches_its_graph(self):
+        """Also: what is left of the prompt finds room for the smallest graph, which writes all its places."""
+        draw = random.Random(0)
+        for _ in range(500):
+            sizes = NAMES(*draw.sample(range(1, 1500), draw.randint(1, 6)))
+            slots, prompts = draw.choice([None, 1024, 1300, 2048, 4096]), draw.sample(range(1, 700), 3)
+            room = room_for(sizes, slots, 1024)
+            asked = left_out(sizes, prompts, room)
+            for name, low, high in asked:
+                for tokens in (low, high - 1):
+                    self.assertIn(name, called(sizes, [tokens], room))
+                    left = tokens % sizes[name] and min(sizes.values())
+                    self.assertLessEqual(tokens + left + AFTER, room + (tokens == low == sizes[name]) * left)
+            missing = sizes.keys() - set(called(sizes, prompts, room)) - {name for name, *_ in asked}
+            self.assertTrue(all(sizes[name] + AFTER > room for name in missing), (sizes, room, missing))
+
+    def test_text(self):
+        for name, count in (("words", lambda text: len(text.split())), ("letters", len), ("start", lambda text: 1 + len(text.split())), ("pairs", lambda text: (len(text) + 1) // 2)):
+            for low, high in ((64, 65), (1024, 1025), (300, 340)):
+                with self.subTest(name, low=low):
+                    text = text_of(count, low, high, "The number is 12. ", " So it is")
+                    self.assertTrue(low <= count(text) < high and text.startswith("The number is 12. ") and text.endswith(" So it is"))
+        self.assertIsNone(text_of(len, 5, 6, "longer than that"))
+
+    def test_words(self):
+        self.assertIn("call prefill_64 on a CPU, so this line does not speak for it", not_reached(["prefill_64"]))
+        self.assertIn("call prefill_4, prefill_8 and prefill_64 on a CPU, so this line does not speak for them", not_reached(["prefill_4", "prefill_8", "prefill_64"]))
+
+
+def other_gain(signature):
+    """The last norm of one graph gets another vector, only there."""
+
+    def change(model):
+        g = next(model.subgraphs[s.subgraphIndex] for s in model.signatureDefs if s.signatureKey.decode() == signature)
+        t = next(t for t in g.tensors if t.name == b"1.in_norm")
+        b = tfl.BufferT()
+        b.data = np.frombuffer((np.arange(int(np.prod(t.shape)), dtype="<f4") / 10).tobytes(), "u1")
+        model.buffers.append(b)
+        t.buffer, t.externalBuffer = len(model.buffers) - 1, 0
+
+    return change
+
+
+@unittest.skipUnless(HAS_RUNTIME, "needs litert-lm")
+class InPlace(unittest.TestCase):
+    """The released runtime, and the questions for a file that was edited in place."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.folder = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls.folder.cleanup)
+        cls.old = Path(cls.folder.name) / "old.litertlm"
+        tiny_file.write_tiny_file(cls.old, cache=2048, prompts=(1024, 256, 128, 32, 8))
+        cls.same = cls.old.with_name("same.litertlm")
+        weights_inside(cls.old, cls.same)
+
+    def test_every_graph_runs(self):
+        line = run_inplace.same_answers(self.old, self.same, 2)
+        sizes, slots = sizes_of(self.same)
+        self.assertEqual((slots, line["graphs_with_a_text_of_their_own"]), (2048, ["prefill_128"]))
+        self.assertEqual(set(called(sizes, line["prompts"], 2048)), set(sizes))
+        self.assertIn("behind a long text (prefill_128, which the questions leave out), bit by bit", line["what"])
+
+    def test_every_graph_runs_with_place_holders(self):
+        """The runtime makes 512, 128 and 8 of these lengths. A fault in the middle one shows."""
+        old, wrong = self.old.with_name("primes.litertlm"), self.old.with_name("primes.wrong.litertlm")
+        tiny_file.write_tiny_file(old, cache=2048, prompts=(521, 131, 11))
+        line = run_inplace.same_answers(old, old, 2)
+        self.assertEqual((sizes_of(old)[0], line["graphs_with_a_text_of_their_own"]), ({"prefill_521": 512, "prefill_131": 128, "prefill_11": 8}, ["prefill_131"]))
+        weights_inside(old, wrong, other_gain("prefill_131"))
+        with self.assertRaisesRegex(Refused, "another answer to 'a long text of 1.. tokens, for prefill_131'"):
+            run_inplace.same_answers(old, wrong, 2)
+
+    def test_a_long_text_all_the_same(self):
+        """Where the questions call every graph, the long text of before is read."""
+        path = self.old.with_name("few.litertlm")
+        tiny_file.write_tiny_file(path, cache=2048, prompts=(32, 8))
+        line = run_inplace.same_answers(path, path, 2)
+        self.assertEqual(line["graphs_with_a_text_of_their_own"], [])
+        self.assertGreater(line["prompts"][-1], 1000)  # a token is one letter here
+        self.assertIn("behind a long text, bit by bit", line["what"])
+
+    def test_a_fault_in_a_graph_that_no_question_calls(self):
+        wrong = self.old.with_name("wrong.litertlm")
+        weights_inside(self.old, wrong, other_gain("prefill_128"))
+        with self.assertRaisesRegex(Refused, "another answer to 'a long text of 1.. tokens, for prefill_128'"):
+            run_inplace.same_answers(self.same, wrong, 2)
+
+    def test_a_graph_as_large_as_the_cache(self):
+        path = self.old.with_name("large.litertlm")
+        tiny_file.write_tiny_file(path, cache=2048, prompts=(2048, 256))
+        with mock.patch.object(run_inplace, "same_states", side_effect=run_inplace.NoSuchOperator("The caches were not compared")):
+            line = run_inplace.run_both(path, path, 2)["answers"]
+        self.assertEqual((line["graphs_not_called"], line["graphs_with_a_text_of_their_own"]), (["prefill_2048"], []))
+        self.assertTrue(line["what"].endswith(not_reached(["prefill_2048"])))
+
+
+class Anew(unittest.TestCase):
+    """The small tasks for a file that was written anew: words are compared there, not bits."""
+
+    @unittest.skipUnless(HAS_RUNTIME, "needs litert-lm")
+    def test_every_graph_gets_a_number(self):
+        path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "a.litertlm"
+        for sizes, cache, more, missing in (((1024, 256, 64, 4), 4096, ["prefill_1024"], []), ((1024, 256), 1024, [], ["prefill_1024"]), ((16, 4), 512, [], [])):
+            with self.subTest(sizes, cache=cache):
+                path.unlink(missing_ok=True)
+                tiny_file.write_tiny_file(path, cache=cache, prompts=sizes)
+                found, silent, too_long = check_answers.answers(path, threads=2)
+                self.assertEqual(too_long, [])
+                self.assertEqual(([task for task, *_ in found][7:], silent), ([check_answers.THROUGH + name for name in more], missing))
+
+    def test_the_old_file_is_asked_the_same(self):
+        """`said`: what (the new, the old) file gets right of two numbers through graphs."""
+        graphs = [["prefill_256", 256, 1024], ["prefill_1024", 1024, 1089]]
+        for new, old, passed, words in (
+            ((1, 1), None, True, "gets 9 of 9 small tasks right (3 sentences, 1 chat question, 3 long numbers up to 1,024 tokens, 1 number through prefill_256, 1 number through prefill_1024); no prompt"),
+            ((1, 0), (None, 1), False, "gets this one right: a number of 24 digits through prefill_1024"),
+            ((0, 1), (1, None), False, "gets this one right: a number of 24 digits through prefill_256"),
+            ((0, 0), (0, 0), True, "gets the others wrong too, in the same words; no prompt was found that makes the runtime call prefill_2048"),
+        ):
+            asked = []
+
+            def run(command, **_):
+                path, _, backend, _, tasks, wanted = command[3:]
+                file, wanted = Path(path).name, json.loads(wanted)
+                asked.append((file, tasks, wanted))
+                lines = [{"task": f"task {n}", "right": True, "text": "yes"} for n in tasks]
+                right = new if file == "new" else old
+                lines += [{"task": check_answers.THROUGH + g[0], "graph": g[0], "right": bool(right[graphs.index(g)]), "text": "1"} for g in (graphs if wanted is None else wanted)]
+                lines += [{check_answers.GRAPHS: {"asked": graphs if wanted is None else wanted, "not_reached": ["prefill_2048"]}}]
+                return subprocess.CompletedProcess(command, 0, "\n".join(map(json.dumps, lines)), "")
+
+            with self.subTest(new=new, old=old), mock.patch("fast.check_answers.subprocess.run", side_effect=run):
+                line = check_answers.compare_answers("old", "new", 4096, "cpu", 2)
+                self.assertEqual(line.passed, passed, line.sentence)
+                self.assertIn(words, line.sentence)
+                self.assertEqual(line.details["graphs_not_called"], ["prefill_2048"])
+                self.assertEqual(asked, [("new", "0123456", None)] + ([("old", "", [g for g, right in zip(graphs, new) if not right])] if old else []))
+
+
+if __name__ == "__main__":
+    unittest.main()

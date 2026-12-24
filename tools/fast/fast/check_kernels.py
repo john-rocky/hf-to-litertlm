@@ -1,0 +1,181 @@
+"""A line of the test for what a CPU run can not see: do the operators tell a GPU the same that their bodies compute on a CPU?
+
+An operator such as `odml.qkv_norm_rope` has a name, attributes and a body. A GPU has a kernel for the name and goes by the
+attributes and the inputs. A CPU runs the body. The two can differ: the body of a fused rotation may hold the scale of q itself,
+while the kernel takes it from an input that the body never reads. Then a wrong scale is right on a CPU and wrong on a GPU.
+
+So every such operator of the new file runs once on random numbers and is compared with its definition, see check_definitions. The
+operators at the cache are also told which slots are in use, and which of them a token may look at. A body reads one of the two and
+a kernel the other, so both are computed and compared with what they have to be.
+
+A kernel that does something else than its definition is not found here: that takes --gpu."""
+import numpy as np
+from ai_edge_litert.interpreter import Interpreter
+
+from .check_definitions import Disagree, definition
+from .check_file import TYPE, Line
+from .check_logits import Question, Text
+from .check_run import _Copy, attributes
+
+LIMIT = 1e-3  # LiteRT allows its own kernels as much in 32 bits
+POSITIONS = 1500  # further back the angles of a body in 32 bits are no longer exact enough for LIMIT
+WRITE, PRODUCT, ATTENTION = "odml.cache_update", "odml.runtime_bmm", "odml.sdpa_transposed"
+TOLD = {WRITE: (2, 5, 6), PRODUCT: (2,), ATTENTION: (3, 4)}  # the inputs that say which slots, not what to compute with
+
+
+def compare_kernels(programs, threads):
+    """The line for the operators of these graphs, see check_run.Program."""
+    random, largest, seen, names = np.random.default_rng(0), 0.0, set(), set()
+    for program in programs:
+        made = {int(i): op for op in program.sub.operators for i in op.outputs}
+        try:
+            name = "the cache"
+            _compare_slots(program, made, threads)
+            for op in program.sub.operators:
+                name = program.graph.name(op)
+                if op.builtinOptions2 is None:
+                    continue
+                names.add(name)
+                if (key := _key(program, op)) in seen:
+                    continue
+                seen.add(key)
+                gap = _difference(program, made, op, random, threads)
+                largest = max(largest, gap)
+                if gap > LIMIT:
+                    raise Disagree(f"its attributes and inputs tell a GPU something else than its body computes on a CPU (difference {gap:.1e}, limit {LIMIT:g})")
+        except Disagree as reason:
+            return Line(False, f"{name} in {program.signature}: {reason}", {"operator": name, "largest_difference": largest, "limit": LIMIT})
+    details = {"operators": sorted(names), "largest_difference": largest, "limit": LIMIT}
+    if not names:
+        return Line(True, "the new file has no operators with kernels of their own", details)
+    return Line(True, f"{len(names)} kinds of operators tell a GPU what their bodies compute on a CPU, largest difference {largest:.1e}", details)
+
+
+def _key(program, op):
+    """Operators with the same key need only one run. Of a norm's gain only the shape counts: kernel and body both read it as an input."""
+    name, inputs = program.graph.name(op), []
+    for i in op.inputs:
+        data = program.constant(program.sub, i)
+        inputs.append((tuple(program.sub.tensors[i].shape), None if data is None or name == "odml.rms_norm" else data.tobytes()))
+    return name, str(attributes(op)), tuple(inputs), _content(program.graph, op.builtinOptions2)
+
+
+def _content(graph, options):
+    """All that a body consists of. Files often hold the same body once for every layer."""
+    sub = graph.model.subgraphs[options.decompositionSubgraphIndex]
+    tensors, operators = [], []
+    for i, t in enumerate(sub.tensors):
+        data = None if i in sub.inputs else graph.stored(t)
+        tensors.append((t.type, None if t.shape is None else tuple(t.shape), None if data is None else data.tobytes()))
+    for op in sub.operators:
+        inner = _content(graph, op.builtinOptions2) if hasattr(op.builtinOptions2, "decompositionSubgraphIndex") else None
+        settings = sorted((k, np.asarray(v).tolist()) for k, v in vars(op.builtinOptions).items()) if op.builtinOptions else []
+        operators.append((graph.name(op), tuple(op.inputs), tuple(op.outputs), str(settings), inner))
+    return tuple(tensors), tuple(operators), tuple(sub.inputs), tuple(sub.outputs)
+
+
+def _difference(program, made, op, random, threads):
+    """The largest difference between the definition of an operator and its body, as a part of the largest number."""
+    name, told, inputs = program.graph.name(op), attributes(op), [int(i) for i in op.inputs]
+    compute = definition(name, told, len(inputs))
+    if "cache_size" in told:  # the runtime replaces this number when it opens the file, and so does the program
+        told["cache_size"] = program.resized([told["cache_size"]])[0]
+    cache = made.get(inputs[1]) if name in (PRODUCT, ATTENTION) else None
+    place = {"slots": program.slots, "written": cache is not None and program.graph.name(cache) == WRITE}
+    size = told["epsilon"] ** 0.5 if 0 < told.get("epsilon", 0) < 1 else 4  # numbers so small that the epsilon of a norm counts
+    values = {i: _value(program, i, random, size) for i in inputs}
+    if name == WRITE:
+        start = int(random.integers(0, program.slots - program.count + 1))
+        values |= dict(zip((inputs[n] for n in TOLD[WRITE]), _expected(program, start)))
+    expected = compute(told | place, *(values[i] for i in inputs))
+    out = _run(program, [op], [int(i) for i in op.outputs], values, threads)
+    gaps = [float(np.abs(x - y).max() / np.abs(y).max()) if x.shape == y.shape else np.inf for x, y in zip(out, expected)]
+    return max(gap if np.isfinite(gap) else np.inf for gap in gaps)
+
+
+def _value(program, i, random, size=4):
+    """A constant as it stands in the file, and random numbers for what is computed."""
+    tensor = program.sub.tensors[i]
+    data = program.constant(program.sub, i)
+    if data is not None:
+        return data.view({TYPE.FLOAT32: "<f4", TYPE.INT32: "<i4", TYPE.BOOL: "?"}[tensor.type]).reshape(tensor.shape)
+    shape = program.resized(tensor.shape)
+    if tensor.type == TYPE.INT32:  # positions, one behind the other, as far back as they may be: a wrong angle grows with them
+        count = int(np.prod(shape))
+        return (max(0, min(POSITIONS, program.slots - count)) + np.arange(count)).astype("i4").reshape(shape)
+    if tensor.type == TYPE.BOOL:  # a mask: every token sees the first slots
+        return np.broadcast_to(np.arange(shape[-1]) < random.integers(1, shape[-1]), shape).copy()
+    return random.normal(0, size, shape).astype("f4")
+
+
+def _expected(program, start):
+    """What an operator at the cache has to be told: the live slots, and where k and v are written."""
+    end = start + program.count
+    return np.array([[[[start, end, end, 0, 0, 0, 0]]]], "i4"), np.array([0, 0, start, 0], "i4"), np.array([0, 0, 0, start], "i4")
+
+
+def _compare_slots(program, made, threads):
+    """Computes what the operators at the cache are told when the tokens stand at the beginning of the cache, in its middle and at its end."""
+    operators = [(op, name) for op in program.sub.operators if (name := program.graph.name(op)) in TOLD and len(op.inputs) > max(TOLD[name])]
+    wanted = sorted({int(op.inputs[n]) for op, name in operators for n in TOLD[name]})
+    room = program.slots - program.count
+    for start in sorted({0, 1, room // 2, room}) if wanted else ():
+        told = _computed(program, made, wanted, start, threads)
+        live, *places = _expected(program, start)
+        for op, name in operators:
+            given = [told[int(op.inputs[n])] for n in TOLD[name]]
+            slots = given[TOLD[name].index({WRITE: 2, PRODUCT: 2, ATTENTION: 4}[name])].reshape(-1)
+            if list(slots[:3]) != list(live.flat[:3]) or slots[3] not in (0, program.count) or slots[4:].any():
+                raise Disagree(f"{name} is told that the slots {slots[:4].tolist()} are in use, and they are {live.flat[:3].tolist()}")
+            if name == WRITE and any(x.tolist() != y.tolist() for x, y in zip(given[1:], places)):
+                raise Disagree(f"{name} is told to write to {given[1].tolist()} and {given[2].tolist()}, and the tokens begin at {start}")
+            if name == ATTENTION and attributes(op).get("is_causal"):
+                mask = given[0] if given[0].dtype == bool else given[0] > -1
+                rows = np.arange(program.slots) <= start + np.arange(mask.shape[2])[:, None]
+                if not np.array_equal(mask, np.broadcast_to(rows, mask.shape)):
+                    raise Disagree(f"{name} is told that a token sees all tokens before it, and its mask says something else; a GPU does not read that mask")
+
+
+def _computed(program, made, wanted, start, threads):
+    """{tensor: its value} for these tensors, computed by the graph from the inputs that the runtime gives it for tokens from `start` on."""
+    chain, todo, ports = set(), list(wanted), {i: name for name, i in program.inputs.items()}
+    values, question, text = {}, Question(program, start, program.count), Text(np.zeros(program.slots, "i4"))
+    while todo:
+        i = todo.pop()
+        if i in ports:
+            if ports[i] not in ("mask", "input_pos", "param_tensor"):
+                raise Disagree(f"which slots are in use depends on {ports[i]}")
+            values[i] = text.port(question, ports[i])
+        elif i in made and id(made[i]) not in chain:
+            chain.add(id(made[i]))
+            todo += [int(n) for n in made[i].inputs if n >= 0]
+        elif i not in made and i in wanted:
+            values[i] = _value(program, i, None)
+    results = [i for i in wanted if i in made]
+    return values | dict(zip(results, _run(program, [op for op in program.sub.operators if id(op) in chain], results, values, threads)))
+
+
+def _run(program, operators, results, values, threads):
+    """The values of these results after these operators of a program."""
+    if not operators:
+        return []
+    part = _Part(program, operators, results)
+    run = Interpreter(model_content=_Copy(part, 0).serialize(), num_threads=threads).get_signature_runner("run")
+    out = run(**{f"t{i}": values[i] for i in part.needs(0)})
+    return [out[f"t{i}"] for i in results]
+
+
+class _Part:
+    """Some operators of a program, in the shape that _Copy takes."""
+
+    def __init__(self, program, operators, results):
+        self.graph, self.sub, self.operators, self.results = program.graph, program.sub, {0: operators}, results
+        self.resized, self.constant = program.resized, program.constant
+
+    def needs(self, d):
+        made = {int(i) for op in self.operators[d] for i in op.outputs}
+        read = dict.fromkeys(int(i) for op in self.operators[d] for i in op.inputs if i >= 0)
+        return [i for i in read if i not in made and self.constant(self.sub, i) is None]
+
+    def gives(self, d):
+        return self.results

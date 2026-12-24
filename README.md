@@ -24,6 +24,19 @@ uvx litert-lm@0.20.1 run \
 
 To use a published conversion in an Android app, add [hfmodels-android](https://github.com/john-rocky/hfmodels-android) with one Gradle dependency and a few lines of Kotlin ([code](docs/apps.md#android)). In an iPhone app, it loads through [swift-litert-lm](https://github.com/john-rocky/swift-litert-lm) ([code](docs/apps.md#iphone)).
 
+## Make a finished file faster on a GPU
+
+In a clone of this repository (needs [uv](https://docs.astral.sh/uv/)):
+
+```bash
+uv run tools/fast/fast.py look model.litertlm                    # what would change; writes nothing
+uv run tools/fast/fast.py file model.litertlm faster.litertlm
+```
+
+This writes a second `.litertlm` file with the same weights and a new graph, checks it against the old one, and leaves yours as it is. How much a file gains depends on the model and on the file it starts from: a 4-bit G9v3-3B replies 1.25 times as fast on the GPU of an M5 Max, and some files gain little. See [what it changes and how to time both files](tools/fast/README.md).
+
+To change a file in place instead, with a way back and no room needed for a second one, there is [`decode_form.py`](docs/decode-form.md). It changes the reply part only, in files that already compute a layer's queries, keys and values with one matrix.
+
 ## Needle 3 text
 
 ```bash

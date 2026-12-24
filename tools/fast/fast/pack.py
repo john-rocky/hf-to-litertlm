@@ -1,0 +1,359 @@
+"""Writes a .litertlm file from a graph and the weights that belong to it.
+
+    write_file(path, graph, matrices, sections)
+
+graph      the bytes of decoder.write_graph; it names every weight it wants "weight:<name>"
+matrices   {name: Matrix}, under the names of record.py; q, k, v and gate, up stay apart, this file stacks them where the graph wants it
+sections   everything else in the file, in order: [(kind, {note: value}, bytes)], kinds by the name or the number in the format
+
+No stored number changes on the way: a joined matrix is the rows of its parts, one below the other, with their scales. The same input
+gives the same bytes on every machine, so there is no clock and no random number in the file.
+"""
+import hashlib
+import os
+import shutil
+import struct
+import tempfile
+import uuid
+from datetime import datetime, timezone
+
+import flatbuffers
+import numpy as np
+from google.protobuf.message import DecodeError
+from litert_lm_builder import litertlm_header_schema_py_generated as header
+from litert_lm_builder import tflite_schema_py_generated as tfl
+from litert_lm_builder.runtime.proto.embedding_metadata_pb2 import EmbeddingMetadata
+from litert_lm_builder.runtime.proto.llm_metadata_pb2 import LlmMetadata
+
+from .container import HEADER_AT, KIND, KIND_NAMES, MAGIC
+from .errors import Refused, Unusable
+from .forms import OLDEST_RUNTIME, version
+from .graph import WEIGHT
+from .old_graph import OUTSIDE
+
+VERSION = 1, 9, 0  # of the container: the one that knows sections of weights
+PAGE = 16384  # a section begins at a multiple of this
+ALIGN = 64  # and a matrix inside the section of weights at a multiple of this
+RUN = 1 << 26  # bytes that are held in memory at once
+FIRST_ID = 1 << 31  # outside weights are numbered from here
+JOINED = {"qkv": ("q", "k", "v"), "gu": ("gate", "up"), "qkv_bias": ("q_bias", "k_bias", "v_bias")}
+STORED = {4: tfl.TensorType.INT4, 8: tfl.TensorType.INT8, 16: tfl.TensorType.FLOAT16, 32: tfl.TensorType.FLOAT32}
+SHARED = "<f4", "<i8"  # scales and zero points
+LONGEST_SHAPE = 8  # a list that is no longer may be one of sizes or places
+
+
+class Builder(flatbuffers.Builder):
+    """Starts data at multiples of 16 bytes, and stores equal rows of scales and zero points once: every signature names the same matrices.
+
+    No other list is stored once. The runtime puts the real length into a shape where it lies in the file (UpdateMagicNumberInDimensions in
+    LiteRT); if the inputs of an operator were the same bytes, that operator would read another tensor from then on."""
+
+    def __init__(self):
+        super().__init__(1 << 20)
+        self.seen = {}
+
+    def CreateNumpyVector(self, x):
+        if x.dtype.itemsize > 1:
+            if x.dtype.str not in SHARED or x.size <= LONGEST_SHAPE:
+                return super().CreateNumpyVector(x)
+            key = x.dtype.str, x.size, hashlib.sha256(x.tobytes()).digest()
+            if key not in self.seen:
+                self.seen[key] = super().CreateNumpyVector(x)
+            return self.seen[key]
+        self.StartVector(1, x.size, 16)
+        self.head = self.Head() - x.size
+        self.Bytes[self.Head() : self.Head() + x.size] = x.tobytes()
+        self.vectorNumElems = x.size
+        return self.EndVector()
+
+
+def packed(item, identifier=None):
+    b = Builder()
+    b.Finish(item.Pack(b), file_identifier=identifier)
+    return bytes(b.Output())
+
+
+class Weight:
+    """What the graph calls by one name: one matrix, or the rows of several."""
+
+    def __init__(self, name, matrices):
+        self.name = name
+        layer, _, role = name.rpartition(".")
+        names = [name] if name in matrices else [f"{layer}.{n}" for n in JOINED.get(role, ())]
+        if not names or any(n not in matrices for n in names):
+            raise Unusable(f"the graph asks for the weight {name}, which the model does not have")
+        self.parts = [matrices[n] for n in names]
+        self.schemes = {(m.bits, m.block, m.scale_bits) for m in self.parts}
+        self.is_row = all(m.shape[0] == 1 for m in self.parts)
+        widths = {m.shape[1] for m in self.parts}
+        if len(self.schemes) != 1 or (len(widths) != 1 and not self.is_row):
+            raise Refused(f"{' and '.join(n.split('.')[-1] for n in names)} of layer {layer} are stored in different ways, so they can not be joined.")
+        self.shape = (1, sum(m.shape[1] for m in self.parts)) if self.is_row else (sum(m.shape[0] for m in self.parts), widths.pop())
+        self.bits, self.block, self.scale_bits = self.schemes.pop()
+        self.identity = tuple(getattr(m, "identity", id(m)) for m in self.parts)  # a tied table and head are one weight
+
+    @property
+    def size(self):
+        return self.shape[0] * self.shape[1] * self.bits // 8
+
+    def codes(self):
+        """The stored numbers, some rows at a time."""
+        for m in self.parts:
+            rows = max(1, RUN * 8 // (m.shape[1] * m.bits))
+            for start in range(0, m.shape[0], rows):
+                yield m.codes(start, min(rows, m.shape[0] - start))
+
+    def scales(self):
+        return b"".join(bytes(m.scales(0, m.shape[0])) for m in self.parts)
+
+
+class Binder:
+    """Puts the weights into a graph. Rows of numbers and scales go into the graph, matrices into a section of their own."""
+
+    def __init__(self, graph, matrices, elsewhere=None):
+        self.model = m = tfl.ModelT.InitFromPackedBuf(graph, 0)
+        self.matrices, self.elsewhere = matrices, elsewhere or {}
+        self.groups, self.outside, self.outside_of = [OUTSIDE], [], {}
+        self.stored, self.buffers, self.chunks, self.size = {}, {}, [], 0
+        for g in m.subgraphs:
+            for t in g.tensors:
+                if t.shape is None:  # reading drops the empty shape of a scalar, and some runtimes refuse a scalar without it
+                    t.shape = np.zeros(0, "<i4")
+        for b in m.buffers[1:]:
+            if b.data is None:  # and the data of a constant without elements
+                b.data = np.zeros(0, "u1")
+        for g in m.subgraphs:
+            for t in list(g.tensors):
+                if t.name.startswith(WEIGHT.encode()):
+                    self.bind(g, t, t.name[len(WEIGHT) :].decode())
+        m.externalBuffers = self.outside
+        m.externalBufferGroups = []
+        for name in self.groups:
+            group = tfl.ExternalBufferGroupT()
+            group.name = name
+            m.externalBufferGroups.append(group)
+
+    def weight(self, name):
+        if name not in self.stored:
+            self.stored[name] = Weight(name, self.matrices)
+        return self.stored[name]
+
+    def buffer(self, key, data):
+        if key not in self.buffers:
+            b = tfl.BufferT()
+            b.data = np.frombuffer(data(), "u1")
+            self.model.buffers.append(b)
+            self.buffers[key] = len(self.model.buffers) - 1
+        return self.buffers[key]
+
+    def bind(self, graph, tensor, name):
+        w = self.weight(name)
+        shape = tuple(int(n) for n in tensor.shape)
+        if shape != w.shape and not (w.is_row and shape[-1] == w.shape[1] and set(shape[:-1]) <= {1}):
+            raise Unusable(f"the graph wants {name} as {list(shape)}, and the model has {list(w.shape)}")
+        tensor.name, tensor.type = name, STORED[w.bits]
+        tensor.quantization = tfl.QuantizationParametersT()
+        if w.scale_bits:
+            self.scale(graph, tensor, w)
+        if w.is_row:
+            tensor.buffer = self.buffer((w.identity, "codes"), lambda: b"".join(map(bytes, w.codes())))
+        else:
+            tensor.externalBuffer = self.place(w)
+
+    def scale(self, graph, tensor, w):
+        q = tensor.quantization
+        if not w.block:
+            row = np.frombuffer(w.scales(), "<f4" if w.scale_bits == 32 else "<f2").astype("<f4")  # 16 bits fit into 32 exactly
+            q.scale, q.zeroPoint = row, np.zeros(w.shape[0], "<i8")
+            return
+        s = tfl.TensorT()
+        s.name, s.type, s.hasRank = tensor.name + "_scales", STORED[w.scale_bits], True
+        s.shape = np.array([w.shape[0], w.shape[1] // w.block], "<i4")
+        s.quantization = tfl.QuantizationParametersT()
+        s.buffer = self.buffer((w.identity, "scales"), w.scales)
+        q.detailsType, q.details = tfl.QuantizationDetails.BlockwiseQuantization, tfl.BlockwiseQuantizationT()
+        q.details.scales, q.details.zeroPoints, q.details.blockSize = len(graph.tensors), -1, w.block
+        graph.tensors.append(s)
+
+    def place(self, w):
+        """The number of the outside buffer that holds a matrix."""
+        if w.identity not in self.outside_of:
+            x = tfl.ExternalBufferT()
+            x.id, x.length = FIRST_ID + len(self.outside), w.size
+            if w.name in self.elsewhere:
+                model_type, x.offset = self.elsewhere[w.name]
+                group = f"{OUTSIDE}:{model_type}"
+                if group not in self.groups:
+                    self.groups.append(group)
+                x.group = self.groups.index(group)
+            else:
+                gap = -self.size % ALIGN
+                x.group, x.offset = 0, self.size + gap
+                self.chunks.append((bytes(gap), w))
+                self.size += gap + w.size
+            self.outside.append(x)
+            self.outside_of[w.identity] = x.id
+        return self.outside_of[w.identity]
+
+    def graph(self):
+        return packed(self.model, b"TFL3")
+
+    def weights(self):
+        """The section of the matrices, in pieces."""
+        for gap, w in self.chunks:
+            yield gap
+            yield from w.codes()
+
+
+def pair(key, value):
+    """A note of the header. A value that is no text comes as (type, number)."""
+    p = header.KeyValuePairT()
+    kind, value = ("StringValue", value) if isinstance(value, str) else value
+    p.key, p.valueType, p.value = key, getattr(header.VData, kind), getattr(header, kind + "T")()
+    p.value.value = value
+    return p
+
+
+def notes_about_model(kind, data):
+    """The notes about the model as a message, or None for a section of another kind."""
+    proto = {"LlmMetadataProto": LlmMetadata, "EmbeddingMetadataProto": EmbeddingMetadata}.get(KIND_NAMES.get(kind, kind))
+    if proto is None:
+        return None
+    try:
+        return proto.FromString(bytes(data))
+    except DecodeError:
+        raise Unusable("the file is damaged: its notes about the model can not be read") from None
+
+
+def oldest_runtime(container):
+    """The first runtime that can open the new file: the one that this tool writes for, or a later one if the old file asks for it."""
+    found = (notes_about_model(s.number, container.data(s)) for s in container.sections if "MetadataProto" in s.kind)
+    asked = [notes.min_runtime_version for notes in found if notes is not None and notes.min_runtime_version]
+    return max([OLDEST_RUNTIME, *asked], key=version)
+
+
+def with_oldest_runtime(kind, data):
+    """The notes about the model, with the first runtime that can open the file."""
+    notes = notes_about_model(kind, data)
+    if notes is None:
+        return data
+    if notes.min_runtime_version and version(notes.min_runtime_version) >= version(OLDEST_RUNTIME):
+        return data
+    notes.min_runtime_version = OLDEST_RUNTIME
+    return notes.SerializeToString(deterministic=True)
+
+
+def head(system, sections):
+    """The header: `sections` are (kind, notes, begin, end)."""
+    h = header.LiteRTLMMetaDataT()
+    h.systemMetadata, h.sectionMetadata = header.SystemMetadataT(), header.SectionMetadataT()
+    h.systemMetadata.entries = [pair(k, v) for k, v in system.items()]
+    h.sectionMetadata.objects = []
+    for kind, notes, begin, end in sections:
+        s = header.SectionObjectT()
+        s.items, s.dataType = [pair(k, v) for k, v in notes.items()], kind if isinstance(kind, int) else getattr(KIND, kind)
+        s.beginOffset, s.endOffset = begin, end
+        h.sectionMetadata.objects.append(s)
+    return packed(h)
+
+
+def write_file(path, graph, matrices, sections, items=None, at=None, system=None, elsewhere=None, describe=None):
+    """Writes the file and returns {"bytes": size, "sha256": hash}.
+
+    items      the notes of the graph's section; its model type names the section of the weights too
+    at         the place of the graph among the sections; the last one if none is given. The weights follow it.
+    system     notes about the whole file, {key: value}
+    elsewhere  {name: (model type, offset)} for matrices that lie in the weights of another model, in one of `sections`
+    describe   describe(model) may add what the old graph says about its origin
+    """
+    items = dict(items or {"model_type": "tf_lite_prefill_decode"})
+    bound = Binder(graph, matrices, elsewhere)
+    if describe:
+        describe(bound.model)
+    model = bound.graph()
+    parts = [(kind, dict(notes), lambda d=with_oldest_runtime(kind, data): (d,)) for kind, notes, data in sections]
+    own = [("TFLiteModel", items, lambda: (model,)), ("TFLiteWeights", {"model_type": items["model_type"]}, bound.weights)]
+    at = len(parts) if at is None else at
+    parts[at:at] = own
+    return write_sections(path, parts, system)
+
+
+def write_sections(path, parts, system=None, container_version=VERSION):
+    """Writes any sections, [(kind, notes, function that gives the data piece by piece)], and returns {"bytes": size, "sha256": hash}.
+
+    Every section gets the note sha256, and the file an id that follows from its content."""
+    if os.path.exists(path):
+        raise Unusable(f"{path} is there already; this tool never writes over a file")
+    part = f"{path}.part"
+    try:
+        f = open(part, "xb")
+    except FileExistsError:
+        raise Unusable(f"{part} is there already: another run is writing it, or an earlier one was stopped; remove it or choose another name") from None
+    except OSError as e:
+        raise Unusable(f"{path} can not be written: {e}") from None
+    try:
+        with f:
+            table, begin = [], PAGE
+            for kind, notes, pieces in parts:
+                f.seek(begin)
+                digest = hashlib.sha256()
+                for piece in pieces():
+                    f.write(piece)
+                    digest.update(piece)
+                table.append((kind, {**notes, "sha256": digest.hexdigest()}, begin, f.tell()))
+                begin = -(-f.tell() // PAGE) * PAGE
+            system = stamped(system or {}, table)
+            data = head(system, table)
+            if HEADER_AT + len(data) > PAGE:
+                raise Unusable("the header of the new file is too long")
+            f.seek(0)
+            f.write(MAGIC + struct.pack("<4IQ", *container_version, 0, HEADER_AT + len(data)) + data)
+        give_name(part, path)
+    except OSError as e:
+        raise Unusable(f"{path} can not be written: {e}") from None
+    finally:
+        if os.path.exists(part):
+            os.remove(part)
+    return {"bytes": os.path.getsize(path), "sha256": digest_of(path)}
+
+
+def need_room(path, size, for_test=0):
+    """Compares the free space with what will be written: the file, and what its test puts into the folder for temporary files for a while."""
+    folder, temporary = os.path.dirname(path) or ".", tempfile.gettempdir()
+    together = os.stat(folder).st_dev == os.stat(temporary).st_dev
+    for place, wanted, what in ((folder, size + for_test * together, "the new file"), (temporary, for_test, "the test")):
+        free = shutil.disk_usage(place).free
+        if free < wanted:
+            raise Unusable(f"there is not enough room in {place}: {what} needs {wanted / 1e9:.1f} GB, and {free / 1e9:.1f} GB are free")
+
+
+def give_name(old, new):
+    """Renames a file, and never replaces one that is there."""
+    try:
+        os.link(old, new)
+    except FileExistsError:
+        raise Unusable(f"{new} is there already; this tool never writes over a file") from None
+    except OSError:  # a disk that has no second names
+        if os.path.exists(new):
+            raise Unusable(f"{new} is there already; this tool never writes over a file") from None
+        os.rename(old, new)
+    else:
+        os.remove(old)
+
+
+def stamped(system, table):
+    """The notes about the file with an id that follows from its content. A date is written only if SOURCE_DATE_EPOCH gives one."""
+    out = {k: v for k, v in system.items() if k not in ("uuid", "creation_timestamp")}
+    content = hashlib.sha256("".join(notes["sha256"] for _, notes, _, _ in table).encode()).digest()
+    out["uuid"] = str(uuid.UUID(bytes=content[:16], version=5))
+    if seconds := os.environ.get("SOURCE_DATE_EPOCH"):
+        out["creation_timestamp"] = datetime.fromtimestamp(int(seconds), timezone.utc).isoformat()
+    return out
+
+
+def digest_of(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        while piece := f.read(RUN):
+            digest.update(piece)
+    return digest.hexdigest()

@@ -1,0 +1,115 @@
+"""The rotary positions of an original model: by how much each pair of numbers in a head turns from one position to the next.
+
+    rotation = read_rotation(settings, base, width, longest)
+
+Most models turn pair i by 1 / base^(2 i / width). Models that were stretched to longer texts change these numbers, and config.json names
+the way and its settings. The ways are worked out here step by step as in the transformers library, but in 64 bits.
+"""
+import math
+from dataclasses import dataclass
+
+import numpy as np
+
+from .errors import Refused
+
+
+@dataclass(frozen=True)
+class Rotation:
+    base: float
+    frequencies: tuple = ()      # () = they follow from the base
+    gain: float = 1.0            # factor on cosine and sine
+    longest: int | None = None   # behind this many positions the model turns in another way
+
+
+def read_rotation(settings, base, width, longest):
+    """`settings` is what config.json holds under rope_scaling or rope_parameters, without the base; `longest` its max_position_embeddings."""
+    s = {k: v for k, v in settings.items() if v is not None}
+    kinds = {s.pop(k) for k in ("rope_type", "type") if k in s} or {"default"}
+    if len(kinds) > 1:
+        raise Refused(f"config.json names two ways of scaling the rotary positions: {', '.join(sorted(kinds))}.")
+    kind = kinds.pop()
+    if kind not in WAYS:
+        raise Refused(f"The rotary positions are scaled in a way that this tool does not know ({kind}); it knows {', '.join(WAYS)}.")
+    way, needed, also = WAYS[kind]
+    if unknown := sorted(set(s) - set(needed) - set(also)):
+        raise Refused(f"config.json sets {', '.join(unknown)} for the rotary positions, which this tool does not know.")
+    if missing := [k for k in needed if k not in s]:
+        raise Refused(f"config.json does not say {', '.join(missing)} for the rotary positions, and this tool does not guess it.")
+    return way(s, float(base), width, longest)
+
+
+def plain(base, width):
+    return 1.0 / base ** (np.arange(0, width, 2, dtype=np.float64) / width)
+
+
+def by_base(s, base, width, longest):
+    return Rotation(base)
+
+
+def llama3(s, base, width, longest):
+    """Slow turns get slower by `factor`, fast ones stay, and those between pass from one to the other."""
+    factor, low, high, before = (s[k] for k in ("factor", "low_freq_factor", "high_freq_factor", "original_max_position_embeddings"))
+    turns = plain(base, width)
+    length = 2 * math.pi / turns
+    scaled = np.where(length > before / low, turns / factor, turns)
+    share = (before / length - low) / (high - low)
+    between = (1 - share) * scaled / factor + share * scaled
+    middle = ~(length < before / high) & ~(length > before / low)
+    return Rotation(base, tuple(np.where(middle, between, scaled).tolist()))
+
+
+def yarn(s, base, width, longest):
+    before = s["original_max_position_embeddings"]
+    factor = s.get("factor", longest / before)
+
+    def pair(turns):
+        """The pair that turns so many times over the length that the model was first made for."""
+        return width * math.log(before / (turns * 2 * math.pi)) / (2 * math.log(base))
+
+    low, high = pair(s.get("beta_fast") or 32), pair(s.get("beta_slow") or 1)
+    if s.get("truncate", True):
+        low, high = math.floor(low), math.ceil(high)
+    low, high = max(low, 0), min(high, width - 1)
+    ramp = np.clip((np.arange(width // 2) - low) / (high - low + (0.001 if low == high else 0)), 0, 1)
+    steps = base ** (np.arange(0, width, 2, dtype=np.float64) / width)
+    kept = 1 - ramp
+    turns = 1.0 / (factor * steps) * (1 - kept) + 1.0 / steps * kept
+    # Ministral 3 also multiplies the queries by 1 + beta * log(1 + floor(position / before)), which is 1 up to `before`.
+    return Rotation(base, tuple(turns.tolist()), yarn_gain(s, factor), before if s.get("llama_4_scaling_beta") else None)
+
+
+def yarn_gain(s, factor):
+    def gain(share):
+        return 1.0 if factor <= 1 else 0.1 * share * math.log(factor) + 1.0
+
+    if "attention_factor" in s:
+        return float(s["attention_factor"])
+    one, all_ = s.get("mscale"), s.get("mscale_all_dim")
+    return gain(one) / gain(all_) if one and all_ else gain(1)
+
+
+def longrope(s, base, width, longest):
+    """Two rows of divisors, one for short texts and one for long ones. A file can hold one of them, so it is made for short texts."""
+    before, divisors = s["original_max_position_embeddings"], np.array(s["short_factor"], np.float64)
+    if divisors.shape != (width // 2,):
+        raise Refused(f"config.json gives {divisors.size} values as short_factor; a head of this model turns {width // 2} pairs.")
+    factor = s.get("factor", longest / before)
+    gain = s.get("attention_factor", 1.0 if factor <= 1 else math.sqrt(1 + math.log(factor) / math.log(before)))
+    turns = 1.0 / (divisors * base ** (np.arange(0, width, 2, dtype=np.float64) / width))
+    return Rotation(base, tuple(turns.tolist()), float(gain), before)
+
+
+def by_alpha(s, base, width, longest):
+    """Hunyuan's way: another base, the same for every length."""
+    return Rotation(base * s["alpha"] ** (width / (width - 2)))
+
+
+# The name in config.json: the function, the settings that it needs, and those that may be there.
+LENGTHS = "original_max_position_embeddings"
+WAYS = {
+    "default": (by_base, (), ()),
+    "llama3": (llama3, ("factor", "low_freq_factor", "high_freq_factor", LENGTHS), ()),
+    "yarn": (yarn, (LENGTHS,), ("factor", "beta_fast", "beta_slow", "attention_factor", "mscale", "mscale_all_dim", "truncate", "llama_4_scaling_beta")),
+    "longrope": (longrope, ("short_factor", "long_factor", LENGTHS), ("factor", "attention_factor")),
+    "dynamic": (by_alpha, ("alpha",), ("factor", "beta_fast", "beta_slow", "mscale", "mscale_all_dim")),
+}

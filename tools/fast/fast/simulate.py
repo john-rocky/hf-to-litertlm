@@ -1,0 +1,358 @@
+"""Runs a graph in numpy, with small stand-ins for its weight matrices.
+
+Two graphs that are meant to compute the same thing can be compared this way in seconds, without reading one weight: each matrix is
+replaced by a random one of low rank that is known by its name. All arithmetic is done in 64 bits. The body of a composite is run, as
+a runtime without a kernel for it does; `kernels` may hold functions that stand for such kernels.
+"""
+import zlib
+
+import numpy as np
+
+from . import progress
+from .errors import Refused
+from .old_graph import constant
+
+RANK = 6
+
+
+def random(name, shape):
+    return np.random.default_rng(zlib.crc32(name.encode())).standard_normal(shape)
+
+
+class StandIn:
+    """A random matrix that keeps the size of what it is multiplied with. `size` makes all of its products smaller."""
+
+    def __init__(self, name, shape, size=1.0):
+        self.shape = shape
+        self.rows = random(name + " rows", (shape[0], RANK)) * size / RANK**0.5
+        self.columns = random(name + " columns", (shape[1], RANK)) / shape[1] ** 0.5
+
+    def times(self, x):
+        return (x @ self.columns) @ self.rows.T
+
+    def take(self, rows):
+        return self.rows[rows] @ self.columns.T
+
+
+class Stacked:
+    """Rows of several matrices, one below the other: (matrix, first row, number of rows) for each part."""
+
+    def __init__(self, parts):
+        self.parts = parts
+        self.shape = sum(n for _, _, n in parts), parts[0][0].shape[1]
+
+    def times(self, x):
+        return np.concatenate([(x @ m.columns) @ m.rows[at : at + n].T for m, at, n in self.parts], axis=-1)
+
+
+def gain(name, count):
+    """A stand-in for the gain of a norm, away from zero."""
+    return 1.0 + 0.5 * np.tanh(random(name, count))
+
+
+def number_type(tensor):
+    if tensor.type in ("FLOAT32", "FLOAT16", "FLOAT64"):
+        return np.float64
+    if tensor.type == "BOOL":
+        return np.bool_
+    if tensor.type in ("INT32", "INT64"):
+        return np.int64
+    raise Refused(f"The graph computes with numbers of type {tensor.type}, which this tool does not know.")
+
+
+def fits(written, made, body):
+    """Whether the shape that a graph writes for a value is the one it has. One body can serve several operators, for q and for k: it then
+    writes 1 where the numbers of heads differ, and a runtime works the shape out itself."""
+    return made == written or body and len(made) == len(written) and all(w in (1, m) for w, m in zip(written, made))
+
+
+def half(x):
+    """Numbers as a GPU that computes in 16 bits would hold them. Beyond 65,504 there is only infinity."""
+    return x.astype("f2").astype("f8") if x.dtype.kind == "f" else x
+
+
+def run(graph, inputs, weights, kernels=None, watch=None, keep=True, body=False, half_width=False, copied=()):
+    """Computes the outputs of a graph from the values of its inputs, both as lists. An input may be a function that makes its value.
+
+    weights(tensor) gives the stand-in of a constant, or None for a constant whose own numbers are to be used.
+    watch(tensor, value) is called for every value on the way. Without `keep` the outputs are only shown to it, and not returned.
+    With `half_width` the result of every operator is rounded to 16 bits, but nothing inside the body of a composite.
+    `copied`: id() of the operators that the new graph has as they are. An activation may be built into them. In all others this tool knows none, and
+    a comparison would not always show one: the hidden state is kept small there, and some activations only cut what is large.
+    """
+    values = {id(t): v for t, v in zip(graph.inputs, inputs, strict=True)}
+    last = {id(t): i for i, o in enumerate(graph.operators) for t in o.inputs if t is not None}
+    if keep:
+        last.update({id(t): len(graph.operators) for t in graph.outputs})
+    looked_up = [o.inputs[at] for o in graph.operators for kind, at in (("EMBEDDING_LOOKUP", 1), ("GATHER", 0)) if o.kind == kind]
+    tables = {id(t) for t in looked_up if t.type == "FLOAT32"}  # cosine and sine for every position take more room than other constants
+
+    def value(tensor):
+        if tensor is None:
+            return None
+        if id(tensor) in values:
+            if callable(values[id(tensor)]):
+                values[id(tensor)] = values[id(tensor)]()
+            return values[id(tensor)]
+        x = weights(tensor)
+        if x is None:
+            if not constant(graph, tensor):
+                raise Refused(f"The graph reads the value {tensor.name}, which nothing makes.")
+            if int(np.prod(tensor.shape)) > (1 << 24 if id(tensor) in tables else 1 << 20):
+                raise Refused(f"The graph holds a matrix, {tensor.name}, whose part in the model this tool does not know.")
+            x = tensor.values().astype(number_type(tensor))
+        values[id(tensor)] = x
+        return x
+
+    for i, o in enumerate(graph.operators):
+        if not body:
+            progress.place(i + 1, len(graph.operators))
+        x = [value(t) for t in o.inputs]
+        if o.body is not None:
+            if kernels and o.kind in kernels:
+                out = kernels[o.kind](o, x)
+            else:
+                out = run(graph.model.graph(o.body), x, weights, kernels, body=True)
+        elif o.kind in COMPUTE:
+            try:
+                out = (COPIED if id(o) in copied else COMPUTE)[o.kind](o, *x)
+            except (ValueError, IndexError, TypeError) as e:
+                raise Refused(f"The graph contradicts itself: {o.kind} can not take its inputs ({e}).") from None
+        else:
+            raise Refused(f"The graph uses {o.kind}, an operator that this tool does not know.")
+        for t, v in zip(o.outputs, out if isinstance(out, (list, tuple)) else [out], strict=True):
+            if not fits(t.shape, v.shape, body):
+                raise Refused(f"The graph contradicts itself: {o.kind} makes {list(v.shape)} where {list(t.shape)} is written.")
+            if half_width:
+                v = half(v)
+            if watch:
+                watch(t, v)
+            if id(t) in last:
+                values[id(t)] = v
+        for t in o.inputs:
+            if t is not None and last[id(t)] == i:
+                values.pop(id(t), None)
+    return [value(t) for t in graph.outputs] if keep else None
+
+
+class Part:
+    """The operators of a graph that lead from its inputs to some of its values, as a graph of its own.
+
+    ports: {name of an input that they read: tensor}"""
+
+    def __init__(self, signature, outputs):
+        graph, wanted, found = signature.graph, {id(t) for t in outputs}, []
+        for o in reversed(graph.operators):
+            if any(id(t) in wanted for t in o.outputs):
+                found.append(o)
+                wanted.update(id(t) for t in o.inputs if t is not None)
+        self.model, self.operators, self.outputs = graph.model, found[::-1], list(outputs)
+        self.ports = {name: t for name, t in signature.inputs.items() if id(t) in wanted}
+        self.inputs = list(self.ports.values())
+        self.made = {id(t) for o in self.operators for t in o.outputs} | {id(t) for t in self.inputs}
+        self.own = {id(o) for o in self.operators}
+        self.numbers = {}
+
+    def values(self, **given):
+        """What it makes of these inputs."""
+        return run(self, [given[name].reshape(t.shape) for name, t in self.ports.items()], self._constant, copied=self.own)
+
+    def _constant(self, tensor):
+        """It is run for one position after the other, so its constants are read once."""
+        if id(tensor) not in self.numbers:
+            self.numbers[id(tensor)] = tensor.values().astype(number_type(tensor)) if constant(self, tensor) else None
+        return self.numbers[id(tensor)]
+
+
+# Operators
+
+
+def plain(o, field=0):
+    """Refuses an operator with an activation built into it."""
+    if o.option(field, "b"):
+        raise Refused(f"The graph has {o.kind} with an activation built in, which this tool does not know.")
+
+
+def two(function):
+    def compute(o, a, b):
+        plain(o)
+        return function(a, b)
+
+    return compute
+
+
+def two_plain(function):
+    return lambda o, a, b: function(a, b)
+
+
+def divide(a, b):
+    return a / b if a.dtype == np.float64 else np.trunc(a / b).astype(np.int64)
+
+
+def fully_connected(o, x, w, bias=None):
+    plain(o)
+    if o.option(1, "b"):
+        raise Refused("The graph has a matrix with shuffled weights, which this tool does not know.")
+    x = x.reshape(-1, w.shape[1])
+    y = w.times(x) if hasattr(w, "times") else x @ w.T
+    return (y if bias is None else y + bias).reshape(o.outputs[0].shape)
+
+
+def lookup(o, rows, table):
+    return (table.take(rows) if hasattr(table, "take") and not isinstance(table, np.ndarray) else table[rows]).reshape(o.outputs[0].shape)
+
+
+def matrix_product(o, a, b):
+    a = np.swapaxes(a, -1, -2) if o.option(0, "?", False) else a
+    b = np.swapaxes(b, -1, -2) if o.option(1, "?", False) else b
+    return a @ b
+
+
+def softmax(o, x):
+    if o.option(0, "f", 0.0) != 1.0:
+        raise Refused("The graph has a softmax with a factor of its own, which this tool does not know.")
+    e = np.exp(x - x.max(-1, keepdims=True))
+    return e / e.sum(-1, keepdims=True)
+
+
+def reduce(function):
+    return lambda o, x, axes: function(x, axis=tuple(int(a) for a in np.atleast_1d(axes)), keepdims=bool(o.option(0, "?", False)))
+
+
+def reshape(o, x, shape=None):
+    return x.reshape(o.outputs[0].shape if shape is None else tuple(int(n) for n in np.atleast_1d(shape)))
+
+
+def cut(o, x, start, size):
+    for n, a, s in zip(x.shape, start, size, strict=True):
+        if a < 0 or a + max(s, 0) > n:
+            raise Refused("The graph cuts out more than there is.")
+    return x[tuple(slice(int(a), None if s == -1 else int(a + s)) for a, s in zip(start, size))]
+
+
+def strided(o, x, start, end, step):
+    if o.option(2) or o.option(3) or o.option(5, "?", False):
+        raise Refused("The graph has a STRIDED_SLICE of a kind that this tool does not know.")
+    first, open_end, shrink = o.option(0), o.option(1), o.option(4)
+    parts = []
+    for i, (a, b, s) in enumerate(zip(start, end, step)):
+        a, b = None if first >> i & 1 else int(a), None if open_end >> i & 1 else int(b)
+        parts.append(int(a or 0) if shrink >> i & 1 else slice(a, b, int(s)))
+    return x[tuple(parts)]
+
+
+def concatenate(o, *x):
+    plain(o, 1)
+    return np.concatenate(x, axis=o.option(0))
+
+
+def split(o, axis, x):
+    return np.split(x, len(o.outputs), axis=int(axis))
+
+
+def split_sizes(o, x, sizes, axis):
+    return np.split(x, np.cumsum(sizes)[:-1].astype(int), axis=int(axis))
+
+
+def gather(o, x, rows):
+    if o.option(1):
+        raise Refused("The graph has a GATHER of a kind that this tool does not know.")
+    axis = o.option(0)
+    if not isinstance(x, np.ndarray):
+        if axis:
+            raise Refused("The graph gathers columns of a matrix, which this tool does not know.")
+        return x.take(rows.reshape(-1)).reshape(o.outputs[0].shape)
+    if rows.size and (rows.min() < 0 or rows.max() >= x.shape[axis]):
+        raise Refused(f"A table of the graph ends at row {x.shape[axis]}, before the end of the context.")
+    return np.take(x, rows, axis=axis)
+
+
+def write_slice(o, x, part, start):
+    at = [int(min(max(a, 0), n - m)) for a, n, m in zip(start, x.shape, part.shape, strict=True)]
+    y = x.copy()
+    y[tuple(slice(a, a + m) for a, m in zip(at, part.shape))] = part
+    return y
+
+
+def gelu(o, x):
+    if not o.option(0, "?", False):
+        raise Refused("The graph uses GELU with the error function, which this tool does not know.")
+    return 0.5 * x * (1 + np.tanh((2 / np.pi) ** 0.5 * (x + 0.044715 * x**3)))
+
+
+COMPUTE = {
+    "ADD": two(np.add),
+    "SUB": two(np.subtract),
+    "MUL": two(np.multiply),
+    "DIV": two(divide),
+    "FULLY_CONNECTED": fully_connected,
+    "EMBEDDING_LOOKUP": lookup,
+    "BATCH_MATMUL": matrix_product,
+    "SOFTMAX": softmax,
+    "MEAN": reduce(np.mean),
+    "SUM": reduce(np.sum),
+    "REDUCE_MAX": reduce(np.max),
+    "REDUCE_MIN": reduce(np.min),
+    "RESHAPE": reshape,
+    "SQUEEZE": lambda o, x: x.reshape(o.outputs[0].shape),
+    "EXPAND_DIMS": lambda o, x, axis: x.reshape(o.outputs[0].shape),
+    "TRANSPOSE": lambda o, x, order: np.transpose(x, [int(i) for i in order]),
+    "BROADCAST_TO": lambda o, x, shape: np.broadcast_to(x, tuple(int(n) for n in shape)),
+    "TILE": lambda o, x, times: np.tile(x, [int(n) for n in times]),
+    "SLICE": cut,
+    "STRIDED_SLICE": strided,
+    "CONCATENATION": concatenate,
+    "PACK": lambda o, *x: np.stack(x, axis=o.option(1)),
+    "SPLIT": split,
+    "SPLIT_V": split_sizes,
+    "GATHER": gather,
+    "PAD": lambda o, x, sizes: np.pad(x, [(int(a), int(b)) for a, b in np.reshape(sizes, (-1, 2))]),
+    "DYNAMIC_UPDATE_SLICE": write_slice,
+    "CAST": lambda o, x: x.astype(number_type(o.outputs[0])),
+    "SELECT_V2": lambda o, c, a, b: np.where(c, a, b),
+    "LOGISTIC": lambda o, x: 1 / (1 + np.exp(-x)),
+    "GELU": gelu,
+    "RELU": lambda o, x: np.maximum(x, 0.0),
+    "TANH": lambda o, x: np.tanh(x),
+    "EXP": lambda o, x: np.exp(x),
+    "LOG": lambda o, x: np.log(x),
+    "POW": two_plain(np.power),
+    "NEG": lambda o, x: -x,
+    "ABS": lambda o, x: np.abs(x),
+    "FLOOR": lambda o, x: np.floor(x),
+    "FLOOR_DIV": lambda o, a, b: np.floor_divide(a, b),
+    "FLOOR_MOD": lambda o, a, b: np.mod(a, b),
+    "SQRT": lambda o, x: np.sqrt(x),
+    "RSQRT": lambda o, x: 1 / np.sqrt(x),
+    "SQUARE": lambda o, x: x * x,
+    "SQUARED_DIFFERENCE": lambda o, a, b: (a - b) ** 2,
+    "COS": lambda o, x: np.cos(x),
+    "SIN": lambda o, x: np.sin(x),
+    "MAXIMUM": lambda o, a, b: np.maximum(a, b),
+    "MINIMUM": lambda o, a, b: np.minimum(a, b),
+    "EQUAL": lambda o, a, b: a == b,
+    "NOT_EQUAL": lambda o, a, b: a != b,
+    "LESS": lambda o, a, b: a < b,
+    "LESS_EQUAL": lambda o, a, b: a <= b,
+    "GREATER": lambda o, a, b: a > b,
+    "GREATER_EQUAL": lambda o, a, b: a >= b,
+    "LOGICAL_AND": lambda o, a, b: a & b,
+    "LOGICAL_OR": lambda o, a, b: a | b,
+    "LOGICAL_NOT": lambda o, a: ~a,
+}
+
+
+# Activations that can be built into an operator with two inputs, by their numbers in the format
+BUILT_IN = {0: lambda x: x, 1: lambda x: np.maximum(x, 0.0), 2: lambda x: np.clip(x, -1.0, 1.0), 3: lambda x: np.clip(x, 0.0, 6.0), 4: np.tanh}
+
+
+def activated(function):
+    def compute(o, a, b):
+        if (kind := o.option(0, "b")) not in BUILT_IN:
+            plain(o)
+        return BUILT_IN[kind](function(a, b))
+
+    return compute
+
+
+COPIED = COMPUTE | {"ADD": activated(np.add), "SUB": activated(np.subtract), "MUL": activated(np.multiply), "DIV": activated(divide)}

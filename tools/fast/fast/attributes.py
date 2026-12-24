@@ -1,0 +1,110 @@
+"""Do the operators of a graph say in their attributes what their bodies compute?
+
+A composite such as `odml.rms_norm` carries a body and attributes. Where a runtime has a kernel for its name, as every GPU path does,
+it goes by the attributes and never reads the body. The proof runs the bodies. So a file whose attributes tell another story than its
+bodies gives other answers on another machine, and nobody can say which of them the author meant: it is refused.
+"""
+import math
+
+import numpy as np
+
+from .errors import Refused
+from .graph import frequencies
+from .old_graph import constant
+from .rotation import base_of
+
+
+def near(a, b, part=1e-5):
+    return math.isclose(a, b, rel_tol=part)
+
+
+def turned_by(body, c):
+    """(frequencies, gain) of the rotation in the body of an operator. Where some layers of a model turn in another way than the others, each operator is
+    for one of the two, and its body holds the frequencies of that one."""
+    ways = [(frequencies(c.theta, c.turned or c.head_dim), 1.0)] if c.frequency_layers or not c.frequencies else []
+    ways += [(c.frequencies, c.rope_gain)] if c.frequencies else []
+    if len(ways) > 1:
+        rows = [t.values().ravel() for t in body.tensors if constant(body, t) and t.type == "FLOAT32"]
+        ways = [way for way in ways if any(len(x) == len(way[0]) and np.allclose(x, way[0], rtol=1e-6, atol=0) for x in rows)]
+    if len(ways) != 1:
+        raise Refused("The layers of the model turn their heads in two ways, and an operator for it does not show in its body which of them it computes.")
+    return ways[0]
+
+
+def wanted(o, c):
+    """{attribute: (whether it is right, what the body computes with)} for one operator and the Config that its graph was read as."""
+    a, out = o.attributes, {}
+
+    def say(name, right, value):
+        if name in a:
+            out[name] = right(a[name]) if callable(right) else a[name] == right, value
+
+    def equal(name, value):
+        say(name, value, value)
+
+    def epsilon():
+        say("epsilon", lambda x: near(x, c.norm_eps), c.norm_eps)
+
+    def rotation():
+        body = o.inputs[0].model.graph(o.body)
+        if not any(x is body.inputs[1] for step in body.operators for x in step.inputs):  # the positions are not read: nothing turns
+            return equal("proportion", 0.0)
+        if o.kind == "odml.qkv_norm_rope" and c.turned not in (0, c.head_dim):
+            return say("max_timescale", False, "a rotation of a part of each head")
+        say("min_timescale", lambda x: x == 1, 1.0)
+        row, gain = turned_by(body, c)  # a partly turned head is cut, and only its first part goes through the operator
+        fits = lambda base: base > 1 and gain == 1 and np.allclose(frequencies(base, 2 * len(row)), row, rtol=1e-6, atol=0)
+        base = c.theta if fits(c.theta) else base_of(np.array(row, "<f4"), 2 * len(row))[0]
+        say("max_timescale", fits, base if fits(base) else "a rotation that no base describes")
+        equal("proportion", 1.0)
+
+    if o.kind == "odml.rms_norm":
+        epsilon()
+    elif o.kind == "odml.rope":
+        rotation()
+    elif o.kind == "odml.qkv_norm_rope":
+        rotation()
+        for name, value in (("num_heads", c.heads), ("num_kv_heads", c.kv_heads), ("head_dim", c.head_dim), ("has_v_norm", False)):
+            equal(name, value)
+        if c.qk_norm == "none":  # the kernel's norm has to let the numbers pass, and the gains hold the scale of q
+            say("epsilon", lambda x: x > 1e6, "none, for the model has no norm on q and k")
+        else:
+            epsilon()
+    elif o.kind == "odml.swiglu":
+        equal("gate_size", c.ffn)
+    elif o.kind == "odml.cache_update":
+        for name, value in (("cache_size", c.cache), ("head_size", c.head_dim), ("kv_cache_batch_size", c.kv_heads), ("is_ring_buffer", False)):
+            equal(name, value)
+    elif o.kind == "odml.runtime_bmm":
+        equal("is_src", o.inputs[1].shape == (1, c.kv_heads, c.head_dim, c.cache))
+    elif o.kind == "odml.sdpa_transposed":
+        equal("k_ts_idx", 2)
+        equal("v_ts_idx", 3)
+    return out
+
+
+def passing_gains(o, c):
+    """Whether the two gains of a fused rotation without norms are what its kernel needs: the scale of q, and 1 for k."""
+    if o.kind != "odml.qkv_norm_rope" or c.qk_norm != "none" or len(o.inputs) != 4:
+        return True
+    scales = {c.q_scale, c.unrotated_q_scale or c.q_scale} if c.unrotated else {c.q_scale}
+    rows = [t.values().astype(np.float64) / math.sqrt(o.attributes["epsilon"]) for t in o.inputs[2:] if t.place is not None]
+    if len(rows) != 2:
+        return False
+    q, k = rows
+    return any(np.allclose(q, s, rtol=1e-3, atol=0) for s in scales) and np.allclose(k, 1, rtol=1e-3, atol=0)
+
+
+def compare(signature, config):
+    """Raises Refused for the first operator whose attributes and body disagree."""
+    for o in signature.graph.operators:
+        if o.body is None:
+            continue
+        for name, (right, value) in wanted(o, config).items():
+            if not right:
+                raise Refused(
+                    f"The file contradicts itself: an operator {o.kind} in {signature.name} says {name} = {o.attributes[name]}, and its body "
+                    f"computes with {value}. A GPU goes by the first and a CPU by the second, so the two give different answers."
+                )
+        if not passing_gains(o, config):
+            raise Refused(f"The file contradicts itself: an operator {o.kind} in {signature.name} scales q or k in another way than its body does.")

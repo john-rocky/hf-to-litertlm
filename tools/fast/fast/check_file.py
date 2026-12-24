@@ -1,0 +1,262 @@
+"""Reads a finished .litertlm for the checks: its sections, its graphs, and the stored numbers behind a tensor.
+
+This is written apart from the code that writes files, on purpose: a mistake in one of the two shows as a difference.
+"""
+import mmap
+import os
+from typing import NamedTuple
+
+import numpy as np
+from litert_lm_builder import litertlm_header_schema_py_generated as container
+from litert_lm_builder import tflite_schema_py_generated as tfl
+
+from .errors import Refused, Unusable
+
+container.VDataCreator = container.VdataCreator  # the generated code calls its own function by another spelling
+KIND = container.AnySectionDataType
+TYPE = tfl.TensorType
+OPERATORS = {number: name for name, number in vars(tfl.BuiltinOperator).items() if isinstance(number, int)}
+BITS = {TYPE.FLOAT32: 32, TYPE.FLOAT16: 16, TYPE.INT8: 8, TYPE.INT4: 4}
+NUMPY = {TYPE.FLOAT32: "<f4", TYPE.FLOAT16: "<f2", TYPE.INT32: "<i4", TYPE.INT64: "<i8", TYPE.BOOL: "?", TYPE.INT8: "i1"}
+
+
+class Line(NamedTuple):
+    """One line of the test: a sentence for the reader, and its numbers for a program."""
+
+    passed: bool
+    sentence: str
+    details: dict = {}
+
+
+class File:
+    """One .litertlm. `decoder` is the graph with the signature decode; `helpers` are the other graphs."""
+
+    def __init__(self, path):
+        self.path = path
+        if not os.path.isfile(path):
+            raise Unusable(f"there is no file {path}")
+        if not str(path).endswith(".litertlm"):
+            raise Unusable(f"the name {path} has to end with .litertlm: the runtime goes by it")
+        with open(path, "rb") as f:
+            if f.read(8) != b"LITERTLM":
+                raise Unusable(f"{path} does not hold what a .litertlm file holds. Copy or download it again.")
+            f.seek(0)
+            self.map = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
+        self.bytes = np.frombuffer(self.map, "u1")
+        try:
+            sections = container.LiteRTLMMetaDataT.InitFromPackedBuf(self.map, 32).sectionMetadata.objects
+        except Exception as error:
+            raise Unusable(f"{path}: the list of its sections can not be read.") from error
+        end = max(s.endOffset for s in sections)
+        if end > len(self.bytes):
+            raise Unusable(f"{path} is cut short: it should have {end:,} bytes and has {len(self.bytes):,}. Copy or download it again.")
+        self.sections = [(s.dataType, _model_type(s), s.beginOffset, s.endOffset) for s in sections]
+        graphs = [Graph(self, *s) for s in self.sections if s[0] == KIND.TFLiteModel]
+        decoders = [g for g in graphs if "decode" in g.signatures]
+        if len(decoders) != 1:
+            raise Refused(f"{path} has {len(decoders)} graphs with a signature named decode; these checks need exactly one.")
+        self.decoder = decoders[0]
+        self.helpers = [g for g in graphs if g is not self.decoder]
+
+    def others(self):
+        """The sections that hold no graph and no weights, by kind: the tokenizer and the settings."""
+        names = {number: name for name, number in vars(KIND).items() if isinstance(number, int)}
+        return {
+            (names[kind], n): self.bytes[begin:end]
+            for n, (kind, _, begin, end) in enumerate(s for s in self.sections if s[0] not in (KIND.TFLiteModel, KIND.TFLiteWeights))
+        }
+
+
+def _model_type(section):
+    for item in section.items or []:
+        if item.key == b"model_type":
+            return item.value.value.decode()
+    return ""
+
+
+class Graph:
+    """One graph section. Its large numbers lie in a weights section, behind the graph, or inside it."""
+
+    def __init__(self, file, kind, model_type, begin, end):
+        self.file, self.model_type, self.begin = file, model_type, begin
+        self.model = tfl.ModelT.InitFromPackedBuf(memoryview(file.map)[begin:end], 0)
+        self.signatures = {s.signatureKey.decode(): s for s in self.model.signatureDefs or []}
+        self.external = {x.id: x for x in self.model.externalBuffers or []}
+        weights = {name: at for section, name, at, _ in file.sections if section == KIND.TFLiteWeights}
+        self.groups, self.matrices, self.widened = {}, {}, {}
+        for i, group in enumerate(self.model.externalBufferGroups or []):
+            # "tflite_weights" are the weights of the graph itself, "tflite_weights:NAME" those of another graph.
+            name, _, other = (group.name or b"").decode().partition(":")
+            if name == "tflite_weights":
+                self.groups[i] = weights.get(other or model_type)
+
+    def subgraph(self, signature):
+        return self.model.subgraphs[self.signatures[signature].subgraphIndex]
+
+    def ports(self, signature):
+        """{name: tensor number} of the inputs, and of the outputs."""
+        s = self.signatures[signature]
+        return tuple({p.name.decode(): p.tensorIndex for p in ports} for ports in (s.inputs, s.outputs))
+
+    def slots(self):
+        """How many tokens the cache holds, as the file spells it. The runtime may replace the number, see check_logits."""
+        return int(self.subgraph("decode").tensors[self.ports("decode")[0]["mask"]].shape[-1])
+
+    def name(self, op):
+        if op.builtinOptions2Type == tfl.BuiltinOptions2.StableHLOCompositeOptions:
+            return op.builtinOptions2.name.decode()
+        code = self.model.operatorCodes[op.opcodeIndex]
+        return OPERATORS[max(code.builtinCode, code.deprecatedBuiltinCode)]
+
+    def place(self, tensor):
+        """What tells the numbers of two tensors apart: the same place means the same numbers."""
+        if tensor.externalBuffer:
+            x = self.external[tensor.externalBuffer]
+            return x.group, x.offset
+        return "buffer", tensor.buffer
+
+    def stored(self, tensor):
+        """The bytes of a constant as they lie in the file, or None for a tensor that is computed."""
+        if tensor.externalBuffer:
+            x = self.external[tensor.externalBuffer]
+            if self.groups.get(x.group) is None:
+                raise Refused(f"{tensor.name.decode()}: the file does not say in which section its numbers lie.")
+            at = self.groups[x.group] + x.offset
+            return self.file.bytes[at : at + x.length]
+        buffer = self.model.buffers[tensor.buffer]
+        if buffer.offset > 1:
+            return self.file.bytes[self.begin + buffer.offset :][: buffer.size]
+        if buffer.data is None:  # a constant without numbers, such as the shape of a scalar, may come without data
+            return np.empty(0, "u1") if tensor.shape is not None and 0 in tensor.shape else None
+        return np.asarray(buffer.data, "u1")
+
+    def constant(self, tensor):
+        return self.stored(tensor).view(NUMPY[tensor.type])
+
+    def source(self, sub, i):
+        """Tensor `i`, or the stored one of 16 bits that a DEQUANTIZE widens to it. A CPU has no product with 16 bits, so a file holds such a matrix so."""
+        if id(sub) not in self.widened:
+            half = lambda op: self.name(op) == "DEQUANTIZE" and sub.tensors[op.inputs[0]].type == TYPE.FLOAT16
+            self.widened[id(sub)] = {int(op.outputs[0]): int(op.inputs[0]) for op in sub.operators if half(op)}
+        return sub.tensors[self.widened[id(sub)].get(int(i), i)]
+
+    def matrix(self, sub, op):
+        """The matrix of a product or a table. The graphs of a file share most of them, and get the same object then."""
+        tensor, bias = self.source(sub, op.inputs[1]), op.inputs[2] if len(op.inputs) > 2 else -1
+        key = self._numbers(tensor), self._scaling(sub, tensor.quantization), None if bias < 0 else self._numbers(self.source(sub, bias))
+        if key not in self.matrices:
+            self.matrices[key] = Matrix(self, sub, op)
+        return self.matrices[key]
+
+    def _numbers(self, tensor):
+        return self.place(tensor), tensor.type, tuple(tensor.shape)
+
+    def _scaling(self, sub, q):
+        """Everything that the scales of a matrix consist of."""
+        if q is None:
+            return None
+        if isinstance(q.details, tfl.BlockwiseQuantizationT):
+            return self._numbers(sub.tensors[q.details.scales]), q.details.zeroPoints, q.details.blockSize
+        return q.detailsType, q.quantizedDimension, *(None if x is None else np.asarray(x).tobytes() for x in (q.scale, q.zeroPoint))
+
+
+class Matrix:
+    """A stored matrix, row by row: its codes, the scales of each row and, where there is one, the bias of each row."""
+
+    def __init__(self, graph, sub, op):
+        tensor = graph.source(sub, op.inputs[1])
+        self.label = tensor.name.decode()
+        if tensor.type not in BITS:
+            raise Refused(f"{self.label}: a matrix of a kind that these checks do not know (type {tensor.type}).")
+        self.bits, (self.rows, self.columns) = BITS[tensor.type], (int(n) for n in tensor.shape)
+        codes = graph.stored(tensor)
+        if codes.size * 8 != self.rows * self.columns * self.bits:
+            raise Unusable(f"{graph.file.path}: a matrix of {self.rows} x {self.columns} has {codes.size:,} bytes.")
+        if self.columns * self.bits % 8:
+            raise Refused(f"{self.label}: its rows do not end at whole bytes.")
+        self.codes = codes.reshape(self.rows, -1)
+        self.scales = self._scales(graph, sub, tensor)
+        bias = op.inputs[2] if len(op.inputs) > 2 else -1
+        self.bias = None if bias < 0 else graph.constant(graph.source(sub, bias)).reshape(self.rows, -1)
+        # Two matrices with the same identity are the same numbers in the same place of the file.
+        self.identity = self.codes.ctypes.data, self.rows, *(None if x is None else hash(x.tobytes()) for x in (self.scales, self.bias))
+
+    def _scales(self, graph, sub, tensor):
+        """[rows, blocks] in 32 bits, or None for a matrix that is stored as floats."""
+        q = tensor.quantization
+        if self.bits > 8:
+            return None
+        if q is not None and q.details is not None:
+            if q.detailsType != tfl.QuantizationDetails.BlockwiseQuantization or q.details.zeroPoints >= 0:
+                raise Refused(f"{self.label}: a kind of scales that these checks do not know.")
+            scales = graph.constant(sub.tensors[q.details.scales]).astype("f4")
+        elif q is not None and q.scale is not None:
+            if q.quantizedDimension != 0 or q.zeroPoint is not None and np.any(q.zeroPoint):
+                raise Refused(f"{self.label}: its scales belong to columns, or its zero is not at 0.")
+            scales = np.asarray(q.scale, "f4")
+        else:
+            raise Refused(f"{self.label}: it has {self.bits} bits and no scales.")
+        if scales.size % self.rows:
+            raise Unusable(f"{graph.file.path}: {scales.size} scales for a matrix of {self.rows} rows.")
+        return scales.reshape(self.rows, -1)
+
+    def floats(self, start, stop):
+        """Rows start to stop as 32-bit numbers."""
+        codes = self.codes[start:stop]
+        if self.bits > 8:
+            return codes.reshape(-1).view(NUMPY[TYPE.FLOAT32 if self.bits == 32 else TYPE.FLOAT16]).astype("f4").reshape(len(codes), -1)
+        if self.bits == 4:  # two values a byte, the first one in the low half
+            wide = np.empty((len(codes), self.columns), "i1")
+            wide[:, 0::2], wide[:, 1::2] = (codes << 4).view("i1") >> 4, codes.view("i1") >> 4
+        else:
+            wide = codes.view("i1")
+        scales = self.scales[start:stop]
+        blocks = wide.reshape(len(codes), scales.shape[1], -1).astype("f4")
+        blocks *= scales[:, :, None]
+        return blocks.reshape(len(codes), -1)
+
+
+def matrices(graph, signature):
+    """[(place, matrix)] of every product with a stored matrix and every table that is looked up, in the order of the graph.
+
+    The place says where in the model a matrix works, without its name. It is ("table", 0) for a table. For a product it is
+    (layer, step): how many layers have written their cache before it, and how many products lie behind each other since then.
+    So the q, k and v of a layer share one place, whether they are one matrix or three. A table of angles, which is looked up by position,
+    is no weight and is left out."""
+    sub, (inputs, _) = graph.subgraph(signature), graph.ports(signature)
+    here, found, positions = {}, [], {inputs.get("input_pos")}
+    for name, tensor in inputs.items():
+        if name.startswith("kv_cache"):
+            here[tensor] = int(name.rsplit("_", 1)[1]) + 1, 0
+    for op in sub.operators:
+        layer, step = max((here[i] for i in op.inputs if i in here), default=(0, 0))
+        name = graph.name(op)
+        if name in ("RESHAPE", "CAST", "SQUEEZE", "EXPAND_DIMS") and op.inputs[0] in positions:
+            positions.add(op.outputs[0])
+        by_position = name == "EMBEDDING_LOOKUP" and op.inputs[0] in positions
+        if name in ("FULLY_CONNECTED", "EMBEDDING_LOOKUP") and not by_position and graph.stored(graph.source(sub, op.inputs[1])) is not None:
+            step += name == "FULLY_CONNECTED"
+            found.append(((layer, step) if name == "FULLY_CONNECTED" else ("table", 0), graph.matrix(sub, op)))
+        for i in op.outputs:
+            here[i] = layer, step
+    return found
+
+
+def layers(graph):
+    """How many layers the cache of a graph has. Every layer has to keep keys and values, and nothing else."""
+    names = {n for n in graph.ports("decode")[0] if n.startswith("kv_cache")}
+    count = len(names) // 2
+    if not names or names != {f"kv_cache_{part}_{layer}" for part in "kv" for layer in range(count)}:
+        raise Refused(f"{graph.file.path}: not all of its layers work with a cache of keys and values. The test takes such a file only beside the one that it was edited from.")
+    return count
+
+
+def tables(file):
+    """All tables that turn tokens into vectors: decode may have one, and the graph that prepares a prompt."""
+    found = {}
+    for graph in [file.decoder, *file.helpers]:
+        for signature in graph.signatures:
+            found.update({m.identity: m for (place, _), m in matrices(graph, signature) if place == "table"})
+    if not found:
+        raise Refused(f"{file.path}: these checks do not find the table that turns tokens into vectors.")
+    return list(found.values())

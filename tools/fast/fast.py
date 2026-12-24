@@ -1,0 +1,288 @@
+# /// script
+# requires-python = ">=3.12,<3.15"
+# dependencies = [
+#     'numpy==2.5.5',
+#     'flatbuffers==26.12.11',
+#     'protobuf==7.37.1',
+#     'litert-lm-builder==0.21.0',
+#     'huggingface-hub==2.8.0',
+#     'jinja2==3.1.6',
+#     'ai-edge-litert==2.5.0; sys_platform != "darwin" or platform_machine == "arm64"',
+#     'litert-lm==0.21.0; sys_platform != "darwin" or platform_machine == "arm64"',
+# ]
+# ///
+"""Faster .litertlm files.
+
+    python fast.py look  FILE               what the file is and what would change; writes nothing
+    python fast.py file  OLD NEW            the faster file, same weights
+    python fast.py model MODEL NEW --bits 8 a file from the original model
+    python fast.py test  OLD NEW            same weights? same answers?
+
+Exit code: 0 done, or nothing to do · 1 written, but not through all checks · 2 a file, an argument or a download can not be used
+3 not a model for this tool: one sentence says why, and nothing is written · 4 a fault of this tool
+
+The new file gets its name when all checks have passed. Until then new.litertlm is called new.unchecked.litertlm, and it keeps that name where only
+a GPU can tell the rest. When a check has failed it is called new.failed.litertlm.
+"""
+import argparse
+import importlib
+import importlib.util
+import json
+import os
+import sys
+import time
+import traceback
+
+from fast.arguments import add_forms, add_threads
+from fast.errors import Refused, Unusable
+
+DONE, FAILED, UNUSABLE, REFUSED, FAULT = 0, 1, 2, 3, 4
+PACKAGES = {"numpy": "numpy", "flatbuffers": "flatbuffers", "google.protobuf": "protobuf", "litert_lm_builder": "litert-lm-builder"}
+BEFORE = "reading   the old file, and comparing its graph with a plain decoder; with a large model this takes minutes"
+ONLY_A_GPU = (
+    "nothing is wrong so far, but no GPU has answered with this file in 16 bits, and a CPU can not show that. On a machine with the GPU that "
+    "it is for: python fast.py test {old} {new} --gpu. If it passes, give the file its name."
+)
+NOT_FINISHED = "the test did not get to its end, so nothing is known about the file. Run it again: python fast.py test {old} {new}. If it passes, give the file its name."
+OTHERS = {
+    "model": ("fast.model", "add_model_command", "write a file from the original model"),
+    "test": ("fast.check", "add_test_command", "compare a new file with the old one"),
+}
+
+
+def not_ready():
+    """One sentence when this Python can not run the tool, else None. Nothing that needs a package is imported before."""
+    if not (3, 12) <= sys.version_info[:2] <= (3, 14):
+        return f"fast.py needs Python 3.12, 3.13 or 3.14; this is {sys.version.split()[0]}."
+    if missing := [package for module, package in PACKAGES.items() if not is_here(module)]:
+        return f"fast.py needs packages that are not installed here ({', '.join(missing)}): pip install -r requirements.txt"
+    return None
+
+
+def is_here(module):
+    try:
+        return importlib.util.find_spec(module) is not None
+    except ModuleNotFoundError:  # not even the package around it is there
+        return False
+
+
+def plan_of(a, path, forms=()):
+    from fast.plans import plan_for
+
+    return plan_for(path, [*a.form, *forms], a.path, a.runtime)
+
+
+def look(a):
+    if not a.json:
+        print(BEFORE, flush=True)
+    plan = plan_of(a, a.file)
+    report = plan.report()
+    if a.json:
+        print(json.dumps(report, indent=1))
+        return DONE
+    print("\n".join(plan.words(report, a.why)))
+    if report["changed"]:
+        print("speed     not known before both files are timed")
+    return DONE
+
+
+def file(a):
+    """Writes the new file, reads it again and tests it. The report for programs is written whatever the end is."""
+    from fast import interrupted
+    from fast.new_file import check_names, open_new
+
+    if a.old.startswith("https://"):
+        raise Unusable("the command file needs the old file on this machine; only look takes an address")
+    if not a.old.endswith(".litertlm"):
+        raise Unusable(f"the name {a.old} has to end with .litertlm: the runtime goes by it")
+    check_names(a.new, a.json)
+    out = open_new(a.json) if a.json else None
+    started, report = time.monotonic(), {"command": sys.argv}
+    try:
+        report["exit"] = rewrite(a, report)
+    except BaseException as e:
+        known = isinstance(e, (Refused, Unusable))
+        report |= interrupted.fields(a) if interrupted.asked(e) else no_change(str(e), exit_code(e)) if known else no_change("The tool has a fault of its own.", FAULT)
+        raise
+    finally:
+        if out:
+            from fast.report import peak_memory
+
+            report |= {"seconds": round(time.monotonic() - started, 1), "peak_memory_bytes": peak_memory()}
+            with out:
+                json.dump(report, out, indent=1)
+    return report["exit"]
+
+
+def no_change(why, code):
+    return {"changed": False, "rewrite": "none", "why_not": why, "exit": code}
+
+
+def rewrite(a, report):
+    """The work of `file`; what it learns goes into the report at once."""
+    from fast.new_file import need_runtime
+    from fast.next_steps import try_it
+    from fast.pack import digest_of
+    from fast.plans import low_scores
+    from fast.report import FAST_ALREADY
+
+    if not a.no_test:
+        need_runtime()
+    print(BEFORE, flush=True)
+    plan = plan_of(a, a.old)
+    report |= plan.report()
+    report["input"] = {"path": a.old, "bytes": os.path.getsize(a.old), "sha256": digest_of(a.old)}
+    if not report["changed"]:
+        print(f"{FAST_ALREADY} Nothing was written.")
+        return DONE
+    print("\n".join(plan.words(report, a.why)), flush=True)
+    passed = write_and_test(a, plan, report)
+    if passed is False and (line := low_scores(report.get("test", {}).get("checks", []))):
+        passed = second_round(a, line, report)
+    print("written   {path}, {bytes} bytes, sha256 {sha256}".format(**report["output"]))
+    if a.no_test:
+        print(f"answers   not tested: python fast.py test {a.old} {a.new}")
+    if passed is None:
+        why = report["why_not"] = (ONLY_A_GPU if report["test"]["passed"] else NOT_FINISHED).format(old=a.old, new=report["output"]["path"])
+        print(f"unchecked {why}")
+    elif not passed:
+        report["why_not"] = why_failed(report)
+    if passed:
+        print("speed     not timed", *try_it(a.new, a.old), sep="\n")
+    if a.no_test:
+        report["test"] = "not run"
+    return DONE if passed else FAILED
+
+
+def why_failed(report):
+    """One sentence about a new file that is there and did not pass."""
+    if not report.get("same_weights", {}).get("same"):
+        return "The new file does not hold the weights of the old one."
+    failed = [f"{c['name']}: {c['sentence']}" for c in report.get("test", {}).get("checks", []) if c["passed"] is False]
+    return "The new file did not pass its test. " + (" ".join(failed) or "The test was broken off.")
+
+
+def write_and_test(a, plan, report):
+    """True when all checks have passed, False when one failed, None when nothing is wrong so far: only a GPU can tell the rest, or the test was stopped."""
+    from fast import progress
+    from fast.new_file import named_by_result, waiting_name
+    from fast.pack import need_room
+
+    size, waiting = plan.output_bytes(), waiting_name(a.new)
+    need_room(a.new, size, 0 if a.no_test else max(size, report["input"]["bytes"]))
+    progress.step("writing the new file")
+    report["output"] = plan.write(waiting)
+    report["input"]["sections_checked_by_sha256"] = plan.hashes_checked
+    with named_by_result(a.new, report["output"]):
+        passed = report["output"]["passed"] = is_right(a, plan, waiting, report)
+    return passed
+
+
+def second_round(a, line, report):
+    """The same file with another attention, for a model whose scores are too low for the kernels of a GPU. The first file goes away."""
+    from fast.plans import other_attention
+
+    forms = other_attention(line)
+    print(f"again     that form is not for this model, so the file is written once more with {' and '.join(forms)}", flush=True)
+    try:
+        plan = plan_of(a, a.old, forms)
+    except (Refused, Unusable) as e:
+        print(f"FAILED    {e}")
+        return False
+    report["first_round"] = {"form": report["form"], "output": report["output"], "limits": line}
+    report |= plan.report()
+    os.remove(report["output"]["path"])
+    return write_and_test(a, plan, report)
+
+
+def is_right(a, plan, path, report):
+    """Reads the new file again: are all numbers those of the old file, and are the answers of the released runtime the same? See write_and_test."""
+    from fast import progress
+    from fast.plans import answered_on_gpu
+
+    try:
+        progress.step("reading the new file again")
+        same = report["same_weights"] = plan.compare(path)
+        print(f"numbers   the new file, read again: {'every byte of the weights as before' if same['same'] else 'the weights are NOT as before'}", flush=True)
+        if same["same"] and a.json:
+            progress.step("listing where every weight lies in both files")
+            report["where"] = plan.where(path)
+        passed = same["same"] and (a.no_test or plan.test(a.old, path, a.new, a.gpu, a.threads, report))
+        if not passed:
+            return passed
+        return True if answered_on_gpu(report) or not plan.needs_gpu else None
+    except Refused as e:  # behind the writing this is a failed check, and no model of another kind
+        print(f"FAILED    {e}")
+        return False
+
+
+def arguments():
+    parser = argparse.ArgumentParser(prog="fast.py", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parsers = parser.add_subparsers(dest="command", required=True)
+    p = parsers.add_parser("look", help="what a file is and what would change")
+    p.add_argument("file", metavar="FILE", help="a .litertlm file, or its https address")
+    p.add_argument("--json", action="store_true", help="print a report for programs")
+    add_forms(p)
+    p.set_defaults(run=look)
+    p = parsers.add_parser("file", help="write the faster file")
+    p.add_argument("old", metavar="OLD", help="the .litertlm file; it stays as it is")
+    p.add_argument("new", metavar="NEW", help="the file to write; its name ends with .litertlm, and nothing of that name may be there")
+    p.add_argument("--json", metavar="REPORT", help="write a report for programs into this new file")
+    add_forms(p)
+    p.add_argument("--gpu", action="store_true", help="let the GPU of this machine answer in the test as well")
+    p.add_argument("--no-test", action="store_true", help="do not run the released runtime on the new file")
+    add_threads(p)
+    p.set_defaults(run=file)
+    for command, (module, function, text) in OTHERS.items():  # loaded only when they are called: they need packages of their own
+        if sys.argv[1:2] == [command]:
+            getattr(importlib.import_module(module), function)(parsers)
+        else:
+            parsers.add_parser(command, help=text)
+    return parser
+
+
+def exit_code(error):
+    return REFUSED if isinstance(error, Refused) else UNUSABLE
+
+
+# The proof multiplies many small matrices, and more threads of the library of numpy would mostly wait for each other. The library reads
+# this when it is loaded: OpenBLAS the first name, the one of a Mac the second. A number that is set already stays.
+ONE_THREAD = "OPENBLAS_NUM_THREADS", "VECLIB_MAXIMUM_THREADS"
+
+
+def main():
+    if why := not_ready():
+        print(why, file=sys.stderr)
+        return UNUSABLE
+    for name in ONE_THREAD:
+        os.environ.setdefault(name, "1")
+    from fast import interrupted
+
+    a = arguments().parse_args()
+    interrupted.listen()
+    try:
+        from fast.progress import told
+
+        with told():
+            return a.run(a)
+    except BaseException as e:
+        sys.stdout.flush()  # so that the sentence stands last, also where both go into one log
+        if interrupted.asked(e):
+            print(interrupted.sentence(a), file=sys.stderr)
+            return interrupted.exit_code()
+        if not isinstance(e, (Refused, Unusable)):
+            traceback.print_exc()
+            print("This is a fault of the tool, not of your file. Please report it with the lines above.", file=sys.stderr)
+            if a.command == "look" and a.json:
+                print(json.dumps({"taken": False} | no_change("The tool has a fault of its own.", FAULT), indent=1))
+            return FAULT
+        if a.command == "look" and a.json:
+            print(json.dumps({"taken": False} | no_change(str(e), exit_code(e)), indent=1))
+        else:
+            front = "This tool can not make this file faster; it stays as it is. " if isinstance(e, Refused) and a.command in ("look", "file") else ""
+            print(f"{front}{e}", file=sys.stderr)
+        return exit_code(e)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

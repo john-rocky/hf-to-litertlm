@@ -1,0 +1,357 @@
+"""Finds what each weight of a decoder is, from the way in which the numbers flow through its graph.
+
+No table of models, no names of tensors and no order of operators is used. The row of a matrix that ends in the key cache of
+layer 3 belongs to its keys; the matrix that reads the attention of these keys is its output matrix; two matrices whose rows meet
+in front of a third one are gate and up, and the one with the logistic function on its way is the gate.
+
+What is found here is a proposal. prove.py shows whether it holds.
+"""
+import re
+
+import numpy as np
+
+from .errors import Refused
+from .flow import ROOTS
+from .rotation import given, looked_up
+from .simulate import COMPUTE
+
+PORT = re.compile(r"kv_cache_([kv])_(\d+)$")
+ACTIVATIONS = {"LOGISTIC", "GELU", "RELU", "TANH"}
+MOVES = {"RESHAPE", "TRANSPOSE", "SLICE", "STRIDED_SLICE", "SPLIT", "SPLIT_V", "SQUEEZE", "EXPAND_DIMS"}  # operators that only move numbers
+
+
+def is_matrix(flow, step):
+    return step.kind == "FULLY_CONNECTED" and step.inputs[1] in flow.fixed and len(flow.tensors[step.inputs[1]].shape) == 2
+
+
+def products(flow):
+    """The steps that multiply by a matrix of the model, as numbers of the Flow; also in a graph that only names its matrices, as the writer proves it."""
+    return {s.index for s in flow.steps if s.kind == "FULLY_CONNECTED" and s.inputs[1] not in flow.maker and s.inputs[1] not in flow.inputs.values()}
+
+
+def first_state(flow):
+    """The hidden state in front of layer 0: the value that the attention of layer 0 is added to. In most graphs it is the vector of the token. A model
+    that reads pictures may get more than that for a token, and cuts the vector out. None where the graph is built in another way."""
+    matrices = products(flow)
+    keys = [x for x, name in flow.outputs.items() if name == "kv_cache_k_0"]
+    readers = flow.forward(keys, matrices)[1] if keys else []
+    if len(readers) != 1:
+        return None
+    steps, _, behind = flow.forward(readers[0].outputs, matrices)
+    for s in sorted(steps, key=lambda s: s.index):
+        others = [x for x in s.inputs if x not in behind and x not in flow.fixed] if s.kind == "ADD" else []
+        if others:
+            seen = flow.forward(others[:1])[2]
+            first = not flow.backward(others[:1], matrices)[1] and all(seen.intersection(m.inputs) for m in flow.backward(keys, matrices)[1])
+            return others[0] if first else None
+    return None
+
+
+def hidden_values(flow):
+    """All values that depend on the hidden state, and those that depend on the positions but not on it. What a graph makes of the input `embeddings`
+    beside the hidden state belongs to the second: it says where in a picture a token stands, or is a further vector of a picture."""
+    of_tokens = flow.forward([flow.inputs[n] for n in ("tokens", "embeddings") if n in flow.inputs])[2]
+    hidden = first_state(flow)
+    tokens = of_tokens if hidden is None else flow.forward([hidden])[2] | flow.backward([hidden])[2] & of_tokens
+    return tokens, (flow.forward([flow.inputs["input_pos"]])[2] | of_tokens) - tokens
+
+
+def gains(flow, tokens, equal=False):
+    """{index of the step: value} for every product of the hidden state with a constant row of different numbers. With `equal` a row of
+    equal numbers counts too where it ends a norm."""
+    found = {}
+    for s in flow.steps:
+        if s.kind != "MUL" or not tokens.intersection(s.inputs):
+            continue
+        for x in s.inputs:
+            if x in flow.fixed and flow.size(x) >= 16 and flow.size(x) == max(flow.tensors[x].shape):
+                numbers = flow.values(x)
+                if numbers.min() != numbers.max() or equal and ends_norm(flow, s, x):  # another row of equal numbers is a part of the graph
+                    found[s.index] = x
+    return found
+
+
+def ends_norm(flow, step, gain):
+    """Whether `step` multiplies a number that was divided by the root of its mean square by the row `gain`. A norm with an epsilon beyond 1e6
+    only lets the numbers pass, and has no gain."""
+    for x in step.inputs:
+        whole = flow.maker.get(x) if x != gain else None
+        for root in map(flow.maker.get, whole.inputs) if whole and whole.kind in ("MUL", "DIV") else ():
+            if root and root.kind in ROOTS:
+                sums = [s for s in map(flow.maker.get, root.inputs) if s]
+                return all(n <= 1e6 for _, n in flow.numbers_of(sums, ("ADD", "MAXIMUM")))
+    return False
+
+
+def holds(parts, sizes):
+    """Whether the parts of a joined matrix have these numbers of rows, and no row belongs to two of them."""
+    rows = [np.arange(first, first + n) for runs in parts.values() for first, n in runs]
+    apart = len(np.unique(np.concatenate(rows))) == sum(map(len, rows)) if rows else False
+    return apart and {kind: sum(n for _, n in runs) for kind, runs in parts.items()} == sizes
+
+
+def inside_heads(partners, head_dim, still):
+    """Whether each number of a joined row has its partner in its own head, and each number of the rows `still`, those of v, itself."""
+    own = np.arange(len(partners))
+    return np.array_equal(partners // head_dim, own // head_dim) and all(np.array_equal(partners[a : a + n], own[a : a + n]) for a, n in still)
+
+
+class Roles:
+    """`tensors`: {name: value number} · `rows`: {name: ((first row, rows), ...)} for a part of a joined matrix, else None · `steps`: {name: step}"""
+
+    def __init__(self, flow):
+        try:
+            self._find(flow, equal=False)
+        except Refused as first:  # a model that was never trained, or whose norms were frozen, has gains of equal numbers
+            if not hasattr(self, "gains") or gains(flow, self.tokens, equal=True) == self.gains:
+                raise
+            try:
+                self._find(flow, equal=True)
+            except Refused:
+                raise first from None
+
+    def _find(self, flow, equal):
+        self.flow, self.tensors, self.rows, self.steps = flow, {}, {}, {}
+        if any(s.kind == "TOPK_V2" for s in flow.steps):
+            raise Refused("The feed-forward parts of the model choose among several experts for every token (a mixture of experts); this tool writes only plain ones.")
+        self.tokens, self.positions = hidden_values(flow)
+        self.gains = gains(flow, self.tokens, equal)
+        self.matrices = [s for s in flow.steps if is_matrix(flow, s)]
+        self.biases = {s.index: s.inputs[2] for s in self.matrices if len(s.inputs) > 2 and s.inputs[2] is not None}
+        self.taken = {}
+        self.stop = {s.index for s in self.matrices} | set(self.gains)
+        self.reach = {s.index: self._reach(s) for s in self.matrices}
+        self.sizes()
+        self.attention()
+        self.feed_forward()
+        self.norms()
+        self.table()
+        self.complete()
+
+    def _reach(self, step):
+        """What a row meets first: the ports it is written to, the matrices that read it, the operators between."""
+        steps, met, values = self.flow.forward(step.outputs, {s.index for s in self.matrices})
+        ports = {self.flow.outputs[x] for x in values if x in self.flow.outputs}
+        return ports, met, {s.kind for s in steps}
+
+    def name(self, name, step, value=None, rows=None):
+        if name in self.tensors:
+            raise Refused(f"The graph has two weights that could be {name}.")
+        self.tensors[name] = step.inputs[1] if value is None else value
+        self.steps[name] = step
+        self.rows[name] = rows
+
+    def cut(self, step, kind_of):
+        """Which rows of a joined matrix belong to what: {kind: ((first row, rows), ...)}. The numbers of the rows are sent through the
+        operators that cut the result of the matrix, and where a piece ends, kind_of(value, step that reads it) says what it is."""
+        flow, row = self.flow, step.outputs[0]
+        whole = (self.turned_row(row) or [row])[0]
+        known, line, found = {whole: np.arange(self.shape(step)[0]).reshape(flow.tensors[whole].shape)}, [whole], {}
+        while line:
+            x = line.pop()
+            for s in flow.readers[x]:
+                if s.kind in MOVES and all(y == x or y in flow.fixed for y in s.inputs if y is not None):
+                    out = COMPUTE[s.kind](s.operator, *(known[x] if y == x else flow.values(y) for y in s.inputs))
+                    pieces = dict(zip(s.outputs, out if isinstance(out, list) else [out]))
+                    known |= pieces
+                    line += pieces
+                elif kind := kind_of(x, s):
+                    found.setdefault(kind, []).append(known[x].reshape(-1))
+        out = {}
+        for kind, pieces in found.items():
+            rows = np.unique(np.concatenate(pieces))
+            starts = np.flatnonzero(np.diff(rows, prepend=-2) != 1)
+            out[kind] = tuple((int(rows[a]), int(n)) for a, n in zip(starts, np.diff(starts, append=len(rows))))
+        return out
+
+    def turned_row(self, row):
+        """(the turned row, the partner of each of its numbers) where a joined row is turned before it is cut: row * cosine + partners * sine,
+        with both factors from a table, or given by operators in front of the layers. None for every other row."""
+        flow, readers = self.flow, self.flow.readers[row]
+        gather = next((s for s in readers if s.kind == "GATHER" and s.inputs[0] == row and s.inputs[1] in flow.fixed), None)
+        if gather is None or len(readers) != 2 or flow.size(gather.inputs[1]) != flow.size(row):
+            return None
+        products = [s for x in (row, gather.outputs[0]) for s in flow.readers[x] if s.kind == "MUL"]
+        sums = [s for s in flow.steps if s.kind == "ADD" and set(s.inputs) == {x for p in products for x in p.outputs}]
+        factors = self.positions.intersection(x for s in products for x in s.inputs)
+        if [len(x) for x in (products, sums, factors)] != [2, 1, 2] or not given(flow, factors) and looked_up(flow, factors) is None:
+            return None
+        return sums[0].outputs[0], flow.values(gather.inputs[1]).astype(np.int64)
+
+    def _kind_in_attention(self, value, step):
+        ports = {self.flow.outputs[x] for x in self.flow.forward(step.outputs, {s.index for s in self.matrices})[2] | set(step.outputs) if x in self.flow.outputs}
+        return "k" if any(p.startswith("kv_cache_k") for p in ports) else "v" if any(p.startswith("kv_cache_v") for p in ports) else "q"
+
+    def _kind_in_feed_forward(self, value, step):
+        return "gate" if any(s.kind == "LOGISTIC" for s in self.flow.readers[value]) else "up"
+
+    def bias(self, name, step, rows=None):
+        if (value := self.biases.pop(step.index, None) or self.taken.get(step.index)) is not None:
+            self.taken[step.index] = value
+            self.name(name + "_bias", step, value, rows)
+
+    def shape(self, step):
+        return self.flow.tensors[step.inputs[1]].shape
+
+    def sizes(self):
+        """The sizes of the cache, which its ports give."""
+        ports = {}
+        for name, x in self.flow.inputs.items():
+            if m := PORT.match(name):
+                ports[m[1], int(m[2])] = self.flow.tensors[x].shape
+        self.layers = len(ports) // 2
+        if not ports or set(ports) != {(w, i) for w in "kv" for i in range(self.layers)}:
+            raise Refused("The decoder has no cache of keys and values for each layer.")
+        shape = ports["k", 0]
+        if len(shape) != 4 or shape[0] != 1:
+            raise Refused("The cache of the keys has an order of sizes that this tool does not know.")
+        _, self.kv_heads, self.cache, self.head_dim = shape
+        for (which, i), s in ports.items():
+            if s != (shape if which == "k" else (1, self.kv_heads, self.head_dim, self.cache)):
+                raise Refused(f"The cache of layer {i} differs in size or order from that of the keys of layer 0.")
+
+    def attention(self):
+        d, j = self.head_dim, self.kv_heads
+        self.output, self.sources = {}, {}
+        for s in self.matrices:
+            ports, matrices, _ = self.reach[s.index]
+            layers = {(m[1], int(m[2])) for p in ports if (m := PORT.match(p))}
+            if not layers:
+                continue
+            if len({i for _, i in layers}) != 1 or len(matrices) != 1:
+                raise Refused("A matrix of the graph writes into the cache of more than one layer.")
+            layer = min(layers)[1]
+            o = self.output.setdefault(layer, matrices[0])
+            if o is not matrices[0]:
+                raise Refused(f"Keys and values of layer {layer} go to two different matrices.")
+            self.sources.setdefault(layer, []).append((s, {w for w, _ in layers}))
+        for layer in range(self.layers):
+            p, sources = f"{layer}.", self.sources.get(layer, [])
+            o = self.output.get(layer)
+            if o is None and (made := [s for s in self.flow.steps if s.kind == "FULLY_CONNECTED" and s.inputs[1] not in self.flow.fixed]):
+                raise Refused(f"The graph computes {len(made)} of its matrices before it multiplies with them, as files with weight-only quantization do; this tool does not write such a graph.")
+            if o is None:
+                raise Refused(f"The matrices for the keys and values of layer {layer} were not found.")
+            wide = self.shape(o)[1]  # query heads times numbers a head
+            for s, kinds in sources:
+                if kinds == {"k", "v"}:
+                    parts = self.cut(s, self._kind_in_attention)
+                    if self.shape(s)[0] != wide + 2 * j * d or not holds(parts, {"q": wide, "k": j * d, "v": j * d}):
+                        raise Refused(f"Layer {layer} has a joined matrix that does not hold the rows of q, k and v.")
+                    if (found := self.turned_row(s.outputs[0])) and not inside_heads(found[1], d, parts["v"]):
+                        raise Refused(f"Layer {layer} turns q, k and v as one row, but not each head of q and k by itself.")
+                    for n in "qkv":
+                        self.name(p + n, s, rows=parts[n])
+                        self.bias(p + n, s, rows=parts[n])
+                else:
+                    self.name(p + min(kinds), s)
+                    self.bias(p + min(kinds), s)
+            others = [s for s in self.matrices if self.reach[s.index][1] == [o] and not self.reach[s.index][0]]
+            if any("LOGISTIC" in self.reach[s.index][2] for s in others):
+                raise Refused(f"Layer {layer} multiplies the result of its attention by a gate, which this tool does not write.")
+            for s in others:
+                self.name(p + "q", s)
+                self.bias(p + "q", s)
+            self.name(p + "o", o)
+
+    def feed_forward(self):
+        used = {s.index for s in self.steps.values()}
+        heads = [s for s in self.matrices if self.reach[s.index][:2] == ({"logits"}, [])]
+        for s in heads:
+            self.name("head", s)
+        groups = {}
+        for s in self.matrices:
+            ports, matrices, kinds = self.reach[s.index]
+            if s.index not in used and len(matrices) == 1 and not ports and matrices[0] not in heads:  # the last `down` leads to the head
+                groups.setdefault(matrices[0].index, []).append((s, kinds))
+        order = []  # the groups in the order of the layers: each reads what the output matrix of its layer has added to
+        downs = {s.index: s for s in self.matrices if s.index in groups}
+        for index in sorted(downs):
+            order.append((downs[index], groups[index]))
+        if len(order) != self.layers:
+            raise Refused(f"The graph has {self.layers} layers of attention and {len(order)} feed-forward parts that this tool knows.")
+        for layer, (down, group) in enumerate(order):
+            p, wide = f"{layer}.", self.shape(down)[1]
+            unknown = {k for _, kinds in group for k in kinds & ACTIVATIONS} - {"LOGISTIC"}
+            if unknown:
+                raise Refused(f"The feed-forward part of layer {layer} uses {min(unknown)}; this tool writes only the one with SiLU.")
+            if len(group) == 1 and self.shape(group[0][0])[0] == 2 * wide:
+                parts = self.cut(group[0][0], self._kind_in_feed_forward)
+                if not holds(parts, {"gate": wide, "up": wide}):
+                    raise Refused(f"The feed-forward part of layer {layer} does not cut its joined matrix into gate and up.")
+                for n in ("gate", "up"):
+                    self.name(p + n, group[0][0], rows=parts[n])
+            elif len(group) == 2 and sum("LOGISTIC" in kinds for _, kinds in group) == 1:
+                for s, kinds in group:
+                    self.name(p + ("gate" if "LOGISTIC" in kinds else "up"), s)
+            else:
+                raise Refused(f"The feed-forward part of layer {layer} is not made of the matrices gate, up and down.")
+            self.name(p + "down", down)
+
+    def norms(self):
+        """A gain belongs to the matrices that read it, or, where a norm stands behind a part, to the one matrix it follows."""
+        back = {s.index: name for name, s in self.steps.items() if not name.endswith("_bias")}
+        between = {}  # the gains that stand behind a layer and in front of the next one
+        for index, value in self.gains.items():
+            step = self.flow.steps[index]
+            _, met, values = self.flow.forward(step.outputs, self.stop)
+            ahead = {back.get(s.index, "?") for s in met if s.index not in self.gains}
+            ports = {self.flow.outputs[x] for x in values if x in self.flow.outputs}
+            _, behind, before = self.flow.backward([x for x in step.inputs if x != value], self.stop)
+            stream = any(self.flow.inputs.get(n) in before for n in ("tokens", "embeddings"))  # it sees the sum of all layers
+            behind = {back.get(s.index, "?") for s in behind}
+            kinds = {n.split(".")[-1] for n in ahead}
+            if len(behind) == 1 and not stream and min(behind).endswith((".o", ".down")):
+                layer, part = min(behind).split(".")
+                name = f"{layer}.{'attn' if part == 'o' else 'ffn'}_post_norm"
+            elif ahead == {"head"}:
+                name = "norm"
+            elif len(ahead) == 1 and kinds == {"o"}:
+                layer = min(ahead).split(".")[0]
+                name = f"{layer}.{'kn' if ports else 'qn'}"
+                if any(p.startswith("kv_cache_v") for p in ports) and len(ports) == 1:
+                    raise Refused(f"Layer {layer} has a norm on its values, which this tool does not write.")
+            elif kinds <= {"q", "k", "v"} and len({n.split(".")[0] for n in ahead}) == 1:
+                name = f"{min(ahead).split('.')[0]}.in_norm"
+            elif kinds <= {"gate", "up"} and len({n.split(".")[0] for n in ahead}) == 1 and kinds:
+                name = f"{min(ahead).split('.')[0]}.post_norm"
+            elif not ahead and behind - {"?"}:  # no matrix reads it, only the norms of the layers behind it
+                between[max(int(n.split(".")[0]) for n in behind - {"?"})] = value
+                continue
+            else:
+                raise Refused(f"The graph multiplies its hidden state by a row of numbers, {self.flow.tensors[value].name.strip(';').split('/')[-1]}, whose part is not known.")
+            self.name(name, step, value)
+        for layer, value in between.items():
+            if "norm" not in self.tensors or self.flow.tensors[value].place != self.flow.tensors[self.tensors["norm"]].place:
+                raise Refused(f"The graph has a norm of its own between layer {layer} and layer {layer + 1}, which this tool does not write.")
+        self.norms_between = tuple(sorted(between))
+
+    def table(self):
+        for s in self.flow.steps:
+            if s.kind in ("EMBEDDING_LOOKUP", "GATHER"):
+                for x in s.inputs:
+                    if x in self.flow.fixed and len(self.flow.tensors[x].shape) == 2 and s.outputs[0] in self.tokens:
+                        self.name("embed", s, x)
+
+    def complete(self):
+        named = {s.index for s in self.steps.values()}
+        if left := [s for s in self.matrices if s.index not in named]:
+            shape = " x ".join(map(str, self.shape(left[0])))
+            raise Refused(f"The graph has {len(left)} matrices whose part in the model is not known, the first of size {shape}.")
+        for index, value in self.biases.items():
+            if value not in self.flow.fixed or np.any(self.flow.values(value)):
+                name = next(n for n, s in self.steps.items() if s.index == index)
+                raise Refused(f"The matrix {name} has a bias; this tool knows a bias on q, k and v only.")
+        behind = "0.attn_post_norm" in self.tensors
+        front = ("attn_post_norm", "ffn_post_norm") if behind else ("in_norm", "post_norm")
+        want = {f"{i}.{n}" for i in range(self.layers) for n in ("q", "k", "v", "o", "gate", "up", "down", *front)} | {"norm", "head"}
+        own = {"qn", "kn"} if "0.qn" in self.tensors else set()
+        own |= {"q_bias", "k_bias", "v_bias"} if "0.q_bias" in self.tensors else set()
+        want |= {f"{i}.{n}" for i in range(self.layers) for n in own}
+        if "tokens" in self.flow.inputs:
+            want.add("embed")
+        if missing := want - set(self.tensors):
+            raise Refused(f"The weight {min(missing)} was not found in the graph.")
+        if extra := set(self.tensors) - want:
+            raise Refused(f"The graph has the weight {min(extra)}, but not in every layer.")
+        self.norms_behind = behind
