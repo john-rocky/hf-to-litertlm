@@ -534,6 +534,21 @@
     "group": 3,
     "recipe": "REPRODUCE.md#wevisone-vl-4b--wevisone-vl-2bs-layout-at-the-4bs-widths-10244-wide-image-rows-an-int4-decoder-with-the-gpu-kv-cache-composites-2026-11-10"
   },
+  "NVIDIA-Nemotron-3.5-Lightning-30B-A3B": {
+    "task": "chat, thinking, tool calls",
+    "group": 1,
+    "recipe": "REPRODUCE.md#nvidia-nemotron-35-lightning-30b-a3b-for-litert-lm-0210-int4-experts-int8-for-the-other-linear-layers-and-the-token-table-2026-12-23"
+  },
+  "North-Mini-Code-1.0": {
+    "task": "code, tool calls, thinking",
+    "group": 1,
+    "recipe": "north_mini_k2_mova_work/README.md"
+  },
+  "K2-Horizon-MoVA-36B-A4B": {
+    "task": "chat, thinking, tool calls",
+    "group": 1,
+    "recipe": "north_mini_k2_mova_work/README.md"
+  },
   "NVIDIA-Nemotron-3.5-Bolt-E4B": {
     "task": "chat, optional thinking",
     "group": 2,

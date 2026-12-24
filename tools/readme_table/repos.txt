@@ -122,3 +122,6 @@ mlboydaisuke/qwen3_asr_1.7b_ko-LiteRT
 mlboydaisuke/MiniCPM5-15B-A2.5B-GPU-LiteRT
 litert-community/MiniTranslator-2B
 litert-community/Nemotron-Labs-Cascade-3-30B-A3B
+litert-community/NVIDIA-Nemotron-3.5-Lightning-30B-A3B
+litert-community/North-Mini-Code-1.0
+litert-community/K2-Horizon-MoVA-36B-A4B

@@ -107,6 +107,8 @@ def slug(heading):
 def check_link(link, anchors):
     if link.startswith("cards/"):
         return os.path.exists(os.path.join(ROOT, link))
+    if link.endswith("/README.md"):  # a folder with the steps
+        return os.path.exists(os.path.join(ROOT, link))
     if link.startswith("REPRODUCE.md#"):
         return link.split("#", 1)[1] in anchors
     return False
