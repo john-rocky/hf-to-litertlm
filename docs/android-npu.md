@@ -20,8 +20,9 @@ phone (§3, App wiring), and its CLI compiles one only when given `--litert_comp
 
 ## 1. The 10 runtime libraries
 
-JIT needs ten `.so` files in `jniLibs/arm64-v8a/`. The six dispatch libraries alone are
-**not enough** — that set runs precompiled models but cannot compile on device.
+With LiteRT 2.2.0, the version verified here, JIT needs ten `.so` files in
+`jniLibs/arm64-v8a/`. The six dispatch libraries alone are **not enough** — that set runs
+precompiled models but cannot compile on device.
 
 | file | from | size (B) | sha256 (first 12) |
 |---|---|---:|---|
@@ -30,30 +31,51 @@ JIT needs ten `.so` files in `jniLibs/arm64-v8a/`. The six dispatch libraries al
 | `libQnnSaver.so` | QAIRT SDK, `aarch64-android` | 809,832 | `d26d8002da0f` |
 | `libQnnHtpV81CalculatorStub.so` | QAIRT SDK, `aarch64-android` | 250,904 | `3567bc848ae1` |
 | `libLiteRtDispatch_Qualcomm.so` | `litert_npu_runtime_libraries*.zip` | 445,576 | `c4abfff6c99e` |
-| `libQnnHtp.so` | `litert_npu_runtime_libraries*.zip` | 3,664,480 | `c0488f2df879` |
-| `libQnnHtpPrepare.so` | `litert_npu_runtime_libraries*.zip` | 86,301,344 | `9988ce10ffee` |
-| `libQnnHtpV81Skel.so` | `litert_npu_runtime_libraries*.zip` | 12,322,384 | `0b4fa7419e72` |
-| `libQnnHtpV81Stub.so` | `litert_npu_runtime_libraries*.zip` | 771,024 | `479da62bd52b` |
-| `libQnnSystem.so` | `litert_npu_runtime_libraries*.zip` | 3,931,536 | `077a8b20a53b` |
+| `libQnnHtp.so` | QAIRT SDK, `aarch64-android` | 3,664,480 | `c0488f2df879` |
+| `libQnnHtpPrepare.so` | QAIRT SDK, `aarch64-android` | 86,301,344 | `9988ce10ffee` |
+| `libQnnHtpV81Skel.so` | QAIRT SDK, `hexagon-v81/unsigned` | 12,322,384 | `0b4fa7419e72` |
+| `libQnnHtpV81Stub.so` | QAIRT SDK, `aarch64-android` | 771,024 | `479da62bd52b` |
+| `libQnnSystem.so` | QAIRT SDK, `aarch64-android` | 3,931,536 | `077a8b20a53b` |
 
 Where to get them:
 
-- The LiteRT zips are release assets on
+- **Up to LiteRT 2.2.0**, the LiteRT zips are release assets on
   [github.com/google-ai-edge/LiteRT/releases](https://github.com/google-ai-edge/LiteRT/releases).
   The compiler plugin is **only** in the `_jit` variant of the zip — the plain
   `litert_npu_runtime_libraries.zip` does not contain it. Pick the `qualcomm_runtime_v81/`
-  folder for Hexagon v81 devices.
-- QAIRT (Qualcomm AI Runtime SDK) is Qualcomm's download; the three extra libraries are in
-  its `lib/aarch64-android/` directory. Hashes above are from QAIRT 2.47.0.
+  folder for Hexagon v81 devices. Qualcomm's own libraries are not in the zip: its script
+  `fetch_qualcomm_library.sh` downloads them into the same folders (in 2.2.0, all but
+  `libQnnHtpV81CalculatorStub.so`).
+- **LiteRT 2.3.0 and later** have no such zips. The dispatch library and the compiler plugin
+  come in the Maven package `com.google.ai.edge.litert:litert-npu-runtime-qualcomm`, in the
+  same version as LiteRT. For Qualcomm's own libraries, run `fetch_qualcomm_library_jit.sh` from
+  [LiteRT's sample app](https://github.com/google-ai-edge/litert-samples/tree/main/samples/litert/image_segmentation/kotlin_npu/android/litert_npu_runtime_libraries).
+  For Hexagon v81, take what it puts into `qualcomm_runtime_common/`, `qualcomm_runtime_htp/`
+  and `qualcomm_runtime_v81/`. The script beside it, `fetch_qualcomm_library.sh`, leaves out
+  the three libraries that are only needed for compiling on the phone.
+- **Qualcomm's libraries must be at least as new as those your LiteRT was built with:**
+  QAIRT 2.50.0 for LiteRT 2.3.x, 2.52.0 for 2.4.x, 2.53.0 for 2.5.0. Both scripts download
+  2.50.0.260828 (as of 24 December 2026). So for LiteRT 2.4.x, change `QAIRT_URL` and
+  `QAIRT_CONTENT_DIR` in the script to 2.52.0.261104, for 2.5.0 to 2.53.0.261127. With older
+  libraries the NPU does not start, and the log says so, for LiteRT 2.5.0 with QAIRT 2.50.0:
+  `Qnn System library version 1.14.0 is mismatched. The minimum supported version is 1.16.0.`
+  Newer ones are accepted, with a warning. (These numbers are read from LiteRT's source and its
+  published libraries; we have not tried the older ones on a phone.)
+- QAIRT (Qualcomm AI Runtime SDK) is Qualcomm's download. In the table, the sizes and hashes of
+  the two LiteRT libraries are those of LiteRT 2.2.0, the other eight those of QAIRT 2.47.0.
+
+Let Android unpack the libraries: set `packaging { jniLibs { useLegacyPackaging = true } }` in
+the app's Gradle file. LiteRT looks for its own two as files in a folder.
 
 `libQnnHtpPrepare.so` (82 MB) is the on-device compiler itself — that is the APK size cost
 of JIT.
 
-⚠ **`libQnnSaver.so` is the one everyone forgets.** Without it, the compiler plugin fails
-to `dlopen`, and LiteRT rounds the error up to
+⚠ With LiteRT 2.2.0, **`libQnnSaver.so` is the one everyone forgets.** Without it, the
+compiler plugin fails to `dlopen`, and LiteRT rounds the error up to
 `Failed to apply compiler plugins: No compiler plugin found`. The real cause appears only
 as one W-level log line:
 `dlopen failed: library "libQnnSaver.so" not found: needed by libLiteRtCompilerPlugin_Qualcomm.so`.
+Since LiteRT 2.3.0 the plugin is no longer linked against it.
 
 ---
 
@@ -313,9 +335,8 @@ Measured on the audio encoder of ibm-granite/granite-speech-5.0-2b (log-mel fron
 
 ## 5. License note on the `.so` files — summary, not legal advice
 
-The ten libraries are Qualcomm's proprietary binaries (three straight from the QAIRT SDK;
-the rest repackaged in the LiteRT release zips). Our reading of the QAIRT license — a
-summary, not legal advice: **bundling them inside your own application is the intended
-use; do not redistribute them standalone.** Download them from the sources in §1 under
-Qualcomm's own terms. This repo does not mirror them, and the SRQ bundles above contain
-none of them.
+Eight of the ten libraries are Qualcomm's proprietary binaries from the QAIRT SDK; the other
+two come from LiteRT. Our reading of the QAIRT license — a summary, not legal advice:
+**bundling Qualcomm's libraries inside your own application is the intended use; do not
+redistribute them standalone.** Download them from the sources in §1 under Qualcomm's own
+terms. This repo does not mirror them, and the SRQ bundles above contain none of them.
