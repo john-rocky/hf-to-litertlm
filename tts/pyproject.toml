@@ -16,6 +16,9 @@ dependencies = [
 
 [tool.uv]
 package = false
+# gradio 6.17.3 caps pillow<13 (fixed in gradio>=6.32, which needs
+# huggingface-hub>=1.16 and conflicts with the transformers==4.57.3 pin).
+override-dependencies = ["pillow>=13.0.0"]
 
 [tool.uv.sources]
 torch = { index = "pytorch-cpu" }
