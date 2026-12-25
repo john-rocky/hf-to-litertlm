@@ -33,11 +33,11 @@ def entry(id_, status, evidence=(), where="decode", **applies):
 
 FORMS = [
     entry(ONE, "default", [line([ONE], "webgpu", 100, 104, "few heads")], heads_per_key_head=[1, 7]),
-    entry(PRODUCTS, "default", [line([PRODUCTS], "webgpu", 163.8, 201.3), line([PRODUCTS], "webgpu", 408, 300, "few heads"), line([PRODUCTS], "metal", 211, 194),
-                                line([PRODUCTS], "opencl", 20, 19.8)], heads_per_key_head=[8, 1024]),
+    entry(PRODUCTS, "default", [line([PRODUCTS], "webgpu", 163.8, 201.3), line([PRODUCTS], "webgpu", 408, 300, "few heads"), line([PRODUCTS], "metal", 110, 100),
+                                line([PRODUCTS], "opencl", 100, 99)], heads_per_key_head=[8, 1024]),
     entry(ONE, "default", [line([ONE], "webgpu", 3000, 3300, timed="prompt")], where="prompt"),
     entry(ROWS, "switch", [line([ROWS], "webgpu", 163.8, 202.6)], paths=["webgpu"]),
-    entry("projection.split_v", "rejected", [line(["projection.split_v"], "webgpu", 6.1, 9.4, unit="ms")]),
+    entry("projection.split_v", "rejected", [line(["projection.split_v"], "webgpu", 5, 10, unit="ms")]),
 ]
 
 
@@ -146,8 +146,8 @@ class Forms(unittest.TestCase):
                 self.refused(f"{PRODUCTS}: a default needs a measured gain on webgpu", changed(1, **new))
 
     def test_a_default_must_not_lose(self):
-        self.refused(f"{PRODUCTS}: a default must not lose on opencl", changed(1, 3, after=18))
-        elsewhere = changed(1, 3, after=18)
+        self.refused(f"{PRODUCTS}: a default must not lose on opencl", changed(1, 3, after=90))
+        elsewhere = changed(1, 3, after=90)
         elsewhere[1]["applies"]["paths"] = ["webgpu"]  # where it is not the default, a loss says nothing against it
         self.load(elsewhere)
         self.refused(f"{PRODUCTS}: a default must not lose on webgpu", changed(1, 1, model="many heads"))
@@ -164,7 +164,7 @@ class Forms(unittest.TestCase):
 
     def test_a_default_for_one_path(self):
         """Without a name the path and the runtime of the head count. A default for another path needs its gain there."""
-        fast_on_metal = line([ONE], "metal", 194, 211, runtime="0.22.0.dev1")
+        fast_on_metal = line([ONE], "metal", 100, 110, runtime="0.22.0")
         two = [entry(PRODUCTS, "default", [line([PRODUCTS], "webgpu", 100, 120)], paths=["webgpu", "opencl"]), entry(ONE, "default", [fast_on_metal], paths=["metal"])]
         ledger = self.load(two)
         for path, want in ((None, "two_products"), ("webgpu", "two_products"), ("opencl", "two_products"), ("metal", "one_operator"), ("cpu", "two_products")):
@@ -175,16 +175,16 @@ class Forms(unittest.TestCase):
 
     def test_one_form_for_two_kinds_of_models(self):
         """The same form may stand twice when nothing can lie inside the limits of both; asked for by name, the entry for this model gives the reason."""
-        few, metal = line([ONE], "webgpu", 100, 104, "few heads"), line([ONE], "metal", 194, 211, runtime="0.22.0.dev1")
+        few, metal = line([ONE], "webgpu", 100, 104, "few heads"), line([ONE], "metal", 100, 110, runtime="0.22.0")
         both = [entry(ONE, "default", [few], heads_per_key_head=[1, 7]), entry(ONE, "default", [metal], heads_per_key_head=[8, 1024], paths=["metal"]),
                 entry(PRODUCTS, "default", [line([PRODUCTS], "webgpu", 163.8, 201.3)], heads_per_key_head=[8, 1024], paths=["webgpu", "opencl"])]
         ledger = self.load(both)
-        for config, path, want, words in ((EIGHT, None, "two_products", "163.8"), (EIGHT, "metal", "one_operator", "194"), (TWO, "metal", "one_operator", "100 to 104")):
+        for config, path, want, words in ((EIGHT, None, "two_products", "163.8"), (EIGHT, "metal", "one_operator", "100 to 110"), (TWO, "metal", "one_operator", "100 to 104")):
             form, reasons = forms.choose(config, "", 4, path=path, ledger=ledger)
             self.assertEqual(form["decode"], {"attention": want})
             self.assertIn(words, reasons[0])
         self.assertIn("100 to 104", forms.choose(TWO, "", 4, switches=[ONE], ledger=ledger)[1][0])
-        self.assertIn("194 to 211", forms.choose(EIGHT, "", 4, path="metal", switches=[ONE], ledger=ledger)[1][0])
+        self.assertIn("100 to 110", forms.choose(EIGHT, "", 4, path="metal", switches=[ONE], ledger=ledger)[1][0])
 
     def test_a_default_from_a_later_version(self):
         old, new = {"runtime": ["0.20.0", "0.22.0"]}, {"runtime": ["0.22.0", None]}

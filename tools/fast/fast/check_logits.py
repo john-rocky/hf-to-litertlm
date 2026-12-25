@@ -7,7 +7,7 @@ last slot of the cache. The slots behind the position in question hold the rest 
 
 The control asks one of these questions again with a wrong copy of the new graph: in one matrix the scales of every second row are
 1 % too large. If all of them were, a model with a norm behind this matrix would divide the fault out again. Where even this copy
-stays below the limit (4.6e-05 in one model of 52 layers), the limit is lowered to half of what it does: the comparison has to notice it."""
+stays below the limit, the limit is lowered to half of what it does: the comparison has to notice it."""
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np

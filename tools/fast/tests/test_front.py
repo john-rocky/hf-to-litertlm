@@ -1,7 +1,7 @@
 """Models whose layers get more than the vector of a token and its position: operators in front of the layers find the place of a token in a picture,
 and further vectors of a picture are added behind some layers (Qwen3-VL and what is made of it), or a table holds the angles of a picture at a fixed
 place (PaddleOCR-VL-1.8). The tool copies these operators, or looks up what they give for each position, and writes the layers anew. Small random
-files are written, read again and compared, the released engine answers with them, and wrong ones have to be refused. No download; about two minutes.
+files are written, read again and compared, the released runtime answers with them, and wrong ones have to be refused. No download; about two minutes.
 
     python -m unittest tests.test_front        or        python tests/test_front.py"""
 import json
@@ -249,7 +249,7 @@ class WithFront(unittest.TestCase):
                     self.assertRaisesRegex(Refused, "In front of its layers the graph prefill_.* makes something else", prove, table, only)
 
     def test_engine(self):
-        """The released engine gives the same scores with both files: the command `file` with its own test. The report has a sentence for each part."""
+        """The released runtime gives the same scores with both files: the command `file` with its own test. The report has a sentence for each part."""
         for name, how, forms in (("a wide input", dict(norms=True), []), ("a fixed place", dict(fixed=True), []), ("computed", dict(fixed=True), ["--form", "rotation.computed"])):
             with self.subTest(name):
                 report = self.old.with_name("report.json")

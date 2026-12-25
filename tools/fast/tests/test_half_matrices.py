@@ -1,6 +1,6 @@
 """Files whose matrices are floating point numbers of 16 bits. A CPU has no product with such a matrix, so a DEQUANTIZE stands in front of each. The
 tool reads the matrix behind it, joins what it joins elsewhere too, and puts a DEQUANTIZE in front of every matrix of the new graph.
-Small random files, and the released engine. No download; about a minute.
+Small random files, and the released runtime. No download; about a minute.
 
     python -m unittest tests.test_half_matrices        or        python tests/test_half_matrices.py"""
 import subprocess
@@ -58,7 +58,7 @@ class HalfMatrices(unittest.TestCase):
         self.assertEqual((again.old.config, again.before), (plan.old.config, again.after))
 
     def test_engine(self):
-        """The whole command: its test compares the 15 matrices one by one, and the scores that the released engine gives with both files."""
+        """The whole command: its test compares the 15 matrices one by one, and the scores that the released runtime gives with both files."""
         code, text = self.fast("file", self.old, self.new, "--threads", "2")
         self.assertEqual(code, 0, text)
         self.assertIn("all 16 matrices of the old file are in the new one", text)  # with the table of the tokens

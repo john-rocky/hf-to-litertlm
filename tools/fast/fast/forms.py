@@ -1,8 +1,8 @@
 """Chooses the form of a graph from the ledger forms.json, and says why.
 
 A form is one way to write one part of the graph. Its id is "part.name", for example "attention.one_operator". For each part the ledger
-holds its defaults, switches and rejected forms, each with the timings or source lines it rests on. Nothing about a form is decided in
-the code: a new timing is a new line in the ledger.
+holds its defaults, switches and rejected forms, with the timings or source lines they rest on, where there are any. Nothing about a form is
+decided in the code: a new timing is a new line in the ledger.
 
 The head of the ledger:
     release    for whom the defaults are chosen: the runtime that people use today, the GPU paths on which a default must have been measured
@@ -17,7 +17,7 @@ An entry of the ledger, under "forms":
                "activations" is a note in the head of the file (precision.py), "prompt" is which prompt graphs there are (prompt_lengths.py)
     where      "decode", "prompt" or "both"
     does       what it changes in the graph, one sentence
-    status     "default", "switch" (used only when it is asked for by name) or "rejected" (kept with its numbers, never written)
+    status     "default", "switch" (used only when it is asked for by name) or "rejected" (kept with the reason, never written)
                "model" records a part a model may have. It requires proofs, takes no limits, needs no timing and cannot be selected.
     applies    where it is the default, or where a switch may be used; a key that is missing sets no limit:
                    heads_per_key_head   [lowest, highest]
