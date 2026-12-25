@@ -1,0 +1,90 @@
+name: readers
+
+# Runs the manifest readers' tests against the shipped manifests in
+# manifest/examples/, and validates those manifests against the JSON schema.
+on:
+  push:
+    paths:
+      - "readers/**"
+      - "manifest/examples/**"
+      - "manifest/litertlm_manifest.schema.json"
+      - ".github/workflows/readers.yml"
+  pull_request:
+    paths:
+      - "readers/**"
+      - "manifest/examples/**"
+      - "manifest/litertlm_manifest.schema.json"
+      - ".github/workflows/readers.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: readers-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ts:
+    name: ts (Node 20)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: readers/ts
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 20
+      # package-lock.json is gitignored for this package, so `npm ci` has no
+      # lockfile to read; `npm install` resolves the one devDependency (typescript).
+      - run: npm install --no-audit --no-fund
+      # `npm test` = tsc build + node --test
+      - run: npm test
+
+  dart:
+    name: dart (stable)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: readers/dart
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dart-lang/setup-dart@v1
+        with:
+          sdk: stable
+      - run: dart pub get
+      - run: dart test
+
+  python:
+    name: python (${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.14"]
+    defaults:
+      run:
+        working-directory: readers/python
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python-version }}
+      - run: python3 -m unittest
+
+  schema:
+    name: schema (draft-07)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 20
+      # ajv-formats supplies the `date` format the schema uses; --strict=false
+      # because the schema uses union `type` arrays (e.g. prefill_tps).
+      - name: Validate manifest/examples/ against the schema
+        run: >
+          npx --yes -p ajv-cli@5.0.0 -p ajv-formats@2.1.1
+          ajv validate --strict=false -c ajv-formats
+          -s manifest/litertlm_manifest.schema.json
+          -d "manifest/examples/*.json"
