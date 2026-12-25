@@ -25,7 +25,7 @@ def form_name(text):
     if place:
         from .inplace import forms_in_place
 
-        if name in forms_in_place():
+        if name == "head.int4" or name in forms_in_place():
             raise argparse.ArgumentTypeError(f"{name} goes into all graphs of a file at once; ask for it without {place}: in front of it")
     return text
 
@@ -38,5 +38,16 @@ def add_forms(parser):
     parser.add_argument("--why", action="store_true", help="give the reason for each chosen form, with its timing, and what has not been timed")
 
 
+def add_in_place(parser):
+    parser.add_argument("--in-place", action="store_true", help="apply supported edits to the existing graphs without rebuilding the decoder")
+
+
 def add_threads(parser):
     parser.add_argument("--threads", type=above_zero, default=min(8, os.cpu_count() or 1), metavar="N", help="threads of the processor for the test; default here: %(default)s")
+
+
+def add_original(parser, writes=True):
+    parser.set_defaults(change=None)
+    parser.add_argument("--original", metavar="PATH", help="original checkpoint folder or repository for --form head.int4")
+    if writes:
+        parser.add_argument("--keep-table", action="store_true", help="with --form head.int4: a token table that shares its numbers with the output matrix keeps them, and the file holds both")

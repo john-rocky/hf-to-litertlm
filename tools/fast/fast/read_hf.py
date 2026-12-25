@@ -6,6 +6,7 @@ What config.json means is settled in hf_config.py. Here the checkpoint has to ho
 tensor that is missing, one of another shape and one that nobody asked for all end the work with one sentence.
 """
 import json
+import math
 import struct
 from dataclasses import dataclass
 from pathlib import Path
@@ -75,6 +76,8 @@ class Vector(Matrix):
         return b""
 
 
+
+
 def read_header(path):
     """{tensor: (type, shape, place in the file)} of one safetensors file. A file that was cut off is found here."""
     size = path.stat().st_size if path.is_file() else 0
@@ -88,7 +91,17 @@ def read_header(path):
     try:
         header = json.loads(text)
         header.pop("__metadata__", None)
-        places = sorted(tuple(x["data_offsets"]) for x in header.values())
+        # File length alone cannot keep a read from crossing into the next tensor.
+        places = []
+        for name, x in header.items():
+            begin, end = x["data_offsets"]
+            kind, shape = x["dtype"], x["shape"]
+            if not all(type(n) is int and n >= 0 for n in (begin, end, *shape)) or end < begin:
+                raise ValueError
+            if kind in NUMBERS and end - begin != math.prod(shape) * np.dtype(NUMBERS[kind]).itemsize:
+                raise Unusable(f"The byte range of {name} in {path.name} does not fit its shape and type. Re-download or re-export this shard.")
+            places.append((begin, end))
+        places.sort()
     except (ValueError, KeyError, TypeError, AttributeError):
         raise Unusable(f"The list of tensors at the beginning of {path.name} is damaged. Download the file again.") from None
     if any(begin < end for (_, end), (begin, _) in zip(places, places[1:])):
@@ -189,13 +202,8 @@ class Checkpoint:
         name = self.prefix + tensor
         if tensor not in self.tensors:
             raise Refused(f"The checkpoint has no {name}.")
-        path, kind, there, offset = self.tensors[tensor]
-        if tuple(there) != whole:
-            raise Refused(f"{name} has the shape {there}; config.json asks for {list(whole)}.")
-        if kind not in NUMBERS:
-            raise Refused(f"{name} is stored as {kind}; this tool reads {', '.join(NUMBERS)}.")
         self.used.add(tensor)
-        return Weight(path, name, kind, shape, offset + first * whole[-1] * np.dtype(NUMBERS[kind]).itemsize, factor)
+        return weight_at(name, self.tensors[tensor], first, whole, shape, factor)
 
     def tie(self, shape):
         """The last matrix is the token table. Some checkpoints hold it a second time, and then the two have to be the same."""
@@ -234,3 +242,49 @@ def read_model(folder, context=None):
     weights = {k: w for k, w in found.items() if len(w.shape) == 2}
     vectors = {k: Vector(w) for k, w in found.items() if len(w.shape) == 1}
     return Original(c["model_type"], config, weights, vectors, notes(c, whole))
+
+
+def weight_at(name, entry, first, whole, shape, factor):
+    path, kind, there, offset = entry
+    if tuple(there) != whole:
+        raise Refused(f"{name} has the shape {there}; config.json asks for {list(whole)}.")
+    if kind not in NUMBERS:
+        raise Refused(f"{name} is stored as {kind}; this tool reads {', '.join(NUMBERS)}.")
+    return Weight(path, name, kind, shape, offset + first * whole[-1] * np.dtype(NUMBERS[kind]).itemsize, factor)
+
+
+def read_head(source, shape):
+    """Only the matrix of the scores. The index tells us which shard to fetch before we open any of them."""
+    folder = source.folder
+    outer, _ = language_part(read_json(folder, "config.json"))
+    c = outer.get("text_config", outer)
+    kind = TYPES.get(c.get("model_type"))
+    ties = {v for d in (outer, c) if (v := d.get("tie_word_embeddings")) is not None}
+    if len(ties) > 1:
+        raise Refused("The outer and text model settings disagree on whether the output weights share the token table. Use a checkpoint with consistent tie_word_embeddings settings.")
+    listed = read_index(folder) if (folder / INDEX).is_file() and source.read != [ONE] else None
+    names = listed
+    if listed is None:
+        source.get_weights(lambda text: None, only=source.read[0])
+        names = read_header(folder / source.read[0])
+    heads = (ENDS["head"], "language_model.lm_head.weight", "model.language_model.lm_head.weight")
+    tables = (ENDS["embed"], "language_model.model.embed_tokens.weight", "model.language_model.embed_tokens.weight")
+    tied = next(iter(ties), kind.tied if kind else not set(heads).intersection(names))
+    candidates = [n for n in (tables if tied else heads) if n in names]
+    if len(candidates) != 1:
+        what = "token table" if tied else "output matrix"
+        raise Refused(f"Expected one recognized {what}, found {len(candidates)}. Use the original checkpoint with its matching configuration and weights.")
+    name = candidates[0]
+    file = listed[name] if listed else source.read[0]
+    if Path(file).name != file or not file.endswith(".safetensors"):
+        raise Refused(f"{INDEX} points {name} to {file!r}, which is not a safetensors shard name in the model folder. Use the index and shards from the same checkpoint revision.")
+    if listed:
+        source.get_weights(lambda text: None, only=file)
+        names = read_header(folder / file)
+        if name not in names:
+            raise Refused(f"{file} is missing {name}, which {INDEX} lists there. Use the index and shards from the same checkpoint revision.")
+    size = (c.get("vocab_size", shape[0]), c.get("hidden_size", shape[1]))
+    if size != shape or tuple(names[name][1]) != shape:
+        raise Refused(f"OLD expects output weights of shape {shape}, the checkpoint declares {size}, and {name} has shape {tuple(names[name][1])}. Use --original with the checkpoint that produced OLD.")
+    factor = factors(c).get("head", 1.0) if kind else 1.0
+    return weight_at(name, (folder / file, *names[name]), 0, shape, shape, factor)

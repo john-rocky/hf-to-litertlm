@@ -24,6 +24,8 @@ from fast.rewrite import Rewrite  # noqa: E402
 
 def fast(*arguments):
     """(exit code, everything that was printed)"""
+    if arguments[0] in ("file", "test") and "--gpu" not in arguments and "--no-gpu" not in arguments:
+        arguments = (*arguments, "--no-gpu")
     command = [sys.executable, "-B", str(HERE.parent / "fast.py"), *map(str, arguments)]
     done = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     return done.returncode, done.stdout
@@ -136,14 +138,14 @@ class Asked(Folder):
         code, text = fast("look", self.old)
         self.assertEqual((code, "in 32-bit numbers" in text), (0, True), text)
         code, text, report = self.write("--form", "activations.fp16")
-        self.assertEqual((code, report["test"]["passed"], "unchecked nothing is wrong so far" in text), (1, True, True), text)
+        self.assertEqual((code, report["test"]["passed"], "unchecked GPU verification is incomplete" in text), (1, True, True), text)
         self.assertEqual(self.left(), ["new.unchecked.litertlm", "old.litertlm", "plain.litertlm", "report.json"])
         new = next(s for s in Container(self.folder / "new.unchecked.litertlm").sections if s.kind == "TFLiteModel")
         self.assertEqual(new.items["prefer_activation_type"], "fp16")
         for name in ("new.unchecked.litertlm", "report.json"):
             (self.folder / name).unlink()
         code, text, report = self.write("--form", "activations.fp16", "--no-test")  # nobody asked for the test, and still only a GPU can tell
-        self.assertEqual((code, report["test"], "unchecked nothing is wrong so far" in text, "not tested" in text), (1, "not run", True, False), text)
+        self.assertEqual((code, report["test"], "unchecked GPU verification is incomplete" in text, "Answer checks did not run" in text), (1, "not run", True, False), text)
         self.assertEqual(self.left(), ["new.unchecked.litertlm", "old.litertlm", "plain.litertlm", "report.json"])
 
 

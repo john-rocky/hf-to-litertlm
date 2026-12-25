@@ -25,7 +25,7 @@ from .reference import decoder
 
 PLACES = 96
 FIRST = 24  # so many tokens stand in front of the first place
-FEWEST = 24  # places; a file with room for fewer is not compared
+FEWEST = 30  # places; fewer show nothing
 SPARE = 8  # places of the context that stay free
 FLOOR = 0.5  # of the places. The least that a right file gave: 0.69, a model of 135 million weights with 4 bits
 ROWS = 1024  # rows of a matrix that a thread takes at once
@@ -37,7 +37,7 @@ def compare_agreement(path, original, threads):
 
     length = min(2 * PLACES + FIRST, original.config.cache - SPARE)
     if length < FIRST + 2 * FEWEST:
-        return Line(True, f"not compared: a text of {FIRST + 2 * FEWEST} tokens has no room in this file")
+        return Line(True, f"not compared: a text of {FIRST + 2 * FEWEST} tokens has no room in this file", {"shown": False})
     command = [sys.executable, "-m", __name__, str(Path(path).resolve()), str(threads), str(length)]
     for _ in range(2):
         done = subprocess.run(command, capture_output=True, text=True, cwd=Path(__file__).resolve().parents[1])
@@ -48,9 +48,10 @@ def compare_agreement(path, original, threads):
         reason = error_line(done.stderr)[:200]
         text = f"the runtime does not get through the file: {reason} (exit {done.returncode})"
         return not_finished(why_stopped(done.stderr, text)) if was_stopped(done.returncode, done.stderr) else Line(False, text)
+    if len(found["picks"]) < FEWEST:
+        text = f"Next-token agreement was skipped. The passage has too few token-preserving split points ({len(found['picks'])} found, {FEWEST} needed)."
+        return Line(True, text, {"found": len(found["picks"]), "shown": False})
     vocabulary, picks = Vocabulary(File(path)), found["picks"]
-    if not picks:
-        return Line(True, "not compared: the tokenizer of this file does not cut an English text at the same places twice")
     tokens = vocabulary.beginning + found["tokens"]  # the runtime puts this one in front by itself
     places = [len(vocabulary.beginning) + place for place in found["places"]]
     wanted = next_scores(original, tokens, threads)[[place - 1 for place in places]].argmax(1).tolist()
@@ -92,6 +93,18 @@ def next_scores(original, tokens, threads):
     return last
 
 
+def pieces(tokenize, detokenize, tokens):
+    """[(start, end)]: where a text can be cut so that each piece, read by itself, becomes the same tokens again. Some tokenizers begin every
+    text as a new word; there a piece can not start in the middle of one, so what is left has to stay the same as well."""
+    same = lambda start, end: start == end or tokenize(detokenize(tokens[start:end])) == tokens[start:end]
+    found, start = [], 0
+    for end in range(FIRST, len(tokens) + 1):
+        if end >= start + 2 and same(start, end) and same(end, len(tokens)):
+            found.append((start, end))
+            start = end
+    return found
+
+
 def main(path, threads, length):
     import litert_lm as lm
 
@@ -100,14 +113,10 @@ def main(path, threads, length):
         path, backend=lm.Backend.CPU(thread_count=int(threads)), max_num_tokens=512, cache_dir=cache, enable_ynnpack=False
     ) as engine:
         tokens = engine.tokenize(TEXT)[: int(length)]
-        places, picks, at = [], [], 0
+        places, picks = [], []
         with engine.create_session(apply_prompt_template=False, sampler_config=greedy, max_output_tokens=1) as base:
-            for end in range(FIRST, len(tokens) + 1, 2):
-                part = engine.detokenize(tokens[at:end])
-                if engine.tokenize(part) != tokens[at:end]:
-                    continue  # cut elsewhere: the text up to here would become other tokens
-                base.run_prefill([part])
-                at = end
+            for start, end in pieces(engine.tokenize, engine.detokenize, tokens):
+                base.run_prefill([engine.detokenize(tokens[start:end])])
                 with base.clone() as copy:
                     picks.append(copy.run_decode().texts[0])
                 places.append(end)

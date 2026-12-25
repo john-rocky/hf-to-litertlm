@@ -198,7 +198,8 @@ def for_weights(old, new):
     before, after = Container(old.path), Container(new.path)
     section = next(s for s in after.sections if s.begin == new.decoder.begin)
     original = next(s for s in before.sections if s.begin == old.decoder.begin)
-    if not precision.fact(original) or section.items.get(precision.NOTE) != precision.HALF:
+    form = precision.changed_form(original.items.get(precision.NOTE), section.items.get(precision.NOTE))
+    if not form or (form == precision.FORM and not precision.fact(original)):
         return new
     restored = Restored(open_graph(after, section))
     if not restored.rows:

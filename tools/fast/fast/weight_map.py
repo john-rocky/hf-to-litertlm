@@ -1,14 +1,11 @@
-"""Where every stored number of the old file lies in the new one.
+"""Byte ranges for matched weights or constants, with hashes for file sections.
 
-The map names ranges of bytes in both files. A program that knows nothing about graphs can check it: read the ranges of an entry from both
-files, put them together in their order, and compare the hashes. With the list of sections it can also show that nothing else was changed:
+Read and join each entry's ranges in order to compare its hashes across the two files.
+In-place maps match constants of at least 1,024 bytes. A head.int4 report lists the replaced head's ranges separately.
 
-    sections      every section of the old and of the new file, and whether it was copied byte for byte
-    weights       every matrix, row of gains and list of scales that the new graph reads, with its ranges in both files. `bits` says how wide a
-                  number is; numbers of 4 and 8 bits have an entry "scales" under the same name (0: these have none, or a constant of their own)
-    not_carried   larger constants of the old graph that the new file does not hold as they were, such as a table of angles or a mask
-
-Every byte in a section of weights of the new file lies in a range of `weights` or is a zero between two of them.
+    sections      each section of both files with its hashes and whether the hashes match
+    weights       ranges in both files for matched numbers and scales, with entries labeled by weight or constant name
+    not_carried   large constants of the old graph outside the copied sections and matched weight ranges
 """
 import hashlib
 import re

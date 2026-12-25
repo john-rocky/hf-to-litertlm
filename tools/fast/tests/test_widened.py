@@ -59,7 +59,7 @@ class Widened(unittest.TestCase):
 
     def lines(self, code):
         """{name of a line of the test: what it says}"""
-        done = subprocess.run([sys.executable, "-B", HERE.parent / "fast.py", "test", self.old, self.new, "--threads", "2"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        done = subprocess.run([sys.executable, "-B", HERE.parent / "fast.py", "test", self.old, self.new, "--threads", "2", "--no-gpu"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         self.assertEqual(done.returncode, code, done.stdout)
         return {line.split()[0]: line for line in done.stdout.splitlines() if line.strip()}
 

@@ -44,8 +44,8 @@ class StoredMatrix(Stored):
         self.tensor, self.source = tensor, graph.model.source
         whole = tensor.shape if len(tensor.shape) == 2 else (1, int(np.prod(tensor.shape)))
         self.shape = self._take(runs, whole[0]), whole[1]
-        if tensor.type not in ("FLOAT32", "FLOAT16", "INT8", "INT4"):
-            raise Refused(f"The weights are stored as {tensor.type}; this tool takes 4 bits, 8 bits and floating point numbers.")
+        if tensor.type not in ("FLOAT32", "FLOAT16", "INT8", "INT4", "INT2"):
+            raise Refused(f"The weights are stored as {tensor.type}; this tool takes 2 bits, 4 bits, 8 bits and floating point numbers.")
         self.bits = BITS[tensor.type]
         self.at, count, self.section = tensor.place
         if count * 8 != whole[0] * whole[1] * self.bits or whole[1] * self.bits % 8:
@@ -59,9 +59,23 @@ class StoredMatrix(Stored):
         q = self.tensor.quantization
         if q is None:
             raise Unusable(f"the weight {self.tensor.name} has no scales")
+        if self.bits == 2:
+            if len(self.tensor.shape) != 2 or q.number(4, "B") not in (0, BLOCKWISE) or q.number(6):
+                raise Refused("INT2 needs a matrix with scales for whole rows or blocks.")
+            if q.vector(3)[1] not in (0, whole[0]) or np.any(q.numbers(3, "<i8")):
+                raise Refused("INT2 needs zero points of zero.")
+            self.zeros = bool(q.vector(3)[1])
         if q.number(4, "B") == BLOCKWISE:
             details = q.table(5)
+            if self.bits == 2 and (details is None or not 0 <= details.number(0) < len(graph.tensors)):
+                raise Refused("The block scales of an INT2 matrix are missing.")
             scale, self.block = graph.tensors[details.number(0)], details.number(2)
+            if self.bits == 2:
+                if details.number(1) != -1 or self.block != 128 or q.vector(2)[1] or self.zeros:
+                    raise Refused("INT2 blocks need 128 columns and no zero points.")
+                if scale.shape != (whole[0], whole[1] // 128) or scale.table.number(5, "?") or not scale.place:
+                    raise Refused("INT2 block scales must be a constant table of shape [rows, columns / 128].")
+                self.external_scales = bool(scale.table.number(10, "I"))
             if details.number(1) > 0 or details.vector(3)[1] or self.block < 1 or whole[1] % self.block:
                 raise Refused("The weights have blocks of a kind that this tool does not know.")
             if scale.type not in ("FLOAT16", "FLOAT32"):

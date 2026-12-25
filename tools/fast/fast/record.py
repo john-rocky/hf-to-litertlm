@@ -70,7 +70,9 @@ class Config:
     passing_norm: bool = False       # the body of the old file's odml.qkv_norm_rope computes the constant norm as well
 
     conv_layers, conv_length, extra_norms, position_window = (), 0, False, False
-    linear_heads, channel_gates = 0, False
+    linear_heads, channel_gates, basis = 0, False, 0
+    mamba_heads, parallel_attention = 0, False
+    expert_layers, shared_layers = (), ()
 
     def __post_init__(self):
         if min(self.heads, self.kv_heads, self.head_dim) < 1 or not self.theta > 0:
@@ -112,6 +114,10 @@ class Config:
 
     @classmethod
     def from_dict(cls, d):
+        if cls is Config and "expert_layers" in d:
+            return (ExpertLinearConfig if "linear_heads" in d else ExpertConfig).from_dict(d)
+        if cls is Config and "mamba_heads" in d:
+            return MambaConfig.from_dict(d)
         if cls is Config and "linear_heads" in d:
             return LinearConfig.from_dict(d)
         if cls is Config and "conv_layers" in d:
@@ -126,7 +132,7 @@ class Matrix:
     """One weight matrix, rows first, as the FULLY_CONNECTED operator takes it. A norm's gain is a Matrix of one row with 32 bits.
 
     shape       (rows, columns)
-    bits        4 or 8 (signed, zero point 0), 16 or 32 (floating point)
+    bits        2, 4 or 8 (signed, zero point 0), 16 or 32 (floating point)
     block       columns that share one scale; 0 = one scale a row
     scale_bits  16 or 32, how the scales are stored; 0 for floating point matrices
     """
@@ -137,7 +143,7 @@ class Matrix:
     scale_bits: int = 32
 
     def codes(self, start, count):
-        """The stored numbers of whole rows as bytes. 4 bits: two values a byte, the first one in the low half."""
+        """The stored numbers of whole rows as bytes. Two or four signed codes per byte, low bits first."""
         raise NotImplementedError
 
     def scales(self, start, count):
@@ -180,11 +186,13 @@ class LinearConfig(Config):
     channel_gates: bool = False
     gate_groups: tuple = ("z", "b", "a")
     log_rate: bool = False  # a_log in the file, with minus exp(a_log) computed in the graph
+    basis: int = 0  # width of the shared change of basis, zero when there is none
+    z_gain: bool = False  # a row that multiplies the input to z alone
     linear_mean: bool = False  # q and k are normalized by the mean square and scaled afterwards
 
     def as_dict(self):
         fields = super().as_dict()
-        for name in ("log_rate", "linear_mean"):
+        for name in ("log_rate", "linear_mean", "z_gain", "basis"):
             if not fields[name]:
                 del fields[name]
         return fields
@@ -210,3 +218,57 @@ class LinearConfig(Config):
 
     def states(self, layer):
         return tuple(f"kv_cache_{self.state_prefix}{kind}_{layer}" for kind in "cr")
+
+
+@dataclass(frozen=True)
+class ExpertConfig(Config):
+    """The layers with a router. A shared layer also has a dense part, optionally gated."""
+
+    expert_layers: tuple = ()
+    shared_layers: tuple = ()
+    gated_shared: tuple = ()
+    shared_width: int = 0
+    channel_gates: bool = False
+
+
+@dataclass(frozen=True)
+class ExpertLinearConfig(LinearConfig):
+    expert_layers: tuple = ()
+    shared_layers: tuple = ()
+    gated_shared: tuple = ()
+    shared_width: int = 0
+
+
+@dataclass(frozen=True)
+class MambaConfig(Config):
+    """A Mamba projection holds z, convolution channels and time, in that order."""
+
+    conv_layers: tuple = ()
+    mamba_heads: int = 0
+    mamba_width: int = 0
+    state_size: int = 0
+    groups: int = 1
+    parallel_attention: bool = False
+    mamba_norm: bool = True
+    gate_scale: float = 1.
+    down_scale: float = 1.
+    conv_length = 4
+
+    def __post_init__(self):
+        super().__post_init__()
+        layers = set(range(self.layers))
+        if not self.conv_layers or tuple(sorted(set(self.conv_layers))) != self.conv_layers or not set(self.conv_layers) <= layers:
+            raise ValueError("list the Mamba layers once each in order")
+        if (set(self.conv_layers) == layers) != self.parallel_attention:
+            raise ValueError("give attention its own layers or put it beside Mamba in every layer")
+        if min(self.mamba_heads, self.groups) < 1 or self.mamba_heads % self.groups:
+            raise ValueError("the number of Mamba heads must be a multiple of the number of groups")
+        if any(n < 16 or n & (n-1) for n in (self.mamba_width, self.state_size)):
+            raise ValueError("the two Mamba head widths must be powers of two of at least 16")
+
+    @property
+    def channels(self):
+        return self.mamba_heads * self.mamba_width + 2 * self.groups * self.state_size
+
+    def states(self, layer):
+        return tuple(f"kv_cache_m{kind}_{layer}" for kind in "cr")

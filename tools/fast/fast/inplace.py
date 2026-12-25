@@ -17,7 +17,7 @@ from typing import Callable, NamedTuple
 
 import numpy as np
 
-from . import contract, conv_state, empty_places, lift, linear, linear_counts, linear_rows, precision
+from . import contract, conv_state, empty_places, forms as ledger, lift, linear, linear_counts, linear_rows, norms, precision
 from .check_inplace import ABOUT, PROMPT, SCORES, Claim, compare_files, compare_graphs, only_prompt_ends
 from .container import Container
 from .errors import Refused
@@ -199,6 +199,16 @@ EDITS = [
         linear.NAME,
     ),
     Edit(
+        "rms_norm",
+        "Replace supported RMS-normalization sequences with a single odml.rms_norm operator.",
+        norms.find,
+        norms.change,
+        norms.only_norms,
+        ledger.OLDEST_RUNTIME,
+        ledger.NORM,
+        norms.NAME,
+    ),
+    Edit(
         "conv_state",
         "The state of each short convolution lies the way that a GPU takes it since LiteRT-LM 0.20.0. The old file does not open on a GPU there.",
         conv_state.find,
@@ -212,7 +222,7 @@ EDITS = [
 
 def forms_in_place():
     """The names of the forms that need no graph written anew."""
-    return {precision.FORM} | {edit.form for edit in EDITS if edit.form}
+    return precision.NOTES.keys() | {edit.form for edit in EDITS if edit.form}
 
 
 # The plan
@@ -229,42 +239,74 @@ def find_decoder(container):
     return models[0]
 
 
-def plan_edits(container, forms=()):
+def plan_edits(container, forms=(), head=False, path=None):
     """`forms`: names of edits that somebody asks for."""
-    return Plan(container, forms)
+    return Plan(container, forms, without=ledger.in_place_without(path), head=head)
 
 
-def plan_of_pair(old, new):
+def edit_claims(edit, skim, found):
+    """An RMS norm inside a previously claimed block belongs to that block."""
+    if edit.form != ledger.NORM:
+        return edit.find(skim)
+    covered = {}
+    for _, claims in found:
+        for name, claim in claims.items():
+            covered[name] = covered.get(name, frozenset()) | claim.gone
+    return edit.find(skim, covered)
+
+
+def plan_of_pair(old, new, head=False):
     """The plan that should have made `new` from `old`. Whether it did, plan.check(new) says. The two files tell which forms were asked for."""
     a, b = Container(old), Container(new)
-    asked = [precision.FORM] if find_decoder(a).items.get(precision.NOTE) != find_decoder(b).items.get(precision.NOTE) else []
+    activation = precision.changed_form(*(find_decoder(c).items.get(precision.NOTE) for c in (a, b)))
+    asked = [activation] if activation else []
     before, after = (Skim(Model(c.source, find_decoder(c).begin)) for c in (a, b))
     names = {edit.form for edit in EDITS if edit.form}
-    return Plan(a, asked + [edit.form for edit in EDITS if edit.form and edit.find(before) and not edit.find(after)], without=names)
+    found = []
+    for edit in EDITS:
+        if edit.form and (claims := edit_claims(edit, before, found)) and not edit.find(after):
+            found.append((edit, claims))
+            asked.append(edit.form)
+    return Plan(a, asked, without=names, head=head)
 
 
 class Plan:
-    def __init__(self, container, forms=(), without=()):
+    def __init__(self, container, forms=(), without=(), head=False):
         """`without`: names of edits that are not made by themselves, but only where `forms` has them."""
+        activation = precision.requested(forms)
         self.container, self.section = container, find_decoder(container)
         self.skim = Skim(Model(container.source, self.section.begin))
-        if self.section.items.get(precision.NOTE) == precision.HALF:
+        self.already_lifted = False
+        if precision.plain_half(self.section):
             # The plain layer reader can mistake the extra factors for a change to the model.
-            if precision.FORM in forms or any(t.text(3).startswith(lift.PREFIX.decode()) for g in self.skim.model._subgraphs for t in g.tables(0)):
+            self.already_lifted = lift.already_lifted(self.skim.model)
+            if activation != precision.ACCUM and (activation or self.already_lifted):
                 raise lift.Unsafe("The decoder already asks for 16-bit floats. This tool leaves its scales and operators as they are.")
         if "decode" not in self.skim.signatures:
             raise no_decoder(container.sections)
+        if activation == precision.ACCUM and any(port.startswith("kv_cache_mr_") for port, _ in self.skim.signatures["decode"].inputs):
+            from .mamba import requires_full
+
+            raise requires_full(activation)
         for note in self.skim.model.table.tables(6):
             if note.text(0) not in NOTES:
                 raise Refused(f"The graph has the note `{note.text(0)}`, which may name operators by their numbers, and an edit changes those.")
-        every = [(edit, claims) for edit in EDITS if (claims := edit.find(self.skim))]
-        found = [(edit, claims) for edit, claims in every if edit.form in forms or not edit.asked and edit.form not in without]
-        self.notes = self._precision(forms)
-        if idle := sorted(set(forms) - {precision.FORM} - {edit.form for edit, _ in found}):
+        every, found = [], []
+        for edit in EDITS:
+            if edit.form == ledger.NORM and edit.form in without and edit.form not in forms:
+                continue
+            if claims := edit_claims(edit, self.skim, found):
+                every.append((edit, claims))
+                if edit.form in forms or not edit.asked and edit.form not in without:
+                    found.append((edit, claims))
+        if unknown := sorted(set(forms) - forms_in_place()):
+            raise Refused(f"{', '.join(unknown)} needs a graph that is written anew, and this tool does not know all layers of this model.")
+        self.notes = precision.notes_for(self.section, self.skim, activation) if activation else {}
+        if idle := sorted(set(forms) - precision.NOTES.keys() - {edit.form for edit, _ in found}):
             raise Refused(f"{', '.join(idle)} was asked for, and this file has nothing that it could change.")
         self.facts = [x for x in (conv_state.fact(self.skim), empty_places.fact(self.container, self.skim), unread_scores(self.skim), precision.fact(self.section)) if x]
         self.facts += [f"Only for those who ask, with --form {edit.form}: {edit.what}" for edit, _ in every if edit.asked and edit.form not in forms]
-        if not found and not self.notes:
+        if not found and not self.notes and not head:
             raise NothingToEdit(" ".join(["The prompt graphs of this file end at the caches already; there is nothing that can be edited in place.", *self.facts]))
         self.facts += [x for x in [other_senses(container)] if x]
         self.found, self.claims, self.order = found, {}, {}
@@ -273,8 +315,10 @@ class Plan:
             self.claims[name], self.order[name] = together(count, [claims[name] for _, claims in found if name in claims])
         self.edits = [{"name": edit.name, "what": edit.what} for edit, _ in found]
         self.runtime = max((edit.runtime for edit, _ in found if edit.runtime), key=version, default="")
+        self.activation_runtime = precision.oldest_runtime(activation)
+        self.runtime = max(self.runtime, self.activation_runtime, key=version)
         if self.notes:
-            self.edits.append({"name": precision.FORM, "what": precision.WHAT, "warning": precision.WARNING})
+            self.edits.append({"name": activation, "what": precision.what(self.section, activation), "warning": precision.WARNING})
         self.lifts = lift.inspect(container, self.section) if self.notes else None
         self.report = {}
         # A cut can drop a reader and a join can change the power. Check the final rows while planning.
@@ -282,16 +326,6 @@ class Plan:
         if self.notes:
             self.facts.append(lift.fact(self.lifts.rows if self.lifts else 0))
         self.report.update(self._report())
-
-    def _precision(self, forms):
-        """The notes of the header that change."""
-        if unknown := sorted(set(forms) - forms_in_place()):
-            raise Refused(f"{', '.join(unknown)} needs a graph that is written anew, and this tool does not know all layers of this model.")
-        if precision.FORM not in forms:
-            return {}
-        if reason := precision.why_not(self.section, self.skim):
-            raise Refused(reason)
-        return {precision.NOTE: precision.HALF}
 
     @cached_property
     def operators(self):
@@ -346,7 +380,8 @@ class Plan:
                     self.report["bytes_saved"] += self.lifts.graph.size - sum(map(len, new))
             data = self.container.data(s) if new is None else new
             if self.runtime and s.kind == ABOUT:
-                data = with_oldest_runtime(s.number, data, contract.oldest_runtime(Model(self.container.source, self.section.begin)))
+                first = contract.oldest_runtime(self.skim.model)
+                data = with_oldest_runtime(s.number, data, max(first, self.activation_runtime, key=version))
             out.append((s.number, notes | self.notes if s is self.section else notes, data))
         return out
 
@@ -428,9 +463,10 @@ class Plan:
         self.report["proof"] = compare_graphs(self.old, graph, self.claims)
         self.report["bytes_saved"] = saved + self.section.end - self.section.begin - size
 
-    def check(self, path):
+    def check(self, path, *, checked_embedder=False):
         """Reads the finished file and compares it with the old one: every section, every table, every number."""
-        result = compare_files(self.container, Container(path), find_decoder, self.claims, self.notes, self.runtime)
+        result = compare_files(self.container, Container(path), find_decoder, self.claims, self.notes, self.runtime,
+                               checked_embedder=checked_embedder, restore_lifts=not self.already_lifted)
         if self.lifts:
             result.update(lifted=True, what="Every code is unchanged and the graph undoes each change of scale exactly.")
         return result
@@ -446,8 +482,10 @@ class Plan:
         from .run_inplace import run_both
 
         result = run_both(self.container.source.name, path, threads, sorted({state for claim in self.claims.values() for state in claim.turned}))
-        if operators := " and ".join(edit.operator for edit, _ in self.found if edit.operator):
+        if operators := " and ".join(edit.operator for edit, _ in self.found if edit.operator and edit.operator != norms.NAME):
             result["answers"]["what"] += f"; a CPU ran the plain operators inside {operators}: what a GPU has in their place was compared with them by its formula, and a run on a GPU (--gpu) shows it"
+        if any(edit.form == ledger.NORM for edit, _ in self.found):
+            result["answers"]["what"] += ". The graph proof compared the RMS norm bodies with the kernel formula"
         if gpu:
             result["gpu"] = self.run_on_gpu(path, threads)
         return result | {"checked": not self.needs_gpu or bool(gpu and result["gpu"]["gpu"])}

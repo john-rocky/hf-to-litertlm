@@ -255,15 +255,36 @@ def _another_answer(a, b):
 
 
 def run_both(old, new, threads=4, turned=()):
-    """Both comparisons. The library may lack an operator that the runtime brings along itself; then the scores must do for the caches."""
+    """Both CPU checks must see the same verified copies for an INT2 model."""
+    from .int2 import NOTE, copies, in_container
+
+    if not in_container(Container(old)):
+        return _run_both(old, new, threads, turned)
+    with copies(old, new) as paths:
+        try:
+            result = _run_both(*paths, threads, turned)
+        except NotFinished as why:
+            raise NotFinished(f"{NOTE}. {why}", why.again) from why
+        except (Refused, Unusable) as why:
+            raise Refused(f"{NOTE}. {why}") from why
+    for name in ("states", "answers"):
+        line = result[name]
+        text = line["what"]
+        line["what"] = f"{NOTE}. {text[:1].upper()}{text[1:]}"
+        line["int2_copies"] = True
+    return result
+
+
+def _run_both(old, new, threads, turned):
+    """The library may lack an operator that the runtime brings along itself; then the scores must do for the caches."""
     try:
         progress.step("the check states: every graph of both files runs on this CPU", progress.BY_SIZE)
         states = same_states(old, new, threads, turned)
     except NoSuchOperator as why:
         states = {"what": str(why), "passed": None}
     progress.step("the check answers: the released runtime answers with both files on this CPU", progress.BY_SIZE)
-    answers = same_answers(old, new, threads)
     sizes, slots = sizes_of(new)
+    answers = same_answers(old, new, threads)
     ran = called(sizes, answers["prompts"], room_for(sizes, slots, ROOM))
     if missing := [name for name in sizes if name not in ran]:
         answers["what"] += f"; {not_reached(missing)}"

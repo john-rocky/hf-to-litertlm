@@ -44,14 +44,18 @@ class Limits:
             kernels += [(kernel, "prompt") for kernel in _kernels(program.sub.tensors[op.inputs[0]].shape[2], causal)]
         return kernels
 
-    def look(self, question, op, causal, values, pool):
+    def look(self, question, op, causal, values, pool, prompt=None, reads=None):
         """`op` is an odml.sdpa_transposed that has just run, and `values` hold its inputs and results."""
         q, k, v, mask = (values[int(i)] for i in op.inputs[:4])
         kernels = self.kernels(question.program, (op, causal))
+        if not kernels and not prompt:
+            return
+        layer = next(int(name.rsplit("_", 1)[1]) for name, i in question.program.outputs.items() if i == op.inputs[1])
+        if prompt:
+            kernels += prompt.get(layer, [])
         if not kernels:
             return
         end = question.start + question.count
-        layer = next(int(name.rsplit("_", 1)[1]) for name, i in question.program.outputs.items() if i == op.inputs[1])
         heads, group = k.shape[1], q.shape[1] // k.shape[1]
         allowed = mask[..., :end] if mask.dtype == bool else mask[..., :end] > -1
         allowed = np.broadcast_to(allowed[0], (*q.shape[1:3], end))
@@ -69,7 +73,7 @@ class Limits:
                 self.lowest[path, part] = min(self.lowest.get((path, part), 0.0), lowest)
                 for row, score, gap in rows_off:
                     position = question.start + (first + row if question.count > 1 else 0)
-                    text, token = self.reads(position)
+                    text, token = (reads or self.reads)(position)
                     if gap > self.faults.get((path, part, text), {"difference": 0})["difference"]:
                         fault = {"path": path, "part": part, "layer": layer, "lowest_score": score, "limit": limit, "difference": gap}
                         self.faults[path, part, text] = fault | {"position": position, "text": text, "token": token}
@@ -98,6 +102,19 @@ def _kernels(rows, causal):
     if rows > 2:
         return [(METAL, HIDE_METAL, False), (OTHERS, HIDE_OTHERS, False)]
     return [] if causal else [(METAL, CUT_METAL, True)]  # a causal operator gets no mask there, and then nothing is cut
+
+
+def prompt_kernels(programs):
+    """The old prompt kernels by layer, for use with scores from the graph for one token."""
+    layers = {}
+    for program in programs:
+        outputs = {i: int(n.rsplit("_", 1)[1]) for n, i in program.outputs.items() if n.startswith("kv_cache_k_")}
+        for group in program.attentions.values():
+            for op, causal in group:
+                layer = outputs[op.inputs[1]]
+                kernels = layers.setdefault(layer, {})
+                kernels.update(dict.fromkeys((kernel, "prompt") for kernel in _kernels(program.sub.tensors[op.inputs[0]].shape[2], causal)))
+    return {layer: list(kernels) for layer, kernels in layers.items()}
 
 
 WHERE = {  # the kinds of text, the most common one first

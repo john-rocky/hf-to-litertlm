@@ -57,7 +57,7 @@ class EqualGain(unittest.TestCase):
 
     def test_file(self):
         old, new = write_file(self.folder / "old.litertlm", NORMS, 1.0), self.folder / "new.litertlm"
-        code, text = run("file", old, new, "--threads", "2")
+        code, text = run("file", old, new, "--threads", "2", "--no-gpu")
         self.assertEqual(code, 0, text)
 
     def test_model(self):

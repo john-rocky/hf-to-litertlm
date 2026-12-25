@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .errors import Unusable
-from .read_hf import weight_files
+from .read_hf import ADAPTER, INDEX, ONE, weight_files
 
 SMALL = ["*.json", "*.jinja"]
 FOLDERS = ["*/*"]  # other forms of the model
@@ -27,18 +27,18 @@ class Source:
     sizes: dict | None = None                 # {file: bytes} in the repository; None for a folder of the user
     read: list = field(default_factory=list)  # the files of weights that the work reads
 
-    def missing(self):
+    def missing(self, only=None):
         """The files of weights that are not on this machine yet. A model that is not whole, or that is there twice, is refused here."""
-        self.read = weight_files(self.folder, self.sizes)
+        self.read = weight_files(self.folder, self.sizes) if only is None else [only]
         if self.sizes is None:
             return []
         if lost := [f for f in self.read if f not in self.sizes]:
             raise Unusable(f"{self.name} is not complete on Hugging Face: its list of weights names {lost[0]}, and there is no such file.")
         return [f for f in self.read if not (self.folder / f).is_file()]
 
-    def get_weights(self, tell):
+    def get_weights(self, tell, only=None):
         """Fetches what is missing. `tell` gets one sentence with the size before."""
-        missing = self.missing()
+        missing = self.missing(only)
         if not missing:
             return
         size, free = sum(self.sizes[f] or 0 for f in missing), shutil.disk_usage(self.folder).free
@@ -69,7 +69,7 @@ def files_in_words(names):
     return names[0] if len(names) == 1 else f"{len(names)} files of weights"
 
 
-def find_model(model):
+def find_model(model, head=False):
     """The Source of a model, with its small files on this machine."""
     if Path(model).is_dir():
         source = Source(Path(model), model)
@@ -77,6 +77,12 @@ def find_model(model):
         source = ask_server(model)
     else:
         raise Unusable(f"{model} is neither a folder nor a name on Hugging Face such as owner/model.")
+    if head:
+        names = set(source.sizes) if source.sizes is not None else {p.name for p in source.folder.iterdir()}
+        files = [name for name in names if name.endswith(".safetensors")]
+        if len(files) == 1 and not names.intersection((INDEX, ONE, *ADAPTER)):
+            source.missing(files[0])
+            return source
     source.missing()
     return source
 

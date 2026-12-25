@@ -15,6 +15,7 @@ import jinja2.ext
 import jinja2.sandbox
 
 from .errors import Refused
+from .tool_calls import FIRST, NAME, RESULT, TOOL, call, find_form
 
 FRONT = """\
 {#- The runtime hands the content of a message over as a list of parts; the template below expects text. -#}
@@ -55,14 +56,16 @@ NO_THOUGHTS = """\
 {%- set messages = plain.messages -%}
 """
 ANSWER_AT_ONCE = "{%- set enable_thinking = enable_thinking | default(false) -%}\n"
-# The runtime writes a talk twice, up to the last answer and with the next question behind it, and hands on what is new. Some templates
-# write the last answer in another way than an earlier one. So the first text is written with a question behind it too, and cut off there.
-NEXT = "(the next question)"
+# The runtime writes a talk twice, up to the last answer and with the next message behind it, and hands on what is new. Some templates
+# write the last answer in another way than an earlier one. So the first text is written with a message behind it too, and cut off there.
+NEXT = "(the next message)"
 OPEN_END = """\
-{%%- set ends_with_answer = (messages | last).role == 'assistant' and not add_generation_prompt -%%}
-{%%- if ends_with_answer -%%}{%%- set messages = messages + [dict(role='user', content=%s)] -%%}{%%- endif -%%}
+{%%- set cut_at = '' -%%}
+{%%- if (messages | last).role == 'assistant' and not add_generation_prompt -%%}%s{%%- endif -%%}
 {%%- set talk -%%}%s{%% endset -%%}
-{{- talk.split(%s)[0] if ends_with_answer else talk -}}"""
+{{- talk.split(cut_at)[0] if cut_at else talk -}}"""
+BEHIND_ANSWER = "{%%- set cut_at = %s -%%}{%%- set messages = messages + [dict(role='user', content=%s)] -%%}"
+BEHIND_CALL = "{%%- set cut_at = %s -%%}{%%- set messages = messages + [dict(role='tool', name=(messages | last).tool_calls[0].function.name, content=%s)] -%%}"
 
 QUESTION, ANSWER = "What is the capital of France?", "The capital of France is Paris."
 USER, ASSISTANT = {"role": "user", "content": QUESTION}, {"role": "assistant", "content": ANSWER}
@@ -75,6 +78,9 @@ TALKS = {
     "a second question": [USER, ASSISTANT, AGAIN],
     "a system message and a second question": [SYSTEM, USER, ASSISTANT, AGAIN],
 }
+WITH_A_TOOL = {"a question with a tool": [USER]}
+WITH_A_CALL = {"the answer of a tool": [USER, call(FIRST), RESULT], "a question behind the answer of a tool": [USER, call(FIRST), RESULT, ASSISTANT, AGAIN]}
+SWITCHES = {}, {"enable_thinking": True}, {"enable_thinking": False}
 
 
 class TemplateError(Exception):
@@ -161,13 +167,16 @@ def none_is_no_list(template, name):
 
 def parts(messages):
     """The messages as the runtime hands them over."""
-    return [{**m, "content": [{"type": "text", "text": m["content"]}]} for m in messages]
+    part = lambda m: {"type": "tool_response", "name": m["name"], "response": json.loads(m["content"])} if m["role"] == "tool" else {"type": "text", "text": m["content"]}
+    return [{**m, "content": [part(m)]} for m in messages]
 
 
 def marks_of_thought(template, prompt):
     """(what stands in front of the thoughts, what ends them), or None. `prompt` asks for an answer with thoughts; most templates open them there."""
     if opened := re.search(r"<([^<>/\s]*think[^<>/\s]*)>\n?$", prompt):
         return opened[0], f"</{opened[1]}>"
+    if "[THINK]" in prompt:  # Ministral Reasoning: the system message tells the model to use these
+        return "[THINK]", "[/THINK]"
     return ("<think>", "</think>") if "<think>" in template else None
 
 
@@ -189,21 +198,33 @@ class Chat:
         body = re.sub(r"tojson\(\s*ensure_ascii\s*=\s*[Ff]alse\s*\)", "tojson", in_words_of_the_runtime(with_first_space(without_marks(template))))
         if starts_again:
             body = CUT_START % (body.removesuffix("\n"), len(self.start))
-        self.answer_end = self.after_answer()
-        self.template = self.for_the_runtime(front, body, [])
-        if self.difference():
-            self.template = self.for_the_runtime(front, body, [x for x in NONE if re.search(rf"\b{x}\b", template)])
+        self.answer_end = self.opening([USER, ASSISTANT], ANSWER)
+        self.calls = find_form(self.written_call) if re.search(r"\btools\b", template) else None
+        self.template = self.for_the_runtime(front, body)
+        if self.calls and (self.difference(self.tool_cases()) or self.stops_behind([USER], call(FIRST), RESULT) or self.stops_behind([USER, call(FIRST), RESULT], ASSISTANT, AGAIN)):
+            self.calls = None
+            self.template = self.for_the_runtime(front, body)
+        self.offers_tools = bool(self.tool_cases()) and not self.difference(self.tool_cases())
 
-    def for_the_runtime(self, front, body, nothing):
-        """The template of the file. Without tools or documents the library gives the template none for them, and the runtime does not name them
-        at all. Most templates take both; `nothing` lists the names that have to be none."""
+    def for_the_runtime(self, front, body):
+        """Build the runtime template. If it differs on the comparison cases, retry with defaults for referenced optional variables such as tools or documents."""
+        self.template = self.with_open_end(front, body, [])
+        if self.difference():
+            return self.with_open_end(front, body, [x for x in NONE if re.search(rf"\b{x}\b", self.author)])
+        return self.template
+
+    def with_open_end(self, front, body, nothing):
+        """`nothing` lists the names that have to be none."""
         front = FRONT + "".join(NOTHING % (x, x) for x in nothing) + front
         for x in nothing:
             body = none_is_no_list(body, x)
         self.template = front + body
-        if self.second_question_fails() and (opening := self.question_opening()):
-            word = lambda text: json.dumps(text, ensure_ascii=False)
-            return front + OPEN_END % (word(NEXT), body.removesuffix("\n"), word(opening + NEXT))
+        question = self.second_question_fails() and self.opening([USER, ASSISTANT], ANSWER, AGAIN)
+        result = self.calls and self.stops_behind([USER], call(FIRST), RESULT) and self.opening([USER, call(FIRST)], self.calls.end, RESULT)
+        lines = [text % tuple(json.dumps(x, ensure_ascii=False) for x in (opening + NEXT, NEXT)) if opening else "" for text, opening in ((BEHIND_CALL, result), (BEHIND_ANSWER, question))]
+        if question or result:
+            inside = f"{{%- if (messages | last).tool_calls -%}}{lines[0]}{{%- else -%}}{lines[1]}{{%- endif -%}}" if self.calls else lines[1]
+            return front + OPEN_END % (inside, body.removesuffix("\n"))
         return self.template
 
     def prompt(self, messages, **context):
@@ -225,17 +246,25 @@ class Chat:
         except TemplateError:
             return False
 
-    def after_answer(self):
-        """The text that ends an answer."""
-        return self.prompt([USER, ASSISTANT], add_generation_prompt=False).rpartition(ANSWER)[2]
-
-    def question_opening(self):
-        """What stands between the end of an answer and the next question, or None when the template takes no second question."""
+    def written_call(self, answer):
+        """An answer that calls a tool, as the author's template writes it, or None when it refuses that."""
         try:
-            between = self.prompt([USER, ASSISTANT, AGAIN], add_generation_prompt=False).rpartition(ANSWER)[2].partition(AGAIN["content"])[0]
+            return self.prompt([USER, answer], tools=[TOOL], add_generation_prompt=False).rpartition(QUESTION)[2]
         except TemplateError:
             return None
-        ours, theirs = (re.findall(r"<[^<>]*>|\[[^\[\]]*\]|[^<\[]+|.", text) for text in (between, self.answer_end))
+
+    def opening(self, talk, end, follow=None):
+        """What stands between the end of an answer and the message that follows, or None when the template takes no such message. Without
+        `follow`: the text that ends the answer. `end` is the last thing that the model itself writes there."""
+        given = {"add_generation_prompt": False} | ({"tools": [TOOL]} if "tool_calls" in talk[-1] else {})
+        last = self.prompt(talk, **given).rpartition(end)[2]
+        if follow is None:
+            return last
+        try:
+            between = self.prompt([*talk, follow], **given).rpartition(end)[2].partition(follow["content"])[0]
+        except TemplateError:
+            return None
+        ours, theirs = (re.findall(r"<[^<>]*>|\[[^\[\]]*\]|[^<\[]+|.", text) for text in (between, last))
         same = next((i for i, (a, b) in enumerate(zip(ours, theirs)) if a != b), min(len(ours), len(theirs)))
         return "".join(ours[same:])
 
@@ -246,21 +275,39 @@ class Chat:
         text = self.prompt(messages, **context)
         return text[len(self.start) :] if self.begins else text
 
-    def cases(self):
+    def cases(self, talks=TALKS, **given):
         """[(what it is, messages, context, prompt)] for every conversation that the author's template takes."""
         found = []
-        for what, messages in TALKS.items():
-            for context in ({}, {"enable_thinking": True}, {"enable_thinking": False}) if self.can_think else ({},):
+        for what, messages in talks.items():
+            for context in SWITCHES if self.can_think else ({},):
                 name = what if not context else f"{what}, thinking {'on' if context['enable_thinking'] else 'off'}"
                 try:
-                    found.append((name, messages, context, self.expected(messages, **context)))
+                    found.append((name, messages, context | given, self.expected(messages, **context, **given)))
                 except TemplateError:
                     continue
         return found
 
-    def difference(self):
+    def tool_cases(self):
+        """The same for conversations with a tool. Where the form of a call is not known, no call ever comes back to the template."""
+        if not re.search(r"\btools\b", self.author):
+            return []
+        return self.cases(WITH_A_TOOL | WITH_A_CALL if self.calls else WITH_A_TOOL, tools=[TOOL])
+
+    def other_thoughts(self):
+        """{effort: what ends the thoughts}: with some values of reasoning_effort a few models write other marks around their thoughts."""
+        found = {}
+        for effort in ("low", "medium", "high") if self.thought and "reasoning_effort" in self.author else ():
+            try:
+                marks = marks_of_thought(self.author, self.prompt([USER], reasoning_effort=effort))
+            except TemplateError:
+                continue
+            if marks and marks != self.thought:
+                found[effort] = marks[1]
+        return found
+
+    def difference(self, cases=None):
         """(what, the prompt of the file, the author's) for the first conversation that the two write differently, both with the same library."""
-        for what, messages, context, wanted in self.cases():
+        for what, messages, context, wanted in self.cases() if cases is None else cases:
             try:
                 got = render(self.template, parts(messages), add_generation_prompt=True, **context)
             except TemplateError as e:
@@ -277,16 +324,20 @@ class Chat:
             raise Refused(f"{text}. Give a template with --template FILE.")
 
     def second_question_fails(self):
-        """True when a longer talk, as the file writes it, does not begin with the shorter one. The runtime then stops at the second question.
+        return self.stops_behind([USER], ASSISTANT, AGAIN)
+
+    def stops_behind(self, talk, answer, follow):
+        """Return true if rendering fails, the first rendering omits the answer, or the continued rendering does not start with the first.
+        For tool calls, check for the tool name in place of the answer text.
 
         The runtime takes the thoughts out of an answer and gives them to the template apart. Many templates write them for the last answer only."""
-        answers = [ASSISTANT, ASSISTANT | A_THOUGHT] if self.thought else [ASSISTANT]
-        for answer, context in product(answers, ({}, {"enable_thinking": True}, {"enable_thinking": False})):
+        shown, given = (NAME, {"tools": [TOOL]}) if any("tool_calls" in m for m in (*talk, answer)) else (ANSWER, {})
+        for thoughts, context in product(({}, A_THOUGHT) if self.thought else ({},), SWITCHES):
             try:
-                before = render(self.template, parts([USER, answer]), add_generation_prompt=False, **context)
-                after = render(self.template, parts([USER, answer, AGAIN]), add_generation_prompt=True, **context)
+                before = render(self.template, parts([*talk, answer | thoughts]), add_generation_prompt=False, **context, **given)
+                after = render(self.template, parts([*talk, answer | thoughts, follow]), add_generation_prompt=True, **context, **given)
             except TemplateError:
                 return True
-            if ANSWER not in before or not after.startswith(before):
+            if shown not in before or not after.startswith(before):
                 return True
         return False

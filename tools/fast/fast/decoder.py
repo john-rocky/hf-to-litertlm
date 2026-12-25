@@ -13,7 +13,7 @@ from dataclasses import replace
 
 import numpy as np
 
-from . import convolutions, delta_block
+from . import basis, convolutions, delta_block, mamba_step
 from .graph import BOOL, FLOAT32, INT32, OP, Model, frequencies
 from .operators import HIDDEN_16, activated, cache_update, cut, heads_first, heads_last, layer_norm, live_range, mask_heads, mask_rows, own_frequencies
 from .operators import qkv_norm_rope, rms_norm, rope, runtime_bmm, sdpa, swiglu, turned_width
@@ -24,7 +24,7 @@ from .rotation import partial
 STILL = [1.0, 0.0, 0.0, 0.0]  # a number that does not turn: once itself, and nothing of its partner. A GPU keeps its numbers in groups of four
 
 
-def write_graph(config, form="published", lengths=(1024, 256, 64, 16, 4, 1), front=None):
+def write_graph(config, form="published", lengths=(1024, 256, 64, 16, 4, 1), front=None, experts=None):
     """`form` says how the parts of the graph are written: a name, or a dictionary as in parts.py. `front` holds the operators of an old graph that
     stand in front of its layers (front.py), for a Config that speaks of them."""
     prompt, decode = forms_of(form)
@@ -52,6 +52,7 @@ def write_graph(config, form="published", lengths=(1024, 256, 64, 16, 4, 1), fro
     model = Model()
     calls = [Call(model.graph(f"prefill_{t}"), config, prompt, t, front) for t in lengths] + [Call(model.graph("decode"), config, decode, front=front)]
     for call in calls:  # all signatures are declared by now, so the bodies of their operators come behind them
+        call.experts = experts
         call.build()
         model.signature(call.g, call.inputs, call.outputs)
     return model.serialize()
@@ -76,7 +77,7 @@ class Call:
 
     def __init__(self, graph, config, form, tokens=None, front=None):
         self.g, self.c, self.form, self.decode, self.t, self.front = graph, config, form, tokens is None, tokens or 1, front
-        self.inputs, self.outputs, self.allowed = {}, {}, {}
+        self.inputs, self.outputs, self.allowed, self.transformed = {}, {}, {}, {}
         self.stretched_layers = stretched_layers(config)
         self.partial = partial(config.frequencies) if config.frequency_layers and config.rope_gain == 1 and form.rotation != "written" else None
         if self.partial:
@@ -98,20 +99,38 @@ class Call:
             self.stretched = self.rotated and layer in self.stretched_layers
             last = layer == c.layers - 1 and not self.decode and self.form.end == "cache"
             x = self.norm_in_front(h, name + "in_norm")
+            parallel = c.parallel_attention
+            if c.mamba_heads and layer in c.conv_layers:
+                y = mamba_step.layer(self, layer, x, last)
+                if parallel and not last:
+                    other = self.linear(y, name + "mo", c.hidden)
             if c.linear_heads and layer in c.conv_layers:
                 y = delta_block.layer(self, layer, x)
-            elif layer in c.conv_layers:
+            elif layer in c.conv_layers and not c.mamba_heads:
                 y = self.convolution(layer, x)
-            else:
+            elif parallel or layer not in c.conv_layers:
                 q, k, v = self.project(x, name, with_q=not last)
                 k, v = self.remember(layer, k, v)
                 if not last:
                     y = self.attend(q, k, v, self.head_gate(x, name), near=layer in c.window_layers)
             if last:
                 return
-            h = g.add(h, self.norm_behind(self.linear(y, name + "o", c.hidden), name + "attn_post_norm"))
+            y = self.linear(y, name + "o", c.hidden)
+            h = g.add(h, self.norm_behind(g.add(other, y) if parallel else y, name + "attn_post_norm"))
             x = x if c.side_by_side else self.norm_in_front(h, name + "post_norm")
-            h = g.add(h, self.norm_behind(self.feed_forward(x, name), name + "ffn_post_norm"))
+            if layer in c.expert_layers:
+                branch = self.experts.parts[g.sub.name][layer]
+                if layer in c.shared_layers:
+                    dense = self.feed_forward(x, name, c.shared_width)
+                    if layer in c.gated_shared:
+                        gate = g.each(OP.LOGISTIC, self.linear(x, name + "shared_gate", 1))
+                        dense = g.multiply(dense, gate)
+                y = branch.copy(self.experts.tables, g, x, name)
+                if layer in c.shared_layers:
+                    y = g.add(dense, y)
+            else:
+                y = self.feed_forward(x, name)
+            h = g.add(h, self.norm_behind(y, name + "ffn_post_norm"))
             if layer in c.norms_between:
                 h = self.stream_norm(h, "norm")
             if layer in c.vectors_between:
@@ -132,6 +151,10 @@ class Call:
         self.outputs[name] = x
 
     def linear(self, x, name, rows, bias=False):
+        if self.c.basis and name.rpartition(".")[2] not in ("a", "b", "ba"):
+            if x not in self.transformed:
+                self.transformed[x] = basis.apply(self.g, x, self.c.basis)
+            x = self.transformed[x]
         weight = self.g.weight(name, [rows, self.g.shapes[x][-1]])
         return self.g.linear(x, weight, self.g.weight(name + "_bias", [rows])) if bias else self.g.linear(x, weight)
 
@@ -166,6 +189,9 @@ class Call:
         if c.input_width:
             h = self.copied.hidden
         h = self.scaled(h, c.embed_scale)
+        if self.decode and c.mamba_heads and c.unrotated:
+            # Even without rotation the runtime writes the next position on the GPU.
+            h = g.add(h, g.cast(g.op(OP.MINIMUM, [self.input_pos, g.integers([0])], [1], INT32)))  # no position is below 0
         # Cosine and sine, once for all layers of a kind: False for those that turn by theta, True for the stretched ones.
         self.waves = {}
         if self.form.rotation == "written" and len(self.stretched_layers) < c.layers:
@@ -494,11 +520,17 @@ class Call:
 
     # Feed-forward
 
-    def feed_forward(self, x, name):
+    def feed_forward(self, x, name, width=None):
         g, c = self.g, self.c
+        width = width or c.ffn
+        factor = c.gate_scale if c.mamba_heads else 1
         if self.form.feed_forward == "joined" and c.activation == "silu":
-            y = swiglu(g, self.linear(x, name + "gu", 2 * c.ffn))
+            row = self.linear(x, name + "gu", 2 * width)
+            if factor != 1:  # only the gate has it
+                row = g.multiply(row, g.constant(np.repeat([factor, 1], width), [2 * width]))
+            y = swiglu(g, row)
         else:
-            gate = activated(g, self.linear(x, name + "gate", c.ffn), c.activation)
-            y = g.multiply(gate, self.linear(x, name + "up", c.ffn))
-        return self.linear(y, name + "down", c.hidden)
+            gate = activated(g, self.scaled(self.linear(x, name + "gate", width), factor), c.activation)
+            y = g.multiply(gate, self.linear(x, name + "up", width))
+        out = self.linear(y, name + "down", c.hidden)
+        return self.scaled(out, c.down_scale) if c.mamba_heads else out

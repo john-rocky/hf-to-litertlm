@@ -53,7 +53,7 @@ class NormBetween(unittest.TestCase):
 
     def test_command(self):
         old, new = self.file("norm"), Path(self.folder.name) / "new.litertlm"
-        done = subprocess.run([sys.executable, str(HERE.parent / "fast.py"), "file", str(old), str(new), "--threads", "2"], capture_output=True, text=True)
+        done = subprocess.run([sys.executable, str(HERE.parent / "fast.py"), "file", str(old), str(new), "--threads", "2", "--no-gpu"], capture_output=True, text=True)
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assertEqual(read(new).config.norms_between, (0,))
 

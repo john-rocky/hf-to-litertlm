@@ -100,13 +100,13 @@ class Stopped(unittest.TestCase):
             write_tiny_file(old)
             broken.mkdir()
             (broken / "litert_lm.py").write_text("raise ModuleNotFoundError(\"No module named 'numpy'\")\n")
-            command = [sys.executable, "-B", str(HERE.parent / "fast.py"), "file", old, new, "--json", report, "--threads", "2"]
+            command = [sys.executable, "-B", str(HERE.parent / "fast.py"), "file", old, new, "--json", report, "--threads", "2", "--no-gpu"]
             done = subprocess.run([*map(str, command)], capture_output=True, text=True, env=os.environ | {"PYTHONPATH": str(broken)})
             self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
             self.assertRegex(done.stdout, "answers +STOPPED .*" + WORDS)
             waiting = new.with_name("new.unchecked.litertlm")
-            self.assertIn(f"Run it again: python fast.py test {old} {waiting}. If it passes, give the file its name.", done.stdout)
-            self.assertNotIn("no GPU has answered", done.stdout)
+            self.assertIn(f"Run it again with python fast.py test {old} {waiting}", done.stdout)
+            self.assertNotIn("GPU verification is incomplete", done.stdout)
             self.assertEqual(sorted(p.name for p in Path(folder).iterdir()), ["broken", "new.unchecked.litertlm", "old.litertlm", "report.json"])
             told = json.loads(report.read_text())
             self.assertEqual((told["exit"], told["test"]["finished"], told["output"]["path"]), (1, False, str(waiting)))
@@ -141,7 +141,7 @@ class FromOutside(unittest.TestCase):
         write_tiny_file(self.folder / "old.litertlm")
 
     def start(self):
-        command = [sys.executable, "-B", "-u", str(HERE.parent / "fast.py"), "file", "old.litertlm", "new.litertlm", "--threads", "2", "--json", "report.json"]
+        command = [sys.executable, "-B", "-u", str(HERE.parent / "fast.py"), "file", "old.litertlm", "new.litertlm", "--threads", "2", "--json", "report.json", "--no-gpu"]
         own = lambda: [signal.signal(s, signal.SIG_DFL if s != signal.SIGINT else signal.default_int_handler) for s in SIGNALS]  # a test in the background ignores them
         return subprocess.Popen(command, cwd=self.folder, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, preexec_fn=own)
 
@@ -167,7 +167,7 @@ class FromOutside(unittest.TestCase):
                 while not waiting.exists() and process.poll() is None:
                     time.sleep(0.01)
                 text, report, left = self.stopped(process, number)
-                self.assertIn("new.unchecked.litertlm is written, but it is not through its test. Test it with: python fast.py test old.litertlm", text)
+                self.assertIn("new.unchecked.litertlm remains unchecked. Run python fast.py test old.litertlm", text)
                 self.assertEqual((report["changed"], left), (True, ["new.unchecked.litertlm", "old.litertlm"]))
                 with self.start() as again:
                     self.assertIn("another run is testing it, or an earlier one was stopped", again.communicate()[0])

@@ -44,6 +44,8 @@ class HalfMatrices(unittest.TestCase):
             tiny_file.write_tiny_file(self.old, vectors=True)
 
     def fast(self, *arguments):
+        if arguments[0] in ("file", "test"):
+            arguments = (*arguments, "--no-gpu")
         done = subprocess.run([sys.executable, "-B", HERE.parent / "fast.py", *arguments], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         return done.returncode, done.stdout
 
@@ -101,11 +103,56 @@ class HalfMatrices(unittest.TestCase):
         self.assertEqual(len(check_file.File(self.new).decoder.model.externalBuffers), 1)
 
     def test_table_in_the_graph(self):
-        """A new graph that looks its tokens up by itself has a DEQUANTIZE in front of their table as well."""
+        """A GPU cannot look tokens up in a table of 16-bit floats."""
         code, text = self.fast("file", self.old, self.new, "--form", "input.tokens", "--threads", "2")
+        self.assertEqual(code, 3, text)
+        self.assertIn("The token table has 16-bit numbers, and a GPU does not look tokens up in such a table. "
+                      "Omit --form input.tokens to keep the separate token lookup.", text)
+        self.assertEqual(list(self.new.parent.iterdir()), [self.old])
+
+    def test_float_table_stays_in_the_graph_section(self):
+        """A GPU needs the 32-bit table in the decoder's graph section."""
+        def float_table(graph, name):
+            if name != "embed":
+                return PLAIN(graph, name)
+            codes, scales = graph.model.weights[name]
+            return graph.tensor(codes.shape, TYPE.FLOAT32, name, (codes * scales).astype("<f4").tobytes())
+
+        with mock.patch.object(tiny_file._Graph, "matrix", float_table):
+            tiny_file.write_tiny_file(self.old)
+        old = check_file.File(self.old).decoder
+        expected = old.stored(next(t for t in old.subgraph("decode").tensors if t.name == b"embed")).tobytes()
+
+        code, text = self.fast("file", self.old, self.new, "--threads", "2")
         self.assertEqual(code, 0, text)
-        self.assertIn("all 16 matrices of the old file are in the new one", text)
-        self.assertEqual(stored(self.new), ({"FLOAT16": 10}, 9))
+        file = check_file.File(self.new)
+        decoder = file.decoder
+        end = next(end for _, _, begin, end in file.sections if begin == decoder.begin)
+        self.assertIn("tokens", decoder.ports("decode")[0])
+        for signature in decoder.signatures:
+            with self.subTest(signature=signature):
+                graph = decoder.subgraph(signature)
+                lookup = next(o for o in graph.operators if decoder.name(o) == "EMBEDDING_LOOKUP")
+                table = graph.tensors[lookup.inputs[1]]
+                self.assertEqual((table.type, table.externalBuffer), (TYPE.FLOAT32, 0))
+                self.assertGreater(table.buffer, 0)
+                buffer = decoder.model.buffers[table.buffer]
+                self.assertLessEqual(decoder.begin + buffer.offset + buffer.size, end)
+                self.assertEqual(decoder.stored(table).tobytes(), expected)
+
+        plain = pack.Binder.bind
+
+        def outside_table(binder, graph, tensor, name):
+            if name != "embed":
+                return plain(binder, graph, tensor, name)
+            tensor.name, tensor.externalBuffer = name, binder.place(binder.weight(name))
+
+        outside = self.new.with_name("outside.litertlm")
+        with mock.patch.object(pack.Binder, "bind", outside_table):
+            rewrite.Rewrite(self.old).write(outside)
+        code, text = self.fast("test", self.old, outside, "--threads", "2")
+        self.assertEqual(code, 1, text)
+        self.assertIn("the table embed of 32-bit floats lies outside of the section of the graph", text)
 
     def test_no_dequantize(self):
         """Without it no CPU opens the file."""

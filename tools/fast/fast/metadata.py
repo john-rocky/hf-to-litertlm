@@ -129,8 +129,10 @@ def set_sampling(meta, generation, notes):
 
 def set_thinking(meta, chat, notes):
     if chat.thought:
-        meta.channels.add(channel_name="thought", start=chat.thought[0], end=chat.thought[1])
-        meta.supports_thinking = chat.can_think
+        meta.channels.add(channel_name="thought", start=chat.thought[0], end=chat.thought[1], is_reasoning_channel=True)
+        meta.supports_thinking = True
+        for effort, marker in chat.other_thoughts().items():
+            notes.append(f"With reasoning_effort={effort}, reasoning may appear in the visible answer before its closing marker {marker!r}.")
     elif chat.can_think:
         notes.append("The chat template can turn thinking on, but has no <think> mark: the thoughts will stand in the answer.")
     if chat.wants_thoughts:
@@ -148,8 +150,33 @@ def describe_chat(chat, tokenizer, meta, notes):
         meta.start_token.token_str = chat.start
     elif tokenizer.starts_plain_text() and not chat.cases()[0][3].startswith(chat.start):
         notes.append(f"The tokenizer puts {chat.start} in front of plain text, the chat template does not. The file follows the chat template.")
-    if "tools" in chat.author:
-        notes.append("The chat template can offer tools to the model. A call of a tool comes back as plain text, so an application has to find it in the answer by itself.")
+    if chat.calls:
+        set_calls(meta, chat.calls)
+    elif chat.offers_tools:
+        notes.append(CALLS_ARE_TEXT)
+    elif chat.tool_cases():
+        notes.append(NO_TOOLS)
+
+
+CALLS_ARE_TEXT = "The chat template can offer tools to the model. A call of a tool comes back as plain text, so an application has to find it in the answer by itself."
+NO_TOOLS = "The chat template can offer tools to the model, but the runtime writes them in another way than its author. Do not offer tools with this file."
+
+
+def set_calls(meta, form):
+    """With this the runtime hands a call over with its name and its arguments. It knows patterns since version 0.19."""
+    meta.supports_function_calling = True
+    meta.tool_call_config.fence_start, meta.tool_call_config.fence_end = form.start, form.end
+    meta.tool_call_config.regex_syntax.tool_call_regex = form.call
+    if form.argument:
+        meta.tool_call_config.regex_syntax.argument_regex = form.argument
+
+
+def without_tools(sections, notes):
+    """The same sections and notes for a file whose tools the runtime writes in another way."""
+    meta = LlmMetadata.FromString(sections[0][2])
+    meta.ClearField("tool_call_config")
+    meta.ClearField("supports_function_calling")
+    return [(*sections[0][:2], meta.SerializeToString(deterministic=True)), *sections[1:]], [x for x in notes if x != CALLS_ARE_TEXT] + [NO_TOOLS]
 
 
 # The sections

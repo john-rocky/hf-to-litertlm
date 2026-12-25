@@ -4,31 +4,27 @@ The order is the safety of it: the old graph is read and proved first, then the 
 same way, and only then a file is written. Whatever is not understood ends the work before that.
 """
 from collections import Counter
-from dataclasses import replace
 from functools import cached_property
 
-import numpy as np
 from google.protobuf.message import DecodeError
 from litert_lm_builder.runtime.proto.executor_metadata_pb2 import ExecutorMetadata
 
-from . import accounted, contract, embedder, forms, lift, linear, parallel, precision, progress, prompt_lengths, recurrent
+from . import contract, embedder, forms, lift, linear, linear_counts, parallel, precision, progress, prompt_lengths, recurrent
 from .container import Container, Source
 from .decoder import stretched_layers, write_graph
-from .embedder import equal, same_numbers, table_of
+from .embedder import equal, for_a_graph, same_numbers, table_of
 from .errors import Refused, Unusable
 from .fields import Graph as Tables, open_graph
-from .graph import WEIGHT
 from .inplace import unread_scores
 from .lists import each_once
 from .old_graph import OUTSIDE, Model
-from .operators import PASS
-from .pack import ALIGN, JOINED, PAGE, RUN, file_parts, write_sections
+from .pack import ALIGN, PAGE, RUN, file_parts, write_sections
 from .prove import LIMIT, PASSING
-from .read_lm import proof_tokens, prove_model, read, short_sizes
+from .prove_new import prove_graph, stand_in_by_name  # noqa: F401
+from .read_lm import proof_tokens, read, short_sizes
 from .report import model_type, other_senses, weights_hash
 from .roles import PORT, RUNNING
 from .skim import Skim
-from .simulate import Stacked
 from .weight_map import by_matrix, whole_map
 
 AXES = {"k": 2, "v": 3}  # along which axis the caches of the new graph grow
@@ -40,49 +36,16 @@ WITH_BLOCK = f"This model has linear attention: --form {BLOCK} writes its whole 
 HAS_BLOCK = f"The linear attention of this file is one operator already. To write the other layers anew as well, use --form {BLOCK}, and time both files."
 
 
-def stand_in_by_name(weights):
-    """The stand-ins for a graph that names its weights, as decoder.write_graph makes it."""
-
-    def stand_in(tensor):
-        if not tensor.name.startswith(WEIGHT):
-            return None
-        name = tensor.name[len(WEIGHT) :]
-        layer, _, role = name.rpartition(".")
-        if name in ("cos", "sin"):
-            return weights(name)  # a row for every position, also where the proof has a short cache
-        if role == "a_log" and name not in weights.shapes:
-            return np.log(-weights(f"{layer}.rate")).astype("f4").astype("f8")
-        if role == "filter" and tensor.shape[1] == 5:
-            return np.pad(weights(name), (tensor.shape[-1], 0)).reshape(tensor.shape)
-        parts = [weights(f"{layer}.{n}") for n in JOINED[role]] if role in JOINED else [weights(name)]
-        if isinstance(parts[0], np.ndarray):
-            return np.concatenate(parts).reshape(tensor.shape)
-        return parts[0] if len(parts) == 1 else Stacked([(m, 0, m.shape[0]) for m in parts])
-
-    return stand_in
-
-
-def prove_graph(graph, config, weights, limit=LIMIT, front=None, rounded=True):
-    """Shows that every signature of the graph `graph` (bytes) computes the decoder of `config`. Its constants have 32 bits, so the scale of q has too."""
-    source = Source(graph)
-    accounted.check(Model(source))
-    scale = np.float32(config.q_scale)
-    if config.passing_norm:  # the scale sits in a gain, and the gain is what has 32 bits
-        scale = np.float32(np.float32(PASS) * scale) / np.float64(PASS)
-    config = replace(config, q_scale=float(scale))
-    progress.step("comparing the new graph with a plain decoder")
-    front = front and front.of_new(Model(source))
-    return prove_model(lambda sizes: Model(source, sizes=sizes), config, weights, stand_in_by_name(weights), limit=limit, front=front, rounded=rounded)
-
-
 def kinds(model, signature="decode"):
     """How often each operator stands in a graph. A composite counts as one."""
-    return Counter(o.kind for o in model.signature(signature).graph.operators if not o.added)
+    graph = model.signature(signature).graph
+    counts = Counter(o.kind for o in graph.operators if not o.added)
+    return linear_counts.original_counts(graph, counts)
 
 
 def without_precision(form):
     """The parts of a form that the graph has; the precision stands in the header."""
-    return {place: {part: name for part, name in parts.items() if part not in ("activations", "linear_attention")} for place, parts in form.items()}
+    return {place: {part: name for part, name in parts.items() if part not in ("activations", "linear_attention", "mamba")} for place, parts in form.items()}
 
 
 def inside(sentence):
@@ -106,9 +69,13 @@ def own_axes(data):
 
 
 def check_linear(decode, switches):
-    """Whether to let the ledger choose the block. Where the operator is already in decode, most of the gain is there too."""
+    """Whether to let the ledger choose the block. Where the operator is already in decode, most of the gain is there too.
+    The type of the numbers alone asks for no other graph."""
+    switches = [name for name in switches if name.rpartition(":")[2] not in precision.NOTES]
     if not any(map(RUNNING.match, decode.inputs)) or any(name.rpartition(":")[2] == BLOCK for name in switches):
         return False
+    if not switches and any(o.kind == "custom operator moe" for o in decode.graph.operators):
+        return True
     if any(o.kind == linear.NAME for o in decode.graph.operators):
         raise recurrent.ByName(HAS_BLOCK)
     if switches:
@@ -141,9 +108,10 @@ def opened(where, switches=None, before_layers=None):
 class Rewrite:
     """All that is known about a file, and the graph that would take the place of the old one."""
 
-    def __init__(self, where, switches=(), path=None, runtime=None, anyway=False):
+    def __init__(self, where, switches=(), path=None, runtime=None, anyway=False, preview=False):
+        self.preview = preview
         self.path, self.runtime, self.asked_for = path, runtime, list(switches)
-        self.automatic_block = False
+        self.automatic_block, self.activation_form = False, precision.requested(switches, runtime)
         try:
             self._prepare(where, switches, path, runtime, anyway)
         except (recurrent.SizeError, MemoryError) as why:
@@ -160,6 +128,11 @@ class Rewrite:
             self.automatic_block = check_linear(decode, names)
 
         self.old = old = opened(where, None if anyway else switches, before_layers)
+        if self.activation_form == precision.ACCUM and precision.plain_half(old.section) and lift.already_lifted(old.model):
+            raise Refused("The decoder already has its small scales raised.")
+        if self.preview and old.config.mamba_heads and not switches:
+            switches = ["mamba.step"]
+        self.half = bool(self.activation_form) or not precision.fact(old.section)
         self.bits = old.matrices["0.o"].bits
         if contract.opened(old.config.cache) % 4:
             raise Refused(f"The cache has {old.config.cache} slots, and a GPU runs the attention as one operator only for a multiple of 4.")
@@ -177,33 +150,42 @@ class Rewrite:
             old.front.computed = self.form["decode"]["rotation"] == "computed"
             if old.front.computed != (self.form["prompt"]["rotation"] == "computed"):
                 raise Unusable("rotation.computed goes into all graphs of this file at once; ask for it without decode: or prompt: in front of it")
-        if self._takes_tokens_now("decode") or self._takes_tokens_now("prompt"):
+        if self.takes_tokens_now("decode") or self.takes_tokens_now("prompt"):
             if old.front and old.front.reads_vectors:
                 raise Refused("Operators in front of the layers read the input `embeddings`, so the graph can not look the vectors up by itself.")
-            old.matrices["embed"] = self.automatic_table or table_of(old.container, old.config)
+            old.matrices["embed"] = self.automatic_table or for_a_graph(table_of(old.container, old.config), old.matrices["head"], self.half)
         self.lengths = prompt_lengths.lengths_for(old.lengths, old.config.cache) if "prompt" in self.form["prompt"] else old.lengths
         self.reasons += prompt_lengths.why_no_longer(old.lengths, self.lengths)
         if old.config.conv_layers and max(self.lengths) > COUNTED:
             raise Refused(f"The state of a convolution goes by the number of real tokens in a prompt, and a GPU that computes in 16 bits only counts up to {COUNTED:,} of them. This file has a prompt graph of {max(self.lengths):,}.")
+        if old.experts and self.lengths != old.lengths:
+            raise Refused("Each prompt graph needs its original expert router. Omit --form prompt.lengths to keep the original prompt graphs.")
         if old.front and self.lengths != old.lengths:
             raise Refused("Operators in front of the layers of this model are copied from each prompt graph of the old file, so this tool can not write one for another number of tokens.")
         try:
-            self.graph = write_graph(old.config, self._graph_form(), self.lengths, old.front)
+            self.graph = write_graph(old.config, self._graph_form(), self.lengths, old.front, old.experts)
         except ValueError as e:
             raise Refused(f"This tool has no form for the model: {e}") from None
         self.new = Model(Source(self.graph))
         self.oldest_runtime = forms.OLDEST_RUNTIME if path == "cpu" else contract.oldest_runtime(self.new)
+        if old.experts:
+            # Earlier GPU kernels can fuse the sum into moe incorrectly.
+            self.oldest_runtime = max(self.oldest_runtime, "0.21.0", key=forms.version)
+            if runtime and forms.version(runtime) < forms.version(self.oldest_runtime):
+                raise Unusable(f"This mixture-of-experts rewrite requires LiteRT-LM {self.oldest_runtime} or later. Run a supported release and give its version with --runtime.")
         if runtime and forms.version(runtime) < forms.version(self.oldest_runtime):
             refusal = recurrent.ProofError if self.automatic_block else Unusable
             raise refusal(
                 f"On a GPU the new file would need LiteRT-LM {self.oldest_runtime} or later, not {runtime}: an older one does not take a "
                 f"convolution over {old.config.conv_length} tokens as one operator."
             )
-        self.notes = self._precision()
+        self.oldest_runtime = max(self.oldest_runtime, precision.oldest_runtime(self.activation_form), key=forms.version)
+        self.notes = precision.notes_for(old.section, Skim(self.new), self.activation_form) if self.activation_form else {}
         weights, _ = old.stand_ins()
         try:
-            rounded = bool(self.notes) or not precision.fact(old.section)  # a GPU computes the new file in 16 bits
-            self.proved_new = prove_graph(self.graph, old.config, weights, self.limit, old.front, rounded)
+            self.proved_new = prove_graph(self.graph, old.config, weights, self.limit, old.front, rounded=bool(self.notes) or not precision.fact(old.section))
+            if old.experts:
+                old.experts.compare(self.new, Tables(Source(self.graph), 0, len(self.graph)), named=True)
             self.copied = old.front.compare(self.new, Tables(Source(self.graph), 0, len(self.graph))) if old.front else {}
         except (Refused, Unusable) as e:  # a fault of the writer, and none of the file
             refusal = recurrent.ProofError if old.config.linear_heads else Refused
@@ -212,17 +194,19 @@ class Rewrite:
         self._same_ports()
         self._same_scales()
         self.lifts = None
-        looks_up = self._takes_tokens_now("decode") or self._takes_tokens_now("prompt")
+        looks_up = self.takes_tokens_now("decode") or self.takes_tokens_now("prompt")
         if self.notes and (lift.inspect(old.container, old.section) or looks_up):
             self._prepare_lifts()
         elif looks_up and not precision.fact(old.section):
             self._table_fits_16_bits()
 
     def _form(self, switches, path, runtime):
+        from .mamba import switches_for
+        switches = switches_for(self.old.config, switches)
         stays = path == "cpu" and all(contract.WHOLE_ATTENTION & set(kinds(self.old.model, name)) for name in self.old.model.signature_names)
         if stays:  # and with it the CPU library that the runtime takes for the old file
             switches = [ONE_OPERATOR, *switches]
-        copied = self.old.front and not prompt_lengths.named(switches)  # its prompt graphs can not get other lengths
+        copied = (self.old.front or self.old.experts) and not prompt_lengths.named(switches)  # its prompt graphs can not get other lengths
         without = [prompt_lengths.FORM] if copied else []
         table, input_reason = None, None
         try:
@@ -230,8 +214,8 @@ class Rewrite:
             if not any(name.rpartition(":")[2] == embedder.FORM for name in switches) and any(
                 e["id"] == embedder.FORM and e["status"] == "default" for e in ledger["forms"]
             ):
-                table, input_reason = self._default_input
-                if table is None:
+                inside, table, input_reason = self._default_input
+                if not inside:
                     without.append(embedder.FORM)
             form, reasons = forms.choose(self.old.config, "", self.bits, path, runtime, switches, ledger=ledger, without=without)
         except forms.LedgerError as e:
@@ -241,42 +225,52 @@ class Rewrite:
             reasons = [text for text in reasons if not text.startswith(f"asked for: {ONE_OPERATOR}")]
             reasons.append(f"{ONE_OPERATOR} for a CPU: every graph of the old file has the attention as one operator, so the new one stays with the CPU library of the old one")
         if copied and prompt_lengths.lacking(self.old.lengths, self.old.config.cache):
-            reasons.append(f"{prompt_lengths.FORM} is left out: operators in front of the layers are copied from each prompt graph of the old file, so the new one has the same lengths")
+            what = "routers" if self.old.experts else "operators in front of the layers"
+            reasons.append(f"{prompt_lengths.FORM} is left out: {what} are copied from each prompt graph of the old file, so the new one has the same lengths")
         if self.old.config.given_rotation:
             reasons.append("in this model ordinary operators turn the heads in every form: those that do it on a GPU take a position and theta, and no given cosine and sine")
         if input_reason:
             reasons.append(input_reason)
+        if self.old.config.mamba_heads:
+            from .mamba import check_form
+            check_form(form, reasons)
         return form, reasons, table
 
     @cached_property
     def _default_input(self):
-        """The table that decode can share with the last matrix, and a reason if the decision needs explaining."""
+        """Whether the token table goes into decode, the table if decode can share it with the last matrix, and a reason if the decision needs explaining."""
         old = self.old
         if old.config.decode_input != "embeddings":
-            return None, None
+            return False, None, None
         left_out = f"{embedder.FORM} is left out"
         if self.path == "cpu":
-            return None, f"{left_out}: its timings are on GPUs"
+            return False, None, f"{left_out}: its timings are on GPUs"
         if old.front and old.front.reads_vectors:
-            return None, f"{left_out}: operators in front of the layers read the input `embeddings`"
+            return False, None, f"{left_out}: operators in front of the layers read the input `embeddings`"
         try:
-            table = table_of(old.container, old.config)
+            table = for_a_graph(table_of(old.container, old.config), old.matrices["head"], self.half)
             sample = old.container.source.address is not None and table.shape[0] > embedder.SAMPLE_ROWS
             tied = equal(table, old.matrices["head"], sample=sample)
+            rows = self._rows_too_small() if self.half else 0
         except (Refused, Unusable) as e:
-            return None, f"{left_out}: {inside(str(e))}"
+            return False, None, f"{left_out}: {inside(str(e))}"
         except IndexError:  # an embedder without signatures has no table to compare
-            return None, f"{left_out}: the embedder graph has no readable token table"
+            return False, None, f"{left_out}: the embedder graph has no readable token table"
+        if table.bits not in (4, 8):
+            return False, None, f"{left_out}: the token table has {table.bits}-bit numbers. This rewrite moves only INT4 or INT8 token tables into the decoder."
+        if rows:
+            return False, None, f"{left_out}: a GPU computes the new file in 16 bits, and {rows:,} {'row' if rows == 1 else 'rows'} of the token table would need a scale below 2^-14"
         if not tied:
-            mib = table.shape[0] * table.shape[1] / 2**20
-            return None, (
-                f"{left_out}: the token table and the last matrix differ in numbers, scales or layout, "
-                f"so the GPU would need another {mib:,.2f} MiB for the table at one byte per number. "
-                f"--form {embedder.FORM} writes it all the same."
+            mib = table.shape[0] * table.shape[1] * table.bits / 8 / 2**20
+            if (share := mib * 2**20 / old.container.source.size) > embedder.LARGEST_SHARE:
+                return False, None, f"{left_out}: it would store the token table a second time and make the file {share:.0%} larger. --form {embedder.FORM} puts it in"
+            return True, None, (
+                f"{embedder.FORM}: the token table and the last matrix differ in numbers, scales or layout, so the GPU holds the table as a matrix of "
+                f"its own, about {mib:,.2f} MiB more"
             )
         if sample:
-            return table, f"{embedder.FORM}: {embedder.SAMPLE_ROWS} rows and all scales match, and this form depends on all rows being the same"
-        return table, None
+            return True, table, f"{embedder.FORM}: {embedder.SAMPLE_ROWS} rows and all scales match, and one matrix for both depends on all rows being the same"
+        return True, table, None
 
     @property
     def form_before(self):
@@ -288,7 +282,7 @@ class Rewrite:
             out[place] = {
                 "projection": choice(joined=rows[self.old.roles.first + "q"] is not None),
                 "rotation": choice(fused=has["odml.qkv_norm_rope"], operator=has["odml.rope"], written=has["MUL"]),
-                "feed_forward": choice(joined=rows["0.gate"] is not None),
+                "feed_forward": choice(joined=rows.get("0.gate") is not None),
                 "cache": choice(operator=has["odml.cache_update"]),
                 "attention": choice(one_operator=has["odml.sdpa_transposed"], two_products=has["odml.runtime_bmm"]),
             }
@@ -301,14 +295,6 @@ class Rewrite:
     def _graph_form(self):
         """The parts of the form that the graph has; the precision stands in the header."""
         return without_precision(self.form)
-
-    def _precision(self):
-        """The notes of the header that change: 16-bit floats on a GPU, only when somebody asks."""
-        if not any("activations" in parts for parts in self.form.values()):
-            return {}
-        if reason := precision.why_not(self.old.section, Skim(self.new)):
-            raise Refused(reason)
-        return {precision.NOTE: precision.HALF}
 
     @property
     def needs_gpu(self):
@@ -324,8 +310,13 @@ class Rewrite:
             pass
         if self.notes:
             found.append(lift.fact(self.lifts.rows if self.lifts else 0))
+        if self.activation_form == precision.ACCUM:
+            found.append(precision.what(self.old.section, self.activation_form))
         if self.old.front:
             found.append(self.old.front.in_words())
+        if self.old.experts:
+            count = len(self.old.config.expert_layers)
+            found.append(f"The router and moe are copied in {count} layers, with the expert weights inside the graph.")
         return [text for text in found if text]
 
     def _on_a_cpu(self):
@@ -342,27 +333,29 @@ class Rewrite:
         other = self._graph_with([*self.asked_for, PRODUCTS])
         return text if other is None or contract.newer_library(other) else f"{text} --form {PRODUCTS} writes a file that stays with the library of the old one."
 
-    def _takes_tokens_now(self, place):
+    def takes_tokens_now(self, place):
         """Whether a graph that took vectors is to look up its tokens itself."""
         before = self.old.config.decode_input if place == "decode" else self.old.config.prefill_input
         return before == "embeddings" and self.form[place].get("input") == "tokens"
 
+    def _rows_too_small(self):
+        """Count token-table rows with a scale below 2^-14 in a block with nonzero codes."""
+        c = self.old.container
+        return sum(lift.Lifts(open_graph(c, s)).rows for s in c.sections if s.kind == "TFLiteModel" and s.model_type == embedder.EMBEDDER)
+
     def _table_fits_16_bits(self):
         """The runtime looks words up on the processor, in 32 bits. Inside this graph a GPU does it in 16, where the file does not ask for 32."""
-        c = self.old.container
-        tables = [s for s in c.sections if s.kind == "TFLiteModel" and s.model_type == embedder.EMBEDDER]
-        if rows := sum(lift.Lifts(open_graph(c, s)).rows for s in tables):
+        if rows := self._rows_too_small():
             raise Refused(
-                f"--form {embedder.FORM} would hand the table of the words to the GPU, which computes this file in 16 bits, and {rows:,} of its rows "
-                f"{'has' if rows == 1 else 'have'} a scale below 2^-14, which 16 bits can not hold: such a word would come out too large. On the "
-                "processor, where the words are looked up today, they are right."
+                f"The token table has {rows:,} {'row' if rows == 1 else 'rows'} with nonzero codes and a scale below the GPU rewrite's 2^-14 cutoff. "
+                f"Omit --form {embedder.FORM} to keep the separate token lookup."
             )
 
     def _same_ports(self):
         """The caches and the inputs must stay as they were: the notes in the file, and other graphs, speak of them."""
         for name in self.old.model.signature_names:
             old, new = self.old.model.signature(name), self.new.signature(name)
-            asked = self._takes_tokens_now("decode" if name == "decode" else "prompt")
+            asked = self.takes_tokens_now("decode" if name == "decode" else "prompt")
             for port, tensor in old.inputs.items():
                 if port == "embeddings" and asked and "tokens" in new.inputs:
                     continue
@@ -370,6 +363,8 @@ class Rewrite:
                 same = other is not None and other.shape == tensor.shape and (port == "mask" or other.type == tensor.type)
                 if port.startswith(("kv_cache_c_", "kv_cache_lc_")) and other is not None:
                     same = other.type == tensor.type and other.shape in (tensor.shape, (1, tensor.shape[2], tensor.shape[1]))
+                if self.old.config.mamba_heads and port.startswith(("kv_cache_mc_", "kv_cache_mr_")):
+                    continue  # both layouts were checked in mamba.ports
                 if not same and port != "param_tensor":
                     raise Refused(f"The new graph would take another {port} than the old one.")
 
@@ -402,7 +397,7 @@ class Rewrite:
         seconds and not minutes."""
         try:
             form, _, _ = self._form(switches, self.path, self.runtime)
-            return Model(Source(write_graph(self.old.config, without_precision(form), self.old.lengths, self.old.front)))
+            return Model(Source(write_graph(self.old.config, without_precision(form), self.old.lengths, self.old.front, self.old.experts)))
         except (Unusable, ValueError):
             return None
 
@@ -416,13 +411,13 @@ class Rewrite:
         old, out = self.before, []
         if self.old.roles.rows[self.old.roles.first + "q"] is None:
             out.append("q, k and v come from three matrices in every attention layer")
-        if self.old.roles.rows["0.gate"] is None and self.old.config.activation == "silu":
+        if self.old.roles.rows.get("0.gate", False) is None and self.old.config.activation == "silu":
             out.append("gate and up come from two")
         if old["DYNAMIC_UPDATE_SLICE"] > self.after["DYNAMIC_UPDATE_SLICE"]:
             out.append("the whole cache is copied for every token")
         fused = "odml.qkv_norm_rope"  # a table of angles leaves neither COS nor odml.rope behind
         written = old["COS"] > self.after["COS"] or old["odml.rope"] > self.after["odml.rope"] or old[fused] < self.after[fused]
-        if written and not self.old.config.given_rotation:
+        if written and not self.old.config.given_rotation and not (self.old.config.mamba_heads and self.old.config.unrotated):
             out.append("the heads are turned by operators of their own")
         if old["SOFTMAX"] > self.after["SOFTMAX"]:
             out.append("the attention is written in small steps")
@@ -513,7 +508,7 @@ class Rewrite:
             self.graph,
             matrices,
             sections,
-            items={k: v for k, v in own.items.items() if k != "sha256"} | self.notes or None,
+            items={k: v for k, v in own.items.items() if k != "sha256"} | self.notes | ({precision.NOTE: "fp32"} if old.config.mamba_heads else {}) or None,
             at=sum(s.begin < own.begin for s in kept),
             elsewhere=elsewhere,
             describe=lambda model: setattr(model, "description", old.model.table.text(3) or None),
@@ -541,15 +536,18 @@ class Rewrite:
 
     def compare(self, path):
         """Reads the new file as if it were an old one, and compares every stored number with the old file."""
+        if self.lifts or self.activation_form == precision.ACCUM:
+            from .inplace import find_decoder
+
+            new, expected = Container(path), self.notes[precision.NOTE]
+            section = find_decoder(new)
+            if section.items.get(precision.NOTE) != expected:
+                what = "16-bit floats" if self.activation_form == precision.FORM else expected
+                raise Refused(f"The new decoder does not ask for {what}.")
         if self.lifts:
             from .check_lift import Restored
             from .check_inplace import compare_graphs
-            from .inplace import find_decoder
 
-            new = Container(path)
-            section = find_decoder(new)
-            if section.items.get(precision.NOTE) != precision.HALF:
-                raise Refused("The new decoder does not ask for 16-bit floats.")
             graph = open_graph(new, section)
             count = each_once(graph.places.table)
             proof = compare_graphs(self.plain, Restored(graph).tables(), {})
@@ -558,6 +556,8 @@ class Rewrite:
         count = each_once(new.model.table)
         if self.old.front:
             self.old.front.compare(new.model, open_graph(new.container, new.section))
+        if self.old.experts:
+            self.old.experts.compare(new.model, new.experts.tables)
         before, after = weights_hash(self.old.matrices), weights_hash(new.matrices)
         return {"before": before, "after": after, "same": before == after, "lists_in_a_place_of_their_own": count}
 

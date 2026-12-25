@@ -5,6 +5,7 @@ and a new graph is right when it does so too.
 """
 import numpy as np
 
+from .basis import changed
 from .errors import Refused
 from .graph import erf, frequencies
 
@@ -56,7 +57,8 @@ def linear(c, weight, x, p, initial, epsilon):
     from .gated_delta import KEY_WIDTH, update
 
     previous, state = initial
-    rows = np.concatenate([previous, weight(p + "channels").times(x)])
+    projected = changed(weight, x, c.basis)
+    rows = np.concatenate([previous, weight(p + "channels").times(projected)])
     w = weight(p + "filter").reshape(4, c.channels)
     first = len(previous) - 3
     mixed = sum(rows[first + i : first + i + len(x)] * part for i, part in enumerate(w))
@@ -85,11 +87,13 @@ def linear(c, weight, x, p, initial, epsilon):
     y, before = update(q[:-1], k[:-1], v[:-1], b[:-1], keep[:-1], state)
     last, after = update(q[-1:], k[-1:], v[-1:], b[-1:], keep[-1:], before)
     y = norm(np.concatenate([y, last]), weight(p + "out_norm"), epsilon)
-    return (rows, before, after), y.reshape(len(x), -1) * ACTIVATIONS["silu"](weight(p + "z").times(x))
+    z_input = projected * weight(p + "z_gain") if c.z_gain else projected
+    return (rows, before, after), y.reshape(len(x), -1) * ACTIVATIONS["silu"](weight(p + "z").times(z_input))
 
 
 def decoder(config, weight, h, positions, slots, allowed, keys, values, hidden=-np.inf, outside=None, given=None, between=None, in_32_bits=False, history=None, last_only=False):
-    """Yields (k, v) or the convolution history of every layer, the numbers that go into the cache, and at last the scores of the next token.
+    """Yield each layer's cache updates, including attention keys and values, convolution history, and recurrent state where applicable.
+    Finally yield logits for all input tokens, or just the final token with last_only=True.
 
     weight(name)  the stand-in of a matrix, or the numbers of a gain
     h             [tokens, hidden]
@@ -115,18 +119,28 @@ def decoder(config, weight, h, positions, slots, allowed, keys, values, hidden=-
     for layer in range(c.layers):
         p = f"{layer}."
         x = h if c.norms_behind else stream(h, p + "in_norm")
+        if c.mamba_heads and layer in c.conv_layers:
+            from .mamba_step import plain
+
+            states, y = plain(c, weight, x, p, history(layer), epsilon)
+            if c.parallel_attention:
+                other = weight(p + "mo").times(y)
+            else:
+                yield states
+                a = weight(p + "o").times(y)
         if c.linear_heads and layer in c.conv_layers:
             states, y = linear(c, weight, x, p, history(layer), epsilon)
             yield states
-            a = weight(p + "o").times(y)
-        elif layer in c.conv_layers:
+            a = weight(p + "o").times(changed(weight, y, c.basis))
+        elif layer in c.conv_layers and not c.mamba_heads:
             left, gate, right = np.split(weight(p + "abc").times(x), 3, axis=-1)
             rows = np.concatenate([history(layer), left * right])
             yield rows
             w = weight(p + "filter").reshape(c.conv_length, c.hidden)
             y = np.stack([(w * rows[i : i + c.conv_length]).sum(0) for i in range(t)])
             a = weight(p + "o").times(gate * y)
-        else:
+        elif c.parallel_attention or layer not in c.conv_layers:
+            x = changed(weight, x, c.basis)
             row = lambda n: weight(p + n).times(x) + (weight(p + n + "_bias") if c.qkv_bias else 0.0)
             q, k, v = heads(row("q"), c.heads), heads(row("k"), c.kv_heads), heads(row("v"), c.kv_heads)
             if c.qk_norm == "whole":  # over all heads at once
@@ -138,7 +152,7 @@ def decoder(config, weight, h, positions, slots, allowed, keys, values, hidden=-
                 q, k = turn(q, *waves), turn(k, *waves)
             if c.qk_norm == "after":
                 q, k = unit(q, p + "qn"), unit(k, p + "kn")
-            yield k, v
+            yield (*states, (k, v)) if c.parallel_attention else (k, v)
             scale = c.unrotated_q_scale or c.q_scale if layer in c.unrotated else c.q_scale
             all_k, all_v = keys(layer, q * scale), values(layer)
             all_k[:, slots], all_v[:, slots] = k, v
@@ -159,15 +173,30 @@ def decoder(config, weight, h, positions, slots, allowed, keys, values, hidden=-
             a = a.swapaxes(0, 1).reshape(t, -1)
             if c.channel_gates:
                 a = a / (1 + np.exp(-weight(p + "channel_gate").times(x)))
-            a = weight(p + "o").times(a)
+            a = weight(p + "o").times(changed(weight, a, c.basis))
+            if c.parallel_attention:
+                a = a + other
         h = h + (stream(a, p + "attn_post_norm") if c.norms_behind or c.extra_norms else a)
         if not c.side_by_side:
             x = h if c.norms_behind else stream(h, p + "post_norm")
-        a = weight(p + "down").times(ACTIVATIONS[c.activation](weight(p + "gate").times(x)) * weight(p + "up").times(x))
+        x = changed(weight, x, c.basis)
+        if layer not in c.expert_layers or layer in c.shared_layers:
+            gate = weight(p + "gate").times(x)
+            y = ACTIVATIONS[c.activation](gate * c.gate_scale if c.mamba_heads else gate) * weight(p + "up").times(x)
+            a = weight(p + "down").times(changed(weight, y, c.basis))
+        if layer in c.expert_layers:
+            chosen = weight(p + "moe")(x)
+            if layer in c.shared_layers:
+                if layer in c.gated_shared:
+                    a = a / (1 + np.exp(-weight(p + "shared_gate").times(x)))
+                chosen += a
+            a = chosen
+        if c.mamba_heads:
+            a *= c.down_scale
         h = h + (stream(a, p + "ffn_post_norm") if c.norms_behind or c.extra_norms else a)
         if layer in c.norms_between:
             h = stream(h, "norm")
         if layer in c.vectors_between:
             h = h + between[layer]
     # A proof compares the last row. The others can take gigabytes for a long prompt.
-    yield weight("head").times(stream(h[-1:] if last_only else h, "norm")) * c.logit_scale
+    yield weight("head").times(changed(weight, stream(h[-1:] if last_only else h, "norm"), c.basis)) * c.logit_scale

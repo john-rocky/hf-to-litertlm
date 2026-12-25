@@ -16,7 +16,7 @@ from .stored import StoredFilter, StoredRow
 
 def history(c, value):
     """Either order of the port, as [1, L - 1, hidden]. Exchanging the axes twice gives the original order."""
-    return value.swapaxes(1, 2) if value.shape[1] == (c.channels if c.linear_heads else c.hidden) else value
+    return value.swapaxes(1, 2) if value.shape[1] == (c.channels if c.linear_heads or c.mamba_heads else c.hidden) else value
 
 
 def ports(signature, c):

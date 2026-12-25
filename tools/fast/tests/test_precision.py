@@ -1,4 +1,5 @@
 """Small scales in a table and in products, through both writers and the checks on the finished file."""
+import json
 import sys
 import tempfile
 import unittest
@@ -23,7 +24,7 @@ from fast.check_weights import compare_weights
 from fast.container import Container
 from fast.errors import Refused
 from fast.inplace import find_decoder, plan_edits, plan_of_pair
-from fast.pack import packed, write_sections
+from fast.pack import oldest_runtime, packed, with_oldest_runtime, write_sections
 from fast.plans import plan_for
 
 
@@ -171,6 +172,88 @@ class Precision(unittest.TestCase):
                 self.assertEqual(self.new.read_bytes(), data)
                 self.assertFalse(self.wrong.exists())
 
+    def test_accumulation_with_small_scales(self):
+        small(self.source, 4, vectors=True)
+        changed(self.source, self.old, lambda *_: False, "fp32")
+        half = plan_for(self.old, [precision.FORM])
+        half.write(self.new)
+        runtime = "0.21.0"
+        for note in ("fp32", "fp16", None):
+            with self.subTest(note=note):
+                if note != "fp32":
+                    self.old.unlink()
+                    changed(self.source, self.old, lambda *_: False, note)
+                plan = plan_for(self.old, [precision.ACCUM])
+                self.assertTrue(plan.lifts)
+                self.assertEqual(plan.report()["meant_for"]["oldest_runtime"], runtime)
+                plan.write(self.wrong)
+                self.assertTrue(plan.compare(self.wrong)["lifted"])
+                a, b = Container(self.new), Container(self.wrong)
+                self.assertEqual(find_decoder(b).items[precision.NOTE], "fp16_fp32_accum")
+                self.assertEqual(oldest_runtime(b), runtime)
+                for x, y in zip(a.sections, b.sections, strict=True):
+                    self.assertEqual((x.kind, x.model_type), (y.kind, y.model_type))
+                    self.assertEqual(with_oldest_runtime(x.number, a.data(x), runtime), b.data(y))
+                if note != "fp32":
+                    code, words = fast("look", self.old, "--form", precision.ACCUM)
+                    self.assertEqual(code, 0, words)
+                    self.assertIn("sums in matrix products go from 16 to 32 bits, which can be slower and more exact", words)
+                self.wrong.unlink()
+
+    def test_accumulation_with_cpu_checks(self):
+        small(self.source, 4, vectors=True)
+        changed(self.source, self.old, lambda *_: False, "fp32")
+        report = self.new.with_suffix(".json")
+        code, words = fast("file", self.old, self.new, "--form", precision.ACCUM, "--threads", 1, "--json", report)
+        unchecked = self.new.with_suffix(".unchecked.litertlm")
+        self.assertEqual((code, unchecked.exists(), self.new.exists()), (1, True, False), words)
+        self.assertIn("unchecked GPU verification is incomplete", words)
+        self.assertIn("--gpu", words)
+        report = json.loads(report.read_text())
+        self.assertEqual(report["meant_for"]["oldest_runtime"], "0.21.0")
+        self.assertEqual([line["name"] for line in report["test"]["checks"]], ["weights", "kernels", "logits", "control", "limits", "opens", "answers"])
+        self.assertTrue(report["test"]["passed"], words)
+        code, words = fast("test", self.old, unchecked, "--threads", 1)
+        self.assertEqual(code, 1, words)
+        self.assertIn("CPU checks cannot verify this edit on a GPU", words)
+        self.assertIn("--gpu", words)
+        changed(unchecked, self.wrong, lambda *_: False, "bad_precision")
+        code, words = fast("test", self.old, self.wrong, "--threads", 1)
+        self.assertEqual(code, 1, words)
+        self.assertIn("bad_precision", words)
+
+    def test_accumulation_keeps_existing_lifts(self):
+        small(self.source)
+        changed(self.source, self.old, lambda *_: False, "fp32")
+        half = plan_for(self.old, [precision.FORM])
+        self.assertTrue(half.lifts)
+        half.write(self.new)
+        mixed = plan_for(self.new, [precision.ACCUM])
+        self.assertEqual(mixed.report()["rewrite"], "in_place")
+        self.assertFalse(mixed.plan.lifts)
+        mixed.write(self.wrong)
+        self.assertTrue(mixed.compare(self.wrong)["same"])
+        self.assertTrue(plan_of_pair(self.new, self.wrong).check(self.wrong)["passed"])
+        a, b = Container(self.new), Container(self.wrong)
+        self.assertEqual(a.data(find_decoder(a)), b.data(find_decoder(b)))
+
+    def test_accumulation_refusals(self):
+        tiny_file.write_tiny_file(self.source)
+        form = ("--form", precision.ACCUM)
+        for flag in ((), ("--in-place",)):
+            for more, words in ((["--form", precision.FORM], "Choose only one"), (["--runtime", "0.20.0"], "requires LiteRT-LM 0.21.0")):
+                with self.subTest(flag=flag, more=more):
+                    code, text = fast("look", self.source, *form, *flag, *more)
+                    self.assertEqual(code, 2, text)
+                    self.assertIn(words, text)
+            for note, words in (("fp16_fp32_accum", "already asks for fp16_fp32_accum"), ("fp32_fp16", "a mixture of 16 and 32 bits")):
+                with self.subTest(flag=flag, note=note):
+                    self.old.unlink(missing_ok=True)
+                    changed(self.source, self.old, lambda *_: False, note)
+                    code, text = fast("look", self.old, *form, *flag)
+                    self.assertEqual(code, 3, text)
+                    self.assertIn(words, text)
+
     def test_table_for_a_gpu_in_16_bits(self):
         """A file that computes in 16 bits already: its table may not move from the processor to the GPU while it has such a row."""
         for note, zero_only, passes in (("fp16", False, False), (False, False, False), ("fp16", True, True), ("fp32", False, True)):
@@ -180,7 +263,7 @@ class Precision(unittest.TestCase):
                 small(self.source, 4, vectors=True, zero_only=zero_only)
                 changed(self.source, self.old, lambda *_: False, note)
                 code, words = fast("look", self.old, "--form", "input.tokens")
-                self.assertEqual((code, "1 of its rows has a scale below 2^-14" in words), (0, False) if passes else (3, True), words)
+                self.assertEqual((code, "1 row with nonzero codes and a scale below the GPU rewrite's 2^-14 cutoff" in words), (0, False) if passes else (3, True), words)
 
     def test_whole(self):
         """One low block in q lifts all of qkv. The CPU table stays as it is."""
@@ -210,7 +293,7 @@ class Precision(unittest.TestCase):
         tensors = {t.name: t for t in old.subgraph("decode").tensors}
         before = np.concatenate([old.constant(tensors[n]) for n in (b"0.q_scales", b"0.k_scales", b"0.v_scales")])
         np.testing.assert_array_equal(scales, 4 * before)
-        report = check.test_report(self.old, self.new, threads=1, tell=lambda _: None)
+        report = check.test_report(self.old, self.new, threads=1, tell=lambda _: None, no_gpu=True)
         self.assertTrue(report["passed"], report)
         self.assertEqual(next(x for x in report["checks"] if x["name"] == "logits")["limit"], LIMIT)
 

@@ -15,20 +15,20 @@ from .inplace import plan_of_pair
 from .read_lm import read
 
 
-def edited_pair(old, new):
-    """The lines of the test as a function (gpu, threads), and whether only a GPU can show what the edit does; None where the new file is not
+def edited_pair(old, new, head=False, *, checked_embedder=False, original=None):
+    """The lines of the test as a function (gpu, threads, no_gpu), and whether only a GPU can show what the edit does; None where the new file is not
     an edited copy, so that the other checks are the right ones."""
     try:
-        plan = plan_of_pair(old, new)
+        plan = plan_of_pair(old, new, head=head)
     except Refused:  # there is nothing in the old file that could be edited in place
         return None
     try:
-        proof = Line(True, plan.check(new)["what"], {})
+        proof = Line(True, plan.check(new, checked_embedder=checked_embedder)["what"], {})
     except Refused as why:
         if is_plain(old):  # then the new file may have been written anew
             return None
         proof = Line(False, str(why), {})
-    return (lambda gpu, threads: _lines(plan, proof, new, gpu, threads)), plan.needs_gpu
+    return (lambda gpu, threads, *, no_gpu=False: _lines(plan, proof, old if original is None else original, new, gpu, threads, no_gpu)), plan.needs_gpu
 
 
 def is_plain(path):
@@ -40,8 +40,11 @@ def is_plain(path):
     return True
 
 
-def _lines(plan, proof, new, gpu, threads):
+def _lines(plan, proof, old, new, gpu, threads, no_gpu):
+    from .check_opens import check_opens
+
     yield "numbers", proof._replace(details={"edits": plan.edits})
+    yield "opens", check_opens(old, new, gpu, no_gpu)
     try:
         result = plan.run(new, threads)
     except NotFinished as why:

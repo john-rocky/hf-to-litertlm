@@ -11,10 +11,11 @@ from dataclasses import replace
 
 import numpy as np
 
-from . import accounted, convolutions, parallel, recurrent
+from . import accounted, convolutions, linear_counts, mamba, parallel, recurrent
 from .attributes import compare
 from .container import Container
 from .errors import Refused
+from .experts import Experts, branches
 from .fields import open_graph
 from .flow import Flow
 from .front import Front, vectors_between
@@ -24,14 +25,14 @@ from .lengths import SHORT, NotAlike, Unsure, free, holds_numbers, rename, short
 from .old_graph import OUTSIDE, Model
 from .padded import prove_padded
 from .prove import LIMIT, PASSING, Weights, prove
-from .record import Config, LinearConfig, MixedConfig
+from .record import Config, ExpertConfig, ExpertLinearConfig, LinearConfig, MambaConfig, MixedConfig
 from .roles import Roles, hidden_values
 from .rotation import COMPARES, in_config, in_pieces
 from .simulate import Stacked
 from .stored import StoredFilter, StoredMatrix, StoredRow
 from .tables import loses_length, table_of, with_tables  # noqa: F401
 
-ROWS = ("norm", "qn", "kn", "_bias", ".rate", ".a_log", ".filter")  # weights that are one row of 32-bit numbers
+ROWS = ("norm", "qn", "kn", "_bias", ".rate", ".a_log", ".filter", ".z_gain", ".skip")  # weights that are one row of 32-bit numbers
 FAR = (1 << 17) - 1  # a position near the end of the longest contexts
 
 
@@ -48,14 +49,26 @@ class OldFile:
         self.lengths = check_signatures(self.model.signature_names)
         for tokens in self.lengths:
             check_ports(self.model.signature(f"prefill_{tokens}"))
+        self.counted = {}
+        for name in self.model.signature_names:
+            call = self.model.signature(name)
+            if found := linear_counts.layers(call):
+                self.counted[name] = found
+                call.graph.counted = found
+                linear_counts.share_products(call.graph, found)
+        branches(self.decode)
         self.roles = Roles(Flow(self.decode))
         self.matrices = self._matrices()
-        if self.roles.conv and not self.roles.linear:
+        if self.roles.conv and not self.roles.linear and not self.roles.mamba:
             self.length, filters = convolutions.weights(self.model, self.roles, self.matrices["head"].shape[1])
             self.matrices.update(filters)
         self.config = self._config()
         c = self.config
-        self.biases = recurrent.constants(self.model, c) if c.linear_heads else {}
+        self.biases = mamba.constants(self.model, c) if c.mamba_heads else recurrent.constants(self.model, c) if c.linear_heads else {}
+        self.experts = None
+        if c.expert_layers:
+            self.experts = Experts(self.model, open_graph(self.container, self.section), c)
+            self.matrices.update(self.experts.matrices)
         has_front = c.input_width or c.given_rotation or c.vectors_between
         self.front = Front(self.model, lambda: open_graph(self.container, self.section), c) if has_front else None
 
@@ -83,7 +96,7 @@ class OldFile:
         return self.container.weights_of(other.lower() or own.model_type) if name == OUTSIDE else None
 
     def _stored(self, name, value, runs=None):
-        kind = StoredRow if name.endswith(ROWS) else StoredMatrix
+        kind = StoredRow if name.endswith(ROWS) or name.startswith("signs_") else StoredMatrix
         tensor = self.roles.flow.tensors[value]
         if name.endswith(".filter") and tensor.type == "INT8":
             return StoredFilter(self.decode.graph, tensor)
@@ -100,18 +113,18 @@ class OldFile:
         roles, m, tables = self.roles, self.matrices, {}
         layers = [Layer(roles, i, tables) for i in roles.attentions]
         rotated = [x for x in layers if x.rotations]
-        if not rotated:
+        if not rotated and not roles.mamba:
             raise Refused("The heads are not turned by their positions; this tool takes models with rotary positions.")
         unrotated = [x for x in layers if not x.rotations]
         shared = {
             field: alike(some, field, words)
             for some, field, words in (
-                (rotated, "q_scale", "scales its attention in another way"),
-                (rotated, "given", "gets the cosine and sine of its rotation in another way"),
+                (rotated or layers, "q_scale", "scales its attention in another way"),
+                (rotated or layers, "given", "gets the cosine and sine of its rotation in another way"),
                 (layers, "epsilon", "has another epsilon in its norms"),
                 (layers, "norm_groups", "has norms of another width"),
                 (layers, "centered", "has norms of another kind"),
-                (rotated, "qk_norm", "has its norms on q and k in another place"),
+                (rotated or layers, "qk_norm", "has its norms on q and k in another place"),
             )
         }
         if unrotated:
@@ -120,7 +133,7 @@ class OldFile:
             shared["unrotated_q_scale"] = 0.0 if scale == shared["q_scale"] else scale
         self.passes, d = any(x.passes for x in layers), roles.head_dim
         self.in_pieces = any(in_pieces(roles.flow, x._angles) for x in rotated)
-        shared |= {"theta": 10000.0, "given_rotation": True} if shared.pop("given") else in_config(rotated, d)
+        shared |= {"theta": 10000.0, "given_rotation": True} if shared.pop("given") else in_config(rotated, d) if rotated else {"theta": 10000.0}
         windows = {x.window for x in layers} - {0}
         if len(windows) > 1:
             raise Refused("Some layers see a longer window of the last tokens than others, which this tool does not write.")
@@ -128,33 +141,53 @@ class OldFile:
         width = self.decode.inputs["embeddings"].shape[-1] if "embeddings" in self.decode.inputs else hidden
         self.is_wide = width != hidden
         specific = {}
+        if roles.mamba:
+            options, specific = mamba.config(roles, hidden)
+            shared.update(options)
         if roles.linear:
             shared |= recurrent.dimensions(roles)
             shared["gate_groups"] = recurrent.groups(roles.conv, m)
             specific = recurrent.shapes(roles, shared, hidden)
+        ffn = next((v.shape[1] for n, v in m.items() if n.endswith(".down")), None)
+        if roles.experts:
+            shared.update(expert_layers=tuple(roles.experts), shared_layers=tuple(roles.shared), channel_gates=roles.first + "channel_gate" in m)
+            if roles.shared:
+                shared["gated_shared"] = tuple(i for i, gate in roles.shared.items() if gate)
+                shared["shared_width"] = m[f"{min(roles.shared)}.down"].shape[1]
+                ffn = next((m[f"{i}.down"].shape[1] for i in range(roles.layers) if i not in roles.experts), ffn)
+            ffn = ffn or roles.mixtures[0].operator.attributes["hidden_dim"]
+        widths = {str(i): shared["shared_width"] for i in roles.shared}
         for name, x in m.items():
-            want = expected(name.split(".")[-1], hidden, roles, m[roles.first + "o"].shape[1], m["0.down"].shape[1], vocab, shared["qk_norm"])
-            if name in specific:
+            size = widths.get(name.partition(".")[0], ffn)
+            want = expected(name.split(".")[-1], hidden, roles, m[roles.first + "o"].shape[1], size, vocab, shared["qk_norm"])
+            if name == "basis":
+                want = (shared["basis"],) * 2
+            elif name.startswith("signs_"):
+                want = (1, int(name.split("_")[1]))
+            elif name in specific:
                 want = specific[name]
             elif name.endswith(".filter"):
                 want = (1, self.length * hidden)
-            elif name in {f"{i}.o" for i in roles.conv}:
+            elif not roles.mamba and name in {f"{i}.o" for i in roles.conv}:
                 want = (hidden, hidden)
             if x.shape != want:
                 raise Refused(f"The weight {name} has the size {list(x.shape)} where {list(want)} was expected; the layers are not all alike.")
-        tables = not shared.get("given_rotation") and self._rotation_tables(rotated)
+        tables = bool(rotated) and not shared.get("given_rotation") and self._rotation_tables(rotated)
         if roles.linear:
             shared["conv_layers"] = roles.conv
-        elif roles.conv:
+        elif roles.conv and not roles.mamba:
             shared |= dict(conv_layers=roles.conv, conv_length=self.length, extra_norms=roles.extra_norms)
             shared["position_window"] = any(x.window and roles.flow.inputs["mask"] not in roles.flow.backward(x.mask)[2] for x in layers)
-        return (LinearConfig if roles.linear else MixedConfig if roles.conv else Config)(
+        kind = MambaConfig if roles.mamba else LinearConfig if roles.linear else MixedConfig if roles.conv else Config
+        if roles.experts:
+            kind = ExpertLinearConfig if roles.linear else ExpertConfig
+        return kind(
             layers=roles.layers,
             hidden=hidden,
             heads=m[roles.first + "o"].shape[1] // d,
             kv_heads=roles.kv_heads,
             head_dim=d,
-            ffn=m["0.down"].shape[1],
+            ffn=ffn,
             vocab=vocab,
             cache=roles.cache,
             norm_eps=shared.pop("epsilon"),
@@ -230,14 +263,21 @@ class OldFile:
         """(stand-ins by name, stand-ins by the tensor of an old graph)"""
         by_place, same = {}, {}
         for name, x in self.matrices.items():
-            same[name] = by_place.setdefault((x.at, x.runs), name)
-        weights = Weights({n: x.shape for n, x in self.matrices.items()}, same)
+            key = (x.at, x.tensor.shape, x.tensor.type) if self.experts and name in self.experts.matrices else (x.at, x.runs)
+            same[name] = by_place.setdefault(key, name)
+        weights = Weights({n: x.shape for n, x in self.matrices.items()}, same, min(1, self.config.head_dim**-0.5 / self.config.q_scale))
         for name in {"cos", "sin"} & set(self.matrices):  # the tables of the rotation stand for themselves
             x = self.matrices[name]
             weights.made[name] = np.frombuffer(x.codes(0, x.shape[0]), "<f4").reshape(x.shape).astype(np.float64)
+        if self.experts:
+            self.experts.stand_ins(weights)
         parts = {}  # by the place of a tensor: (its first row, the name of the weight, the first row there, the number of rows)
         for name, x in self.matrices.items():
-            if isinstance(x, StoredFilter):
+            if self.experts and name in self.experts.matrices:
+                continue
+            if self.config.mamba_heads and name in self.biases.values():
+                mamba.stand_in(weights, name)
+            elif isinstance(x, StoredFilter):
                 weights.made[name] = x.floats().astype("f8")
             elif name.endswith(".filter"):
                 weights.made[name] = np.frombuffer(x.codes(0, 1), "<f4").astype("f8")
@@ -253,9 +293,34 @@ class OldFile:
                     parts.setdefault(x.at, []).append((first, name, at, count))
                     at += count
 
+        # A prompt can point straight into the last joined projection.
+        # Match the exact ranges of both codes and scales before using that part.
+        if self.experts:
+            for name, m in self.matrices.items():
+                if name.endswith((".k", ".v")) and len(m.runs) == 1 and m.runs[0][0] and m.block:
+                    first, rows = m.runs[0]
+                    at = m.at + first * m.shape[1] * m.bits // 8
+                    scales = m.scales_at + first * (m.shape[1] // m.block) * m.scale_bits // 8
+                    for length in self.lengths:
+                        graph = self.model.signature(f"prefill_{length}").graph
+                        for op in graph.operators:
+                            if op.kind == "FULLY_CONNECTED" and op.inputs[1].place and op.inputs[1].place[0] == at:
+                                other = StoredMatrix(graph, op.inputs[1])
+                                if (other.shape, other.bits, other.block, other.scale_bits, other.scales_at) != (m.shape, m.bits, m.block, m.scale_bits, scales):
+                                    raise Refused("A prompt reads a part of a joined matrix with different sizes or scales.")
+                                parts[at] = [(0, name, 0, rows)]
+        inside = {(m.at, m.tensor.shape, m.tensor.type): weights(n) for n, m in self.experts.matrices.items()} if self.experts else {}
+
         def stand_in(tensor):
+            if inside and tensor.place:
+                key = tensor.place[0], tensor.shape, tensor.type
+                if key in inside:
+                    return inside[key]
             if tensor.place and tensor.place[0] in self.biases:
-                return weights(self.biases[tensor.place[0]]).reshape(tensor.shape)
+                name = self.biases[tensor.place[0]]
+                if self.config.mamba_heads and name.endswith(".filter") and tensor.shape == (1, self.config.channels, 4):
+                    return weights(name).reshape(1, 4, -1).transpose(0, 2, 1)
+                return weights(name).reshape(tensor.shape)
             pieces = parts.get(tensor.place[0]) if tensor.place else None
             if pieces is None:
                 return None
@@ -265,6 +330,9 @@ class OldFile:
                 return whole if whole.ndim == 2 else np.concatenate([x[at : at + n] for x, at, n in pieces]).reshape(tensor.shape)
             return whole if len(pieces) == 1 and count == whole.shape[0] else Stacked(pieces)
 
+        if self.experts:
+            for i, part in self.experts.parts["decode"].items():
+                weights.made[f"{i}.moe"] = lambda x, part=part: part.plain(stand_in, x)
         return weights, stand_in
 
     def prove(self):
@@ -285,7 +353,7 @@ class OldFile:
                 return worst
             except Refused as e:
                 refusals.append(e)
-        if not self.config.linear_heads and chooses_slots(self.decode) and not self.config.window:
+        if not self.config.linear_heads and not self.config.mamba_heads and chooses_slots(self.decode) and not self.config.window:
             raise Refused("The graph compares positions with each other, and not as for layers that see a window of the last tokens, which this tool knows.")
         raise min(refusals, key=lambda e: getattr(e, "difference", np.inf))  # the way that came nearest says most
 
@@ -309,6 +377,10 @@ class OldFile:
             except Refused:
                 return False
 
+        if self.experts:
+            # Decode may hide well enough either way while the prompt uses
+            # a smaller finite value. Try the numbers written there first.
+            ways.sort(key=lambda way: sum(way[n] in held[n] for n in held), reverse=True)
         return sorted(ways, key=agrees, reverse=True)
 
     def _end_of_table(self):
@@ -329,7 +401,9 @@ class OldFile:
         return sorted(n for n in numbers if -1e6 < n < -100)
 
     def _short_model(self, sizes):
-        return Model(self.model.source, self.model.base, self.model.sections, sizes)
+        model = Model(self.model.source, self.model.base, self.model.sections, sizes)
+        model.counted = self.counted
+        return model
 
 
 def proof_tokens(c, lengths):
@@ -389,7 +463,7 @@ def prove_model(open_model, config, weights, stand_in, kernels=None, limit=LIMIT
     for name in model.signature_names:
         compare(model.signature(name), config)
         if config.conv_layers:
-            convolutions.ports(model.signature(name), config)
+            (mamba if config.mamba_heads else convolutions).ports(model.signature(name), config)
     c, weights, rows = with_tables(model, config, weights, old)
     prompts = sorted(int(n.split("_")[1]) for n in model.signature_names if n != "decode")
 
@@ -425,12 +499,20 @@ def prove_model(open_model, config, weights, stand_in, kernels=None, limit=LIMIT
             if part in (None, "end"):
                 worst = max(worst, run_at_the_end(signature, sizes))
             shortest = tokens == min((n for n in prompts if n > 1), default=0)
-            if (c.conv_layers and tokens > 1 or not old and shortest) and part in (None, "short"):
+            if (c.conv_layers and tokens > 1 or not old and (shortest or tokens == 1)) and part in (None, "short"):
                 shorter = {c.cache: sizes[c.cache]} if c.cache in sizes else {}
                 one = replace(c, cache=sizes.get(c.cache, c.cache))
                 prove_padded(signature, open_model(shorter).signature("decode"), one, weights, stand_in, kernels, limit, hides[signature.name], front, old, single=shortest and bool(c.conv_layers), rounded=rounded)
             return (trial, worst) if part else worst
 
+        if old and c.mamba_heads and tokens > 1:
+            from .mamba_lengths import shorten
+
+            sizes = short_cache(c, max(32, few))
+            signature = open_model(sizes).signature(name)
+            if any(o.kind == "CUMSUM" for o in signature.graph.operators):
+                shorten(signature, c)
+                return run_it(signature, sizes)
         for others in [n for n in prompts if 1 < n != tokens][-2:] if tokens > SHORT else ():
             sizes = short_cache(c, few)
             if sizes and c.heads // c.kv_heads * tokens == c.cache:  # that number stands in the graph as well, and the two graphs tell where
@@ -488,6 +570,7 @@ def expected(role, hidden, roles, wide, ffn, vocab, qk_norm):
         "v": (short, hidden),
         "o": (hidden, wide),
         "head_gate": (wide // roles.head_dim, hidden),
+        "shared_gate": (1, hidden),
         "channel_gate": (wide, hidden),
         "gate": (ffn, hidden),
         "up": (ffn, hidden),

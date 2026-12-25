@@ -11,9 +11,12 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+import numpy as np
+
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE.parent), str(HERE)]
 import wrong_files  # noqa: E402
+from test_inplace import weights_inside  # noqa: E402
 from tiny_file import write_tiny_file  # noqa: E402
 
 from fast import check_answers, check_logits, pack  # noqa: E402
@@ -23,7 +26,7 @@ from fast.check_answers import _adapter, _place  # noqa: E402
 from fast.check_conditions import compare_conditions  # noqa: E402
 from fast.check_file import File, Line  # noqa: E402
 from fast.check_lists import changed_number  # noqa: E402
-from fast.check_run import Program  # noqa: E402
+from fast.check_run import Program, _Copy  # noqa: E402
 from fast.check_short import conversations  # noqa: E402
 from fast.check_stopped import guarded  # noqa: E402
 from fast.check_text import Vocabulary, ordinary_tokens  # noqa: E402
@@ -80,8 +83,8 @@ class Check(unittest.TestCase):
 
     def run_test(self, old, new):
         text = []
-        report = test_report(old, new, threads=2, tell=text.append)
-        return report["exit"], {check["name"]: check["passed"] for check in report["checks"]}, "\n".join(text)
+        report = test_report(old, new, threads=2, tell=text.append, no_gpu=True)
+        return report["exit"], {check["name"]: check["passed"] for check in report["checks"] if check["name"] != "opens"}, "\n".join(text)
 
     def refused(self, old, new, line):
         """The file is refused, and by this line: those before it have to pass."""
@@ -208,6 +211,19 @@ class Check(unittest.TestCase):
                 wrong_files.make(computed, fault, bad)
                 self.assertIn(words, self.refused(bad, bad, "kernels"))
 
+    def test_a_file_that_only_a_gpu_may_run(self):
+        """The runtime opens it on no CPU. That is no fault of the new file: all that a CPU can compare is compared, and the file waits for a GPU."""
+        old, new = self.new("gpu_only"), self.new("gpu_only_fast")
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "source.litertlm"
+            write_tiny_file(source)
+            weights_inside(source, old, notes={"backend_constraint": "gpu"})
+        done = subprocess.run([sys.executable, "-B", HERE.parent / "fast.py", "file", old, new, "--threads", "2", "--no-gpu"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        self.assertEqual((done.returncode, new.exists(), new.with_name("gpu_only_fast.unchecked.litertlm").exists()), (1, False, True), done.stdout)
+        self.assertIn("answers   not run", done.stdout)
+        self.assertIn("only a GPU may run this file", done.stdout)
+        self.assertNotIn("FAILED", done.stdout)
+
     def test_a_run_that_was_stopped(self):
         """A closed laptop is no fault of the file: the run is made once more, and a second stop ends without a verdict."""
         right = "\n".join(json.dumps({"task": f"task {n}", "right": True, "text": "yes"}) for n in range(7))
@@ -219,7 +235,7 @@ class Check(unittest.TestCase):
                 line = check_answers.compare_answers("old", "new", 512, "cpu", 2)
                 self.assertEqual((line.passed, line.details.get("finished", True)), (passed, finished), line.sentence)
         with mock.patch("fast.check._lines", return_value=[("answers", line._replace(details={"finished": False}))]):
-            report = test_report(self.old[8], self.old[8], tell=lambda text: None)
+            report = test_report(self.old[8], self.old[8], tell=lambda text: None, no_gpu=True)
         self.assertEqual((report["exit"], report["finished"]), (FAILED, False))
         self.assertIn("nothing is known", report["verdict"])
 
@@ -231,6 +247,13 @@ class Check(unittest.TestCase):
         with self.assertRaises(SystemExit) as end:
             guarded({}.__getitem__, ["no such key"])
         self.assertEqual(end.exception.code, 4)
+
+    def test_failure_after_the_prompt(self):
+        import litert_lm as lm
+
+        with mock.patch.object(lm.Conversation, "send_message", side_effect=RuntimeError("decode failed")):
+            with self.assertRaisesRegex(RuntimeError, "decode failed"):
+                check_answers._main(str(self.old[8]), 512, "cpu", 2, "3")
 
     def test_the_capital_of_italy(self):
         said = {"Rome": True, "Roma.": True, "**ROMA**": True, "The capital is Rome": True, "Romania": False, "aroma": False, "Milan": False, "": False}
@@ -318,6 +341,16 @@ class Check(unittest.TestCase):
         self.assertEqual({shape: changed_number(shape, {53, 41}) for shape in shapes}, shapes)
         graph = SimpleNamespace(spelled=4099, slots=1300)
         self.assertEqual(Program.resized(graph, [1, 4099, 8198, 4096, 0, -1]), [1, 1300, 2600, 4096, 0, -1])
+
+    def test_a_length_that_only_a_run_knows(self):
+        """An old graph may take just the filled part of its cache. The copy that runs here has to leave that length open too."""
+        program = Program(File(self.old[8]).decoder, "decode")
+        i = next(int(op.outputs[0]) for op in program.operators[0] if len(program.sub.tensors[op.outputs[0]].shape) > 1)
+        known = [int(n) for n in program.sub.tensors[i].shape[:-1]]
+        for signature in (None, [*known, -1]):
+            program.sub.tensors[i].shapeSignature = signature and np.array(signature, "i4")
+            copied = next(t for t in _Copy(program, 0).model.subgraphs[0].tensors if t.name == b"t%d" % i)
+            self.assertEqual(copied.shapeSignature is not None and copied.shapeSignature.tolist(), signature or False)
 
     def test_one_list_for_a_shape_and_an_operator(self):
         """A writer that stores equal lists once is right as long as the runtime changes none of them. With a prompt graph of 53 tokens it

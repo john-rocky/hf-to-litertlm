@@ -23,11 +23,11 @@ import numpy as np
 from flatbuffers import flexbuffers
 from litert_lm_builder import tflite_schema_py_generated as tfl
 
-from . import gated_delta, short_conv
+from . import gated_delta, rms_norm, short_conv
 from .errors import Refused
 from .fields import blank, chosen, content, nameless, numbers, without
 
-MEANINGS = {gated_delta.NAME: gated_delta.check, short_conv.NAME: short_conv.check}  # {name of a composite: check(Folded)}
+MEANINGS = {gated_delta.NAME: gated_delta.check, rms_norm.NAME: rms_norm.check, short_conv.NAME: short_conv.check}
 AGAIN = {"ADD", "SUB", "MUL", "SUM", "RESHAPE", "CAST"}  # what a body may compute once more, for operators that work for several layers
 SIZES = "shape", "shapeSignature"
 FLOAT, HALF_BYTES = tfl.TensorType.FLOAT32, tfl.TensorType.INT4

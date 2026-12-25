@@ -374,17 +374,22 @@ def compare_graphs(old, new, claims, tidy=True):
     }
 
 
-def compare_files(old, new, graph_of, claims, changed_notes={}, runtime=""):
+def compare_files(old, new, graph_of, claims, changed_notes={}, runtime="", *, checked_embedder=False, restore_lifts=True):
     """`old` and `new` are open Containers, graph_of(container) the section with the edited graph, changed_notes what the header says about
     that section in place of the old notes. `runtime` is the release that the new file asks for, where an edit
     needs a later one. Everything else has to be equal."""
     of_the_file = "uuid", "creation_timestamp"  # these two do not speak of the model
     notes = [{k: v for k, v in c.system.items() if k not in of_the_file} for c in (old, new)]
-    if notes[0] != notes[1] or len(old.sections) != len(new.sections):
+    sections = old.sections, new.sections
+    if checked_embedder:
+        from .check_embedder import is_embedder
+
+        sections = tuple([s for s in parts if not is_embedder(s)] for parts in sections)
+    if notes[0] != notes[1] or len(sections[0]) != len(sections[1]):
         raise Refused("The new file does not have the sections and notes of the old one.")
     new.check_hashes()
     changed = graph_of(old), graph_of(new)
-    for a, b in zip(old.sections, new.sections):
+    for a, b in zip(*sections):
         notes = [{k: v for k, v in s.items.items() if k != "sha256"} for s in (a, b)]
         if a is changed[0]:
             notes[0] |= changed_notes
@@ -396,7 +401,7 @@ def compare_files(old, new, graph_of, claims, changed_notes={}, runtime=""):
         if digest(old, a) != digest(new, b) and not (runtime and a.kind == ABOUT and only_later(old.data(a), new.data(b), a.number, runtime)):
             raise Refused(f"The section {a.kind} of the new file is not that of the old one.")
     graph = open_graph(new, changed[1])
-    if changed_notes:
+    if changed_notes and restore_lifts:
         from .check_lift import Restored
 
         graph = Restored(graph).tables()

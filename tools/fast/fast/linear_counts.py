@@ -62,6 +62,7 @@ class Layer(NamedTuple):
     bias: tuple  # dt_bias
     eps: float
     norm_eps: float
+    head_norms: tuple
 
 
 class Block(NamedTuple):
@@ -156,7 +157,8 @@ class _Reader(linear._Reader):
             return None
         if not self.sizes(t, result) or not self.numbers(t):
             return None
-        eps = {id(op.inputs[1]): op.attributes.get("epsilon") for op in (self.operators[i] for i in run) if op.kind == "odml.rms_norm"}
+        norms = {id(op.inputs[1]): op for op in (self.operators[i] for i in run) if op.kind == "odml.rms_norm"}
+        eps = {i: op.attributes.get("epsilon") for i, op in norms.items()}
         eps = [eps[id(t[x])] for x in ("q_gain", "k_gain", "weight")]
         if eps[0] != eps[1] or not all(eps):
             return None
@@ -164,6 +166,7 @@ class _Reader(linear._Reader):
         return Block(0, tuple(sorted(run)), Layer(
             index("conv"), index("state"), index("weight"), real, tuple(index(x) for x in "zba"), (result.index, update.outputs[1].index), above,
             tuple(t["rate"].values().reshape(-1).tolist()), tuple(bias.values().tolist()), KEY * eps[0], eps[2],
+            tuple(norms[id(t[x])].outputs[0].index for x in ("q_gain", "k_gain")),
         ), again)  # fmt: skip
 
     def same_but_relu(self, plain, above):
@@ -310,3 +313,63 @@ class _Writer(linear_rows._Writer):
 
 
 OPERATOR_NAMES = {v: k for k, v in vars(tfl.BuiltinOperator).items() if isinstance(v, int)}
+
+
+def layers(signature):
+    """The same matches for the whole decoder, indexed by the port of the running state."""
+    from .embedder import same_numbers
+    from .errors import Refused
+    from .gated_delta import PLAIN
+    from .stored import StoredMatrix
+
+    graph = signature.graph
+    updates = [o for o in graph.operators if o.kind == UPDATE]
+    mixing = [o for o in graph.operators if o.kind == "odml.short_conv_step"]
+    if not updates or all("channels_last" in o.attributes for o in mixing):  # no convolution, or only those of Mamba layers
+        return {}
+    reader = _Reader(graph, None)
+    reader.positions = signature.inputs.get("input_pos")
+    ports = {t: name for name, t in signature.inputs.items()}
+    found = {}
+    for update in updates:
+        if len(update.inputs) not in (6, 7) or len(update.outputs) != 2 or not update.attributes.items() <= PLAIN.items():
+            raise Refused("Linear attention needs a token-by-token update with a 32-bit state.")
+        block = reader.layer(update)
+        port = ports.get(update.inputs[5])
+        if not block or not port or port in found or signature.outputs.get(port) is not update.outputs[1]:
+            raise Refused(f"The gate projections or the state of linear attention in {signature.name} do not match the update.")
+        layer = block.layer
+        if layer.above >= 0:
+            plain = graph.operators[reader.maker[layer.parts[2]]]
+            above = graph.operators[layer.above]
+            if not same_numbers(*(StoredMatrix(graph, op.inputs[1]) for op in (plain, above))):
+                raise Refused("The two products of the time gate have different weights or scales.")
+            if plain.inputs[2].values().tobytes() != above.inputs[2].values().tobytes():
+                raise Refused("The two products of the time gate have different biases.")
+        found[port] = layer
+    return found
+
+
+def original_counts(graph, counts):
+    """Count the gate products as stored, before share_products replaced the repeated ones."""
+    repeated = sum(layer.above >= 0 for layer in getattr(graph, "counted", {}).values())
+    if repeated:
+        counts["FULLY_CONNECTED"] += repeated
+        counts["RELU"] -= repeated
+    return counts
+
+
+def share_products(graph, found):
+    """Once proved identical, read the two products as one followed by RELU.
+    Keep the earlier place for the product so that even an early reader gets its input."""
+    ops = graph.operators
+    made = {t.index: i for i, op in enumerate(ops) for t in op.outputs}
+    for layer in found.values():
+        if layer.above < 0:
+            continue
+        i, j = made[layer.parts[2]], layer.above
+        plain, above = ops[i], copy.copy(ops[j])
+        above.kind, above.inputs, above.options = "RELU", plain.outputs, None
+        ops[min(i, j)], ops[max(i, j)] = plain, above
+        if j < i:
+            ops.insert(j + 1, ops.pop(i))

@@ -17,6 +17,10 @@ FLOAT32, INT32, INT64, BOOL = (getattr(tfl.TensorType, k) for k in ("FLOAT32", "
 NUMPY = {FLOAT32: "<f4", INT32: "<i4", INT64: "<i8", BOOL: "?"}
 WEIGHT = "weight:"
 
+ARITHMETIC = {OP.ADD, OP.SUB, OP.MUL, OP.DIV, OP.MINIMUM, OP.MAXIMUM, OP.GREATER, OP.LESS}
+CONSTANT_INPUT_OPS = ARITHMETIC | {OP.CONCATENATION, OP.SELECT_V2}
+TWO_TENSORS = {OP.SUB, OP.MINIMUM, OP.MAXIMUM, OP.GREATER, OP.LESS}  # a GPU refuses these with one tensor at both inputs
+
 # Options that an operator carries even where all of them have their default values.
 DEFAULT_OPTIONS = {
     OP.MUL: tfl.MulOptionsT,
@@ -64,6 +68,7 @@ class Model:
         """Makes a graph callable by its name. The ports are listed by name, whatever the order in which they were made."""
         ports = lambda x: [filled(tfl.TensorMapT(), name=k, tensorIndex=v) for k, v in sorted(x.items())]
         graph.sub.inputs, graph.sub.outputs = list(inputs.values()), list(outputs.values())
+        graph.whole_on_a_gpu()
         self.schema.signatureDefs.append(
             filled(tfl.SignatureDefT(), signatureKey=graph.sub.name, subgraphIndex=graph.index, inputs=ports(inputs), outputs=ports(outputs))
         )
@@ -78,6 +83,20 @@ class Graph:
     def __init__(self, model, sub, index):
         self.model, self.sub, self.index = model, sub, index
         self.shapes, self.types, self.constants, self.weights = [], [], {}, {}
+
+    def whole_on_a_gpu(self):
+        """A GPU takes a graph whole or not at all, and the released path refuses some things that a CPU computes without a word: most operators whose inputs are
+        all constants, arithmetic with a computed number that has no dimensions, and some operators with one tensor at two inputs."""
+        made = set(self.sub.inputs)
+        for o in self.sub.operators:
+            inputs, kind = [x for x in o.inputs if x >= 0], self.model.schema.operatorCodes[o.opcodeIndex].builtinCode
+            if inputs and kind not in CONSTANT_INPUT_OPS and not made.intersection(inputs):
+                raise ValueError(f"{self.sub.name}: operator {kind} computes with constants only, which no GPU path takes")
+            if kind in ARITHMETIC and any(x in made and not self.shapes[x] for x in inputs):
+                raise ValueError(f"{self.sub.name}: operator {kind} takes a computed number without dimensions, which no GPU path takes")
+            if kind in TWO_TENSORS and len(set(inputs)) < len(inputs):
+                raise ValueError(f"{self.sub.name}: operator {kind} takes one tensor twice, which no GPU path takes")
+            made.update(o.outputs)
 
     # Tensors
 

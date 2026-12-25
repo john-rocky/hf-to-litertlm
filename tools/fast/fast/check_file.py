@@ -10,13 +10,14 @@ import numpy as np
 from litert_lm_builder import litertlm_header_schema_py_generated as container
 from litert_lm_builder import tflite_schema_py_generated as tfl
 
+from . import precision
 from .errors import Refused, Unusable
 
 container.VDataCreator = container.VdataCreator  # the generated code calls its own function by another spelling
 KIND = container.AnySectionDataType
 TYPE = tfl.TensorType
 OPERATORS = {number: name for name, number in vars(tfl.BuiltinOperator).items() if isinstance(number, int)}
-BITS = {TYPE.FLOAT32: 32, TYPE.FLOAT16: 16, TYPE.INT8: 8, TYPE.INT4: 4}
+BITS = {TYPE.FLOAT32: 32, TYPE.FLOAT16: 16, TYPE.INT8: 8, TYPE.INT4: 4, TYPE.INT2: 2}
 NUMPY = {TYPE.FLOAT32: "<f4", TYPE.FLOAT16: "<f2", TYPE.INT32: "<i4", TYPE.INT64: "<i8", TYPE.BOOL: "?", TYPE.INT8: "i1"}
 
 
@@ -56,6 +57,11 @@ class File:
         if len(decoders) != 1:
             raise Refused(f"{path} has {len(decoders)} graphs with a signature named decode; these checks need exactly one.")
         self.decoder = decoders[0]
+        section = next(s for s in sections if s.beginOffset == self.decoder.begin)
+        backends = _item(section, b"backend_constraint").lower()
+        note = next((item.value.value for item in section.items or [] if item.key == precision.NOTE.encode()), None)
+        self.activation_note = note.decode("utf-8", "replace") if isinstance(note, bytes) else note
+        self.only_on_a_gpu = "gpu" in backends and "cpu" not in backends
         self.helpers = [g for g in graphs if g is not self.decoder]
 
     def others(self):
@@ -67,11 +73,12 @@ class File:
         }
 
 
+def _item(section, key):
+    return next((item.value.value.decode() for item in section.items or [] if item.key == key), "")
+
+
 def _model_type(section):
-    for item in section.items or []:
-        if item.key == b"model_type":
-            return item.value.value.decode()
-    return ""
+    return _item(section, b"model_type")
 
 
 class Graph:
@@ -140,9 +147,43 @@ class Graph:
             self.widened[id(sub)] = {int(op.outputs[0]): int(op.inputs[0]) for op in sub.operators if half(op)}
         return sub.tensors[self.widened[id(sub)].get(int(i), i)]
 
+    def repeated(self, signature):
+        """Results of verified second uses of the same matrix and bias with a fused RELU."""
+        if not hasattr(self, "_repeated"):
+            self._repeated = {}
+        if signature not in self._repeated:
+            self._repeated[signature] = self._find_repeated(signature)
+        return self._repeated[signature]
+
+    def _find_repeated(self, signature):
+        from . import linear_counts
+        from .container import Container
+        from .old_graph import Model
+
+        sub = self.subgraph(signature)
+        if not any(self.name(op) == "FULLY_CONNECTED" and getattr(op.builtinOptions, "fusedActivationFunction", 0) for op in sub.operators):
+            return set()
+        source = Container(self.file.path)
+        model = Model(source.source, self.begin, lambda group: source.weights_of(group.partition(":")[2].lower() or self.model_type))
+        call = model.signature(signature)
+        made = {t: op for op in sub.operators for t in op.outputs}
+        repeated = set()
+        for layer in linear_counts.layers(call).values():
+            if layer.above < 0:
+                continue
+            result = call.graph.operators[layer.above].outputs[0].index
+            plain, above = made[layer.parts[2]], made[result]
+            a, b = (self.matrix(sub, op) for op in (plain, above))
+            if a.identity != b.identity or a.bits != b.bits or plain.inputs[0] != above.inputs[0]:
+                raise Refused("The repeated gate projection does not use the same numbers.")
+            repeated.add(result)
+        return repeated
+
     def matrix(self, sub, op):
         """The matrix of a product or a table. The graphs of a file share most of them, and get the same object then."""
         tensor, bias = self.source(sub, op.inputs[1]), op.inputs[2] if len(op.inputs) > 2 else -1
+        if tensor.type == TYPE.INT2:
+            int2_scales(self, sub, tensor)
         key = self._numbers(tensor), self._scaling(sub, tensor.quantization), None if bias < 0 else self._numbers(self.source(sub, bias))
         if key not in self.matrices:
             self.matrices[key] = Matrix(self, sub, op)
@@ -158,6 +199,30 @@ class Graph:
         if isinstance(q.details, tfl.BlockwiseQuantizationT):
             return self._numbers(sub.tensors[q.details.scales]), q.details.zeroPoints, q.details.blockSize
         return q.detailsType, q.quantizedDimension, *(None if x is None else np.asarray(x).tobytes() for x in (q.scale, q.zeroPoint))
+
+
+def int2_scales(graph, sub, tensor):
+    """Check the storage independently of the writer and keep the original bytes for comparison."""
+    if tensor.shape is None or len(tensor.shape) != 2 or min(tensor.shape) <= 0 or tensor.shape[1] % 4:
+        raise Refused("An INT2 matrix must be nonempty and two-dimensional, with a column count divisible by four.")
+    rows, width = map(int, tensor.shape)
+    q = tensor.quantization
+    if not q or q.quantizedDimension or q.zeroPoint is not None and (len(q.zeroPoint) != rows or np.any(q.zeroPoint)):
+        raise Refused("An INT2 matrix needs row scales or block scales and zero points of zero.")
+    if not q.detailsType and q.scale is not None and len(q.scale) == rows:
+        return np.asarray(q.scale, "<f4").reshape(rows, 1), 0
+    d = q.details
+    if (isinstance(d, tfl.BlockwiseQuantizationT) and d.blockSize == 128 and width % 128 == 0 and d.zeroPoints == -1
+            and q.scale is None and q.zeroPoint is None and 0 <= d.scales < len(sub.tensors)):
+        scale = sub.tensors[d.scales]
+        if (d.blockShape is not None and len(d.blockShape) or scale.shape is None
+                or tuple(scale.shape) != (rows, width // 128) or scale.isVariable):
+            raise Refused("INT2 block scales must be a constant table of shape [rows, columns / 128].")
+        if scale.type in (TYPE.FLOAT16, TYPE.FLOAT32) and graph.stored(scale) is not None:
+            data = graph.constant(scale)
+            if data.size == rows * (width // 128):
+                return data.reshape(rows, -1), 128
+    raise Refused("An INT2 matrix needs one scale per row or per block of 128 columns.")
 
 
 class Matrix:
@@ -181,11 +246,17 @@ class Matrix:
         # Two matrices with the same identity are the same numbers in the same place of the file.
         self.identity = self.codes.ctypes.data, self.rows, *(None if x is None else hash(x.tobytes()) for x in (self.scales, self.bias))
 
+        if self.bits == 2:
+            self.identity += (self.bits, self.block, self.raw_scales.dtype, self.raw_scales.tobytes())
+
     def _scales(self, graph, sub, tensor):
         """[rows, blocks] in 32 bits, or None for a matrix that is stored as floats."""
         q = tensor.quantization
         if self.bits > 8:
             return None
+        if self.bits == 2:
+            self.raw_scales, self.block = int2_scales(graph, sub, tensor)
+            return self.raw_scales.astype("f4")
         if q is not None and q.details is not None:
             if q.detailsType != tfl.QuantizationDetails.BlockwiseQuantization or q.details.zeroPoints >= 0:
                 raise Refused(f"{self.label}: a kind of scales that these checks do not know.")
@@ -205,7 +276,11 @@ class Matrix:
         codes = self.codes[start:stop]
         if self.bits > 8:
             return codes.reshape(-1).view(NUMPY[TYPE.FLOAT32 if self.bits == 32 else TYPE.FLOAT16]).astype("f4").reshape(len(codes), -1)
-        if self.bits == 4:  # two values a byte, the first one in the low half
+        if self.bits == 2:
+            wide = np.empty((len(codes), self.columns), "i1")
+            for i in range(4):
+                wide[:, i::4] = (codes << (6 - 2 * i)).view("i1") >> 6
+        elif self.bits == 4:  # two values a byte, the first one in the low half
             wide = np.empty((len(codes), self.columns), "i1")
             wide[:, 0::2], wide[:, 1::2] = (codes << 4).view("i1") >> 4, codes.view("i1") >> 4
         else:
@@ -214,6 +289,29 @@ class Matrix:
         blocks = wide.reshape(len(codes), scales.shape[1], -1).astype("f4")
         blocks *= scales[:, :, None]
         return blocks.reshape(len(codes), -1)
+
+
+def changes_of_basis(graph, signature):
+    """The square products after a multiplication by signs. They belong with the following projection."""
+    sub = graph.subgraph(signature)
+    if not any(n.startswith(("kv_cache_r_", "kv_cache_lr_")) for n in graph.ports(signature)[0]):
+        return {}
+    made = {i: op for op in sub.operators for i in op.outputs}
+    found = {}
+    for op in sub.operators:
+        if graph.name(op) != "FULLY_CONNECTED":
+            continue
+        w = sub.tensors[op.inputs[1]]
+        if w.type != TYPE.FLOAT32 or w.shape[0] != w.shape[1]:
+            continue
+        shape = made.get(op.inputs[0])
+        times = made.get(shape.inputs[0]) if shape and graph.name(shape) == "RESHAPE" else None
+        if times and graph.name(times) == "MUL":
+            for value in times.inputs:
+                row = sub.tensors[value]
+                if row.type == TYPE.FLOAT32 and np.prod(row.shape) >= w.shape[0] and graph.stored(row) is not None:
+                    found[op.outputs[0]] = graph.stored(row).tobytes()
+    return found
 
 
 def matrices(graph, signature):
@@ -225,6 +323,7 @@ def matrices(graph, signature):
     is no weight and is left out."""
     sub, (inputs, _) = graph.subgraph(signature), graph.ports(signature)
     here, found, positions = {}, [], {inputs.get("input_pos")}
+    turns = changes_of_basis(graph, signature)
     for name, tensor in inputs.items():
         if name.startswith("kv_cache"):
             here[tensor] = int(name.rsplit("_", 1)[1]) + 1, 0
@@ -235,8 +334,12 @@ def matrices(graph, signature):
             positions.add(op.outputs[0])
         by_position = name == "EMBEDDING_LOOKUP" and op.inputs[0] in positions
         if name in ("FULLY_CONNECTED", "EMBEDDING_LOOKUP") and not by_position and graph.stored(graph.source(sub, op.inputs[1])) is not None:
-            step += name == "FULLY_CONNECTED"
-            found.append(((layer, step) if name == "FULLY_CONNECTED" else ("table", 0), graph.matrix(sub, op)))
+            if op.outputs[0] in turns:
+                found.append(((layer, -1 - step), graph.matrix(sub, op)))
+            else:
+                step += name == "FULLY_CONNECTED"
+                if op.outputs[0] not in graph.repeated(signature):
+                    found.append(((layer, step) if name == "FULLY_CONNECTED" else ("table", 0), graph.matrix(sub, op)))
         for i in op.outputs:
             here[i] = layer, step
     return found
@@ -256,6 +359,14 @@ def source_of_angles(graph):
 def layers(graph):
     """How many layers the cache of a graph has, counting each pair of linear states once."""
     names = {n for n in graph.ports("decode")[0] if n.startswith("kv_cache")}
+    if any(n.startswith("kv_cache_mr_") for n in names):
+        keys = {i for i in range(len(names)) if f"kv_cache_k_{i}" in names}
+        layers = {i for i in range(len(names)) if f"kv_cache_mc_{i}" in names}
+        count = len(keys | layers)
+        pairs = {f"kv_cache_{p}_{i}" for i in keys for p in "kv"}
+        pairs.update(f"kv_cache_m{p}_{i}" for i in layers for p in "cr")
+        if keys and keys | layers == set(range(count)) and names == pairs:
+            return count
     if any(n.startswith(("kv_cache_lr_", "kv_cache_r_")) for n in names):
         prefix = "l" if any(n.startswith("kv_cache_lr_") for n in names) else ""
         count = len(names) // 2

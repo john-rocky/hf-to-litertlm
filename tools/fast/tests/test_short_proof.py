@@ -3,6 +3,7 @@ number in a shape means is settled by the numbers that come to it. What is refus
 
     python -m unittest tests.test_short_proof        or        python tests/test_short_proof.py"""
 import sys
+import tempfile
 import unittest
 from contextlib import nullcontext
 from dataclasses import replace
@@ -14,6 +15,7 @@ import numpy as np
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE.parent), str(HERE)]
 from test_window import with_window  # noqa: E402
+from tiny_file import write_tiny_file  # noqa: E402
 
 from fast import read_lm, rewrite  # noqa: E402
 from fast.decoder import Call, write_graph  # noqa: E402
@@ -86,6 +88,24 @@ class ShortProof(unittest.TestCase):
                 for full in (False, True):
                     with self.subTest(name, fault=fault, full=full), self.assertRaises(Refused):
                         proof(graph, config, full)
+
+    def test_the_factor_of_the_scores_in_the_weights(self):
+        """The factor of the scores can lie in the gain of the norm on q. The stand-in for that gain has to hold it too, or the scores are ten times as
+        large as in the model, and every layer magnifies the rounding."""
+        deep = replace(OWN, layers=24, heads=4, head_dim=128, cache=64, q_scale=1.0)
+        for norm in ("none", "before"):
+            with self.subTest(norm):
+                config = replace(deep, qk_norm=norm)
+                sizes = {name: size if len(size) == 2 else (1, *size) for name, size in shapes(config).items()}
+                right = rewrite.prove_graph(write_graph(config, "products", (8, 1)), config, Weights(sizes, on_q=config.head_dim**-0.5))
+                self.assertLess(right, 1e-13)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "tiny.litertlm"
+            write_tiny_file(path)
+            old = read_lm.read(path)
+            apart, together = old.stand_ins()[0]("0.q").rows, replace(old.config, q_scale=1.0)
+            old.config = together
+            np.testing.assert_allclose(old.stand_ins()[0]("0.q").rows, apart * old.config.head_dim**-0.5, rtol=1e-12)
 
     def test_what_a_number_means(self):
         self.assertEqual(settled((1, 7, 512), 7 * 67, {512: 67}), (1, 7, 67))

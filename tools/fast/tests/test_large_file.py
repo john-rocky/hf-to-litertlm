@@ -25,6 +25,8 @@ HOLE = 1 << 32
 
 
 def fast(*arguments):
+    if arguments[0] in ("file", "test"):
+        arguments = (*arguments, "--no-gpu")
     done = subprocess.run([sys.executable, "-B", str(HERE.parent / "fast.py"), *map(str, arguments)], capture_output=True, text=True)
     return done.returncode, done.stdout + done.stderr
 

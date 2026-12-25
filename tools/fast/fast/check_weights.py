@@ -7,30 +7,52 @@ work, because a file has stacked them head by head, every row is looked for by i
 order is then left to the line logits."""
 import copy
 import hashlib
+import mmap
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 from litert_lm_builder.runtime.proto.llm_metadata_pb2 import LlmMetadata
 
-from .check_file import KIND, TYPE, Line, Refused, matrices, tables
+from .check_file import KIND, TYPE, Line, Refused, changes_of_basis, matrices, tables
+from .embedder import EMBEDDER
 
 TABLE = "table", 0
 OLDEST = "min_runtime_version"  # the only setting that a new graph may change, and only upwards
 STEPS = {1: "the matrix behind the attention", 2: "gate and up", 3: "down", 4: "q, k and v"}
 
 
-def compare_weights(old, new, threads):
+def compare_weights(old, new, threads, *, checked_embedder=False):
     from .check_lift import for_weights
 
     try:
         new = for_weights(old, new)
     except Refused as why:
         return Line(False, str(why))
+    from .check_experts import fingerprints
+
     seen = {old: set(), new: set()}
+    expert_inputs = {file: set() for file in seen}
+    experts = fingerprints(old.decoder, expert_inputs[old])
+    try:
+        if experts != fingerprints(new.decoder, expert_inputs[new]):
+            return Line(False, "the routers, expert codes, scales, options or factors differ")
+    except Refused as why:
+        return Line(False, str(why))
+    if experts and hasattr(mmap, "MADV_DONTNEED"):
+        # The next check opens its own mappings. Release the pages brought
+        # in by hashing the banks of experts before that process starts.
+        for file in seen:
+            if hasattr(file.map, "madvise"):
+                file.map.madvise(mmap.MADV_DONTNEED)
+    signs = set(changes_of_basis(old.decoder, "decode").values())
+    if signs != set(changes_of_basis(new.decoder, "decode").values()):
+        return Line(False, "the signs of the changes of basis differ")
     filters = _filters(old.decoder, "decode", seen[old])
     if filters != _filters(new.decoder, "decode", seen[new]):
         return Line(False, "the convolution filters of decode differ in their bytes or their layers")
     for file in (old, new):
+        if signs and any(set(changes_of_basis(file.decoder, name).values()) - signs for name in file.decoder.signatures):
+            return Line(False, "a prompt graph changes the signs of a projection")
         if filters and (file is new or seen[file]):
             for signature in file.decoder.signatures:
                 if signature == "decode":
@@ -38,7 +60,7 @@ def compare_weights(old, new, threads):
                 for port, data in _filters(file.decoder, signature, seen[file]).items():
                     if data != filters.get(port):
                         return Line(False, f"the convolution filter for {port} of {signature} differs from that of decode")
-        _refuse_other_matrices(file.decoder, seen[file])
+        _refuse_other_matrices(file.decoder, seen[file] | expert_inputs[file])
     reference, decode = _by_place(old.decoder, "decode"), _by_place(new.decoder, "decode")
     jobs = [(_words(place, reference), reference.get(place, []), decode.get(place, []), True) for place in sorted({*reference, *decode} - {TABLE})]
     jobs.append(("the tables of the token vectors", tables(old), tables(new), None))
@@ -53,7 +75,7 @@ def compare_weights(old, new, threads):
         results = list(pool.map(lambda job: _tables(*job[1:3]) if job[3] is None else _match(*job[1:]), jobs))
         wrong = [f"{name}: {reason}" for (name, *_), (reason, _) in zip(jobs, results) if reason]
         changed = _changed_settings(old, new)
-        wrong += _other_graphs(old, new) + _tokenizer(old, new) + [f"the settings: {name} is not the old file's" for name in changed if name != OLDEST]
+        wrong += _other_graphs(old, new, checked_embedder) + _tokenizer(old, new) + [f"the settings: {name} is not the old file's" for name in changed if name != OLDEST]
         if wrong:
             return Line(False, wrong[0] + (f" (and {len(wrong) - 1} more)" if len(wrong) > 1 else ""), {"faults": wrong})
         pairs = [pair for _, found in results[:main] for pair in found]
@@ -61,6 +83,7 @@ def compare_weights(old, new, threads):
     rows = sum(m.rows for whole, _ in pairs for m, *_ in whole)
     reordered = sum(len(parts) > 1 and any(stop - start < m.rows for m, start, stop in parts) for _, parts in pairs)
     note = f"; {reordered} of them with the rows in another order" if reordered else ""
+    note += f"; all {len(experts)} sets of routers and experts byte for byte" if experts else ""
     note += f"; all {len(filters)} convolution filters byte for byte" if filters else ""
     note += f"; changed settings: {', '.join(changed)}" if changed else ""
     return Line(
@@ -85,7 +108,7 @@ def _channels(graph, tensor, expanded=None):
 def _filters(graph, signature, seen):
     """The bytes for each state in time order. Decode uses one filter, even when a prompt uses separate rows."""
     sub, result = graph.subgraph(signature), {}
-    ports = {i: name for name, i in graph.ports(signature)[0].items() if name.startswith(("kv_cache_c_", "kv_cache_lc_"))}
+    ports = {i: name for name, i in graph.ports(signature)[0].items() if name.startswith(("kv_cache_c_", "kv_cache_lc_", "kv_cache_mc_"))}
     if not ports:
         return result
     for op in sub.operators:
@@ -118,7 +141,7 @@ def _filters(graph, signature, seen):
                 if not len(part.inputs) or part.inputs[0] not in uses:
                     continue
                 kind = graph.name(part)
-                if kind in ("RESHAPE", "TRANSPOSE"):
+                if kind in ("RESHAPE", "TRANSPOSE") or ports[op.inputs[0]].startswith("kv_cache_mc_") and kind in ("SLICE", "PAD"):
                     uses.add(part.outputs[0])
                 if kind in ("DEPTHWISE_CONV_2D", "MUL"):
                     tensor = sub.tensors[part.inputs[1]]
@@ -139,7 +162,8 @@ def _digest(wholes):
     for parts in wholes:
         for kind in ("codes", "scales", "bias"):
             for matrix, start, stop in parts:
-                if (numbers := getattr(matrix, kind)) is not None:
+                field = "raw_scales" if kind == "scales" and matrix.bits == 2 else kind
+                if (numbers := getattr(matrix, field)) is not None:
                     digest.update(numbers[start:stop].reshape(-1))
     return digest.hexdigest()
 
@@ -184,6 +208,8 @@ def _gates(graph, signature):
             part.rows, part.codes = end - at, matrix.codes[at:end]
             if matrix.scales is not None:
                 part.scales = matrix.scales[at:end]
+                if matrix.bits == 2:
+                    part.raw_scales = matrix.raw_scales[at:end]
             if end == matrix.rows:
                 part.bias = bias.reshape(h, 1)
             part.identity = matrix.identity, at, end, bias.tobytes()
@@ -194,6 +220,8 @@ def _gates(graph, signature):
 
 def _words(place, reference):
     layer, step = place
+    if step < 0:
+        return "a change of basis"
     last = max(p for p in reference if p != TABLE)
     if place == last:
         return "the matrix that gives the scores"
@@ -212,11 +240,12 @@ def _match(old, new, whole):
 
 def _by_rows(old, new, whole):
     """For each old matrix itself and the rows of the new ones that are the same, or None if a row has no partner."""
-    if len({(m.columns, m.bits, m.scales is None, m.bias is None) for m in [*old, *new]}) > 1:
+    if len({(m.columns, m.bits, layout(m), m.bias is None) for m in [*old, *new]}) > 1:
         return None
 
     def row(m, i):
-        return b"".join(x[i].tobytes() for x in (m.codes, m.scales, m.bias) if x is not None)
+        scales = m.raw_scales if m.bits == 2 else m.scales
+        return b"".join(x[i].tobytes() for x in (m.codes, scales, m.bias) if x is not None)
 
     places, found = {}, []
     for m in new:
@@ -277,15 +306,28 @@ def _same_table(m, n):
     return m.rows == n.rows and _difference(m, n, 0) is None
 
 
+def layout(m):
+    return (m.block, m.raw_scales.dtype) if m.bits == 2 else m.scales is None
+
+
 def _difference(m, big, row):
     """How `m` differs from the rows of `big` that begin at `row`."""
     if (m.columns, m.bits) != (big.columns, big.bits):
         return f"{big.columns} columns in {big.bits} bits, not {m.columns} in {m.bits}"
+    if m.bits == 2 and layout(m) != layout(big):
+        layouts = []
+        for matrix in (m, big):
+            block, dtype = layout(matrix)
+            width = f"one scale per {block}-column block" if block else "one scale per row"
+            layouts.append(f"{width}, {dtype.name}")
+        return f"INT2 scale layouts differ ({layouts[0]} versus {layouts[1]})"
     for what, a, b in (("numbers", m.codes, big.codes), ("scales", m.scales, big.scales), ("bias", m.bias, big.bias)):
         if a is None and b is None:
             continue
         if a is None or b is None or a.shape[1] != b.shape[1]:
             return f"another kind of {what}"
+        if what == "scales" and m.bits == 2:
+            a, b = m.raw_scales.view("u1"), big.raw_scales.view("u1")
         if n := _unequal_rows(a, b[row : row + m.rows]):
             return f"{n:,} of {m.rows:,} rows have other {what}"
     return None
@@ -305,13 +347,13 @@ def _refuse_other_matrices(graph, filters):
         for op in sub.operators:
             for position, i in enumerate(op.inputs if op.inputs is not None else []):
                 tensor = sub.tensors[i]
-                if i >= 0 and tensor.type in (TYPE.INT8, TYPE.INT4) and graph.name(op) not in ("FULLY_CONNECTED", "EMBEDDING_LOOKUP"):
+                if i >= 0 and tensor.type in (TYPE.INT8, TYPE.INT4, TYPE.INT2) and graph.name(op) not in ("FULLY_CONNECTED", "EMBEDDING_LOOKUP"):
                     if (id(op), position) in filters:  # exactly the filters compared above, including the scales
                         continue
-                    raise Refused(f"{graph.file.path}: the operator {graph.name(op)} works on 8-bit or 4-bit numbers; these checks compare products and tables.")
+                    raise Refused(f"{graph.file.path}: the operator {graph.name(op)} works on quantized numbers; these checks compare products and tables.")
 
 
-def _other_graphs(old, new):
+def _other_graphs(old, new, checked_embedder=False):
     """The graphs beside the decoder, such as one that turns a picture into vectors, go into the new file as they are. Only one that
     looks up tokens may be missing: the decoder can do that itself, and its table is compared like all the others."""
 
@@ -321,6 +363,8 @@ def _other_graphs(old, new):
 
     faults, there = [], {graph.model_type: graph for graph in new.helpers}
     for graph in old.helpers:
+        if checked_embedder and graph.model_type == EMBEDDER:
+            continue  # head.int4 already compared this graph against the original file
         name = f"the graph {graph.model_type or 'without a name'}"
         if graph.model_type not in there:
             if not any(place == TABLE for signature in graph.signatures for place, _ in matrices(graph, signature)):

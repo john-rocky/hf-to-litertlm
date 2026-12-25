@@ -69,19 +69,33 @@ def wanted(o, c):
         equal("proportion", 1.0)
 
     if o.kind == "odml.rms_norm":
-        epsilon()
+        # The body always supplies a number. Only the attribute reaches the kernel.
+        if not isinstance(a.get("epsilon"), float):
+            raise Refused("The operator odml.rms_norm needs a floating point epsilon.")
+        say("epsilon", lambda x: 0 < x and np.float32(x) == np.float32(c.norm_eps), c.norm_eps)
     elif o.kind == "odml.rope":
         rotation()
     elif o.kind == "odml.qkv_norm_rope":
         rotation()
-        for name, value in (("num_heads", c.heads), ("num_kv_heads", c.kv_heads), ("head_dim", c.head_dim), ("has_v_norm", False)):
+        heads, kv = c.heads, c.kv_heads
+        if len(o.inputs) == 3 and len(o.outputs) == 1:
+            # A separate q or k projection uses the query slot of the kernel.
+            # There are no additional key or value rows in this call.
+            shape = o.outputs[0].shape
+            if (len(shape) != 4 or shape[1] not in (c.heads, c.kv_heads) or shape[-1] != c.head_dim
+                    or o.inputs[0].shape != (1, shape[2], shape[1] * c.head_dim) or o.inputs[2].shape != (c.head_dim,)
+                    or c.qk_norm != "before"):
+                raise Refused(f"A single rotated projection needs query or key heads of width {c.head_dim}. Use output shape [batch, heads, tokens, width], input shape [1, tokens, heads * width], a gain of that width, and normalization before rotation.")
+            heads, kv = shape[1], 0
+        for name, value in (("num_heads", heads), ("num_kv_heads", kv), ("head_dim", c.head_dim), ("has_v_norm", False)):
             equal(name, value)
         if c.qk_norm == "none":  # the kernel's norm has to let the numbers pass, and the gains hold the scale of q
             say("epsilon", lambda x: x > 1e6, "none, for the model has no norm on q and k")
         else:
             epsilon()
     elif o.kind == "odml.swiglu":
-        equal("gate_size", c.ffn)
+        width = o.outputs[0].shape[-1]
+        equal("gate_size", width if c.shared_layers and width == c.shared_width else c.ffn)
     elif o.kind == "odml.cache_update":
         for name, value in (("cache_size", c.cache), ("head_size", c.head_dim), ("kv_cache_batch_size", c.kv_heads), ("is_ring_buffer", False)):
             equal(name, value)
@@ -107,9 +121,14 @@ def passing_gains(o, c):
 
 def compare(signature, config):
     """Raises Refused for the first operator whose attributes and body disagree."""
-    for o in signature.graph.operators:
+    ops = signature.graph.operators
+    # The kernel uses sums of squares. Its two head norms use means, with epsilon divided by the width.
+    inner = {i for layer in getattr(signature.graph, "counted", {}).values() for i in layer.head_norms}
+    for o in ops:
         if o.body is None:
             continue
+        if o.kind == "odml.rms_norm" and o.outputs[0].index in inner:
+            continue  # Both epsilons are checked against the kernel in recurrent.ports.
         for name, (right, value) in wanted(o, config).items():
             if not right:
                 raise Refused(

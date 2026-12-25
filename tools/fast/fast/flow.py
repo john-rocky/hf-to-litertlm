@@ -23,6 +23,7 @@ class Flow:
         self.steps, self.tensors = [], []
         self.readers, self.maker, self.fixed = defaultdict(list), {}, set()
         graph = signature.graph
+        self.counted = getattr(graph, "counted", {})
         scope = {id(t): self._new(t) for t in graph.inputs}
         self._add(graph, scope)
         self.inputs = {name: scope[id(t)] for name, t in signature.inputs.items()}

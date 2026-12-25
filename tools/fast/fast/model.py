@@ -3,6 +3,7 @@
 The weights pass through memory a run of rows at a time, so the memory that is needed hardly grows with the model. Everything that can
 be refused is refused before the first byte of the new file is written.
 """
+import itertools
 import json
 import os
 import sys
@@ -13,6 +14,8 @@ from pathlib import Path
 
 from . import __version__, forms, hf_config, interrupted, metadata, pack, read_hf
 from .arguments import add_forms, add_threads
+from .check import NO_GPU
+from .check_opens import check_opens, reason_not_to_ask
 from .check_original import checks
 from .check_stopped import NotFinished, not_finished
 from .check_template import check_template
@@ -49,6 +52,7 @@ def add_model_command(parsers):
     p.add_argument("--template", type=Path, help="a chat template to use in place of the author's")
     p.add_argument("--json", type=Path, metavar="REPORT", help="write a report for programs into this new file")
     p.add_argument("--no-test", action="store_true", help="do not run the released runtime on the new file")
+    p.add_argument("--no-gpu", action="store_true", help=NO_GPU)
     add_forms(p)
     add_threads(p)
     p.set_defaults(run=run)
@@ -84,7 +88,11 @@ def convert(a, report, clock):
     plan = Plan(a, source.folder)
     print("\n".join(plan.words(a)), flush=True)
     clock.stop("graph")
-    print(f"template  {check_template(source.folder, plan.config, read_template(a.template), plan.chat)}", flush=True)
+    sentence, tools = check_template(source.folder, plan.config, read_template(a.template), plan.chat)
+    print(f"template  {sentence}", flush=True)
+    if not tools:
+        plan.sections, plan.notes = metadata.without_tools(plan.sections, plan.notes)
+        print(f"look at   {metadata.NO_TOOLS}", flush=True)
     clock.stop("template")
     source.get_weights(lambda text: print(f"download  {text}", flush=True))
     report["input"] = source.as_dict()
@@ -92,7 +100,7 @@ def convert(a, report, clock):
     passed = write_and_test(a, plan, source.folder, report, clock)
     line = low_scores(report.get("test", {}).get("checks", []))
     if not passed and line and line.get("faults"):  # without them the check itself did not get to its end
-        passed = second_round(a, line, source.folder, report, clock)
+        passed = second_round(a, line, source.folder, report, clock, plan)
     print("written   {path}, {bytes} bytes, sha256 {sha256}".format(**report["output"]))
     if passed:
         print("\n".join(try_it(a.new)))
@@ -120,7 +128,7 @@ def write_and_test(a, plan, folder, report, clock):
     return passed
 
 
-def second_round(a, line, folder, report, clock):
+def second_round(a, line, folder, report, clock, checked):
     """The same model with another attention, because its scores are too low for the kernels of a GPU. The first file goes away."""
     names = other_attention(line)
     print(f"again     that form is not for this model, so the file is written once more with {' and '.join(names)}", flush=True)
@@ -129,6 +137,8 @@ def second_round(a, line, folder, report, clock):
     except (Refused, Unusable) as e:
         print(f"FAILED    {e}")
         return False
+    # Only attention changes. Keep the runtime's decision about tool prompts.
+    plan.sections, plan.notes, plan.chat = checked.sections, checked.notes, checked.chat
     report["first_round"] = {"form": report["form"], "output": report["output"], "limits": line}
     os.remove(report["output"]["path"])
     return write_and_test(a, plan, folder, report, clock)
@@ -229,9 +239,11 @@ def test(a, path, matrices, chat, original, report, clock):
         return same["same"]
     report["test"] = {"passed": False, "checks": []}
     say_next(NEXT["numbers"])
-    for name, line in ends_told(checks(path, chat, original, a.threads)):
+    lines = itertools.chain(checks(path, chat, original, a.threads), [("opens", opens_alone(path, reason_not_to_ask(a)))])
+    for name, line in ends_told(lines):
         stopped = not line.details.get("finished", True)
-        print(f"{name:9} {'ok' if line.passed else 'STOPPED' if stopped else 'FAILED':7} {line.sentence}", flush=True)
+        word = ("ok" if line.details.get("shown", True) else "--") if line.passed else "STOPPED" if stopped else "FAILED"
+        print(f"{name:9} {word:7} {line.sentence}", flush=True)
         clock.stop(name)
         report["test"]["checks"].append({"name": name, "passed": line.passed, "sentence": line.sentence, "seconds": clock.parts[name]} | line.details)
         if not line.passed:
@@ -242,6 +254,12 @@ def test(a, path, matrices, chat, original, report, clock):
             say_next(NEXT[name])
     report["test"]["passed"] = True
     return True
+
+
+def opens_alone(path, no_gpu):
+    """Without an old file nobody can say whether the graph or this machine is the reason for a refusal: the line tells it and passes."""
+    line = check_opens(None, path, no_gpu=no_gpu)
+    return line if line.passed else line._replace(passed=True, details=line.details | {"shown": False})
 
 
 def ends_told(lines):

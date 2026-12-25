@@ -242,7 +242,13 @@ class Container:
             if want := section.items.get("sha256"):
                 digest = hashlib.sha256()
                 for at in range(section.begin, section.end, self.PIECE):
-                    digest.update(self.source.read(at, min(self.PIECE, section.end - at)))
+                    piece = self.source.read(at, min(self.PIECE, section.end - at))
+                    digest.update(piece)
+                    # A whole bank of experts can occupy tens of gigabytes.
+                    # Let go of the mapped pages as soon as they are hashed.
+                    if isinstance(piece.obj, mmap.mmap) and hasattr(mmap, "MADV_DONTNEED"):
+                        start = at - at % mmap.PAGESIZE
+                        piece.obj.madvise(mmap.MADV_DONTNEED, start, at + len(piece) - start)
                 if digest.hexdigest() != str(want).lower():
                     raise Unusable(f"{self.source.name} is damaged: section {number} ({section.kind}) does not have the sha256 that its header names; get the file again")
                 checked += 1

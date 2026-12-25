@@ -23,7 +23,7 @@ from fast.old_graph import Model  # noqa: E402
 from fast.record import Config  # noqa: E402
 
 OP, TYPE = tfl.BuiltinOperator, tfl.TensorType
-NUMBERS = {TYPE.FLOAT32: "<f4", TYPE.INT32: "<i4", TYPE.INT64: "<i8", TYPE.INT8: "i1", TYPE.BOOL: "?"}
+NUMBERS = {TYPE.FLOAT32: "<f4", TYPE.FLOAT16: "<f2", TYPE.INT32: "<i4", TYPE.INT64: "<i8", TYPE.INT8: "i1", TYPE.BOOL: "?"}
 SMALL = dict(layers=2, hidden=64, heads=8, kv_heads=2, head_dim=16, ffn=96, vocab=50, cache=40, theta=1e4, norm_eps=1e-5)
 STRETCHED = dict(frequencies=tuple(1e4 ** (-i / 8) / (1 + i // 3) for i in range(8)), rope_gain=1.25)
 FLOAT_MASK = {"form": "products", "prompt": {"mask": "float"}, "decode": {"mask": "float"}}
@@ -185,6 +185,34 @@ def with_the_mask(g, o, x, shape):
 
 def reshaped(g, o, x, shape):
     return g.add(o, OP.RESHAPE, [x, g.tensor([len(shape)], TYPE.INT32, shape)], shape, TYPE.FLOAT32)
+
+
+def computed_scalar(g, end):
+    shape = g.tensor([0], TYPE.INT32, [])
+    x = g.add(end, OP.RESHAPE, [g.port("input_pos"), shape], [], TYPE.INT32)
+    cast = tfl.CastOptionsT()
+    cast.inDataType, cast.outDataType = TYPE.INT32, TYPE.FLOAT32
+    return g.add(end, OP.CAST, [x], [], TYPE.FLOAT32, tfl.BuiltinOptions.CastOptions, cast)
+
+
+def with_scalar(g, number=None, options=None):
+    end = g.graph.operators[-1]
+    x = computed_scalar(g, end)
+    if number is not None:
+        g.add(end, number, [x, g.tensor([1], values=[2])], [1], TYPE.FLOAT32, getattr(tfl.BuiltinOptions, options), getattr(tfl, options + "T")())
+    else:
+        reshaped(g, end, x, [1])
+        pack = tfl.PackOptionsT()
+        pack.valuesCount = 1
+        g.add(end, OP.PACK, [x], [1], TYPE.FLOAT32, tfl.BuiltinOptions.PackOptions, pack)
+
+
+def scalar_choice(g):
+    end = g.graph.operators[-1]
+    condition = g.tensor([2], TYPE.BOOL, [True, False])
+    values = g.tensor([2], values=[1, 2])
+    g.add(end, OP.SELECT_V2, [condition, values, computed_scalar(g, end)], [2], TYPE.FLOAT32,
+          tfl.BuiltinOptions.SelectV2Options, tfl.SelectV2OptionsT())
 
 
 def no_choice(g, make):
@@ -394,6 +422,22 @@ case("a number that is added, and no mask", {"mask_behind_product": WRONG}, lamb
     g, lambda g, o, x, s: g.add(o, OP.ADD, [x, g.tensor([1], values=[1])], s, TYPE.FLOAT32)), "products")
 
 # Shapes and tables. 4,099 holds the place of the length that the runtime puts in
+case("a reshape of a constant", {"constant_inputs": REFUSED},
+     lambda g: reshaped(g, g.graph.operators[-1], g.tensor([1], values=[1]), [1, 1]))
+right("a sum of two constants", lambda g: g.add(g.graph.operators[-1], OP.ADD, [g.tensor([1], values=[1]), g.tensor([1], values=[2])],
+                                                [1], TYPE.FLOAT32, tfl.BuiltinOptions.AddOptions, tfl.AddOptionsT()))
+right("two constants joined", lambda g: g.add(g.graph.operators[-1], OP.CONCATENATION, [g.tensor([1], values=[1]), g.tensor([1], values=[2])],
+                                              [2], TYPE.FLOAT32, tfl.BuiltinOptions.ConcatenationOptions, tfl.ConcatenationOptionsT()))
+case("a product with a computed number without dimensions", {"scalar_arithmetic": REFUSED}, lambda g: with_scalar(g, OP.MUL, "MulOptions"))
+case("a sum with a computed number without dimensions", {"scalar_arithmetic": REFUSED}, lambda g: with_scalar(g, OP.ADD, "AddOptions"))
+right("a choice with a computed number without dimensions as the second value", scalar_choice)
+right("a computed number without dimensions cast, reshaped and packed", with_scalar)
+case("a number less itself", {"same_input": REFUSED}, lambda g: g.add(
+    g.graph.operators[-1], OP.SUB, [g.port("input_pos")] * 2, [1], TYPE.INT32, tfl.BuiltinOptions.SubOptions, tfl.SubOptionsT()))
+right("a number times itself", lambda g: g.add(
+    g.graph.operators[-1], OP.MUL, [g.port("input_pos")] * 2, [1], TYPE.INT32, tfl.BuiltinOptions.MulOptions, tfl.MulOptionsT()))
+case("a table of words in 16 bits", {"word_table": REFUSED}, lambda g: g.add(
+    g.graph.operators[-1], OP.EMBEDDING_LOOKUP, [g.port("input_pos"), g.tensor([48, 8], TYPE.FLOAT16, np.zeros(384))], [1, 8], TYPE.FLOAT32))
 case("a number without a shape", {"written_shape": UNREAD}, lose_a_shape)
 right("a number that says that it has no axes", lambda g: lose_a_shape(g, rank=True))
 case("a table with 4,099 rows", {"open_length": REFUSED}, lambda g: shorten_table(g, 4099), "published", cache=4099, **STRETCHED)

@@ -179,7 +179,7 @@ class WithFront(unittest.TestCase):
                 line = _pictures(self.old, self.new)
                 self.assertTrue(line.passed, line.sentence)
                 with mock.patch("fast.check_answers.compare_answers", return_value=line._replace(details={})), mock.patch.object(check, "run_lines", return_value=[]):
-                    verdict = check.test_report(self.old, self.new, tell=lambda line: None)["verdict"]
+                    verdict = check.test_report(self.old, self.new, tell=lambda line: None, no_gpu=True)["verdict"]
                 self.assertEqual(check.NOT_ASKED in verdict, not fixed)  # the line has asked for every row of a table
                 file = wrong_files.File(self.new)
                 g = file.graphs["prefill_8"]
@@ -255,7 +255,7 @@ class WithFront(unittest.TestCase):
                 report = self.old.with_name("report.json")
                 self.new.unlink(missing_ok=True), report.unlink(missing_ok=True)
                 self.write_old(**how)
-                command = [sys.executable, "-B", HERE.parent / "fast.py", "file", self.old, self.new, *forms, "--json", report, "--threads", "2"]
+                command = [sys.executable, "-B", HERE.parent / "fast.py", "file", self.old, self.new, *forms, "--json", report, "--threads", "2", "--no-gpu"]
                 done = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
                 told = json.loads(report.read_text())
                 self.assertEqual((done.returncode, told["rewrite"], told["test"]["passed"]), (0, "whole", True), done.stdout)

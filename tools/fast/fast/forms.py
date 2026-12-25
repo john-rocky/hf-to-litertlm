@@ -1,8 +1,8 @@
 """Chooses the form of a graph from the ledger forms.json, and says why.
 
 A form is one way to write one part of the graph. Its id is "part.name", for example "attention.one_operator". For each part the ledger
-holds its defaults, switches and rejected forms, with the timings or source lines they rest on, where there are any. Nothing about a form is
-decided in the code: a new timing is a new line in the ledger.
+holds its defaults, switches and rejected forms, with supporting timings or source lines where available. The selector applies the ledger
+along with graph and backend constraints.
 
 The head of the ledger:
     release    for whom the defaults are chosen: the runtime that people use today, the GPU paths on which a default must have been measured
@@ -13,8 +13,9 @@ The head of the ledger:
                of the form.
 
 An entry of the ledger, under "forms":
-    id         "part.name"; parts and names are those that decoder.write_graph takes, but for two that do not say how a graph is written:
-               "activations" is a note in the head of the file (precision.py), "prompt" is which prompt graphs there are (prompt_lengths.py)
+    id         "part.name"; parts and names generally describe forms that decoder.write_graph takes, with a few other entries:
+               "activations" is a note in the head of the file (precision.py), "prompt" is which prompt graphs there are (prompt_lengths.py),
+               and "norm.one_operator" is an edit of an existing graph (norms.py)
     where      "decode", "prompt" or "both"
     does       what it changes in the graph, one sentence
     status     "default", "switch" (used only when it is asked for by name) or "rejected" (kept with the reason, never written)
@@ -46,6 +47,7 @@ PLACES = {"decode": ("decode",), "prompt": ("prompt",), "both": ("decode", "prom
 WRITABLE = ("default", "switch")
 PATHS, UNITS, MARKS = ("webgpu", "metal", "opencl", "cpu"), ("tok/s", "ms"), ("read", "calculated", "measured")
 ON_A_CPU = "attention.two_products"  # in every graph, see choose
+NORM = "norm.one_operator"  # an edit of an existing graph
 NOISE = 0.03  # two timings of one file can lie this far apart; a gain or a loss counts only beyond it
 OLDEST_RUNTIME = "0.20.0"  # 0.19 opens a new file as well when the embedding comes from outside, but not one whose graph takes the token itself
 VERSION = re.compile(r"\d+\.\d+(\.\d+)?((\.dev|\.post|rc)\d+)?")
@@ -211,6 +213,13 @@ def load(path=LEDGER):
     return ledger
 
 
+def in_place_without(path):
+    """Edits in place whose defaults are for other paths."""
+    if path is None:
+        return set()
+    return {e["id"] for e in load()["forms"] if e["id"] == NORM and path not in e["applies"].get("paths", PATHS)}
+
+
 def fits(entry, config, bits, paths, runtime):
     a = entry["applies"]
     return within(a, config.heads // config.kv_heads, bits, runtime) and inside(a, "cache_places", config.cache) and set(paths) <= set(a.get("paths", PATHS))
@@ -325,7 +334,7 @@ def choose(config, kind, bits, path=None, runtime=None, switches=(), ledger=None
     looks like does. `without` holds the ids of forms that this file can not have.
     """
     ledger = load() if ledger is None else ledger
-    release, entries, models = ledger["release"], [e for e in ledger["forms"] if e["id"] not in without], ledger["models"]
+    release, entries, models = ledger["release"], [e for e in ledger["forms"] if e["id"] != NORM and e["id"] not in without], ledger["models"]
     paths, runtime = [path] if path else release["must_gain"], wanted(runtime) if runtime else release["runtime"]
     absent = set() if config.linear_heads else {"linear_attention"}  # parts that no layer of this model has: nobody chooses a form for them
     defaults = {}  # {(place, part): entry}; the rules of `check` leave at most one for each
@@ -336,7 +345,8 @@ def choose(config, kind, bits, path=None, runtime=None, switches=(), ledger=None
         defaults |= asked_for(ON_A_CPU, entries, config, bits, paths, runtime)
     taken = dict(defaults)
     for name in switches:
-        taken |= asked_for(name, entries, config, bits, paths, runtime)
+        if name != NORM:  # the writer already gives each RMS norm one operator
+            taken |= asked_for(name, entries, config, bits, paths, runtime)
     for place, part in sorted({key for e in entries if e["status"] == "default" for key in parts_of(e) if key[1] not in absent} - set(taken)):
         names = sorted({e["id"] for e in entries if e["status"] in WRITABLE and (place, part) in parts_of(e)})
         raise Unavailable(

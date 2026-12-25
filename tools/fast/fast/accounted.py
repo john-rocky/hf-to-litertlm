@@ -29,25 +29,33 @@ KNOWN = set().union(*PARTS.values())
 def check(model):
     """Raises Refused for a model with an operator on the hidden state, on q, k and v, on a cache or on the scores that belongs to no part."""
     for name in model.signature_names:
-        _check(name, Flow(model.signature(name)))
+        from .experts import branches
+
+        call = model.signature(name)
+        copied = {o for part in branches(call) for o in part.operators}
+        _check(name, Flow(call), copied)
 
 
-def _check(graph, flow):
-    from . import recurrent
+def _check(graph, flow, copied=()):
+    from . import mamba, recurrent
 
-    linear = recurrent.operations(flow)
+    linear = recurrent.operations(flow) | mamba.operations(flow)
     caches = [x for name, x in flow.inputs.items() if name.startswith("kv_cache_")]
     numbers = hidden_values(flow)[0] | flow.forward(caches)[2]
     products = {s.index for s in flow.steps if s.kind == "BATCH_MATMUL"}
     scores = {s.index for s in flow.backward([s.inputs[0] for s in flow.steps if s.kind == "SOFTMAX"], products)[0]}
-    states = {x for x, name in flow.outputs.items() if name.startswith(("kv_cache_c_", "kv_cache_lc_"))}
+    states = {x for x, name in flow.outputs.items() if name.startswith(("kv_cache_c_", "kv_cache_lc_", "kv_cache_mc_"))}
     gathered = {s.index for s in flow.backward(states, {s.index for s in flow.steps if s.kind == "CONCATENATION"})[0]}
     padding = {s.outputs[0] for s in flow.steps if states and s.kind == "NOT_EQUAL" and s.inputs[0] == flow.inputs.get("tokens")
                and s.inputs[1] in flow.fixed and flow.size(s.inputs[1]) == 1}
     for s in flow.steps:
-        if s.outputs[0] in padding or s.index in linear:
+        if s.outputs[0] in padding or s.index in linear or s.operator in copied:
             continue
         if linear and s.kind in ("SUB", "ABS", "RESHAPE") and set(s.inputs) <= flow.fixed | padding and s.index in gathered:
+            padding.update(s.outputs)
+            continue
+        if linear and s.kind == "NOT_EQUAL" and s.inputs[0] in padding and flow.number(s.inputs[1]) == 0:
+            # The body of a linear block turns its floating token flag back into a boolean.
             padding.update(s.outputs)
             continue
         if s.kind in ("RESHAPE", "CAST", "SUM", "ADD", "EQUAL") and s.inputs[0] in padding and set(s.inputs[1:]) <= flow.fixed:

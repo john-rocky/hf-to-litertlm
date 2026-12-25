@@ -1,0 +1,147 @@
+"""An old prompt can share the body of a one-token composite."""
+import copy
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import numpy as np
+from litert_lm_builder import tflite_schema_py_generated as tfl
+
+HERE = Path(__file__).resolve().parent
+sys.path[:0] = [str(HERE.parent), str(HERE)]
+import wrong_files  # noqa: E402
+from test_file import fast  # noqa: E402
+from tiny_file import write_tiny_file  # noqa: E402
+
+from fast import check_answers
+from fast.check import FAILED, PASSED, UNSUPPORTED, test_report
+from fast.check_file import File
+from fast.check_logits import DECODE_READ, Comparison
+from fast.check_short import low_scores
+from fast.rewrite import Rewrite
+
+
+def shared_body(plain, old, *, broken_decode=False):
+    """Use the decode norm body in the longest prompt. Its slice reads the whole tensor but declares one token."""
+    file = wrong_files.File(plain)
+    name = "odml.rms_norm"
+    index = file.operators(file.graphs["decode"], name)[0].builtinOptions2.decompositionSubgraphIndex
+    body = file.model.subgraphs[index]
+    source, target = body.inputs[0], len(body.tensors)
+    sliced = copy.copy(body.tensors[source])
+    if broken_decode:
+        sliced.shape = np.ones(3, "i4")
+    body.tensors.append(sliced)
+    op = tfl.OperatorT()
+    op.opcodeIndex = wrong_files._code(file, tfl.BuiltinOperator.SLICE)
+    bounds = [file.constant(body, np.full(3, n, "<i4"), [3], tfl.TensorType.INT32) for n in (0, -1)]
+    op.inputs, op.outputs = [source, *bounds], [target]
+    for step in body.operators:
+        step.inputs = [target if i == source else i for i in step.inputs]
+    body.operators.insert(0, op)
+    longest = max(file.graphs, key=lambda n: wrong_files.graph_length(file, n))
+    for norm in file.operators(file.graphs[longest], name):
+        norm.builtinOptions2.decompositionSubgraphIndex = index
+    file.write(old)
+
+
+def wrong_prompt_mask(file):
+    """Only the longest prompt loses its mask, letting it see later tokens."""
+    graph = max(file.graphs, key=lambda n: wrong_files.graph_length(file, n))
+    sub = file.graphs[graph]
+    op = file.operators(sub, "odml.sdpa_transposed")[0]
+    wrong_files._attribute(op, "is_causal", lambda _: False)
+    mask = sub.tensors[op.inputs[3]]
+    replace = tfl.OperatorT()
+    replace.opcodeIndex = wrong_files._code(file, tfl.BuiltinOperator.LOGICAL_OR)
+    replace.builtinOptionsType, replace.builtinOptions = tfl.BuiltinOptions.LogicalOrOptions, tfl.LogicalOrOptionsT()
+    replace.inputs = [op.inputs[3], file.constant(sub, np.ones(mask.shape, "?"), mask.shape, mask.type)]
+    replace.outputs = [len(sub.tensors)]
+    sub.tensors.append(copy.copy(mask))
+    sub.operators.insert(next(i for i, step in enumerate(sub.operators) if step is op), replace)
+    op.inputs = op.inputs.copy()
+    op.inputs[3] = replace.outputs[0]
+
+
+class OldPrompt(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name)
+        self.plain, self.old, self.new = [self.folder / f"{name}.litertlm" for name in ("plain", "old", "new")]
+        write_tiny_file(self.plain, prompts=(256, 8))
+
+    def report(self, new):
+        return test_report(self.old, new, threads=1, tell=lambda _: None, no_gpu=True)
+
+    def test_file_and_test_read_the_old_text_one_token_at_a_time(self):
+        shared_body(self.plain, self.old)
+        code, output = fast("file", self.old, self.new, "--threads", 1)
+        self.assertEqual(code, PASSED, output)
+        self.assertTrue(self.new.is_file())
+        self.assertIn(DECODE_READ, output)
+        report = self.report(self.new)
+        self.assertEqual(report["exit"], PASSED, report)
+        self.assertEqual([line["name"] for line in report["checks"]], ["weights", "kernels", "logits", "control", "limits", "opens", "answers"])
+        self.assertTrue(all(line["passed"] for line in report["checks"] if line["name"] != "opens"), report)
+
+        for plant, line in ((wrong_files.larger_scales, "weights"), (wrong_files.norm_epsilon, "kernels"), (wrong_prompt_mask, "logits")):
+            with self.subTest(fault=plant.__name__):
+                edited, path = wrong_files.File(self.new), self.folder / f"{plant.__name__}.litertlm"
+                plant(edited)
+                edited.write(path)
+                report = self.report(path)
+                self.assertEqual((report["exit"], report["checks"][-1]["name"]), (FAILED, line), report)
+
+        # An error in a new prompt is still a failure even with this old file.
+        report = self.report(self.old)
+        self.assertEqual(report["exit"], FAILED, report)
+
+    def test_limits_use_the_old_decode_scores_for_short_texts(self):
+        source, fast_old = (self.folder / f"{name}.litertlm" for name in ("low", "low-fast"))
+        write_tiny_file(source, prompts=(256, 8), far=-8000)
+        Rewrite(source).write(fast_old)
+        shared_body(fast_old, self.old)
+        Rewrite(self.old, ["decode:attention.two_products"]).write(self.new)
+        comparison = Comparison(File(self.old), File(self.new), 1)
+        for line in comparison.run():
+            self.assertTrue(line.passed, line.sentence)
+        line = low_scores(comparison)
+        self.assertTrue(line.passed, line.sentence)
+        self.assertIn(DECODE_READ, line.sentence)
+        self.assertTrue(line.details["faults_of_both_files"], line.sentence)
+
+    def test_broken_decode_leaves_the_new_file_unchecked(self):
+        shared_body(self.plain, self.old, broken_decode=True)
+        report_path = self.folder / "report.json"
+        code, output = fast("file", self.old, self.new, "--threads", 1, "--json", report_path)
+        self.assertEqual(code, FAILED, output)
+        report = json.loads(report_path.read_text())
+        unchecked = self.folder / "new.unchecked.litertlm"
+        self.assertTrue(unchecked.is_file(), output)
+        self.assertEqual(report["output"]["path"], str(unchecked))
+        self.assertEqual((report["test"]["exit"], report["test"]["finished"]), (UNSUPPORTED, False))
+        self.assertRegex(report["test"]["verdict"], r"^Not tested: the old file itself gives an error, prefill_256 from the start: .*slice.cc:157 .*\(256 != 1\)")
+        self.assertIn(f"python fast.py test {self.old} {unchecked} --gpu", output)
+        self.assertNotIn(DECODE_READ, output)
+
+    def test_answers_only_needs_the_old_file_for_a_missed_task(self):
+        old, new = File(self.plain), File(self.plain)
+        tasks = check_answers.ALL_TASKS.values()
+        replies = dict.fromkeys(tasks, (True, "right"))
+        with mock.patch.object(check_answers, "_ask", return_value=(replies, None, None)) as ask:
+            line = check_answers.cpu_answers(old, new, 512, 1)
+            self.assertTrue(line.passed, line.sentence)
+            ask.assert_called_once_with(new.path, 512, "cpu", 1, check_answers.ALL, None)
+        replies[next(iter(tasks))] = (False, "wrong")
+        with mock.patch.object(check_answers, "_ask", side_effect=[(replies, None, None), (None, "Failed to allocate tensors", None)]):
+            line = check_answers.cpu_answers(old, new, 512, 1)
+            self.assertFalse(line.passed, line.sentence)
+            self.assertIn("the old file cannot be asked on a CPU", line.sentence)
+
+
+if __name__ == "__main__":
+    unittest.main()

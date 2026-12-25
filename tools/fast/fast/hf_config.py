@@ -214,8 +214,12 @@ def check_class(c, name):
         raise Refused(f"config.json names the class {c.get('architectures')}; for the type {c['model_type']} this tool knows {name} only.")
 
 
+# Other names for the same numbers, as some tools for training write them beside the known ones.
+SAME = {"ffn_hidden_size": "intermediate_size", "kv_channels": "head_dim", "num_query_groups": "num_key_value_heads", "rotary_base": "rope_theta", "seq_length": "max_position_embeddings"}
+
+
 def unknown(c, known):
-    return {k: v for k, v in c.items() if k not in known and v is not None}
+    return {k: v for k, v in c.items() if k not in known and v is not None and not (k in SAME and v == c.get(SAME[k]))}
 
 
 def is_remark(value):

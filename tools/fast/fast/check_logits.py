@@ -9,32 +9,41 @@ The control asks one of these questions again with a wrong copy of the new graph
 1 % too large. If all of them were, a model with a norm behind this matrix would divide the fault out again. Where even this copy
 stays below the limit, the limit is lowered to half of what it does: the comparison has to notice it."""
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 
 import numpy as np
 
 from .check_file import TYPE, Line, Refused, layers, matrices, tables
-from .check_limits import NEAR, Limits
+from .check_limits import NEAR, Limits, prompt_kernels
 from .check_run import HISTORY, RUNNING, Program, look_up, multiply
 from .check_text import ordinary_tokens
+from .check_ties import Branches, Difference
 
 LIMIT = 1e-4  # a larger difference is a fault, measured against the largest number in the same scores or the same cache
 ROUNDING = 1e-6  # so far apart can two right graphs be in 32 bits, because they add the same numbers in another order
 WRONG = 1.01
 BEHIND = 200  # at least so many tokens stand in front of a prompt graph that runs behind others
 ORDINARY = 200  # so many tokens of the text are ordinary ones, or five eighths of a short text
+DECODE_READ = "The prompt graphs of the old file give an error on a CPU, so its graph for one token read the text."
 
 
 class Broken(Exception):
     """A graph gave an error instead of an answer."""
 
+    def __init__(self, question, message):
+        super().__init__(message)
+        self.question = question
+
 
 class Question:
     """One run of a graph: it reads `count` tokens of the text from `start` on."""
 
-    def __init__(self, program, start, count=1, writes=False, wrong=False, filled=None):
+    def __init__(self, program, start, count=1, writes=False, wrong=False, filled=None, text=None, keep_answers=True):
         self.program, self.start, self.count, self.writes, self.wrong = program, start, count, writes, wrong
         self.filled = count if filled is None else filled
         self.values, self.answers, self.rows, self.gaps = {}, {}, {}, {}
+        self.router_gaps = {}
+        self.text, self.keep_answers = text, keep_answers
 
     def __str__(self):
         what = f"{self.program.signature} " + ("from the start" if self.start == 0 else f"at position {self.start:,}")
@@ -75,7 +84,7 @@ class Text:
             raise Refused(f"{question.program.graph.file.path}: these checks do not know the input {name}.")
         value = np.zeros(shape, "f4")
         if name.startswith(RUNNING):
-            return self.cache[name][min(start, len(self.tokens))] if start else value
+            return matrix(question, name, self.cache[name][min(start, len(self.tokens))]) if start else value
         if name.startswith(HISTORY):
             if name in self.cache:
                 state = history(value)
@@ -104,6 +113,13 @@ class Text:
         return (slots <= places) & ((slots < len(self.tokens)) | (slots >= question.start))  # no look at slots that were never filled
 
 
+def matrix(question, name, value):
+    """Store Mamba matrices with the state axis first, even when both axes are equal."""
+    if name.startswith("kv_cache_mr_") and question.program.port(name.replace("_mr_", "_mc_"))[1][-1] == 4:
+        return value.swapaxes(-1, -2)
+    return value
+
+
 def history(cache):
     """[previous tokens, channels] for either layout of a short convolution state."""
     if cache.ndim != 3 or cache.shape[0] != 1 or min(cache.shape[1:]) not in (2, 3, 4, 6):
@@ -119,21 +135,35 @@ def slots_first(cache, slots):
     return np.moveaxis(cache, axes[0], 0)
 
 
-def ask(questions, text, threads, on_cache=None, wrong_matrix=None, on_attention=None):
-    """Runs all questions in step, so that every matrix is unpacked once for all of them. The answers stay with the question, but
-    each cache goes to `on_cache(question, name, slots before, slots after)` at once: all of them together would be large.
-    `on_attention(question, operator, whether it is causal, values, pool)` sees every odml.sdpa_transposed right after it has run."""
+def ask(questions, text, threads, on_cache=None, wrong_matrix=None, on_attention=None, branches=None):
+    """Run questions in step and group shared products at each execution depth.
+    Send each cache to `on_cache(question, name, slots before, slots after)` as it updates.
+    After each depth's operators run, report attention inputs to `on_attention` when supplied, except for deliberately damaged trials.
+    With `branches`, the old text supplies the router inputs and the expected results of moe."""
     with ThreadPoolExecutor(threads) as pool:
         for question in questions:
             if "embeddings" in question.program.inputs:
-                question.values[question.program.inputs["embeddings"]] = _vectors(question, text, threads)
+                question.values[question.program.inputs["embeddings"]] = _vectors(question, question.text or text, threads)
         for d in range(max(q.program.depths for q in questions)):
             here = [q for q in questions if d < q.program.depths]
             for question in here:
-                _run(question, d, text, threads, on_cache, on_attention and (lambda *a: on_attention(*a, pool)))
-            _multiply([(q, product) for q in here for product in q.program.products[d]], pool, wrong_matrix)
+                _run(question, d, question.text or text, threads, on_cache, on_attention and (lambda *a: on_attention(*a, pool)), branches)
+                _finish(question, d, {p.source for p in question.program.products[d]})
+            _multiply([(q, product) for q in here for product in q.program.products[d]], pool, wrong_matrix, branches)
             for question in here:
                 _finish(question, d)
+
+
+def read_decode(program, texts, threads, on_cache, on_attention, extra=(), branches=None):
+    """Read each text in order, sharing the products wherever a token reads and writes its cache at the same depth."""
+    questions = []
+    for text in texts:
+        questions.extend(Question(program, at, writes=True, text=text, keep_answers=False) for at in range(len(text.tokens)))
+    if program.cache_in_step:
+        ask([*questions, *extra], None, threads, on_cache, on_attention=on_attention, branches=branches)
+    else:
+        for question in [*questions, *extra]:
+            ask([question], None, threads, on_cache, on_attention=on_attention, branches=branches)
 
 
 def _attention_inputs(question, op, values):
@@ -146,30 +176,38 @@ def _attention_inputs(question, op, values):
     query, mask = map(int, (op.inputs[0], op.inputs[3]))
     blank = values[mask][..., n:, :]
     if (blank if blank.dtype == bool else blank > -1).any():
-        raise Broken(f"{question} lets the empty rows read the cache.")
+        raise Broken(question, f"{question} lets the empty rows read the cache.")
     return values | {i: values[i][..., :n, :] for i in (query, mask)}
 
 
-def _run(question, d, text, threads, on_cache, on_attention):
+def _run(question, d, text, threads, on_cache, on_attention, branches):
     program, values = question.program, question.values
     names = {i: name for name, i in program.inputs.items()}
     wanted = program.needs(d) + [p.source for p in program.products[d]]
     values.update({i: text.port(question, names[i]) for i in wanted if i in names and i not in values})
-    before = {names[i]: values[i] for i in wanted if i in names}
+    before = {name: values[program.inputs[name]] for name in program.outputs if program.cache_writes.get(name) == d}
     try:
-        values.update(text.run(program, d, values, threads))
+        made = text.run(program, d, values, threads)
+        if branches:
+            for i in program.mixtures.keys() & made.keys():
+                branches.output(question, program.mixtures[i], made[i])
+        values.update(made)
+        del made
         text.separate(program, d, values)
     except (RuntimeError, ValueError) as error:
-        raise Broken(f"{question}: {' '.join(str(error).split())[:200]}") from error
+        raise Broken(question, f"{question}: {' '.join(str(error).split())[:200]}") from error
     for op, causal in program.attentions[d] if on_attention and not question.wrong else ():
         on_attention(question, op, causal, _attention_inputs(question, op, values))
     for name, i in program.outputs.items():
-        if i in values and name.startswith("kv_cache_"):
+        if program.cache_writes.get(name) == d and i in values:
+            after = values[i]
+            if program.last_use.get(i, -1) <= d and all(p.source != i for p in program.products[d]):
+                del values[i]
             if name.startswith(RUNNING):
-                on_cache(question, name, before[name], values.pop(i))
+                on_cache(question, name, matrix(question, name, before[name]), matrix(question, name, after))
                 continue
             if name.startswith(HISTORY):
-                old, new = history(before[name]), history(values.pop(i))
+                old, new = history(before[name]), history(after)
                 if question.writes:
                     if name in program.histories:
                         rows = values[program.histories[name]][0].T[len(old) :]
@@ -181,35 +219,46 @@ def _run(question, d, text, threads, on_cache, on_attention):
                             rows = left * right
                     rows = rows[:question.filled]
                     if not np.array_equal(new, np.concatenate([old, rows])[-len(old) :]):
-                        raise Broken(f"{question} writes the wrong rows to {name}")
+                        raise Broken(question, f"{question} writes the wrong rows to {name}")
                     question.rows[name] = rows.copy()
                 on_cache(question, name, old, new)
                 continue
-            on_cache(question, name, *(slots_first(cache, program.slots) for cache in (before[name], values.pop(i))))
+            on_cache(question, name, *(slots_first(cache, program.slots) for cache in (before[name], after)))
 
 
-def _multiply(jobs, pool, wrong_matrix):
+def _multiply(jobs, pool, wrong_matrix, branches):
     """The products of one depth. The questions that use the same matrix share one multiplication."""
     shared = {}
     for question, product in jobs:
-        shared.setdefault((product.table, product.key), []).append((question, product))
-    for (table, key), group in shared.items():
+        shared.setdefault((product.table, product.key, product.router), []).append((question, product))
+    # Take the other products' inputs first. A parallel attention or a
+    # shared dense branch must still see its own graph's norm.
+    for (table, key, layer), group in sorted(shared.items(), key=lambda item: item[0][2] is not None):
+        if layer is not None and branches:
+            for q, p in group:
+                q.values[p.source] = branches.input(q, layer, q.values[p.source])
         inputs = [q.values[p.source].reshape(-1, *([] if table else [p.matrix.columns])) for q, p in group]
         rows = np.concatenate(inputs)
         matrix = group[0][1].matrix
-        results = np.split(look_up(matrix, rows) if table else multiply(matrix, rows, pool), np.cumsum([len(x) for x in inputs])[:-1])
+        result = look_up(matrix, rows) if table else multiply(matrix, rows, pool, router=layer is not None)
+        results = np.split(result, np.cumsum([len(x) for x in inputs])[:-1])
         for (question, product), result in zip(group, results):
+            if not question.keep_answers and product.target not in question.program.last_use:
+                continue
             result = result.copy()
+            if product.relu:
+                np.maximum(result, 0, out=result)
             if question.wrong and key == wrong_matrix:
                 result[:, ::2] *= np.float32(WRONG)
             question.values[product.target] = result.reshape(product.shape)
 
 
-def _finish(question, d):
+def _finish(question, d, keep=()):
     """Keeps the answers, and forgets what no later operator reads."""
     program, values = question.program, question.values
-    question.answers.update({name: values[i].reshape(-1) for name, i in program.outputs.items() if i in values})
-    for i in [i for i in values if program.last_use.get(i, -1) <= d]:
+    if question.keep_answers:
+        question.answers.update({name: values[i].reshape(-1) for name, i in program.outputs.items() if i in values and not name.startswith("kv_cache_")})
+    for i in [i for i in values if i not in keep and program.last_use.get(i, -1) <= d]:
         del values[i]
 
 
@@ -250,6 +299,7 @@ class Comparison:
         # Every prompt graph of the new file runs from the start, and once more behind other tokens.
         self.places = sorted({(at, name) for name, count in prompts[new].items() for at in (0, self.size - count)})
         self.counts = prompts
+        self.prompt_fallback = False
         self.rows = min(m.rows for file in (old, new) for m in tables(file))
         tokens = np.random.default_rng(0).integers(0, self.rows, self.size)
         ordinary = ordinary_tokens(old, min(ORDINARY, self.size * 5 // 8))
@@ -277,7 +327,24 @@ class Comparison:
         from .check_short import Beginning, own_scores
 
         program = max(programs, key=lambda p: p.count)
-        sunk = own_scores(Beginning(program.graph, program.signature, program.slots), tokens, self.threads) < self.hides + NEAR
+        file = program.graph.file
+
+        def scores(p):
+            return own_scores(Beginning(p.graph, p.signature, p.slots), tokens, self.threads)
+
+        try:
+            lowest = scores(program)
+        except Broken as error:
+            if file is not self.old:
+                raise
+            if program.signature == "decode":
+                raise Refused(f"the old file itself gives an error, {error}") from error
+            decode = self.programs[file]["decode"]
+            try:
+                lowest = scores(decode) if any(decode.attentions.values()) else np.full(len(tokens), np.inf)
+            except Broken:
+                raise Refused(f"the old file itself gives an error, {error}") from error
+        sunk = lowest < self.hides + NEAR
         right = tokens[:ordinary][~sunk[:ordinary]]
         if len(right) <= ordinary // 2:
             return 0
@@ -303,14 +370,18 @@ class Comparison:
         if self.reach[self.new] < self.slots[self.new]:
             text = f"the new file has a table of {self.reach[self.new]:,} positions for a cache of {self.slots[self.new]:,} slots"
             return Line(False, f"{text}: behind them it gives an error on a CPU, and wrong answers on a GPU"), Line(False, "not run")
-        try:
-            self._read()
-        except Broken as error:
-            raise Refused(f"the old file itself gives an error, {error}") from error
-        try:
-            self._compare()
-        except Broken as error:
-            return Line(False, f"the new file gives an error, {error}"), Line(False, "not run")
+        with self._branches() as self.branches:
+            try:
+                self._read()
+            except Broken as error:
+                raise Refused(f"the old file itself gives an error, {error}") from error
+            if self.branches:
+                self.branches.writing = False
+            try:
+                self._compare()
+            except (Broken, Difference) as error:
+                sentence = f"the new file gives an error, {error}" if isinstance(error, Broken) else str(error)
+                return Line(False, f"{sentence}. {DECODE_READ}" if self.prompt_fallback else sentence), Line(False, "not run")
         limit, lowered = self._limit()
         worst, where = max((gap, f"{q}, {name}") for q in self.questions for name, gap in q.gaps.items())
         prompts = ", ".join(str(n) for n in sorted(self.counts[self.new].values(), reverse=True))
@@ -331,6 +402,8 @@ class Comparison:
             line = Line(True, f"{ran}: largest difference {worst:.1e}, a fault begins at {limit:.1g}{lowered}", details)
         else:
             line = Line(False, f"{_first_fault(self.questions, limit)}; the limit is {limit:.1g}{lowered}; the largest difference is {worst:.1e} ({where})", details)
+        if self.prompt_fallback:
+            line = line._replace(sentence=f"{line.sentence}. {DECODE_READ}")
         bent = max(self.wrong.gaps.values())
         what = f"with every second row of one matrix 1 % too large (layer {self.layer}, behind the attention) the largest difference is {bent:.1e}"
         details = {"factor": WRONG, "layer": self.layer, "largest_difference": bent, "limit": limit}
@@ -339,6 +412,9 @@ class Comparison:
         else:
             control = Line(False, f"{what}: the test does not notice it, so the line above proves nothing", details)
         return line, control
+
+    def _branches(self):
+        return Branches(self.size) if self.programs[self.new]["decode"].routers else nullcontext()
 
     def _limit(self):
         """(the limit, why it is lower than usual).
@@ -357,8 +433,13 @@ class Comparison:
         by_size = sorted(counts, key=counts.get, reverse=True)
         new = self.programs[self.new]
         ends = {at + new[name].count - 1 for at, name in self.places if "logits" in new[name].outputs}
-        self.measure = {at: Question(programs["decode"], at) for at in sorted({0, self.size // 2, self.size - 1} | ends)}
-        self.measure[self.last] = Question(programs["last"], self.last)
+
+        def measures():
+            found = {at: Question(programs["decode"], at, text=self.text) for at in sorted({0, self.size // 2, self.size - 1} | ends)}
+            found[self.last] = Question(programs["last"], self.last, text=self.text)
+            return found
+
+        self.measure = measures()
         # A running matrix has no slot axis. Stop and save it at both ends of each
         # question. The last part may be shorter than the smallest prompt graph.
         running = any(n.startswith(RUNNING) for n in programs["decode"].inputs)
@@ -378,24 +459,32 @@ class Comparison:
                 filled = min(stop - start, counts[name])
                 questions.append(Question(programs[name], start, counts[name], writes=True, filled=filled))
                 at = start + filled
-        ask([*questions, *self.measure.values()], self.text, self.threads, self._keep, None, self.limits[self.old].look)
+        limits = self.limits[self.old]
+        try:
+            ask([*questions, *self.measure.values()], self.text, self.threads, self._keep, on_attention=limits.look, branches=self.branches)
+        except Broken as error:
+            if error.question.program.signature not in counts:
+                raise
+            self.prompt_fallback = True
+            if self.branches:
+                self.branches.reset()
+            self.text.cache.clear()
+            self.measure = measures()
+            limits.lowest.clear()
+            limits.faults.clear()
+            kernels = prompt_kernels(programs[name] for name in counts)
+
+            def look(question, op, causal, values, pool):
+                limits.look(question, op, causal, values, pool, kernels if question.writes else None)
+
+            try:
+                read_decode(programs["decode"], [self.text], self.threads, self._keep, look, self.measure.values(), self.branches)
+            except Broken:
+                raise error from None
 
     def _keep(self, question, name, before, after):
-        end = question.start + question.filled
-        if name.startswith(RUNNING):
-            if question.writes:
-                self.text.cache.setdefault(name, {})[end] = after
-            else:
-                question.rows[name] = after
-            return
-        rows = after[question.start : end]
-        if name.startswith(HISTORY):
-            rows = question.rows.pop(name) if question.writes else after
-        if question.writes:
-            cache = self.text.cache.setdefault(name, np.zeros((self.size, *after.shape[1:]), "f4"))
-            cache[question.start : end] = rows
-        else:
-            question.rows[name] = rows.copy()
+        text = question.text or self.text
+        _keep_rows(question, name, after, text)
 
     def _compare(self):
         programs = self.programs[self.new]
@@ -404,7 +493,7 @@ class Comparison:
         self.questions.append(Question(programs["last"], self.last))
         self.wrong = Question(programs["decode"], self.size - 1, wrong=True)
         self.layer, matrix = _matrix_in_the_middle(self.new)
-        ask([*self.questions, self.wrong], self.text, self.threads, self._measure, matrix, self.limits[self.new].look)
+        ask([*self.questions, self.wrong], self.text, self.threads, self._measure, matrix, self.limits[self.new].look, self.branches)
         for question in [*self.questions, self.wrong]:
             if "logits" in question.answers:
                 measure = self.measure[question.start + question.count - 1]
@@ -420,11 +509,33 @@ class Comparison:
             return
         if name.startswith(HISTORY):
             expected = np.concatenate([before, known[start:end]])[-len(before) :] if end <= self.size else self.measure[start].rows[name]
+            if name.startswith("kv_cache_mc_"):
+                expected = expected[-len(after):]
             question.gaps[name] = _gap(expected, after, np.abs(known).max())
             return
         rows = known[start:end] if end <= self.size else self.measure[start].rows[name]
         untouched = np.array_equal(before[:start], after[:start]) and np.array_equal(before[end:], after[end:])
         question.gaps[name] = _gap(rows, after[start:end], np.abs(known).max()) if untouched else np.inf
+
+
+def _keep_rows(question, name, after, text):
+    """Keep the rows written by a question, or the running state at the end of it."""
+    start, end = question.start, question.start + question.filled
+    if name.startswith(RUNNING):
+        if question.writes:
+            text.cache.setdefault(name, {})[end] = after
+        else:
+            question.rows[name] = after
+        return
+    rows = after[start:end]
+    if name.startswith(HISTORY):
+        rows = question.rows.pop(name) if question.writes else after
+    if question.writes:
+        if name not in text.cache:
+            text.cache[name] = np.zeros((len(text.tokens), *after.shape[1:]), "f4")
+        text.cache[name][start:end] = rows
+    else:
+        question.rows[name] = rows.copy()
 
 
 def _hides_with(graph):
@@ -470,6 +581,12 @@ def _first_fault(questions, limit):
         for name, gap in question.gaps.items():
             if gap >= limit:
                 layer = int(name.rsplit("_", 1)[1]) if name != "scores" else 1 << 20
-                faults.append((layer, name, str(question)))
-    layer, name, question = min(faults)
+                if name in question.router_gaps:
+                    token = question.start + int((question.router_gaps[name] >= limit).argmax())
+                    faults.append((layer, token, name, str(question)))
+                else:
+                    faults.append((layer, np.inf, name, str(question)))
+    layer, token, name, question = min(faults)
+    if name.startswith("router_"):
+        return f"{question}: the router input differs in layer {layer} at token {token}"
     return f"{question}: " + ("the scores differ" if name == "scores" else f"the cache differs from layer {layer} on")

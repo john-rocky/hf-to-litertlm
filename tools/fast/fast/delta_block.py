@@ -16,7 +16,8 @@ def layer(call, index, x):
     p, h, d = f"{index}.", c.linear_heads, c.linear_value
     row = call.linear(x, p + "channels", c.channels)
     widths = dict(z=h * d, b=h, a=h)
-    parts = [call.linear(x, p + group, sum(widths[n] for n in group)) for group in c.gate_groups]
+    z_input = g.multiply(x, g.weight(p + "z_gain", [c.hidden])) if c.z_gain else x
+    parts = [call.linear(z_input if group == "z" else x, p + group, sum(widths[n] for n in group)) for group in c.gate_groups]
     gates = g.concat(parts, 2) if len(parts) > 1 else parts[0]
     if t > 1 and index == c.conv_layers[0]:
         call.real = convolutions.real_tokens(g, call.mask, t)

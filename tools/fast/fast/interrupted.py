@@ -7,7 +7,7 @@ import os
 import signal
 import sys
 
-from .names import waiting_name
+from .names import test_command, waiting_name
 
 _signal = None  # the number of the signal that has asked for the end
 
@@ -53,5 +53,7 @@ def sentence(a):
     waiting = waiting_name(a.new)
     if not os.path.exists(waiting):
         return "Stopped; nothing was written."
-    test = f" Test it with: python fast.py test {a.old} {waiting}" if a.command == "file" else " Remove it before you start again."
-    return f"Stopped; {waiting} is written, but it is not through its test.{test}"
+    if a.command == "file":
+        retry = test_command(a.old, waiting, a.original, gpu=a.gpu)
+        return f"{waiting} remains unchecked. Run {retry}"
+    return f"Stopped; {waiting} is written, but it is not through its test. Remove it before you start again."

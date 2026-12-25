@@ -316,6 +316,11 @@ class Lifts:
         return self._pieces()
 
 
+def already_lifted(model):
+    """Whether the graph holds factors or scales written by a previous lift."""
+    return any(t.text(3).startswith(PREFIX.decode()) for g in model._subgraphs for t in g.tables(0))
+
+
 def inspect(container, decoder):
     """Count each stored matrix of the decoder once across signatures."""
     plan = Lifts(open_graph(container, decoder))

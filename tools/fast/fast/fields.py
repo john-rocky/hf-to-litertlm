@@ -159,13 +159,15 @@ def known(table):
         raise Refused(f"The graph has a field in {kind} that this version of litert-lm-builder does not know, so a copy would lose it.")
 
 
-def content(table, link=lambda kind, field, value: value):
-    """All that a table says, as nested tuples. `link` may put something else in the place of a number that points to another table."""
+def content(table, link=lambda kind, field, value: value, *, omit=()):
+    """The fields of a table, as nested tuples. `link` can replace indices and `omit` excludes fields of this table."""
     if table is None:
         return None
     known(table)
     kind, out = type(table).__name__, []
     for field, get, is_list, is_numbers in schema(kind)[1]:
+        if field in omit:
+            continue
         read = getattr(table, get)
         if is_list and getattr(table, get + "IsNone")():
             value = None

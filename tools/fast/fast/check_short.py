@@ -14,8 +14,9 @@ import numpy as np
 from litert_lm_builder.runtime.proto.llm_metadata_pb2 import LlmMetadata
 
 from .chat_template import TemplateError, parts, render
-from .check_limits import NEAR, Limits, compare_limits
-from .check_logits import Question, Text, ask
+from .check_file import Line, Refused
+from .check_limits import NEAR, Limits, compare_limits, prompt_kernels
+from .check_logits import DECODE_READ, Broken, Question, Text, _keep_rows, ask, read_decode
 from .check_run import Program, attributes
 from .check_text import Vocabulary
 from .gated_delta import KEY_WIDTH
@@ -34,26 +35,69 @@ class Packed(Text):
         super().__init__(np.concatenate(texts).astype("i4"))
         self.number = np.repeat(np.arange(len(texts)), [len(text) for text in texts])
         self.position = np.concatenate([np.arange(len(text)) for text in texts])
+        self.after = None
 
     def run(self, program, d, values, threads):
         # A low score can require the same check in the open file. Its convolution
         # and update are separated by ordinary operators, so reset each in turn.
+        self.after = None
         if d in program.custom:
             return program.custom_layer(d, values, threads, self)
-        return super().run(program, d, values, threads)
+        # The next change of basis must see the linear-attention output
+        # computed separately for each independent input in the packed check.
+        ops = program.operators[d]
+        outputs = {b.outputs[0] for _, b in getattr(program, "independent", {}).get(d, [])}
+        outputs.update(o.outputs[0] for o in ops if program.graph.name(o) == "odml.gated_delta_block")
+        at = next((i for i, o in enumerate(ops) if outputs.intersection(o.inputs)), None) if outputs else None
+        if at is None:
+            return super().run(program, d, values, threads)
+        from .check_kernels import _run
+
+        if program.ready[0] != d:
+            program.ready = d, {}
+        ends = set(program.gives(d))
+
+        def run(part, wanted, inputs):
+            targets = [int(i) for o in part for i in o.outputs if i in wanted]
+            return dict(zip(targets, _run(program, part, targets, inputs, threads, program.ready[1]), strict=True))
+
+        self.after = lambda inputs: run(ops[at:], ends, inputs)
+        return run(ops[:at], ends | {i for o in ops[at:] for i in o.inputs}, values)
 
     def depthwise(self, program, op, joined):
         rows = joined.reshape(-1, joined.shape[-1])[-program.count:]
         w = program.graph.constant(program.sub.tensors[op.inputs[1]]).reshape(-1, rows.shape[1])
         return self._mix(rows, w).reshape(program.sub.tensors[op.outputs[0]].shape)
 
-    def update(self, op, q, k, v, take, decay, state):
+    def convolution(self, program, op, have):
+        """Resets a convolution at each new text. Only rows of the last text stay in its state."""
+        def fixed(i):
+            return program.graph.constant(program.sub.tensors[op.inputs[i]])
+
+        rows = have[op.inputs[0]][0]
+        total = self._mix(rows, fixed(2).reshape(-1, rows.shape[1]))
+        if "channels_last" in attributes(op):  # the convolution of a Mamba layer has a bias
+            total = total + fixed(3).reshape(-1)
+        have[op.outputs[0]] = (total / (1 + np.exp(-total)))[None]
+        state = np.zeros_like(have[op.inputs[1]])
+        kept = min(1 + int(self.position[-1]), state.shape[1])
+        state[0, -kept:] = rows[-kept:]
+        have[op.outputs[1]] = state
+
+    def update(self, op, q, k, v, take, decay, state, count=None):
         from .gated_delta import custom_update
 
+        if not self.position.any() and not state.any():
+            # Each token sees only its own outer product.
+            inner = np.repeat((q * k).sum(-1), v.shape[1] // k.shape[1], axis=1)
+            out = v * take[..., None] * inner[..., None]
+            _, new = custom_update(op, *(a[:, :, -1:] for a in (q, k, v, take, decay)), state)
+            return out, new
         starts = np.flatnonzero(self.position == 0)
         out = np.empty_like(v)
         for first, last in zip(starts, [*starts[1:], len(self.position)]):
             part = [x[:, :, first:last] for x in (q, k, v, take, decay)]
+            # Packed texts contain no padding. A position of zero begins another text, even in a counted graph.
             out[:, :, first:last], new = custom_update(op, *part, state)
         return out, new
 
@@ -78,6 +122,10 @@ class Packed(Text):
                 keep = self.position[at] >= lag
                 total[keep] += rows[at[keep] - lag] * w[-1 - lag]
             values[op.outputs[0]][0, at] = b[at] * total
+
+        if self.after:
+            values.update(self.after(values))
+            self.after = None
 
     def _mix(self, rows, w):
         if not self.position.any():
@@ -185,18 +233,36 @@ def low_scores(comparison, alone=False):
     if alone:
         old = Limits(None, comparison.programs[comparison.new]["decode"])
 
-    def read(file, limits):
+    def read(file, limits, decode=None):
         programs = [comparison.programs[file][name] for name in sorted(comparison.counts[file], key=comparison.counts[file].get)]
         programs = [program for program in programs if any(program.attentions.values())]
-        return read_short_texts(programs, vocabulary, comparison.rows, limits, comparison.threads) if programs else ""
+        return read_short_texts(programs, vocabulary, comparison.rows, limits, comparison.threads, decode) if programs else ""
 
-    what = read(comparison.new, new)
+    try:
+        what = read(comparison.new, new)
+    except Broken as error:
+        return Line(False, f"the new file gives an error, {error}")
+    fallback = False
     if new.faults and not alone:
-        read(comparison.old, old)
-    return compare_limits(old, new, vocabulary.word, what)
+        decode = comparison.programs[comparison.old]["decode"]
+        lowest, faults, reads = old.lowest.copy(), old.faults.copy(), old.reads
+        try:
+            fallback = comparison.prompt_fallback
+            read(comparison.old, old, decode if fallback else None)
+        except Broken as error:
+            if fallback:
+                raise Refused(f"the old file itself gives an error, {error}") from error
+            old.lowest, old.faults, old.reads = lowest, faults, reads
+            try:
+                read(comparison.old, old, decode)
+            except Broken:
+                raise Refused(f"the old file itself gives an error, {error}") from error
+            fallback = True
+    line = compare_limits(old, new, vocabulary.word, what)
+    return line._replace(sentence=f"{line.sentence}. {DECODE_READ}") if fallback else line
 
 
-def read_short_texts(programs, vocabulary, rows, limits, threads):
+def read_short_texts(programs, vocabulary, rows, limits, threads, decode=None):
     """Lets the prompt graphs of a file read them, the shortest one that has room; `limits` gets every score. `programs` begins with the
     shortest. Returns words for what was read."""
     program = programs[-1]
@@ -214,6 +280,9 @@ def read_short_texts(programs, vocabulary, rows, limits, threads):
             size += len(texts[0][1])
             now.append(texts.pop(0))
         fits = next(p for p in programs if p.count >= size)
+        if decode is not None:
+            _read_separate(now, decode, limits, threads, prompt_kernels([fits]), common)
+            continue
         text = Packed([tokens for _, tokens in now], fits.count)
 
         def reads(position):
@@ -223,12 +292,32 @@ def read_short_texts(programs, vocabulary, rows, limits, threads):
 
         limits.reads = reads
         ask([Question(fits, 0, fits.count)], text, threads, on_cache=lambda *_: None, on_attention=limits.look)
-    _read_vocabulary(beginning, rows, limits, threads)
+    if decode is None:
+        _read_vocabulary(beginning, rows, limits, threads)
+    elif any(decode.attentions.values()):
+        _read_vocabulary(Beginning(decode.graph, decode.signature, decode.slots), rows, limits, threads, prompt_kernels([program]))
     what = [f"{len(prompts)} conversations" if prompts else "no conversation (the file has no template that these checks can read)"]
     what += [f"{len(special):,} special tokens", f"all {rows:,} entries of the vocabulary alone"]
     if biased:
         what.append(f"{MORE * program.count:,} more random tokens, because the keys have a bias: it can sink all scores of a token at once")
     return ", ".join(what)
+
+
+def _read_separate(now, decode, limits, threads, kernels, common):
+    """Run each short text from an empty cache with the old graph for one token."""
+    texts = {Text(np.asarray(tokens)): kind for kind, tokens in now}
+
+    def keep(question, name, before, after):
+        _keep_rows(question, name, after, question.text)
+
+    def look(question, op, causal, values, pool):
+        def reads(position):
+            token, kind = int(question.text.tokens[position]), texts[question.text]
+            return "ordinary" if kind == "conversation" and token not in common else kind, token
+
+        limits.look(question, op, causal, values, pool, kernels, reads)
+
+    read_decode(decode, texts, threads, keep, look)
 
 
 def own_scores(program, tokens, threads):
@@ -237,7 +326,7 @@ def own_scores(program, tokens, threads):
 
     def look(question, op, causal, values, pool):
         q, k, mask = (values.get(int(op.inputs[n])) for n in (0, 1, 3))
-        mask = text.port(question, "mask") if mask is None else mask  # no operator in front of the attention reads it
+        mask = question.text.port(question, "mask") if mask is None else mask  # no operator in front of the attention reads it
         allowed = np.broadcast_to((mask if mask.dtype == bool else mask > -1)[0], (*q.shape[1:3], mask.shape[-1]))
         group = q.shape[1] // k.shape[1]
         heads = [np.einsum("rn,rn->r", q[0, h], k[0, h // group, allowed[h].argmax(1)]) for h in range(q.shape[1])]
@@ -247,22 +336,21 @@ def own_scores(program, tokens, threads):
     # one token asks about a single entry. Unpack the matrices once for a batch of
     # questions. Only the token IDs differ between them: every entry sees just itself
     # at position zero.
-    together = max(1, 2048 // program.count) if (program.independent or program.count == 1) and "tokens" in program.inputs else 1
+    batched = program.count == 1 or program.independent and "tokens" in program.inputs
+    together = max(1, 2048 // program.count) if batched else 1
     for first in range(0, len(tokens), together * program.count):
         questions = []
         for at in range(first, min(len(tokens), first + together * program.count), program.count):
             text = Packed(np.take(tokens, np.arange(at, at + program.count), mode="wrap")[:, None], program.count)
-            q = Question(program, 0, program.count)
-            if together > 1:
-                q.values[program.inputs["tokens"]] = text.port(q, "tokens")
-            questions.append(q)
-        ask(questions, text, threads, on_attention=look)
+            questions.append(Question(program, 0, program.count, text=text))
+        ask(questions, None, threads, on_attention=look)
     return np.concatenate(lowest)[: len(tokens)]
 
 
-def _read_vocabulary(program, rows, limits, threads):
+def _read_vocabulary(program, rows, limits, threads, prompt=None):
     scores = own_scores(program, np.arange(rows), threads)
-    for (path, limit, cuts), part in limits.kernels(program, program.attentions[program.depths - 1][0]):
+    kernels = limits.kernels(program, program.attentions[program.depths - 1][0]) + (prompt or {}).get(program.layer, [])
+    for (path, limit, cuts), part in kernels:
         entries = int((scores < limit + (0 if cuts else NEAR)).sum())
         limits.lowest[path, part] = min(limits.lowest.get((path, part), 0.0), float(scores.min()))
         if entries:

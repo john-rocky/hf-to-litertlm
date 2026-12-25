@@ -37,7 +37,7 @@ class Counted(SpelledOut):
             self.model.weights.setdefault(f"{n}.taps", np.random.default_rng(n).normal(0, 0.5, (1, TAPS, sum(WIDTHS))).astype("<f4"))
         super().build(signature)
 
-    def unknown_layer(self, x, state):
+    def count_tokens(self):
         g, t = self.g, self.t
         cast = lambda y, kind: g.add(OP.CAST, [y], g.shapes[y], kind, options="CastOptions", inDataType=g.sub.tensors[y].type, outDataType=kind)
         self.count = None
@@ -51,6 +51,10 @@ class Counted(SpelledOut):
             real = g.add(OP.LOGICAL_OR, [g.add(OP.GREATER, [at, before], [1, t], TYPE.BOOL), first], [1, t], TYPE.BOOL)
             real = cast(g.reshape(real, t), TYPE.FLOAT32)
             self.count = g.reshape(cast(g.add(OP.SUM, [real, g.ints(0)], [], options="ReducerOptions"), TYPE.INT32), 1)
+
+    def unknown_layer(self, x, state):
+        g, t = self.g, self.t
+        self.count_tokens()
         for n in range(2):
             x = g.plus(x, g.product(self.linear(g.norm(x, f"{n}.before", 1e-6), n), f"{n}.out"))
         new = g.plus(g.mul(state, g.floats(0.5, [])), g.slice(x, [0, t - 1, 0], [1, 1, self.s["hidden"]]))

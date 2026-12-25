@@ -27,6 +27,8 @@ def groups(layers, matrices):
     """Only stack weights with the same representation. The two small gates
     are sometimes stored in floating point beside a quantized z."""
     for parts in (("zba",), ("z", "ba")):
+        if len(parts) == 1 and ("basis" in matrices or f"{layers[0]}.z_gain" in matrices):
+            continue
         def alike(layer):
             weights = [matrices[f"{layer}.{n}"] for n in parts[-1]]
             return len({(m.bits, m.block, m.scale_bits) for m in weights}) == 1
@@ -63,8 +65,16 @@ def softplus(flow, steps):
             exp = source(other(add, 1), "EXP")
             negative = exp and source(exp.inputs[0], "MUL")
             absolute = source(other(negative, -1), "ABS")
-            if absolute and absolute.inputs == [x] and source(x, "ADD"):
+            if absolute and absolute.inputs == [x] and (source(x, "ADD") or flow.counted and source(x, "FULLY_CONNECTED")):
                 yield s, absolute
+
+
+def rates(flow, steps):
+    """The value of softplus, including the sum of its two branches in the stable form."""
+    found = {s.outputs[0] for s in steps if s.kind in ("LOG", "SELECT", "SELECT_V2")}
+    for relu, _ in softplus(flow, steps):
+        found.update(s.outputs[0] for s in flow.readers[relu.outputs[0]] if s.kind == "ADD")
+    return found
 
 
 def time_bias(flow, steps, heads):
@@ -150,6 +160,16 @@ def projections(roles):
             roles.name(p + role, s)
             if role == "a":
                 roles.bias(p + role, s)
+        z = roles.steps[p + "z"]
+        source = flow.maker.get(z.inputs[0])
+        while source and source.kind == "RESHAPE":
+            source = flow.maker.get(source.inputs[0])
+        if source and source.kind == "MUL" and channels.inputs[0] in source.inputs:
+            gain = source.inputs[1 - source.inputs.index(channels.inputs[0])]
+            if gain in flow.fixed and flow.size(gain) == roles.shape(z)[1]:
+                roles.name(p + "z_gain", source, gain)
+                roles.gains.pop(source.index, None)
+                roles.stop.discard(source.index)
         ends = [x for x, name in flow.outputs.items() if name == running]
         if len(ends) != 1:
             raise Refused(f"The graph does not return {running}.")
@@ -164,18 +184,19 @@ def projections(roles):
         if not any(s.kind == "DEPTHWISE_CONV_2D" for s in steps):
             weight, cut = sliced_filter(flow, steps, flow.inputs[history], roles.shape(channels)[0])
             roles.name(p + "filter", cut, weight)
+        soft = rates(flow, steps)
         for s in steps:
             if s.kind == "DEPTHWISE_CONV_2D":
                 roles.name(p + "filter", s)
             if s.kind == "EXP" and s.inputs[0] in flow.fixed and flow.size(s.inputs[0]) == h:
                 roles.name(p + "a_log", s, s.inputs[0])
-            if s.kind != "MUL":
+            if s.kind != "MUL" or s.index in roles.signs:
                 continue
             for x in s.inputs:
                 if x not in flow.fixed or flow.tensors[x].type != "FLOAT32":
                     continue
                 other = flow.maker.get(s.inputs[1 - s.inputs.index(x)])
-                if other and other.kind in ("LOG", "SELECT", "SELECT_V2"):
+                if other and other.outputs[0] in soft:
                     roles.name(p + "rate", s, x)
                 elif flow.size(x) > 1 and s.index not in state:
                     roles.name(p + "out_norm", s, x)
@@ -207,7 +228,8 @@ def dimensions(roles):
         raise SizeError("Linear attention needs three or four previous projections.")
     logged = f"{i}.a_log" in roles.tensors
     return dict(linear_heads=h, linear_keys=keys, linear_value=d, state_prefix=prefix, conv_length=min(history[1:]) + 1,
-                channel_gates=roles.first + "channel_gate" in roles.tensors, log_rate=logged, linear_mean=roles.linear_mean)
+                channel_gates=roles.first + "channel_gate" in roles.tensors, log_rate=logged, linear_mean=roles.linear_mean,
+                z_gain=f"{i}.z_gain" in roles.tensors, basis=roles.shape(roles.steps["basis"])[0] if "basis" in roles.steps else 0)
 
 
 def shapes(roles, sizes, hidden):
@@ -217,6 +239,25 @@ def shapes(roles, sizes, hidden):
     layer = {"channels": (width, hidden), "o": (hidden, h * d), "filter": (1, 4 * width), "z": (h * d, hidden),
              "b": (h, hidden), "a": (h, hidden), "a_log" if sizes["log_rate"] else "rate": (1, h), "a_bias": (1, h), "out_norm": (1, d)}
     return {f"{i}.{key}": value for i in roles.conv for key, value in layer.items()}
+
+
+def token_flag(signature, step, block):
+    """A one-token graph can mask both the projection and the update by the same token comparison."""
+    makers = {t: o for o in signature.graph.operators for t in o.outputs}
+    cast = makers.get(block.inputs[6])
+    if not cast or cast.kind != "CAST":
+        return False
+    test = makers.get(cast.inputs[0])
+    if not test or test.kind != "NOT_EQUAL" or test.inputs[0] is not signature.inputs.get("tokens"):
+        return False
+    pad = test.inputs[1]
+    if pad.type != "INT32" or not pad.place or pad.values().size != 1:
+        return False
+    row = makers.get(step.inputs[0])
+    if not row or row.kind != "MUL" or row.option(0, "b"):
+        return False
+    mask = makers.get(row.inputs[1])
+    return mask and mask.kind == "RESHAPE" and mask.inputs[0] is cast.outputs[0] and mask.outputs[0].shape == (1, 1, 1)
 
 
 def ports(signature, c):
@@ -230,6 +271,7 @@ def ports(signature, c):
     ops = signature.graph.operators
     fused = {o.inputs[1]: o for o in ops if o.kind == short_conv.NAME and len(o.inputs) >= 3}
     blocks = {o.inputs[5]: o for o in ops if o.kind == gated_delta.NAME and len(o.inputs) >= 6}
+    counted = getattr(signature.graph, "counted", {})
     order = []
     for layer in c.conv_layers:
         conv, state = c.states(layer)
@@ -239,7 +281,24 @@ def ports(signature, c):
         if not fused and not blocks:
             continue
         step, block = fused.get(signature.inputs[conv]), blocks.get(signature.inputs[state])
+        if counted:
+            layer_info = counted.get(state)
+            if not step or not layer_info or step.outputs[0].index != layer_info.conv or step.outputs[1] is not signature.outputs[conv]:
+                raise Refused(f"The convolution and update of layer {layer} in {signature.name} read different states.")
+            kinds, _ = short_conv.sizes(short_conv.attributes(step.attributes), step.inputs, step.outputs)
+            update = next(o for o in ops if o.kind == gated_delta.UPDATE and o.inputs[5] is signature.inputs[state])
+            counted_inputs = kinds == ["x", "state", "weight", "count"] and len(update.inputs) == 7 and step.inputs[3] is update.inputs[6]
+            single = t == 1 and len(kinds) == 3 and len(update.inputs) == 6
+            if not (single or counted_inputs) or short_conv.attributes(step.attributes) != short_conv.attributes(conv_attributes(c)):
+                raise Refused(f"The convolution and update of layer {layer} must agree on the real tokens and apply SiLU.")
+            if layer_info.eps != float(np.float32(c.norm_eps)) or layer_info.norm_eps != float(np.float32(c.norm_eps)):
+                raise Refused(f"The norms of layer {layer} do not match the linear attention kernel.")
+            convolutions.same_filter(signature.graph.model.graph(step.body), step.inputs[2])
+            order.append(update.at)
+            continue
         masked = block and t == 1 and len(block.inputs) == 7 and block.inputs[6].place and block.inputs[6].values().tolist() == [[1.0]]
+        if step and block and t == 1 and len(block.inputs) == 7 and c.expert_layers and not masked:
+            masked = token_flag(signature, step, block)
         if not step or not block or len(block.inputs) != 6 + (t > 1) and not masked:
             raise Refused(f"The two states of layer {layer} in {signature.name} need a convolution and a gated delta block.")
         order.append(block.at)
@@ -257,7 +316,7 @@ def ports(signature, c):
                 raise Refused(f"The body of {op.kind} in {signature.name} has different ports from its operator.")
         convolutions.same_filter(signature.graph.model.graph(step.body), step.inputs[2])
         same_rate(signature.graph.model.graph(block.body), block.inputs[2], c.log_rate)
-    if order and (order != sorted(set(order)) or len(fused) != len(blocks) or len(blocks) != len(order)):
+    if order and (order != sorted(set(order)) or len(fused) != len(counted or blocks) or len(counted or blocks) != len(order)):
         raise Refused(f"The states of {signature.name} do not follow the order of its layers.")
 
 
@@ -360,17 +419,17 @@ def constants(model, c):
                     raise Refused(f"The filter of {conv} must be the one read by its convolution.")
             else:
                 weight = filters[0].inputs[1]
-            rates = [x for s in steps if s.kind == "MUL" for x in s.inputs if x in flow.fixed
-                     and any((m := flow.maker.get(y)) and m.kind in ("LOG", "SELECT", "SELECT_V2") for y in s.inputs)]
+            soft = rates(flow, steps)
+            factors = [x for s in steps if s.kind == "MUL" and soft.intersection(s.inputs) for x in s.inputs if x in flow.fixed]
             if c.log_rate:
-                rates = [s.inputs[0] for s in steps if s.kind == "EXP" and s.inputs[0] in flow.fixed]
+                factors = [s.inputs[0] for s in steps if s.kind == "EXP" and s.inputs[0] in flow.fixed]
             biases = [s.inputs[2] for s in products if len(s.inputs) == 3 and s.inputs[2] is not None]
             if not biases:
                 biases = time_bias(flow, steps, c.linear_heads)
-            if len(filters) != 1 or len(rates) != 1 or len(biases) != 1:
+            if len(filters) != 1 or len(factors) != 1 or len(biases) != 1:
                 raise Refused(f"Layer {i} in {name} needs one filter, rate and time bias.")
             order.append(filters[0].index)
-            for role, x in (("filter", weight), ("a_log" if c.log_rate else "rate", rates[0]), ("a_bias", biases[0])):
+            for role, x in (("filter", weight), ("a_log" if c.log_rate else "rate", factors[0]), ("a_bias", biases[0])):
                 key, t = f"{i}.{role}", flow.tensors[x]
                 if role == "filter" and x in flow.fixed and t.type == "INT8":
                     f = StoredFilter(call.graph, t)

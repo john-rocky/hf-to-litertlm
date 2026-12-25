@@ -106,13 +106,20 @@ def row_scales(w):
 
 
 def block_scales(w, block, search):
-    """`search`: "error" for the least squared error, "clip" for the search of LiteRT's own quantizer, None for the largest value / 7."""
+    """Use "error" for the lowest squared error among tried scales, and "bounded" to keep that choice only if it passes the half-step test.
+    Use "clip" for the runtime's clipping search. With None, floor the largest absolute block value, divide by seven, and convert to the stored scale."""
     x = w.reshape(-1, block)
     largest = np.maximum(np.abs(x).max(1, keepdims=True), LEAST)
     if search == "clip":
         largest = np.minimum(largest, search_clip(x))
     plain = largest / np.float32(7)
     scale = search_scale(x, plain) if search == "error" else as_stored(plain)
+    if search == "bounded":
+        # The ordinary search can trade a clipped outlier for less error elsewhere.
+        # Keep its choice wherever even the outlier is within half a step.
+        best = search_scale(x, plain)
+        fits = (x.max(1, keepdims=True) <= 7.5 * best) & (x.min(1, keepdims=True) >= -8.5 * best)
+        scale = np.where(fits, best, scale)
     return scale.reshape(len(w), -1)
 
 

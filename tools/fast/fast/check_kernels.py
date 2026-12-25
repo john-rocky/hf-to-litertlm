@@ -95,9 +95,11 @@ def _difference(program, made, op, random, threads):
     if name == "odml.short_conv_step":
         if program.constant(program.sub, inputs[2]) is None or any(values[i].dtype != np.float32 for i in inputs[:3]):
             raise Disagree("the filter must be constant and the numbers must be 32-bit floats")
-        if len(inputs) == 4:
+        if "channels_last" in told and (len(inputs) < 4 or program.constant(program.sub, inputs[3]) is None):
+            raise Disagree("the Mamba bias must be constant")
+        if len(inputs) == 4 + ("channels_last" in told):
             # behind fewer real tokens than the state holds, its last rows have to stay
-            ways = [{inputs[3]: np.full_like(values[inputs[3]], real)} for real in sorted({1, min(3, program.count), max(1, program.count // 2), program.count})]
+            ways = [{inputs[-1]: np.full_like(values[inputs[-1]], real)} for real in sorted({1, min(3, program.count), max(1, program.count // 2), program.count})]
     if name == WRITE:
         start = int(random.integers(0, program.slots - program.count + 1))
         values |= dict(zip((inputs[n] for n in TOLD[WRITE]), _expected(program, start)))
@@ -135,19 +137,24 @@ def _compare_slots(program, made, threads):
     operators = [(op, name) for op in program.sub.operators if (name := program.graph.name(op)) in TOLD and len(op.inputs) > max(TOLD[name])]
     wanted = sorted({int(op.inputs[n]) for op, name in operators for n in TOLD[name]})
     room = program.slots - program.count
-    for start in sorted({0, 1, room // 2, room}) if wanted else ():
-        told = _computed(program, made, wanted, start, threads)
+    trials = [(start, program.count) for start in sorted({0, min(1, room), room // 2, room})]
+    if program.count > 1:
+        trials.extend([(0, 1), (room // 2, program.count // 2), (room, program.count - 1)])
+    for start, real in trials if wanted else ():
+        told = _computed(program, made, wanted, start, threads, filled=real)
         live, *places = _expected(program, start)
+        live.flat[1:3] = start + real
         for op, name in operators:
             given = [told[int(op.inputs[n])] for n in TOLD[name]]
             slots = given[TOLD[name].index({WRITE: 2, PRODUCT: 2, ATTENTION: 4}[name])].reshape(-1)
-            if list(slots[:3]) != list(live.flat[:3]) or slots[3] not in (0, program.count) or slots[4:].any():
+            if list(slots[:3]) != list(live.flat[:3]) or slots[3] not in (0, real) or slots[4:].any():
                 raise Disagree(f"{name} is told that the slots {slots[:4].tolist()} are in use, and they are {live.flat[:3].tolist()}")
             if name == WRITE and any(x.tolist() != y.tolist() for x, y in zip(given[1:], places)):
                 raise Disagree(f"{name} is told to write to {given[1].tolist()} and {given[2].tolist()}, and the tokens begin at {start}")
             if name == ATTENTION and attributes(op).get("is_causal"):
                 mask = given[0] if given[0].dtype == bool else given[0] > -1
                 rows = np.arange(program.slots) <= start + np.arange(mask.shape[2])[:, None]
+                rows[real:] = False
                 if not np.array_equal(mask, np.broadcast_to(rows, mask.shape)):
                     raise Disagree(f"{name} is told that a token sees all tokens before it, and its mask says something else; a GPU does not read that mask")
 
@@ -159,24 +166,43 @@ def _numbers(rows):
 
 def _compare_counts(program, made, threads):
     """The count comes from the mask, also when a real token has the same number as the padding."""
-    counts = {int(op.inputs[3]) for op in program.sub.operators if program.graph.name(op) == "odml.short_conv_step" and len(op.inputs) == 4}
+    counts = {int(op.inputs[-1]) for op in program.sub.operators if program.graph.name(op) == "odml.short_conv_step" and len(op.inputs) == 4 + ("channels_last" in attributes(op))}
     masks = {int(op.inputs[6]) for op in program.sub.operators if program.graph.name(op) == "odml.gated_delta_block" and len(op.inputs) == 7}
+    if program.count > 1 and counts and any(n.startswith("kv_cache_mr_") for n in program.inputs):
+        # The convolution sees only a total. A misplaced flag can change the matrix without changing that total.
+        def source(x, kind, at=0):
+            op = made.get(int(x))
+            if op is None or program.graph.name(op) != kind or len(op.inputs) <= at:
+                raise Disagree("cannot identify the mask of a Mamba update")
+            return int(op.inputs[at])
+
+        for name, result in program.outputs.items():
+            if name.startswith("kv_cache_mr_"):
+                history = program.outputs.get(name.replace("_mr_", "_mc_"), -1)
+                count = source(history, "odml.short_conv_step", 4)
+                flags = source(source(count, "CAST"), "SUM")
+                for i in (3, 4):
+                    gate = source(result, "CUSTOM", i)
+                    dt = source(source(gate, "TRANSPOSE"), "MUL")
+                    if source(dt, "MUL", 1) != flags:
+                        raise Disagree("the Mamba update and convolution use different mask rows")
+                masks.add(flags)
     if not counts and not masks:
         return
     for real in _numbers(program.count):
         got = _computed(program, made, sorted(counts | masks), 0, threads, real)
         for i in masks:
             if not np.array_equal(got[i].reshape(-1), np.arange(program.count) < real):
-                raise Disagree("the mask of a gated delta block counts the wrong tokens")
+                raise Disagree("the mask of a gated delta update counts the wrong tokens")
         for i in counts:
             if got[i].dtype != np.int32 or got[i].tolist() != [real]:
                 raise Disagree(f"a short convolution is told to keep {got[i].tolist()} tokens where the mask has {real} real rows")
 
 
-def _computed(program, made, wanted, start, threads, real=None):
+def _computed(program, made, wanted, start, threads, real=None, filled=None):
     """{tensor: its value} for these tensors, computed by the graph from the inputs that the runtime gives it for tokens from `start` on."""
     chain, todo, ports = set(), list(wanted), {i: name for name, i in program.inputs.items()}
-    values, question, text = {}, Question(program, start, program.count), Text(np.zeros(program.slots, "i4"))
+    values, question, text = {}, Question(program, start, program.count, filled=filled), Text(np.zeros(program.slots, "i4"))
     while todo:
         i = todo.pop()
         if i in ports:

@@ -14,11 +14,12 @@ import numpy as np
 from . import convolutions, progress
 from .errors import Refused
 from .lengths import settled
-from .prove import HIDDEN, LIMIT, SMALL, Slots, cache, difference, keeping_history, prompt_tokens
+from .prove import HIDDEN, LIMIT, SMALL, Slots, cache, difference, keeping_history, matrix_order, prompt_tokens
 from .reference import decoder
 from .simulate import half, random, run
 
 HALF = 0.1  # largest difference in 16 bits; Qwen2.5-1.5B with its 28 layers has 0.001, and a wrong graph gives no number at all
+FAR = 0.5  # as far may a single number of a cache be off in 16 bits; a slot with something else in it gives about 1
 HIDDEN_HALF = -45824.0  # what the runtime puts into a mask of numbers when it computes in 16 bits
 
 
@@ -30,19 +31,29 @@ def prove_padded(prompt, decode, config, weights, stand_in, kernels=None, limit=
     GPU computes the file that way (`rounded`). If the file asks for 32 bits, they only have to be numbers."""
     if single:
         _follow(prompt, decode, config, weights, stand_in, kernels, hidden, limit, False, front, old, real=1)
+    if config.mamba_heads:
+        _follow(prompt, decode, config, weights, stand_in, kernels, hidden, limit, False, front, old, split=True)
     # Both runs compare with the same unrounded decoder on the same tokens.
     reference = []
     ways = [(limit, False)] if old else [(limit, False), (max(HALF, limit) if rounded else np.inf, True)]
+    if prompt.inputs["input_pos"].shape[0] == 2 and not config.conv_layers and config.cache >= 3:
+        # Keep the full two-token trial as well as trying one blank row.
+        for way in ways:
+            _follow(prompt, decode, config, weights, stand_in, kernels, hidden, *way, front, old, reference, real=2)
+        reference.clear()
     return tuple(_follow(prompt, decode, config, weights, stand_in, kernels, hidden, *way, front, old, reference) for way in ways)
 
 
-def _follow(prompt, decode, c, weights, stand_in, kernels, hidden, limit, in_half, front=None, old=False, reference=None, real=None):
+def _follow(prompt, decode, c, weights, stand_in, kernels, hidden, limit, in_half, front=None, old=False, reference=None, real=None, split=False):
     t = prompt.inputs["input_pos"].shape[0]
-    real, start = real or t // 2 + 1, 3  # so many tokens of the prompt are real, and they stand behind three slots that are filled
-    if t < 2 or start + t >= c.cache:
-        return 0.0
-    if c.conv_layers:
-        real = min(real, t - 1)
+    # Decode reuses the first blank slot. Move the trial towards the start
+    # when three earlier slots would leave too little room for the prompt.
+    start = min(3, c.cache - max(t, (real or 1) + 1) - int(split))
+    if start < 0:
+        if split or t == c.cache == 1:  # no room for consecutive calls
+            return 0.0
+        raise Refused(f"The prompt {prompt.name} does not fit in the cache.")
+    real = (real or min(t // 2 + 1, max(1, t - 1))) + int(split)
     count = real + 1  # and one more, which decode reads
     allowed = np.arange(c.cache)[None] <= np.arange(start, start + count)[:, None]
     tokens, reserved = prompt_tokens(prompt, c, count)
@@ -55,6 +66,8 @@ def _follow(prompt, decode, c, weights, stand_in, kernels, hidden, limit, in_hal
     where = f"{prompt.name} with {real} tokens, then {decode.name}{', in 16 bits' if in_half else ''}"
 
     initial = Slots(c, None)
+    running = c.linear_heads or c.mamba_heads
+    fused = c.mamba_heads and prompt.inputs[c.states(c.conv_layers[0])[0]].shape[1] == 3
 
     def one(signature, first, tokens_of, filled, held):
         """The outputs of a graph by name. It reads `filled` tokens from `first` on; the rest of its rows are empty."""
@@ -74,14 +87,30 @@ def _follow(prompt, decode, c, weights, stand_in, kernels, hidden, limit, in_hal
         for port in signature.graph.inputs:
             name = names[id(port)]
             if name.startswith("kv_cache_"):
-                value = held[name] if held else initial.port(name, port)()
+                value = held[name] if held else initial.port(name, port, fused)()
             elif name == "mask":
                 value = mask if port.type == "BOOL" else np.where(mask, 0.0, HIDDEN_HALF if in_half else HIDDEN)
             else:
                 value = given[name]
             value = value.reshape(settled(port.shape, value.size, port.model.unsure))
             inputs.append(half(value) if in_half else value)
-        out = run(signature.graph, inputs, stand_in, kernels, half_width=in_half, copied=front.operators(signature) if front else ())
+        # Cache bodies take their start from input_pos. A GPU instead reads the
+        # live range, whose end advances by the filled rows only.
+        ports = {"odml.cache_update": 2, "odml.runtime_bmm": 2, "odml.sdpa_transposed": 4}
+        ranges = {op.inputs[i] for op in signature.graph.operators if (i := ports.get(op.kind)) is not None and len(op.inputs) > i} if not old else set()
+        ranges.discard(signature.inputs.get("param_tensor"))
+
+        def check(tensor, value):
+            if tensor in ranges:
+                ranges.remove(tensor)
+                if (value.size != 7 or not np.array_equal(value.flat[:3], given["param_tensor"][:3])
+                        or value.flat[3] not in (0, filled) or value.flat[4:].any()):
+                    raise Refused(f"The live range of the cache disagrees with param_tensor ({where}).")
+
+        out = run(signature.graph, inputs, stand_in, kernels, watch=check if ranges else None, half_width=in_half,
+                  copied=front.operators(signature) if front else ())
+        if ranges:
+            raise Refused(f"The live range of the cache was not computed ({where}).")
         found = {id(p): v for p, v in zip(signature.graph.outputs, out, strict=True)}
         found = {name: found[id(p)] for name, p in signature.outputs.items()}
         for name, value in found.items():
@@ -90,7 +119,8 @@ def _follow(prompt, decode, c, weights, stand_in, kernels, hidden, limit, in_hal
         return found
 
     with np.errstate(all="ignore"):
-        held = one(prompt, 0, tokens, real, None)
+        first = one(prompt, 0, tokens, 1, None) if split else None
+        held = one(prompt, int(split), tokens, real - int(split), first)
         found = one(decode, real, tokens, 1, {n: v for n, v in held.items() if n.startswith("kv_cache_")})
     keys = lambda i, q: cache(f"kv_cache_k_{i}", (1, c.kv_heads, c.cache, c.head_dim))()[0]
     values = lambda i: cache(f"kv_cache_v_{i}", (1, c.kv_heads, c.head_dim, c.cache))()[0].swapaxes(1, 2)
@@ -105,13 +135,14 @@ def _follow(prompt, decode, c, weights, stand_in, kernels, hidden, limit, in_hal
         *layers, scores = progress.counted(keeping_history(plain, c, real), c.layers, "layer")
         if reference is not None:
             reference.extend((layers, scores))
-    if c.linear_heads:
+    apart = _apart if in_half else difference
+    if running:
         # A cache update may also write the unused slots behind the live range.
         # Compare every live slot, both before and after the token that follows.
         for i in range(c.layers):
-            if i in c.conv_layers:
+            if i in c.conv_layers and not c.parallel_attention:
                 continue
-            for kind, expected in zip("kv", layers[i], strict=True):
+            for kind, expected in zip("kv", layers[i][3] if c.parallel_attention else layers[i], strict=True):
                 name = f"kv_cache_{kind}_{i}"
                 first = (keys(i, None) if kind == "k" else values(i))[:, :start]
                 first = half(first) if in_half else first
@@ -119,24 +150,49 @@ def _follow(prompt, decode, c, weights, stand_in, kernels, hidden, limit, in_hal
                     state = outputs[name][0]
                     if kind == "v":
                         state = state.swapaxes(1, 2)
-                    gap = difference(state[:, start : start + at], expected[:, :at])
+                    gap = apart(state[:, start : start + at], expected[:, :at])
                     if not np.array_equal(state[:, :start], first) or not gap <= limit:
                         raise Refused(f"The live slots of {name} are wrong after {at} tokens ({where}, difference {gap:.1e}).")
     for i in c.conv_layers:
-        name = c.states(i)[0] if c.linear_heads else f"kv_cache_c_{i}"
-        rows = layers[i][0] if c.linear_heads else layers[i]
+        name = c.states(i)[0] if running else f"kv_cache_c_{i}"
+        rows = layers[i][0] if running else layers[i]
         for outputs, at in ((held, real), (found, count)):
             state = convolutions.history(c, outputs[name])[0]
-            first = at - real if c.linear_heads else at
-            gap = difference(state, rows[first : first + c.conv_length - 1])
+            first = at - real if running else at
+            end = first + (4 if c.mamba_heads else c.conv_length - 1)
+            gap = apart(state, rows[end - len(state) : end])
             if not gap <= limit:
                 raise Refused(f"The convolution state {name} is wrong after {at} tokens ({where}, difference {gap:.1e}).")
-            if c.linear_heads:
+            if running:
                 matrix = c.states(i)[1]
-                gap = difference(outputs[matrix][0], layers[i][1 if at == real else 2])
+                gap = apart(matrix_order(outputs[matrix][0], c, fused), layers[i][1 if at == real else 2])
                 if not gap <= limit:
                     raise Refused(f"The running state {matrix} is wrong after {at} tokens ({where}, difference {gap:.1e}).")
     d = difference(found["logits"].reshape(-1), scores[-1])
     if not d <= limit:
         raise Refused(f"The scores of the next token are wrong behind a prompt that is shorter than its graph ({where}, difference {d:.1e}).")
     return d
+
+
+def _apart(got, want):
+    """How far a cache is off in 16 bits. The rounding of layer after layer can add up in a single token: in a right graph of 24 layers one token
+    of 129 was off by a fifth and the middle one by less than a hundredth, with the scores as close as ever. So the cache counts as a whole,
+    and so does a head, row or channel that loses a large part of its signal."""
+    if got.shape != want.shape:
+        return np.inf
+    got, want = got.astype("f8"), want.astype("f8")
+    error, signal = np.square(got - want), np.square(want)
+    tiny = np.finfo("f4").tiny
+    whole = np.sqrt(error.sum() / max(signal.sum(), tiny))
+
+    # A missing channel can be cheap in the whole cache. Compare its energy over
+    # the rows too. A nearly silent group gets a floor to allow for rounding noise.
+    def local(axes):
+        power = signal.sum(axis=axes)
+        floor = max(power.mean() * HALF**2, tiny)
+        return np.sqrt((error.sum(axis=axes) / np.maximum(power, floor)).max())
+
+    worst = max(difference(got, want), local(-1), local(tuple(range(want.ndim - 1))))
+    if want.ndim == 3:
+        worst = max(worst, local((1, 2)))
+    return max(whole, worst * HALF / FAR)

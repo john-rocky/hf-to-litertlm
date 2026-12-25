@@ -14,11 +14,13 @@ from ai_edge_litert.interpreter import Interpreter
 from flatbuffers import flexbuffers
 from litert_lm_builder import tflite_schema_py_generated as tfl
 
+from .check_experts import project
 from .check_file import TYPE, Refused
+from .check_ties import boundaries
 
 AT_ONCE = 512  # so many rows of a matrix a thread unpacks and multiplies at once
-HISTORY = ("kv_cache_c_", "kv_cache_lc_")
-RUNNING = ("kv_cache_r_", "kv_cache_lr_")
+HISTORY = ("kv_cache_c_", "kv_cache_lc_", "kv_cache_mc_")
+RUNNING = ("kv_cache_r_", "kv_cache_lr_", "kv_cache_mr_")
 
 
 class Product:
@@ -28,9 +30,11 @@ class Product:
         tensors = program.sub.tensors
         self.matrix, self.table = program.graph.matrix(program.sub, op), program.graph.name(op) == "EMBEDDING_LOOKUP"
         self.source, self.target = int(op.inputs[0]), int(op.outputs[0])
+        self.router = program.routers.get(self.target)
         self.key = self.matrix.identity  # the same matrix in another graph of the file has the same key
         self.shape = [int(n) for n in tensors[self.target].shape]
-        if getattr(op.builtinOptions, "fusedActivationFunction", 0):
+        self.relu = self.target in program.graph.repeated(program.signature)
+        if getattr(op.builtinOptions, "fusedActivationFunction", 0) and not self.relu:
             raise Refused(f"{program.graph.file.path}: a product with an activation of its own; these checks do not know that.")
 
 
@@ -40,6 +44,7 @@ class Program:
     def __init__(self, graph, signature, slots=None):
         self.graph, self.signature, self.sub = graph, signature, graph.subgraph(signature)
         self.inputs, self.outputs = graph.ports(signature)
+        self.routers, self.mixtures = boundaries(self)
         self.spelled = int(self.sub.tensors[self.inputs["mask"]].shape[-1]) if "mask" in self.inputs else -1
         self.slots = slots or self.spelled
         self.count = int(np.prod(self.sub.tensors[self.inputs["input_pos"]].shape)) if "input_pos" in self.inputs else 0
@@ -98,11 +103,45 @@ class Program:
                 if any(self.graph.name(step) == "CUSTOM" for step in body.operators):
                     self.bodies[id(op)] = body
         self.custom = {d for d, group in operators.items() if any(id(op) in self.bodies or self.graph.name(op) == "CUSTOM" for op in group)}
+        self.sums = {}
+        if any(n.startswith("kv_cache_mr_") for n in self.inputs):
+            for d, group in operators.items():
+                self._large_products(d, group)
         self.products, self.operators, self.depths = products, operators, max([*products, *operators]) + 1
         self.last_use = {}
         for d in range(self.depths):
             self.last_use.update({int(i): d for op in operators[d] for i in op.inputs})
             self.last_use.update({p.source: max(d, self.last_use.get(p.source, 0)) for p in products[d]})
+        self.cache_writes = {name: depth[i] for name, i in self.outputs.items() if name.startswith("kv_cache_")}
+        # The comparison needs the original state as well as the rows that were written.
+        cache_inputs = {self.inputs[name]: d for name, d in self.cache_writes.items()}
+        for i, d in cache_inputs.items():
+            self.last_use[i] = max(d, self.last_use.get(i, -1))
+        self.cache_in_step = all(cache_inputs.get(i, d) == d for d, group in operators.items() for op in group for i in op.inputs)
+
+    def _large_products(self, d, group):
+        """Granite spells a batch product as a broadcast multiply and a sum.
+        A copy of that intermediate for every prompt would take tens of GB."""
+        made = {i: op for op in group for i in op.outputs}
+        for total in group[:]:
+            if self.graph.name(total) != "SUM" or getattr(total.builtinOptions, "keepDims", False):
+                continue
+            i = total.inputs[0]
+            op = made.get(i)
+            shape = self.sub.tensors[i].shape
+            if op is None or self.graph.name(op) != "MUL" or len(shape) != 6 or np.prod(shape) < 1 << 22:
+                continue
+            if getattr(op.builtinOptions, "fusedActivationFunction", 0) or i in self.sub.outputs or sum(i in step.inputs for step in self.sub.operators) != 1:
+                continue
+            axes = self.graph.constant(self.sub.tensors[total.inputs[1]])
+            if axes is None or axes.size != 1:
+                continue
+            product = copy.copy(op)
+            product.outputs = total.outputs
+            group[group.index(op)] = product
+            self.sums[id(product)] = int(axes.item()), total.outputs[0]
+            self.custom.add(d)
+            group.remove(total)
 
     def has_matrix(self, op):
         """Whether the numbers that it works with are stored."""
@@ -142,6 +181,7 @@ class Program:
     def gives(self, d):
         """The tensors that something else needs."""
         ends = set(self.outputs.values()) | set(self.histories.values()) | {p.source for p in self.products[d]}
+        ends.update(self.mixtures)  # compare the mixture before it goes into the residual sum
         ends |= {int(i) for op, _ in self.attentions[d] for i in op.inputs[:4]}  # for check_limits
         ends |= {int(op.inputs[1]) for op in self.operators[d] if self.graph.name(op) == "odml.gated_delta_block"}
         return [int(i) for op in self.operators[d] for i in op.outputs if self.last_use.get(int(i), -1) > d or i in ends]
@@ -158,36 +198,46 @@ class Program:
         return {int(name[1:]): value for name, value in out.items()}
 
     def custom_layer(self, d, values, threads, packed=None):
-        """The interpreter has no registration for gated_delta_update. Run just that step
-        by its definition, with the operators on either side still in the interpreter."""
+        """Run custom updates and mixtures by their definitions, keeping
+        the operators on either side in the interpreter."""
         if self.ready[0] != d:
             self.ready = d, {}  # reuse the interpreters of this depth across questions
         return self._parts(self.operators[d], self.gives(d), values.copy(), threads, packed)
 
     def _parts(self, ops, ends, have, threads, packed=None):
-        from . import gated_delta
+        from . import check_experts, gated_delta
         from .check_kernels import _run
 
-        cuts = {"CUSTOM"} if packed is None else {"CUSTOM", "DEPTHWISE_CONV_2D"}
+        cuts = {"CUSTOM"} if packed is None else {"CUSTOM", "DEPTHWISE_CONV_2D", "odml.short_conv_step"}
         while ops:
-            at = next((i for i, op in enumerate(ops) if id(op) in self.bodies or self.graph.name(op) in cuts), len(ops))
+            at = next((i for i, op in enumerate(ops) if id(op) in self.bodies or id(op) in self.sums or self.graph.name(op) in cuts), len(ops))
             part, ops = ops[:at], ops[at:]
             wanted = set(ends) | {i for op in ops for i in op.inputs}
             result = [int(i) for op in part for i in op.outputs if i in wanted]
             have.update(zip(result, _run(self, part, result, have, threads, self.ready[1]), strict=True))
             if ops:
                 op, ops = ops[0], ops[1:]
+                if id(op) in self.sums:
+                    axis, result = self.sums[id(op)]
+                    have[result] = sum_product(*(have[i] for i in op.inputs), axis)
+                    continue
                 if id(op) in self.bodies:
                     have.update(self._block(op, have, threads))
                     continue
+                if self.graph.name(op) == "odml.short_conv_step":
+                    packed.convolution(self, op, have)
+                    continue
                 if self.graph.name(op) == "DEPTHWISE_CONV_2D":
                     have[op.outputs[0]] = packed.depthwise(self, op, have[op.inputs[0]])
+                    continue
+                if check_experts.is_moe(self.graph, op):
+                    have[op.outputs[0]] = check_experts.compute(self, op, have, threads)
                     continue
                 options = flexbuffers.Loads(op.customOptions.tobytes()) if op.customOptions is not None and len(op.customOptions) else {}
                 if self.graph.model.operatorCodes[op.opcodeIndex].customCode != b"gated_delta_update" or not options.items() <= gated_delta.PLAIN.items():
                     raise Refused("These checks need the ordinary token-by-token gated delta update.")
                 update = gated_delta.custom_update if packed is None else packed.update
-                out = update(op, *(have[i] for i in op.inputs))
+                out = update(op, *(have[i] if i in have else self.graph.constant(self.sub.tensors[i]) for i in op.inputs))
                 have.update(zip(op.outputs, (x.astype("f4") for x in out), strict=True))
         return {i: have[i] for i in ends}
 
@@ -203,19 +253,38 @@ class Program:
         return dict(zip(op.outputs, (found[j] for j in body.outputs), strict=True))
 
 
+def sum_product(a, b, axis):
+    """sum(a * b, axis) as a batch of dot products, with no outer product in memory."""
+    shape = np.broadcast_shapes(a.shape, b.shape)
+    axis %= len(shape)
+    if a.ndim != b.ndim or a.shape[axis] != b.shape[axis]:
+        keys = list(range(len(shape)))
+        return np.einsum(np.broadcast_to(a, shape), keys, np.broadcast_to(b, shape), keys, keys[:axis] + keys[axis+1:])
+    axes = [i for i in range(a.ndim) if i != axis]
+    batch = [i for i in axes if a.shape[i] == b.shape[i]]
+    left = [i for i in axes if a.shape[i] > b.shape[i]]
+    right = [i for i in axes if a.shape[i] < b.shape[i]]
+    sizes = [shape[i] for i in batch]
+    x = a.transpose(batch + left + [axis] + right).reshape(*sizes, -1, shape[axis])
+    y = b.transpose(batch + [axis] + right + left).reshape(*sizes, shape[axis], -1)
+    order = batch + left + right
+    return (x @ y).reshape([shape[i] for i in order]).transpose([order.index(i) for i in axes])
+
+
 def attributes(op):
     """What a composite operator is told, as a dictionary."""
     data = getattr(op.builtinOptions2, "compositeAttributes", None)
     return {} if data is None or not len(data) else flexbuffers.Loads(np.asarray(data, "u1").tobytes())
 
 
-def multiply(matrix, x, pool):
+def multiply(matrix, x, pool, router=False):
     """x W^T + bias in 32-bit floats, for rows x. Every thread unpacks some rows of W and multiplies with them at once."""
     x = x.reshape(-1, matrix.columns)
     y = np.empty((len(x), matrix.rows), "f4")
 
     def some(start):
-        y[:, start : start + AT_ONCE] = x @ matrix.floats(start, start + AT_ONCE).T
+        weights = matrix.floats(start, start + AT_ONCE)
+        y[:, start : start + AT_ONCE] = project(x, weights) if router else x @ weights.T
 
     list(pool.map(some, range(0, matrix.rows, AT_ONCE)))
     return y if matrix.bias is None else y + matrix.bias.reshape(-1)
@@ -309,6 +378,8 @@ class _Copy:
                 data, shape = data[: data.size * int(np.prod(opened)) // int(np.prod(shape))], opened
             new.buffer = self._buffer(data)
         new.shape = np.array(shape, "i4")
+        if old.shapeSignature is not None and np.any(np.asarray(old.shapeSignature) < 0):  # a length that only a run knows, such as the used part of a cache
+            new.shapeSignature = np.array([-1 if known < 0 else n for known, n in zip(old.shapeSignature, shape, strict=True)], "i4")
         return new
 
     def _widened(self, sub, i):

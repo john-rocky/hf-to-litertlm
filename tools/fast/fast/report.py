@@ -5,7 +5,7 @@ import platform
 import sys
 from pathlib import Path
 
-from . import __version__, forms, precision, prompt_lengths
+from . import __version__, embedder, forms, precision, prompt_lengths
 from .pack import RUN, notes_about_model, oldest_runtime
 from .read_lm import loses_length
 
@@ -48,7 +48,9 @@ def describe(plan):
         first = plan.old.roles.first
         conv = f"{c.conv_layers[0]}."
         names = first + "q", first + "head_gate", conv + "abc", conv + "filter", *ROLES[2:]
-        if c.linear_heads:
+        if c.mamba_heads:
+            names = first + "q", conv + "mamba", conv + "filter", *ROLES[2:]
+        elif c.linear_heads:
             names = first + "q", first + "channel_gate", conv + "channels", conv + "filter", conv + "z", conv + "b", conv + "a", *ROLES[2:]
     return {
         "tool": tool(),
@@ -85,7 +87,7 @@ def describe(plan):
             "limit": plan.limit,
             "passed": True,
         },
-        "warnings": [precision.WARNING] if plan.notes else [],
+        "warnings": [precision.WARNING] * bool(plan.notes) + [embedder.WARNING] * plan.takes_tokens_now("decode"),
         "facts": plan.facts(),
         "not_known": "the speed: time both files on your GPU",
     }
@@ -94,11 +96,14 @@ def describe(plan):
 def needs(plan):
     """What `file` will take, first without the test and then with it, as upper bounds. The files are mapped: their pages count as memory of the process, but the system can take them back."""
     own, output, old = plan.own_memory(), plan.output_bytes(), plan.old.container.source.size
+    from .int2 import room
+
+    temporary = room(old, output) if any(m.bits == 2 for m in plan.old.matrices.values()) else max(old, output)
     return {
         "output_bytes": output,
         "own_memory_bytes": own,
         "peak_memory_bytes": own + old + output,
-        "with_test": {"peak_memory_bytes": max(own, FOR_TEST) + old + output, "temporary_disk_bytes": max(old, output)},
+        "with_test": {"peak_memory_bytes": max(own, FOR_TEST) + old + output, "temporary_disk_bytes": temporary},
     }
 
 
@@ -124,7 +129,9 @@ def parts_in_words(c):
     """What this model has and most decoders do not, a sentence for each, from the Config as a dict."""
     some = lambda layers: f"in {len(layers)} of {c['layers']} layers"
     if c.get("conv_layers"):
-        if c.get("linear_heads"):
+        if c.get("mamba_heads"):
+            yield f"{some(c['conv_layers'])} Mamba-2 keeps one convolution history per layer and one matrix per head ({c['mamba_heads']} heads)"
+        elif c.get("linear_heads"):
             yield f"{some(c['conv_layers'])} linear attention mixes the last four tokens and keeps a matrix for each of {c['linear_heads']} heads"
         else:
             yield f"{some(c['conv_layers'])} a convolution mixes the last {c['conv_length']} tokens"
@@ -153,6 +160,9 @@ def in_words(r, why=False):
     for name, text in r["weights"].items():
         groups.setdefault(text, []).append({"embed": "table"}.get(name, name.split(".")[-1]))
     yield "weights   " + "; ".join(f"{text} ({', '.join(names)})" if len(groups) > 1 else text for text, names in groups.items())
+    if any(text.startswith("2 bits,") for text in groups):
+        disk = r["needs"]["with_test"]["temporary_disk_bytes"]
+        yield f"disk      allow {disk:,} bytes for the test including two temporary INT4 copies if the CPU cannot run INT2"
     otherwise = "the graph has another form than the one that this tool writes" if r["changed"] else "nothing that this tool can change"
     yield "slow      " + ("; ".join(r["slow"]) or otherwise)
     before, after = ((r["operators"][k], r["matrix_products"][k]) for k in ("before", "after"))

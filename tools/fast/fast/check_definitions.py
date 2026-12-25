@@ -13,6 +13,8 @@ class Disagree(Exception):
 
 
 def rms_norm(a, x, gain):
+    if not isinstance(a.get("epsilon"), float) or not a["epsilon"] > 0:
+        raise Disagree("the norm needs a positive floating point epsilon")
     return [_unit(x, a["epsilon"]) * gain]
 
 
@@ -81,10 +83,16 @@ def cache_update(a, k, v, live, cache_k, cache_v, *_):
     return [cache_k, cache_v]
 
 
-def short_conv_step(a, joined, state, w, count=None):
+def short_conv_step(a, joined, state, w, count=None, real=None):
     """The kernel keeps the last L - 1 real products, even if a prompt is shorter than that."""
     length = a.get("conv_L_cache")
     _, t, width = joined.shape
+    bias = 0
+    if "channels_last" in a or real is not None:
+        if (a.get("channels_last") is not True or length != 4 or a.get("is_gated") is not False
+                or count is None or count.shape != (1, 1, width) or count.dtype != np.float32):
+            raise Disagree("the Mamba convolution requires channels-last layout, four taps, no convolution gate, and a FLOAT32 bias of shape [1, 1, channels]")
+        bias, count = count, real
     if a.get("is_gated") is False:
         if (length not in (4, 5) or type(length) is not int or a.get("use_silu") is not True
                 or state.shape != (1, length - 1, width) or w.shape != (1, length, width)
@@ -92,7 +100,7 @@ def short_conv_step(a, joined, state, w, count=None):
             raise Disagree("the convolution does not fit the linear attention layer")
         rows = np.concatenate([state, joined.astype("f8")], axis=1)
         first = 1 if count is None else int(count[0])
-        y = sum(rows[:, j : j + t] * w[:, j] for j in range(length))
+        y = sum(rows[:, j : j + t] * w[:, j] for j in range(length)) + bias
         return [y / (1 + np.exp(-y)), rows[:, first : first + length - 1]]
     if "is_gated" in a or "use_silu" in a:
         raise Disagree("the short convolution has unknown gate settings")
@@ -127,7 +135,7 @@ def _unit(x, epsilon):
 # {name: (definition, number of inputs, the attributes that it takes in)}. All others are refused.
 TURN = ("min_timescale", "max_timescale", "proportion")
 DEFINITIONS = {
-    "odml.short_conv_step": (short_conv_step, (3, 4), ("conv_L_cache", "is_gated", "use_silu")),
+    "odml.short_conv_step": (short_conv_step, (3, 4, 5), ("conv_L_cache", "is_gated", "use_silu", "channels_last")),
     "odml.gated_delta_block": (gated_delta_block, (6, 7), ("eps", "norm_eps", "mode")),
     "odml.rms_norm": (rms_norm, 2, ("epsilon",)),
     "odml.rope": (rope, 2, TURN),

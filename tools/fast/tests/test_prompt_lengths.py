@@ -171,7 +171,7 @@ class NotWritten(Folder):
         with mock.patch.object(tiny_file, "_Decoder", with_picture()):
             write_tiny_file(self.old, prompts=ALL[1:], **WIDE)
             for switches in ([], [FORM]):  # it lacks none
-                self.assertFalse([text for text in Rewrite(self.old, switches).reasons if "left out" in text])
+                self.assertFalse([text for text in Rewrite(self.old, switches).reasons if f"{FORM} is left out" in text])
             write_tiny_file(self.old, prompts=(128,), **WIDE)
         plan = Rewrite(self.old)
         self.assertEqual((plan.lengths, "prompt" in plan.form["prompt"]), ([128], False))

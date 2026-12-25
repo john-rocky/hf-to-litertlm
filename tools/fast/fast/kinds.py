@@ -6,8 +6,8 @@ import re
 from .errors import Refused
 
 DECODER = "decode"
-PLAIN = re.compile(r"(tokens|embeddings|input_pos|mask|param_tensor|kv_cache_([kv]|l?[cr])_\d+)$")
-RESULTS = re.compile(r"(logits|kv_cache_([kv]|l?[cr])_\d+)$")
+PLAIN = re.compile(r"(tokens|embeddings|input_pos|mask|param_tensor|kv_cache_([kv]|[lm]?[cr])_\d+)$")
+RESULTS = re.compile(r"(logits|kv_cache_([kv]|[lm]?[cr])_\d+)$")
 OTHERS = (  # what a port of this name says about the model
     (r"kv_cache_(?![kv]_)", "keeps other states than keys and values from token to token ({}), so not every layer is a plain attention layer"),
     (r"per_layer_embeddings$", "reads vectors of the token in every layer ({}), not only in front of the first one"),

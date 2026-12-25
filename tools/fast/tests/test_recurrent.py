@@ -21,17 +21,19 @@ from test_convolutions import Convolutions  # noqa: E402
 from test_precision import changed  # noqa: E402
 from tiny_file import OP, TYPE  # noqa: E402
 
-from fast import convolutions, forms, padded, read_lm, recurrent, rewrite  # noqa: E402
+from fast import convolutions, forms, padded, precision, read_lm, recurrent, rewrite  # noqa: E402
 from fast.check_answers import _ask_once  # noqa: E402
 from fast.check_file import File  # noqa: E402
 from fast.check_kernels import compare_kernels  # noqa: E402
 from fast.check_logits import Broken, Comparison, Question, _attention_inputs  # noqa: E402
 from fast.check_short import _alone, low_scores  # noqa: E402
 from fast.check_weights import compare_weights  # noqa: E402
+from fast.container import Container  # noqa: E402
 from fast.decoder import write_graph  # noqa: E402
 from fast.errors import Refused  # noqa: E402
 from fast.gated_delta import kernel, update  # noqa: E402
 from fast.graph import Graph  # noqa: E402
+from fast.inplace import find_decoder  # noqa: E402
 from fast.plans import plan_for  # noqa: E402
 from fast.read_lm import read  # noqa: E402
 from fast.record import Config  # noqa: E402
@@ -336,6 +338,31 @@ class Recurrent(unittest.TestCase):
             with self.assertRaisesRegex(Refused, "in 16 bits"):
                 plan_for(self.old, [BLOCK])
             self.assertEqual(plan_for(asks, [BLOCK]).report()["rewrite"], "whole")
+
+    def test_lost_channel_in_half(self):
+        from fast import delta_block
+
+        convolve = delta_block.convolve
+
+        def lose(g, c, row, state, name, count):
+            if name == "0.filter" and g.shapes[row][1] == 5:
+                extra = g.constant([4096] + [0] * (c.channels - 1), [c.channels])
+                row = g.subtract(g.add(row, extra), extra)
+            return convolve(g, c, row, state, name, count)
+
+        self.write(floats=True, head_gates="every number")
+        with mock.patch.object(delta_block, "convolve", lose), self.assertRaisesRegex(Refused, "in 16 bits"):
+            Rewrite(self.old, [BLOCK, "attention.one_operator"])
+
+    def test_number_type_alone(self):
+        """Asked for 16-bit numbers and for nothing else, the tool writes the same graph as without that wish."""
+        self.write()
+        asks = self.new.with_name("asks.litertlm")
+        changed(self.old, asks, lambda *_: False, "fp32")
+        plan, plain = plan_for(asks, [precision.FORM]), plan_for(asks)
+        self.assertEqual((plan.report()["rewrite"], plan.after), ("whole", plain.after))
+        plan.write(self.new)
+        self.assertEqual(find_decoder(Container(self.new)).items[precision.NOTE], precision.HALF)
 
     def test_both_reasons(self):
         """The form was named, and neither the whole decoder nor an edit in place can have it. The reason of the whole decoder comes first."""

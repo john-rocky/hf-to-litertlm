@@ -17,7 +17,7 @@ from unittest import mock
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from fast import chat_template, find_model, quantize  # noqa: E402
+from fast import chat_template, check_agreement, find_model, quantize  # noqa: E402
 from fast.check_original import compare_prompts, error_line, judge_answers, no_room  # noqa: E402
 from fast.check_template import check_template  # noqa: E402
 from fast.errors import Refused, Unusable  # noqa: E402
@@ -173,6 +173,11 @@ class Settings(Folder):
             with self.subTest(kind=kind, changes=changes):
                 self.assertRaisesRegex(Refused, word, read_model, write_original(self.folder, kind, **changes))
 
+    def test_a_number_that_stands_there_twice(self):
+        twice = dict(ffn_hidden_size=FFN, head_dim=WIDTH, kv_channels=WIDTH, num_query_groups=KEYS, rotary_base=10000.0, seq_length=8192)
+        self.assertEqual(read_settings(write_original(self.folder, "llama", **twice))[2], read_settings(write_original(self.folder, "llama"))[2])
+        self.assertRaisesRegex(Refused, "holds ffn_hidden_size,", read_settings, write_original(self.folder, "llama", **twice | {"ffn_hidden_size": FFN + 1}))
+
     def test_remarks_are_told_and_change_nothing(self):
         write_original(self.folder, "llama", trained_with="some tool", another_switch=False, unsloth_version="2025.1", dropout=0.1)
         (note,) = read_model(self.folder).notes
@@ -253,6 +258,8 @@ class Settings(Folder):
 
 
 def run_model(*arguments):
+    if "--no-gpu" not in arguments and "--help" not in arguments:
+        arguments = (*arguments, "--no-gpu")  # test_opens.py asks a GPU
     parser = ArgumentParser()
     add_model_command(parser.add_subparsers())
     a = parser.parse_args(["model", *map(str, arguments), "--no-test"])
@@ -402,7 +409,7 @@ class Runtime(Folder):
                 if wrong:
                     self.assertRaisesRegex(Refused, wrong, check_template, self.folder, config, more + TEMPLATE, chat)
                 else:
-                    self.assertIn("writes all", check_template(self.folder, config, more + TEMPLATE, chat))
+                    self.assertIn("writes all", check_template(self.folder, config, more + TEMPLATE, chat)[0])
 
     def test_questions_that_have_no_room_are_left_out(self):
         cases = [("a question", [], {}, "Hi"), ("a longer talk", [], {}, "Hi, hi")]
@@ -420,6 +427,29 @@ class Runtime(Folder):
                 line = judge_answers("file", 1)
                 self.assertTrue(line.passed)
                 self.assertIn(words, line.sentence)
+
+    def test_too_few_places_show_nothing(self):
+        said = json.dumps({"tokens": [5] * 216, "places": [24, 216], "picks": ["a", "b"]})
+        with mock.patch("fast.check_agreement.subprocess.run", return_value=mock.Mock(returncode=0, stderr="", stdout=said)):
+            line = check_agreement.compare_agreement("file", mock.Mock(config=mock.Mock(cache=4096)), 1)
+        self.assertIn("Next-token agreement was skipped. The passage has too few token-preserving split points (2 found, 30 needed).", line.sentence)
+        self.assertFalse(line.details["shown"])
+
+    def test_a_tokenizer_that_begins_every_text_as_a_word(self):
+        def tokenize(text):
+            return [x for word in text.split() for x in ("_" + word[:3], word[3:]) if x]
+
+        def detokenize(tokens):
+            return "".join(tokens).replace("_", " ").strip()
+
+        tokens = tokenize("one longer day the weather was milder and " * 12)
+        found = check_agreement.pieces(tokenize, detokenize, tokens)
+        self.assertGreater(len(found), 30)
+        self.assertTrue(all(tokens[start].startswith("_") for start, _ in found))
+        self.assertEqual([start for start, _ in found][1:], [end for _, end in found][:-1])
+        letters = list("a text of letters, which any piece gives back " * 5)
+        found = check_agreement.pieces(list, "".join, letters)
+        self.assertEqual([end for _, end in found], list(range(24, len(letters) + 1, 2)))
 
     def test_an_error_that_is_no_lack_of_room(self):
         self.assertIsNone(no_room(RuntimeError("Input token ids are too long. Exceeding the maximum number of tokens allowed: 88 >= 64")))
@@ -447,7 +477,7 @@ class Template(unittest.TestCase):
         chat = chat_template.Chat(template, {})
         chat.check()
         self.assertFalse(chat.second_question_fails())
-        self.assertIn("ends_with_answer", chat.template)
+        self.assertIn("cut_at", chat.template)
         chat.template = chat_template.FRONT + template  # without the open end
         self.assertTrue(chat.second_question_fails())
 

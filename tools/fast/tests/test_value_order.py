@@ -55,7 +55,7 @@ class ValueOrder(unittest.TestCase):
 
     def test_command(self):
         new = Path(self.folder.name) / "new.litertlm"
-        done = subprocess.run([sys.executable, str(HERE.parent / "fast.py"), "file", str(self.old), str(new), "--threads", "2"], capture_output=True, text=True)
+        done = subprocess.run([sys.executable, str(HERE.parent / "fast.py"), "file", str(self.old), str(new), "--threads", "2", "--no-gpu"], capture_output=True, text=True)
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assertEqual(axes(self.old), {"kv_cache_k": 2, "kv_cache_v": 2})
         self.assertEqual(axes(new), {"kv_cache_k": 2, "kv_cache_v": 3})

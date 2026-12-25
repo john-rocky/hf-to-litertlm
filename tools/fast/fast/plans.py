@@ -11,6 +11,7 @@ from . import contract, lift, precision
 from .check_stopped import NotFinished
 from .container import Container, Table
 from .errors import Refused
+from .forms import version
 from .lists import each_once
 from .old_graph import Model
 from .pack import PAGE, oldest_runtime, write_sections
@@ -20,11 +21,14 @@ from .rewrite import BLOCK, HAS_BLOCK, PRODUCTS, Rewrite, kinds
 from .weight_map import by_content, opened, whole_map
 
 COMPUTED = "rotation.computed"  # the angles as the old graph computes them
+ASKED = "the edits in place were asked for with --in-place"
 
 
-def plan_for(where, switches=(), path=None, runtime=None):
+def plan_for(where, switches=(), path=None, runtime=None, head=False, preview=False, in_place=False):
+    if in_place:
+        return InPlace(where, ASKED, [name.rpartition(":")[2] for name in switches], head, path=path, runtime=runtime)
     try:
-        plan = Whole(where, switches, path, runtime)
+        plan = Whole(where, switches, path, runtime, preview=preview)
     except (SizeError, lift.Unsafe):
         raise
     except Refused as why:
@@ -34,7 +38,7 @@ def plan_for(where, switches=(), path=None, runtime=None):
         if set(in_place) - forms_in_place():  # a form of the layers was asked for, and that needs the whole model
             raise
         try:
-            return InPlace(where, why, in_place)
+            return InPlace(where, why, in_place, head, path=path, runtime=runtime)
         except lift.Unsafe:
             raise
         except Refused as also:
@@ -42,11 +46,11 @@ def plan_for(where, switches=(), path=None, runtime=None):
                 raise why from None
             if str(why) == HAS_BLOCK and not switches and (own := finished(where, path, runtime)):
                 return own
-            if not isinstance(why, ByName) and set(in_place) - {precision.FORM, BLOCK}:  # say why the requested edit failed
+            if not isinstance(why, ByName) and set(in_place) - precision.NOTES.keys() - {BLOCK}:  # say why the requested edit failed
                 raise
             kind = ByName if isinstance(why, ByName) else Refused
             raise kind(str(why) if str(why) == str(also) else f"{why} {also}") from None
-    return plan if switches or plan.automatic_block else as_written(plan, where, path, runtime)
+    return plan if switches or plan.automatic_block or plan.old.config.mamba_heads else as_written(plan, where, path, runtime)
 
 
 def as_written(plan, where, path, runtime, **more):
@@ -81,31 +85,39 @@ class Whole(Rewrite):
     def words(self, report, why=False):
         return in_words(report, why)
 
-    def test(self, old, new, name, gpu, threads, report):
+    def test(self, old, new, name, gpu, threads, report, *, no_gpu=False):
         """The checks with the released runtime. The file still has a name for the time being; in what is said it has the one that it will get."""
-        from .check import test_report
+        return test_written(old, new, name, gpu, threads, report, no_gpu=no_gpu)
 
-        def named(text):
-            return text.replace(str(new), str(name))
 
-        result = test_report(old, new, gpu, threads, tell=lambda line: print(named(line), flush=True))
-        report["test"] = result | {"new": str(name), "verdict": named(result["verdict"])}
-        return result["passed"] if result["finished"] else None
+def test_written(old, new, name, gpu, threads, report, change=None, *, no_gpu=False):
+    from .check import UNSUPPORTED, test_report
+
+    result = test_report(old, new, gpu, threads, change=change, tell=lambda line: print(line, flush=True), output_name=name, no_gpu=no_gpu)
+    report["test"] = result if result.get("exit") == UNSUPPORTED else result | {"new": str(name)}
+    return result["passed"] if result["finished"] else None
 
 
 class InPlace:
-    def __init__(self, where, why, forms=()):
+    def __init__(self, where, why, forms=(), head=False, path=None, runtime=None):
         from .inplace import plan_edits
 
+        precision.requested(forms, runtime)
         self.why, self.container, self.asked_for = str(why), Container(where), list(forms)
         self.by_name = isinstance(why, ByName)
-        self.plan = plan_edits(self.container, forms)
+        self.plan = plan_edits(self.container, forms, head=head, path=path)
         self.needs_gpu = self.plan.needs_gpu
-        self.oldest_runtime = oldest_runtime(self.container, contract.oldest_runtime(Model(self.container.source, self.plan.section.begin)))
+        first = contract.oldest_runtime(Model(self.container.source, self.plan.section.begin))
+        self.oldest_runtime = oldest_runtime(self.container, max(first, self.plan.activation_runtime, key=version))
         self.hashes_checked = 0
 
     def report(self):
+        from .int2 import in_container, room
+
         plan, decode = self.plan, self.plan.operators.get("decode", {"before": 0, "after": 0})
+        needs = {"output_bytes": self.output_bytes()}
+        if in_container(self.container):
+            needs["with_test"] = {"temporary_disk_bytes": room(self.container.source.size, self.output_bytes())}
         return {
             "tool": tool(),
             "versions": versions(),
@@ -123,17 +135,22 @@ class InPlace:
             "operators_of_all_graphs": plan.operators,
             "in_place": plan.report,
             "meant_for": {"path": "any", "runtime": "any", "oldest_runtime": self.oldest_runtime},
-            "needs": {"output_bytes": self.output_bytes()},
+            "needs": needs,
             "not_known": "the speed: time both files on your GPU",
         }
 
     def words(self, report, why=False):
-        yield f"what      {self.why}" if self.by_name else f"what      a model that this tool can not write anew: {self.why}"
+        if self.why == ASKED:
+            yield "what      --in-place applies supported edits to the existing graphs without rebuilding the decoder"
+        else:
+            yield f"what      {self.why}" if self.by_name else f"what      a model that this tool can not write anew: {self.why}"
         for edit in report["edits"]:
             yield f"in place  {edit['what']}"
         for name, count in report["operators_of_all_graphs"].items():
             if count["before"] != count["after"]:
                 yield f"operators {count['before']} in {name}; in the new file {count['after']}"
+        if space := report["needs"].get("with_test"):
+            yield f"disk      allow {space['temporary_disk_bytes']:,} bytes for the test including two temporary INT4 copies"
         yield "the rest  is copied as it is, byte for byte"
         yield f"runtime   LiteRT-LM {report['meant_for']['oldest_runtime']} or later opens the new file"
         yield from (f"warning   {text}" for text in report["warnings"])
@@ -150,13 +167,13 @@ class InPlace:
         parts = [(kind, notes, lambda data=data: data if isinstance(data, list) else [data]) for kind, notes, data in self.plan.sections]
         return write_sections(path, parts, self.container.system, self.container.version)
 
-    def compare(self, path):
+    def compare(self, path, *, checked_embedder=False):
         """The proof on the finished file: the structure, every section and every number."""
         from .inplace import find_decoder
 
         container = Container(path)
         count = each_once(Table.root(container.source, find_decoder(container).begin))
-        return {"same": True, "lists_in_a_place_of_their_own": count} | (self.plan.check(path) or {})
+        return {"same": True, "lists_in_a_place_of_their_own": count} | (self.plan.check(path, checked_embedder=checked_embedder) or {})
 
     def where(self, path):
         """The map of the weights in both files, for a program that wants to check them by itself."""
@@ -166,9 +183,16 @@ class InPlace:
         entries = by_content(opened(self.container, own), opened(new, find_decoder(new)))
         return whole_map(self.container, new, entries, own)
 
-    def test(self, old, new, name, gpu, threads, report):
-        """The command `test` speaks of plain decoders. Here the released runtime runs both files, and on a CPU nothing at all may differ."""
+    def test(self, old, new, name, gpu, threads, report, *, no_gpu=False):
+        """Check the GPU open and compare the states and answers of both files."""
+        from .check_opens import NOW, OPENED, check_opens
+
         test = report["test"] = {"old": str(old), "new": str(name), "gpu": gpu, "checks": [], "passed": False}
+        opened = check_opens(old, new, gpu, no_gpu)
+        self._tell("opens", {"passed": opened.passed, "what": opened.sentence} | opened.details, test)
+        if opened.passed is False:
+            test |= {"exit": 1, "finished": True, "verdict": f'Refused by the line "opens". {NOW}'}
+            return False
         try:
             result = self.plan.run(new, threads)
             for line in ("states", "answers"):
@@ -176,21 +200,24 @@ class InPlace:
             if gpu:
                 self._tell("gpu", self.plan.run_on_gpu(new, threads), test)
         except NotFinished as why:
-            print(f"{'gpu' if test['checks'] else 'answers':9} STOPPED {why}")
+            print(f"{'gpu' if test['checks'][-1]['name'] == 'answers' else 'answers':9} STOPPED {why}")
             test |= {"finished": False, "verdict": str(why)}
             return None
-        if answered_on_gpu(report):
+        if result["answers"].get("int2_copies") and not answered_on_gpu(report):
+            test["verdict"] = "Passed with temporary INT4 copies for CPU checks. " + (f"{OPENED}." if opened.passed else "Native INT2 execution was not tested.")
+        elif answered_on_gpu(report):
             test["verdict"] = f"Passed on a CPU and on the GPU of this machine: {name} can take the place of {old}."
         else:
             place = "" if self.needs_gpu else f": {name} can take the place of {old} there"
-            test["verdict"] = f"Passed on a CPU{place}. No GPU has run this file."
+            where = f"{OPENED}." if opened.passed else "No GPU has run this file."
+            test["verdict"] = f"Passed on a CPU{place}. {where}"
         print(test["verdict"])
         test["passed"] = True
         return True
 
     @staticmethod
     def _tell(name, line, test):
-        print(f"{name:9} {'ok     ' if line['passed'] else 'not run'} {line['what']}", flush=True)
+        print(f"{name:9} {'not run' if line['passed'] is None else 'ok     ' if line['passed'] else 'FAILED '} {line['what']}", flush=True)
         test["checks"].append({"name": name, "sentence": line["what"]} | line)
 
 

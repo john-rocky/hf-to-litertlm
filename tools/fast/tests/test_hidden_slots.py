@@ -76,6 +76,43 @@ class HiddenSlots(unittest.TestCase):
             with self.assertRaisesRegex(Refused, "no number .*16 bits"):  # also where the file asks for 32 bits
                 prove_graph(*parts("two_products", **SHARED), rounded=False)
 
+    def test_norm_must_tell_the_kernel_its_epsilon(self):
+        composite = Graph.composite
+
+        def changed(g, name, ins, outs, attributes, body):
+            if name == "odml.rms_norm" and g.sub.name == "decode":
+                attributes = wrong
+            return composite(g, name, ins, outs, attributes, body)
+
+        for wrong in ({}, {"epsilon": 0.01000005}):
+            with mock.patch.object(Graph, "composite", changed), self.assertRaisesRegex(Refused, "epsilon"):
+                prove_graph(*parts("one_operator", norm_eps=0.01, **SHARED))
+
+    def test_padding_in_a_short_cache(self):
+        _, c, weights = parts("two_products", **SHARED)
+        for slots in (8, 10, 11):
+            small = replace(c, cache=slots)
+            with mock.patch.object(decoder, "HIDDEN_16", -1e30):
+                graph = decoder.write_graph(small, form("two_products"), (8,))
+            with self.assertRaisesRegex(Refused, "no number .*16 bits"):
+                prove_graph(graph, small, weights)
+
+    def test_one_token_prompt_in_half(self):
+        _, c, weights = parts("one_operator", **SHARED)
+        remember = decoder.Call.remember
+
+        def overflow(call, layer, k, v):
+            if not call.decode:
+                g = call.g
+                scale = g.number(2.**24)
+                k = g.op(OP.DIV, [g.multiply(k, scale), scale], g.shapes[k])
+            return remember(call, layer, k, v)
+
+        with mock.patch.object(decoder.Call, "remember", overflow):
+            graph = decoder.write_graph(c, form("one_operator"), (1,))
+        with self.assertRaisesRegex(Refused, "no number .*16 bits"):
+            prove_graph(graph, c, weights)
+
     def test_only_the_run_in_16_bits_shows_it(self):
         with mock.patch.object(decoder, "HIDDEN_16", -1e30):
             data, c, weights = parts("two_products", **SHARED)
@@ -84,6 +121,17 @@ class HiddenSlots(unittest.TestCase):
             self.assertLess(prove(model.signature(name), c, weights, stand_in, start), 1e-11)
         both = [padded._follow(model.signature("prefill_8"), model.signature("decode"), c, weights, stand_in, None, float("-inf"), 1e-11, False)]
         self.assertLess(both[0], 1e-11)
+
+    def test_one_token_far_off_in_16_bits(self):
+        """Rounding may leave a single token a fifth off, as right graphs with many layers do. Another token in its slot, or a tenth lost everywhere, is a fault."""
+        want = np.random.default_rng(0).normal(size=(2, 129, 256)).astype("f4")
+        rounded, exchanged = want.copy(), want.copy()
+        rounded[:, 108] *= 1.2
+        exchanged[:, 108] = want[:, 107]
+        self.assertGreater(padded.difference(rounded, want), padded.HALF)
+        self.assertLess(padded._apart(rounded, want), padded.HALF)
+        for wrong in (exchanged, want * 1.11, want[:, 1:]):
+            self.assertGreater(padded._apart(wrong, want), padded.HALF)
 
     def test_an_old_graph_is_proved_with_its_own_number(self):
         with mock.patch.object(operators, "HIDDEN", -1e4):

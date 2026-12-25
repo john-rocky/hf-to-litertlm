@@ -87,7 +87,7 @@ class ComputedWaves(unittest.TestCase):
         self.plan(*switches, **sizes).write(self.new)
         line = Line(False, "on a CPU the new file gets 6 of 7 small tasks right", {})
         with mock.patch("fast.check_answers.compare_answers", return_value=line), mock.patch.object(check, "run_lines", return_value=[]):
-            return check.test_report(self.old, self.new, tell=lambda line: None)["checks"][-1]["sentence"]
+            return check.test_report(self.old, self.new, tell=lambda line: None, no_gpu=True)["checks"][-1]["sentence"]
 
     def test_the_way_out(self):
         self.assertTrue(self.refusal().endswith(f"Now: {KEEP}. {OLD_ANGLES}"))

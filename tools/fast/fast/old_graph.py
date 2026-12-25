@@ -15,7 +15,7 @@ from .lengths import Unsure
 OPERATORS = {v: k for k, v in vars(tfl.BuiltinOperator).items() if isinstance(v, int)}
 TYPES = {v: k for k, v in vars(tfl.TensorType).items() if isinstance(v, int)}
 NUMPY = {"FLOAT32": "<f4", "FLOAT16": "<f2", "INT32": "<i4", "INT64": "<i8", "BOOL": "?"}
-BITS = {"FLOAT32": 32, "FLOAT16": 16, "INT8": 8, "INT4": 4, "INT32": 32, "INT64": 64, "BOOL": 8}
+BITS = {"FLOAT32": 32, "FLOAT16": 16, "INT8": 8, "INT4": 4, "INT2": 2, "INT32": 32, "INT64": 64, "BOOL": 8}
 OUTSIDE = "tflite_weights"  # the group of weights that lie in a section of their own; ":<model type>" names another model's
 
 
@@ -68,9 +68,12 @@ class Operator:
         code = model.codes[table.number(0, "I")]
         self.options, self.body, self.attributes = table.table(4), None, {}
         self.kind = code
-        if code == "custom operator gated_delta_update":
+        if code in ("custom operator gated_delta_update", "custom operator moe"):
             raw = bytes(table.numbers(5, "u1"))
-            self.attributes = flexbuffers.Loads(raw) if raw else {}
+            try:
+                self.attributes = flexbuffers.Loads(raw) if raw else {}
+            except (ValueError, IndexError, TypeError):
+                raise Refused(f"Check the options of {code}, which cannot be read.") from None
         if code == "STABLEHLO_COMPOSITE":
             details = table.table(12)
             raw = bytes(details.numbers(2, "u1"))
@@ -78,6 +81,8 @@ class Operator:
             self.attributes = flexbuffers.Loads(raw) if raw else {}
         self.inputs = [None if x < 0 else tensors[x] for x in table.numbers(1).tolist()]
         self.outputs = [tensors[x] for x in table.numbers(2).tolist()]
+        if code == "FULLY_CONNECTED" and len(self.inputs) > 1 and self.inputs[1] and self.inputs[1].type == "INT2":
+            self.inputs[1].version = model.versions[table.number(0, "I")]
 
     def option(self, field, kind="i", default=0):
         return default if self.options is None else self.options.number(field, kind, default)
@@ -181,9 +186,10 @@ class Model:
         self.unsure = {n: short for n, short in (sizes or {}).items() if isinstance(short, Unsure)}
         self.sizes = {n: short for n, short in (sizes or {}).items() if n not in self.unsure}
         self.table = Table.root(source, base)
-        self.codes = []
+        self.codes, self.versions = [], []
         for c in self.table.tables(1):
             number = max(c.number(0, "b"), c.number(3, "i"))
+            self.versions.append(c.number(2, "i", 1))
             self.codes.append("custom operator " + c.text(1) if c.vector(1)[1] else OPERATORS.get(number, f"operator {number}"))
         self._subgraphs, self._graphs = self.table.tables(2), {}
         self._buffers_at, self._buffer_count = self.table.vector(4)
@@ -193,7 +199,13 @@ class Model:
         return [t.text(2) for t in self.table.tables(7)]
 
     def signature(self, name):
-        return Signature(self, self.table.tables(7)[self.signature_names.index(name)])
+        call = Signature(self, self.table.tables(7)[self.signature_names.index(name)])
+        if name in getattr(self, "counted", {}) and not hasattr(call.graph, "counted"):
+            from .linear_counts import share_products
+
+            call.graph.counted = self.counted[name]
+            share_products(call.graph, call.graph.counted)
+        return call
 
     def graph(self, index):
         if index not in self._graphs:

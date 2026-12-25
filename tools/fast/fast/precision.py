@@ -1,6 +1,6 @@
 """16-bit floats on a GPU, asked for by one note in the header of the file.
 
-    why_not(section, skim)   a sentence if the decoder in `section` can not be switched, None if it can
+    why_not(section, skim, form)   a sentence if the decoder in `section` can not be switched, None if it can
     fact(section)            a sentence if the file asks for 32 bits, None if it does not
 
 Without a note the runtime computes the text model in 16 bits. Some files ask for 32, which is slower on many GPUs. Whether the answers
@@ -9,8 +9,13 @@ of a model stay as good in 16 bits can not be seen in the file, only on a GPU; w
 import numpy as np
 from litert_lm_builder import tflite_schema_py_generated as tfl
 
+from .errors import Refused, Unusable
+from .forms import VERSION, version
+
 FORM = "activations.fp16"
+ACCUM = "activations.fp16_fp32_accum"
 NOTE, FULL, HALF = "prefer_activation_type", ("fp32", "float32"), "fp16"
+NOTES = {FORM: HALF, ACCUM: "fp16_fp32_accum"}
 WHAT = "The file asks a GPU for 16-bit floats in place of 32-bit ones."
 WARNING = (
     "Whether the answers of this model stay as good in 16 bits has not been tested, and neither the file nor a CPU can show it: "
@@ -22,18 +27,78 @@ ROTATIONS = {"odml.rope": 1, "odml.qkv_norm_rope": 1}  # a GPU computes these an
 LARGEST = 65504.0  # of the 16-bit floats
 
 
+def requested(switches, runtime=None):
+    """The selected precision form, if any. Both forms change the same note."""
+    chosen = NOTES.keys() & {name.rpartition(":")[2] for name in switches}
+    if len(chosen) > 1:
+        raise Unusable(f"Choose only one of {FORM} and {ACCUM}.")
+    form = next(iter(chosen), None)
+    if (first := oldest_runtime(form)) and runtime:
+        if not VERSION.fullmatch(runtime):
+            raise Unusable(f"{runtime} is not a version of LiteRT-LM; write it like 0.21.0")
+        if version(runtime) < version(first):
+            raise Unusable(f"{form} requires LiteRT-LM {first} or later.")
+    return form
+
+
+def oldest_runtime(form):
+    return "0.21.0" if form == ACCUM else ""
+
+
+def changed_form(before, after):
+    """The precision form that could explain a changed note in a pair of files."""
+    if before == after or after in FULL:  # mamba.step writes an explicit full-precision note
+        return None
+    for form, note in NOTES.items():
+        if after == note:
+            if form == ACCUM and (reason := _note_refusal(before, form)):
+                raise Refused(reason)
+            return form
+    raise Refused(f"The decoder's activation note changes to {after!r}, which these edits do not write.")
+
+
+def what(section, form):
+    if form == FORM:
+        return WHAT
+    if fact(section):
+        return "The GPU uses 16-bit tensors and adds up matrix products in 32 bits."
+    return "The GPU still uses 16-bit tensors. The sums in matrix products go from 16 to 32 bits, which can be slower and more exact."
+
+
 def fact(section):
     return FACT if str(section.items.get(NOTE)).lower() in FULL else None
 
 
-def why_not(section, skim):
-    note = section.items.get(NOTE)
-    if note is None:
-        return "The file does not ask for 32-bit floats, and without such a note a GPU computes the text model in 16 bits already."
-    if str(note).lower() == HALF:
-        return "The file asks for 16-bit floats already."
-    if str(note).lower() not in FULL:
-        return f"The file asks for `{note}`, a mixture of 16 and 32 bits, and this tool leaves that as it is."
+def plain_half(section):
+    return section.items.get(NOTE) == NOTES[FORM]
+
+
+def notes_for(section, skim, form):
+    if reason := why_not(section, skim, form):
+        raise Refused(reason)
+    return {NOTE: NOTES[form]}
+
+
+def _note_refusal(note, form):
+    value = str(note).lower()
+    if value in FULL:
+        return None
+    if form == ACCUM:
+        if value == NOTES[form]:
+            return f"The file already asks for {value}."
+        if note is None or value == HALF:
+            return None
+    else:
+        if note is None:
+            return "The file does not ask for 32-bit floats, and without such a note a GPU computes the text model in 16 bits already."
+        if value == HALF:
+            return "The file asks for 16-bit floats already."
+    return f"The file asks for `{note}`, a mixture of 16 and 32 bits, and this tool leaves that as it is."
+
+
+def why_not(section, skim, form=FORM):
+    if reason := _note_refusal(section.items.get(NOTE), form):
+        return reason
     seen = set()
     for name, call in skim.signatures.items():
         if reason := _spoiled(skim, call.graph, f"the graph {name}", seen):

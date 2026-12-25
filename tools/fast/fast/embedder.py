@@ -10,7 +10,12 @@ from .stored import StoredMatrix
 
 EMBEDDER = "tf_lite_embedder"
 FORM = "input.tokens"
+WARNING = (
+    "The checks of this tool do not show whether the answers stay as good with the token table inside decode. "
+    "Ask the old file and the new one the same 600 questions or more on your GPU, and compare the right answers, before you use the new one."
+)
 SAMPLE_ROWS = 64
+LARGEST_SHARE = 0.1  # of the old file: a second copy of the table that is larger goes in only by name
 
 
 def table_of(container, config):
@@ -30,6 +35,40 @@ def table_of(container, config):
             raise Refused(f"The graph {name} takes the vectors of the tokens from another table than the others.")
         prove_table(name, graph, tables[-1])
     return tables[0]
+
+
+def for_a_graph(table, head, half=False):
+    """The table, when it can stand in the graph of the last matrix. A GPU makes one matrix of all tensors that name the same bytes, and reads every
+    one of them with the scales of the first: no error tells that the others are wrong then."""
+    if table.at == head.at and not same_numbers(table, head):
+        raise Refused("The token table and output matrix share a storage address but differ in layout or scales. Keep the token lookup in its separate graph.")
+    if table.bits == 16:
+        raise Refused(f"The token table has 16-bit numbers, and a GPU does not look tokens up in such a table. "
+                      f"Omit --form {FORM} to keep the separate token lookup.")
+    if half and table.bits in (4, 8):
+        check_range(table)
+    return table
+
+
+def check_range(table):
+    """A lookup moved from the processor must also fit the GPU's range after scaling."""
+    from .precision import LARGEST
+
+    width = table.block or table.shape[1]
+    rows = max(1, RUN // table.shape[1])
+    bound = 1 << (table.bits - 1)
+    for start in range(0, table.shape[0], rows):
+        count = min(rows, table.shape[0] - start)
+        scales = np.frombuffer(table.scales(start, count), f"<f{table.scale_bits // 8}").reshape(count, -1)
+        if not np.isfinite(scales).all() or (np.abs(scales) > LARGEST).any():
+            raise Refused("A scale of the token table is outside the range of 16 bits.")
+        for i in np.flatnonzero((np.abs(scales) > LARGEST / bound).any(1)):
+            codes = np.frombuffer(table.codes(start + int(i), 1), "i1")
+            if table.bits == 4:
+                codes = np.stack(((codes << 4) >> 4, codes >> 4), axis=1)
+            peaks = np.abs(codes.astype("i2")).reshape(-1, width).max(1)
+            if (peaks * np.abs(scales[i].astype("f8")) > LARGEST).any():
+                raise Refused("A token vector is outside the range of 16 bits.")
 
 
 def outside(container, group):

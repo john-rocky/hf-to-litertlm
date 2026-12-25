@@ -11,6 +11,7 @@ import numpy as np
 from . import progress
 from .errors import Refused
 from .graph import erf
+from .moe import MOE, mixture, one_hot, top
 from .lengths import settled
 from .old_graph import constant
 
@@ -346,6 +347,9 @@ def gelu(o, x):
 
 
 COMPUTE = {
+    MOE: mixture,
+    "TOPK_V2": top,
+    "ONE_HOT": one_hot,
     "ADD": two(np.add),
     "SUB": two(np.subtract),
     "MUL": two(np.multiply),

@@ -26,18 +26,22 @@ APART = 60  # so far from the number that hides a slot, a score decides alone; n
 
 
 class Weights:
-    """Stand-ins by name. Two names of the same numbers, such as a tied table and head, get the same stand-in."""
+    """Stand-ins by name. Two names of the same numbers, such as a tied table and head, get the same stand-in.
 
-    def __init__(self, shapes, same=None):
+    `on_q` makes the stand-ins smaller that hold the factor of the scores in some files: the gain of the norm on q, or the matrix of q where there
+    is no such norm. With scores ten times as large as in a real model every layer magnifies the rounding of 64 bits, by a million after 48 layers."""
+
+    def __init__(self, shapes, same=None, on_q=1.0):
         self.shapes, self.same, self.made = shapes, same or {}, {}
+        self.on_q, self.holds_q = on_q, ".qn" if any(name.endswith(".qn") for name in shapes) else ".q"
 
     def __call__(self, name):
         name = self.same.get(name, name)
         if name not in self.made:
             rows, columns = self.shapes[name]
-            size = SMALL if name == "embed" or name.endswith((".o", ".down")) else 1.0
-            gate = name.endswith((".head_gate", ".a", ".b"))
-            self.made[name] = gain(name, columns) if rows == 1 and not gate else StandIn(name, (rows, columns), size)
+            size = SMALL if name == "embed" or name.endswith((".o", ".down", ".mo")) else self.on_q if name.endswith(self.holds_q) else 1.0
+            gate = name.endswith((".head_gate", ".shared_gate", ".a", ".b"))
+            self.made[name] = gain(name, columns) * size if rows == 1 and not gate else StandIn(name, (rows, columns), size)
         return self.made[name]
 
 
@@ -60,9 +64,9 @@ def difference(a, b):
 def keeping_history(plain, c, start):
     """Keep the rows that can reach a state. A view would hold all projected tokens of every layer until the proof ends."""
     for i, result in enumerate(plain):
-        if c.linear_heads and i in c.conv_layers:
-            rows, before, after = result
-            yield rows[start:].copy(), before, after
+        if (c.linear_heads or c.mamba_heads) and i in c.conv_layers:
+            rows, *rest = result
+            yield rows[start:].copy(), *rest
         else:
             yield result
 
@@ -120,6 +124,9 @@ class Slots:
 
     def history(self, layer):
         c = self.config
+        if c.mamba_heads:
+            conv, state = c.states(layer)
+            return cache(conv, (4, c.channels))(), cache(state, (c.mamba_heads, c.state_size, c.mamba_width))()
         if c.linear_heads:
             from .gated_delta import KEY_WIDTH
 
@@ -127,9 +134,13 @@ class Slots:
             return cache(conv, (c.conv_length - 1, c.channels))(), cache(state, (c.linear_heads, KEY_WIDTH, c.linear_value))()
         return cache(f"kv_cache_c_{layer}", (c.conv_length - 1, c.hidden))()
 
-    def port(self, name, tensor):
+    def port(self, name, tensor, fused=False):
         """The value of an input of a graph; it is made when the graph asks for it."""
         c, layer = self.config, int(name.rsplit("_", 1)[1])
+        if c.mamba_heads and name.startswith("kv_cache_m"):
+            if name == c.states(layer)[1]:
+                return lambda: matrix_order(self.history(layer)[1], c, fused)[None]
+            return lambda: self.history(layer)[0][-3:][None] if fused else self.history(layer)[0].T[None]
         if c.linear_heads and layer in c.conv_layers:
             if name == c.states(layer)[1]:
                 return lambda: self.history(layer)[1][None]
@@ -140,6 +151,10 @@ class Slots:
         if name.startswith("kv_cache_k_"):
             return lambda: self.keys(layer).reshape(shape)
         return cache(name, shape)
+
+
+def matrix_order(x, c, fused):
+    return x.swapaxes(-1, -2) if c.mamba_heads and not fused else x
 
 
 def prove(signature, config, weights, stand_in, start, kernels=None, limit=LIMIT, hidden=-np.inf, used=False, full=False, front=None):
@@ -198,8 +213,10 @@ def prove(signature, config, weights, stand_in, start, kernels=None, limit=LIMIT
             layers.extend(plain if i == c.layers else islice(plain, i + 1 - len(layers)))
             progress.part(signature.name)
 
+    fused = c.mamba_heads and signature.inputs[c.states(c.conv_layers[0])[0]].shape[1] == 3
+
     def cache_input(name, port):
-        value = before.port(name, port)
+        value = before.port(name, port, fused)
         if lazy and name.startswith("kv_cache_k_"):
             def keys():
                 # The reference sets the scale of the low slot just after yielding k and v.
@@ -234,12 +251,13 @@ def prove(signature, config, weights, stand_in, start, kernels=None, limit=LIMIT
             through(c.layers if name == "logits" else int(name.rsplit("_", 1)[1]) + 1)
         if name == "logits":
             d, place = difference(value.reshape(-1, c.vocab)[-1], layers[-1][-1]), "The scores of the next token"
-        elif c.linear_heads and (layer := int(name.rsplit("_", 1)[1])) in c.conv_layers:
+        elif (c.linear_heads or name.startswith("kv_cache_m")) and (layer := int(name.rsplit("_", 1)[1])) in c.conv_layers:
             if name == c.states(layer)[0]:
-                d = difference(convolutions.history(c, value)[0], layers[layer][0])
+                rows = convolutions.history(c, value)[0]
+                d = difference(rows, layers[layer][0][-len(rows):])
                 place = f"The convolution rows of layer {layer}"
             else:
-                d = difference(value[0], layers[layer][2])
+                d = difference(matrix_order(value[0], c, fused), layers[layer][2])
                 place = f"The running matrices of layer {layer}"
         elif name.startswith("kv_cache_c_"):
             layer = int(name.rsplit("_", 1)[1])
@@ -249,7 +267,8 @@ def prove(signature, config, weights, stand_in, start, kernels=None, limit=LIMIT
             which, layer = name[len("kv_cache_")], int(name.rsplit("_", 1)[1])
             value = value[0] if which == "k" else value[0].swapaxes(1, 2)
             held = (before.keys if which == "k" else before.values)(layer)
-            d = difference(value[:, slots], layers[layer][which == "v"])
+            expected = layers[layer][3] if c.parallel_attention else layers[layer]
+            d = difference(value[:, slots], expected[which == "v"])
             if others.size:  # a prompt can fill the whole cache
                 d = max(d, difference(value[:, others], held[:, others]))
             place = f"The {'keys' if which == 'k' else 'values'} of layer {layer}"

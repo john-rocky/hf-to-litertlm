@@ -77,7 +77,7 @@ def judge_answers(path, threads):
         return Line(False, str(error))
     details = {"tasks": [{"task": task, "new": text, "right": right} for task, text, right in found], "graphs_not_called": missing, "left_out": too_long}
     if not found:
-        return Line(True, "not asked: the file has no room for any of the small tasks", details)
+        return Line(True, "not asked: the file has no room for any of the small tasks", details | {"shown": False})
     line = f"{sum(right for *_, right in found)} of {len(found)} small tasks are right on a CPU" + (f"; {not_reached(missing)}" if missing else "")
     line += f"; {len(too_long)} left out, because the file has no room for them" if too_long else ""
     wrong = [f"{task!r} gives {text[:60]!r}" for task, text, right in found if not right]

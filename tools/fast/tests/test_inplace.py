@@ -28,7 +28,7 @@ from fast.container import HEADER_AT, MAGIC, Container  # noqa: E402
 from fast.errors import Refused  # noqa: E402
 from fast.fields import open_graph  # noqa: E402
 from fast.inplace import NothingToEdit, find_decoder, plan_edits, plan_of_pair  # noqa: E402
-from fast.pack import PAGE, VERSION, head  # noqa: E402
+from fast.pack import PAGE, VERSION, head, oldest_runtime  # noqa: E402
 from fast.regraph import read_tables, take_out, written
 from fast.run_inplace import whole_graph  # noqa: E402
 
@@ -422,6 +422,40 @@ class EditInPlace(unittest.TestCase):
                 with self.assertRaisesRegex(Refused, "nothing but !!!"):
                     plan.run("new", 1, gpu=True)
 
+    def test_accumulation_in_place(self):
+        from test_file import fast
+        from fast.plans import plan_for
+
+        plain = self.at / "plain-for-accumulation.litertlm"
+        tiny_file.write_tiny_file(plain, cache=2048, prompts=(256, 16))
+        source = self.at / "fast-for-accumulation.litertlm"
+        plan_for(plain).write(source)
+        base = Container(source)
+        decoder = find_decoder(base)
+        for i, note in enumerate(("fp32", "fp16", None)):
+            with self.subTest(note=note):
+                old = self.at / f"accumulation-{i}.litertlm"
+                new = self.at / f"sums-{i}.litertlm"
+                parts = [(s.number, s.items | ({precision.NOTE: note} if s is decoder and note else {}), base.data(s)) for s in base.sections]
+                write_sections(old, parts, base.system)
+                run = ("--no-test",) if note else ()
+                code, text = fast("file", old, new, "--in-place", "--form", precision.ACCUM, "--threads", 1, *run)
+                unchecked = new.with_suffix(".unchecked.litertlm")
+                self.assertEqual((code, unchecked.exists(), new.exists()), (1, True, False), text)
+                self.assertIn("unchecked GPU verification is incomplete", text)
+                self.assertIn("runtime   LiteRT-LM 0.21.0 or later", text)
+                container = Container(unchecked)
+                self.assertEqual(oldest_runtime(container), "0.21.0")
+                self.assertEqual(find_decoder(container).items[precision.NOTE], "fp16_fp32_accum")
+                pair = plan_of_pair(old, unchecked)
+                self.assertTrue(pair.check(unchecked)["passed"])
+                self.assertFalse(pair.lifts)
+                self.assertTrue(pair.needs_gpu)
+        code, text = fast("test", old, unchecked, "--threads", 1)
+        self.assertEqual(code, 1, text)
+        self.assertIn("CPU checks cannot verify this edit on a GPU", text)
+        self.assertIn("--gpu", text)
+
     def test_no_16_bits(self):
         def large(model):
             no_angles(model)
@@ -447,6 +481,9 @@ class EditInPlace(unittest.TestCase):
                 weights_inside(self.at / "apart.litertlm", new, change, {precision.NOTE: note} if note else {})
                 with self.assertRaisesRegex(Refused, sentence):
                     plan_edits(Container(new), [precision.FORM])
+                if note in ("fp32", "fp32_fp16"):
+                    with self.assertRaisesRegex(Refused, sentence):
+                        plan_edits(Container(new), [precision.ACCUM])
                 self.assertEqual(precision.FACT in plan_edits(Container(new)).facts, note == "fp32")
 
     def test_what_a_copy_would_break(self):

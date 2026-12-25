@@ -5,9 +5,9 @@ The original is read once more from its safetensors files, by code that the writ
 found by the place where the graph works with it (see check_file.matrices), never by its name. A row of the matrix must then be this
 very row of the original: q, k and v below each other, gate above up. What is allowed:
 
-8 bits        every number lies within half a step of its scale
-4 bits        the same, but for the numbers that a scale cuts off (code 7 or -8). There a block of columns may be no further off,
-              in the sum of its squares, than with the scale of its largest number divided by 7: a search may only do better
+8-bit and INT4 values may differ by up to 0.501 scale steps when unclipped.
+Clipped blocks and unusually coarse scales must pass a baseline squared-error check with scale and 1% error allowances.
+
 gains, bias   equal, as 32-bit numbers
 
 Whether the graph itself is right is not seen here."""

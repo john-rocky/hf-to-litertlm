@@ -19,9 +19,9 @@ import tiny_file  # noqa: E402
 from test_front import WIDE, at_a_fixed_place, with_picture  # noqa: E402
 from test_original import write_original  # noqa: E402
 
-from fast import check_file, forms, interrupted, rewrite  # noqa: E402
+from fast import check_file, embedder, forms, interrupted, rewrite  # noqa: E402
 from fast.container import Container, Source  # noqa: E402
-from fast.embedder import EMBEDDER, FORM, table_of  # noqa: E402
+from fast.embedder import EMBEDDER, FORM, WARNING, table_of  # noqa: E402
 from fast.errors import Refused, Unusable  # noqa: E402
 from fast.pack import write_sections  # noqa: E402
 from fast.read_lm import read  # noqa: E402
@@ -31,7 +31,7 @@ CLI = HERE.parent / "fast.py"
 ADDRESS = "https://example.com/model.litertlm"
 
 
-def tied(row=None, scale_row=None, other_blocks=False):
+def tied(row=None, scale_row=None, other_blocks=False, tiny_row=None):
     """A small model whose last matrix matches the token table, with optional faults in a row, a scale or the layout."""
     def weights(*given):
         found = WEIGHTS(*given)
@@ -42,6 +42,10 @@ def tied(row=None, scale_row=None, other_blocks=False):
         if scale_row is not None:
             scales = scales.copy()
             scales[scale_row] *= 2
+        if tiny_row is not None:
+            scales = scales.copy()
+            scales[tiny_row] = 2.0**-16
+            found["embed"] = codes, scales
         if other_blocks:
             codes, scales = np.clip(codes, -7, 7), scales.astype("<f2")
             found["embed"] = codes, np.repeat(scales, codes.shape[1] // 16, axis=1)
@@ -71,13 +75,15 @@ class TiedTable(unittest.TestCase):
     def ledger(self, status="default"):
         """Read and check a copy with just the status of this form changed."""
         ledger = forms.load()
-        next(e for e in ledger["forms"] if e["id"] == FORM)["status"] = status
+        next(e for e in ledger["forms"] if e["id"] == FORM).update(status=status, applies={"paths": ["webgpu"]} if status == "default" else {})
         path = self.folder / f"{status}.json"
         path.write_text(json.dumps(ledger))
         return forms.load(path)
 
     def command(self, *args):
         """Run the command with the test's ledger and the same argument parser as the script."""
+        if args[0] in ("file", "test"):
+            args = (*args, "--no-gpu")
         main = runpy.run_path(str(CLI))["main"]
         with mock.patch.object(sys, "argv", [str(CLI), *map(str, args)]), mock.patch.object(interrupted, "listen"):
             with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as errs:
@@ -110,7 +116,7 @@ class TiedTable(unittest.TestCase):
     def test_one_copy(self):
         with tied():
             tiny_file.write_tiny_file(self.old, vectors=True)
-        command = [sys.executable, "-B", CLI, "file", self.old, self.new, "--form", FORM, "--threads", "2"]
+        command = [sys.executable, "-B", CLI, "file", self.old, self.new, "--form", FORM, "--threads", "2", "--no-gpu"]
         done = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         self.assertEqual(done.returncode, 0, done.stdout)
         table, head = self.numbers()
@@ -127,9 +133,16 @@ class TiedTable(unittest.TestCase):
         self.assertNotEqual(table, head)
         self.assertTrue(plan.compare(self.new)["same"])
 
-    def test_default_ledger(self):
-        entry = next(e for e in self.ledger()["forms"] if e["id"] == FORM)
-        self.assertEqual((entry["status"], entry["where"]), ("default", "decode"))
+    def test_only_by_name(self):
+        """The table goes into decode only when somebody asks, and then a warning says what the checks do not show."""
+        with tied():
+            tiny_file.write_tiny_file(self.old, vectors=True)
+        look = self.look(self.old)
+        self.assertNotIn("input", look["form"]["decode"])
+        self.assertNotIn(WARNING, look["warnings"])
+        look = self.look(self.old, "--form", FORM)
+        self.assertEqual(look["form"]["decode"]["input"], "tokens")
+        self.assertEqual(look["warnings"].count(WARNING), 1)
 
     def test_default_one_copy(self):
         with tied(), packed_weights():
@@ -186,20 +199,64 @@ class TiedTable(unittest.TestCase):
         self.assertNotEqual(table, 0)
         self.assertEqual(table, head)
 
-    def test_default_leaves_out_other_numbers_scales_and_layout(self):
+    def test_default_with_other_numbers_scales_and_layout(self):
+        """Then the table goes inside as a matrix of its own, and the report says what that costs."""
         for change in (dict(row=-1), dict(scale_row=-1), dict(other_blocks=True)):
-            with self.subTest(**change), tied(**change):
+            with self.subTest(**change), tied(**change), packed_weights():
                 tiny_file.write_tiny_file(self.old, vectors=True)
                 with mock.patch.object(forms, "load", return_value=self.ledger()):
+                    with mock.patch.object(embedder, "LARGEST_SHARE", 0.001):
+                        self.kept_vectors(rewrite.Rewrite(self.old), "% larger. --form input.tokens puts it in")
+                        self.assertEqual(rewrite.Rewrite(self.old, [FORM]).form["decode"]["input"], "tokens")
                     plan = rewrite.Rewrite(self.old)
-                    self.kept_vectors(plan, "another 0.01 MiB")
-                    self.assertIn(f"--form {FORM} writes it all the same", plan.reasons[-1])
-                    if "row" in change:
-                        explicit = rewrite.Rewrite(self.old, [f"decode:{FORM}"])
-                        explicit.write(self.new)
-                        table, head = self.numbers()
-                        self.assertNotEqual(table, head)
-                        self.assertTrue(explicit.compare(self.new)["same"])
+                    self.assertEqual(plan.form["decode"]["input"], "tokens")
+                    self.assertTrue(any("a matrix of its own, about 0.0" in text for text in plan.reasons), plan.reasons)
+                    self.new.unlink(missing_ok=True)
+                    plan.write(self.new)
+                    table, head = self.numbers()
+                    self.assertNotEqual(table, head)
+                    self.assertTrue(plan.compare(self.new)["same"])
+
+    def test_default_leaves_out_other_numbers(self):
+        """The timings are of tables in 4 and 8 bits."""
+        with tied():
+            tiny_file.write_tiny_file(self.old, vectors=True)
+            for bits in (2, 16):
+                table = mock.Mock(at=None, bits=bits, shape=(8, 48))
+                with self.subTest(bits=bits), mock.patch.object(rewrite, "table_of", return_value=table), mock.patch.object(rewrite, "equal", return_value=True):
+                    with mock.patch.object(forms, "load", return_value=self.ledger()):
+                        self.assertIn(f"{bits}-bit numbers", " ".join(rewrite.Rewrite(self.old).reasons))
+
+    def test_same_bytes_with_other_scales(self):
+        """A GPU makes one matrix of tensors that name the same bytes, so one of the two would be wrong without a word."""
+        for change in (dict(scale_row=-1), dict(other_blocks=True)):
+            with self.subTest(**change), tied(**change), packed_weights(deduplicate=True):
+                tiny_file.write_tiny_file(self.old, vectors=True)
+                with mock.patch.object(forms, "load", return_value=self.ledger()):
+                    self.kept_vectors(rewrite.Rewrite(self.old), "share a storage address but differ in layout or scales")
+                    self.assertRaisesRegex(Refused, "Keep the token lookup in its separate graph", rewrite.Rewrite, self.old, [FORM])
+
+    def test_default_leaves_out_small_scales(self):
+        """Keep token lookup separate if a row has nonzero codes and a scale below the GPU rewrite's 2^-14 cutoff."""
+        with tied(tiny_row=5):
+            tiny_file.write_tiny_file(self.old, vectors=True)
+        with mock.patch.object(forms, "load", return_value=self.ledger()):
+            self.kept_vectors(rewrite.Rewrite(self.old), "1 row of the token table would need a scale below 2^-14")
+            self.assertRaisesRegex(Refused, "1 row with nonzero codes", rewrite.Rewrite, self.old, [FORM])
+
+    def test_table_too_large_for_half(self):
+        def big(*args):
+            weights = WEIGHTS(*args)
+            weights["embed"][1][-1] = scale
+            weights["embed"][0][-1, 0] = -128
+            return weights
+
+        for scale in (131072, 512):
+            with self.subTest(scale=scale), mock.patch.object(tiny_file, "_random_weights", big):
+                tiny_file.write_tiny_file(self.old, vectors=True)
+                with mock.patch.object(forms, "load", return_value=self.ledger()):
+                    self.kept_vectors(rewrite.Rewrite(self.old), "range of 16 bits")
+                self.assertRaisesRegex(Refused, "range of 16 bits", rewrite.Rewrite, self.old, [FORM])
 
     def test_default_leaves_out_cpu(self):
         with tied():
@@ -253,8 +310,8 @@ class TiedTable(unittest.TestCase):
                 with mock.patch.object(forms, "load", return_value=self.ledger()):
                     with mock.patch.object(Source, "BLOCK", 128), test_next_steps.Server.ranges(data, reads):
                         look = self.look(ADDRESS)
-                        self.assertEqual(look["form"]["decode"].get("input"), "tokens" if wanted else None)
-                        why = "64 rows and all scales match" if wanted else f"{FORM} is left out"
+                        self.assertEqual(look["form"]["decode"].get("input"), "tokens")
+                        why = "64 rows and all scales match" if wanted else "a matrix of its own"
                         self.assertTrue(any(why in line for line in look["reasons"]), look["reasons"])
                         for matrix in (table, head):
                             size = matrix.shape[0] * matrix.shape[1]
@@ -269,10 +326,10 @@ class TiedTable(unittest.TestCase):
                             self.assertFalse(self.new.exists())
                     if change:
                         plan = rewrite.Rewrite(self.old)
-                        self.kept_vectors(plan, "another 0.01 MiB")
+                        self.assertTrue(any("a matrix of its own" in text for text in plan.reasons), plan.reasons)
                         if change == dict(row=1):
                             plan.write(self.new)
-                            self.assertEqual(read(self.new).config.decode_input, "embeddings")
+                            self.assertEqual(read(self.new).config.decode_input, "tokens")
                             self.assertTrue(plan.compare(self.new)["same"])
 
     def test_model_bytes(self):

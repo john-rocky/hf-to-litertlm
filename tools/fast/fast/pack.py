@@ -10,6 +10,7 @@ No stored number changes on the way: a joined matrix is the rows of its parts, o
 gives the same bytes on every machine, so there is no clock and no random number in the file.
 """
 import hashlib
+import math
 import os
 import shutil
 import struct
@@ -39,7 +40,7 @@ RUN = 1 << 26  # bytes that are held in memory at once
 FIRST_ID = 1 << 31  # outside weights are numbered from here
 JOINED = {"qkv": ("q", "k", "v"), "gu": ("gate", "up"), "qkv_bias": ("q_bias", "k_bias", "v_bias"),
           "zba": ("z", "b", "a"), "ba": ("b", "a")}
-STORED = {4: tfl.TensorType.INT4, 8: tfl.TensorType.INT8, 16: tfl.TensorType.FLOAT16, 32: tfl.TensorType.FLOAT32}
+STORED = {2: tfl.TensorType.INT2, 4: tfl.TensorType.INT4, 8: tfl.TensorType.INT8, 16: tfl.TensorType.FLOAT16, 32: tfl.TensorType.FLOAT32}
 SHARED = "<f4", "<i8"  # scales and zero points
 LONGEST_SHAPE = 8  # a list that is no longer may be one of sizes or places
 
@@ -109,6 +110,18 @@ class Weight:
         return b"".join(bytes(m.scales(0, m.shape[0])) for m in self.parts)
 
 
+class Scales:
+    """A second outside buffer for the scales of a blockwise matrix."""
+
+    def __init__(self, weight):
+        self.weight = weight
+        self.name, self.identity = weight.name + "_scales", (weight.identity, "scales")
+        self.size = weight.shape[0] * (weight.shape[1] // weight.block) * weight.scale_bits // 8
+
+    def codes(self):
+        yield self.weight.scales()
+
+
 class Pile:
     """Matrices that lie one behind the other, each at a multiple of ALIGN."""
 
@@ -150,12 +163,35 @@ class Binder:
             for t in list(g.tensors):
                 if t.name.startswith(WEIGHT.encode()):
                     self.bind(g, t, t.name[len(WEIGHT) :].decode())
+        if any(w.bits == 2 for w in self.stored.values()):
+            self.product_versions()
         m.externalBuffers = self.outside
         m.externalBufferGroups = []
         for name in self.groups if self.outside else ():
             group = tfl.ExternalBufferGroupT()
             group.name = name
             m.externalBufferGroups.append(group)
+
+    def product_versions(self):
+        """Keep the original version on INT2 products, even where other products share an operator code."""
+        codes = self.model.operatorCodes
+        versions = {c.version: i for i, c in enumerate(codes) if c.builtinCode == tfl.BuiltinOperator.FULLY_CONNECTED}
+        for g in self.model.subgraphs:
+            for op in g.operators:
+                code = codes[op.opcodeIndex]
+                if code.builtinCode != tfl.BuiltinOperator.FULLY_CONNECTED:
+                    continue
+                t = g.tensors[op.inputs[1]]
+                if t.type != STORED[2]:
+                    continue
+                version = max(getattr(getattr(m, "tensor", None), "version", code.version) for m in self.weight(t.name).parts)
+                if version not in versions:
+                    other = tfl.OperatorCodeT()
+                    other.builtinCode = other.deprecatedBuiltinCode = code.builtinCode
+                    other.version = version
+                    versions[version] = len(codes)
+                    codes.append(other)
+                op.opcodeIndex = versions[version]
 
     def weight(self, name):
         if name not in self.stored:
@@ -181,6 +217,11 @@ class Binder:
             return
         w = self.weight(name)
         shape = tuple(int(n) for n in tensor.shape)
+        if getattr(w.parts[0], "inside", False):
+            if shape != w.parts[0].tensor.shape or tensor.type != STORED[w.bits]:
+                raise Refused(f"The expert weight {name} has changed size or type.")
+            tensor.name, tensor.buffer = name, self.behind_the_graph(w)
+            return
         if isinstance(w.parts[0], StoredFilter):
             self.filter(graph, tensor, w, shape)
             return
@@ -193,7 +234,8 @@ class Binder:
         filter_shape = name.endswith(".filter") and w.is_row and len(shape) in (3, 4) and shape[0] == 1
         if filter_shape:
             filter_shape = shape[2:-1] in ((), (1,)) and shape[1] * shape[-1] == w.shape[1]
-        if shape != w.shape and not filter_shape and not (w.is_row and shape[-1] == w.shape[1] and set(shape[:-1]) <= {1}):
+        one_axis = w.is_row and max(shape) == math.prod(shape) == w.shape[1]  # a row of numbers stays in its order, whichever axis it lies on
+        if shape != w.shape and not filter_shape and not one_axis:
             raise Unusable(f"the graph wants {name} as {list(shape)}, and the model has {list(w.shape)}")
         if w.bits == 16:
             tensor = self.widened(graph, tensor, name)
@@ -203,8 +245,8 @@ class Binder:
             self.scale(graph, tensor, w)
         if w.is_row:
             tensor.buffer = self.buffer((w.identity, "codes"), lambda: b"".join(map(bytes, w.codes())))
-        elif w.bits == 16:
-            tensor.buffer = self.behind_the_graph(w)
+        elif w.bits == 16 or w.bits == 32 and (name == "embed" or w.identity in self.buffers):
+            tensor.buffer = self.behind_the_graph(w)  # a GPU looks tokens up in a table of 32-bit floats only where it lies in the section of the graph
         else:
             tensor.externalBuffer = self.place(w)
 
@@ -252,16 +294,14 @@ class Binder:
         q = tensor.quantization
         if not w.block:
             row = np.frombuffer(w.scales(), "<f4" if w.scale_bits == 32 else "<f2").astype("<f4")  # 16 bits fit into 32 exactly
-            q.scale, q.zeroPoint = row, np.zeros(w.shape[0], "<i8")
+            q.scale = row
+            if w.bits != 2 or any(getattr(m, "zeros", True) for m in w.parts):
+                q.zeroPoint = np.zeros(w.shape[0], "<i8")
             return
-        s = tfl.TensorT()
-        s.name, s.type, s.hasRank = tensor.name + "_scales", STORED[w.scale_bits], True
-        s.shape = np.array([w.shape[0], w.shape[1] // w.block], "<i4")
-        s.quantization = tfl.QuantizationParametersT()
-        s.buffer = self.buffer((w.identity, "scales"), w.scales)
-        q.detailsType, q.details = tfl.QuantizationDetails.BlockwiseQuantization, tfl.BlockwiseQuantizationT()
-        q.details.scales, q.details.zeroPoints, q.details.blockSize = len(graph.tensors), -1, w.block
-        graph.tensors.append(s)
+        if w.bits == 2 and getattr(w.parts[0], "external_scales", False):
+            block_scale(graph, tensor, w, external=self.place(Scales(w)))
+        else:
+            block_scale(graph, tensor, w, self.buffer((w.identity, "scales"), w.scales))
 
     def place(self, w):
         """The number of the outside buffer that holds a matrix."""
@@ -291,6 +331,20 @@ class Binder:
             graph += bytes(size - len(graph))
         yield graph
         yield from self.tail.pieces()
+
+
+def block_scale(graph, tensor, w, buffer=0, *, external=0):
+    """A separate tensor of scales, shared by all signatures through its buffer."""
+    q = tensor.quantization
+    name = tensor.name.decode() if isinstance(tensor.name, bytes) else tensor.name
+    s = tfl.TensorT()
+    s.name, s.type, s.hasRank = name + "_scales", STORED[w.scale_bits], True
+    s.shape = np.array([w.shape[0], w.shape[1] // w.block], "<i4")
+    s.quantization = tfl.QuantizationParametersT()
+    s.buffer, s.externalBuffer = buffer, external
+    q.detailsType, q.details = tfl.QuantizationDetails.BlockwiseQuantization, tfl.BlockwiseQuantizationT()
+    q.details.scales, q.details.zeroPoints, q.details.blockSize = len(graph.tensors), -1, w.block
+    graph.tensors.append(s)
 
 
 def pair(key, value):

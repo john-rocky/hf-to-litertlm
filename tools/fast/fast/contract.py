@@ -16,7 +16,8 @@ import numpy as np
 
 from .forms import OLDEST_RUNTIME
 from .given import WINDOW, Given, before, opened
-from .old_graph import NUMPY, constant
+from .graph import ARITHMETIC, CONSTANT_INPUT_OPS, TWO_TENSORS
+from .old_graph import NUMPY, OPERATORS, constant
 
 REFUSED = "refused"  # a GPU does not open the file
 WRONG = "wrong"  # it opens the file and computes something else, without an error
@@ -27,6 +28,9 @@ NORM, TURN, FUSED, GATE = "odml.rms_norm", "odml.rope", "odml.qkv_norm_rope", "o
 WRITE, PRODUCT, ATTENTION = "odml.cache_update", "odml.runtime_bmm", "odml.sdpa_transposed"
 WHOLE, MASK, FLOATS = {"INT32"}, {"BOOL", "FLOAT32", "FLOAT16"}, {"FLOAT32", "FLOAT16", "BFLOAT16"}
 NUMBERS, SUMS = FLOATS | {"INT16", "INT8", "INT4", "UINT8"}, ("ADD", "SUB", "MINIMUM", "MAXIMUM")
+ARITHMETIC_NAMES = {OPERATORS[code] for code in ARITHMETIC}
+CONSTANTS_ALONE = {OPERATORS[code] for code in CONSTANT_INPUT_OPS}
+ONCE = {OPERATORS[code] for code in TWO_TENSORS} | {WRITE}
 WHOLE_ATTENTION = {ATTENTION, "odml.scaled_dot_product_attention"}  # as one operator, in the newer and the older spelling
 LONG_STEP = "0.21.0"  # from this version on a GPU takes a short convolution over 7 tokens as one operator, before it over 2 to 4
 TWO_LIBRARIES = "0.21.0"  # from this version on LiteRT-LM chooses between two libraries of kernels on a CPU
@@ -66,7 +70,8 @@ def broken(model):
     found = []
     for name in model.signature_names:
         net = Net(model.signature(name))
-        found += [Break(*b, name) for around in (net.shapes, net.places, net.norms) for b in around()]
+        found += [Break(*b, name) for around in (net.shapes, net.places, net.norms, net.word_tables) for b in around()]
+        found.extend(Break(*b) for b in net.runtime_inputs())
         for i, o in enumerate(net.graph.operators):
             if o.body is not None and o.kind not in NOT_JUDGED:
                 found += [Break(*b, f"{name}, operator {i} ({o.kind})") for b in net.operator(o)]
@@ -104,7 +109,7 @@ def holds(graph, number):
 
 
 class Net(Given):
-    """The graph of a signature and the conditions on it. Each condition gives (name, effect, sentence) for what it finds."""
+    """The graph of a signature and its conditions. Each gives (name, effect, sentence), with a place if it finds a group of operators."""
 
     def __init__(self, signature):
         super().__init__(signature)
@@ -287,6 +292,45 @@ class Net(Given):
             if side is not None and (floating and g is self.graph or moved and not (t.type in NUMPY and len(np.unique(t.values())) == 1)):
                 text = f"the constant {t.name} has a side of {n}, for which the runtime puts in the real length, and its numbers do not fit that one."
                 yield "open_length", REFUSED if floating and g is self.graph else WRONG, text
+
+    def runtime_inputs(self):
+        """Most operators of a GPU want at least one input that is computed, those of arithmetic want an axis on every computed one, and some do not take
+        one tensor twice."""
+        made = self.graph.made | self.ports.keys()
+        constants, scalars, twice = defaultdict(list), defaultdict(list), defaultdict(list)
+        for o in self.graph.operators:
+            if o.added:
+                continue
+            inputs = [t for t in o.inputs if t is not None]
+            runtime = [t for t in inputs if id(t) in made]
+            if inputs and not runtime and o.kind not in CONSTANTS_ALONE and all(constant(self.graph, t) for t in inputs):
+                constants[o.kind].append(o)
+            elif o.kind in ARITHMETIC_NAMES and any(not t.shape for t in runtime):
+                scalars[o.kind].append(o)
+            elif o.kind in ONCE and len({id(t) for t in runtime}) < len(runtime):
+                twice[o.kind].append(o)
+        for kind, ops in constants.items():
+            count = len(ops)
+            text = f"{count} {kind} {'operator has' if count == 1 else 'operators have'} only constant inputs. Store each result as a constant."
+            yield "constant_inputs", REFUSED, text, f"{self.name}, operator {ops[0].at} ({kind})"
+        for kind, ops in scalars.items():
+            count = len(ops)
+            text = (f"{count} {kind} {'operator takes' if count == 1 else 'operators take'} a runtime input without dimensions. "
+                    "Give each such input at least one axis.")
+            yield "scalar_arithmetic", REFUSED, text, f"{self.name}, operator {ops[0].at} ({kind})"
+        for kind, ops in twice.items():
+            count = len(ops)
+            text = f"{count} {kind} {'operator takes' if count == 1 else 'operators take'} one tensor at two inputs. Give each input a tensor of its own."
+            yield "same_input", REFUSED, text, f"{self.name}, operator {ops[0].at} ({kind})"
+
+    def word_tables(self):
+        """A GPU looks tokens up in a table of 8 or 4 bits, or in one of 32-bit floats that lies in the section of the graph."""
+        tables = [o.inputs[1] for o in self.graph.operators if o.kind == "EMBEDDING_LOOKUP" and constant(self.graph, o.inputs[1])]
+        for t in {id(t): t for t in tables}.values():
+            if t.type == "FLOAT16":
+                yield "word_table", REFUSED, f"a GPU does not look tokens up in a table of 16-bit floats ({t.name}). Move the lookup into a separate graph, which the runtime runs on the processor."
+            elif t.type == "FLOAT32" and t.table.number(10, "I"):
+                yield "word_table", REFUSED, f"the table {t.name} of 32-bit floats lies outside of the section of the graph, where a GPU does not take it."
 
     def norms(self):
         """A norm made of ordinary operators squares the hidden state, in 16 bits on most GPUs, where the square of 256 is infinite and the norm then gives

@@ -14,15 +14,16 @@
 """Faster .litertlm files.
 
     python fast.py look  FILE               what the file is and what would change; writes nothing
-    python fast.py file  OLD NEW            the faster file, same weights
+    python fast.py file  OLD NEW            the faster file, same weights by default
+    python fast.py file  --form head.int4 --original PATH OLD NEW   round the original output weights to four bits
     python fast.py model MODEL NEW --bits 8 a file from the original model
     python fast.py test  OLD NEW            same weights? same answers?
 
-Exit code: 0 done, or nothing to do · 1 written, but not through all checks · 2 a file, an argument or a download can not be used
+Exit code: 0 done, or nothing to do · 1 a check failed or did not finish · 2 a file, an argument or a download can not be used
 3 not a model for this tool: one sentence says why, and nothing is written · 4 a fault of this tool
 
-The new file gets its name when all checks have passed. Until then new.litertlm is called new.unchecked.litertlm, and it keeps that name where only
-a GPU can tell the rest. When a check has failed it is called new.failed.litertlm.
+The file command uses the requested name when the required checks pass, with answer tests omitted under --no-test.
+It uses .failed.litertlm after a failure and .unchecked.litertlm when verification is incomplete.
 """
 import argparse
 import importlib
@@ -33,18 +34,13 @@ import sys
 import time
 import traceback
 
-from fast.arguments import add_forms, add_threads
+from fast.arguments import add_forms, add_in_place, add_original, add_threads
 from fast.errors import Refused, Unusable
 
 DONE, FAILED, UNUSABLE, REFUSED, FAULT = 0, 1, 2, 3, 4
 PACKAGES = {"numpy": "numpy", "flatbuffers": "flatbuffers", "google.protobuf": "protobuf", "litert_lm_builder": "litert-lm-builder"}
 BEFORE = "reading   the old file. A comparison of the whole graph with a plain decoder can take minutes."
 CAN_NOT = "This tool can not make this file faster; it stays as it is. "
-ONLY_A_GPU = (
-    "nothing is wrong so far, but no GPU has answered with this file in 16 bits, and a CPU can not show that. On a machine with the GPU that "
-    "it is for: python fast.py test {old} {new} --gpu. If it passes, give the file its name."
-)
-NOT_FINISHED = "the test did not get to its end, so nothing is known about the file. Run it again: python fast.py test {old} {new}. If it passes, give the file its name."
 OTHERS = {
     "model": ("fast.model", "add_model_command", "write a file from the original model"),
     "test": ("fast.check", "add_test_command", "compare a new file with the old one"),
@@ -67,21 +63,25 @@ def is_here(module):
         return False
 
 
-def plan_of(a, path, forms=()):
+def plan_of(a, path, forms=(), preview=False):
     from fast.plans import plan_for
 
-    return plan_for(path, [*a.form, *forms], a.path, a.runtime)
+    if a.change:
+        return plan_for(a.change.reference or path, [*a.form, *forms], a.path, a.runtime, head=True, in_place=a.in_place)
+    return plan_for(path, [*a.form, *forms], a.path, a.runtime, preview=preview, in_place=a.in_place)
 
 
 def look(a):
     if not a.json:
         print(BEFORE, flush=True)
-    plan = plan_of(a, a.file)
-    report = plan.report()
+    plan = plan_of(a, a.file, preview=True)
+    report = a.change.describe(plan.report()) if a.change else plan.report()
     if a.json:
         print(json.dumps(report, indent=1))
         return DONE
     print("\n".join(plan.words(report, a.why)))
+    if report.get("config", {}).get("mamba_heads"):
+        print("write     use --form mamba.step to request this graph")
     if report["changed"]:
         print("speed     not known before both files are timed")
     return DONE
@@ -121,6 +121,7 @@ def no_change(why, code):
 
 def rewrite(a, report):
     """The work of `file`; what it learns goes into the report at once."""
+    from fast.names import test_command
     from fast.new_file import need_runtime
     from fast.next_steps import try_it
     from fast.pack import digest_of
@@ -131,7 +132,7 @@ def rewrite(a, report):
         need_runtime()
     print(BEFORE, flush=True)
     plan = plan_of(a, a.old)
-    report |= plan.report()
+    report |= a.change.describe(plan.report()) if a.change else plan.report()
     report["input"] = {"path": a.old, "bytes": os.path.getsize(a.old), "sha256": digest_of(a.old)}
     if not report["changed"]:
         print(f"{report.get('why_not') or FAST_ALREADY} Nothing was written.")
@@ -141,13 +142,29 @@ def rewrite(a, report):
     if passed is False and (line := low_scores(report.get("test", {}).get("checks", []))):
         passed = second_round(a, line, report)
     print("written   {path}, {bytes} bytes, sha256 {sha256}".format(**report["output"]))
+    path = report["output"]["path"]
     if a.no_test and passed is not None:
-        print(f"answers   not tested: python fast.py test {a.old} {a.new}")
+        print(f"answers   Answer checks did not run. Run {test_command(a.old, path, a.original, gpu=a.gpu)}")
     if passed is None:
-        why = report["why_not"] = (ONLY_A_GPU if a.no_test or report["test"]["passed"] else NOT_FINISHED).format(old=a.old, new=report["output"]["path"])
+        from fast.check import UNSUPPORTED
+
+        if a.no_test or report["test"]["passed"]:
+            why = f"GPU verification is incomplete. On the target GPU, run {test_command(a.old, path, a.original, gpu=True)}"
+        elif report["test"].get("exit") == UNSUPPORTED:
+            retry = test_command(a.old, path, a.original, gpu=True)
+            why = (
+                "The comparison could not finish. If the old graph is broken, use a copy that passes the CPU check required even with --gpu, "
+                f"or if a CPU kernel is missing, run on the target GPU with {retry}"
+            )
+        else:
+            why = f"The test stopped before it finished. Run it again with {test_command(a.old, path, a.original, gpu=a.gpu)}"
+        report["why_not"] = why
         print(f"unchecked {why}")
     elif not passed:
         report["why_not"] = why_failed(report)
+        test = report.get("test", {})
+        if any(line["name"] == "opens" and line["passed"] is False for line in test.get("checks", [])):
+            print(test["verdict"])
     if passed:
         print("speed     not timed", *try_it(a.new, a.old), sep="\n")
     if a.no_test:
@@ -170,10 +187,11 @@ def write_and_test(a, plan, report):
     from fast.pack import need_room
 
     size, waiting = plan.output_bytes(), waiting_name(a.new)
-    need_room(a.new, size, 0 if a.no_test else max(size, report["input"]["bytes"]))
+    temporary = report["needs"].get("with_test", {}).get("temporary_disk_bytes", max(size, report["input"]["bytes"]))
+    need_room(a.new, size, 0 if a.no_test else temporary)
     progress.step("writing the new file")
     report["output"] = plan.write(waiting)
-    report["input"]["sections_checked_by_sha256"] = plan.hashes_checked
+    report["input"]["sections_checked_by_sha256"] = a.change.hashes if a.change else plan.hashes_checked
     with named_by_result(a.new, report["output"]):
         passed = report["output"]["passed"] = is_right(a, plan, waiting, report)
     return passed
@@ -194,7 +212,7 @@ def second_round(a, line, report):
         print(f"FAILED    {e}")
         return False
     report["first_round"] = {"form": report["form"], "output": report["output"], "limits": line}
-    report |= plan.report()
+    report |= a.change.describe(plan.report()) if a.change else plan.report()
     os.remove(report["output"]["path"])
     return write_and_test(a, plan, report)
 
@@ -202,19 +220,37 @@ def second_round(a, line, report):
 def is_right(a, plan, path, report):
     """Reads the new file again: are all numbers those of the old file, and are the answers of the released runtime the same? See write_and_test."""
     from fast import progress
+    from fast.check_opens import reason_not_to_ask
     from fast.plans import answered_on_gpu
 
     try:
         progress.step("reading the new file again")
-        same = report["same_weights"] = plan.compare(path)
-        what = "every byte of the weights as before" if same["same"] else "the weights are NOT as before"
-        if same.get("lifted"):
-            what = "the same codes and the same weights after undoing the powers of two"
-        print(f"numbers   the new file, read again: {what}", flush=True)
+        head = a.change.check(path) if a.change else None
+        comparison = {"checked_embedder": True} if a.change and a.change.embedder_tables and not report["taken"] else {}
+        same = report["same_weights"] = plan.compare(path, **comparison)
+        if a.change:
+            same["head"] = head
+            rounded = "output matrix and its tied token table" if same["head"]["tied"] else "output matrix"
+            same["compared_with"] = f"the old graph with the original {rounded} rounded to INT4"
+            worst = same["head"]["furthest_in_steps"]
+            rest = "All other weights match the input file." if same["same"] else "Other weights differ from the input file."
+            print(f"numbers   Largest checkpoint error for the INT4 {rounded} is {worst:.8g} scale steps. {rest}", flush=True)
+        else:
+            what = "every byte of the weights as before" if same["same"] else "the weights are NOT as before"
+            if same.get("lifted"):
+                what = "the same codes and the same weights after undoing the powers of two"
+            print(f"numbers   the new file, read again: {what}", flush=True)
         if same["same"] and a.json:
             progress.step("listing where every weight lies in both files")
-            report["where"] = plan.where(path)
-        passed = same["same"] and (a.no_test or plan.test(a.old, path, a.new, a.gpu, a.threads, report))
+            report["where"] = a.change.where(path, plan) if a.change else plan.where(path)
+        if not same["same"] or a.no_test:
+            passed = same["same"]
+        elif a.change:
+            from fast.plans import test_written
+
+            passed = test_written(a.old, path, a.new, a.gpu, a.threads, report, a.change, no_gpu=reason_not_to_ask(a))
+        else:
+            passed = plan.test(a.old, path, a.new, a.gpu, a.threads, report, no_gpu=reason_not_to_ask(a))
         if not passed:
             return passed
         return True if answered_on_gpu(report) or not plan.needs_gpu else None
@@ -224,19 +260,25 @@ def is_right(a, plan, path, report):
 
 
 def arguments():
+    from fast.check import add_gpu_options
+
     parser = argparse.ArgumentParser(prog="fast.py", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parsers = parser.add_subparsers(dest="command", required=True)
     p = parsers.add_parser("look", help="what a file is and what would change")
     p.add_argument("file", metavar="FILE", help="a .litertlm file, or its https address")
     p.add_argument("--json", action="store_true", help="print a report for programs")
     add_forms(p)
+    add_in_place(p)
+    add_original(p)
     p.set_defaults(run=look)
     p = parsers.add_parser("file", help="write the faster file")
     p.add_argument("old", metavar="OLD", help="the .litertlm file; it stays as it is")
     p.add_argument("new", metavar="NEW", help="the file to write; its name ends with .litertlm, and nothing of that name may be there")
     p.add_argument("--json", metavar="REPORT", help="write a report for programs into this new file")
     add_forms(p)
-    p.add_argument("--gpu", action="store_true", help="let the GPU of this machine answer in the test as well")
+    add_in_place(p)
+    add_original(p)
+    add_gpu_options(p)
     p.add_argument("--no-test", action="store_true", help="do not run the released runtime on the new file")
     add_threads(p)
     p.set_defaults(run=file)
@@ -271,6 +313,11 @@ def main():
         from fast.progress import told
 
         with told():
+            if getattr(a, "original", None) is not None or getattr(a, "keep_table", False) or "head.int4" in a.form:
+                from fast.head4 import prepared
+
+                with prepared(a):
+                    return a.run(a)
             return a.run(a)
     except BaseException as e:
         sys.stdout.flush()  # so that the sentence stands last, also where both go into one log
@@ -287,7 +334,7 @@ def main():
             print(json.dumps({"taken": False} | no_change(str(e), exit_code(e)), indent=1))
         else:
             front, asked = "", " and ".join(getattr(a, "form", None) or ())
-            if isinstance(e, Refused) and a.command in ("look", "file"):  # without the forms the tool may still find something to change
+            if isinstance(e, Refused) and a.command in ("look", "file") and not a.original:
                 front = CAN_NOT.replace("This tool", f"With {asked} this tool") if asked else getattr(e, "front", CAN_NOT)
             print(f"{front}{e}", file=sys.stderr)
         return exit_code(e)

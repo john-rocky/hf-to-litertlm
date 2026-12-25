@@ -6,6 +6,7 @@ kernels   a GPU can open the operators of the new file, and what they tell it is
 logits    both files compute the same on a CPU, with every prompt graph and in every part of the cache
 control   a copy of the new graph with one wrong scale is refused by the line above
 limits    no score of an attention is so low that a kernel of a GPU takes it for a hidden one
+opens     the released runtime takes the whole new file on its GPU path and answers a short prompt
 answers   the released runtime opens the new file and answers with it; with --gpu it also takes the kernels for a GPU
 
 A new file that is the old one but for an edit in place gets other lines, see check_pair.py.
@@ -28,6 +29,8 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
+from .names import failed_name, test_command
+
 PASSED, FAILED, UNUSABLE, UNSUPPORTED = 0, 1, 2, 3
 NEEDS = {"ai_edge_litert": "ai-edge-litert", "jinja2": "jinja2", "litert_lm": "litert-lm"}
 NOT_ASKED = "Not every position was asked: one wrong row in a table of the rotation (cosine and sine) can pass here. `file` reads every row of what it writes."
@@ -36,19 +39,33 @@ NOT_ASKED = "Not every position was asked: one wrong row in a table of the rotat
 def add_test_command(parsers):
     """Adds `test` to the commands of fast.py. `run(arguments)` returns the exit code."""
     p = parsers.add_parser("test", help="compare a new file with the old one", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    from .arguments import add_original
+
+    p.add_argument("--form", choices=["head.int4"], action="append", default=[], help="compare an INT4 output matrix with the original")
+    add_original(p, writes=False)
     p.add_argument("old", type=Path, metavar="OLD")
     p.add_argument("new", type=Path, metavar="NEW")
-    p.add_argument("--gpu", action="store_true", help="let the GPU of this machine answer as well; without one the runtime may take a software driver, which is slow, and the test says so")
+    add_gpu_options(p)
     p.add_argument("--threads", type=int, default=min(8, os.cpu_count() or 1), help="default here: %(default)s")
     p.add_argument("--json", action="store_true", help="print a report for programs")
     p.set_defaults(run=_run)
+
+
+NO_GPU = "do not ask the GPU path of this machine whether it opens the new file"
+
+
+def add_gpu_options(parser):
+    gpu = parser.add_mutually_exclusive_group()
+    gpu.add_argument("--gpu", action="store_true", help="let the GPU of this machine answer the full test as well; the runtime may use a slower software driver")
+    gpu.add_argument("--no-gpu", action="store_true", help=NO_GPU)
 
 
 def _run(arguments):
     from .next_steps import after_a_test
 
     a = arguments
-    report = test_report(a.old, a.new, a.gpu, a.threads, tell=(lambda line: None) if a.json else functools.partial(print, flush=True))
+    tell = (lambda line: None) if a.json else functools.partial(print, flush=True)
+    report = test_report(a.old, a.new, a.gpu, a.threads, change=a.change, tell=tell, no_gpu=a.no_gpu)
     if a.json:
         print(json.dumps(report, indent=1))
     elif report["passed"]:
@@ -56,74 +73,122 @@ def _run(arguments):
     return report["exit"]
 
 
-def test_report(old, new, gpu=False, threads=8, tell=print):
+def test_report(old, new, gpu=False, threads=8, tell=print, change=None, *, output_name=None, no_gpu=False):
     """Compares the files, tells each line as soon as it is known, and returns all of it as data: {"exit", "passed", "finished", "verdict", "gpu", "checks": [{"name", "passed", "sentence", "seconds", numbers}]}.
-    "finished" is False when the machine stopped a run: then nothing is known about the new file."""
+    "finished" is false for an unsupported comparison or a check that reports incomplete execution. Read "exit" and "passed" for the outcome.
+    When writing, output_name is the requested name before the checks determine the file's actual name."""
     report = {"old": str(old), "new": str(new), "gpu": gpu, "checks": []}
-    code, verdict = _test(old, new, gpu, threads, tell, report["checks"])
+
+    def named(text):
+        return text if output_name is None else text.replace(str(new), str(output_name))
+
+    code, verdict = _test(old, new, gpu, threads, lambda line: tell(named(line)), report["checks"], change, output_name=output_name, no_gpu=no_gpu)
     # A file that was edited in place has no line "weights", and all of it was compared; the line "pictures" may have asked at every position.
     if code == PASSED and report["checks"][0]["name"] == "weights" and not any(check.get("every_position") for check in report["checks"]):
         verdict += f" {NOT_ASKED}"
-    tell(verdict)
-    return report | {"exit": code, "passed": code == PASSED, "finished": all(check.get("finished", True) for check in report["checks"]), "verdict": verdict}
+    # The writer gives the advice after it has given the failed file its name.
+    if output_name is None or not (code == FAILED and report["checks"] and report["checks"][-1]["name"] == "opens"):
+        tell(named(verdict) if code == UNSUPPORTED else verdict)
+    finished = code != UNSUPPORTED and all(check.get("finished", True) for check in report["checks"])
+    return report | {"exit": code, "passed": code == PASSED, "finished": finished, "verdict": verdict}
 
 
-def _test(old, new, gpu, threads, tell, checks):
+def _test(old, new, gpu, threads, tell, checks, change=None, *, output_name=None, no_gpu=False):
     """(exit code, verdict). Every line goes to `tell` and to `checks`."""
     if missing := [package for module, package in NEEDS.items() if importlib.util.find_spec(module) is None]:
         return UNUSABLE, f"The test needs the released runtime: pip install {' '.join(missing)}"
+    from . import precision
     from .check_advice import advised
     from .check_file import File, Refused, Unusable
+    from .check_opens import NOW, OPENED
     from .check_pair import edited_pair
 
+    name_in_verdict = new if output_name is None else output_name
     try:
-        files, begin = (File(old), File(new)), time.monotonic()
-        lines, only_a_gpu = edited_pair(old, new) or (functools.partial(_lines, *files), False)
-        for name, line in lines(gpu, threads):
-            line = line if line.passed is None else advised(name, line)  # None: it could not be run here
-            stopped = not line.details.get("finished", True)
+        files, begin = (File(change.reference if change else old), File(new)), time.monotonic()
+        try:
+            accumulation = precision.changed_form(files[0].activation_note, files[1].activation_note) == precision.ACCUM
+        except Refused as error:
+            return FAILED, str(error)
+        if change:
+            from .head4 import checks_for
+
+            lines, only_a_gpu = checks_for(change, old, *files)
+        else:
+            lines, only_a_gpu = edited_pair(old, new) or (functools.partial(_lines, *files), files[1].only_on_a_gpu)
+        if accumulation:
+            # The writer uses the CPU result and decides the name after it checks for a real GPU.
+            only_a_gpu = output_name is None or files[1].only_on_a_gpu
+        for name, line in lines(gpu, threads, no_gpu=no_gpu):
+            if line.passed is not None and name != "opens":
+                line = advised(name, line)
+            stopped = line.passed is not None and not line.details.get("finished", True)
             tell(f"{name:9} {'not run' if line.passed is None else 'ok' if line.passed else 'STOPPED' if stopped else 'FAILED':7} {line.sentence}")
             seconds, begin = round(time.monotonic() - begin, 1), time.monotonic()
             checks.append({"name": name, "passed": line.passed, "sentence": line.sentence, "seconds": seconds} | line.details)
             if stopped and not line.details.get("again", True):
-                return FAILED, f"Not finished: a CPU found no fault in {new}, but this machine has no GPU that can run the two files. Test it on a machine with a larger one, or without --gpu."
+                return FAILED, f"Not finished: a CPU found no fault in {name_in_verdict}, but this machine has no GPU that can run the two files. Test it on a machine with a larger one, or without --gpu."
             if stopped:
-                return FAILED, f"Not finished, and nothing is known about {new}: start the test again."
+                return FAILED, f"Not finished, and nothing is known about {name_in_verdict}: start the test again."
             if line.passed is False:
-                return FAILED, f'Refused by the line "{name}": do not use {new}{" on a GPU" if name == "limits" or line.sentence.startswith("a GPU ") else ""}.'
+                if name == "opens":
+                    return FAILED, f'Refused by the line "opens". {NOW}'
+                return FAILED, f'Refused by the line "{name}": do not use {name_in_verdict}{" on a GPU" if name == "limits" or line.sentence.startswith("a GPU ") else ""}.'
     except (OSError, Unusable) as error:
-        return UNUSABLE, str(error)
+        return UNUSABLE, str(error).replace(str(new), str(name_in_verdict))
     except Refused as error:
         return UNSUPPORTED, f"Not tested: {error}"
     ran = checks[-1]
     if only_a_gpu and not ran.get("gpu"):
-        return FAILED, f"Not finished: a CPU can not show what this edit does. On a machine with the GPU that it is for: python fast.py test {old} {new} --gpu"
+        why = "only a GPU may run this file" if files[1].only_on_a_gpu else "CPU checks cannot verify this edit on a GPU"
+        retry_path = new
+        if output_name is not None and all(check.get("finished", True) for check in checks):
+            retry_path = failed_name(output_name)
+        retry = test_command(old, retry_path, change.original if change else None, gpu=True)
+        return FAILED, f"Not finished: {why}. On the target GPU, run {retry}"
     if ran.get("gpu"):
-        return PASSED, f"Passed on a CPU and on the GPU of this machine ({ran['adapter']['name']}): {new} can take the place of {old}."
+        return PASSED, f"Passed on a CPU and on the GPU of this machine ({ran['adapter']['name']}): {name_in_verdict} can take the place of {old}."
+    opened = any(line["name"] == "opens" and line["passed"] for line in checks)
+    if ran.get("int2_copies"):
+        return PASSED, "Passed with temporary INT4 copies for CPU checks. " + (f"{OPENED}." if opened else "Native INT2 execution was not tested.")
     if gpu:
-        return PASSED, f"Passed on a CPU: {new} can take the place of {old} there. The kernels for a GPU gave right answers too, but no GPU has run them."
-    return PASSED, f"Passed on a CPU: {new} can take the place of {old} there. No GPU has run this file; --gpu lets the one of this machine answer."
+        return PASSED, f"Passed on a CPU: {name_in_verdict} can take the place of {old} there. The kernels for a GPU gave right answers too, but no GPU has run them."
+    where = f"{OPENED}." if opened else "No GPU has run this file; --gpu lets the one of this machine answer."
+    return PASSED, f"Passed on a CPU: {name_in_verdict} can take the place of {old} there. {where}"
 
 
-def _lines(old, new, gpu, threads):
+def _lines(old, new, gpu, threads, original=None, *, checked_embedder=False, no_gpu=False):
     """Yields (name, check_file.Line)."""
     from . import progress
     from .check_advice import KEEP, OLD_ANGLES
-    from .check_answers import compare_answers
-    from .check_file import layers, source_of_angles
+    from .check_answers import compare_answers, cpu_answers
+    from .check_file import Line, layers, source_of_angles
+    from .check_opens import check_opens
     from .check_weights import compare_weights
 
     for file in (old, new):
         layers(file.decoder)  # refuses a file that these lines can not run
     progress.step("the check weights")
-    yield "weights", compare_weights(old, new, threads)
+    yield "weights", compare_weights(old, new, threads, checked_embedder=checked_embedder)
     if line := _pictures(old.path, new.path):
         yield "pictures", line
     yield from run_lines(__name__, Path(old.path).resolve(), Path(new.path).resolve(), threads)
+    yield "opens", check_opens(old.path if original is None else original, new.path, gpu, no_gpu)
     slots = min(file.decoder.slots() for file in (old, new))
     for backend in ("cpu", "gpu") if gpu else ("cpu",):
+        if backend == "cpu" and new.only_on_a_gpu:
+            yield "answers", Line(None, "the file says that the runtime may run it on a GPU alone, so no CPU has answered with it", {"backend": backend, "finished": gpu})
+            continue
         progress.step(f"the check answers: the released runtime answers with the new file on {'this CPU' if backend == 'cpu' else 'the GPU backend'}, and with the old one where that is needed", progress.BY_SIZE)
-        line = compare_answers(old.path, new.path, slots, backend, threads)
+        if original is not None:
+            if backend == "gpu":
+                # Keep the GPU score limits against a graph with identical weights.
+                yield "gpu", compare_answers(old.path, new.path, slots, backend, threads)
+            line = compare_answers(original, new.path, slots, backend, threads, changed=True)
+        elif backend == "cpu":
+            line = cpu_answers(old, new, slots, threads)
+        else:
+            line = compare_answers(old.path, new.path, slots, backend, threads)
         other_angles = [source_of_angles(file.decoder) for file in (old, new)] == ["COS", "table"]  # the same angles, but for the last digits
         if line.passed is False and backend == "cpu" and "now" not in line.details and other_angles:
             line.details["now"] = f"{KEEP}. {OLD_ANGLES}"

@@ -1,0 +1,116 @@
+"""Compare the two ends of a copied router and mixture independently of the attention."""
+import tempfile
+
+import numpy as np
+
+from .check_experts import is_moe, router
+from .check_file import Refused, layers
+
+
+def boundaries(program):
+    """Map router products and mixture results to layer numbers, without relying on tensor names.
+
+    The first cache that can see a mixture is the next layer's, even when attention
+    and experts work side by side. Work backwards from there and from the logits.
+    """
+    sub, graph = program.sub, program.graph
+    if not any(is_moe(graph, op) for op in sub.operators):
+        return {}, {}
+    end = layers(graph)
+    first = {i: int(n.rsplit("_", 1)[1]) for n, i in program.outputs.items() if n.startswith("kv_cache_")}
+    made = {i: op for op in sub.operators for i in op.outputs}
+    routers, results = {}, {}
+    for op in reversed(sub.operators):
+        following = min((first.get(i, end) for i in op.outputs), default=end)
+        for i in op.inputs:
+            first[i] = min(first.get(i, end), following)
+        if not is_moe(graph, op):
+            continue
+        product = router(graph, sub, op, made)
+        if product is None:
+            return {}, {}  # a router of another kind: such a model is only edited in place, and there nothing in front of a router changes
+        routers[int(product.outputs[0])] = results[int(op.outputs[0])] = following - 1
+    return routers, results
+
+
+class Branches:
+    """The old text, one row per position at each end of each branch.
+
+    The old prompt can be cut differently from any new question. Store real rows
+    by absolute position, with just one extra row for the distant last slot.
+    """
+
+    def __init__(self, size):
+        self.size = size
+        self.reset()
+
+    def __enter__(self):
+        self.file = tempfile.TemporaryFile()
+        return self
+
+    def __exit__(self, *args):
+        self.file.close()
+
+    def reset(self):
+        self.writing = True
+        self.offsets, self.present, self.length = {}, {}, 0
+
+    def rows(self, question, layer, side, value):
+        key = layer, side
+        rows = value[0, :question.filled]
+        width = rows.shape[1] * rows.itemsize
+        start = min(question.start, self.size)
+        places = slice(start, start + len(rows))
+        if key not in self.offsets:
+            self.offsets[key] = self.length, width
+            self.length += (self.size + 1) * width
+            self.present[key] = np.zeros(self.size + 1, "?")
+        offset, size = self.offsets[key]
+        known = self.present[key][places]
+        if width != size or value.dtype != np.float32 or len(known) != len(rows):
+            raise Refused(f"{question}: unexpected expert {side} shape or type in layer {layer}.")
+        self.file.seek(offset + start * width)
+        if self.writing:
+            if question.writes or not known.all():
+                # A prompt ending at the cache omits the final branch. Decode
+                # supplies those rows, as well as the one beyond the text.
+                self.file.write(np.ascontiguousarray(rows))
+                known[:] = True
+                return value
+            # Old decode also measures logits at positions already read.
+            # It needs the prompt's inputs to make the same choices there.
+            if side == "output":
+                return value
+        elif not known.all():
+            raise Refused(f"{question}: no old expert {side} in layer {layer} at token {start + int(known.argmin())}.")
+        return np.frombuffer(self.file.read(rows.nbytes), "f4").reshape(value.shape)
+
+    def input(self, question, layer, value):
+        old = self.rows(question, layer, "input", value)
+        if not self.writing:
+            # The control can lower the limit and low attention scores can
+            # raise it. Keep a maximum per token until both runs have ended.
+            size = np.abs(old).max()
+            difference = old - value
+            gaps = np.abs(difference, out=difference).max(axis=-1).ravel()
+            if size:
+                gaps /= size
+            else:
+                gaps[gaps != 0] = np.inf
+            gaps[~np.isfinite(gaps)] = np.inf
+            name = f"router_{layer}"
+            question.gaps[name] = float(gaps.max())
+            question.router_gaps[name] = gaps
+        return old
+
+    def output(self, question, layer, value):
+        old = self.rows(question, layer, "output", value)
+        if not self.writing:
+            different = (old.view("u4") != value.view("u4")).any(axis=-1)
+            if different.any():
+                token = question.start + int(different.argmax())
+                raise Difference(f"{question}: the expert result differs in layer {layer} at token {token}")
+
+
+class Difference(Exception):
+    """Even one bit is a fault behind the copied branch."""

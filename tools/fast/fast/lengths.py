@@ -43,6 +43,8 @@ def other_sizes(c):
     parts = {n for turned in (c.turned, 2 * len(c.frequencies)) for n in (turned, turned // 2, d - turned)}
     if c.conv_layers:
         wide.update((2 * c.hidden, 3 * c.hidden, c.conv_length, c.conv_length - 1))
+    if c.mamba_heads:
+        wide.update((c.mamba_heads, c.mamba_width, c.mamba_heads * c.mamba_width, c.state_size, c.mamba_width * c.state_size, c.channels))
     if c.linear_heads:
         wide.update((c.linear_heads, c.linear_keys, c.linear_value, c.channels, c.linear_heads * c.linear_value, 128 * c.linear_keys, 256 * c.linear_keys))
     return heads | {n * d for n in heads} | groups | wide | parts | {c.hidden, c.ffn, 2 * c.ffn, c.vocab, d, d // 2, 2 * d, c.window}
@@ -83,9 +85,13 @@ def rename(graph, other, tokens, others, few, kept=0):
 
     Raises NotAlike where the graphs do not have the same operators, or differ in a number that does not go with the length."""
 
+    counted = getattr(graph, "counted", {}) and getattr(other, "counted", {})
+
     def new(a, b):
         if a == b:
             return a
+        if counted and a == tokens + 1 and b == others + 1:
+            return few + 1  # The first position is repeated in front of the positions to compare neighbours.
         if kept and a - tokens == b - others and a - tokens in (kept - 1, kept):
             return few + a - tokens
         if a % tokens == 0 and a // tokens * others == b:
@@ -114,6 +120,13 @@ def rename(graph, other, tokens, others, few, kept=0):
             numbers = np.array([new(int(m), int(n)) for m, n in zip(a.reshape(-1), b.reshape(-1))], a.dtype).reshape(a.shape)
             x.values = lambda: numbers
         x.shape = tuple(new(m, n) for m, n in zip(x.shape, y.shape))
+        if counted and holds_numbers(x) and x.type == "BOOL" and x.values().size == tokens:
+            # The first position always counts. Check the entire flag in both graphs before taking its prefix.
+            for flag, size in ((x, tokens), (y, others)):
+                if not np.array_equal(flag.values().reshape(-1), np.arange(size) == 0):
+                    raise NotAlike
+            flag = x.values().reshape(-1)[:few].reshape(x.shape)
+            x.values = lambda: flag
 
     def walk(a, b):
         if len(a.operators) != len(b.operators) or len(a.inputs) != len(b.inputs):

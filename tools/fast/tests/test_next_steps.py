@@ -24,6 +24,8 @@ from fast.pack import packed, write_sections  # noqa: E402
 
 
 def fast(*arguments):
+    if arguments[0] in ("file", "test"):
+        arguments = (*arguments, "--no-gpu")
     done = subprocess.run([sys.executable, "-B", str(HERE.parent / "fast.py"), *map(str, arguments)], capture_output=True, text=True)
     return done.returncode, done.stdout, done.stderr
 
@@ -82,7 +84,7 @@ class Commands(unittest.TestCase):
             ("LINEAR_ATTENTION.BLOCK", "did you mean linear_attention.block?"),
             ("linear_attention.block ", "did you mean linear_attention.block?"),
             ("linear_attention", "did you mean linear_attention.block?"),
-            ("", "the forms are activations.fp16, attention.one_operator"),
+            ("", "the forms are activations.fp16, activations.fp16_fp32_accum, attention.one_operator"),
             ("answer:attention.one_operator", "there is no form"),
             ("prompt:linear_attention.block", "goes into all graphs of a file at once"),
             ("decode:activations.fp16", "goes into all graphs of a file at once"),
