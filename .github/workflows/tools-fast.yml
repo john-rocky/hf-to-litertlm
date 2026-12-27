@@ -25,5 +25,7 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python }}
+      # test_loops compares sums that depend on the processor.
+      - run: lscpu || sysctl -n machdep.cpu.brand_string
       - run: pip install -r requirements.txt
       - run: python tests/run.py --all
