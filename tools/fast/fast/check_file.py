@@ -61,6 +61,7 @@ class File:
         backends = _item(section, b"backend_constraint").lower()
         note = next((item.value.value for item in section.items or [] if item.key == precision.NOTE.encode()), None)
         self.activation_note = note.decode("utf-8", "replace") if isinstance(note, bytes) else note
+        self.rounding = _item(section, b"model_rounding") or "plain"
         self.only_on_a_gpu = "gpu" in backends and "cpu" not in backends
         self.helpers = [g for g in graphs if g is not self.decoder]
 
@@ -252,6 +253,7 @@ class Matrix:
     def _scales(self, graph, sub, tensor):
         """[rows, blocks] in 32 bits, or None for a matrix that is stored as floats."""
         q = tensor.quantization
+        self.block = 0
         if self.bits > 8:
             return None
         if self.bits == 2:
@@ -260,11 +262,19 @@ class Matrix:
         if q is not None and q.details is not None:
             if q.detailsType != tfl.QuantizationDetails.BlockwiseQuantization or q.details.zeroPoints >= 0:
                 raise Refused(f"{self.label}: a kind of scales that these checks do not know.")
-            scales = graph.constant(sub.tensors[q.details.scales]).astype("f4")
+            self.block = q.details.blockSize
+            scale = sub.tensors[q.details.scales]
+            self.raw_scales = graph.constant(scale)
+            scales = self.raw_scales.astype("f4")
+            if self.bits == 4 and (self.block <= 0 or self.columns % self.block or scales.size != self.rows * (self.columns // self.block)):
+                raise Refused(f"{self.label}: its scales do not fit its blocks of {self.block}.")
         elif q is not None and q.scale is not None:
             if q.quantizedDimension != 0 or q.zeroPoint is not None and np.any(q.zeroPoint):
                 raise Refused(f"{self.label}: its scales belong to columns, or its zero is not at 0.")
             scales = np.asarray(q.scale, "f4")
+            self.raw_scales = scales
+            if self.bits == 4 and scales.size != self.rows:
+                raise Refused(f"{self.label}: it needs one scale a row.")
         else:
             raise Refused(f"{self.label}: it has {self.bits} bits and no scales.")
         if scales.size % self.rows:

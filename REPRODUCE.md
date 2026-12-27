@@ -14,6 +14,37 @@ from `cards/*.md` (a few env/template fields are
 best-inference, flagged below). The tables here are the dense/reasoning LLMs; the **Vision-language
 models** section at the bottom covers the VLMs (`scripts/reproduce_vlm.sh`).
 
+## LFM2, LFM2.5 and LFM2.5-VL files for LiteRT-LM 0.20.0: 31 files by one script (2026-12-27)
+
+[`rebuild_v0200.py`](lfm_work/rebuild_v0200.py) makes each of them again. It needs [uv](https://docs.astral.sh/uv/), git, Python 3.11 or newer, and Linux on a processor with AVX2:
+
+```sh
+cd lfm_work
+python3 rebuild_v0200.py                          # prints the 31 names
+python3 rebuild_v0200.py LFM2.5-350M_int4_v0200   # makes one of them
+```
+
+[`v0200.json`](lfm_work/v0200.json) holds the page and its revision, the size and the SHA-256 of every file, and what it is made from: the original weights at one revision, or two other files. [`v0200.lock.txt`](lfm_work/v0200.lock.txt) names the version of each package, and the script takes litert-torch at `5d18d996`.
+
+- 28 files are exported anew with the GPU forms of their operators and a cache of 4,096 tokens (4,099 for the models with pictures). The 8-bit files have one scale a row. The 4-bit files have one scale for 32 weights, searched with OCTAV, and keep 8 bits in the token table and the output matrix; [`v0200_export.py`](lfm_work/v0200_export.py) keeps the scale of a 4-bit block at 2^-14 or above, the smallest normal number of a 16-bit float.
+- The chat template, the tokenizer and the parts that see a picture are copied from the published file. They are not made again here.
+- The three files whose names end with `_int8_fixB` are put together from the parts of two other files of their page.
+
+The script takes the random ID, the build time and the version number of the container from the published header, then compares the SHA-256 of the whole file and says `THE SAME FILE` or `ANOTHER FILE`.
+
+Runs of this script on December 27, 2026 gave all 31 published files, byte for byte. On a Linux server with 8 cores (AMD Ryzen 7 5800X), busy with other work:
+
+| model | time a file | memory | disk, with the Python environment |
+|---|---:|---:|---:|
+| LFM2.5-230M | 4 minutes (the 4-bit file) | 6.2 GB | 3.6 to 3.9 GB |
+| LFM2.5-350M | 6 to 9 minutes | 8.4 GB | 5.0 GB |
+| LFM2-700M | 12 to 13 minutes | 12.3 GB | 10.5 GB |
+| LFM2.5-1.2B | 10 to 18 minutes | 18.5 GB | 9.8 to 11.2 GB |
+| LFM2-2.6B, LFM2-2.6B-Exp, LFM2.5-2.6B | 19 to 48 minutes | 40.9 GB | 17.0 to 22.6 GB |
+| LFM2.5-VL-450M | 6 to 14 minutes | 9.5 GB | 7.9 GB |
+| LFM2.5-VL-1.6B | 12 minutes | 20.2 GB | 11.8 GB |
+| LFM2.5-VL-3B | 54 minutes | 42.6 GB | 29.8 GB |
+
 ## LFM3-1.7B-Base mixed int4 with GPU composites for LiteRT-LM 0.21.0 (2026-12-19)
 
 [LFM3-1.7B-Base_mixed_int4_ekv2048_gpu_composite_v0210.litertlm](https://huggingface.co/litert-community/LFM3-1.7B-Base-LiteRT/blob/8a349c38947e4bb18e2efeca0c2369e0e822b2c7/LFM3-1.7B-Base_mixed_int4_ekv2048_gpu_composite_v0210.litertlm)

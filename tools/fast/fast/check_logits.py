@@ -182,7 +182,7 @@ def _attention_inputs(question, op, values):
 
 def _run(question, d, text, threads, on_cache, on_attention, branches):
     program, values = question.program, question.values
-    names = {i: name for name, i in program.inputs.items()}
+    names = program.input_names
     wanted = program.needs(d) + [p.source for p in program.products[d]]
     values.update({i: text.port(question, names[i]) for i in wanted if i in names and i not in values})
     before = {name: values[program.inputs[name]] for name in program.outputs if program.cache_writes.get(name) == d}

@@ -16,6 +16,11 @@ SIZES = dict(layers=2, hidden=48, heads=4, kv_heads=2, head_dim=16, ffn=96, cach
              head_gates=False, windows={}, partly={}, activation="silu", centered=False, side_by_side=False)
 
 
+def behind_the_header(path):
+    """All parts of a file. Only its header says from which file it was made."""
+    return path.read_bytes()[16384:]  # where the first part begins
+
+
 def write_tiny_file(path, bits=8, seed=0, **sizes):
     """`bits`: 8 = one scale a row, 4 = one scale for every 16 columns. `vectors`: the decoder does not look its tokens up itself, a
     second graph does it, for one token and for the longest prompt graph. `far`: a score, such as -8000, that one head of the first

@@ -231,7 +231,7 @@ class Check(unittest.TestCase):
         late = subprocess.CompletedProcess([], 1, "", "RuntimeError: DEADLINE_EXCEEDED: Session 4 made no progress for 10m")
         killed, crash = subprocess.CompletedProcess([], -9, "", ""), subprocess.CompletedProcess([], -11, "", "")
         for runs, passed, finished in (([late, good], True, True), ([late, late], False, False), ([late, killed], False, False), ([crash, good], False, True)):
-            with self.subTest(runs=[run.returncode for run in runs]), mock.patch("fast.check_answers.subprocess.run", side_effect=runs):
+            with self.subTest(runs=[run.returncode for run in runs]), mock.patch("fast.check_answers._run_process", side_effect=runs):
                 line = check_answers.compare_answers("old", "new", 512, "cpu", 2)
                 self.assertEqual((line.passed, line.details.get("finished", True)), (passed, finished), line.sentence)
         with mock.patch("fast.check._lines", return_value=[("answers", line._replace(details={"finished": False}))]):
@@ -242,7 +242,7 @@ class Check(unittest.TestCase):
     def test_a_fault_of_the_test_itself(self):
         """An error in the program of the test is told as such, and not laid to the file."""
         ended = subprocess.CompletedProcess([], 4, "", "IndexError: list index out of range")
-        with mock.patch("fast.check_answers.subprocess.run", return_value=ended), self.assertRaisesRegex(RuntimeError, "list index"):
+        with mock.patch("fast.check_answers._run_process", return_value=ended), self.assertRaisesRegex(RuntimeError, "list index"):
             check_answers.compare_answers("old", "new", 512, "cpu", 2)
         with self.assertRaises(SystemExit) as end:
             guarded({}.__getitem__, ["no such key"])
@@ -311,7 +311,7 @@ class Check(unittest.TestCase):
                 said += [{"task": "chances", "right": True, "text": [chance] * 16}] if check_answers.CHANCES in tasks else []
                 return subprocess.CompletedProcess(command, 0, "\n".join(map(json.dumps, said)), "")
 
-            with self.subTest(old=old, new=new, cpu=old_on_cpu), mock.patch("fast.check_answers.subprocess.run", side_effect=run):
+            with self.subTest(old=old, new=new, cpu=old_on_cpu), mock.patch("fast.check_answers._run_process", side_effect=run):
                 line = check_answers.compare_answers("old", "new", 4096, "gpu", 2)
                 self.assertEqual(line.passed, passed, line.sentence)
                 self.assertIn(words, line.sentence)

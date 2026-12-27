@@ -27,12 +27,12 @@ PLACES = 96
 FIRST = 24  # so many tokens stand in front of the first place
 FEWEST = 30  # places; fewer show nothing
 SPARE = 8  # places of the context that stay free
-FLOOR = 0.5  # of the places. The least that a right file gave: 0.69, a model of 135 million weights with 4 bits
+FLOOR = 0.5  # of the places: a choice, set well below what right files of small models reach
 ROWS = 1024  # rows of a matrix that a thread takes at once
 
 
-def compare_agreement(path, original, threads):
-    """`original` is a read_hf.Original."""
+def compare_agreement(path, original, threads, products=None):
+    """`original` is a read_hf.Original. `products`: see check_products.py."""
     from .check_original import error_line
 
     length = min(2 * PLACES + FIRST, original.config.cache - SPARE)
@@ -54,7 +54,7 @@ def compare_agreement(path, original, threads):
     vocabulary, picks = Vocabulary(File(path)), found["picks"]
     tokens = vocabulary.beginning + found["tokens"]  # the runtime puts this one in front by itself
     places = [len(vocabulary.beginning) + place for place in found["places"]]
-    wanted = next_scores(original, tokens, threads)[[place - 1 for place in places]].argmax(1).tolist()
+    wanted = next_scores(original, tokens, threads, products)[[place - 1 for place in places]].argmax(1).tolist()
     same = sum(pick.strip() == ("" if word in vocabulary.special.values() else vocabulary.text(word) or "").strip() for word, pick in zip(wanted, picks))
     details = {"places": len(places), "same": same, "floor": FLOOR}
     text = f"the file picks the same next word as the original at {same} of {len(places)} places of an English text"
@@ -64,16 +64,23 @@ def compare_agreement(path, original, threads):
 class Matrix:
     """A matrix of the original as reference.decoder wants it."""
 
-    def __init__(self, weight, pool):
-        self.weight, self.pool = weight, pool
+    def __init__(self, name, weight, pool, products):
+        self.name, self.weight, self.pool, self.products = name, weight, pool, products
 
     def times(self, x):
         x, rows = np.asarray(x, "f4"), self.weight.shape[0]
-        parts = [(start, min(ROWS, rows - start)) for start in range(0, rows, ROWS)]
-        return np.concatenate(list(self.pool.map(lambda part: x @ self.weight.rows(*part).T, parts)), -1)
+
+        def some(start):
+            weights = self.weight.rows(start, min(ROWS, rows - start))
+            y = x @ weights.T
+            if self.products:
+                self.products.add(self.name, start, weights, x, y)
+            return y
+
+        return np.concatenate(list(self.pool.map(some, range(0, rows, ROWS))), -1)
 
 
-def next_scores(original, tokens, threads):
+def next_scores(original, tokens, threads, products=None):
     """The scores of the next token behind each token, [tokens, vocabulary]."""
     c, n = original.config, len(tokens)
     empty = np.zeros((c.kv_heads, n, c.head_dim), "f4")
@@ -82,7 +89,7 @@ def next_scores(original, tokens, threads):
         def weight(name):
             if name in original.vectors:
                 return np.frombuffer(original.vectors[name].codes(0, 1), "<f4")
-            return Matrix(original.weights[name], pool)
+            return Matrix(name, original.weights[name], pool, products)
 
         vectors = np.concatenate([original.weights["embed"].rows(token, 1) for token in tokens])
         places = np.arange(n)

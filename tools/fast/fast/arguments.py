@@ -42,8 +42,8 @@ def add_in_place(parser):
     parser.add_argument("--in-place", action="store_true", help="apply supported edits to the existing graphs without rebuilding the decoder")
 
 
-def add_threads(parser):
-    parser.add_argument("--threads", type=above_zero, default=min(8, os.cpu_count() or 1), metavar="N", help="threads of the processor for the test; default here: %(default)s")
+def add_threads(parser, used="the rounding and the test"):
+    parser.add_argument("--threads", type=above_zero, default=min(8, os.cpu_count() or 1), metavar="N", help=f"threads of the processor for {used}; default here: %(default)s")
 
 
 def add_original(parser, writes=True):

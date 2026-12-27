@@ -1,4 +1,4 @@
-"""moe_form.py FILE.litertlm [--steps qkv,order,pick,dummies] [--check] [--keep OLD | --back OLD]: fewer GPU operations in the decode graph of a finished
+"""moe_form.py FILE.litertlm [--steps qkv,order,pick,dummies,products] [--check] [--keep OLD | --back OLD]: fewer GPU operations in the decode graph of a finished
 LiteRT-LM file with routed experts (North Mini Code 1.0, K2 Horizon MoVA 36B-A4B), same weights.
 
 Only the `decode` graph changes. The weights, the prompt graphs and the inputs and outputs of `decode` stay as they are; the script checks that before it writes.
@@ -17,6 +17,10 @@ old graph in a small file and --back OLD puts it back, byte for byte. --check do
              reader, and the delegate copies such an output out at the end of every step; now it is multiplied by 0 and added to the weights.
     dummies  K2's value experts are one matrix each; the `moe` operator wants three, so two are a constant and an identity, all their scales are 1. One scale a
              row is enough for them, instead of one for 32 inputs.
+    products Single-token attention uses separate products with the key and value caches.
+             A select applies the mask before the softmax.
+             Query heads that share a key head become rows of the products.
+             Layers with the same mask and group size share the expanded mask.
 
 A step refuses (exit 3, nothing written) what does not look as expected, or what is done already. Exit 2: the file or an argument can not be used. Needs numpy, flatbuffers, ai-edge-litert, litert-lm-builder and decode_form.py beside it.
 """
@@ -34,7 +38,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import decode_form as D
 from decode_form import BO, H, OP, S, TT, DoesNotFit, Graph, composite, differ
 
-STEPS = ("qkv", "order", "pick", "dummies")
+STEPS = ("qkv", "order", "pick", "dummies", "products")
 
 
 def need(yes, what):
@@ -376,6 +380,229 @@ def step_dummies(g, log):
     log["dummies"] = dict(matrices=len(done), scale_bytes=[before, after])
 
 
+# ------------------------------------------------------------------------------------------------------- step products
+def check_sdpa_body(g, op, rows, scores):
+    """Check the attention body and the values it uses for visible and hidden slots."""
+    message = "an attention body other than product, mask, softmax, product at scale 1"
+    index = op.builtinOptions2.decompositionSubgraphIndex
+    try:
+        D.ordered(g.model, index)
+    except (AssertionError, IndexError, KeyError, TypeError):
+        need(False, message)
+    b = Graph(g.model, index)
+    need(all([(g.shape(t), g.sg.tensors[t].type) for t in outer] == [(b.shape(t), b.sg.tensors[t].type) for t in inner]
+             for outer, inner in ((op.inputs, b.sg.inputs), (op.outputs, b.sg.outputs))), message)
+    q, k, v, mask, _ = b.sg.inputs
+    used = set()
+
+    def scalar(t):
+        x = b.sg.tensors[t]
+        if x.buffer and not x.externalBuffer and x.type == TT.FLOAT32 and np.prod(b.shape(t)) == 1:
+            data = b.const(t)
+            if data.size == 1:
+                return float(data[0])
+
+    def producer(t):
+        return b.sg.operators[b.made[t]] if t in b.made else None
+
+    def source(t):
+        while (x := producer(t)) is not None and b.kind(x) in ("MUL", "DIV") and len(x.inputs) == 2:
+            if getattr(x.builtinOptions, "fusedActivationFunction", None) != 0:
+                break
+            a, c = x.inputs
+            if scalar(c) == 1 and b.shape(a) == b.shape(t):
+                t = a
+            elif b.kind(x) == "MUL" and scalar(a) == 1 and b.shape(c) == b.shape(t):
+                t = c
+            else:
+                break
+            used.add(id(x))
+        return t
+
+    def take(t, kinds, n):
+        x = producer(t)
+        need(x is not None and b.kind(x) in kinds and len(x.inputs) == n and min(x.inputs) >= 0 and x.outputs == [t], message)
+        used.add(id(x))
+        return x
+
+    def reshape_input(t):
+        a, _ = take(t, ("RESHAPE",), 2).inputs
+        return source(a)
+
+    def product_inputs(t, shape):
+        x = take(t, ("BATCH_MATMUL",), 2)
+        o = x.builtinOptions
+        need(o is not None and not o.adjX and o.adjY and b.shape(t) == shape, message)
+        return [source(a) for a in x.inputs]
+
+    group, slots = scores[2:]
+    mask_shapes = [[1, 1, 1, slots], [1, group, 1, slots], [1, 1, group, slots]]
+
+    def broadcasts(t):
+        shape = b.shape(t)
+        return len(shape) <= len(scores) and all(a in (1, c) for a, c in zip(reversed(shape), reversed(scores)))
+
+    def mask_values(t):
+        t = source(t)
+        if t == mask:
+            return np.array([False, True])
+        value = scalar(t)
+        if value is not None:
+            return np.full(2, value, np.float32)
+        need(b.shape(t) in mask_shapes, message)
+        x = producer(t)
+        need(x is not None, message)
+        kind = b.kind(x)
+        if kind == "RESHAPE":
+            return mask_values(reshape_input(t))
+        if kind == "CONCATENATION":
+            axis = getattr(x.builtinOptions, "axis", None)
+            need(axis in (1, 2) and x.inputs and all(b.shape(a) == mask_shapes[0] for a in x.inputs)
+                 and len(x.inputs) == b.shape(t)[axis] and np.prod(b.shape(t)) == len(x.inputs) * slots
+                 and x.builtinOptions.fusedActivationFunction == 0, message)
+            take(t, (kind,), len(x.inputs))
+            pairs = [mask_values(a) for a in x.inputs]
+            need(all(np.array_equal(a, pairs[0]) for a in pairs), message)
+            return pairs[0]
+        if kind == "CAST":
+            a, = take(t, (kind,), 1).inputs
+            dtype = {TT.FLOAT32: np.float32, TT.BOOL: np.bool_}.get(b.sg.tensors[t].type)
+            need(dtype is not None and b.shape(t) == b.shape(a), message)
+            return mask_values(a).astype(dtype)
+        if kind in ("SELECT", "SELECT_V2"):
+            cond, visible, hidden = take(t, (kind,), 3).inputs
+            need(b.sg.tensors[cond].type == TT.BOOL, message)
+            return np.where(mask_values(cond), mask_values(visible), mask_values(hidden))
+        funcs = {"NOT_EQUAL": np.not_equal, "MUL": np.multiply, "SUB": np.subtract}
+        need(kind in funcs and getattr(x.builtinOptions, "fusedActivationFunction", 0) == 0, message)
+        a, c = map(mask_values, take(t, (kind,), 2).inputs)
+        need(kind != "SUB" or np.result_type(a, c) != np.bool_, message)
+        return funcs[kind](a, c)
+
+    out = source(b.sg.outputs[0])
+    if b.shape(out) != rows:
+        out = reshape_input(out)
+    soft, values = product_inputs(out, rows)
+    need(values == v and b.shape(soft) == scores, message)
+    x = take(soft, ("SOFTMAX",), 1)
+    need(getattr(x.builtinOptions, "beta", None) == 1.0, message)
+    masked = source(x.inputs[0])
+    need(b.shape(masked) == scores, message)
+    x = producer(masked)
+    need(x is not None, message)
+    if b.kind(x) == "ADD":
+        need(getattr(x.builtinOptions, "fusedActivationFunction", None) == 0, message)
+        a, c = map(source, take(masked, ("ADD",), 2).inputs)
+        if producer(c) is not None and b.kind(producer(c)) == "BATCH_MATMUL":
+            a, c = c, a
+        hidden, visible = mask_values(c)
+        need(broadcasts(c) and visible == 0 and hidden <= -10000.0, message)
+    else:
+        cond, a, fill = take(masked, ("SELECT", "SELECT_V2"), 3).inputs
+        hidden = scalar(fill)
+        need(b.sg.tensors[cond].type == TT.BOOL and broadcasts(cond) and np.array_equal(mask_values(cond), [False, True])
+             and hidden is not None and hidden <= -10000.0, message)
+        a = source(a)
+    query, keys = product_inputs(a, scores)
+    need(keys == k and b.shape(query) == rows and (query == q or reshape_input(query) == q)
+         and len(used) == len(b.sg.operators), message)
+
+
+def decode_reshape(g, name, t, out):
+    shape = g.shape(out)
+    dims = g.tensor(name + "_shape", TT.INT32, [len(shape)], shape)
+    return g.op(OP.RESHAPE, [t, dims], [out])
+
+
+def mask_rows(g, mask, group, name, ops):
+    if group == 1:
+        return mask
+    slots = g.shape(mask)[-1]
+    cast = g.tensor(name + "_float", TT.FLOAT32, [1, 1, 1, slots])
+    joined = g.tensor(name + "_joined", TT.FLOAT32, [1, group, 1, slots])
+    bits = g.tensor(name + "_bits", TT.BOOL, [1, group, 1, slots])
+    rows = g.tensor(name + "_rows", TT.BOOL, [1, 1, group, slots])
+    zero = g.tensor(name + "_zero", TT.FLOAT32, [], 0.0)
+    o = S.CastOptionsT()
+    o.inDataType, o.outDataType = TT.BOOL, TT.FLOAT32
+    ops.append(g.op(OP.CAST, [mask], [cast], BO.CastOptions, o))
+    o = S.ConcatenationOptionsT()
+    o.axis = 1
+    ops.append(g.op(OP.CONCATENATION, [cast] * group, [joined], BO.ConcatenationOptions, o))
+    ops.append(g.op(OP.NOT_EQUAL, [joined, zero], [bits], BO.NotEqualOptions, S.NotEqualOptionsT()))
+    ops.append(decode_reshape(g, name, bits, rows))
+    return rows
+
+
+def runtime_bmm(g, name, a, cache, live, out, values):
+    inputs = [a, cache, live]
+    b = D.Body(g.model, name, [(g.sg.tensors[t].type, g.shape(t)) for t in inputs])
+    o = S.BatchMatMulOptionsT()
+    o.adjY = True
+    b.sg.outputs = [b.put(OP.BATCH_MATMUL, b.sg.inputs[:2], g.shape(out), BO.BatchMatMulOptions, o)]
+    return composite(g, "odml.runtime_bmm", dict(is_global=True, is_src=values, rhs_cache_update=True), inputs, [out], b.index)
+
+
+def step_products(g, log):
+    sg, original = g.sg, g.sg.operators
+    need(any(g.kind(op) == "odml.sdpa_transposed" for op in original), "no attention operator left in decode")
+    for code in (OP.SELECT_V2, OP.NOT_EQUAL, OP.CAST, OP.BATCH_MATMUL, OP.CONCATENATION, OP.SOFTMAX):
+        add_code(g.model, code, 1)
+    hidden = g.tensor("decode_products_hidden", TT.FLOAT32, [], -65504.0)
+    ops, masks, cache, layers = [], {}, None, 0
+    for op in original:
+        kind = g.kind(op)
+        if kind != "odml.sdpa_transposed":
+            if kind == "odml.cache_update":
+                cache = op
+            ops.append(op)
+            continue
+        need(len(op.inputs) == 5 and len(op.outputs) == 1, "unexpected attention inputs or outputs")
+        q, k, v, mask, live = op.inputs
+        old, = op.outputs
+        need(cache is not None and cache.outputs == [k, v], "an attention that does not read its layer's cache")
+        cache = None
+        q_shape, k_shape = g.shape(q), g.shape(k)
+        need(len(q_shape) == len(k_shape) == 4, "attention heads of an unexpected shape")
+        _, heads, _, dim = q_shape
+        _, kv, slots, _ = k_shape
+        need(min(heads, kv, dim, slots) > 0 and heads % kv == 0, "query heads are not a multiple of key heads")
+        need(q_shape == g.shape(old) == [1, heads, 1, dim] and k_shape == [1, kv, slots, dim] and g.shape(v) == [1, kv, dim, slots]
+             and all(sg.tensors[t].type == TT.FLOAT32 for t in (q, k, v, old)), "attention heads of an unexpected shape or type")
+        need(sg.tensors[mask].type == TT.BOOL and g.shape(mask) == [1, 1, 1, slots], "the attention mask is not BOOL [1, 1, 1, C]")
+        need(sg.tensors[live].type == TT.INT32 and g.shape(live) == [1, 1, 1, 7], "the attention cache parameters have an unexpected shape or type")
+        group = heads // kv
+        rows, scores = [1, kv, group, dim], [1, kv, group, slots]
+        check_sdpa_body(g, op, rows, scores)
+
+        name = f"decode_products_{layers}"
+        key = (mask, group)
+        if key not in masks:
+            masks[key] = mask_rows(g, mask, group, name + "_mask", ops)
+        a = g.tensor(name + "_query", TT.FLOAT32, rows)
+        score = g.tensor(name + "_scores", TT.FLOAT32, scores)
+        selected = g.tensor(name + "_selected", TT.FLOAT32, scores)
+        prob = g.tensor(name + "_probabilities", TT.FLOAT32, scores)
+        out = g.tensor(name + "_output", TT.FLOAT32, rows)
+        ops.append(decode_reshape(g, name + "_query", q, a))
+        ops.append(runtime_bmm(g, f"odml.runtime_bmm.keys_{layers}", a, k, live, score, False))
+        ops.append(g.op(OP.SELECT_V2, [masks[key], score, hidden], [selected], BO.SelectV2Options, S.SelectV2OptionsT()))
+        o = S.SoftmaxOptionsT()
+        o.beta = 1.0
+        ops.append(g.op(OP.SOFTMAX, [selected], [prob], BO.SoftmaxOptions, o))
+        ops.append(runtime_bmm(g, f"odml.runtime_bmm.values_{layers}", prob, v, live, out, True))
+        reader = original[g.readers[old][0]] if len(g.readers[old]) == 1 and old not in sg.outputs else None
+        if reader is not None and g.kind(reader) == "RESHAPE" and reader.inputs[0] == old and g.shape(reader.outputs[0]) == [1, 1, heads * dim]:
+            reader.inputs[0] = out
+        else:
+            ops.append(decode_reshape(g, name + "_output", out, old))
+        layers += 1
+    sg.operators = ops
+    g.refresh()
+    log["minus"] += len(original) - len(ops)
+    log["products"] = dict(layers=layers, masks=len(masks))
+
+
 # ------------------------------------------------------------------------------------------------------- the edit
 def inputs_from_file(model, index):
     """What the matrices of a subgraph read from the file: [(kind, buffers of the weights, their type and shape)], without the scales of shared dummies."""
@@ -410,7 +637,8 @@ def rebuild(raw, steps, far):
     order = {t: i for i, t in enumerate(g.sg.inputs + g.sg.outputs)}
     for name in STEPS:
         if name in steps:
-            {"qkv": lambda: step_qkv(g, log), "order": lambda: step_order(g, log), "pick": lambda: step_pick(g, log), "dummies": lambda: step_dummies(g, log)}[name]()
+            {"qkv": lambda: step_qkv(g, log), "order": lambda: step_order(g, log), "pick": lambda: step_pick(g, log),
+             "dummies": lambda: step_dummies(g, log), "products": lambda: step_products(g, log)}[name]()
     assert order == {t: i for i, t in enumerate(g.sg.inputs + g.sg.outputs)}
     dead, gone = D.clean(g, first_body)
     after = collections.Counter(g.kind(op) for op in g.sg.operators)

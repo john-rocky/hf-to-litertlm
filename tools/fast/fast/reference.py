@@ -91,7 +91,8 @@ def linear(c, weight, x, p, initial, epsilon):
     return (rows, before, after), y.reshape(len(x), -1) * ACTIVATIONS["silu"](weight(p + "z").times(z_input))
 
 
-def decoder(config, weight, h, positions, slots, allowed, keys, values, hidden=-np.inf, outside=None, given=None, between=None, in_32_bits=False, history=None, last_only=False):
+def decoder(config, weight, h, positions, slots, allowed, keys, values, hidden=-np.inf, outside=None, given=None, between=None, in_32_bits=False, history=None, last_only=False,
+            attention=np.float64):
     """Yield each layer's cache updates, including attention keys and values, convolution history, and recurrent state where applicable.
     Finally yield logits for all input tokens, or just the final token with last_only=True.
 
@@ -107,12 +108,13 @@ def decoder(config, weight, h, positions, slots, allowed, keys, values, hidden=-
     given         cosine and sine [tokens, width] where the Config says that they come from outside
     between       {layer: [tokens, hidden]}, what is added to the hidden state behind a layer
     in_32_bits    see rotations
+    attention     the kind of number that it is computed in; 32 bits are enough, and twice as fast, where nothing is compared
     """
     c, t = config, len(positions)
     epsilon = float(np.float32(c.norm_eps))
     unit = lambda x, name: norm(x, weight(name), epsilon, by_sum=c.mean_by_sum)
     stream = lambda x, name: norm(x, weight(name), epsilon, c.norm_groups, c.mean_by_sum, c.centered_norms)  # on the hidden state
-    by_theta, by_own = rotations(c, weight, positions, in_32_bits)
+    by_theta, by_own = ([x.astype(attention) for x in pair] for pair in rotations(c, weight, positions, in_32_bits))
     heads = lambda x, n: x.reshape(t, n, c.head_dim).swapaxes(0, 1)
     h = h * c.embed_scale
     near = np.arange(allowed.shape[1]) > positions[:, None] - c.window  # with the slots behind a token, which `allowed` leaves out
@@ -198,5 +200,7 @@ def decoder(config, weight, h, positions, slots, allowed, keys, values, hidden=-
             h = stream(h, "norm")
         if layer in c.vectors_between:
             h = h + between[layer]
+        # Many of these steps may wait side by side at the keys of the next layer. What only this layer needed must not wait with them.
+        gate = y = scores = all_k = all_v = q = k = v = x = a = None
     # A proof compares the last row. The others can take gigabytes for a long prompt.
     yield weight("head").times(changed(weight, stream(h[-1:] if last_only else h, "norm"), c.basis)) * c.logit_scale

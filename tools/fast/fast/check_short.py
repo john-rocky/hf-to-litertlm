@@ -209,6 +209,7 @@ class Beginning(Program):
                     wanted |= {int(i) for i in op.inputs}
             self.operators[d] = leads
         self.depths = last + 1
+        self._models, self._room_for_models = {}, 16 << 20
         # A prompt kernel would share the states between successive words of the
         # vocabulary. Packed computes those layers for independent words instead.
         self.independent = {}
@@ -220,6 +221,16 @@ class Beginning(Program):
                 self.independent.setdefault(d, []).append((step, block))
                 ops.remove(step)
                 ops.remove(block)
+
+    def model_content(self, d):
+        # The vocabulary reaches this short embedding graph many times.
+        if d in self._models:
+            return self._models[d]
+        data = super().model_content(d)
+        if "embeddings" in self.inputs and len(data) <= self._room_for_models:
+            self._models[d] = data
+            self._room_for_models -= len(data)
+        return data
 
     def gives(self, d):
         ends = super().gives(d)

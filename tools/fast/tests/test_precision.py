@@ -26,6 +26,7 @@ from fast.errors import Refused
 from fast.inplace import find_decoder, plan_edits, plan_of_pair
 from fast.pack import oldest_runtime, packed, with_oldest_runtime, write_sections
 from fast.plans import plan_for
+from fast.read_lm import read
 
 
 def changed(source, target, change, note=False):
@@ -186,6 +187,7 @@ class Precision(unittest.TestCase):
                 plan = plan_for(self.old, [precision.ACCUM])
                 self.assertTrue(plan.lifts)
                 self.assertEqual(plan.report()["meant_for"]["oldest_runtime"], runtime)
+                self.assertEqual("the file asks a GPU for 32-bit floats" in plan.report()["slow"], note == "fp32")
                 plan.write(self.wrong)
                 self.assertTrue(plan.compare(self.wrong)["lifted"])
                 a, b = Container(self.new), Container(self.wrong)
@@ -236,6 +238,31 @@ class Precision(unittest.TestCase):
         self.assertTrue(plan_of_pair(self.new, self.wrong).check(self.wrong)["passed"])
         a, b = Container(self.new), Container(self.wrong)
         self.assertEqual(a.data(find_decoder(a)), b.data(find_decoder(b)))
+
+    def test_lifted_by_one_of_two_programs(self):
+        """Two programs wrote two files of one model, and one of them lifted small scales: the weights are the same. A factor that nothing undoes, and another code, are found."""
+        small(self.source)
+        changed(self.source, self.old, lambda *_: False, "fp32")
+        half = plan_for(self.old, [precision.FORM])
+        self.assertTrue(half.lifts)
+        half.write(self.new)
+        old, new = File(self.old), File(self.new)
+        for pair in ((old, new), (new, old), (new, new)):
+            line = compare_weights(*pair, 1, related=False)
+            self.assertTrue(line.passed, line.sentence)
+
+        def factor(model, _):
+            t = next((t for sub in model.subgraphs for t in sub.tensors if (t.name or b"").startswith(lift.PREFIX + b"factor")), None)
+            if t is not None:
+                model.buffers[t.buffer].data = (np.array(model.buffers[t.buffer].data, "u1").view("<f4") * 2).view("u1")
+            return t is not None
+
+        changed(self.new, self.wrong, factor)
+        self.assertFalse(compare_weights(old, File(self.wrong), 1, related=False).passed)
+        data = bytearray(self.old.read_bytes())
+        data[next(m.at for m in read(self.old).matrices.values() if m.bits == 8)] ^= 1
+        self.wrong.write_bytes(data)
+        self.assertFalse(compare_weights(File(self.wrong), new, 1, related=False).passed)
 
     def test_accumulation_refusals(self):
         tiny_file.write_tiny_file(self.source)

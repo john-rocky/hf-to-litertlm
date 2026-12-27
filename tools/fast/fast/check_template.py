@@ -49,6 +49,17 @@ def small_model(folder, config, template):
         yield path
 
 
+def tokens_of(folder, config, template, texts):
+    """The tokens of each text, as the runtime reads it with the tokenizer of the model."""
+    if importlib.util.find_spec("litert_lm") is None:
+        raise Unusable("Text rounding needs LiteRT-LM to tokenize the sample. Install the project requirements or use --no-test --rounding plain.")
+    with small_model(folder, config, template) as path:
+        found, error = in_own_process(__name__, path, "tokens", data=json.dumps(texts))
+    if error:
+        raise Unusable(f"The released runtime can not read a text with the tokenizer of the model: {error}. Take --rounding plain.")
+    return found
+
+
 def check_template(folder, config, template, chat):
     """Refuses a template that the runtime writes in another way than its author. Returns a sentence for the user, and whether that is true
     for conversations with a tool as well; these alone are no reason to refuse the model."""
@@ -73,8 +84,13 @@ def as_handed_over(message):
     return parts([message])[0] if message["role"] == "tool" else message
 
 
-def main(path):
+def main(path, what="prompts"):
     import litert_lm as lm
+
+    if what == "tokens":
+        with tempfile.TemporaryDirectory(prefix="fast-template-") as cache, lm.Engine(path, backend=lm.Backend.CPU(), max_num_tokens=512, cache_dir=cache) as engine:
+            print(json.dumps([engine.tokenize(text) for text in json.load(sys.stdin)]))
+        return
 
     class Given(lm.Tool):
         """A tool that is only described; nothing calls it here."""

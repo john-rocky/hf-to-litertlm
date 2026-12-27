@@ -40,13 +40,13 @@ class Opens(unittest.TestCase):
     def setUpClass(cls):
         folder = tempfile.TemporaryDirectory()
         cls.addClassCleanup(folder.cleanup)
-        cls.old = Path(folder.name) / "old.litertlm"
+        cls.old = Path(folder.name).resolve() / "old.litertlm"  # a Mac's folder for temporary files is a link
         write_tiny_file(cls.old)
 
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
-        self.folder = Path(folder.name)
+        self.folder = Path(folder.name).resolve()
         self.new = self.folder / "new.litertlm"
         self.new.write_bytes(self.old.read_bytes())
         free = mock.patch.object(check_opens, "available", return_value=10**9)
@@ -195,7 +195,7 @@ class SoftwareDriver(unittest.TestCase):
         if "no GPU adapter" in line.sentence or "ended by SIG" in line.sentence:
             self.skipTest(line.sentence)
         self.assertTrue(line.passed, line)
-        self.assertTrue(line.details["software"], line)
+        self.assertEqual(line.details["software"], sys.platform != "darwin", line)  # a Mac has no such driver: its own GPU opens the file
         self.assertIsInstance(line.details["says"], str)
 
 

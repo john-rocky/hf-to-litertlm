@@ -1,37 +1,44 @@
 """The command `model`: an original model goes in, a finished file comes out.
 
-The weights pass through memory a run of rows at a time, so the memory that is needed hardly grows with the model. Everything that can
-be refused is refused before the first byte of the new file is written.
+The weights pass through memory a run of rows at a time, so with plain rounding the memory that is needed hardly grows with the model. With
+--rounding text a whole layer of the original is in memory, and in the test the matrix that gives the scores as well, with the scores of a text for
+each of the --threads. What the original or the words of the command give reason to refuse is refused before the first byte of the new
+file is written.
 """
 import itertools
 import json
 import os
 import sys
 import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 
-from . import __version__, forms, hf_config, interrupted, metadata, pack, read_hf
+from . import __version__, blocks, forms, hf_config, interrupted, metadata, pack, progress, read_hf
 from .arguments import add_forms, add_threads
+from .by_inputs import rounded_by_inputs
 from .check import NO_GPU
 from .check_opens import check_opens, reason_not_to_ask
 from .check_original import checks
 from .check_stopped import NotFinished, not_finished
-from .check_template import check_template
+from .check_template import check_template, tokens_of
 from .decoder import write_graph
 from .errors import Refused, Unusable
 from .find_model import find_model
 from .lists import each_once
+from .names import test_command
 from .new_file import check_names, named_by_result, need_runtime, open_new, waiting_name
 from .plans import low_scores, other_attention
 from .prove import Weights
-from .quantize import rounded
+from .quantize import check_width, rounded, weights_per_scale
 from .read_lm import read
-from .next_steps import try_it
+from .next_steps import read_it, try_it
 from .prompt_lengths import LENGTHS
+from .origin import of_a_model
 from .report import ROLES, form_in_words, peak_memory, scheme, weights_hash
 from .rewrite import prove_graph
+from .text_inputs import ENOUGH, LONG, MOST, RUN, TEXT, WATCH, in_pieces, sample_talks
 
 # What begins behind a line of the test and can take minutes. Nothing is printed while it runs, so it is said before.
 NEXT = {
@@ -39,15 +46,22 @@ NEXT = {
     "kernels": "logits: the new graph is compared with a plain decoder, layer by layer",
     "control": "limits: the scores of every attention are looked at",
     "prompts": "agreement: the original itself reads a short text, in numbers of 32 bits",
-    "agreement": "answers: the released runtime does seven small tasks on this CPU",
+    "agreement": "answers: the released runtime does some small tasks on this CPU",
+    "products": "texts: the original and the numbers of the file read short texts in 20 kinds",
+    "texts": "answers: the released runtime does some small tasks on this CPU",
 }
 
 
 def add_model_command(parsers):
     p = parsers.add_parser("model", help="write a file from the original model", description=__doc__.splitlines()[0])
-    p.add_argument("model", help="a folder with config.json and safetensors files, or a name on Hugging Face such as owner/model")
+    p.add_argument("model", help="a folder with config.json and safetensors files, or a name on Hugging Face: owner/model for the newest revision, owner/model@REVISION for another")
     p.add_argument("new", type=Path, help="the file to write; its name ends with .litertlm")
     p.add_argument("--bits", type=int, choices=(4, 8), required=True, help="4: smaller and faster; 8: closer to the original")
+    p.add_argument("--rounding", choices=("plain", "text"), default="plain", help=f"with --bits 4: plain, the default, rounds from weight values alone; text uses {TEXT} (up to {MOST} with --text) to reduce error in projection products. Text is on trial: it can lose right answers on tasks unlike its text, so compare both files on your own questions.")
+    p.add_argument("--text", type=Path, metavar="FILE", help=f"with --rounding text, your own talks in place of the ones that come with the tool: a JSON list of [question, answer], the kinds mixed, up to {MOST * LONG:,} tokens. Take the languages and the kinds of text that the file will be used for: what the text does not hold can lose the most. sample_text_ko_ar.json, beside this tool's code in fast/, is the tool's own text with 42 talks in Korean and Arabic between them")
+    p.add_argument("--scales", choices=("128", "64", "32", "fit", "row", "mixed"), help="with --bits 4, how many weights of a layer's matrix share one scale (default 32, and 128 with --rounding text; fewer where a width does not divide). fit: 128, 64 or 32 for each matrix, chosen for the large GPU of a Mac (timed with MiniCPM5-2B on an M5 Max). row: one 32-bit scale a row, the smallest file; mixed: 32 for the gate and up matrices, one a row for all others; both need --rounding text")
+    p.add_argument("--output-scales", choices=("128", "64", "32"), help="with --bits 4, how many weights share one scale in the output matrix and in a 4-bit token table (default 32). More make the file about one percent smaller, and in some models these matrices lose the most by it")
+    p.add_argument("--table", type=int, choices=(8, 4), help="bits of the token table (default 8, and 4 with --rounding text); 4 shares the output matrix if the original ties them")
     p.add_argument("--context", type=int, help=f"room for this many tokens of prompt and answer, a multiple of 4 (default {hf_config.CONTEXT}; a little less where that is also a size of the model, and less if the model was made for less)")
     p.add_argument("--template", type=Path, help="a chat template to use in place of the author's")
     p.add_argument("--json", type=Path, metavar="REPORT", help="write a report for programs into this new file")
@@ -81,8 +95,23 @@ def run(a):
 
 def convert(a, report, clock):
     """The work of the command; what it learns goes into the report at once. Returns the exit code."""
+    by_text = a.rounding == "text" and a.bits == 4
+    a.scales, a.table = a.scales or ("128" if by_text else "32"), a.table or (4 if by_text else 8)
+    if a.rounding == "text" and a.bits == 8:
+        raise Unusable("--rounding text requires --bits 4. For 8-bit output, omit it.")
+    if a.text and a.rounding != "text":
+        raise Unusable("--text requires --rounding text.")
+    if a.table == 4 and a.bits != 4:
+        raise Unusable("--table 4 requires --bits 4.")
+    if a.scales != "32" and a.bits != 4:
+        raise Unusable(f"--scales {a.scales} requires --bits 4.")
+    if a.output_scales and (a.bits != 4 or a.scales in ("row", "mixed")):
+        raise Unusable("--output-scales requires --bits 4, and --scales with a number or fit.")
+    if a.scales in ("row", "mixed") and a.rounding == "plain":
+        raise Unusable(f"--scales {a.scales} requires --rounding text. With one scale a row, weights that are rounded one by one can cost a model its answers.")
     source = find_model(a.model)
     print(f"model     {source.in_words()}", flush=True)
+    a.origin = of_a_model(a, source)
     report["input"] = source.as_dict()
     clock.stop("settings")
     plan = Plan(a, source.folder)
@@ -93,42 +122,105 @@ def convert(a, report, clock):
     if not tools:
         plan.sections, plan.notes = metadata.without_tools(plan.sections, plan.notes)
         print(f"look at   {metadata.NO_TOOLS}", flush=True)
+    rounding = Rounding(a, a.rounding == "text" and text_pieces(a, source.folder, plan, report))
     clock.stop("template")
     source.get_weights(lambda text: print(f"download  {text}", flush=True))
     report["input"] = source.as_dict()
     clock.stop("download")
-    passed = write_and_test(a, plan, source.folder, report, clock)
+    passed = write_and_test(a, plan, source.folder, rounding, report, clock)
     line = low_scores(report.get("test", {}).get("checks", []))
     if not passed and line and line.get("faults"):  # without them the check itself did not get to its end
-        passed = second_round(a, line, source.folder, report, clock, plan)
+        passed = second_round(a, line, source.folder, rounding, report, clock, plan)
     print("written   {path}, {bytes} bytes, sha256 {sha256}".format(**report["output"]))
     if passed:
-        print("\n".join(try_it(a.new)))
+        if rounding.made:
+            print(f"on a GPU    {test_command(source.folder, a.new, None, gpu=True)}; it also looks for short replies that break off")
+        print("\n".join([*try_it(a.new), *(read_it(a.new) if by_text else ())]))
     return 0 if passed else 1
 
 
-def write_and_test(a, plan, folder, report, clock):
+def text_pieces(a, folder, plan, report):
+    talks = tokens_of(folder, plan.config, read_template(a.template), sample_talks(plan.chat, a.text))
+    pieces, whole = in_pieces(talks, MOST if a.text else None), sum(map(len, talks))
+    report["text"] = {"file": str(a.text) if a.text else None, "talks": len(talks), "tokens": whole, "tokens_read": len(pieces) * len(pieces[0])}
+    if a.text and whole > (MOST + 1) * LONG:
+        print(f"text      {a.text} holds {whole:,} tokens. {MOST * LONG:,} of them are read, in talks taken evenly from the whole file", flush=True)
+    return pieces
+
+
+class Rounding:
+    """The rounded matrices of the model. With a text they are made once, also when the file is written twice."""
+
+    def __init__(self, a, pieces):
+        self.a, self.pieces, self.made = a, pieces, None
+        self.timings = {}
+
+    def matrices(self, original, pool):
+        if not self.pieces:
+            return dict(rounded(original.weights, self.a.bits, pool, scales=self.a.scales, table=self.a.table))
+        if self.made is None:
+            weights = original.weights
+            size = sum(w.shape[0] * w.shape[1] for w in {id(w): w for w in weights.values()}.values()) // 2
+            tokens, inputs = len(self.pieces) * len(self.pieces[0]), max(w.shape[1] for w in weights.values())
+            uses = Counter(id(w) for name, w in weights.items() if name.rpartition(".")[2] in WATCH)
+            twice = [w.shape[1] for w in {id(w): w for w in weights.values()}.values() if uses[id(w)] > 1]  # layers that run twice: their sums wait for the second time
+            sums = sum(2 * width * (width + RUN) for width in twice)
+            path = waiting_name(self.a.new)
+            pack.need_room(path, size + sums + 4 * inputs**2)  # the codes, the sums and a factor; the last two are gone before the new file is written
+            pack.need_room(path, 2 * size, 0 if self.a.no_test else size)
+            print(f"text      rounding projection weights using {len(self.pieces)} pieces of {len(self.pieces[0])} tokens; the widest matrix has {inputs:,} inputs", flush=True)
+            if tokens < ENOUGH * inputs:
+                print(f"warning   {tokens:,} tokens are few for a matrix with {inputs:,} inputs: a file rounded with fewer tokens than inputs can lose the thread in the middle of texts. Give talks with "
+                      f"{ENOUGH * inputs:,} tokens or more with --text", flush=True)
+            progress.step("the rounding by the inputs")
+            try:
+                self.made = rounded_by_inputs(original, self.pieces, pool, Path(self.a.new).parent, progress.part,
+                                              self.a.scales, self.a.table, self.timings, self.a.threads)
+            except MemoryError:
+                raise Unusable("There is too little memory for rounding by text. Try fewer threads or --rounding plain.") from None
+            except OSError as why:
+                raise Unusable(f"Text rounding could not read the checkpoint or write temporary files in {Path(self.a.new).parent} ({why}). Check the named file or folder, or retry with --rounding plain.") from None
+        elif self.a.table == 8 or original.weights["embed"] is not original.weights["head"]:
+            # The token table still produces codes on demand. The first writer has closed its pool.
+            self.made["embed"].pool = pool
+        return self.made
+
+
+def write_and_test(a, plan, folder, rounding, report, clock):
     print("proof     the new graph runs with random numbers in place of the weights, against a plain decoder; with a large model this takes minutes", flush=True)
     plan.open_weights(folder)
     clock.stop("proof")
     report |= plan.describe(a)
     say_next("the weights are rounded and written")
     with ThreadPoolExecutor(a.threads) as pool:
-        matrices = dict(rounded(plan.original.weights, a.bits, pool)) | plan.original.vectors
+        matrices = rounding.matrices(plan.original, pool) | plan.original.vectors
+        report["rounded_by"] = "a text" if rounding.made else "the numbers alone"
+        report["rounding"] = a.rounding
+        report["scales"] = "row" if a.bits != 4 else int(a.scales) if str(a.scales).isdigit() else a.scales
+        report["scale_bits"] = matrices["head"].scale_bits
+        report["table"] = a.table
+        report["table_shared"] = matrices["embed"] is matrices["head"]
+        if a.table == 4:
+            print("table     " + ("one matrix for token lookup and output" if report["table_shared"] else "separate matrices for token lookup and output"), flush=True)
+        if rounding.timings:
+            report["text_rounding_seconds"] = rounding.timings
+            print(f"text      {rounding.timings['reading_text']:g} s reading the text, {rounding.timings['rounding_matrices']:g} s rounding matrices", flush=True)
+            print("text      The checks find gross faults. They do not tell whether the file lost a language: compare it with a plain file on texts in yours", flush=True)
+        items = {"model_type": "tf_lite_prefill_decode", "model_rounding": a.rounding} if rounding.made else None
         size = codes_in_bytes(matrices.values())
         pack.need_room(waiting_name(a.new), size, 0 if a.no_test else size)
         for m in matrices.values():
             m.scales(0, 0)  # finds the scales of the whole matrix; the graph holds them, and it comes first in the file
         clock.stop("scales")
-        output = report["output"] = pack.write_file(waiting_name(a.new), plan.graph, matrices, plan.sections)
+        output = report["output"] = pack.write_file(waiting_name(a.new), plan.graph, matrices, plan.sections, items=items, system=a.origin)
         report |= {"changed": True, "why_not": None, "weights": {name: scheme(matrices[name]) for name in ROLES if name in matrices}}
         clock.stop("codes and file")
         with named_by_result(a.new, output):
-            passed = output["passed"] = test(a, waiting_name(a.new), matrices, plan.chat, plan.original, report, clock)
+            passed = output["passed"] = test(a, waiting_name(a.new), matrices, plan.chat, plan.original, report, clock, bool(rounding.made))
     return passed
 
 
-def second_round(a, line, folder, report, clock, checked):
+def second_round(a, line, folder, rounding, report, clock, checked):
     """The same model with another attention, because its scores are too low for the kernels of a GPU. The first file goes away."""
     names = other_attention(line)
     print(f"again     that form is not for this model, so the file is written once more with {' and '.join(names)}", flush=True)
@@ -141,7 +233,7 @@ def second_round(a, line, folder, report, clock, checked):
     plan.sections, plan.notes, plan.chat = checked.sections, checked.notes, checked.chat
     report["first_round"] = {"form": report["form"], "output": report["output"], "limits": line}
     os.remove(report["output"]["path"])
-    return write_and_test(a, plan, folder, report, clock)
+    return write_and_test(a, plan, folder, rounding, report, clock)
 
 
 def codes_in_bytes(matrices):
@@ -155,11 +247,17 @@ class Plan:
     def __init__(self, a, folder, names=()):
         """`names`: forms that the model needs, beside those that were asked for."""
         settings, whole, config = read_hf.read_settings(folder, a.context)
+        self.bits, self.scales, self.table = a.bits, a.scales, a.table
         self.kind = settings["model_type"]
         self.config = replace(config, prefill_input="tokens", decode_input="tokens")
+        widths = {"gate": config.hidden, "o": config.heads * config.head_dim, "down": config.ffn}
+        if a.bits == 4 and (a.scales in ("fit", "128", "64") or a.output_scales):
+            a.scales = self.scales = blocks.by_matrix(a.scales, a.output_scales, config)
         self.sections, notes, self.chat = metadata.describe(folder, self.config, read_template(a.template))
         self.notes = hf_config.notes(settings, whole) + notes
-        self.lengths = [t for t in LENGTHS if t < self.config.cache]
+        c, self.lengths = self.config, [t for t in LENGTHS if t < self.config.cache]
+        for name, columns in widths.items() if self.bits == 4 else ():
+            check_width(columns, weights_per_scale(self.scales, name) or 32 * (a.rounding == "plain"))  # before the weights are fetched
         try:
             self.form, self.reasons = forms.choose(self.config, self.kind, a.bits, a.path, a.runtime, [*a.form, *names])
             if any(parts.get("rotation") == "computed" for parts in self.form.values()):
@@ -173,12 +271,20 @@ class Plan:
     def open_weights(self, folder):
         """Finds every weight in its file, and shows with random numbers in their places that the graph computes this decoder."""
         self.original = read_hf.read_model(folder, self.config.cache)
+        if self.bits == 4:
+            for name, w in self.original.weights.items():
+                if name != "embed" or self.table == 4:
+                    check_width(w.shape[1], weights_per_scale(self.scales, name))
         self.proved = prove_graph(self.graph, self.config, self.stand_ins())
 
     def words(self, a):
         """What the new file will be, as lines for a person."""
         c = self.config
         yield f"what      {self.kind}: {c.layers} layers, {c.hidden} wide, {c.vocab} tokens; {a.bits} bits, room for {c.cache} tokens of prompt and answer"
+        if a.bits == 4:
+            scale = {"row": "32-bit scale a row", "mixed": "32-bit scale a row (gate and up: one 16-bit scale for 32 weights)"}.get(str(a.scales), f"16-bit scale for {a.scales} weights")
+            scale = blocks.in_words(a.scales, a.table) if isinstance(a.scales, dict) else scale
+            yield f"rounding  {a.rounding} with one {scale} and {'an' if a.table == 8 else 'a'} {a.table}-bit token table"
         yield from form_in_words(self.form, self.reasons, a.why)
         yield from (f"look at   {text}" for text in self.notes)
 
@@ -227,7 +333,7 @@ def read_template(path):
         raise Unusable(f"{path} is no text, so it can not be a template") from None
 
 
-def test(a, path, matrices, chat, original, report, clock):
+def test(a, path, matrices, chat, original, report, clock, by_text):
     """True when every check passes; the first one that fails is the last one."""
     same = report["same_weights"] = compare(path, matrices)
     clock.stop("read again")
@@ -239,7 +345,7 @@ def test(a, path, matrices, chat, original, report, clock):
         return same["same"]
     report["test"] = {"passed": False, "checks": []}
     say_next(NEXT["numbers"])
-    lines = itertools.chain(checks(path, chat, original, a.threads), [("opens", opens_alone(path, reason_not_to_ask(a)))])
+    lines = itertools.chain(checks(path, chat, original, a.threads, by_text), [("opens", opens_alone(path, reason_not_to_ask(a)))])
     for name, line in ends_told(lines):
         stopped = not line.details.get("finished", True)
         word = ("ok" if line.details.get("shown", True) else "--") if line.passed else "STOPPED" if stopped else "FAILED"
@@ -250,15 +356,15 @@ def test(a, path, matrices, chat, original, report, clock):
             return None if stopped else False  # a run that was stopped says nothing about the file
         if name == "agreement":
             say_what_is_usual(line.details)
-        if name in NEXT:
+        if name in NEXT and not (by_text and name == "agreement"):
             say_next(NEXT[name])
     report["test"]["passed"] = True
     return True
 
 
-def opens_alone(path, no_gpu):
+def opens_alone(path, no_gpu, asked=False):
     """Without an old file nobody can say whether the graph or this machine is the reason for a refusal: the line tells it and passes."""
-    line = check_opens(None, path, no_gpu=no_gpu)
+    line = check_opens(None, path, no_gpu=no_gpu, asked=asked)
     return line if line.passed else line._replace(passed=True, details=line.details | {"shown": False})
 
 
@@ -271,9 +377,9 @@ def ends_told(lines):
 
 
 def say_what_is_usual(found):
-    """Measured on right files of five models with 0.1 to 1.1 billion numbers, two of them with 8 bits as well."""
+    """The floor is a choice, set well below what right files of small models reach."""
     if found.get("places"):
-        print(f"{'':18}that is {found['same'] / found['places']:.0%}. Small models had 69 to 75 % with --bits 4 and 87 to 93 % with --bits 8, which makes a larger file; below {found['floor']:.0%} the file fails")
+        print(f"{'':18}that is {found['same'] / found['places']:.0%}. Small models usually have about 70 % with --bits 4 and 90 % with --bits 8, which makes a larger file; below {found['floor']:.0%} the file fails")
 
 
 def say_next(what):

@@ -19,7 +19,7 @@ An entry of the ledger, under "forms":
     where      "decode", "prompt" or "both"
     does       what it changes in the graph, one sentence
     status     "default", "switch" (used only when it is asked for by name) or "rejected" (kept with the reason, never written)
-               "model" records a part a model may have. It requires proofs, takes no limits, needs no timing and cannot be selected.
+               "model" records a part a model may have, or a way of writing it that the command model has an option for. It requires proofs, takes no limits, needs no timing and cannot be selected.
     applies    where it is the default, or where a switch may be used; a key that is missing sets no limit:
                    heads_per_key_head   [lowest, highest]
                    cache_places         [lowest, highest], how many tokens the cache of the file has room for; a timing says nothing about it
@@ -330,7 +330,7 @@ def choose(config, kind, bits, path=None, runtime=None, switches=(), ledger=None
 
     A switch is an id; it replaces the default of its part, with "prompt:" or "decode:" in front of it in one place only. Without a path and
     a runtime the form is chosen for those in the head of the ledger. For a CPU the attention is two products in every graph: one joined attention
-    operator anywhere in a file moves the whole decoder to another CPU library of the runtime, and the speed there was not measured. The name of the model type, `kind`, plays no part: only what the model
+    operator anywhere in a file moves the whole decoder to another CPU library of the runtime, and this tool holds no timing of it. The name of the model type, `kind`, plays no part: only what the model
     looks like does. `without` holds the ids of forms that this file can not have.
     """
     ledger = load() if ledger is None else ledger
@@ -361,7 +361,7 @@ def choose(config, kind, bits, path=None, runtime=None, switches=(), ledger=None
 
     reasons = [f"{e['id']}: {e['why']}{timing_of(e, bits, paths, models)}" for e, _ in once((e, e) for e in taken.values())]
     if path == "cpu" and {parts.get("attention") for parts in form.values()} == {"two_products"}:
-        reasons.append(f"{ON_A_CPU} for a CPU: one joined attention operator anywhere in a file moves the whole decoder to another CPU library; the speed there was not measured")
+        reasons.append(f"{ON_A_CPU} for a CPU: one joined attention operator anywhere in a file moves the whole decoder to another CPU library; this tool holds no timing there")
     for new, old in once((e, defaults[key]) for key, e in taken.items() if key in defaults and defaults[key]["id"] != e["id"]):
         reasons.append(f"asked for: {new['id']} instead of {old['id']}{timing_of(old, bits, paths, models)}")
     if apart:

@@ -41,6 +41,18 @@ def open_new(path):
 
 
 @contextmanager
+def whole_or_none(path):
+    """For a file that is written behind long work: its name is taken before, and given back when the work ends without it."""
+    out = open_new(path)
+    try:
+        with out:
+            yield out
+    except BaseException:
+        os.remove(path)
+        raise
+
+
+@contextmanager
 def named_by_result(new, output):
     """For the checks of a file that was written as waiting_name(new). It gets its name behind them, and `output` the path; the checks set
     output["passed"]: True, False, or None where this machine can not tell, and then the file keeps the name that says so. So it does when

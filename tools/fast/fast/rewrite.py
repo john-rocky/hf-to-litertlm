@@ -433,7 +433,7 @@ class Rewrite:
             out.append("a prompt between two lengths of its graphs takes several calls")
         if any(n > max(self.old.lengths) for n in added):
             out.append("a long prompt takes many calls")
-        if self.notes:
+        if self.notes and precision.fact(self.old.section):
             out.append("the file asks a GPU for 32-bit floats")
         return out
 
@@ -477,14 +477,14 @@ class Rewrite:
                 size += m.shape[0] * (m.shape[1] // m.block * m.scale_bits // 8 if m.block else 12) + ALIGN
         return size
 
-    def write(self, path):
+    def write(self, path, origin={}):
         """Writes the new file and returns its size and hash. The old one is compared with its own hashes first: a damaged file must not get new ones."""
         old, container = self.old, self.old.container
         self.hashes_checked = container.check_hashes()
         self._no_other_reader()
         if self.automatic_table is not None and not equal(self.automatic_table, old.matrices["head"]):
             raise Unusable("The token table and the last matrix differ in a full comparison, so run file on a local copy to choose the form again.")
-        return write_sections(path, self.parts if self.lifts else self._parts(), container.system)
+        return write_sections(path, self.parts if self.lifts else self._parts(), container.system | origin)
 
     def _parts(self):
         old, own, container = self.old, self.old.section, self.old.container

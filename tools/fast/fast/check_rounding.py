@@ -5,8 +5,14 @@ The original is read once more from its safetensors files, by code that the writ
 found by the place where the graph works with it (see check_file.matrices), never by its name. A row of the matrix must then be this
 very row of the original: q, k and v below each other, gate above up. What is allowed:
 
-8-bit and INT4 values may differ by up to 0.501 scale steps when unclipped.
+8-bit and plain INT4 values may differ by up to 0.501 scale steps when unclipped.
 Clipped blocks and unusually coarse scales must pass a baseline squared-error check with scale and 1% error allowances.
+INT4 rows that were rounded with a text may lie further off, because a weight makes up for the errors of others. The yardstick is plain
+rounding in the same form, 32 weights or a row with one scale; the scale is that of the largest number of the original, whatever the file has,
+but a 16-bit scale of a block is never below 2^-14, the smallest that this test lets a file hold.
+A row may have 8 times its squared error, and the rows of a matrix twice in the mean; right files stay well below that.
+A row beyond 2 times must not be nearer to another row of the original. Such an error may lie where no input goes, or not: that is the
+business of the line "products" (check_products.py).
 
 gains, bias   equal, as 32-bit numbers
 
@@ -20,13 +26,18 @@ from pathlib import Path
 
 import numpy as np
 
-from .check_file import TYPE, Line, layers, matrices, tables
+from .check_file import TYPE, Line, Refused, layers, matrices, tables
+from .hf_config import TYPES
 from .quantize import LEAST, LEAST_BLOCK_SCALE
 
 HALF = 0.5 + 1e-3  # of a step; the rest is for the rounding of x / scale itself
 WORSE = 1.01  # a block of 4 bits may be off by so much more than with the plain scale
 KEPT = 2.0**-8  # a runtime keeps the 8 leading bits of such a scale, so the plain one may lie so much higher or lower
+FURTHER = 8.0  # times the squared error of plain rounding, for a row that was rounded with a text
+WHOLE = 2.0  # the same for the mean of the rows of a matrix
+LOOK = 2.0  # a row that is further off must not be nearer to another row of the original
 ROWS = 256  # so many rows are compared at once
+NOTHING = 1e-9  # two directions that lie nearer than this are one
 STEPS = {"o": 1, "gate": 2, "up": 2, "down": 3}  # products behind the cache of a layer; the q, k and v of the next layer are the fourth
 PARTS = {  # how the tensors of a layer end, and what they are; two names for one thing come from different types of models
     "self_attn.q_proj": "q", "self_attn.k_proj": "k", "self_attn.v_proj": "v", "self_attn.qkv_proj": "q k v", "self_attn.o_proj": "o",
@@ -51,9 +62,10 @@ class Tensor:
         return x if self.factor == 1 else x * self.factor
 
 
-def compare_with_original(file, folder, threads):
-    """`file` is a check_file.File, `folder` holds config.json and the safetensors files."""
-    original, extra, passes = _original(Path(folder))
+def compare_with_original(file, folder, threads, by_text=None):
+    """`file` is a check_file.File, `folder` holds config.json and the safetensors files. `by_text`: 4 bits are rounded by the inputs of a text."""
+    by_text = file.rounding == "text" if by_text is None else by_text
+    original, extra, passes, tied = _original(Path(folder))
     count, own = layers(file.decoder), len({layer for layer, _ in original if layer is not None})
     if extra:
         return Line(False, f"the original has {extra[0]}, and these checks do not know where it belongs")
@@ -70,26 +82,52 @@ def compare_with_original(file, folder, threads):
                 wrong.append(f"{signature} has a matrix that the original has not, behind {place[1]} products of layer {place[0]}")
             elif (pair := (tuple(m.identity for m in stack), tuple(words for words, *_ in wanted[place]))) not in compared:
                 compared.add(pair)  # the same matrix in the same role: another graph, or another pass through the layers
-                jobs.append((signature, wanted[place], stack))
+                jobs.append((signature, wanted[place], stack, by_text))
         wrong += [f"{signature}, {fault}" for fault in _compare_gains(file.decoder, signature, gains, all_of_them=signature == "decode")]
-    jobs += [("the table of the tokens", [("the table of the tokens", original[None, "table"], None)], [m]) for m in tables(file)]
+    heads = {m.identity for places in stored.values() for m in places.get((count, 4), [])}
+    lookups = tables(file)
+    shared = all(m.identity in heads for m in lookups)
+    if len({m.bits for m in lookups}) != 1:
+        wrong.append("the graphs have token tables with different numbers of bits")
+    for m in lookups:
+        together = m.identity in heads
+        if m.bits == 4 and together != tied:
+            wrong.append("the INT4 token table and output matrix must " + ("share their numbers" if tied else "have their own numbers"))
+        if not together or not tied:
+            jobs.append(("the table of the tokens", [("the table of the tokens", original[None, "table"], None)], [m], False))
     with ThreadPoolExecutor(threads) as pool:
-        results = [_compare(*job, pool) for job in jobs] if not wrong else []
+        results = [_compare(signature, parts, stack, pool, text) for signature, parts, stack, text in jobs] if not wrong else []
     wrong += [fault for fault, *_ in results if fault]
     if wrong:
         return Line(False, wrong[0] + (f" (and {len(wrong) - 1} more)" if len(wrong) > 1 else ""), {"faults": wrong})
-    furthest, cut, numbers = (f(r[n] for r in results) for n, f in ((1, max), (2, sum), (3, sum)))
+    cuts, numbers = (sum(r[n] for r in results) for n in (2, 3))
+    plain, fitted = [], []
+    for (_, _, stack, uses_text), (_, distance, _, _) in zip(jobs, results):
+        (fitted if uses_text and any(m.bits == 4 for m in stack) else plain).append(distance)
+    furthest = max(plain, default=0.)
     text = f"every number of the original is in the file, in its place: {len(results)} matrices with {numbers:,} numbers, none further off than {furthest:.3f} steps of its scale"
-    text += f", but for {cut / numbers:.2%} that a scale of 4 bits cuts off" if cut else ""
-    details = {"matrices": len(results), "numbers": numbers, "furthest_in_steps": furthest, "cut_off": cut, "vectors": len(gains)}
+    text += f", but for {cuts / numbers:.2%} that a scale of 4 bits cuts off" if cuts else ""
+    if fitted:
+        off = max(fitted)
+        text = f"{len(results)} matrices with {numbers:,} numbers have the rows of the original in their places; those that a text rounded have up to {off:.1f} times the squared error of plain rounding"
+    details = {"matrices": len(results), "numbers": numbers, "furthest_in_steps": furthest, "cut_off": cuts, "vectors": len(gains),
+               "table_bits": lookups[0].bits, "table_shared": shared}
+    if lookups[0].bits == 4:
+        text += ", with one INT4 matrix for lookup and output" if shared else ", with separate INT4 matrices for lookup and output"
+    if fitted:
+        details["most_times_plain_error"] = round(off, 3)
     return Line(True, f"{text}; {len(gains)} vectors are the same to the last bit", details)
 
 
 def _original(folder):
-    """({(layer or None, part): Tensor}, the names of tensors that these checks do not know, how many times the layers run)"""
-    settings = json.loads((folder / "config.json").read_text(encoding="utf-8"))
-    whole = "text_config" in settings
-    settings = settings.get("text_config", settings)
+    """The original tensors, any unknown names, the number of passes through the layers, and whether the tables are tied."""
+    outer = json.loads((folder / "config.json").read_text(encoding="utf-8"))
+    whole = "text_config" in outer
+    settings = outer.get("text_config", outer)
+    tie = "tie_word_embeddings"
+    said = {s[tie] for s in (outer, settings) if s.get(tie) is not None}
+    if len(said) > 1:
+        raise Refused(f"config.json says both true and false for {tie}.")
     table, part = settings.get("embedding_multiplier", 1.0), settings.get("residual_multiplier", 1.0)
     # The graph has no place for these factors of Granite, so the weights carry them; the last norm takes that of the table back.
     factors = {"table": table, "head": table, "o": part, "down": part, "last norm": 1 / (table * settings.get("logits_scaling", 1.0))}
@@ -105,10 +143,12 @@ def _original(folder):
             continue
         key = (key[0], f"{key[1]} bias") if layer and layer[3] == "bias" else key
         found[key] = Tensor(data, kind, shape, factors.get(key[1], 1.0))
-    if not extra and settings.get("tie_word_embeddings", (None, "head") not in found) or (None, "head") not in found:
+    kind = TYPES.get(settings.get("model_type"))
+    tied = bool(next(iter(said), settings.get(tie, kind and kind.tied))) or (None, "head") not in found  # null means no
+    if tied and (None, "table") in found:
         found[None, "head"] = Tensor.__new__(Tensor)
         found[None, "head"].__dict__ = found[None, "table"].__dict__ | {"factor": np.float32(factors["head"])}
-    return found, extra, settings.get("num_loops") or 1
+    return found, extra, settings.get("num_loops") or 1, tied
 
 
 def _tensors(folder):
@@ -166,8 +206,9 @@ def stored_by_place(graph, signature):
     return places
 
 
-def _compare(signature, parts, stack, pool):
-    """(what is wrong or None, the largest distance in steps, how many numbers are cut off, how many there are)"""
+def _compare(signature, parts, stack, pool, by_text):
+    """(what is wrong or None, the largest distance in steps, or for a text the most times the error of plain rounding, how many numbers are
+    cut off, how many there are)"""
     if sum(m.rows for m in stack) != sum(len(t.data) for _, t, _ in parts) or {m.columns for m in stack} != {t.data.shape[1] for _, t, _ in parts}:
         return f"{signature}: {' and '.join(words for words, *_ in parts)} have another shape in the file", 0, 0, 0
     jobs, at = [], 0
@@ -179,34 +220,94 @@ def _compare(signature, parts, stack, pool):
                 if low < high:
                     jobs.append((words, m, low - begin, high - begin, tensor, low - at, bias))
         at += len(tensor.data)
-    results = list(pool.map(lambda job: _some_rows(*job), jobs))
+    results = list(pool.map(lambda job: _some_rows(*job, by_text), jobs))
     fault = next((fault for fault, *_ in results if fault), None)
+    for words, tensor, _ in parts if not fault else ():
+        found = [(job[1:4], job[5], rows) for job, (*_, rows) in zip(jobs, results) if job[0] == words and rows]
+        fault = fault or found and _whole_matrix(words, tensor, found)
     return f"{signature}: {fault}" if fault else None, max(r[1] for r in results), sum(r[2] for r in results), sum(m.rows * m.columns for m in stack)
 
 
-def _some_rows(words, m, start, stop, tensor, first, bias):
-    x, y = tensor.floats(first, first + stop - start), m.floats(start, stop)
+def _some_rows(words, m, start, stop, tensor, first, bias, by_text):
+    x = tensor.floats(first, first + stop - start)
     if (bias is None) != (m.bias is None) or bias is not None and not np.array_equal(bias.floats(first, first + stop - start).ravel(), m.bias[start:stop].ravel().astype("f4")):
-        return f"the bias of {words} is not the original's", 0, 0
+        return f"the bias of {words} is not the original's", 0, 0, None
     if m.bits > 8:
-        return (None if np.array_equal(x, y) else f"{words} is not the original's"), 0, 0
+        return (None if np.array_equal(x, m.floats(start, stop)) else f"{words} is not the original's"), 0, 0, None
     scales = m.scales[start:stop]
+    if not np.isfinite(scales).all() or (scales <= 0).any():
+        return f"{words} has a scale that is not finite and positive", 0, 0, None
+    if m.bits == 4 and m.block and m.raw_scales.dtype != np.dtype("<f2"):
+        return f"{words} has INT4 blocks without 16-bit scales", 0, 0, None
+    if by_text and m.bits == 4:
+        if m.block and (scales < LEAST_BLOCK_SCALE).any():
+            return f"{words} has a scale below 2^-14, and a GPU raises such a scale", 0, 0, None
+        return _rows_by_text(words, m.block, x, m.floats(start, stop))
+    y = m.floats(start, stop)
     x, y = (z.reshape(*scales.shape, -1) for z in (x, y))
     steps, codes = (x - y) / scales[:, :, None], np.rint(y / scales[:, :, None])
     cut = ((codes == 7) & (steps > HALF) | (codes == -8) & (steps < -HALF)) if m.bits == 4 else np.zeros(1, "?")
     furthest = float(np.abs(np.where(cut, 0, steps)).max())
     if not furthest <= HALF:
-        return f"{words} is not the original's: a number is {furthest:.2f} steps of its scale away (allowed: half a step)", furthest, 0
+        return f"{words} is not the original's: a number is {furthest:.2f} steps of its scale away (allowed: half a step)", furthest, 0, None
     # Half a step says little where the steps are too large: with a scale that is far too coarse even zeros are "half a step" away.
-    most, least = (7, LEAST_BLOCK_SCALE) if m.bits == 4 else (127, LEAST / np.float32(127))
+    most = 7 if m.bits == 4 else 127
+    least = LEAST_BLOCK_SCALE if m.bits == 4 and m.block else LEAST / np.float32(most)
     plain = np.maximum(np.abs(x).max(2) / np.float32(most), least)
-    blocks = (scales > plain * (1 + KEPT)) | cut.any(-1)
+    kept = KEPT if m.block or m.bits != 4 else 0
+    blocks = (scales > plain * (1 + kept)) | cut.any(-1)
     if blocks.any():
         x, y, plain = x[blocks], y[blocks], plain[blocks][:, None]
-        allowed = np.max([np.square(np.clip(np.rint(x / scale), -most - (m.bits == 4), most) * scale - x).sum(1) for scale in (plain, plain * (1 - KEPT), plain * (1 + KEPT))], 0)
+        allowed = np.max([np.square(np.clip(np.rint(x / scale), -most - (m.bits == 4), most) * scale - x).sum(1) for scale in (plain, plain * (1 - kept), plain * (1 + kept))], 0)
         if worse := int((np.square(y - x).sum(1) > allowed * WORSE).sum()):
-            return f"{words} is not the original's: {worse:,} {'blocks' if m.bits == 4 else 'rows'} are further off than with the scale of their largest number", furthest, 0
-    return None, furthest, int(cut.sum())
+            return f"{words} is not the original's: {worse:,} {'blocks' if m.bits == 4 else 'rows'} are further off than with the scale of their largest number", furthest, 0, None
+    return None, furthest, int(cut.sum()), None
+
+
+def _whole_matrix(words, tensor, found):
+    """The rule for the text-rounded rows of a whole matrix, given the file slices and results of its jobs."""
+    times = np.concatenate([times for _, _, (times, _) in found])
+    if wrong := int((~(times <= FURTHER)).sum()):
+        return f"{words} is not the original's: {wrong:,} of {len(times):,} rows are more than {FURTHER:g} times as far off as with plain rounding"
+    if not times.mean() <= WHOLE:
+        return f"{words} is not the original's: its rows are {times.mean():.1f} times as far off as with plain rounding in the mean (allowed: {WHOLE:g})"
+    # A row that is far off may be another one: two tokens can lie so near that the size of the error does not tell. The angle between the rows
+    # does, also where the scale cuts off a weight that is far longer than the others.
+    unit = lambda x: x / np.maximum(np.sqrt(np.square(x).sum(1, keepdims=True)), 1e-30)
+    far = [(m, first + i, offset + i) for (m, first, _), offset, (_, rows) in found for i in map(int, rows)]
+    for some in (far[n : n + ROWS] for n in range(0, len(far), ROWS)):
+        y = unit(np.concatenate([m.floats(at, at + 1) for m, at, _ in some]).astype("f8"))
+        own = unit(np.concatenate([tensor.floats(i, i + 1) for *_, i in some]).astype("f8"))
+        distance = 1 - (y * own).sum(1)
+        for start in range(0, len(tensor.data), ROWS):
+            angles = 1 - y @ unit(tensor.floats(start, min(start + ROWS, len(tensor.data))).astype("f8")).T
+            if (nearer := angles < 0.99 * distance[:, None] - NOTHING).any():
+                row, other = np.argwhere(nearer)[0]
+                return f"{words} is not the original's: row {some[row][2]:,} is nearer to row {start + other:,} of the original than to its own"
+    return None
+
+
+def finer(file):
+    """The advice to take more scales, for a file that was rounded with a text and can have them."""
+    blocks = {(m.block, m.columns) for stack in stored_by_place(file.decoder, "decode").values() for m in stack if m.bits == 4}
+    return ", or take --scales 32" if any(block != 32 for block, _ in blocks) and not any(columns % 32 for _, columns in blocks) else ""
+
+
+def plain(x, block):
+    """Rows of the original rounded one by one to 4 bits, with one scale for `block` numbers or, 0, for the row; and those scales. Where the
+    numbers lie on such a grid already the error is nearly 0, so what is held against it also gets that of evenly spread errors, scale^2 / 12."""
+    parts = x.reshape(len(x), -1, block or x.shape[1])
+    scales = np.maximum(np.abs(parts).max(2) / np.float32(7), LEAST_BLOCK_SCALE if block else LEAST / np.float32(7))
+    return (np.rint(parts / scales[:, :, None]) * scales[:, :, None]).reshape(x.shape), scales
+
+
+def _rows_by_text(words, block, x, y):
+    """The last result is what _whole_matrix wants of these rows."""
+    other, scales = plain(x, block)
+    error, allowed = (np.square(z - x, dtype="f8").sum(1) for z in (y, other))
+    allowed = np.maximum(allowed, np.square(scales, dtype="f8").sum(1) * (block or x.shape[1]) / 12)
+    times = error / allowed
+    return None, float(times.max()), 0, (times, np.flatnonzero(~(times <= LOOK)))
 
 
 def _compare_gains(graph, signature, gains, all_of_them):

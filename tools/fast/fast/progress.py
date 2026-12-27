@@ -10,7 +10,7 @@ import time
 from contextlib import contextmanager
 
 FIRST, EVERY = 30, 60  # seconds
-BY_SIZE = "from seconds for a small model to half an hour for one of 3 billion weights on a busy machine"
+BY_SIZE = "from seconds for a small model to half an hour for one of 3 billion weights and an hour for one of 7, on a busy machine"
 
 
 class Step:

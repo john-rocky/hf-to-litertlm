@@ -143,6 +143,23 @@ venv/bin/python build.py $M int4 --out $F --ckpt ckpt_$M --threads 8 --int4-from
 
 Then run steps 3 and 4 again. On the small random models below, both ways gave the same sections.
 
+### The file for the GPU of a Mac
+
+The page of North Mini Code has a second file, `North-Mini-Code-1.0_mixed_int4_ekv4096_mac_gpu.litertlm`. It is the finished
+mixed file after one more step of `moe_form.py`, `products`: in `decode`, the attention of the new token becomes two matrix
+products with the softmax between them. The weights, the prompt graphs, the tokenizer and the metadata stay the same. The script
+changes a file in place, so the first command makes a copy (17.5 GB):
+
+```bash
+MIXED=${NAME}_mixed_int4_ekv4096.litertlm
+MAC=${NAME}_mixed_int4_ekv4096_mac_gpu.litertlm
+cp $MIXED $MAC
+venv/bin/python ../tools/gpu_graph/moe_form.py $MAC --steps products
+cp -r $MIXED.work $MAC.work     # only for check_logits.py, which reads this folder
+```
+
+From the published mixed file, this gives the published Mac file byte for byte. The step was not tried on K2.
+
 ### First without the real weights
 
 A small random checkpoint goes through the same steps in a few minutes. Set `F=tiny_${M}.litertlm`, run step 1, and make the
@@ -173,7 +190,10 @@ match those in [`../REPRODUCE.md`](../REPRODUCE.md); the model section belongs t
 - **Both models with a small random checkpoint** (Linux, 2026-12-24): `mixed_int4`, `int4`, `float_fc`, and `int4` from the mixed
   file. The metadata and the tokenizer came out as in the published files, and `float_fc` chose the same next token as the
   author's code with the file's own weights at all 256 positions. `tiny.py` itself ran on 2026-12-23.
-- **On a GPU** (Apple M5 Max, LiteRT-LM 0.21.0, 2026-12-24): each of the two published files gave back a 24-digit number from the
+- **The step `products`** (Linux, 2026-12-26): on the published `North-Mini-Code-1.0_mixed_int4_ekv4096.litertlm`, it wrote the
+  published Mac file byte for byte, in 8 minutes. It also ran on the small random checkpoint, and `check_logits.py` gave the
+  same numbers for the file before and after it.
+- **On a GPU** (Apple M5 Max, LiteRT-LM 0.21.0, 2026-12-24): each of the two files named at the top gave back a 24-digit number from the
   beginning of the prompt in 12 of 12 prompts of up to about 3,900 tokens, and a 48-digit number from near the end in 12 of 12
   of up to about 3,600 tokens. Answers and speeds are on the model pages.
 - **Not run from this page:** K2 with its real weights, and the `int4` form of either model with real weights.

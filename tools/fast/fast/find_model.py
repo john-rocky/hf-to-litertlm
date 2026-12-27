@@ -1,6 +1,6 @@
 """Finds an original model: a folder on this machine, or a name on Hugging Face such as owner/model.
 
-A name always means the model as it is on Hugging Face now. When the server can not be asked, an older copy on this machine is not taken in
+A name means the model as it is on Hugging Face now, or as it was at the revision behind an @. When the server can not be asked, an older copy on this machine is not taken in
 its place without a word: the work ends, and the sentence names the folder of the copy.
 
 The small files come first. The weights are gigabytes, so they are fetched only when the small files have shown that the model can be taken.
@@ -73,8 +73,8 @@ def find_model(model, head=False):
     """The Source of a model, with its small files on this machine."""
     if Path(model).is_dir():
         source = Source(Path(model), model)
-    elif re.fullmatch(r"[\w.-]+/[\w.-]+", model):
-        source = ask_server(model)
+    elif re.fullmatch(r"[\w.-]+/[\w.-]+(@[\w./-]+)?", model):
+        source = ask_server(*model.split("@"))
     else:
         raise Unusable(f"{model} is neither a folder nor a name on Hugging Face such as owner/model.")
     if head:
@@ -87,13 +87,13 @@ def find_model(model, head=False):
     return source
 
 
-def ask_server(model):
+def ask_server(model, revision=None):
     try:
         from huggingface_hub import HfApi
     except ImportError:
         raise Unusable("Install huggingface_hub to download a model, or name a folder that holds it.") from None
     try:
-        now = HfApi().model_info(model, files_metadata=True)
+        now = HfApi().model_info(model, revision=revision, files_metadata=True)
     except Exception as e:
         raise not_downloaded(model, e) from None
     sizes = {f.rfilename: f.size for f in now.siblings or [] if "/" not in f.rfilename}
@@ -124,11 +124,13 @@ def old_copy(model):
 
 def why(error):
     """One sentence for what the download library reports in many lines. The answer of the server can lie behind another error."""
-    text, answer, asks = f"{type(error).__name__}: {' '.join(str(error).split())}", None, False
+    text, answer, kinds = f"{type(error).__name__}: {' '.join(str(error).split())}", None, set()
     while error is not None and answer is None:
-        asks = asks or type(error).__name__ == "GatedRepoError"
+        kinds.add(type(error).__name__)
         answer, error = getattr(getattr(error, "response", None), "status_code", None), error.__cause__ or error.__context__
-    if asks or answer == 403:
+    if "RevisionNotFoundError" in kinds:
+        return "it has no such revision."
+    if "GatedRepoError" in kinds or answer == 403:
         return "the author wants to be asked first. Ask on the page of the model, then log in with `hf auth login`."
     if answer in (401, 404):
         return "there is no such public model. If it needs a login, log in with `hf auth login` first."

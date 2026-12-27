@@ -1,0 +1,243 @@
+"""Sum the outer products of clipped input vectors for each projection group.
+
+This sum says which columns of a matrix are used much, and which of them move together. A rounding needs no more than that to know what an
+error in one column costs, and how the columns behind it can make it good (see by_inputs.py).
+
+The original goes through memory layer by layer: all pieces of the text pass one layer, then the next one is read. The text is in
+sample_text.json: questions and first answers of people, about a third of them with code, from the data set OpenAssistant oasst2 (Apache
+License 2.0); sample_text_source.json names each message. They are read in the chat template of the model, because that is how the file will be
+used. A user can give other talks (--text). sample_text_ko_ar.json is such a file: the same talks and 42 more, in Korean and in Arabic, from oasst2
+and from CohereLabs aya_dataset (Apache License 2.0 too); sample_text_ko_ar_source.json names them.
+
+With one scale a row the file can lose more in languages that the text does not hold, and talks in all languages are not always enough. One
+scale for 128 weights can be the better choice there."""
+import json
+import time
+from datetime import datetime
+from functools import partial
+from pathlib import Path
+from threading import Lock
+
+import numpy as np
+
+from .chat_template import TemplateError
+from .errors import Unusable
+from .reference import decoder
+
+LONG, PIECES = 512, 96  # tokens of a piece, and how many pieces are read
+MOST = 192  # pieces of a text that the user gives
+FEWEST = 24  # minimum number of complete pieces
+ENOUGH = 4  # tokens for every input of the widest matrix; with fewer there is a warning
+TEXT = f"{FEWEST} to {PIECES} pieces of {LONG} tokens"
+DAY = datetime(2026, 12, 26)  # some chat templates write today's date; the text has one fixed day instead, so that a command writes the same file on any day
+
+GROUPS = {"q": "qkv", "k": "qkv", "v": "qkv", "o": "o", "gate": "gate up", "up": "gate up", "down": "down", "head": "head"}  # which matrices get the same input
+WATCH = {"q", "o", "gate", "down", "head"}  # of each group, the one that is asked first
+FIRST = 32  # the first input counts as this many ordinary tokens
+LARGE = 3.0  # clip the other inputs at this multiple of the usual size
+RUN = 512  # columns of the sum that are added at once
+FRONT = 600  # after a template first adds more characters than this, use a short explicit system message in subsequent conversations
+
+
+def read_talks(path):
+    """[[question, answer]] of a file that the user gives, or of the one that lies here."""
+    try:
+        talks = json.loads(Path(path or Path(__file__).with_name("sample_text.json")).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as why:
+        raise Unusable(f"{path} cannot be read as JSON ({why}).") from None
+    if not isinstance(talks, list) or not talks or not all(isinstance(t, list) and len(t) == 2 and all(isinstance(x, str) for x in t) for t in talks):
+        raise Unusable(f"{path} has to be a JSON list of talks, each of them [\"question\", \"answer\"].")
+    if empty := [n for n, talk in enumerate(talks, 1) if not all(x.strip() for x in talk)]:
+        raise Unusable(f"{path}: talk {empty[0]:,} has no question or no answer ({len(empty):,} such talks). Leave it out.")
+    return talks
+
+
+def sample_talks(chat, path=None):
+    """The talks of the text, as `chat` writes them."""
+    found, front, written = [], [], 0
+    prompt = partial(chat.prompt, add_generation_prompt=False, strftime_now=DAY.strftime)
+    for question, answer in read_talks(path):
+        talk = [{"role": "user", "content": question}, {"role": "assistant", "content": answer}]
+        if front:
+            try:
+                found.append(prompt([*front, *talk]))
+                written += 1
+                continue
+            except TemplateError:
+                front = None
+        try:
+            found.append(prompt(talk))
+            written += 1
+        except TemplateError:
+            found.append(f"{question}\n\n{answer}\n\n")
+            continue
+        if front is not None and len(found[-1]) > len(question) + len(answer) + FRONT:
+            front = [{"role": "system", "content": "You are a helpful assistant."}]
+    if not written:
+        raise Unusable("The template cannot write a question and an answer. Take --rounding plain.")
+    return found
+
+
+def in_pieces(talks, most=None):
+    """The tokens of the talks behind each other, with the conversation opener at the start of every piece. Of more talks than there is room
+    for, `most` takes some from everywhere, because a file may be sorted by language."""
+    room = 1 + (most or PIECES) * (LONG - 1)
+    if most and sum(map(len, talks)) > room + LONG:
+        talks = [talks[n] for n in sorted(range(len(talks)), key=lambda n: n * 0.6180339887498949 % 1)]
+    tokens = [token for talk in talks for token in talk][:room]
+    pieces = [[tokens[0], *tokens[at : at + LONG - 1]] for at in range(1, len(tokens) - LONG + 2, LONG - 1)]
+    if len(pieces) < FEWEST:
+        raise Unusable(f"The text for the rounding has only {len(tokens):,} tokens with this tokenizer, and {1 + FEWEST * (LONG - 1):,} are needed. Give more talks with --text, or take --rounding plain.")
+    return pieces
+
+
+class Sum:
+    """The sum of x * x^T, its upper half. Several threads may add to it."""
+
+    def __init__(self, columns):
+        self.half, self.lock = np.zeros((columns, columns), "f4"), Lock()
+        self.unit, self.weight = None, 0.0
+
+    def add(self, x):
+        x = self.clipped(x)
+        if x is not None:
+            for a in range(0, x.shape[1], RUN):
+                self.add_columns([x], a)
+
+    def clipped(self, x):
+        size = np.sqrt(np.square(x).mean(1, keepdims=True))
+        median = np.median(size)
+        if median == 0:
+            # A silent majority gives no bound for the tokens that did reach this matrix.
+            if not size.any():
+                return
+            median = np.median(size[size != 0])
+        if size[0, 0] > 0:
+            unit = x[0] / size[0, 0]
+            with self.lock:
+                if self.unit is not None and np.abs(self.unit - unit).max() > 0.05:
+                    raise RuntimeError("The first token has different input directions in two pieces of the text.")
+                if self.unit is None:
+                    self.unit = unit
+                self.weight += float(median) ** 2
+        usual = LARGE * median
+        return x[1:] * np.minimum(1, usual / np.maximum(size[1:], usual))
+
+    def add_columns(self, inputs, a):
+        for x in inputs:
+            part = x[:, a : a + RUN].T @ x[:, a:]
+            with self.lock:
+                self.half[a : a + RUN, a:] += part
+
+    def runs(self):
+        return [self.half[a : a + RUN, a:] for a in range(0, len(self.half), RUN)]
+
+    def save(self, file, at):
+        file.seek(at)
+        # A later pass through the same weights can have a different first input.
+        for a, part in zip(range(0, len(self.half), RUN), self.runs()):
+            if self.unit is not None:
+                part = part + np.float32(FIRST * self.weight) * np.outer(self.unit[a : a + RUN], self.unit[a:])
+            np.ascontiguousarray(part).tofile(file)
+
+    def add_saved(self, file, at):
+        file.seek(at)
+        for part in self.runs():
+            part += np.fromfile(file, "f4", part.size).reshape(part.shape)
+
+    def whole(self):
+        upper = np.triu(self.half)
+        h = upper + np.triu(upper, 1).T
+        if self.unit is not None:
+            h += np.float32(FIRST * self.weight) * np.outer(self.unit, self.unit)
+        return h
+
+
+class Watched:
+    """A matrix of the original as reference.decoder wants it. It tells the sum of its group what it is multiplied with."""
+
+    def __init__(self, numbers, group, seen):
+        self.numbers, self.group, self.seen = numbers, group, seen
+
+    def times(self, x):
+        x = np.asarray(x, "f4")
+        if self.group:
+            self.seen.append((self.group, x))
+        # Nothing reads the scores while gathering the inputs to the head.
+        return x @ self.numbers.T if self.numbers is not None else np.empty((len(x), 0), "f4")
+
+
+class Reading:
+    """`original` is a read_hf.Original, `pieces` are lists of tokens. Gives (layer or None, group, sum) as soon as a sum is whole."""
+
+    def __init__(self, original, pieces, pool, tell):
+        self.original, self.pieces, self.pool, self.tell = original, pieces, pool, tell
+        self.here, self.sums, self.lock = {}, {}, Lock()
+        self.forward_seconds, self.sum_seconds = 0., 0.
+
+    def __iter__(self):
+        c = self.original.config
+        seen = [[] for _ in self.pieces]
+        table = self.original.weights["embed"]
+        rows = {token: table.rows(token, 1) for token in dict.fromkeys(token for piece in self.pieces for token in piece)}
+        empty = {n: np.zeros((c.kv_heads, n, c.head_dim), "f4") for n in {len(piece) for piece in self.pieces}}
+        steps = [
+            self.steps(np.concatenate([rows[token] for token in tokens]), empty[len(tokens)], part)
+            for tokens, part in zip(self.pieces, seen, strict=True)
+        ]
+        rows.clear()
+
+        def advance(step):
+            if next(step, None) is None:
+                raise Unusable("The original stopped before it read all the layers.")
+
+        def clip(job):
+            total, inputs = job
+            return total, [part for x in inputs if (part := total.clipped(x)) is not None]
+
+        def collect(job):
+            total, inputs, a = job
+            total.add_columns(inputs, a)
+
+        for layer in range(c.layers + 1):
+            # A step ends where the keys of `layer` are there; it needs the rest of the layer before, or the head.
+            self.tell(f"the original reads the text, layer {min(layer + 1, c.layers)} of {c.layers}")
+            # Float32 sums depend on order. Add each column in text order, with
+            # different columns and groups on different threads.
+            for at in range(0, len(steps), 8):
+                began = time.monotonic()
+                list(self.pool.map(advance, steps[at : at + 8]))
+                self.forward_seconds += time.monotonic() - began
+                began = time.monotonic()
+                groups = {}
+                for part in seen[at : at + 8]:
+                    for total, x in part:
+                        groups.setdefault(total, []).append(x)
+                    part.clear()
+                clipped = list(self.pool.map(clip, groups.items()))
+                groups.clear()
+                jobs = ((total, xs, a) for total, xs in clipped if xs for a in range(0, xs[0].shape[1], RUN))
+                list(self.pool.map(collect, jobs))
+                clipped.clear()
+                self.sum_seconds += time.monotonic() - began
+            for key in [k for k in self.sums if k[1] != "head"]:
+                yield *key, self.sums.pop(key)
+            self.here = {name: x for name, x in self.here.items() if name.startswith(f"{layer}.")}
+        yield None, "head", self.sums.pop((None, "head"))
+
+    def steps(self, vectors, empty, seen):
+        c, n = self.original.config, len(vectors)
+        places = np.arange(n)
+        return decoder(c, lambda name: self.weight(name, seen), vectors, places, places, np.tri(n, dtype="?"), lambda layer, q: empty.copy(), lambda layer: empty.copy(), attention=np.float32)
+
+    def weight(self, name, seen):
+        if name in self.original.vectors:
+            return np.frombuffer(self.original.vectors[name].codes(0, 1), "<f4")
+        with self.lock:
+            if name not in self.here:
+                w = self.original.weights[name]
+                layer, _, role = name.rpartition(".")
+                key = (int(layer) if layer else None, GROUPS[role])
+                group = self.sums.setdefault(key, Sum(w.shape[1])) if role in WATCH else None
+                self.here[name] = (None if role == "head" else np.ascontiguousarray(w.rows(0, w.shape[0]))), group
+            return Watched(*self.here[name], seen)

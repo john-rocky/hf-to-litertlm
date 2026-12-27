@@ -53,6 +53,7 @@ class Program:
                           for op in self.sub.operators if graph.name(op) == "CONCATENATION" and op.inputs[0] == i}
         self._sort()
         self.ready = None, None  # a depth, and the interpreter for it
+        self._needed, self.input_names = {}, {i: name for name, i in self.inputs.items()}
 
     def empty_token(self):
         """The token by which the graph knows an empty place of a prompt, or None where it goes by something else."""
@@ -174,9 +175,11 @@ class Program:
 
     def needs(self, d):
         """The tensors that the operators of a depth take from outside."""
-        made = {int(i) for op in self.operators[d] for i in op.outputs}
-        read = dict.fromkeys(int(i) for op in self.operators[d] for i in op.inputs if i >= 0 and i not in made)
-        return [i for i in read if self.constant(self.sub, i) is None]
+        if d not in self._needed:
+            made = {int(i) for op in self.operators[d] for i in op.outputs}
+            read = dict.fromkeys(int(i) for op in self.operators[d] for i in op.inputs if i >= 0 and i not in made)
+            self._needed[d] = [i for i in read if self.constant(self.sub, i) is None]
+        return self._needed[d]
 
     def gives(self, d):
         """The tensors that something else needs."""
@@ -186,6 +189,9 @@ class Program:
         ends |= {int(op.inputs[1]) for op in self.operators[d] if self.graph.name(op) == "odml.gated_delta_block"}
         return [int(i) for op in self.operators[d] for i in op.outputs if self.last_use.get(int(i), -1) > d or i in ends]
 
+    def model_content(self, d):
+        return _Copy(self, d).serialize()
+
     def run(self, d, values, threads):
         """{tensor: value} of what the operators of a depth give."""
         if not self.operators[d]:
@@ -193,8 +199,9 @@ class Program:
         if d in self.custom:
             return self.custom_layer(d, values, threads)
         if self.ready[0] != d:  # only one at a time: the memory of all of them together would be that of a much larger model
-            self.ready = d, Interpreter(model_content=_Copy(self, d).serialize(), num_threads=threads)
-        out = self.ready[1].get_signature_runner("run")(**{f"t{i}": values[i] for i in self.needs(d)})
+            interpreter = Interpreter(model_content=self.model_content(d), num_threads=threads)
+            self.ready = d, interpreter.get_signature_runner("run")
+        out = self.ready[1](**{f"t{i}": values[i] for i in self.needs(d)})
         return {int(name[1:]): value for name, value in out.items()}
 
     def custom_layer(self, d, values, threads, packed=None):

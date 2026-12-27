@@ -1,0 +1,342 @@
+[
+ {
+  "page": "litert-community/G9v3-3B",
+  "revision": "010e39737306a878b5841876c3cfc48b1328acab",
+  "made_from": "G9v3-3B_int4.litertlm",
+  "made_from_sha256": "2a34894a724103a1b14fc2d28f294c94175b7fd764d89cf129eb3296be0e5a9c",
+  "file": "G9v3-3B_int4_gpu_composite_v0200.litertlm",
+  "bytes": "2119565312",
+  "sha256": "fbc610e784b34999366b7c253602a3fc327d4fea6060e3a6dac79a335a247b12",
+  "words": ""
+ },
+ {
+  "page": "litert-community/Hy-MT3-1.8B",
+  "revision": "afb87f47f8d0a1cf288e8b696de826815deca365",
+  "made_from": "Hy-MT3-1.8B_int8.litertlm",
+  "made_from_sha256": "3f85ee21ad6b1b86991a5510ec4669098cea54763a9c46b6aad4d8936d265963",
+  "file": "Hy-MT3-1.8B_int8_gpu_composite_v0200.litertlm",
+  "bytes": "1828622336",
+  "sha256": "2ad0c8131cc54f07eb475d77fe28392ce97fb8c7e06388af7faf59e093a35fb4",
+  "words": ""
+ },
+ {
+  "page": "litert-community/LFM2-2.6B-Exp",
+  "revision": "4fc48a22f5c7e466e9a73abafcac76d7dec60d07",
+  "made_from": "LFM2-2.6B-Exp_int4.litertlm",
+  "made_from_sha256": "5900744188c534bc20738ea31099b99caf7dc045f9671af2b5bf57baf4d5dfcb",
+  "file": "LFM2-2.6B-Exp_int4_gpu_composite_v0190.litertlm",
+  "bytes": "1532215296",
+  "sha256": "4718ef18a3e2e7b9aadd7684536c06867cae9bfc2b5d0ab79f8c2d437710fd70",
+  "words": ""
+ },
+ {
+  "page": "litert-community/LFM2-2.6B",
+  "revision": "75472f40f75ac1f488c8940bcaf2f74ba64637a1",
+  "made_from": "LFM2-2.6B_int4.litertlm",
+  "made_from_sha256": "7fd5dc3f31f6dcddf9ceaad02c0dee90195e65c431b45668e7d238fe10428879",
+  "file": "LFM2-2.6B_int4_gpu_composite_v0190.litertlm",
+  "bytes": "1532215296",
+  "sha256": "03e2b787357f34c165fb0e4e7fb2b1e1f0bf09dc21f9981065fdd10939b5c9ac",
+  "words": ""
+ },
+ {
+  "page": "litert-community/LFM2-700M",
+  "revision": "ad349c69503b3ec12401d766558d0a0a4fb8d0dd",
+  "made_from": "LFM2-700M_int4.litertlm",
+  "made_from_sha256": "cde1ef6d6c0e9e52c81c376b9cc4a6b04ff3f34cf95597b85db16992f86939c4",
+  "file": "LFM2-700M_int4_gpu_composite_v0190.litertlm",
+  "bytes": "482230272",
+  "sha256": "af873216eca7b7ccabebf7d8ba072ef1e321f4e343afe460527bdafe7ba42b2d",
+  "words": ""
+ },
+ {
+  "page": "litert-community/LFM2.5-350M",
+  "revision": "3eddf61cdbeec9a2a22776039e52e86f7c637b61",
+  "made_from": "LFM2.5-350M_int4.litertlm",
+  "made_from_sha256": "5abcf699ce75520e56fc263846d3f3c5139ca2a59719f170e9acbcdebd537fe5",
+  "file": "LFM2.5-350M_int4_gpu_composite_v0190.litertlm",
+  "bytes": "249184256",
+  "sha256": "18ef9e32a82ba6c45818275c53253bbac80e7e8f826092228e3d446816fb5ae7",
+  "words": ""
+ },
+ {
+  "page": "litert-community/Ministral-3-3B-Instruct-2512",
+  "revision": "6499e6c80ccf3198a35ef4dd9ed87039930b1e5d",
+  "made_from": "Ministral-3-3B-Instruct-2512_q4_block32_ekv4096.litertlm",
+  "made_from_sha256": "2e01bdbef438c1a57da21cfc9c040b271b563c0f77b8b7d1907a6154f962d0f1",
+  "file": "Ministral-3-3B-Instruct-2512_q4_gpu_composite_v0200.litertlm",
+  "bytes": "2343600128",
+  "sha256": "eeac8a676fb8905205de14c8693e3038f8ab3d9f536822bda1c57d0402e8706f",
+  "words": ""
+ },
+ {
+  "page": "litert-community/granite-4.2-3b",
+  "revision": "de39d2cb7a8de45ac22ebc7643c72e1bdf872983",
+  "made_from": "granite-4.2-3b_int4.litertlm",
+  "made_from_sha256": "91fd94b7b837364511aca2e701a6adfc1b955c681a4cee9e9b22d9342d7990d0",
+  "file": "granite-4.2-3b_int4_gpu_composite_v0200.litertlm",
+  "bytes": "2203041792",
+  "sha256": "62e42907b1b496a3e35a07e8d5a0c27cacda7816d280ae6a0f3baa68072f9dc5",
+  "words": ""
+ },
+ {
+  "page": "litert-community/Olmo-3-7B-Think",
+  "revision": "d076f5e06c770febad4bfdb8dfb8bff9a93ebfb6",
+  "made_from": "Olmo-3-7B-Think_int4.litertlm",
+  "made_from_sha256": "0c14dd6142a1337b4e1589ae437e0f4893023b504f61d3861d406b8e5ca1096e",
+  "file": "Olmo-3-7B-Think_int4_gpu_composite_v0200.litertlm",
+  "bytes": "4300967936",
+  "sha256": "e63de494245079dd461cb39d03c4be22b9df7844aa68b57f3110668da8e1453b",
+  "words": "--form input.tokens"
+ },
+ {
+  "page": "litert-community/Falcon-H1R-7B",
+  "revision": "1b0503bbf43f88dc881bdd084a75c38e474b3c05",
+  "made_from": "Falcon-H1R-7B_int4.litertlm",
+  "made_from_sha256": "d095f0806c707bc6ae73b902f5bf265a11c91d1b69c6ef288fd2ea5a4df79804",
+  "file": "Falcon-H1R-7B_int4_gpu_composite_v0200.litertlm",
+  "bytes": "4637704192",
+  "sha256": "6245f0b2a7baa4648af499924e2f91c1b8444e9f14c0acf203382807c9c680a1",
+  "words": "--form mamba.step"
+ },
+ {
+  "page": "litert-community/Qwen3.5-4B",
+  "revision": "598393e9548d831df216fe6b528be305769f1119",
+  "made_from": "Qwen3.5-4B_int8.litertlm",
+  "made_from_sha256": "f04cff86142c0ce56b767f655ab41c20f41ce6c3373a053eb717939ec5e27242",
+  "file": "Qwen3.5-4B_int8_gpu_composite_v0190.litertlm",
+  "bytes": "4367499264",
+  "sha256": "5a3bfad2493c71434d5b30f24dbd12c0646c3f5800bdeca57aa5d5c006e2e9b2",
+  "words": ""
+ },
+ {
+  "page": "litert-community/Qwen3.5-4B",
+  "revision": "598393e9548d831df216fe6b528be305769f1119",
+  "made_from": "Qwen3.5-4B_int8.litertlm",
+  "made_from_sha256": "f04cff86142c0ce56b767f655ab41c20f41ce6c3373a053eb717939ec5e27242",
+  "file": "Qwen3.5-4B_int8_gpu_composite_v0200.litertlm",
+  "bytes": "4354719744",
+  "sha256": "01af83106fee8d2494c4821bd3df524348c5b7c5e056be3d0811157b9b7cd435",
+  "words": ""
+ },
+ {
+  "page": "litert-community/Qwen3.5-4B",
+  "revision": "598393e9548d831df216fe6b528be305769f1119",
+  "made_from": "Qwen3.5-4B_mixed_int4.litertlm",
+  "made_from_sha256": "878e5d1926ecc4930e24c62de43a7038edeeb0c57446231086b139892984a5fd",
+  "file": "Qwen3.5-4B_mixed_int4_gpu_composite_v0190.litertlm",
+  "bytes": "2712846336",
+  "sha256": "266a2d72564599aff2684ea04d44e1945584bd4eadf9288f5468a34be6f93317",
+  "words": ""
+ },
+ {
+  "page": "litert-community/Qwen3.5-4B",
+  "revision": "598393e9548d831df216fe6b528be305769f1119",
+  "made_from": "Qwen3.5-4B_mixed_int4.litertlm",
+  "made_from_sha256": "878e5d1926ecc4930e24c62de43a7038edeeb0c57446231086b139892984a5fd",
+  "file": "Qwen3.5-4B_mixed_int4_gpu_composite_v0200.litertlm",
+  "bytes": "2698231808",
+  "sha256": "50bdbc9196d24b427e8b36175bec357dcb5200986f331f5ecd77ded009c187ef",
+  "words": ""
+ },
+ {
+  "page": "litert-community/Ornith-1.0-9B",
+  "revision": "3b534487dd23b523d822db986ef196151fc81dd3",
+  "made_from": "Ornith-1.0-9B_int8.litertlm",
+  "made_from_sha256": "d27ec2c7d045a5c5622db525617adc07a776f9d9a352cbd4f900ff807338789f",
+  "file": "Ornith-1.0-9B_int8_gpu_composite_v0190.litertlm",
+  "bytes": "9168846848",
+  "sha256": "8939d8d8e549ef55072af1a8e346436c2d221feeb9b9e4678df2776fdd029687",
+  "words": ""
+ },
+ {
+  "page": "litert-community/Ornith-1.0-9B",
+  "revision": "3b534487dd23b523d822db986ef196151fc81dd3",
+  "made_from": "Ornith-1.0-9B_int8.litertlm",
+  "made_from_sha256": "d27ec2c7d045a5c5622db525617adc07a776f9d9a352cbd4f900ff807338789f",
+  "file": "Ornith-1.0-9B_int8_gpu_composite_v0200.litertlm",
+  "bytes": "9169043456",
+  "sha256": "5c7a71f19c99f135084c47195713f23fa330a38f3e178f134e34ddadbf724931",
+  "words": ""
+ },
+ {
+  "page": "litert-community/Ornith-1.0-9B",
+  "revision": "3b534487dd23b523d822db986ef196151fc81dd3",
+  "made_from": "Ornith-1.0-9B_mixed_int4.litertlm",
+  "made_from_sha256": "6dd6366eb836b025f03860331a7b02137ad0b2e69fa7221e0b56e1b67ab59566",
+  "file": "Ornith-1.0-9B_mixed_int4_gpu_composite_v0190.litertlm",
+  "bytes": "6025101312",
+  "sha256": "26234d3786ac38da2171f1bb32f228fab4c2d93d22728ba8c7ba84fcd2dae745",
+  "words": ""
+ },
+ {
+  "page": "litert-community/Ornith-1.0-9B",
+  "revision": "3b534487dd23b523d822db986ef196151fc81dd3",
+  "made_from": "Ornith-1.0-9B_mixed_int4.litertlm",
+  "made_from_sha256": "6dd6366eb836b025f03860331a7b02137ad0b2e69fa7221e0b56e1b67ab59566",
+  "file": "Ornith-1.0-9B_mixed_int4_gpu_composite_v0200.litertlm",
+  "bytes": "6025297920",
+  "sha256": "6395458b618fbfc92cbe81edd43c14a387514733898450b019644681603bb8e6",
+  "words": ""
+ },
+ {
+  "page": "litert-community/Ornith-1.5-9B",
+  "revision": "b5046be202cc5b053d5bd6335335f072f1bcdf9b",
+  "made_from": "Ornith-1.5-9B_int8.litertlm",
+  "made_from_sha256": "04d420cb65fb3a5c34ea7dc23543eadf724b74cd714871d26a8ede510a24665f",
+  "file": "Ornith-1.5-9B_int8_gpu_composite_v0190.litertlm",
+  "bytes": "9168551936",
+  "sha256": "a461e78574278f178d348b8fb83a9e4a8cb978728ce25a9dfcefe87e096061c6",
+  "words": ""
+ },
+ {
+  "page": "litert-community/Ornith-1.5-9B",
+  "revision": "b5046be202cc5b053d5bd6335335f072f1bcdf9b",
+  "made_from": "Ornith-1.5-9B_int8.litertlm",
+  "made_from_sha256": "04d420cb65fb3a5c34ea7dc23543eadf724b74cd714871d26a8ede510a24665f",
+  "file": "Ornith-1.5-9B_int8_gpu_composite_v0200.litertlm",
+  "bytes": "9168748544",
+  "sha256": "4ad578ede8f4d8c92889512c68a382bcbb1c2bfcea4e1cad4cc1b3d73f19e160",
+  "words": ""
+ },
+ {
+  "page": "litert-community/Ornith-1.5-9B",
+  "revision": "b5046be202cc5b053d5bd6335335f072f1bcdf9b",
+  "made_from": "Ornith-1.5-9B_mixed_int4.litertlm",
+  "made_from_sha256": "e6e1117b59b41f911d85b476019d2275463f60c55192370b4015118d377ad7f9",
+  "file": "Ornith-1.5-9B_mixed_int4_fp16_gpu_composite_v0200.litertlm",
+  "bytes": "6025592832",
+  "sha256": "55169d16d51b0b649c7b95e9b15a367be18c1378cec110a7545f3c4ee5d0647a",
+  "words": ""
+ },
+ {
+  "page": "litert-community/Ornith-1.5-9B",
+  "revision": "b5046be202cc5b053d5bd6335335f072f1bcdf9b",
+  "made_from": "Ornith-1.5-9B_mixed_int4.litertlm",
+  "made_from_sha256": "e6e1117b59b41f911d85b476019d2275463f60c55192370b4015118d377ad7f9",
+  "file": "Ornith-1.5-9B_mixed_int4_gpu_composite_v0190.litertlm",
+  "bytes": "6024806400",
+  "sha256": "fd8c56d1062d0cc473f6e181f70e461ec0f0140265a1946088f64a7a212a612d",
+  "words": ""
+ },
+ {
+  "page": "litert-community/Ornith-1.5-9B",
+  "revision": "b5046be202cc5b053d5bd6335335f072f1bcdf9b",
+  "made_from": "Ornith-1.5-9B_mixed_int4.litertlm",
+  "made_from_sha256": "e6e1117b59b41f911d85b476019d2275463f60c55192370b4015118d377ad7f9",
+  "file": "Ornith-1.5-9B_mixed_int4_gpu_composite_v0200.litertlm",
+  "bytes": "6025003008",
+  "sha256": "229d569b1fe6d761967b11503afa11955e52f8abaa86ef005ccf242c8b8e2c63",
+  "words": ""
+ },
+ {
+  "page": "litert-community/Qwen3.5-9B",
+  "revision": "aa524070d7d516ef52aea1099fff65a203851f02",
+  "made_from": "Qwen3.5-9B_int8.litertlm",
+  "made_from_sha256": "93b43cc888ab1d59de09acf5f72023ea7dd75657f90924c3d632e323e867cf9e",
+  "file": "Qwen3.5-9B_int8_gpu_composite_v0190.litertlm",
+  "bytes": "9168551936",
+  "sha256": "f2834e91fa1dbf72af07c9431674fab8f038b1892ef944c281a05b3a0c838b4b",
+  "words": ""
+ },
+ {
+  "page": "litert-community/Qwen3.5-9B",
+  "revision": "aa524070d7d516ef52aea1099fff65a203851f02",
+  "made_from": "Qwen3.5-9B_int8.litertlm",
+  "made_from_sha256": "93b43cc888ab1d59de09acf5f72023ea7dd75657f90924c3d632e323e867cf9e",
+  "file": "Qwen3.5-9B_int8_gpu_composite_v0200.litertlm",
+  "bytes": "9168748544",
+  "sha256": "ffb51b359d28bc024b2da0fd7197e5ad8f7d8b491c68cbe3ec150da1852ca798",
+  "words": ""
+ },
+ {
+  "page": "litert-community/Qwen3.5-9B",
+  "revision": "aa524070d7d516ef52aea1099fff65a203851f02",
+  "made_from": "Qwen3.5-9B_mixed_int4.litertlm",
+  "made_from_sha256": "52261a4bf8bf8f5a9da2a55373868da7c89fa083911ea571c71744a5d88222c4",
+  "file": "Qwen3.5-9B_mixed_int4_gpu_composite_v0190.litertlm",
+  "bytes": "6024806400",
+  "sha256": "abcc434c5cb37d38cd1bedf3e8495fe2befa46be4e34fbd3a53ea325c1d7b2ef",
+  "words": ""
+ },
+ {
+  "page": "litert-community/Qwen3.5-9B",
+  "revision": "aa524070d7d516ef52aea1099fff65a203851f02",
+  "made_from": "Qwen3.5-9B_mixed_int4.litertlm",
+  "made_from_sha256": "52261a4bf8bf8f5a9da2a55373868da7c89fa083911ea571c71744a5d88222c4",
+  "file": "Qwen3.5-9B_mixed_int4_gpu_composite_v0200.litertlm",
+  "bytes": "6025003008",
+  "sha256": "921388ae832dad358e3198a7db45f292095beb644cee8b719ee3aadd64565afc",
+  "words": ""
+ },
+ {
+  "page": "litert-community/MiniCPM-OCR-1.0",
+  "revision": "831d416586c010cee064d59304cefdf0bfcfad81",
+  "made_from": "MiniCPM-OCR-1.0-VL_int8.litertlm",
+  "made_from_sha256": "f4f40598fab918dee266dbc8ba24a8a05e30f48c9e916af29c2c8f3630388111",
+  "file": "MiniCPM-OCR-1.0-VL_int8_gpu_composite_v0200.litertlm",
+  "bytes": "1954926592",
+  "sha256": "0cf5d2ea35ed20ff9e8f337c47b825ac4d79008eff1c8b80ba16c3c9917fc6e7",
+  "words": ""
+ },
+ {
+  "page": "litert-community/MiniCPM-OCR-1.0",
+  "revision": "831d416586c010cee064d59304cefdf0bfcfad81",
+  "made_from": "MiniCPM-OCR-1.0-VL_int8vis.litertlm",
+  "made_from_sha256": "4f4b59f13ebebc3e2a735d60f630a7a74cd27d134806d37b692c3383d4f23c4c",
+  "file": "MiniCPM-OCR-1.0-VL_int8vis_gpu_composite_v0200.litertlm",
+  "bytes": "1546448896",
+  "sha256": "a09b66ce0bad339526f28ca07b06d542a5dbee1e869b879f60739abc41ac1088",
+  "words": ""
+ },
+ {
+  "page": "litert-community/MiniCPM-V-4.7-1B",
+  "revision": "2d13bd82bc47bf99f9c1b2b503660de7be3f8d54",
+  "made_from": "MiniCPM-V-4.7-1B-VL_int8.litertlm",
+  "made_from_sha256": "4c9c30b24a5e9187c36d1a45773dbb2c7f32a8ee8cb5788df97b8d14453bb140",
+  "file": "MiniCPM-V-4.7-1B-VL_int8_gpu_composite_v0200.litertlm",
+  "bytes": "2168207360",
+  "sha256": "f2bc23da169708bfe5b6186f10156cffc764e700d491187eac2b442abc5ac0dd",
+  "words": ""
+ },
+ {
+  "page": "litert-community/Qwen3.5-2B",
+  "revision": "cf17d600db0e261c0cd4fa7d29b74220f2219798",
+  "made_from": "Qwen3.5-2B_int8.litertlm",
+  "made_from_sha256": "c2438cb9c050220e667366b4beeca4daac56e693b226420674f53fc40f007c49",
+  "file": "Qwen3.5-2B_int8_fp16_gpu_composite_v0200.litertlm",
+  "bytes": "2043740160",
+  "sha256": "b3cb155924a5b60e82063bcfc1e3cdd14914ea58da6667b28ab633121f102e1b",
+  "words": "--form activations.fp16"
+ },
+ {
+  "page": "litert-community/OvisOCR3",
+  "revision": "dcc90c3e6e741f0b06d5dbcb8889d5b5b5ebd179",
+  "made_from": "OvisOCR3_int8.litertlm",
+  "made_from_sha256": "5f89306b58eb8c1e10abf6e426ea608a3e7d01a13276bc1553f78bcee3e252b0",
+  "file": "OvisOCR3_int8_gpu_v0200.litertlm",
+  "bytes": "1335656448",
+  "sha256": "7c1013dfd32dac1580cfe77a5b730c98465af8f1d8619dc80e368489a7831747",
+  "words": ""
+ },
+ {
+  "page": "mlboydaisuke/VisionPsy2-850M-LiteRT-LM",
+  "revision": "0480704ea916c2a102c6323c19bd7d1bec0f492d",
+  "made_from": "VisionPsy2-850M-VL_int8.litertlm",
+  "made_from_sha256": "33e8b9062f6fb16e065d9e7b9692511d13347198621c06afcdb19689eb3e1b05",
+  "file": "VisionPsy2-850M-VL_int8_gpu_composite_v0190.litertlm",
+  "bytes": "1303966384",
+  "sha256": "9ce68558358af032d7c98a3add3bfcb2eabba36f0f8748c62295863eab3bf009",
+  "words": ""
+ },
+ {
+  "page": "mlboydaisuke/VisionPsy2-850M-LiteRT-LM",
+  "revision": "0480704ea916c2a102c6323c19bd7d1bec0f492d",
+  "made_from": "VisionPsy2-850M-VL_int8.litertlm",
+  "made_from_sha256": "33e8b9062f6fb16e065d9e7b9692511d13347198621c06afcdb19689eb3e1b05",
+  "file": "VisionPsy2-850M-VL_int8_gpu_composite_v0200.litertlm",
+  "bytes": "1303966384",
+  "sha256": "487618594a1a0110d26ff03d3cf2b06649221b821defcfe36f429a0032afe447",
+  "words": ""
+ }
+]

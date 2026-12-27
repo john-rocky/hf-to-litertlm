@@ -70,6 +70,11 @@ class Commands(unittest.TestCase):
         self.assertEqual(said[0], f"its name    {self.new} is another file already; give this one a name of its own, so that neither is lost")
         self.assertEqual((any("mv" in line.split() for line in said), f"run {failed} --prompt" in said[1]), (False, True), said)
 
+    def test_a_file_that_followed_a_text_should_be_read(self):
+        said = "\n".join(next_steps.read_it("a file.litertlm"))
+        for words in ("fast.py pieces pieces.json --kinds en,", "fast.py read 'a file.litertlm' pieces.json new.json", "fast.py read GOOD.litertlm pieces.json good.json", "fast.py compare good.json new.json"):
+            self.assertIn(words, said)
+
     def test_a_file_that_only_a_gpu_can_judge(self):
         self.copy({"prefer_activation_type": "fp32"})
         code, text, _ = fast("file", self.old, self.new, "--threads", 2, "--form", "activations.fp16")

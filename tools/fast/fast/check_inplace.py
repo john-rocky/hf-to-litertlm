@@ -18,7 +18,7 @@ from .errors import Refused, Unusable
 from .fields import Place, chosen, content, known, numbers, open_graph, readers, schema
 from .folded import TURN, Parts
 from .forms import version
-from .pack import notes_about_model
+from .pack import MADE, notes_about_model
 from .skim import EFFECTS, MOE, NAMES
 
 PROMPT = "prefill"  # the runtime takes every graph for one that reads a prompt whose name begins so (llm_litert_compiled_model_executor.cc)
@@ -378,7 +378,7 @@ def compare_files(old, new, graph_of, claims, changed_notes={}, runtime="", *, c
     """`old` and `new` are open Containers, graph_of(container) the section with the edited graph, changed_notes what the header says about
     that section in place of the old notes. `runtime` is the release that the new file asks for, where an edit
     needs a later one. Everything else has to be equal."""
-    of_the_file = "uuid", "creation_timestamp"  # these two do not speak of the model
+    of_the_file = "uuid", "creation_timestamp", *MADE  # these do not speak of the model
     notes = [{k: v for k, v in c.system.items() if k not in of_the_file} for c in (old, new)]
     sections = old.sections, new.sections
     if checked_embedder:

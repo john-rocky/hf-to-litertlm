@@ -150,7 +150,7 @@ class Anew(unittest.TestCase):
             with self.subTest(sizes, cache=cache):
                 path.unlink(missing_ok=True)
                 tiny_file.write_tiny_file(path, cache=cache, prompts=sizes)
-                found, silent, too_long = check_answers.answers(path, threads=2)
+                found, silent, too_long, _ = check_answers.answers(path, threads=2)
                 self.assertEqual(too_long, [])
                 self.assertEqual(([task for task, *_ in found][7:], silent), ([check_answers.THROUGH + name for name in more], missing))
 
@@ -186,7 +186,7 @@ class Anew(unittest.TestCase):
                     lines += [{check_answers.GRAPHS: {"asked": graphs if wanted is None else wanted, "not_reached": ["prefill_2048"]}}]
                 return subprocess.CompletedProcess(command, 0, "\n".join(map(json.dumps, lines)), "")
 
-            with self.subTest(new=new, old=old), mock.patch("fast.check_answers.subprocess.run", side_effect=run):
+            with self.subTest(new=new, old=old), mock.patch("fast.check_answers._run_process", side_effect=run):
                 line = check_answers.compare_answers("old", "new", 4096, "cpu", 2)
                 self.assertEqual(line.passed, passed, line.sentence)
                 self.assertIn(words, line.sentence)

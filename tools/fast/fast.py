@@ -18,9 +18,11 @@
     python fast.py file  --form head.int4 --original PATH OLD NEW   round the original output weights to four bits
     python fast.py model MODEL NEW --bits 8 a file from the original model
     python fast.py test  OLD NEW            same weights? same answers?
+    python fast.py pieces, read, compare    has a file lost a language, or the thread in a text?
 
 Exit code: 0 done, or nothing to do · 1 a check failed or did not finish · 2 a file, an argument or a download can not be used
 3 not a model for this tool: one sentence says why, and nothing is written · 4 a fault of this tool
+compare: 0 clear · 1 something was lost · 2 the readings can not be compared · 3 open, read another set
 
 The file command uses the requested name when the required checks pass, with answer tests omitted under --no-test.
 It uses .failed.litertlm after a failure and .unchecked.litertlm when verification is incomplete.
@@ -43,7 +45,10 @@ BEFORE = "reading   the old file. A comparison of the whole graph with a plain d
 CAN_NOT = "This tool can not make this file faster; it stays as it is. "
 OTHERS = {
     "model": ("fast.model", "add_model_command", "write a file from the original model"),
-    "test": ("fast.check", "add_test_command", "compare a new file with the old one"),
+    "test": ("fast.check", "add_test_command", "compare a new file with the old file or the original model"),
+    "pieces": ("fast.pieces", "add_pieces_command", "fetch text for the command read"),
+    "read": ("fast.reading", "add_read_command", "how likely a file finds pieces of text"),
+    "compare": ("fast.beside", "add_compare_command", "lays readings side by side: has a file lost something?"),
 }
 
 
@@ -184,13 +189,14 @@ def write_and_test(a, plan, report):
     """True when all checks have passed, False when one failed, None when nothing is wrong so far: only a GPU can tell the rest, or the test was stopped."""
     from fast import progress
     from fast.new_file import named_by_result, waiting_name
+    from fast.origin import of_a_file
     from fast.pack import need_room
 
     size, waiting = plan.output_bytes(), waiting_name(a.new)
     temporary = report["needs"].get("with_test", {}).get("temporary_disk_bytes", max(size, report["input"]["bytes"]))
     need_room(a.new, size, 0 if a.no_test else temporary)
     progress.step("writing the new file")
-    report["output"] = plan.write(waiting)
+    report["output"] = plan.write(waiting, of_a_file(a, report["input"]["sha256"]))
     report["input"]["sections_checked_by_sha256"] = a.change.hashes if a.change else plan.hashes_checked
     with named_by_result(a.new, report["output"]):
         passed = report["output"]["passed"] = is_right(a, plan, waiting, report)
@@ -305,6 +311,10 @@ def main():
         return UNUSABLE
     for name in ONE_THREAD:
         os.environ.setdefault(name, "1")
+    if sys.argv[1:2] == ["model"]:
+        # The model command shares independent jobs across workers, including the column loop in text rounding.
+        for name in (*ONE_THREAD, "OMP_NUM_THREADS", "MKL_NUM_THREADS", "BLIS_NUM_THREADS"):
+            os.environ[name] = "1"
     from fast import interrupted
 
     a = arguments().parse_args()
@@ -313,7 +323,7 @@ def main():
         from fast.progress import told
 
         with told():
-            if getattr(a, "original", None) is not None or getattr(a, "keep_table", False) or "head.int4" in a.form:
+            if getattr(a, "original", None) is not None or getattr(a, "keep_table", False) or "head.int4" in getattr(a, "form", ()):
                 from fast.head4 import prepared
 
                 with prepared(a):

@@ -11,13 +11,16 @@ With --gpu both files also say how likely they find each token of an ordinary te
 and a small model may get no task right at all. When the two do not agree there, the old file on a CPU tells which of them is wrong."""
 import json
 import math
+import os
 import random
 import re
 import subprocess
 import sys
 import tempfile
+from contextlib import nullcontext
 from pathlib import Path
 
+from .check import _own_process
 from .check_file import File, Line
 from .check_stopped import TOO_SMALL, WORDS, NotFinished, Stopped, guarded, not_finished, raise_own_fault, was_stopped, why_stopped
 from .check_text import TEXT
@@ -53,10 +56,10 @@ ADAPTER = re.compile(r"Selected adapter: (.*?), arch=.*?adapterType=([^\n]*)")  
 
 
 def answers(path, backend="cpu", threads=8):
-    """([(task, what the file says, whether that is right)], [prompt graphs that did not run], [tasks that it has no room for]) for a single
-    file, such as one that was made from the original model."""
+    """([(task, what the file says, whether that is right)], [prompt graphs that did not run], [tasks that it has no room for], what ran it)
+    for a single file, such as one that was made from the original model."""
     context = min(File(path).decoder.slots(), CONTEXT[backend])
-    found, error, _ = _ask(path, context, backend, threads, ALL, None if backend == "cpu" else ())
+    found, error, adapter = _ask(path, context, backend, threads, ALL, None if backend == "cpu" else ())
     if error:
         raise (NotFinished if isinstance(error, Stopped) else Unusable)(f"The released runtime does not get through {path}: {error}")
     found.pop(NUMBERS, None)
@@ -64,7 +67,7 @@ def answers(path, backend="cpu", threads=8):
     if message := found.pop(TEMPLATE, None):
         raise Unusable(f"The released runtime can not use the chat template of {path}: {message}")
     too_long = [ALL_TASKS[n] for n in found.pop(TOO_LONG, [])]
-    return [(task, text, right) for task, (right, text) in found.items()], missing, too_long
+    return [(task, text, right) for task, (right, text) in found.items()], missing, too_long, adapter
 
 
 def needs_copies(old, slots, threads):
@@ -320,7 +323,7 @@ def _ask_once(path, context, backend, threads, tasks=ALL, graphs=()):
     scoring = isinstance(tasks, dict)
     command = [sys.executable, "-m", __name__, str(Path(path).resolve()), str(context), backend, str(threads), SCORE_NUMBERS if scoring else tasks]
     command += [json.dumps(graphs)] if graphs is None or graphs else []
-    done = subprocess.run(command, capture_output=True, text=True, cwd=Path(__file__).resolve().parents[1], input=json.dumps(tasks) if scoring else None)
+    done = _run_process(command, input=json.dumps(tasks) if scoring else None)
     raise_own_fault(done.returncode, done.stderr)
     adapter = _adapter(done.stderr)
     answers, beside, count = {}, {}, 0
@@ -351,6 +354,16 @@ def _ask_once(path, context, backend, threads, tasks=ALL, graphs=()):
     return None, kind(why_stopped(done.stderr, f"{errors[-1].strip()[:200]} (exit {done.returncode}, after {len(answers)} answers)")), adapter
 
 
+def _run_process(command, *, input=None):
+    # Keep the cache removable even if the answer process has to be killed.
+    with tempfile.TemporaryDirectory(prefix="fast-test-") as cache, _own_process(
+        command, stdin=subprocess.PIPE if input is not None else None, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, text=True, cwd=Path(__file__).resolve().parents[1], env=os.environ | {"FAST_TEST_CACHE": cache},
+    ) as process:
+        stdout, stderr = process.communicate(input)
+    return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
+
+
 def _main(path, context, backend, threads, tasks, graphs="[]"):
     import litert_lm as lm
 
@@ -365,7 +378,8 @@ def _main(path, context, backend, threads, tasks, graphs="[]"):
         # One library for both files: the runtime would choose it by the operators of the graph, and they round differently.
         where, more = lm.Backend.CPU(thread_count=int(threads)), {"enable_ynnpack": False, "enable_benchmark": True}
 
-    with tempfile.TemporaryDirectory(prefix="fast-test-") as cache, lm.Engine(
+    cache_dir = os.environ.get("FAST_TEST_CACHE")
+    with (nullcontext(cache_dir) if cache_dir else tempfile.TemporaryDirectory(prefix="fast-test-")) as cache, lm.Engine(
         path, backend=where, max_num_tokens=room, cache_dir=cache, **more
     ) as engine:
 

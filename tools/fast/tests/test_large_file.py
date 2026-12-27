@@ -14,7 +14,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE.parent), str(HERE)]
-from tiny_file import write_tiny_file  # noqa: E402
+from tiny_file import behind_the_header, write_tiny_file  # noqa: E402
 
 from fast import pack  # noqa: E402
 from fast.check_file import File  # noqa: E402
@@ -77,7 +77,7 @@ class LargeFile(unittest.TestCase):
         for old, path in ((self.small, new), (self.large, again)):
             code, text = fast("file", old, path, "--threads", 2)
             self.assertEqual(code, 0, text)
-        self.assertEqual(pack.digest_of(again), pack.digest_of(new))
+        self.assertTrue(behind_the_header(again) == behind_the_header(new))
         with_a_hole(new, apart)
         code, text = fast("test", self.large, apart, "--threads", 2)
         self.assertEqual(code, 0, text)

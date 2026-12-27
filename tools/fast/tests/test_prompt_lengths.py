@@ -16,7 +16,7 @@ from test_file import Folder, fast  # noqa: E402
 from test_front import WIDE, with_picture  # noqa: E402
 from test_inplace import OddDecoder  # noqa: E402
 from test_original import run_model, write_original  # noqa: E402
-from tiny_file import write_tiny_file  # noqa: E402
+from tiny_file import behind_the_header, write_tiny_file  # noqa: E402
 
 from fast import decoder, forms  # noqa: E402
 from fast.container import Container  # noqa: E402
@@ -127,7 +127,7 @@ class Written(Folder):
                 self.assertEqual("so it gets one for 512 and none for 1,024" in fast("look", self.old, "--why")[1], ends == 128)
 
     def test_a_fast_file_gets_them(self):
-        """From a file that is in the fast form but for these graphs, with the bytes that its old file gives."""
+        """From a file that is in the fast form but for these graphs, with the content that its old file gives."""
         write_tiny_file(self.old, prompts=(1024, 128), cache=2048)
         fast_one, other = self.folder / "fast.litertlm", self.folder / "other.litertlm"
         with kept():
@@ -138,7 +138,7 @@ class Written(Folder):
         self.assertEqual((look["form_before"]["prompt"].pop("prompt"), look["form"]["prompt"].pop("prompt"), look["form_before"]), (None, "lengths", look["form"]))
         for old, new in ((self.old, self.new), (fast_one, other)):
             self.assertEqual(fast("file", old, new, "--no-test")[0], 0)
-        self.assertEqual(self.new.read_bytes(), other.read_bytes())
+        self.assertTrue(behind_the_header(self.new) == behind_the_header(other))
 
     def test_with_another_attention(self):
         """The second round of a model with very low scores has them too, and a file of that round that lacks them keeps its attention without a test."""
@@ -151,7 +151,7 @@ class Written(Folder):
             Rewrite(self.old, ["prompt:attention.two_products"]).write(earlier)
         self.assertEqual(plan_for(earlier).lengths, ALL[1:])
         self.assertEqual(fast("file", earlier, later, "--no-test")[0], 0)
-        self.assertEqual(self.new.read_bytes(), later.read_bytes())
+        self.assertTrue(behind_the_header(self.new) == behind_the_header(later))
 
     def test_a_fault_in_an_added_graph(self):
         """Only one of the added graphs is written wrongly. The proof runs it and says so."""

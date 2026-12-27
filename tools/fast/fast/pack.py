@@ -37,6 +37,7 @@ VERSION = 1, 9, 0  # of the container: the one that knows sections of weights
 PAGE = 16384  # a section begins at a multiple of this
 ALIGN = 64  # and a matrix inside the section of weights at a multiple of this
 RUN = 1 << 26  # bytes that are held in memory at once
+MADE = "made_by", "made_from", "made_with"  # the notes of a new file about its making, written by origin.py
 FIRST_ID = 1 << 31  # outside weights are numbered from here
 JOINED = {"qkv": ("q", "k", "v"), "gu": ("gate", "up"), "qkv_bias": ("q_bias", "k_bias", "v_bias"),
           "zba": ("z", "b", "a"), "ba": ("b", "a")}

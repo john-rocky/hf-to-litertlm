@@ -1,0 +1,283 @@
+"""Rounds a matrix to 4 bits by its inputs: not the numbers of the matrix shall change little, but its products with the inputs of a real text.
+
+Process blocks in descending summed input energy. Round each column in turn and use the input statistics to compensate for its error
+in later columns. For each scale candidate, round the whole block and measure the effect of the error on the matrix product.
+
+Factor the regularized input statistics H as R * R^T with R upper triangular. The row error is the squared norm of d * R, where d is the
+rounded row minus the original. Entry j depends only on the columns up to j, so each column can be rounded to minimize its entry.
+Rows do not depend on each other. With the same blocks the file has the form and the size that any other search gives."""
+import mmap
+import signal
+import tempfile
+import time
+from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
+from contextlib import contextmanager, nullcontext
+from functools import partial
+from multiprocessing import get_context
+from pathlib import Path
+
+import numpy as np
+
+from .errors import Unusable
+from .quantize import LARGEST_BLOCK_SCALE, LEAST, Rounded, as_stored, check_width, weights_per_scale
+from .record import Matrix
+from .text_inputs import GROUPS, Reading
+
+# Fractions of the largest adjusted weight magnitude divided by seven, with a floor on the magnitude.
+PARTS = np.array([1.0, 0.94, 0.88, 0.82, 0.76, 0.7, 0.64, 0.58, 0.52], "f4")
+FITS = 2  # refit attempts, each kept only if it lowers the error
+BATCH = 4  # blocks whose losses are passed on together to the columns behind them
+ROWS = 512  # rows that a worker takes at once by default
+STEP = 8  # use a matrix product to pass the losses of these columns to the rest
+CLIPS = np.linspace(1.0, 0.3, 29, dtype="f4")
+FACTORS = np.array([0.9, 1.0, 1.1], "f4")
+# Fraction of the mean diagonal added to each diagonal entry of H: at least, at most.
+DOUBT = 0.1, 1.0
+
+
+class Inputs:
+    """What the rounding needs to know about the inputs of a group of matrices: the order of the columns, and R."""
+
+    def __init__(self, h, block, doubt):
+        self.block, size = block, h.diagonal()
+        width = block or 1
+        blocks = np.argsort(-size.reshape(-1, width).sum(1), kind="stable")
+        self.blocks, self.order = blocks, (blocks[:, None] * width + np.arange(width)).ravel()
+        h = h[np.ix_(self.order, self.order)]
+        size = h.diagonal().copy()
+        size[size <= 0] = 1  # a column that never got an input
+        self.size = size
+        np.fill_diagonal(h, size + np.float32(doubt) * size.mean())
+        try:
+            self.root = np.linalg.cholesky(h[::-1, ::-1])[::-1, ::-1].astype("f4", order="C")
+        except np.linalg.LinAlgError:
+            raise Unusable("Could not factor the matrix of input statistics for text rounding. Retry with --rounding plain.") from None
+
+
+def try_scales(w, owed, root, scale, step=STEP):
+    """Rounds a block, column by column, with every scale. w and owed are [columns, 1, rows], scale [tries, rows].
+    `owed` is what the columns before have left in the entries of this block. Returns codes [columns, tries, rows] and the error of each try."""
+    n = len(w)
+    left = np.repeat(owed, len(scale), 1)
+    codes, error, codes_error = np.empty_like(left), np.zeros_like(scale), np.empty_like(scale)
+    lost = np.empty((min(n, step), *scale.shape), "f4")
+    for a in range(0, n, step):
+        z = min(a + step, n)
+        for j in range(a, z):
+            q = np.divide(left[j], -root[j, j], out=codes[j])
+            q += w[j]
+            q /= scale
+            np.rint(q, out=q)
+            q.clip(-8, 7, out=q)
+            d = np.multiply(q, scale, out=lost[j - a])
+            d -= w[j]
+            np.multiply(d, root[j, j], out=codes_error)
+            codes_error += left[j]
+            codes_error *= codes_error
+            error += codes_error
+            if j + 1 < z:
+                left[j + 1 : z] += d * root[j, j + 1 : z, None, None]
+        if z < n:
+            left[z:] += (root[a:z, z:].T @ lost[: z - a].reshape(z - a, -1)).reshape(left[z:].shape)
+    return codes, error
+
+
+def round_block(w, owed, root):
+    """codes [columns, rows] and scales [rows] of a block, w and owed [columns, rows]."""
+    rows = np.arange(w.shape[1])
+    wanted = np.abs(w - owed / root.diagonal()[:, None]).max(0)
+    tried = as_stored(np.maximum(wanted, LEAST) / np.float32(7) * PARTS[:, None])
+    codes, error = try_scales(w[:, None], owed[:, None], root, tried)
+    best = error.argmin(0)
+    codes, scale, least = codes[:, best, rows], tried[best, rows], error[best, rows]
+    goal = root.T @ w - owed
+    for _ in range(FITS):
+        seen = root.T @ codes
+        size = (seen * seen).sum(0)
+        fitted = as_stored(np.where(size > 0, (seen * goal).sum(0) / np.maximum(size, LEAST), scale).astype("f4"))
+        others, error = try_scales(w[:, None], owed[:, None], root, fitted[None])
+        better = error[0] < least
+        codes[:, better], scale, least = others[:, 0, better], np.where(better, fitted, scale), np.where(better, error[0], least)
+    return codes, scale
+
+
+def round_rows(w, inputs):
+    """codes [rows, columns] as signed bytes and scales [rows, blocks] of some rows of a matrix."""
+    # Keep the same matrix-product shape even for a short job. Otherwise a BLAS remainder
+    # kernel can accumulate a row differently and change a code at a rounding tie.
+    parts = []
+    for start in range(0, len(w), ROWS):
+        x = w[start : start + ROWS]
+        count = len(x)
+        if count < ROWS:
+            x = np.pad(x, ((0, ROWS - count), (0, 0)))
+        codes, scales = rows_in_order(x, inputs)
+        parts.append((codes[:count], scales[:count]))
+    if len(parts) == 1:
+        return parts[0]
+    codes, scales = zip(*parts)
+    return np.concatenate(codes), np.concatenate(scales)
+
+
+def rows_in_order(w, inputs):
+    block, root = inputs.block, inputs.root
+    if not block:
+        return whole_rows(w, inputs)
+    w = w[:, inputs.order]
+    owed, codes = np.zeros_like(w), np.empty(w.shape, "i1")
+    scales = np.empty((len(w), len(inputs.blocks)), "f4")
+    step = BATCH * block
+    for a in range(0, w.shape[1], step):
+        z = min(a + step, w.shape[1])
+        lost = np.empty((len(w), z - a), "f4")
+        for i in range(a, z, block):
+            here, n = slice(i, i + block), i // block
+            q, s = round_block(w[:, here].T.copy(), owed[:, here].T.copy(), root[here, here])
+            codes[:, inputs.order[here]], scales[:, inputs.blocks[n]] = q.T, s
+            d = lost[:, i - a : i - a + block] = q.T * s[:, None] - w[:, here]
+            owed[:, i + block : z] += d @ root[here, i + block : z]
+        owed[:, z:] += lost @ root[a:z, z:]
+    return codes, scales
+
+
+def whole_rows(w, inputs):
+    """Choose one scale for a row in column order, by the errors in the diagonal and then in the whole product."""
+    w = np.ascontiguousarray(w[:, inputs.order].T)
+    plain = np.maximum(np.abs(w).max(0), LEAST) / np.float32(7)
+    best, least = plain, np.full(len(plain), np.inf, "f4")
+    for clip in CLIPS:
+        scale = plain * clip
+        d = w / scale
+        np.clip(np.rint(d, out=d), -8, 7, out=d)
+        d *= scale
+        d -= w
+        d *= d
+        loss = inputs.size @ d
+        better = loss < least
+        best, least = np.where(better, scale, best), np.where(better, loss, least)
+    tried = best[None] * FACTORS[:, None]
+    codes, error = try_scales(w[:, None], np.zeros_like(w[:, None]), inputs.root, tried, step=32)
+    choice, rows = error.argmin(0), np.arange(w.shape[1])
+    out = np.empty(w.T.shape, "i1")
+    out[:, inputs.order] = codes[:, choice, rows].T
+    return out, tried[choice, rows, None]
+
+
+def some_rows(start, weights, inputs, batch, root_file=None):
+    w = weights.rows(start, min(batch, weights.shape[0] - start))
+    if root_file is None:
+        codes, scales = round_rows(w, inputs)
+    else:
+        # Map the same factor in every worker. Only the small arrays of column information go through the pool.
+        with root_file.open("rb") as file, mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as root:
+            inputs.root = np.ndarray((len(inputs.order), len(inputs.order)), "f4", buffer=root)
+            try:
+                codes, scales = round_rows(w, inputs)
+            finally:
+                inputs.root = None
+    if not np.isfinite(scales).all() or inputs.block and scales.max() > LARGEST_BLOCK_SCALE:
+        raise Unusable(f"{weights.name} holds values that are not finite numbers, or too large for the chosen scales.")
+    return ((codes[:, 0::2] & 15) | (codes[:, 1::2] << 4)).view("u1"), scales.astype("<f2" if inputs.block else "<f4")
+
+
+def round_matrix(weights, inputs, pool, batch=None, root_file=None):
+    """(codes, two values a byte; scales as they are stored) of a whole matrix. `weights` has a shape and rows(start, count)."""
+    return next(round_group([weights], inputs, pool, batch, root_file))
+
+
+def round_group(weights, inputs, pool, batch=None, root_file=None):
+    """Keep the workers busy even when several small matrices have the same inputs."""
+    batch = batch or ROWS
+    some = partial(some_rows, inputs=inputs, batch=batch, root_file=root_file)
+    runs = [range(0, w.shape[0], batch) for w in weights]
+    parts = iter(pool.map(some, (start for run in runs for start in run), (w for w, run in zip(weights, runs) for _ in run)))
+    for run in runs:
+        codes, scales = zip(*(next(parts) for _ in run))
+        yield np.concatenate(codes), np.concatenate(scales)
+
+
+class Kept(Matrix):
+    """A rounded matrix. `stored` are its codes, a part of a file without a name that goes away with the command."""
+
+    bits = 4
+
+    def __init__(self, stored, scales, block):
+        self.shape, self.stored, self.found = (len(stored), 2 * stored.shape[1]), stored, scales
+        self.block, self.scale_bits = block, 16 if block else 32
+
+    def codes(self, start, count):
+        return self.stored[start : start + count].tobytes()
+
+    def scales(self, start, count):
+        return self.found[start : start + count].tobytes()
+
+
+@contextmanager
+def own_workers(threads):
+    """Python processes for the rounding. Ctrl-C reaches them too, but only this process answers it."""
+    with ProcessPoolExecutor(threads, mp_context=get_context("spawn"), initializer=signal.signal, initargs=(signal.SIGINT, signal.SIG_IGN)) as jobs:
+        try:
+            yield jobs
+        except BrokenProcessPool:
+            raise Unusable("The system ended a process that rounded the weights, often because memory ran out. Try fewer threads.") from None
+        except BaseException:
+            jobs.shutdown(cancel_futures=True)
+            raise
+
+
+def doubt(inputs, tokens):
+    """A wide matrix learns little about each input from a short text, so its numbers are trusted less."""
+    least, most = DOUBT
+    return min(most, max(least, (4 * inputs / tokens) ** 2))
+
+
+def rounded_by_inputs(original, pieces, pool, folder, tell, scales="32", table=8, timings=None, threads=1):
+    """Round the products by their inputs and keep their codes in `folder` until the new file is written."""
+    weights, made, waiting = original.weights, {}, {}
+    last = {id(w): name for name, w in weights.items() if name != "embed"}  # some models run their layers several times: where a matrix comes last
+    for name, w in weights.items():
+        if name != "embed" or table == 4:
+            check_width(w.shape[1], weights_per_scale(scales, name))
+    read, rounded, tokens = 0., 0., sum(map(len, pieces))
+    # Separate interpreters can run the little steps of the column loop at the same time.
+    # A persistent pool of spawned workers also works on systems that cannot fork.
+    workers = own_workers(threads) if threads > 1 and weights["head"].shape[0] >= 4 * ROWS else nullcontext(pool)
+    with tempfile.TemporaryDirectory(dir=folder) as scratch, tempfile.TemporaryFile(dir=folder) as file, tempfile.TemporaryFile(dir=folder) as sums, workers as jobs:
+        root_file = Path(scratch) / "root" if jobs is not pool else None
+        reading = Reading(original, pieces, pool, tell)
+        began = time.monotonic()
+        for layer, group, total in reading:
+            read += time.monotonic() - began
+            began = time.monotonic()
+            front = "" if layer is None else f"{layer}."
+            names = [front + role for role, of in GROUPS.items() if of == group]
+            first = id(weights[names[0]])
+            if first in waiting:
+                total.add_saved(sums, waiting[first])
+            if last[first] != names[0]:
+                total.save(sums, waiting.setdefault(first, sums.seek(0, 2)))
+                read += time.monotonic() - began
+                began = time.monotonic()
+                continue
+            tell(f"rounding {group} of layer {layer + 1}" if front else "rounding the matrix that gives the scores")
+            passes = sum(w is weights[names[0]] for name, w in weights.items() if name != "embed")  # more than one where the layers run twice
+            inputs = Inputs(total.whole(), weights_per_scale(scales, names[0]), doubt(weights[names[0]].shape[1], tokens * passes))
+            if root_file is not None:
+                inputs.root.tofile(root_file)
+                inputs.root = None
+            products = round_group([weights[name] for name in names], inputs, jobs, root_file=root_file)
+            for name, (codes, found) in zip(names, products, strict=True):
+                made[id(weights[name])] = file.tell(), codes.shape, found, inputs.block
+                codes.tofile(file)
+            rounded += time.monotonic() - began
+            began = time.monotonic()
+        file.flush()
+        stored = np.memmap(file, "u1", "r")
+    if timings is not None:
+        timings.update(reading_text=round(read, 1), rounding_matrices=round(rounded, 1),
+                       decoder=round(reading.forward_seconds, 1), input_sums=round(reading.sum_seconds, 1))
+    made = {key: Kept(stored[at : at + shape[0] * shape[1]].reshape(shape), found, block) for key, (at, shape, found, block) in made.items()}
+    embed = weights["embed"]
+    token_table = made[id(embed)] if table == 4 and embed is weights["head"] else Rounded(embed, table, pool, weights_per_scale(scales, "embed") if table == 4 else 0, "error")
+    return {name: token_table if name == "embed" else made[id(w)] for name, w in weights.items()}

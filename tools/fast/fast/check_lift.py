@@ -3,6 +3,7 @@
 Names identify candidates only. Each intermediate must be private, each scalar constant, and the recovered scales must
 need exactly the power that was taken out. The existing checks then compare those scales and the untouched integer bytes.
 """
+import copy
 from collections import Counter
 
 import numpy as np
@@ -191,8 +192,6 @@ class Restored:
 
 def for_weights(old, new):
     """A private view for the weights comparison. The line logits still runs the actual operators and scales."""
-    import copy
-
     from .container import Container
 
     before, after = Container(old.path), Container(new.path)
@@ -201,7 +200,20 @@ def for_weights(old, new):
     form = precision.changed_form(original.items.get(precision.NOTE), section.items.get(precision.NOTE))
     if not form or (form == precision.FORM and not precision.fact(original)):
         return new
-    restored = Restored(open_graph(after, section))
+    return _view(new, Restored(open_graph(after, section)))
+
+
+def without_lift(file):
+    """The same view of any file: when names in its graph speak of lifted scales, every factor has to be undone, and is taken out."""
+    from .container import Container
+
+    here = Container(file.path)
+    graph = open_graph(here, next(s for s in here.sections if s.begin == file.decoder.begin))
+    names = (t.name or b"" for sub in read_tables(graph).subgraphs for t in sub.tensors)
+    return _view(file, Restored(graph)) if any(n.startswith(PREFIX) or n.endswith((b"_lifted0", b"_lifted1", b"_lifted2")) for n in names) else file
+
+
+def _view(new, restored):
     if not restored.rows:
         return new
     view = copy.copy(new)

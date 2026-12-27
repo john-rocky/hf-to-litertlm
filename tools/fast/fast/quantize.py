@@ -51,13 +51,13 @@ def squared_error(x, scale):
     return error.sum(1, keepdims=True)
 
 
-def search_scale(x, plain):
+def search_scale(x, plain, stored=as_stored):
     """The scale of every block that leaves the least squared error. x is [blocks, columns], plain [blocks, 1].
 
     Parts of the plain scale are tried first. Then the codes of the best one are kept, and the scale that fits these codes best,
     sum(codes * x) / sum(codes * codes), takes its place wherever that lowers the error.
     """
-    best = as_stored(plain * np.float32(PARTS[0]))
+    best = stored(plain * np.float32(PARTS[0]))
     least = squared_error(x, best)
 
     def keep_better(scale):
@@ -67,12 +67,12 @@ def search_scale(x, plain):
         best, least = np.where(better, scale, best), np.where(better, error, least)
 
     for part in PARTS[1:]:
-        keep_better(as_stored(plain * np.float32(part)))
+        keep_better(stored(plain * np.float32(part)))
     for _ in range(IMPROVEMENTS):
         codes = block_codes(x, best)
         size = (codes * codes).sum(1, keepdims=True)
         fitted = (codes * x).sum(1, keepdims=True) / np.maximum(size, np.float32(1))
-        keep_better(as_stored(np.where(size > 0, fitted, best)))
+        keep_better(stored(np.where(size > 0, fitted, best)))
     return best
 
 
@@ -108,19 +108,38 @@ def row_scales(w):
 def block_scales(w, block, search):
     """Use "error" for the lowest squared error among tried scales, and "bounded" to keep that choice only if it passes the half-step test.
     Use "clip" for the runtime's clipping search. With None, floor the largest absolute block value, divide by seven, and convert to the stored scale."""
-    x = w.reshape(-1, block)
+    x = w.reshape(-1, block or w.shape[1])
+    stored = as_stored if block else lambda scale: scale
     largest = np.maximum(np.abs(x).max(1, keepdims=True), LEAST)
     if search == "clip":
         largest = np.minimum(largest, search_clip(x))
     plain = largest / np.float32(7)
-    scale = search_scale(x, plain) if search == "error" else as_stored(plain)
+    scale = search_scale(x, plain, stored) if search == "error" else stored(plain)
     if search == "bounded":
         # The ordinary search can trade a clipped outlier for less error elsewhere.
         # Keep its choice wherever even the outlier is within half a step.
-        best = search_scale(x, plain)
+        best = search_scale(x, plain, stored)
         fits = (x.max(1, keepdims=True) <= 7.5 * best) & (x.min(1, keepdims=True) >= -8.5 * best)
         scale = np.where(fits, best, scale)
     return scale.reshape(len(w), -1)
+
+
+def weights_per_scale(scales, name):
+    """How many weights of this matrix share one scale, 0 = the whole row. `mixed` leaves 32 to the two matrices in front of the
+    activation: with one scale a row in these two as well, MiniCPM5-2B read texts that the rounding had not seen clearly worse."""
+    role = name.rpartition(".")[2]
+    if isinstance(scales, dict):  # of blocks.py
+        return scales[role]
+    if scales == "mixed":
+        return 32 if role in ("gate", "up") else 0
+    return 0 if scales == "row" else int(scales)
+
+
+def check_width(columns, block):
+    if block and columns % block:
+        raise Refused(f"A matrix has {columns} columns, and {block} weights cannot share a scale there. Use --rounding text without --scales: it takes a number that fits each width.")
+    if columns % 2:
+        raise Refused(f"A matrix has {columns} columns; 4 bits need an even width. Use --bits 8.")
 
 
 class Rounded(Matrix):
@@ -133,10 +152,10 @@ class Rounded(Matrix):
         self.weights, self.shape, self.bits, self.block, self.search = weights, weights.shape, bits, block, search
         self.scale_bits = 16 if block else 32
         self.pool, self.found = pool, None
-        if (bits, bool(block)) not in ((8, False), (4, True)):
-            raise ValueError("8 bits go with one scale a row, 4 bits with one scale a block")
-        if block and self.shape[1] % block:
-            raise Refused(f"A matrix has {self.shape[1]} columns; 4 bits need a multiple of {block}. Use --bits 8.")
+        if bits == 4:
+            check_width(self.shape[1], block)
+        elif bits != 8 or block:
+            raise ValueError("8 bits go with one scale a row")
 
     def runs(self, start, count):
         step = max(1, RUN // self.shape[1])
@@ -144,7 +163,7 @@ class Rounded(Matrix):
 
     def find_scales(self, run):
         w = self.weights.rows(*run)
-        scales = block_scales(w, self.block, self.search) if self.block else row_scales(w)
+        scales = block_scales(w, self.block, self.search) if self.bits == 4 else row_scales(w)
         if not np.isfinite(scales).all():
             raise Unusable(f"{self.weights.name} holds values that are not finite numbers.")
         if self.block and scales.max() > LARGEST_BLOCK_SCALE:
@@ -171,14 +190,14 @@ class Rounded(Matrix):
         return b"".join(self.pool.map(self.round_run, self.runs(start, count)))
 
 
-def rounded(weights, bits, pool, search="error"):
-    """{name: Matrix} for {name: weights}. With 4 bits every matrix of a product has blocks of 32; the token table keeps 8 bits.
+def rounded(weights, bits, pool, search="error", scales="32", table=8):
+    """{name: Matrix} for {name: weights}, using the requested size of scale and token table.
 
     Two names for the same weights get the same Matrix as long as they have the same bits: a tied table is stored once.
     """
     made = {}
     for name, w in weights.items():
-        small = bits == 4 and name != "embed"
+        small = bits == 4 and (name != "embed" or table == 4)
         key = id(w), small
-        made[key] = made.get(key) or Rounded(w, 4 if small else 8, pool, 32 if small else 0, search if small else None)
+        made[key] = made.get(key) or Rounded(w, 4 if small else 8, pool, weights_per_scale(scales, name) if small else 0, search if small else None)
         yield name, made[key]

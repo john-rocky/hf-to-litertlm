@@ -12,6 +12,7 @@ from argparse import ArgumentParser
 from contextlib import redirect_stdout
 from io import StringIO
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 import numpy as np
@@ -423,10 +424,21 @@ class Runtime(Folder):
                 self.assertEqual(line.passed, passed)
                 self.assertIn(words, line.sentence)
         for found, too_long, words in (([("a", "b", True)], ["c"], "1 of 1 small tasks are right on a CPU; 1 left out, because the file has no room"), ([], ["c"], "not asked: the file has no room")):
-            with mock.patch("fast.check_answers.answers", return_value=(found, [], too_long)):
+            with mock.patch("fast.check_answers.answers", return_value=(found, [], too_long, None)):
                 line = judge_answers("file", 1)
                 self.assertTrue(line.passed)
                 self.assertIn(words, line.sentence)
+
+    def test_a_gpu_is_asked_as_well(self):
+        """The last line tells the verdict that a real GPU has answered. A software driver is none."""
+        file = SimpleNamespace(path="file", rounding="text", only_on_a_gpu=False)
+        for software in (False, True):
+            adapter = {"name": "a name", "software": software}
+            with self.subTest(software=software), mock.patch("fast.check_answers.answers", return_value=([("a", "b", True)], [], [], adapter)) as asked:
+                line = judge_answers(file.path, 1, "gpu")
+                self.assertEqual(asked.call_args.args, ("file", "gpu", 1))
+                self.assertEqual(line.details.get("gpu", False), not software)
+                self.assertIn("a name", line.sentence)
 
     def test_too_few_places_show_nothing(self):
         said = json.dumps({"tokens": [5] * 216, "places": [24, 216], "picks": ["a", "b"]})

@@ -162,10 +162,10 @@ class InPlace:
             return PAGE + sum(PAGE + (self.plan.lifts.size if s is self.plan.section else s.end - s.begin) for s in self.container.sections)
         return self.container.source.size + PAGE
 
-    def write(self, path):
+    def write(self, path, origin={}):
         self.hashes_checked = self.container.check_hashes()
         parts = [(kind, notes, lambda data=data: data if isinstance(data, list) else [data]) for kind, notes, data in self.plan.sections]
-        return write_sections(path, parts, self.container.system, self.container.version)
+        return write_sections(path, parts, self.container.system | origin, self.container.version)
 
     def compare(self, path, *, checked_embedder=False):
         """The proof on the finished file: the structure, every section and every number."""

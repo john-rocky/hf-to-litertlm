@@ -8,6 +8,7 @@ order is then left to the line logits."""
 import copy
 import hashlib
 import mmap
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
@@ -21,11 +22,16 @@ OLDEST = "min_runtime_version"  # the only setting that a new graph may change, 
 STEPS = {1: "the matrix behind the attention", 2: "gate and up", 3: "down", 4: "q, k and v"}
 
 
-def compare_weights(old, new, threads, *, checked_embedder=False):
-    from .check_lift import for_weights
+def compare_weights(old, new, threads, *, checked_embedder=False, related=True):
+    """`related`: one file was made from the other. Two files of one model that two programs have written are compared by their weights alone: their states may
+    have other names, their settings may differ, and one may keep rows in floats that the other holds rounded. The line tells the last two. Such a file has
+    prompt graphs of its own: each has to hold the matrices of its decode, all of them up to the last cache."""
+    from .check_lift import for_weights, without_lift
 
-    try:
-        new = for_weights(old, new)
+    named = lambda found: found if related else {name.rpartition("_")[2]: data for name, data in found.items()}
+
+    try:  # two programs may ask a GPU for other floats, and either may have lifted small scales for that
+        old, new = (old, for_weights(old, new)) if related else (without_lift(old), without_lift(new))
     except Refused as why:
         return Line(False, str(why))
     from .check_experts import fingerprints
@@ -47,17 +53,20 @@ def compare_weights(old, new, threads, *, checked_embedder=False):
     signs = set(changes_of_basis(old.decoder, "decode").values())
     if signs != set(changes_of_basis(new.decoder, "decode").values()):
         return Line(False, "the signs of the changes of basis differ")
-    filters = _filters(old.decoder, "decode", seen[old])
-    if filters != _filters(new.decoder, "decode", seen[new]):
+    filters = named(_filters(old.decoder, "decode", seen[old]))
+    if filters != named(_filters(new.decoder, "decode", seen[new])):
         return Line(False, "the convolution filters of decode differ in their bytes or their layers")
+    bare = 0
     for file in (old, new):
         if signs and any(set(changes_of_basis(file.decoder, name).values()) - signs for name in file.decoder.signatures):
             return Line(False, "a prompt graph changes the signs of a projection")
-        if filters and (file is new or seen[file]):
+        if filters and (file is new or seen[file] or not related):
             for signature in file.decoder.signatures:
                 if signature == "decode":
                     continue
-                for port, data in _filters(file.decoder, signature, seen[file]).items():
+                found = named(_filters(file.decoder, signature, seen[file]))
+                bare += not found
+                for port, data in found.items():
                     if data != filters.get(port):
                         return Line(False, f"the convolution filter for {port} of {signature} differs from that of decode")
         _refuse_other_matrices(file.decoder, seen[file] | expert_inputs[file])
@@ -65,32 +74,58 @@ def compare_weights(old, new, threads, *, checked_embedder=False):
     jobs = [(_words(place, reference), reference.get(place, []), decode.get(place, []), True) for place in sorted({*reference, *decode} - {TABLE})]
     jobs.append(("the tables of the token vectors", tables(old), tables(new), None))
     main = len(jobs)
-    for signature in new.decoder.signatures:
-        for place, stack in _by_place(new.decoder, signature).items():
-            known = {m.identity for m in decode.get(place, [])}
-            if place != TABLE and (more := [m for m in stack if m.identity not in known]):
-                # Usually a prompt graph reads the very matrices of decode. It may also leave out those that it does not need.
-                jobs.append((f"{signature}, {_words(place, reference)}", reference.get(place, []), more, False))
+    lacks = []
+    for file, own, whose in ((new, decode, ""),) if related else ((new, decode, ""), (old, reference, " of the old file")):
+        for signature in file.decoder.signatures:
+            places = _by_place(file.decoder, signature)
+            if not related:
+                lacks += [f"{signature}{whose}, {_words(place, reference)}: {n:,} rows of decode are missing" for place, n in _left_out(places, own)]
+            for place, stack in places.items():
+                known = {m.identity for m in own.get(place, [])}
+                if place != TABLE and (more := [m for m in stack if m.identity not in known]):
+                    # Usually a prompt graph reads the very matrices of decode. It may also leave out those that it does not need.
+                    jobs.append((f"{signature}{whose}, {_words(place, reference)}", (reference if related else own).get(place, []), more, False))
     with ThreadPoolExecutor(threads) as pool:
-        results = list(pool.map(lambda job: _tables(*job[1:3]) if job[3] is None else _match(*job[1:]), jobs))
-        wrong = [f"{name}: {reason}" for (name, *_), (reason, _) in zip(jobs, results) if reason]
+        results = list(pool.map(lambda job: _tables(*job[1:3]) if job[3] is None else _match(*job[1:], related), jobs))
+        wrong = [f"{name}: {reason}" for (name, *_), (reason, *_) in zip(jobs, results) if reason] + lacks
         changed = _changed_settings(old, new)
-        wrong += _other_graphs(old, new, checked_embedder) + _tokenizer(old, new) + [f"the settings: {name} is not the old file's" for name in changed if name != OLDEST]
+        wrong += _other_graphs(old, new, checked_embedder or not related)  # two programs make this graph for other prompts; its table is compared above
+        if related:
+            wrong += _tokenizer(old, new) + [f"the settings: {name} is not the old file's" for name in changed if name != OLDEST]
         if wrong:
             return Line(False, wrong[0] + (f" (and {len(wrong) - 1} more)" if len(wrong) > 1 else ""), {"faults": wrong})
-        pairs = [pair for _, found in results[:main] for pair in found]
+        pairs = [pair for _, found, *_ in results[:main] for pair in found]
         before, after = pool.map(_digest, zip(*pairs))
-    rows = sum(m.rows for whole, _ in pairs for m, *_ in whole)
+    rows, there = sum(stop - start for whole, _ in pairs for _, start, stop in whole), sum(m.rows for _, stack, *_ in jobs[:main] for m in stack)
+    rounded = Counter(words for _, _, *told in results[:main] for words in told)
+    apart = Counter(words for _, _, *told in results[main:] for words in told)
     reordered = sum(len(parts) > 1 and any(stop - start < m.rows for m, start, stop in parts) for _, parts in pairs)
     note = f"; {reordered} of them with the rows in another order" if reordered else ""
+    note += "".join(f"; in {n} places {words}" for words, n in rounded.items())
+    note += "".join(f"; in {n} places of the prompt graphs {words}" for words, n in apart.items())
     note += f"; all {len(experts)} sets of routers and experts byte for byte" if experts else ""
     note += f"; all {len(filters)} convolution filters byte for byte" if filters else ""
+    note += f" in decode, none compared in {bare} prompt graphs of the two files" if filters and bare and not related else ""
     note += f"; changed settings: {', '.join(changed)}" if changed else ""
+    note += "; another tokenizer" if not related and _tokenizer(old, new) else ""
     return Line(
         True,
-        f"all {len(pairs)} matrices of the old file are in the new one, {rows:,} rows with their scales{note}",
-        {"matrices": len(pairs), "rows": rows, "sha256_of_the_weights": {"old": before, "new": after}, "reordered": reordered, "changed_settings": changed},
+        f"{'all ' if rows == there else ''}{len(pairs)} matrices of the old file are in the new one, {rows:,} rows with their scales{note}",
+        {"matrices": len(pairs), "rows": rows, "sha256_of_the_weights": {"old": before, "new": after}, "reordered": reordered, "rounded": dict(rounded), "changed_settings": changed},
     )
+
+
+def _left_out(places, decode):
+    """[(place, rows)]: what a prompt graph lacks of the matrices of decode. It writes every cache, so it needs all that stands in front of the last one. If it
+    goes on behind that, it has to hold everything in front of its own last place. Of the last place itself a part is enough: the keys and values."""
+    rows = lambda stack: sum({m.identity: m.rows for m in stack}.values())
+    order = lambda place: (place[0], place[1] if place[1] > 0 else -place[1] - 0.5)  # a change of basis stands in front of the matrix that it belongs to
+    seen, own = (sorted((place for place in side if place != TABLE), key=order) for side in (places, decode))
+    if not seen:
+        return []
+    end = max(order(seen[-1]), *(order(place) for place in own if place[0] < own[-1][0]))
+    found = [(place, rows(decode[place]) - rows(places.get(place, []))) for place in own if order(place) <= end]
+    return [(place, n) for place, n in found if n > 0 and (order(place) < end or place not in places)]
 
 
 def _channels(graph, tensor, expanded=None):
@@ -112,11 +147,17 @@ def _filters(graph, signature, seen):
     if not ports:
         return result
     for op in sub.operators:
+        if graph.name(op) == "SELECT_V2" and op.inputs[2] in ports:  # some graphs empty the state themselves in front of the first token
+            zeros = graph.stored(sub.tensors[op.inputs[1]])
+            if zeros is not None and not zeros.any():
+                ports[op.outputs[0]] = ports[op.inputs[2]]
         if graph.name(op) == "odml.short_conv_step":
             name, tensor = ports.get(op.inputs[1]), sub.tensors[op.inputs[2]]
             data = graph.stored(tensor)
             if name is None or name in result or data is None or tensor.type != TYPE.FLOAT32:
                 raise Refused(f"The short convolutions of {signature} need one constant filter per state.")
+            if tensor.shape[0] > 1:  # files for LiteRT-LM 0.19 keep the numbers of a channel side by side
+                data = np.ascontiguousarray(data.view("f4").reshape(int(tensor.shape[0]), -1).T).reshape(-1).view("u1")
             body = graph.model.subgraphs[op.builtinOptions2.decompositionSubgraphIndex]
             widened = {p.outputs[0]: p for p in body.operators if graph.name(p) == "DEQUANTIZE"}
             for part in body.operators:
@@ -160,12 +201,20 @@ def _digest(wholes):
     """One sha256 over the matrices in the order of the old file. Each is given by its parts, (matrix, first row, row behind the last)."""
     digest = hashlib.sha256()
     for parts in wholes:
-        for kind in ("codes", "scales", "bias"):
+        added = any(_added(matrix, start, stop).any() for matrix, start, stop in parts)
+        for kind in ("codes", "scales"):
             for matrix, start, stop in parts:
                 field = "raw_scales" if kind == "scales" and matrix.bits == 2 else kind
                 if (numbers := getattr(matrix, field)) is not None:
                     digest.update(numbers[start:stop].reshape(-1))
+        for matrix, start, stop in parts if added else ():
+            digest.update(_added(matrix, start, stop).reshape(-1))
     return digest.hexdigest()
+
+
+def _added(m, start, stop):
+    """What is added to the results of these rows: nothing and zeros are the same."""
+    return np.zeros((stop - start, 1), "<f4") if m.bias is None else (m.bias[start:stop] + 0).astype("<f4")
 
 
 def _by_place(graph, signature):
@@ -230,39 +279,99 @@ def _words(place, reference):
     return f"layer {layer - 1 if step < 4 else layer}, {STEPS.get(step, f'product {step} behind the attention')}"
 
 
-def _match(old, new, whole):
+def _match(old, new, whole, related=True):
     """Whole matrices first, single rows if that does not work. Returns what _cut returns."""
     reason, found = _cut(old, new, whole)
     if reason and old and new and (rows := _by_rows(old, new, whole)):
         return None, rows
+    if related or not (reason and old and new):
+        return reason, found
+    for old, new, told in ((old, new, []), (_idle(old), _idle(new), ["blocks that hold zeros alone have another scale, which changes no number"])):
+        if told and (rows := _by_rows(old, new, whole)):
+            return None, rows, *told
+        if whole and (rounded := _rounded(old, new)):
+            return None, *rounded, *told
+        if not whole:  # a prompt graph may cut its rows in another way, and add a bias by an operator of its own
+            bare, some = (any(_added(m, 0, m.rows).any() for m in side) for side in (new, old))
+            bare = some and not bare
+            old = [copy.copy(m) for m in old]
+            for m in old:
+                m.bias = None if bare else m.bias
+            rows = _by_rows(old, new, False, alone := ([], []))
+            if not alone[1]:
+                return None, rows, *told, *["the products add no bias, and whether another operator adds it is not checked"] * bare
     return reason, found
 
 
-def _by_rows(old, new, whole):
-    """For each old matrix itself and the rows of the new ones that are the same, or None if a row has no partner."""
-    if len({(m.columns, m.bits, layout(m), m.bias is None) for m in [*old, *new]}) > 1:
+def _idle(stack):
+    """These matrices with 0 for each scale whose block holds zeros alone. One that is not finite stays: zeros times it are no numbers."""
+    found = []
+    for m in stack:
+        if m.bits in (4, 8) and m.scales is not None:
+            m = copy.copy(m)
+            m.scales = np.where(m.codes.reshape(m.rows, m.scales.shape[1], -1).any(2) | ~np.isfinite(m.scales), m.scales, 0)
+        found.append(m)
+    return found
+
+
+def _by_rows(old, new, whole, alone=None):
+    """For each old matrix its rows and those of the new ones that are the same, or None if a row has no partner.
+    `alone`, two empty lists, takes the rows of the old and of the new matrices without a partner instead."""
+    if alone is None and len({(m.columns, m.bits, layout(m)) for m in [*old, *new]}) > 1:
         return None
+    added = {id(m): _added(m, 0, m.rows) for m in [*old, *new]}
 
     def row(m, i):
         scales = m.raw_scales if m.bits == 2 else m.scales
-        return b"".join(x[i].tobytes() for x in (m.codes, scales, m.bias) if x is not None)
+        return m.columns, m.bits, layout(m), b"".join(x[i].tobytes() for x in (m.codes, scales, added[id(m)]) if x is not None)
+
+    def add(runs, m, i):
+        if runs and runs[-1][0] is m and runs[-1][2] == i:
+            runs[-1] = m, runs[-1][1], i + 1
+        else:
+            runs.append((m, i, i + 1))
 
     places, found = {}, []
     for m in new:
         for i in range(m.rows):
             places.setdefault(row(m, i), []).append((m, i))
     for m in old:
-        parts = []
+        own, parts = [], []
         for i in range(m.rows):
-            if not (same := places.get(row(m, i))):
+            if same := places.get(row(m, i)):
+                add(own, m, i)
+                add(parts, *same.pop(0))
+            elif alone is None:
                 return None
-            other, n = same.pop(0)
-            if parts and parts[-1][0] is other and parts[-1][2] == n:
-                parts[-1] = other, parts[-1][1], n + 1
             else:
-                parts.append((other, n, n + 1))
-        found.append(([(m, 0, m.rows)], parts))
-    return None if whole and any(places.values()) else found
+                add(alone[0], m, i)
+        if own:
+            found.append((own, parts))
+    left = {(id(m), i) for same in places.values() for m, i in same}
+    if alone is None:
+        return None if whole and left else found
+    for m in new:
+        for i in range(m.rows):
+            if (id(m), i) in left:
+                add(alone[1], m, i)
+    return found
+
+
+def _rounded(old, new):
+    """What _by_rows returns and words for the other rows, if one file keeps those in floats and the other holds the same numbers rounded. Else None."""
+    found = _by_rows(old, new, True, alone := ([], []))
+    rough, fine = sorted((0, 1), key=lambda side: max((m.bits for m, _, _ in alone[side]), default=0))
+    rows = [[(m.columns, x.tobytes()) for m, start, stop in runs for x in _added(m, start, stop)] for runs in alone]
+    if not rows[0] or rows[0] != rows[1] or len({columns for columns, _ in rows[0]}) > 1:
+        return None
+    if any(m.bits > 8 for m, _, _ in alone[rough]) or any(m.bits < 16 for m, _, _ in alone[fine]):
+        return None
+    a, b = (np.concatenate([m.floats(start, stop) for m, start, stop in alone[side]]) for side in (rough, fine))
+    steps = np.concatenate([np.repeat(m.scales[start:stop], m.columns // m.scales.shape[1], axis=1) for m, start, stop in alone[rough]])
+    if not (np.abs(a.astype("f8") - b) <= 0.5001 * steps).all():  # also where one is no number
+        return None
+    bits = " or ".join(str(n) for n in sorted({m.bits for m, _, _ in alone[rough]}))
+    return found, f"{len(rows[0]):,} rows are floats in the {('old', 'new')[fine]} file and the same numbers rounded to {bits} bits in the {('old', 'new')[rough]} one"
 
 
 def _cut(old, new, whole):
@@ -321,7 +430,8 @@ def _difference(m, big, row):
             width = f"one scale per {block}-column block" if block else "one scale per row"
             layouts.append(f"{width}, {dtype.name}")
         return f"INT2 scale layouts differ ({layouts[0]} versus {layouts[1]})"
-    for what, a, b in (("numbers", m.codes, big.codes), ("scales", m.scales, big.scales), ("bias", m.bias, big.bias)):
+    added = [None, None] if m.bias is None and big.bias is None else [_added(m, 0, m.rows), _added(big, 0, big.rows)]
+    for what, a, b in (("numbers", m.codes, big.codes), ("scales", m.scales, big.scales), ("bias", *added)):
         if a is None and b is None:
             continue
         if a is None or b is None or a.shape[1] != b.shape[1]:

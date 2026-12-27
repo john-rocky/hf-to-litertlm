@@ -17,7 +17,8 @@ def runtime():
 
 
 def quoted(path):
-    return shlex.quote(str(path))
+    """A name as a shell takes it, and as no option of a command."""
+    return shlex.quote(f"./{path}" if str(path).startswith("-") else str(path))
 
 
 def try_it(new, old=None):
@@ -27,6 +28,16 @@ def try_it(new, old=None):
         yield f"time it     {runtime()} benchmark {quoted(new)} --backend gpu"
     else:
         yield f"time both   {runtime()} benchmark {quoted(old)} --backend gpu, then the same with {quoted(new)}; twice each"
+
+
+def read_it(new):
+    """For a file whose rounding followed a text: how to see what it lost. The checks of this tool find only gross faults."""
+    yield "read it     has it lost a language, or the thread in a longer text? Fetch text in the languages that it is made for, let this file and one"
+    yield "            that you trust read it, and lay the two side by side (GOOD.litertlm stands for the file that you trust):"
+    yield "            python fast.py pieces pieces.json --kinds en,novel,python,c"
+    yield f"            python fast.py read {quoted(new)} pieces.json new.json"
+    yield "            python fast.py read GOOD.litertlm pieces.json good.json"
+    yield "            python fast.py compare good.json new.json"
 
 
 def own_name(path):

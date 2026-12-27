@@ -23,6 +23,7 @@ LIMIT = re.compile(r"maxBufferSize|maxStorageBufferBindingSize|buffer size.{0,80
 MEMORY = tuple(word.lower() for word in WORDS if word != "DEADLINE_EXCEEDED") + ("outofmemory", "out_of_device_memory", "out_of_host_memory")
 PATH_NAMES = {"cpu": "a CPU", "metal": "Metal", "opencl": "OpenCL"}
 OPENED = "The GPU path of this machine opened the file whole"
+OPEN_CHECK = "the check opens: the released runtime opens the new file on its GPU path"
 NOW = "Keep the old file for this GPU and report the unsupported operators if this tool wrote the new one."
 
 
@@ -50,8 +51,8 @@ def reason_not_to_ask(arguments):
     return arguments.no_gpu
 
 
-def check_opens(old, new, gpu=False, no_gpu=False):
-    """Only blame the new file when the same probe gets an answer from the old one. `no_gpu` may be the reason in words. Without an old file a refusal has no verdict."""
+def check_opens(old, new, gpu=False, no_gpu=False, *, threads=None, asked=False):
+    """`asked`: the user wants the GPU, so the size of the file is no reason against it. Only blame the new file when the same probe gets an answer from the old one. `no_gpu` may be the reason in words. Without an old file a refusal has no verdict."""
     def skip(sentence):
         return _line(Probe(None, sentence), None)
 
@@ -61,21 +62,23 @@ def check_opens(old, new, gpu=False, no_gpu=False):
         return skip("--gpu runs the GPU answer checks.")
     try:
         size = Path(new).stat().st_size
-        if (free := available()) is not None and size > free * 0.4:
+        if not asked and (free := available()) is not None and size > free * 0.4:
             return skip("the file is larger than 40 percent of available memory.")
     except OSError:
         return skip("the file could not be read for the GPU open check.")
 
     begin = time.monotonic()
-    progress.step("the check opens: the released runtime opens the new file on its GPU path", f"up to {_timeout(size):.0f} seconds")
-    probe = _probe(new, size)
+    if threads is None:
+        progress.step(OPEN_CHECK, f"up to {_timeout(size):.0f} seconds")
+    probe = _probe(new, size, threads)
     if probe.opened is False and old is None:
         reasons = "\n".join(f"          {reason}" for reason in probe.reasons)
         return _line(probe, begin, sentence=f"the GPU path of this machine refuses operators of this file, so use it on a CPU here.\n{reasons}")
     if probe.opened is False:
-        progress.step("the check opens: the released runtime tries the old file on its GPU path")
+        if threads is None:
+            progress.step("the check opens: the released runtime tries the old file on its GPU path")
         try:
-            before = _probe(old, Path(old).stat().st_size)
+            before = _probe(old, Path(old).stat().st_size, threads)
         except OSError:
             before = Probe(None, "the old file could not be read.")
         if before.opened:
@@ -91,12 +94,15 @@ def _timeout(size):
     return 180 + 60 * size / 1_000_000_000
 
 
-def _probe(path, size):
+def _probe(path, size, threads=None):
     command = [sys.executable, "-m", __name__, str(Path(path).resolve())]
+    env = os.environ | {"MESA_SHADER_CACHE_DISABLE": "true"}
+    if threads is not None:
+        env["LP_NUM_THREADS"] = str(threads)
     try:
         # Mesa has a shader cache of its own.
         with _own_process(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace",
-                          env=os.environ | {"MESA_SHADER_CACHE_DISABLE": "true"},
+                          env=env,
                           cwd=Path(__file__).resolve().parents[1]) as process:
             stdout, stderr = process.communicate(timeout=_timeout(size))
     except subprocess.TimeoutExpired as why:

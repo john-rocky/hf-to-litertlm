@@ -3,6 +3,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 import numpy as np
@@ -12,7 +13,7 @@ sys.path[:0] = [str(HERE.parent), str(HERE)]
 import tiny_file  # noqa: E402
 from tiny_file import OP, TYPE  # noqa: E402
 
-from fast import convolutions, read_lm, report, rewrite, rotation  # noqa: E402
+from fast import check_weights, convolutions, read_lm, report, rewrite, rotation  # noqa: E402
 from fast.check_file import File  # noqa: E402
 from fast.check_kernels import compare_kernels  # noqa: E402
 from fast.check_logits import Comparison  # noqa: E402
@@ -168,6 +169,25 @@ class Convolutions(unittest.TestCase):
         with mock.patch.object(tiny_file, "_Decoder", Mixed):
             tiny_file.write_tiny_file(self.old, layers=3, hidden=N, prompts=prompts, cache=128,
                                       form=form, wrong=wrong, damage=damage, **options)
+
+    def test_filter_by_channels(self):
+        """Files for LiteRT-LM 0.19 keep the four numbers of a channel side by side, newer ones all channels of a step, as every body does that has
+        the filter as well. The graphs of LFM2 choose zeros for the state themselves in front of the first token."""
+        steps, found = np.arange(4 * N, dtype="f4").reshape(4, N), []
+        nothing = np.zeros(1, "f4")
+        for numbers, shape, state, start in ((steps, (1, 4, N), 1, nothing), (steps.T, (N, 1, 4), 1, nothing), (steps, (1, 4, N), 7, nothing), (steps, (1, 4, N), 7, nothing + 1)):
+            choice = SimpleNamespace(kind="SELECT_V2", inputs=[5, 6, 1], outputs=[7])
+            op = SimpleNamespace(kind="odml.short_conv_step", inputs=[0, state, 2], outputs=[3], builtinOptions2=SimpleNamespace(decompositionSubgraphIndex=0))
+            sub = SimpleNamespace(operators=[choice, op], tensors={2: SimpleNamespace(shape=shape, type=check_weights.TYPE.FLOAT32, data=numbers), 6: SimpleNamespace(data=start)})
+            body = SimpleNamespace(operators=[SimpleNamespace(kind="DEPTHWISE_CONV_2D", inputs=[0, 1])], tensors={1: SimpleNamespace(data=steps)})
+            graph = SimpleNamespace(subgraph=lambda _, s=sub: s, ports=lambda _: ({"kv_cache_c_0": 1}, {}), name=lambda o: o.kind,
+                                    stored=lambda t: np.ascontiguousarray(t.data).reshape(-1).view("u1"), model=SimpleNamespace(subgraphs=[body]))
+            if start.any():  # the state is not emptied but filled with something else
+                with self.assertRaisesRegex(Refused, "one constant filter per state"):
+                    check_weights._filters(graph, "decode", set())
+                continue
+            found.append(check_weights._filters(graph, "decode", set()))
+        self.assertEqual(found, [{"kv_cache_c_0": steps.tobytes()}] * 3)
 
     def test_round_trip(self):
         for form in FORMS:

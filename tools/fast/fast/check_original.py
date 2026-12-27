@@ -6,11 +6,17 @@ kernels   a GPU can open the operators of the file, and what they tell it is wha
 logits    with every prompt graph and in every part of the cache the file computes what the plain decoder computes with the same numbers
 control   a copy of the graph with one wrong scale is refused by the line above
 limits    no score of an attention is so low that a GPU would take it for a hidden one; a CPU has no such limit, so no other line can see it
-prompts   the released runtime writes for every conversation what the author's chat template writes in the transformers library, and it takes a
+prompts   the released runtime writes for the conversations of this test what the author's chat template writes in the transformers library, and it takes a
           second question
 agreement how often the released runtime picks the next word that the original picks; only a gross fault shows here
+products  only for weights that were rounded with a text: see check_products.py
+texts     only for weights that were rounded with a text: see check_texts.py
 answers   the runtime gets through the file and it says something. What it gets wrong is told and is no fault by itself, because a
-          small model, or one that knows no English, gets such things wrong in its original too
+          small model, or one that knows no English, gets such things wrong in its original too; with --gpu the GPU is asked as well
+replies   only on a GPU, for weights that were rounded with a text: see check_replies.py
+
+These lines find gross faults, not every one. Whether a rounding with a text lost a language they do not tell: a file with one scale a row can pass them all
+and still be weak in some kinds of text. The commands pieces, read and compare look for that.
 """
 import json
 import re
@@ -23,23 +29,52 @@ from . import progress
 from .check import run_lines
 from .check_advice import advised
 from .check_agreement import compare_agreement
-from .check_file import File, Line, Refused
+from .check_file import KIND, File, Line, Refused
+from .check_products import Products
+from .check_replies import compare_replies
 from .check_rounding import compare_with_original
-from .check_stopped import NotFinished, why_stopped
+from .check_stopped import TOO_SMALL, NotFinished, not_finished, was_stopped, why_stopped
+from .check_texts import compare_texts
 from .errors import Unusable
 
 
-def checks(path, chat, original, threads):
-    """Yields (name, Line). `original` is the read_hf.Original that the file was made from."""
-    for name, line in _lines(path, chat, original, threads):
+def checks(path, chat, original, threads, by_text=False):
+    """Yields (name, Line). `original` is the read_hf.Original that the file was made from. `by_text`: see check_rounding.py."""
+    for name, line in _lines(path, chat, original, threads, by_text):
         yield name, advised(name, line, model=True)
 
 
-def _lines(path, chat, original, threads):
+def checkpoint_lines(folder, file, gpu, threads, *, no_gpu=False):
+    """Run the same checks as the model command, using an original checkpoint on disk."""
+    from . import chat_template, metadata, read_hf
+    from .model import ends_told, opens_alone
+
+    if file.only_on_a_gpu:
+        raise Refused("Only a GPU may run this file, and the comparison with a checkpoint also asks a CPU.")
+    original = read_hf.read_model(folder, file.decoder.slots())
+    # Use the template in the file, which may have been supplied with --template.
+    section = next((s for s in file.sections if s[0] == KIND.LlmMetadataProto), None)
+    if section is None:
+        raise Refused("The file has no metadata with its chat template.")
+    _, _, begin, end = section
+    content = metadata.LlmMetadata.FromString(bytes(file.bytes[begin:end]))
+    tokenizer = metadata.Tokenizer(folder, original.config.vocab)
+    chat = chat_template.Chat(content.jinja_prompt_template, tokenizer.special)
+    yield from ends_told(checks(file.path, chat, original, threads, file.rounding == "text"))
+    line = opens_alone(file.path, no_gpu, asked=gpu)
+    yield "opens", line
+    if not gpu or not line.details.get("shown", True):
+        return
+    if file.rounding == "text":
+        yield "replies", compare_replies(file.path, original, threads)
+    yield "answers", judge_answers(file.path, threads, "gpu")
+
+
+def _lines(path, chat, original, threads, by_text):
     folder = original.weights["embed"].path.parent
     try:
         progress.step("the check weights")
-        yield "weights", compare_with_original(File(path), folder, threads)
+        yield "weights", compare_with_original(File(path), folder, threads, by_text)
         yield from run_lines("fast.check_model", Path(path).resolve(), folder.resolve(), original.config.cache, threads)
     except Refused as error:
         yield "graph", Line(False, f"these checks do not understand the file: {error}")
@@ -47,13 +82,25 @@ def _lines(path, chat, original, threads):
     progress.step("the check prompts")
     yield "prompts", compare_prompts(path, chat.cases())
     progress.step("the check agreement: the original model reads a text on this CPU", progress.BY_SIZE)
-    yield "agreement", compare_agreement(path, original, threads)
+    products = Products(File(path), original) if by_text else None
+    yield "agreement", compare_agreement(path, original, threads, products)
+    if products:
+        products.read(threads)
+        yield "products", products.line()
+        progress.step("the check texts: the original and the numbers of the file read short texts", progress.BY_SIZE)
+        try:
+            yield "texts", compare_texts(path, original, products, threads)
+        except MemoryError:
+            raise NotFinished("this computer has too little free memory for the check texts; fewer --threads need less") from None
     progress.step("the check answers: the released runtime answers on this CPU", progress.BY_SIZE)
     yield "answers", judge_answers(path, threads)
 
 
 def compare_prompts(path, cases):
-    written, error = written_prompts(path, cases)
+    try:
+        written, error = written_prompts(path, cases)
+    except NotFinished as why:
+        return not_finished(str(why), why.again)
     if error:
         return Line(False, f"the released runtime does not get through the file: {error}")
     written, second_question = written
@@ -67,18 +114,20 @@ def compare_prompts(path, cases):
     return Line(True, text + (f"; left out, because the file has no room for them: {' and '.join(left)}" if left else ", and takes a second question"), details)
 
 
-def judge_answers(path, threads):
-    from .check_answers import answers
+def judge_answers(path, threads, backend="cpu"):
+    from .check_answers import _place, answers
     from .prompt_graphs import not_reached
 
     try:
-        found, missing, too_long = answers(path, threads=threads)
+        found, missing, too_long, adapter = answers(path, backend, threads)
     except Unusable as error:
         return Line(False, str(error))
     details = {"tasks": [{"task": task, "new": text, "right": right} for task, text, right in found], "graphs_not_called": missing, "left_out": too_long}
+    place, gpu = _place(backend, adapter)
+    details |= {"gpu": True, "adapter": adapter} if gpu else {}
     if not found:
         return Line(True, "not asked: the file has no room for any of the small tasks", details | {"shown": False})
-    line = f"{sum(right for *_, right in found)} of {len(found)} small tasks are right on a CPU" + (f"; {not_reached(missing)}" if missing else "")
+    line = f"{sum(right for *_, right in found)} of {len(found)} small tasks are right on {place.rstrip(',')}" + (f"; {not_reached(missing)}" if missing else "")
     line += f"; {len(too_long)} left out, because the file has no room for them" if too_long else ""
     wrong = [f"{task!r} gives {text[:60]!r}" for task, text, right in found if not right]
     if not any(text.strip() for _, text, _ in found):
@@ -96,11 +145,17 @@ def in_own_process(module, path, *arguments, data=""):
     command = [sys.executable, "-m", module, str(Path(path).resolve()), *map(str, arguments)]
     place = Path(__file__).resolve().parents[1]
     done = subprocess.run(command, input=data, capture_output=True, text=True, cwd=place)
+    messages = "\n".join((done.stdout, done.stderr))
+    small = done.returncode != 0 and TOO_SMALL in messages
+    if small or was_stopped(done.returncode, messages):
+        if done.returncode < 0 and not done.stderr.strip():
+            reason = f"the system ended the process (signal {-done.returncode}), often because memory ran out"
+        else:
+            reason = f"the process was stopped: {error_line(done.stderr or done.stdout)[:300]} (exit {done.returncode})"
+        raise NotFinished(why_stopped(messages, reason), again=not small)
     lines = [line for line in done.stdout.splitlines() if line.startswith("[")]
     if done.returncode == 0 and lines:
         return json.loads(lines[-1]), None
-    if why := why_stopped(done.stderr, None):
-        raise NotFinished(why)
     return None, f"{error_line(done.stderr)[:300]} (exit {done.returncode})"
 
 

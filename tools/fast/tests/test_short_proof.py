@@ -90,8 +90,8 @@ class ShortProof(unittest.TestCase):
                         proof(graph, config, full)
 
     def test_the_factor_of_the_scores_in_the_weights(self):
-        """The factor of the scores can lie in the gain of the norm on q. The stand-in for that gain has to hold it too, or the scores are ten times as
-        large as in the model, and every layer magnifies the rounding."""
+        """A right graph of many layers must not be refused for its rounding. Where a file has the factor of the scores in the gain of the norm on q, the
+        stand-in for that gain has to hold it too, or the scores are ten times as large as in the model, and the rounding adds up over the layers."""
         deep = replace(OWN, layers=24, heads=4, head_dim=128, cache=64, q_scale=1.0)
         for norm in ("none", "before"):
             with self.subTest(norm):

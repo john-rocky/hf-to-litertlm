@@ -12,7 +12,7 @@ from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE.parent), str(HERE)]
-from tiny_file import write_tiny_file  # noqa: E402
+from tiny_file import behind_the_header, write_tiny_file  # noqa: E402
 
 from fast import pack  # noqa: E402
 from fast.container import KIND, Container  # noqa: E402
@@ -115,7 +115,7 @@ class Asked(Folder):
         self.assertEqual((code, "16 bits already" in text), (3, True), text)
 
     def test_a_new_file_in_another_form(self):
-        """The tool reads its own files, and turns one into another form with the bytes that the old file gives with it."""
+        """The tool reads its own files, and turns one into another form with the content that the old file gives with it."""
         write_tiny_file(self.old)
         code, text, report = self.write("--no-test")
         self.assertEqual(code, 0, text)
@@ -124,9 +124,8 @@ class Asked(Folder):
         for source, target in zip((self.old, self.new), written):
             code, text = fast("file", source, target, "--no-test", "--form", f"decode:attention.{other}")
             self.assertEqual((code, target.exists()), (0, True), text)
-        old, new, first = (hashlib.sha256(path.read_bytes()).hexdigest() for path in (*written, self.new))
-        self.assertEqual(old, new)
-        self.assertNotEqual(first, new)
+        old, new, first = map(behind_the_header, (*written, self.new))
+        self.assertTrue(old == new != first)
 
     def test_only_a_gpu_can_tell(self):
         """A file that computes in 16 bits instead of 32 does not get its name before a GPU has answered with it."""
