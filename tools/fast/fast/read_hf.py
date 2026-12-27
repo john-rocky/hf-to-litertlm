@@ -169,6 +169,8 @@ def shapes(c):
     if c.qkv_bias:
         layer |= dict(q_bias=(q,), k_bias=(k,), v_bias=(k,))
     ends = dict(embed=(c.vocab, c.hidden), norm=(c.hidden,), head=(c.vocab, c.hidden))
+    if c.back:
+        ends["back"] = c.hidden, c.hidden
     return ends | {f"{i}.{role}": shape for i in range(c.layers) for role, shape in layer.items()}
 
 

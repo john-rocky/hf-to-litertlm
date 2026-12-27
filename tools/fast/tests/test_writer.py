@@ -67,6 +67,7 @@ MODELS = {
     "side_by_side": [dict(side_by_side=True)],
     "embed_scale": [dict(embed_scale=12.0)],
     "logit_scale": [dict(logit_scale=0.125)],
+    "back": [dict(back=True)],
     "prefill_input": [dict(prefill_input="tokens")],
     "decode_input": [dict(decode_input="embeddings")],
     "split": [dict(split="width")],
@@ -145,7 +146,7 @@ def random_weights(c):
     shapes = dict(q=(q, c.hidden), k=(k, c.hidden), v=(k, c.hidden), o=(c.hidden, q), gate=(c.ffn, c.hidden), up=(c.ffn, c.hidden), down=(c.hidden, c.ffn))
     shapes |= dict(q_bias=(1, q), k_bias=(1, k), v_bias=(1, k), qn=(1, q if whole else d), kn=(1, k if whole else d), head_gate=(c.heads, c.hidden))
     shapes |= {name: (1, c.hidden) for name in ("in_norm", "post_norm", "attn_post_norm", "ffn_post_norm")}
-    model = {"embed": (c.vocab, c.hidden), "head": (c.vocab, c.hidden), "norm": (1, c.hidden)}
+    model = {"embed": (c.vocab, c.hidden), "head": (c.vocab, c.hidden), "norm": (1, c.hidden), "back": (c.hidden, c.hidden)}
     weights = Weights(model | {f"{layer}.{name}": shape for layer in range(c.layers) for name, shape in shapes.items()})
     if c.tables:
         turns = np.float64(c.frequencies or frequencies(c.theta, c.turned or d))

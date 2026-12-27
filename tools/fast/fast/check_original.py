@@ -25,7 +25,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from . import progress
+from . import progress, spread
 from .check import run_lines
 from .check_advice import advised
 from .check_agreement import compare_agreement
@@ -33,15 +33,20 @@ from .check_file import KIND, File, Line, Refused
 from .check_products import Products
 from .check_replies import compare_replies
 from .check_rounding import compare_with_original
+from .check_spread import same_model
 from .check_stopped import TOO_SMALL, NotFinished, not_finished, was_stopped, why_stopped
 from .check_texts import compare_texts
 from .errors import Unusable
 
 
-def checks(path, chat, original, threads, by_text=False):
-    """Yields (name, Line). `original` is the read_hf.Original that the file was made from. `by_text`: see check_rounding.py."""
-    for name, line in _lines(path, chat, original, threads, by_text):
-        yield name, advised(name, line, model=True)
+def checks(path, chat, original, threads, by_text=False, author=None):
+    """Yields (name, Line). `original` is the read_hf.Original that the file was made from. `by_text`: see check_rounding.py. `author`: the author's own
+    model, where `original` has its hidden state spread."""
+    with spread.Writes.in_use():
+        if author:
+            yield "spread", same_model(author, original, threads)
+        for name, line in _lines(path, chat, original, threads, by_text):
+            yield name, advised(name, line, model=True)
 
 
 def checkpoint_lines(folder, file, gpu, threads, *, no_gpu=False):
@@ -51,7 +56,9 @@ def checkpoint_lines(folder, file, gpu, threads, *, no_gpu=False):
 
     if file.only_on_a_gpu:
         raise Refused("Only a GPU may run this file, and the comparison with a checkpoint also asks a CPU.")
-    original = read_hf.read_model(folder, file.decoder.slots())
+    original, author = read_hf.read_model(folder, file.decoder.slots()), None
+    if file.spread:
+        original, author = spread.turned(original)[0], original
     # Use the template in the file, which may have been supplied with --template.
     section = next((s for s in file.sections if s[0] == KIND.LlmMetadataProto), None)
     if section is None:
@@ -60,7 +67,7 @@ def checkpoint_lines(folder, file, gpu, threads, *, no_gpu=False):
     content = metadata.LlmMetadata.FromString(bytes(file.bytes[begin:end]))
     tokenizer = metadata.Tokenizer(folder, original.config.vocab)
     chat = chat_template.Chat(content.jinja_prompt_template, tokenizer.special)
-    yield from ends_told(checks(file.path, chat, original, threads, file.rounding == "text"))
+    yield from ends_told(checks(file.path, chat, original, threads, file.rounding == "text", author))
     line = opens_alone(file.path, no_gpu, asked=gpu)
     yield "opens", line
     if not gpu or not line.details.get("shown", True):

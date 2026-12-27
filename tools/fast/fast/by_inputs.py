@@ -19,8 +19,9 @@ from pathlib import Path
 
 import numpy as np
 
+from . import spread
 from .errors import Unusable
-from .quantize import LARGEST_BLOCK_SCALE, LEAST, Rounded, as_stored, check_width, weights_per_scale
+from .quantize import LARGEST_BLOCK_SCALE, LEAST, LEAST_BLOCK_SCALE, Rounded, as_stored, check_width, weights_per_scale
 from .record import Matrix
 from .text_inputs import GROUPS, Reading
 
@@ -232,9 +233,11 @@ def doubt(inputs, tokens):
     return min(most, max(least, (4 * inputs / tokens) ** 2))
 
 
-def rounded_by_inputs(original, pieces, pool, folder, tell, scales="32", table=8, timings=None, threads=1):
-    """Round the products by their inputs and keep their codes in `folder` until the new file is written."""
-    weights, made, waiting = original.weights, {}, {}
+def rounded_by_inputs(original, pieces, pool, folder, tell, scales="32", table=8, timings=None, threads=1, reader=None):
+    """Round the products by their inputs and keep their codes in `folder` until the new file is written.
+
+    `reader`: the model that reads the text, where the hidden state of `original` was spread (see spread.py)."""
+    weights, made, waiting = {name: w for name, w in original.weights.items() if name != "back"}, {}, {}
     last = {id(w): name for name, w in weights.items() if name != "embed"}  # some models run their layers several times: where a matrix comes last
     for name, w in weights.items():
         if name != "embed" or table == 4:
@@ -243,9 +246,9 @@ def rounded_by_inputs(original, pieces, pool, folder, tell, scales="32", table=8
     # Separate interpreters can run the little steps of the column loop at the same time.
     # A persistent pool of spawned workers also works on systems that cannot fork.
     workers = own_workers(threads) if threads > 1 and weights["head"].shape[0] >= 4 * ROWS else nullcontext(pool)
-    with tempfile.TemporaryDirectory(dir=folder) as scratch, tempfile.TemporaryFile(dir=folder) as file, tempfile.TemporaryFile(dir=folder) as sums, workers as jobs:
+    with spread.Writes.in_use(), tempfile.TemporaryDirectory(dir=folder) as scratch, tempfile.TemporaryFile(dir=folder) as file, tempfile.TemporaryFile(dir=folder) as sums, workers as jobs:
         root_file = Path(scratch) / "root" if jobs is not pool else None
-        reading = Reading(original, pieces, pool, tell)
+        reading = Reading(reader or original, pieces, pool, tell)
         began = time.monotonic()
         for layer, group, total in reading:
             read += time.monotonic() - began
@@ -262,7 +265,10 @@ def rounded_by_inputs(original, pieces, pool, folder, tell, scales="32", table=8
                 continue
             tell(f"rounding {group} of layer {layer + 1}" if front else "rounding the matrix that gives the scores")
             passes = sum(w is weights[names[0]] for name, w in weights.items() if name != "embed")  # more than one where the layers run twice
-            inputs = Inputs(total.whole(), weights_per_scale(scales, names[0]), doubt(weights[names[0]].shape[1], tokens * passes))
+            h = total.whole()
+            if reader and group not in spread.BEHIND:  # what goes into o and down is the same as before
+                h = spread.spread_sums(h, original.config.norm_groups)
+            inputs = Inputs(h, weights_per_scale(scales, names[0]), doubt(weights[names[0]].shape[1], tokens * passes))
             if root_file is not None:
                 inputs.root.tofile(root_file)
                 inputs.root = None
@@ -280,4 +286,5 @@ def rounded_by_inputs(original, pieces, pool, folder, tell, scales="32", table=8
     made = {key: Kept(stored[at : at + shape[0] * shape[1]].reshape(shape), found, block) for key, (at, shape, found, block) in made.items()}
     embed = weights["embed"]
     token_table = made[id(embed)] if table == 4 and embed is weights["head"] else Rounded(embed, table, pool, weights_per_scale(scales, "embed") if table == 4 else 0, "error")
-    return {name: token_table if name == "embed" else made[id(w)] for name, w in weights.items()}
+    back = {"back": Rounded(original.weights["back"], 8, pool, least=LEAST_BLOCK_SCALE)} if original.config.back else {}  # a GPU raises a smaller scale
+    return {name: token_table if name == "embed" else made[id(w)] for name, w in weights.items()} | back

@@ -38,14 +38,14 @@ class Ones(Matrix):
 
 
 @contextmanager
-def small_model(folder, config, template):
-    """The path of a model of one small layer with this tokenizer and this template."""
+def small_model(folder, config, template, kind="generic_model"):
+    """The path of a model of one small layer with this tokenizer, this template and this name of the type."""
     small = Config(**SMALL, vocab=config.vocab, cache=config.cache, theta=10000.0, norm_eps=1e-6)
     with tempfile.TemporaryDirectory(prefix="fast-template-") as place:
         path = Path(place) / "small.litertlm"
         form, _ = forms.choose(small, "llama", 8, None, None, [])
         weights = {name: Ones(shape) for name, shape in read_hf.shapes(small).items()}
-        pack.write_file(path, write_graph(small, form, LENGTHS), weights, metadata.describe(folder, small, template)[0])
+        pack.write_file(path, write_graph(small, form, LENGTHS), weights, metadata.describe(folder, small, template, kind)[0])
         yield path
 
 
@@ -60,23 +60,34 @@ def tokens_of(folder, config, template, texts):
     return found
 
 
-def check_template(folder, config, template, chat):
-    """Refuses a template that the runtime writes in another way than its author. Returns a sentence for the user, and whether that is true
-    for conversations with a tool as well; these alone are no reason to refuse the model."""
+def check_template(folder, config, template, chat, kind="generic_model"):
+    """Refuses a template that the runtime writes in another way than its author. Returns a sentence for the user; whether that is true for conversations with
+    a tool as well, which alone are no reason to refuse the model; and the first talk with a tool and thoughts that the runtime writes in another way.
+    With a named type the runtime takes calls out of an answer, declared or not, so there one other prompt with a tool refuses the type."""
+    named = kind != metadata.TYPES[0]
     if importlib.util.find_spec("litert_lm") is None:
-        return "not asked, because litert-lm is not installed: whether the runtime writes the prompts of this chat template as its author does", True
-    with small_model(folder, config, template) as path:
-        cases, with_tools = chat.cases(), chat.tool_cases() if chat.offers_tools else []
-        written, error = in_own_process(__name__, path, data=json.dumps([(messages, context) for _, messages, context, _ in cases + with_tools]))
+        if named:
+            raise Unusable(f"--type {kind} needs LiteRT-LM: only the runtime can say whether it writes the prompts of this model. Install the project requirements.")
+        return "not asked, because litert-lm is not installed: whether the runtime writes the prompts of this chat template as its author does", True, None
+    with small_model(folder, config, template, kind) as path:
+        cases = chat.cases()
+        with_tools, thoughts = (chat.tool_cases(every=named), chat.thought_cases(every=named)) if named or chat.offers_tools else ([], [])
+        written, error = in_own_process(__name__, path, data=json.dumps([(messages, context) for _, messages, context, _ in cases + with_tools + thoughts]))
     if error:
         error = error.partition("Failed to apply template: ")[2] or error
         raise Refused(f"The released runtime can not use the chat template: {error}. Give another one with --template FILE.")
     for (what, _, _, wanted), got in zip(cases, written):
         if got != wanted:
             raise Refused(f"The released runtime writes the chat template in another way. For {what} it writes {got[:150]!r}, and the author's library {wanted[:150]!r}. Give another one with --template FILE.")
-    same = [wanted for *_, wanted in with_tools] == written[len(cases) :]
+    behind = len(cases) + len(with_tools)
+    same = [wanted for *_, wanted in with_tools] == written[len(cases) : behind]
+    other = next((what for (what, *_, wanted), got in zip(thoughts, written[behind:]) if got != wanted), None)
+    if other and not chat.can_think:
+        same = False  # there is no switch that a user could turn
+    if named and not (same and other is None):
+        raise Refused(f"--type {kind} is not for this model: the runtime writes its prompts with a tool in another way than the chat template's author. Leave --type out.")
     tools = f", and {len(with_tools)} more with a tool" if with_tools and same else ""
-    return f"the released runtime writes all {len(cases)} prompts of the chat template as its author does{tools}; asked with a model of one small layer", same
+    return f"the released runtime writes all {len(cases)} prompts of the chat template as its author does{tools}; asked with a model of one small layer", same, other
 
 
 def as_handed_over(message):

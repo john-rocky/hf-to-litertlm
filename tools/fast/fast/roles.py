@@ -64,16 +64,30 @@ def hidden_values(flow):
 def gains(flow, tokens, equal=False):
     """{index of the step: value} for every product of the hidden state with a constant row of different numbers. With `equal` a row of
     equal numbers counts too where it ends a norm."""
-    found = {}
+    found, a_row = {}, lambda x, least: x in flow.fixed and flow.size(x) >= least and flow.size(x) == max(flow.tensors[x].shape)
+    row = lambda x: a_row(x, 16)
     for s in flow.steps:
         if s.kind != "MUL" or not tokens.intersection(s.inputs):
             continue
         for x in s.inputs:
-            if x in flow.fixed and flow.size(x) >= 16 and flow.size(x) == max(flow.tensors[x].shape):
-                numbers = flow.values(x)
-                if numbers.min() != numbers.max() or equal and ends_norm(flow, s, x):  # another row of equal numbers is a part of the graph
-                    found[s.index] = x
+            if not a_row(x, 2 if equal else 16):  # a group of channels may be smaller than a hidden state ever is
+                continue
+            numbers = flow.values(x)
+            if numbers.min() == numbers.max():  # another row of equal numbers than the one behind a norm is a part of the graph
+                step, gain = next(behind_groups(flow, s, row), (s, x)) if equal and ends_norm(flow, s, x) else (s, None)
+                if gain is not None and row(gain):
+                    found[step.index] = gain
+            elif row(x):
+                found[s.index] = x
     return found
+
+
+def behind_groups(flow, step, row):
+    """(step, its row) for the product that follows a norm over groups of channels: the groups are laid side by side again, and one row holds the
+    gain of all channels."""
+    for shape in flow.readers[step.outputs[0]]:
+        for after in flow.readers[shape.outputs[0]] if shape.kind == "RESHAPE" else ():
+            yield from ((after, x) for x in after.inputs if after.kind == "MUL" and row(x))
 
 
 def ends_norm(flow, step, gain):
@@ -346,6 +360,11 @@ class Roles:
         heads = [s for s in self.matrices if s.index not in used and self.reach[s.index][:2] == ({"logits"}, [])]
         for s in heads:
             self.name("head", s)
+        sums = {frozenset(s.inputs) for s in self.flow.steps if s.kind == "ADD"}
+        for s in self.matrices:  # n + B n between the last norm and the output matrix, see spread.py
+            if heads and s.index not in used and self.reach[s.index][1] == heads and frozenset((s.inputs[0], s.outputs[0])) in sums:
+                self.name("back", s)
+                used.add(s.index)
         groups = {}
         for s in self.matrices:
             ports, matrices, kinds = self.reach[s.index]
@@ -433,7 +452,7 @@ class Roles:
             if len(behind) == 1 and not stream and min(behind).endswith((".o", ".down")):
                 layer, part = min(behind).split(".")
                 name = f"{layer}.{'attn' if part == 'o' else 'ffn'}_post_norm"
-            elif ahead == {"head"}:
+            elif "head" in ahead <= {"head", "back"}:
                 name = "norm"
             elif len(ahead) == 1 and kinds == {"o"}:
                 layer = min(ahead).split(".")[0]
@@ -478,6 +497,7 @@ class Roles:
         if post:
             norms += ["attn_post_norm", "ffn_post_norm"]
         want = {f"{i}.{n}" for i in range(self.layers) for n in ("o", "gate", "up", "down", *norms)} | {"norm", "head"}
+        want |= {"back"} & set(self.tensors)
         want -= {f"{i}.{n}" for i in self.experts if i not in self.shared for n in ("gate", "up", "down")}
         want.update(f"{i}.shared_gate" for i in self.shared if self.shared[i])
         own = {"q", "k", "v"}

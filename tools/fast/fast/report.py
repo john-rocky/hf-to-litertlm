@@ -9,7 +9,7 @@ from . import __version__, embedder, forms, precision, prompt_lengths
 from .pack import RUN, notes_about_model, oldest_runtime
 from .read_lm import loses_length
 
-ROLES = "0.q", "0.head_gate", "0.o", "0.gate", "0.down", "head", "embed"
+ROLES = "0.q", "0.head_gate", "0.o", "0.gate", "0.down", "back", "head", "embed"
 FAST_ALREADY = "This file is in the fast form already."
 FOR_TEST = 1_500_000_000  # what the runtime takes beside the two files, a little more than was seen; its copy of the weights lies on the disk
 

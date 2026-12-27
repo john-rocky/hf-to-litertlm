@@ -12,6 +12,7 @@ Names of the weights:
     N.attn_post_norm  N.ffn_post_norm                                     where a norm stands behind the attention or the feed-forward part
                       without N.post_norm                                 where attention and feed-forward part read the same norm
     N.head_gate                                                           where a gate stands behind the attention: a row for each query head
+    back                                                                  a small matrix between the last norm and the output matrix, see spread.py
 The graph writer may ask for two joined matrices: N.qkv holds the rows of q, then k, then v; N.gu the rows of gate, then up.
 In the same order N.qkv_bias holds the three biases.
 """
@@ -59,6 +60,7 @@ class Config:
     input_width: int = 0             # numbers of a token in the input "embeddings"; 0 = hidden (WeVisOne-VL: its vector, three more and a flag)
     given_rotation: bool = False     # cosine and sine come from there too, not from the position times a frequency; theta says nothing then
     vectors_between: tuple = ()      # layers behind which one more vector of the token is added to the hidden state (WeVisOne-VL: 0, 1 and 2)
+    back: bool = False               # n + B n behind the last norm, with the matrix `back`, where the hidden state was spread and the output matrix is the token table
     # In step with an old file. What the model computes does not depend on the fields from here on, but for the last digits, and a graph that comes from
     # no file leaves them as they are. First the order of its operators:
     split: str = "heads"             # heads | width: q, k and v are cut out of a row of heads, or out of one row of numbers

@@ -1,6 +1,6 @@
 # How each fast file was made
 
-These `.litertlm` files on Hugging Face were written to run fast on a GPU. Each line says what a file was made from and with which steps, so that you can check a file, or do the same with a model of your own.
+These `.litertlm` files on Hugging Face were written to run fast on a GPU. Each line says what a file was made from and with which steps, so that you can check a file, or do the same with a model of your own. A file marked "in the page's history" has left its page; the link opens the last state of the page that holds it.
 
 ## Files that `fast.py file` wrote
 
@@ -56,12 +56,12 @@ On Linux, `python3 ../../lfm_work/rebuild_v0200.py NAME` makes a file of this ta
 | [LFM2.5-VL-3B_int4_fixB_v0200](https://huggingface.co/litert-community/LFM2.5-VL-3B) `c3f38ea0` | 4 | LiquidAI/LFM2.5-VL-3B, revision 35a118d938ce |
 | [LFM2.5-VL-3B_int4_v0200](https://huggingface.co/litert-community/LFM2.5-VL-3B) `05ee7902` | 4 | LiquidAI/LFM2.5-VL-3B, revision 35a118d938ce |
 | [LFM2.5-VL-3B_int8_fixB](https://huggingface.co/litert-community/LFM2.5-VL-3B) `761946e7` | 8 | the parts that see a picture out of `LFM2.5-VL-3B_int4_fixB`, all others out of `LFM2.5-VL-3B_int8` |
-| [LFM2.5-VL-3B_int8_fixB_v0200](https://huggingface.co/litert-community/LFM2.5-VL-3B) `eb7ad4af` | 8 | LiquidAI/LFM2.5-VL-3B, revision 35a118d938ce |
+| [LFM2.5-VL-3B_int8_fixB_v0200](https://huggingface.co/litert-community/LFM2.5-VL-3B/tree/0fd939dcca1a7be068d8016482a1af58b8adbe1b) `eb7ad4af` (in the page's history) | 8 | LiquidAI/LFM2.5-VL-3B, revision 35a118d938ce |
 | [LFM2.5-VL-3B_int8_v0200](https://huggingface.co/litert-community/LFM2.5-VL-3B) `98deaf47` | 8 | LiquidAI/LFM2.5-VL-3B, revision 35a118d938ce |
 | [LFM2.5-VL-450M_int4_fixB_v0200](https://huggingface.co/litert-community/LFM2.5-VL-450M) `a9367581` | 4 | LiquidAI/LFM2.5-VL-450M, revision fc6221ca597f |
 | [LFM2.5-VL-450M_int4_v0200](https://huggingface.co/litert-community/LFM2.5-VL-450M) `70983fbc` | 4 | LiquidAI/LFM2.5-VL-450M, revision fc6221ca597f |
 | [LFM2.5-VL-450M_int8_fixB](https://huggingface.co/litert-community/LFM2.5-VL-450M) `ddb0bb82` | 8 | the parts that see a picture out of `LFM2.5-VL-450M_int4_fixB`, all others out of `LFM2.5-VL-450M_int8` |
-| [LFM2.5-VL-450M_int8_fixB_v0200](https://huggingface.co/litert-community/LFM2.5-VL-450M) `cb4c42db` | 8 | LiquidAI/LFM2.5-VL-450M, revision fc6221ca597f |
+| [LFM2.5-VL-450M_int8_fixB_v0200](https://huggingface.co/litert-community/LFM2.5-VL-450M/tree/610622370fe22c26994a2ee3d7b55f8d852ca265) `cb4c42db` (in the page's history) | 8 | LiquidAI/LFM2.5-VL-450M, revision fc6221ca597f |
 | [LFM2.5-VL-450M_int8_v0200](https://huggingface.co/litert-community/LFM2.5-VL-450M) `846ef936` | 8 | LiquidAI/LFM2.5-VL-450M, revision fc6221ca597f |
 
 ## Files that are older than this tool
@@ -93,7 +93,7 @@ A dash in the last column means that all numbers that were compared are the same
 | [Ornith-1.5-9B_int8_gpu_composite_v0200](https://huggingface.co/litert-community/Ornith-1.5-9B) `4ad578ed` | `Ornith-1.5-9B_int8` | - | - |
 | [Ornith-1.5-9B_mixed_int4_fp16_gpu_composite_v0200](https://huggingface.co/litert-community/Ornith-1.5-9B) `55169d16` | `Ornith-1.5-9B_mixed_int4` | - | - |
 | [Ornith-1.5-9B_mixed_int4_gpu_composite_v0190](https://huggingface.co/litert-community/Ornith-1.5-9B) `fd8c56d1` | `Ornith-1.5-9B_mixed_int4` | - | - |
-| [Ornith-1.5-9B_mixed_int4_gpu_composite_v0200](https://huggingface.co/litert-community/Ornith-1.5-9B) `229d569b` | `Ornith-1.5-9B_mixed_int4` | - | - |
+| [Ornith-1.5-9B_mixed_int4_gpu_composite_v0200](https://huggingface.co/litert-community/Ornith-1.5-9B/tree/b5046be202cc5b053d5bd6335335f072f1bcdf9b) `229d569b` (in the page's history) | `Ornith-1.5-9B_mixed_int4` | - | - |
 | [OvisOCR3_int8_gpu_v0200](https://huggingface.co/litert-community/OvisOCR3) `7c1013df` | `OvisOCR3_int8` | - | - |
 | [Qwen3.5-2B_int8_fp16_gpu_composite_v0200](https://huggingface.co/litert-community/Qwen3.5-2B) `b3cb1559` | `Qwen3.5-2B_int8` | `--form activations.fp16` | in each of 18 layers, 32 small rows are rounded to 8 bits; the plain file keeps them in floats |
 | [Qwen3.5-4B_int8_gpu_composite_v0190](https://huggingface.co/litert-community/Qwen3.5-4B) `5a3bfad2` | `Qwen3.5-4B_int8` | - | - |
@@ -118,11 +118,12 @@ A dash in the last column means that all numbers that were compared are the same
 | [North-Mini-Code-1.0_mixed_int4_ekv4096_mac_gpu](https://huggingface.co/litert-community/North-Mini-Code-1.0) `19700f49` | `North-Mini-Code-1.0_mixed_int4_ekv4096.litertlm` of its page, SHA-256 `4b7e0413` | [moe_form.py](../gpu_graph/moe_form.py) `COPY --steps products`, on a copy of that file | yes |
 | [WeVisOne-VL-2B_int8_mac_gpu_longtext_v0200](https://huggingface.co/litert-community/WeVisOne-VL-2B) `d4922aa4` | `WeVisOne-VL-2B_int8_mac_gpu_v0200.litertlm` of its page (in the first table) | [text_rotation.py](../gpu_graph/text_rotation.py) `OLD NEW --tokens` | yes |
 | [WeVisOne-VL-4B_int4_mac_gpu_v0210](https://huggingface.co/litert-community/WeVisOne-VL-4B) `e25e1403` | `WeVisOne-VL-4B_int4.litertlm` of its page, SHA-256 `6ae2e63e` | `fast.py file OLD JOINED --no-test`, then [text_rotation.py](../gpu_graph/text_rotation.py) `JOINED NEW --tokens --sums32` | yes |
-| [K2-Horizon-7B_int4](https://huggingface.co/litert-community/K2-Horizon-7B) `fa63b247` | the weights IFM/K2-Horizon-7B, revision 4e551ff236ee | `fast.py model` with weights that were rounded by a sample text | in part: the rounding came from an earlier state of this tool |
+| [K2-Horizon-7B_int4_light](https://huggingface.co/litert-community/K2-Horizon-7B) `d19d6959` | the weights IFM/K2-Horizon-7B, revision 5f69be4e0de6 | `fast.py model IFM/K2-Horizon-7B NEW --bits 4 --rounding text --scales fit`, with the tool at 9ffd7d6, on a processor without AVX2 | yes |
+| [K2-Horizon-7B_int4](https://huggingface.co/litert-community/K2-Horizon-7B/tree/ac0b68dcd05bb8f9bf0090ee2d0f765902e9a241) `fa63b247` (in the page's history) | the weights IFM/K2-Horizon-7B, revision 4e551ff236ee | `fast.py model` with weights that were rounded by a sample text | in part: the rounding came from an earlier state of this tool |
 | [K2-Horizon-32B_int4](https://huggingface.co/litert-community/K2-Horizon-32B) `7ddb592b` | the weights IFM/K2-Horizon-32B, revision 9ab212bfa8bb | the same | in part: the same |
 | [Nanbeige4.3-33B_int4](https://huggingface.co/litert-community/Nanbeige4.3-33B) `88db78fa` | the weights Nanbeige/Nanbeige4.3-33B, revision df919e1e2cf0 | the same, then the word `fp16_fp32_accum` in the header (sums in 32 bits) | in part: the same |
 | [NVIDIA-Nemotron-Labs-Dory2.0-4B_int4](https://huggingface.co/litert-community/NVIDIA-Nemotron-Labs-Dory2.0-4B) `606c0722` | the weights nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16, revision d6a003a0790b | graph scripts of its own, and weights rounded by a sample text | no: the scripts are not public |
 | [G9v3-39A5B_mixed_int4](https://huggingface.co/litert-community/G9v3-39A5B) `a9e1525d` | the weights ai9stars/G9v3-39A5B, revision 70213b14ea55 | graph scripts of its own | no: the scripts are not public |
 | [nemotron35_bolt_74b_a9b_mixed_int4_ekv4096_mac_gpu](https://huggingface.co/litert-community/NVIDIA-Nemotron-3.5-Bolt-74B-A9B) `93e83707` | the weights nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16, revision e09a4cedb178 | graph scripts of its own | no: the scripts are not public |
 
-The eight digits behind a name begin the SHA-256 of the file. A newer version of the tool can write other bytes: it adds graphs for short prompts, for instance. `uv run fast.py test PUBLISHED NEW` then compares the two files number by number and answer by answer.
+The eight digits behind a name begin the SHA-256 of the file. A newer version of the tool can write other bytes: it adds graphs for short prompts, for instance. So can another processor where a sample text guided the rounding: there, `--loops avx` (newer than 9ffd7d6) makes an x86 processor with AVX2 write what one without it does. `uv run fast.py test PUBLISHED NEW` then compares the two files number by number and answer by answer.

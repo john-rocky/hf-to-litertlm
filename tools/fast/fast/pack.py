@@ -461,7 +461,11 @@ def write_sections(path, parts, system=None, container_version=VERSION):
             if HEADER_AT + len(data) > PAGE:
                 raise Unusable("the header of the new file is too long")
             f.seek(0)
-            f.write(MAGIC + struct.pack("<4IQ", *container_version, 0, HEADER_AT + len(data)) + data)
+            # The header declares the whole page. So `replace` can lay the table of a later file behind this one and change one byte to point there.
+            f.write(MAGIC + struct.pack("<4IQ", *container_version, 0, PAGE) + data)
+            end = max([PAGE, *(stop for *_, stop in table)])
+            if f.seek(0, os.SEEK_END) < end:  # the last part is empty, or there is none
+                f.truncate(end)
         give_name(part, path)
     except OSError as e:
         raise Unusable(f"{path} can not be written: {e}") from None

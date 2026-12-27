@@ -66,8 +66,9 @@ With `--gpu`, `file` and `test` also run the check on your GPU. Without it, and 
 | `look FILE` | what would change. `FILE` can be an https address, and `--why` gives the reasons |
 | `file OLD NEW` | writes the faster file and checks it |
 | `test OLD NEW` | checks a new file again; `OLD` can also be the original model's folder |
-| `model MODEL NEW --bits 4` | writes a file with 4 bits (or 8) from the original model, a folder or its name on Hugging Face; text part only. `--rounding text` (4 bits): [smaller](SMALLER.md) |
+| `model MODEL NEW --bits 4` | writes a file with 4 bits (or 8) from the original model, a folder or its name on Hugging Face; text part only. `--rounding text` (4 bits), also with `--spread`: [smaller](SMALLER.md) |
 | `pieces`, `read`, `compare` | has a file lost a language, or the thread in a longer text? [How to look](LANGUAGES.md) |
+| `replace OLD NEW OUT` | when a new file with the same main graph and chat template takes the name of a published one: `OUT` is `NEW`, laid out so that a download of `OLD` that broke off can go on with it. `replace --help` names the one exception |
 
 Rarely needed options of `file`:
 
@@ -80,10 +81,10 @@ Rarely needed options of `file`:
 | 0 | done, or already in the fast form (no new file) |
 | 1 | a check failed or did not finish: keep the old file. `file` and `model` put `.failed` or `.unchecked` into the new name: `faster.failed.litertlm` |
 | 2 | a file, an argument or a download can not be used |
-| 3 | not a model for this tool, or nothing in it that it can change; no file is written |
+| 3 | not a model for this tool, or nothing in it that it can change; from `replace`: the new file needs another name. No file is written |
 | 4 | a fault of this tool |
 
-`compare` has [exit codes of its own](LANGUAGES.md). If you stop `file` during its checks, it prints the `test` command that repeats them. Where a printed command begins with `python` and you use uv, write `uv run` in its place. `look` and `test` take `--json`; `file`, `model` and `compare` take it with a file name.
+`compare` has [exit codes of its own](LANGUAGES.md). If you stop `file` during its checks, it prints the `test` command that repeats them. Where a printed command begins with `python` and you use uv, write `uv run` in its place. `look` and `test` take `--json`; `file`, `model`, `compare` and `replace` take it with a file name.
 
 ## Other pages
 

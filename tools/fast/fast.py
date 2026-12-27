@@ -18,6 +18,7 @@
     python fast.py file  --form head.int4 --original PATH OLD NEW   round the original output weights to four bits
     python fast.py model MODEL NEW --bits 8 a file from the original model
     python fast.py test  OLD NEW            same weights? same answers?
+    python fast.py replace OLD NEW OUT      NEW in a form that may take OLD's name: a broken-off download of OLD ends as a whole file (`replace --help` names one exception)
     python fast.py pieces, read, compare    has a file lost a language, or the thread in a text?
 
 Exit code: 0 done, or nothing to do · 1 a check failed or did not finish · 2 a file, an argument or a download can not be used
@@ -46,6 +47,7 @@ CAN_NOT = "This tool can not make this file faster; it stays as it is. "
 OTHERS = {
     "model": ("fast.model", "add_model_command", "write a file from the original model"),
     "test": ("fast.check", "add_test_command", "compare a new file with the old file or the original model"),
+    "replace": ("fast.replace", "add_replace_command", "lay out a new file so that it may take the name of an old one"),
     "pieces": ("fast.pieces", "add_pieces_command", "fetch text for the command read"),
     "read": ("fast.reading", "add_read_command", "how likely a file finds pieces of text"),
     "compare": ("fast.beside", "add_compare_command", "lays readings side by side: has a file lost something?"),
@@ -315,6 +317,9 @@ def main():
         # The model command shares independent jobs across workers, including the column loop in text rounding.
         for name in (*ONE_THREAD, "OMP_NUM_THREADS", "MKL_NUM_THREADS", "BLIS_NUM_THREADS"):
             os.environ[name] = "1"
+        from fast.loops import choose
+
+        choose(sys.argv[2:])
     from fast import interrupted
 
     a = arguments().parse_args()

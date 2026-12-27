@@ -12,7 +12,7 @@ HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE.parent), str(HERE)]
 import test_recurrent  # noqa: E402
 
-from fast import check_weights  # noqa: E402
+from fast import check_file, check_weights  # noqa: E402
 from fast.check_file import File  # noqa: E402
 from fast.check_weights import compare_weights  # noqa: E402
 from fast.container import Container  # noqa: E402
@@ -73,19 +73,21 @@ class TwoPrograms(unittest.TestCase):
             with mock.patch.object(check_weights, "_by_place", places):
                 self.assertRegex(compare_weights(*files, 1, related=False).sentence, f"^prefill_5{whose}, .*rows have other numbers")
 
-            for cut, passed in ((0, False), (-1, True)):  # a place in the middle, and everything behind the last keys and values
+            place = check_file.last_for_the_caches(wrong.decoder, "decode")
+            for cut, passed in ((0, False), (place, False), (-1, True)):  # a place in the middle, the last keys and values, and what stands behind them
                 def fewer(graph, signature, wrong=wrong, cut=cut):
                     found = right(graph, signature)
                     order = sorted(place for place in found if place != check_weights.TABLE)
                     if graph is wrong.decoder and signature == "prefill_5":
-                        del found[order[cut]]
+                        for gone in order[cut:][:1] if isinstance(cut, int) else [x for x in order if x >= cut]:
+                            del found[gone]
                     return found
 
                 with mock.patch.object(check_weights, "_by_place", fewer):
                     line = compare_weights(*files, 1, related=False)
                     self.assertEqual(line.passed, passed, line.sentence)
                     if not passed:
-                        self.assertRegex(line.sentence, f"^prefill_5{whose}, layer 0, .* rows of decode are missing")
+                        self.assertRegex(line.sentence, f"^prefill_5{whose}, layer {0 if cut == 0 else cut[0]}, .* rows of decode are missing")
 
     def test_filter_of_a_prompt_graph(self):
         """Two files by two programs: in either of them every prompt graph has to read the filter of decode."""
@@ -105,7 +107,7 @@ class TwoPrograms(unittest.TestCase):
 class LeftOut(unittest.TestCase):
     def test_up_to_the_last_cache(self):
         """Two layers. A prompt graph has to hold every matrix up to the last keys and values, and of these a part. What it goes on with has to be whole as well."""
-        one = lambda name, rows=4: SimpleNamespace(identity=name, rows=rows)
+        one = lambda name, rows=4: SimpleNamespace(identity=name, rows=rows, columns=6)
         decode = {check_weights.TABLE: [one("table")], (0, 1): [one("qkv0", 12)],
                   (1, 1): [one("o0")], (1, 2): [one("up0")], (1, 3): [one("down0")], (1, 4): [one("q1"), one("k1"), one("v1")],
                   (2, 1): [one("o1")], (2, 2): [one("up1")], (2, 3): [one("down1")], (2, -4): [one("basis")], (2, 4): [one("head")]}
@@ -122,7 +124,62 @@ class LeftOut(unittest.TestCase):
             ({check_weights.TABLE: decode[check_weights.TABLE]}, []),  # a graph without a product is no prompt graph
         ):
             with self.subTest(list(prompt)[-1]):
-                self.assertEqual(check_weights._left_out(prompt, decode), wanted)
+                self.assertEqual(check_weights._left_out(prompt, decode, (1, 4)), wanted)
+
+    def test_parallel_layers(self):
+        """Attention and feed-forward read one norm, so the last matrix of a layer stands behind its keys and values. A prompt graph that ends at the caches has no use for it in the last layer."""
+        one = lambda name, rows=4: SimpleNamespace(identity=name, rows=rows, columns=6)
+        decode = {check_weights.TABLE: [one("table")], (0, 1): [one("qkv0", 12), one("gate0"), one("up0")], (0, 2): [one("down0")], (1, 1): [one("o0")],
+                  (1, 2): [one("q1"), one("k1"), one("v1"), one("gate1"), one("up1")], (1, 3): [one("down1")], (2, 1): [one("o1")], (2, 2): [one("head")]}
+        caches = {**{place: stack for place, stack in decode.items() if place not in ((1, 3), (2, 1), (2, 2))}, (1, 2): decode[1, 2][1:3]}
+        without = lambda left: {place: stack for place, stack in caches.items() if place != left}
+        for prompt, wanted in (
+            (decode, []),
+            (caches, []),
+            (without((0, 2)), [((0, 2), 4)]),
+            (without((1, 1)), [((1, 1), 4)]),
+            (without((1, 2)), [((1, 2), 20)]),
+            ({**caches, (2, 1): decode[2, 1]}, [((1, 2), 12), ((1, 3), 4)]),  # it goes on behind the last cache, so the whole last layer has to be there
+        ):
+            with self.subTest(list(prompt)[-1]):
+                self.assertEqual(check_weights._left_out(prompt, decode, (1, 2)), wanted)
+
+    def test_a_projection_behind_the_table(self):
+        """The first product makes the input of the first layer, and that layer has one more behind its keys and values. The last layer has neither."""
+        one = lambda name, rows=4, columns=6: SimpleNamespace(identity=name, rows=rows, columns=columns)
+        decode = {check_weights.TABLE: [one("table")], (0, 1): [one("projection", 6, 3)], (0, 2): [one("q0"), one("k0"), one("v0")], (0, 3): [one("more0")],
+                  (1, 1): [one("o0")], (1, 2): [one("up0")], (1, 3): [one("down0", 6, 4)], (1, 4): [one("q1"), one("k1"), one("v1")],
+                  (2, 1): [one("o1")], (2, 2): [one("up1")], (2, 3): [one("down1", 6, 4)], (2, 4): [one("head")]}
+        prompt = {place: stack for place, stack in decode.items() if place[0] != 2}
+        self.assertEqual(check_weights._left_out(prompt, decode, (1, 4)), [])
+        del prompt[1, 4]
+        self.assertEqual(check_weights._left_out(prompt, decode, (1, 4)), [((1, 4), 12)])
+
+    def test_where_the_last_cache_is_fed(self):
+        """Small graphs: a layer behind the other, feed-forward beside attention, a cache in another shape, a query of two products that reads the old keys,
+        a state that takes in a product of what another state of its layer gave, one operator that gives the answer and both caches, a state that is laid in whole,
+        and keys that are written in two halves, the first of them behind one product more."""
+        op = lambda name, inputs, *outputs: SimpleNamespace(name=name, inputs=inputs, outputs=list(outputs))
+        product = lambda x, y: op("FULLY_CONNECTED", [x, 99], y)
+        serial = [product(0, 1), op("WRITE", [10, 1], 2), product(2, 3), product(3, 4), product(4, 5), op("WRITE", [11, 5], 6), product(6, 7), product(7, 8)]
+        beside = [product(0, 1), product(0, 2), op("WRITE", [10, 1], 3), product(3, 4), product(2, 5), op("ADD", [4, 5], 6), product(6, 7), product(6, 8), op("WRITE", [11, 7], 9),
+                  product(9, 12), product(8, 13), op("ADD", [12, 13], 14), product(14, 15)]
+        turned = [product(0, 1), op("WRITE", [10, 1], 2), product(2, 3), op("TRANSPOSE", [11], 4), op("WRITE", [4, 3], 5), product(5, 6)]
+        query = [product(0, 1), product(0, 2), product(0, 3), product(3, 4), op("SCORES", [4, 10], 5), op("WRITE", [10, 1], 6), op("WRITE", [11, 2], 7), op("ANSWER", [5, 6, 7], 8), product(8, 9)]
+        states = [product(0, 1), op("STEP", [10, 1], 2, 3), product(2, 4), op("STEP", [11, 4], 5, 6), product(5, 7), product(7, 8)]
+        whole = [product(0, 1), op("ATTENTION", [1, 10, 11], 2, 3, 4), product(2, 5), product(5, 6)]
+        fresh = [product(0, 1), op("WRITE", [10, 1], 2), product(2, 3), op("SLICE", [3], 4), op("ANSWER", [11, 3], 5), product(5, 6)]
+        halves = [product(0, 1), product(0, 2), product(2, 3), op("WRITE", [10, 3], 4), op("WRITE", [4, 1], 5), op("WRITE", [11, 1], 6), op("ANSWER", [5, 6], 7), product(7, 8)]
+        two, one = ("kv_cache_k_0", "kv_cache_k_1"), ("kv_cache_k_0", "kv_cache_v_0")
+        for operators, names, ends, wanted in (
+            (serial, two, (2, 6), (1, 3)), (beside, two, (3, 9), (1, 2)), (turned, two, (2, 5), (1, 1)), (query, one, (6, 7), (0, 1)),
+            (states, one, (3, 6), (1, 1)), (whole, one, (3, 4), (0, 1)), (fresh, two, (2, 4), (1, 1)), (halves, one, (5, 6), (0, 2)), (serial[:1], (), (), None),
+        ):  # fmt: skip
+            ports = {"tokens": 0, **dict(zip(names, (10, 11))), "kv_cache_note": 12}, dict(zip(names, ends))
+            graph = SimpleNamespace(subgraph=lambda _, o=operators: SimpleNamespace(operators=o), ports=lambda _, p=ports: p,
+                                    name=lambda o: o.name, source=lambda _, i: i, stored=lambda _: b"", repeated=lambda _: set(), matrix=lambda _, o: o)
+            with self.subTest(wanted=wanted), mock.patch.object(check_file, "changes_of_basis", return_value={}):
+                self.assertEqual(check_file.last_for_the_caches(graph, "decode"), wanted)
 
 
 class Bias(unittest.TestCase):

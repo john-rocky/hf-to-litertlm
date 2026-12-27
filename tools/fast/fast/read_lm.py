@@ -11,7 +11,7 @@ from dataclasses import replace
 
 import numpy as np
 
-from . import accounted, convolutions, linear_counts, mamba, parallel, recurrent
+from . import accounted, convolutions, linear_counts, mamba, parallel, recurrent, spread
 from .attributes import compare
 from .container import Container
 from .errors import Refused
@@ -89,6 +89,8 @@ class OldFile:
         check_notes(all_sections)
         if len(found) > 1:
             raise Refused(f"The file has {len(found)} decoders ({section_names([s for s, _ in found])}); this tool takes files with one.")
+        if (kind := found[0][0].items.get("model_spread", spread.KIND)) != spread.KIND:
+            raise Refused(f"The hidden state of this file was spread in a way that this tool does not know ({kind}).")
         return found[0]
 
     def _weights(self, group, own):
@@ -200,6 +202,7 @@ class OldFile:
             side_by_side=roles.side_by_side,
             centered_norms=shared.pop("centered"),
             norms_between=roles.norms_between,
+            back="back" in m,
             mean_by_sum=layers[0].by_sum,
             passing_norm=self.passes,
             tables=tables,
@@ -564,6 +567,7 @@ def expected(role, hidden, roles, wide, ffn, vocab, qk_norm):
     return {
         "embed": (vocab, hidden),
         "head": (vocab, hidden),
+        "back": (hidden, hidden),
         "abc": (3 * hidden, hidden),
         "q": (wide, hidden),
         "k": (short, hidden),

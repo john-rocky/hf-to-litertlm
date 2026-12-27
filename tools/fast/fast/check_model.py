@@ -67,7 +67,7 @@ class Numbers:
     def __init__(self, file, original, pool, wanted):
         self.original, self.pool, self.wanted = original, pool, wanted
         self.table, self.parts, stored = tables(file)[0], {}, stored_by_place(file.decoder, "decode")
-        for layer, parts, place in product_places(layers(file.decoder)):
+        for layer, parts, place in product_places(layers(file.decoder), "back" in original.weights):
             first = 0
             for part in parts:
                 name = part if layer is None else f"{layer}.{part}"
@@ -113,10 +113,13 @@ class Part:
 
 
 def main(path, folder, context, threads):
+    from . import spread
     from .read_hf import read_model
 
-    file = File(path)
-    tell_lines(lambda: AgainstTheOriginal(file, read_model(Path(folder), int(context)), int(threads)), alone=True)
+    file, original = File(path), read_model(Path(folder), int(context))
+    if file.spread:
+        original, _ = spread.turned(original)
+    tell_lines(lambda: AgainstTheOriginal(file, original, int(threads)), alone=True)
 
 
 if __name__ == "__main__":

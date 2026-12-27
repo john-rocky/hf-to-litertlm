@@ -55,6 +55,18 @@ NO_THOUGHTS = """\
 {%- endfor -%}
 {%- set messages = plain.messages -%}
 """
+# When an answer with thoughts is whole, the runtime goes back to where the last message came in and reads that message and the answer again, now
+# without the thoughts. Some templates write the thoughts in front of a call of a tool until the next question comes. The text up to the call
+# then holds them and the text up to the answer does not, and the runtime stops. These lines empty the thoughts of every answer first.
+FORGET = """\
+{#- The runtime cannot keep the thoughts in front of a call only until the next question, so they are left out from the start. -#}
+{%- set plain = namespace(messages=[]) -%}
+{%- for message in messages -%}
+    {%- set thoughts = dict(reasoning_content='') if message.role == 'assistant' and message.reasoning_content else dict() -%}
+    {%- set plain.messages = plain.messages + [dict(message, **thoughts)] -%}
+{%- endfor -%}
+{%- set messages = plain.messages -%}
+"""
 ANSWER_AT_ONCE = "{%- set enable_thinking = enable_thinking | default(false) -%}\n"
 # The runtime writes a talk twice, up to the last answer and with the next message behind it, and hands on what is new. Some templates
 # write the last answer in another way than an earlier one. So the first text is written with a message behind it too, and cut off there.
@@ -80,6 +92,7 @@ TALKS = {
 }
 WITH_A_TOOL = {"a question with a tool": [USER]}
 WITH_A_CALL = {"the answer of a tool": [USER, call(FIRST), RESULT], "a question behind the answer of a tool": [USER, call(FIRST), RESULT, ASSISTANT, AGAIN]}
+CALLED, SAID = call(FIRST) | A_THOUGHT, ASSISTANT | A_THOUGHT
 SWITCHES = {}, {"enable_thinking": True}, {"enable_thinking": False}
 
 
@@ -183,14 +196,14 @@ def marks_of_thought(template, prompt):
 class Chat:
     """The author's template and the one for the file, with what can be seen from the prompts that they write."""
 
-    def __init__(self, template, special):
+    def __init__(self, template, special, kind="generic_model"):
         template = re.sub("\r\n?", "\n", template)  # as the library reads it; the runtime would write the \r
         self.author, self.special, self.start = template, special, special.get("bos_token", "")
         self.wants_thoughts = self.refuses([USER, ASSISTANT]) and not self.refuses([USER, ASSISTANT | NO_THOUGHT])
         plain, thinking, direct = (self.prompt([USER], **x) for x in ({}, {"enable_thinking": True}, {"enable_thinking": False}))
         self.begins = bool(self.start) and plain.startswith(self.start) and not self.prompt([USER], bos_token="").startswith(self.start)
         starts_again = self.begins and self.start_comes_again()
-        self.can_think = thinking != direct
+        self.can_think, self.thinks_unasked = thinking != direct, plain == thinking
         self.left_open = self.can_think and plain not in (thinking, direct)
         self.thought = marks_of_thought(template, thinking)
         named = "".join(f"{{%- set {k} = {json.dumps(v, ensure_ascii=False)} -%}}\n" for k, v in special.items() if k in template and (k != "bos_token" or starts_again or not self.begins))
@@ -199,11 +212,18 @@ class Chat:
         if starts_again:
             body = CUT_START % (body.removesuffix("\n"), len(self.start))
         self.answer_end = self.opening([USER, ASSISTANT], ANSWER)
-        self.calls = find_form(self.written_call) if re.search(r"\btools\b", template) else None
+        self.calls = find_form(self.written_call, kind) if re.search(r"\btools\b", template) else None
         self.template = self.for_the_runtime(front, body)
         if self.calls and (self.difference(self.tool_cases()) or self.stops_behind([USER], call(FIRST), RESULT) or self.stops_behind([USER, call(FIRST), RESULT], ASSISTANT, AGAIN)):
             self.calls = None
             self.template = self.for_the_runtime(front, body)
+        self.forgets, self.stops = False, self.stops_when_read_again()
+        if self.stops:
+            plain, self.template = self.template, self.for_the_runtime(FORGET + front, body)
+            if self.difference() or self.difference(self.tool_cases()) or self.stops_when_read_again():
+                self.template = plain
+            else:
+                self.forgets, self.stops = True, None
         self.offers_tools = bool(self.tool_cases()) and not self.difference(self.tool_cases())
 
     def for_the_runtime(self, front, body):
@@ -233,9 +253,9 @@ class Chat:
             messages = [m | NO_THOUGHT if m["role"] == "assistant" else m for m in messages]
         return render(self.author, messages, **{"add_generation_prompt": True, **NONE, **self.special, **context})
 
-    def refuses(self, messages):
+    def refuses(self, messages, **context):
         try:
-            render(self.author, messages, **NONE, **self.special)
+            render(self.author, messages, **{**NONE, **self.special, **context})
         except TemplateError:
             return True
         return False
@@ -275,11 +295,12 @@ class Chat:
         text = self.prompt(messages, **context)
         return text[len(self.start) :] if self.begins else text
 
-    def cases(self, talks=TALKS, **given):
-        """[(what it is, messages, context, prompt)] for every conversation that the author's template takes."""
+    def cases(self, talks=TALKS, every=False, **given):
+        """[(what it is, messages, context, prompt)] for every conversation that the author's template takes. `every`: with the switch for the thoughts
+        turned both ways, also where a question alone does not show it."""
         found = []
         for what, messages in talks.items():
-            for context in SWITCHES if self.can_think else ({},):
+            for context in SWITCHES if every or self.can_think else ({},):
                 name = what if not context else f"{what}, thinking {'on' if context['enable_thinking'] else 'off'}"
                 try:
                     found.append((name, messages, context | given, self.expected(messages, **context, **given)))
@@ -287,11 +308,16 @@ class Chat:
                     continue
         return found
 
-    def tool_cases(self):
-        """The same for conversations with a tool. Where the form of a call is not known, no call ever comes back to the template."""
+    def tool_cases(self, every=False):
+        """The same for conversations with a tool, where the tool is in the prompt: a template can leave it out, always or in one way of thinking.
+        Where the form of a call is not known, no call ever comes back to the template. `every`: those too whose prompt does not show the tool."""
         if not re.search(r"\btools\b", self.author):
             return []
-        return self.cases(WITH_A_TOOL | WITH_A_CALL if self.calls else WITH_A_TOOL, tools=[TOOL])
+        talks = WITH_A_TOOL | WITH_A_CALL if self.calls else WITH_A_TOOL
+        if every:
+            return self.cases(talks, True, tools=[TOOL])
+        without = {what: prompt for what, *_, prompt in self.cases(talks)}
+        return [case for case in self.cases(talks, tools=[TOOL]) if without.get(case[0]) != case[3]]
 
     def other_thoughts(self):
         """{effort: what ends the thoughts}: with some values of reasoning_effort a few models write other marks around their thoughts."""
@@ -341,3 +367,48 @@ class Chat:
             if shown not in before or not after.startswith(before):
                 return True
         return False
+
+    def modes(self):
+        """The ways to ask in which the answers carry thoughts."""
+        if not self.can_think:
+            return [{}]
+        return [{"enable_thinking": True}, {}] if self.thinks_unasked else [{"enable_thinking": True}]
+
+    def thought_cases(self, every=False):
+        """Talks with thoughts and a tool, as the template of the file writes them. The author's may keep thoughts that this one leaves out, or take no such talk."""
+        if not (self.calls and self.thought):
+            return []
+        talks = {"the answer of a tool, with thoughts": [USER, CALLED, RESULT], "a question behind the answer of a tool, with thoughts": [USER, CALLED, RESULT, SAID, AGAIN]}
+        found = []
+        for (what, talk), mode in product(talks.items(), SWITCHES if every else self.modes()):
+            given = mode | {"tools": [TOOL]}
+            try:
+                found.append((what, talk, given, render(self.template, parts(talk), add_generation_prompt=True, **given)))
+            except TemplateError:
+                continue
+        return found
+
+    def stops_when_read_again(self):
+        """The first of these talks in which the runtime would stop at the end of an answer because of thoughts, in words, or None. This is worked out
+        from the prompts: it takes what it reads again from two texts, the talk up to where the last message came in and the talk up to the answer, and
+        the second has to begin with the first. Where the prompt does not open the thoughts itself, it goes back only to the end of the prompt."""
+        if not self.thought:
+            return None
+        talks = {"a second question": ([USER, SAID], AGAIN, SAID)}
+        if self.calls:
+            loop = [USER, CALLED, RESULT, CALLED]
+            talks |= {"the answer of a tool": (loop[:2], RESULT, SAID), "the answer of a tool that leads to another call": (loop[:2], RESULT, CALLED),
+                      "the answer of a second tool": (loop, RESULT, SAID), "a question behind the answer of a tool": ([*loop[:3], SAID], AGAIN, CALLED)}
+        for (what, (talk, message, answer)), mode in product(talks.items(), self.modes()):
+            given = mode | ({"tools": [TOOL]} if self.calls else {})
+            write = lambda messages, ask: render(self.template, parts(messages), add_generation_prompt=ask, **given)
+            try:
+                begun = write([*talk, message], True)
+                if begun.rfind(self.thought[0]) > begun.rfind(self.thought[1]):
+                    begun = write(talk, False)
+                if not write([*talk, message, answer], False).startswith(begun):
+                    return what
+            except TemplateError:
+                if not self.refuses([*talk, message, answer], add_generation_prompt=False, **given):  # else its author takes no such talk either
+                    return what
+        return None

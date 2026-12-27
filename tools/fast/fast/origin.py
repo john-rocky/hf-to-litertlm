@@ -7,7 +7,9 @@ made_with  the words of the command that decide what the new file holds
 A folder has no name that others could look up, so a file that was made from one says no more than that. Paths of this machine are left out.
 """
 import os
+import platform
 
+from .loops import running
 from .pack import MADE, digest_of
 from .report import tool
 
@@ -31,9 +33,14 @@ def of_a_model(a, source):
     """For the command `model`, before its plan settles the scales matrix by matrix."""
     words = ["model", "--bits", a.bits]
     if a.bits == 4:
-        words += ["--rounding", a.rounding, "--scales", a.scales, *(["--output-scales", a.output_scales] if a.output_scales else []), "--table", a.table]
+        scales = ["--spread"] if a.scales == "spread" else [*(["--spread"] if a.spread else []), "--scales", a.scales]
+        words += ["--rounding", a.rounding, *scales, *(["--output-scales", a.output_scales] if a.output_scales else []), "--table", a.table]
+        if a.rounding == "text":  # which loops added the sums has a say in what the file holds
+            words += ["--loops", running()] if running() else [f"(on {platform.machine()})"]
     if a.context:
         words += ["--context", a.context]
+    if a.type != "generic_model":
+        words += ["--type", a.type]
     for name in ("text", "template"):
         if path := getattr(a, name):
             words += [f"--{name}", f"FILE (sha256 {digest_of(path)})"]

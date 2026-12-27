@@ -138,6 +138,8 @@ class Call:
         h = self.stream_norm(h, "norm")
         if self.t > 1:
             h = g.slice(h, [0, self.t - 1, 0], [1, 1, c.hidden])
+        if c.back:
+            h = g.add(h, self.linear(h, "back", c.hidden))
         self.result("logits", self.scaled(self.linear(h, "head", c.vocab), c.logit_scale))
 
     # Ports, matrices, factors

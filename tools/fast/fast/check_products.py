@@ -25,7 +25,7 @@ class Products:
     def __init__(self, file, original):
         self.file, self.original, self.stacks, self.sums = file, original, {}, {}
         stored = stored_by_place(file.decoder, "decode")
-        for i, parts, place in product_places(layers(file.decoder)):
+        for i, parts, place in product_places(layers(file.decoder), "back" in original.weights):
             at = 0
             for part in parts:
                 name = part if i is None else f"{i}.{part}"
@@ -59,7 +59,7 @@ class Products:
     def add(self, name, start, weights, x, products):
         """x [tokens, columns] came into these rows of the original, and they gave `products`."""
         x, products = x.reshape(-1, x.shape[-1]), products.reshape(-1, products.shape[-1])
-        other, scales = plain(weights, self.stacks[name][0][0].block)
+        other, scales = plain(weights, self.stacks[name][0][0].block, name == "back")
         error, allowed = (np.square(x @ w.T - products).sum(0) for w in (self.rows(name, start, len(weights)), other))
         used = np.square(x).sum(0).reshape(scales.shape[1], -1).sum(1)
         self.sums[name][:, start : start + len(weights)] += error, np.maximum(allowed, np.square(scales) @ used / 12)
@@ -93,4 +93,4 @@ class Products:
 
 def words(name):
     layer, _, part = name.rpartition(".")
-    return f"{part} of layer {layer}" if layer else "the matrix that gives the scores"
+    return f"{part} of layer {layer}" if layer else "the matrix in front of the output matrix" if part == "back" else "the matrix that gives the scores"

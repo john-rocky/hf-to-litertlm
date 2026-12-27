@@ -259,7 +259,7 @@ device against the fp32 reference before publishing. Published from this pipelin
 gemma-3-270m (cache 896) —
 [mlboydaisuke/gemma-3-270m-it-NPU-LiteRT](https://huggingface.co/mlboydaisuke/gemma-3-270m-it-NPU-LiteRT)
 (the card carries the measured numbers and the check results; its recommended file has the rotary ranges raised as
-in item 2, and the first, clipped file stays beside it) — and MNN-Pocket-0.3B (JIT, cache 2,048) —
+in item 2, and the first, clipped file is now in the [page's history](https://huggingface.co/mlboydaisuke/gemma-3-270m-it-NPU-LiteRT/tree/a6e8847d7cb678b9f7419361c12289e07a1a400a)) — and MNN-Pocket-0.3B (JIT, cache 2,048) —
 [litert-community/MNN-Pocket-0.3B](https://huggingface.co/litert-community/MNN-Pocket-0.3B)
 (recipe in `mnn_pocket_work/npu/`, see `REPRODUCE.md`). Qwen3-0.6B produced garbage on
 **both** the AOT and JIT paths when we ran it (a pipeline quality issue, not a JIT one)

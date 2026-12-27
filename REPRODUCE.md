@@ -6438,7 +6438,8 @@ Run as written on 2026-11-07 from a clean clone of this repository with the scri
 `gemma-3-270m-it_npu-srq_c896_rope1024.litertlm` in
 [mlboydaisuke/gemma-3-270m-it-NPU-LiteRT](https://huggingface.co/mlboydaisuke/gemma-3-270m-it-NPU-LiteRT) (2026-11-07,
 456,853,286 B, sha256 `4b4740f58f0c45ebed3057e88161473e0fcec1e8eaf9a6d5be239e0725ca0434`) is the repository's first file
-(`gemma-3-270m-it_npu-srq_c896.litertlm`, sha256 `baafebc1…`) with one step added between stages 2 and 3. Stages 1 and 2
+(`gemma-3-270m-it_npu-srq_c896.litertlm`, sha256 `baafebc1…`, now in the
+[page's history](https://huggingface.co/mlboydaisuke/gemma-3-270m-it-NPU-LiteRT/tree/a6e8847d7cb678b9f7419361c12289e07a1a400a)) with one step added between stages 2 and 3. Stages 1 and 2
 are the first file's ([docs/android-npu.md](docs/android-npu.md) section 4: litert-torch `8379afb` plus PR #1178, the
 gemma3-270m SM8850 preset, `cache_length=896`, the first 10 prompts of `sample_calibration_prompts.json`, 32 decode
 steps). Stage 2 reached position 383 in `prefill_rope_128` and 359 in `decode_rope`; the step sets the max of the 15 rope
@@ -6781,7 +6782,7 @@ Run as written on 2026-11-15 from a clean tree of this repository with these scr
 The steps are in [`kimi_linear_48b_a3b_work/`](kimi_linear_48b_a3b_work/) (its README). They convert [moonshotai/Kimi-Linear-48B-A3B-Instruct](https://huggingface.co/moonshotai/Kimi-Linear-48B-A3B-Instruct) at revision `e1df551a` (MIT license; 27 layers, 20 of them Kimi Delta Attention and 7 MLA; 26 mixture-of-experts layers of 256 routed experts, 8 used for each token, and one shared expert) into the two files of [litert-community/Kimi-Linear-48B-A3B-Instruct](https://huggingface.co/litert-community/Kimi-Linear-48B-A3B-Instruct):
 
 - the int8 file `kimi_linear_48b_a3b_int8_ekv4096.litertlm` (50,498,913,264 B, sha256 `2864c33e41bbfd501c576f49e273579e63efb6815539248a5ff00f169baaa7f3`), for the GPU (WebGPU) and the CPU: `SNAP=<snapshot dir> bash reproduce.sh WORK_DIR int8`;
-- the CPU file `kimi_linear_48b_a3b_mixed_int8_cpu_ekv4096.litertlm` (55,285,913,104 B, sha256 `18a9fd55228e650c9229ffdc69207b493583065a525f614c92ecd0659afb76ca`): `SNAP=<snapshot dir> bash reproduce.sh WORK_DIR`.
+- the CPU file `kimi_linear_48b_a3b_mixed_int8_cpu_ekv4096.litertlm` (55,285,913,104 B, sha256 `18a9fd55228e650c9229ffdc69207b493583065a525f614c92ecd0659afb76ca`, now in the [page's history](https://huggingface.co/litert-community/Kimi-Linear-48B-A3B-Instruct/tree/c85caf26a79d47fd141f174692e83132570bef16)): `SNAP=<snapshot dir> bash reproduce.sh WORK_DIR`.
 
 | section | bytes | sha256 |
 |---|---:|---|

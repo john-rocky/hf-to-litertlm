@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .errors import Unusable
+from .languages import of_a_card, of_a_folder
 from .read_hf import ADAPTER, INDEX, ONE, weight_files
 
 SMALL = ["*.json", "*.jinja"]
@@ -26,6 +27,7 @@ class Source:
     changed: str | None = None
     sizes: dict | None = None                 # {file: bytes} in the repository; None for a folder of the user
     read: list = field(default_factory=list)  # the files of weights that the work reads
+    languages: list = field(default_factory=list)  # as the model's card names them
 
     def missing(self, only=None):
         """The files of weights that are not on this machine yet. A model that is not whole, or that is there twice, is refused here."""
@@ -72,7 +74,7 @@ def files_in_words(names):
 def find_model(model, head=False):
     """The Source of a model, with its small files on this machine."""
     if Path(model).is_dir():
-        source = Source(Path(model), model)
+        source = Source(Path(model), model, languages=of_a_folder(model))
     elif re.fullmatch(r"[\w.-]+/[\w.-]+(@[\w./-]+)?", model):
         source = ask_server(*model.split("@"))
     else:
@@ -97,7 +99,8 @@ def ask_server(model, revision=None):
     except Exception as e:
         raise not_downloaded(model, e) from None
     sizes = {f.rfilename: f.size for f in now.siblings or [] if "/" not in f.rfilename}
-    return Source(download(model, now.sha, SMALL), model, now.sha, now.last_modified and now.last_modified.strftime("%Y-%m-%d"), sizes)
+    changed = now.last_modified and now.last_modified.strftime("%Y-%m-%d")
+    return Source(download(model, now.sha, SMALL), model, now.sha, changed, sizes, languages=of_a_card(getattr(now.card_data, "language", None)))
 
 
 def download(model, revision, files):

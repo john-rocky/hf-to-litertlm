@@ -21,23 +21,35 @@ class BlocksTest(unittest.TestCase):
             self.assertEqual(blocks.threads_a_row(rows, columns, cores), threads, (rows, columns, cores))
 
     def test_few_threads_wait(self):
-        """A narrow model takes small blocks where most threads of a row would have none, a wide one takes large blocks everywhere."""
-        self.assertEqual([blocks.at_work(2048, 2048, n) for n in (128, 64, 32)], [0.25, 0.5, 1])
-        self.assertEqual(blocks.at_work(2048, 6144, 128), 0.75)
+        """Worked out by hand: 512 times four rows, with 64 threads each. A narrow model takes small blocks where most threads of a row would have
+        none, a wide one takes large blocks everywhere."""
+        self.assertEqual([blocks.rounds(2048, 2048, n) for n in (128, 64, 32)], [[(1, 6.4)], [(1, 12.8)], [(1, 25.6)]])
+        self.assertEqual(blocks.rounds(3072, 9216, 128), [(32 / 72, 19.2), (32 / 72, 19.2), (8 / 72, 4.8)])
+        self.assertEqual(blocks.cost(2048, 6144, 128), 6144 * (4 + 16 / 128))  # 48 of 64 threads are enough
+        self.assertAlmostEqual(blocks.cost(2048, 2048, 128), 2048 * (4 + 16 / 128) * blocks.BUSY / 6.4)
         narrow, wide = blocks.by_matrix("fit", None, model(2048, 32, 4, 64, 6144)), blocks.by_matrix("fit", None, model(4096, 32, 8, 128, 12288))
         self.assertEqual(narrow, dict(q=32, k=32, v=32, o=32, down=128, gate=128, up=128, head=32, embed=32))
         self.assertEqual({role for role, n in wide.items() if n != 128}, {"head", "embed"})
 
     def test_a_near_tie_keeps_the_larger_block(self):
-        """With 2,560 inputs q, k and v count 2.6 percent less with 32 than with 128, which is no reason; o counts half with 64. Where 64 is
-        not enough, 32 still has its turn."""
-        shape = 56 * 64, 2560
-        self.assertGreater(blocks.cost(*shape, 32), blocks.CHEAPER * blocks.cost(*shape, 128))
-        self.assertLess(blocks.cost(*shape, 32), blocks.cost(*shape, 128))
-        found = blocks.by_matrix("fit", None, model(2560, 40, 8, 64, 8192))
-        self.assertEqual({role: n for role, n in found.items() if n != 128}, dict(o=64, head=32, embed=32))
+        """With 12,800 inputs `down` counts 4 percent less with 64 than with 128, which is no reason. Where 64 is not enough, 32 still has its turn."""
+        shape = 4096, 12800
+        self.assertGreater(blocks.cost(*shape, 64), blocks.CHEAPER * blocks.cost(*shape, 128))
+        self.assertLess(blocks.cost(*shape, 64), blocks.cost(*shape, 128))
+        self.assertEqual(blocks.weights_a_scale(*shape), 128)
         with mock.patch.object(blocks, "cost", lambda rows, columns, n: {128: 100, 64: 96, 32: 94}[n]):
             self.assertEqual(blocks.weights_a_scale(2560, 2560), 32)
+
+    def test_what_was_timed(self):
+        """The widths of Granite 4.2 3B and Ministral 3 3B: these scales were faster there than one for 128 weights almost everywhere."""
+        few = lambda found: {role: n for role, n in found.items() if n != 128 and role not in ("head", "embed")}
+        self.assertEqual(few(blocks.by_matrix("fit", None, model(2560, 40, 8, 64, 8192))), dict(q=32, k=32, v=32, o=64, gate=64, up=64))
+        self.assertEqual(few(blocks.by_matrix("fit", None, model(3072, 32, 8, 128, 9216))), dict(q=64, k=64, v=64, down=64))
+
+    def test_a_spread_hidden_state(self):
+        """One scale a row for what reads the hidden state; the two matrices that write into it get what fit gives them."""
+        self.assertEqual(blocks.by_matrix("spread", None, model(2048, 32, 4, 64, 6144)), dict(q=0, k=0, v=0, gate=0, up=0, o=32, down=128, head=32, embed=32))
+        self.assertEqual(blocks.by_matrix("spread", "64", model(3072, 32, 8, 128, 9216)), dict(q=0, k=0, v=0, gate=0, up=0, o=128, down=64, head=64, embed=64))
 
     def test_a_number_and_the_output_matrix(self):
         """A number holds for the layers as far as their widths allow; the output matrix and the token table have their own."""
@@ -45,6 +57,11 @@ class BlocksTest(unittest.TestCase):
         self.assertEqual(blocks.by_matrix("128", None, c), dict(q=128, k=128, v=128, o=128, down=32, gate=128, up=128, head=32, embed=32))
         self.assertEqual(set(blocks.by_matrix("128", "128", model(2560, 40, 8, 64, 8192)).values()), {128})
         self.assertEqual(blocks.by_matrix("32", "64", c)["head"], 64)
+        layers, table = ("q", "k", "v", "o", "down", "gate", "up"), dict(head=32, embed=32)
+        self.assertEqual(blocks.by_matrix("row", None, c), dict.fromkeys(layers, 0) | table)  # the output matrix keeps its small blocks
+        self.assertEqual(blocks.by_matrix("mixed", None, c), dict.fromkeys(layers, 0) | dict(gate=32, up=32) | table)
+        self.assertEqual(set(blocks.by_matrix("row", "row", c).values()), {0})
+        self.assertEqual(blocks.by_matrix("128", "row", c)["embed"], 0)
 
     def test_widths_that_take_no_block(self):
         self.assertEqual(blocks.weights_a_scale(1000, 100), 0)
@@ -58,6 +75,7 @@ class BlocksTest(unittest.TestCase):
         self.assertEqual(blocks.in_words(blocks.by_matrix("128", None, model(4096, 32, 8, 128, 12288)), 8), "16-bit scale for 128 weights (output matrix: 32)")
         self.assertEqual(blocks.in_words(blocks.by_matrix("fit", None, model(2048, 32, 4, 64, 6144))), "16-bit scale for 32 weights (gate, up, down: 128)")
         self.assertEqual(blocks.in_words(dict(q=128, o=0, embed=128)), "16-bit scale for 128 weights (o: one 32-bit scale a row)")
+        self.assertEqual(blocks.in_words(blocks.by_matrix("row", None, model(4096, 32, 8, 128, 12288))), "32-bit scale a row (output matrix, token table: 32)")
 
 
 if __name__ == "__main__":

@@ -58,6 +58,7 @@ MODEL = {
     "centered_norms": (PLAIN, True),
     "norms_between": (PLAIN, (0,)),
     "norm_groups": (PLAIN, 4),
+    "back": (PLAIN, True),
     "embed_scale": (PLAIN, 12.0),
     "logit_scale": (PLAIN, 0.1),
     "tables": (PLAIN, True),

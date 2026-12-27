@@ -203,4 +203,7 @@ def decoder(config, weight, h, positions, slots, allowed, keys, values, hidden=-
         # Many of these steps may wait side by side at the keys of the next layer. What only this layer needed must not wait with them.
         gate = y = scores = all_k = all_v = q = k = v = x = a = None
     # A proof compares the last row. The others can take gigabytes for a long prompt.
-    yield weight("head").times(changed(weight, stream(h[-1:] if last_only else h, "norm"), c.basis)) * c.logit_scale
+    h = stream(h[-1:] if last_only else h, "norm")
+    if c.back:
+        h = h + weight("back").times(h)
+    yield weight("head").times(changed(weight, h, c.basis)) * c.logit_scale

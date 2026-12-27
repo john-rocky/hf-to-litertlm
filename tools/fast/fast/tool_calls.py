@@ -29,20 +29,29 @@ class Form(NamedTuple):
     argument: str  # finds the name and the value of an argument; empty when the arguments are JSON
 
 
+MINICPM5 = Form("<function name=", "</function>", "", "")  # the runtime has its own patterns for the type of that name
+QWEN = Form("<tool_call>", "</tool_call>", "", "")  # what the runtime takes for the two Qwen types when a file names no marks
+
+
 def call(*arguments):
     """An answer that calls the tool, once for each of the arguments."""
     return {"role": "assistant", "content": "", "tool_calls": [{"type": "function", "function": {"name": NAME, "arguments": x}} for x in arguments]}
 
 
-def find_form(write):
-    """The form of the calls, or None. `write` gives the text of such an answer, or None when the template refuses it."""
+def find_form(write, kind="generic_model"):
+    """The form of the calls, or None. `write` gives the text of such an answer, or None when the template refuses it. `kind` is the type that the
+    file names: with minicpm5 the runtime does not ask the file for a form, and with a Qwen type it reads all between the two marks as JSON."""
     written = write(call(FIRST)) or ""
+    if kind == "minicpm5":
+        return MINICPM5 if all(read_minicpm5(write(call(*x)) or "") == [(NAME, {key: str(value) for key, value in x[0].items()})] for x in TRIALS if len(x) == 1) else None
     form = json_form(written) or marks_form(written)
+    if kind != "generic_model" and form is None:
+        form = QWEN  # JSON in another spelling, for example without spaces
     if form is None:
         return None
     for arguments in TRIALS:
         written = write(call(*arguments))
-        if written is not None and read(form, written) != [(NAME, x) for x in arguments]:
+        if written is not None and (read if kind == "generic_model" or form.argument else read_json)(form, written) != [(NAME, x) for x in arguments]:
             return None
     return form
 
@@ -107,6 +116,29 @@ def read(form, written):
             return None
         calls += [(name, by_marks(form, inside) if form.argument else plain(inside)) for name, inside in found]
     return calls
+
+
+def read_json(form, written):
+    """The same for a Qwen type: what stands between two marks is one call in JSON, or a list of calls."""
+    calls = []
+    for block in re.findall(f"(?s){re.escape(form.start)}(.*?){re.escape(form.end)}", written):
+        found = plain(block)
+        for x in found if isinstance(found, list) else [found]:
+            if not isinstance(x, dict) or set(x) != {"name", "arguments"} or not isinstance(x["arguments"], dict):
+                return None
+            calls.append((x["name"], x["arguments"]))
+    return calls
+
+
+def read_minicpm5(written):
+    """The same for the type minicpm5, as LiteRT-LM 0.21.0 does it (minicpm5_data_processor.cc): one call at most, at the first "<function", but with
+    the arguments of all that follow. A value ends at the first "</param>" and stays a text."""
+    written = written[max(written.find("<function"), 0) :]
+    pattern = lambda text: re.compile(text.replace("_", r"[ \t\n\f\r]"), re.DOTALL)  # what RE2 takes for \s
+    found = pattern(r"""<function_+name_*=_*["']([^"']+)["']_*>""").match(written)
+    values = pattern(r"""<param_+name_*=_*["']([^"']+)["']_*>(.*?)</param>""").findall(written[found.end() :]) if found else ()
+    inside = lambda value: value[9:-3] if len(value) >= 12 and value.startswith("<![CDATA[") and value.endswith("]]>") else value
+    return [(found[1], {key: inside(value) for key, value in values})] if found else []
 
 
 def by_marks(form, inside):

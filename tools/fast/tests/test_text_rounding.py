@@ -20,7 +20,7 @@ sys.path[:0] = [str(HERE.parent), str(HERE)]
 import wrong_files  # noqa: E402
 from test_original import run_model, tensors, write_original  # noqa: E402
 
-from fast import by_inputs, check_agreement, check_products, check_rounding, check_texts, text_inputs  # noqa: E402
+from fast import by_inputs, check_agreement, check_products, check_rounding, check_texts, spread, text_inputs  # noqa: E402
 from fast.check_file import File, tables  # noqa: E402
 from fast.check_rounding import compare_with_original, stored_by_place  # noqa: E402
 from fast.errors import Refused, Unusable  # noqa: E402
@@ -221,14 +221,19 @@ class Matrices(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as d:
             original = read_model(write_original(Path(d), "llama"), 256)
-            rounding = Rounding(SimpleNamespace(new=Path(d) / "out.litertlm", no_test=False, scales="32", table=8, threads=2), [[1, 2, 3, 4]])
-            with ThreadPoolExecutor(2) as pool:
-                made = rounding.matrices(original, pool)
-                first = made["embed"].codes(0, 1)
-            with ThreadPoolExecutor(2) as pool:
-                again = rounding.matrices(original, pool)
-                self.assertIs(again["head"], made["head"])
-                self.assertEqual(again["embed"].codes(0, 1), first)
+            weights = tensors("llama")
+            del weights["lm_head.weight"]
+            (folder := Path(d) / "tied").mkdir()
+            tied, reader = spread.turned(read_model(write_original(folder, "llama", weights, tie_word_embeddings=True), 256))
+            for original, reader, table, names in ((original, None, 8, ["embed"]), (tied, reader, 8, ["embed", "back"]), (tied, reader, 4, ["embed", "back"])):
+                rounding = Rounding(SimpleNamespace(new=Path(d) / "out.litertlm", no_test=False, scales="32", table=table, threads=2), [[1, 2, 3, 4]])
+                with ThreadPoolExecutor(2) as pool:
+                    made = rounding.matrices(original, pool, reader)
+                    first = [made[name].codes(0, 1) for name in names]
+                with ThreadPoolExecutor(2) as pool:
+                    again = rounding.matrices(original, pool, reader)
+                    self.assertIs(again["head"], made["head"])
+                    self.assertEqual([again[name].codes(0, 1) for name in names], first)
 
     def test_a_model_that_runs_its_layers_twice(self):
         """One matrix for both passes, rounded by the inputs of both."""
@@ -315,10 +320,10 @@ class Command(unittest.TestCase):
     def test_a_file_with_one_scale_a_row(self):
         """Its rows may lie further off, but each must be the original's row. Wrong rows, one row twice as long and a file whose rows are
         all too short have to be found."""
-        for scales in ("row", "mixed"):
+        for scales, output in ("row", "row"), ("mixed", "32"):
             new = self.place / f"{scales}.litertlm"
             with mock.patch.multiple(text_inputs, LONG=32, PIECES=8, FEWEST=4):
-                code, told = run_model(self.original, new, "--bits", "4", "--rounding", "text", "--scales", scales, "--context", "256")
+                code, told = run_model(self.original, new, "--bits", "4", "--rounding", "text", "--scales", scales, "--output-scales", output, "--context", "256")
             self.assertEqual(code, 0, told)
             blocks = {m.block for stack in stored_by_place(File(new).decoder, "decode").values() for m in stack}
             self.assertEqual(blocks, {0} if scales == "row" else {0, 32})
@@ -491,9 +496,9 @@ class Command(unittest.TestCase):
             run_model(self.original, new, "--bits", "4", "--text", "talks.json")
         with self.assertRaisesRegex(Refused, "32 weights cannot share.*--rounding text without --scales"):
             check_width(48, 32)
-        for words in (("--bits", "8"), ("--bits", "4", "--rounding", "text", "--scales", "row")):
-            with self.assertRaisesRegex(Unusable, "--output-scales requires --bits 4, and --scales with a number or fit"):
-                run_model(self.original, new, *words, "--output-scales", "128")
+        for words, said in (("8", "128"), "--output-scales requires --bits 4"), (("4", "row"), "--output-scales row requires --rounding text"):
+            with self.assertRaisesRegex(Unusable, said):
+                run_model(self.original, new, "--bits", words[0], "--output-scales", words[1])
         self.assertFalse(new.exists())
 
     def test_talks_of_the_user(self):
@@ -561,11 +566,11 @@ class OptionGrid(unittest.TestCase):
                     lookup, = tables(file)
                     head, = stored_by_place(file.decoder, "decode")[2, 4]
                     self.assertEqual(head.identity == lookup.identity, shared)
-                    self.assertEqual(head.block, 32 if scales.isdigit() else 0)
+                    self.assertEqual(head.block, 32)  # whatever --scales says
                     layers = {m.block for place, stack in stored_by_place(file.decoder, "decode").items() if place != (2, 4) for m in stack}
                     self.assertEqual(layers, {int(scales)} if scales.isdigit() else {0} if scales == "row" else {0, 32})
                     self.assertEqual(lookup.bits, table)
-                    self.assertEqual(head.raw_scales.dtype, np.dtype("<f2" if scales.isdigit() else "<f4"))
+                    self.assertEqual(head.raw_scales.dtype, np.dtype("<f2"))
                     check = found["test"]["checks"][0]
                     self.assertEqual(check["name"], "weights")
                     self.assertEqual(check["table_shared"], shared)

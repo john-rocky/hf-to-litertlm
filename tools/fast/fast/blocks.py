@@ -9,22 +9,25 @@ one with 32 in this one matrix (100 pieces, one set, in the plain decoder of thi
 its own.
 
 --scales fit chooses matrix by matrix, for the large GPU of a Mac. For one new token the GPU kernel of LiteRT-LM lets several threads share
-the inputs of a row, and each takes whole blocks of weights that share a scale. A matrix with 2,048 inputs and one scale for 128 weights has
-16 blocks for 64 threads. The other 48 have nothing to do, and on the Mac below such a matrix took more than twice as long as with one scale
-for 32. Where three quarters of the threads had work nothing was lost. So a matrix counts with its bytes, and with more than that where less than 0.7 of
-the threads have work. It keeps one scale for 128 weights unless one for 64 or 32 counts for five percent less.
+the inputs of a row. Each takes one block of weights that share a scale, and where there are more blocks than threads, they go round again. A
+matrix with 2,048 inputs and one scale for 128 weights has 16 blocks for 64 threads, so 48 of them have nothing to do. The rule takes it that
+the memory gives the weights at its full speed only while enough threads ask for some at the same time. So a matrix counts with its bytes, and
+with more than that for each round in which too few threads are at work. It keeps one scale for 128 weights unless one for 64 or 32 counts for
+five percent less.
 
-This was fitted to MiniCPM5-2B, which is 2,048 wide, on one Mac, an M5 Max with 40 cores. Five files were timed: four with the same numbers and
-the scales written more or less often, and the one that the command `file` writes from MiniCPM5-2B_int4_gptq_v0200 of its page. Then a sixth with
-the same numbers, which keeps half of the threads at work (one scale for 64 in the four matrices of the attention): its reply was 4 percent slower
-than with one for 32, and 11 percent faster than with one for 128. On a GPU with fewer cores fewer threads share a row, so smaller blocks should
-bring less there, or nothing; that was not timed, and phones were not. The numbers of threads were read in the source of LiteRT-LM 0.21.0 for WebGPU,
-which is what it uses on a Mac (ML Drift, ml_drift/common/kernels/fully_connected.cc, GetWorkGroupSize and the loop over src_groups)."""
+This was fitted to the replies of 11 files on one Mac, an M5 Max with 40 cores: MiniCPM5-2B, which is 2,048 wide, Granite 4.2 3B (2,560),
+Ministral 3 3B (3,072) and K2 Horizon 7B (4,096). The files of one model have the same graph and differ in how many weights share a scale; the two
+of K2 Horizon 7B also have token tables of 4 and of 8 bits, from which a token reads one row. Two numbers, the time for a byte and BUSY, tell the
+seven differences between them, 0.19 to 0.83 ms a token, with an error of 0.05 ms (root mean square; the largest is 0.06). Numbers fitted without
+one of these models miss its differences by up to 0.15 ms. On a GPU with fewer cores each core has more of the threads, so smaller blocks should
+bring less there, or nothing; that was not timed, and phones were not. The numbers of threads were read in the source of LiteRT-LM 0.21.0 for
+WebGPU, which is what it uses on a Mac (ML Drift, ml_drift/common/kernels/fully_connected.cc, GetWorkGroupSize and the loop over src_groups)."""
+from .quantize import weights_per_scale
 
 SIZES = 128, 64, 32
 CORES = 40  # of the largest GPU of a Mac laptop
-ENOUGH = 0.7  # of the threads: with three quarters at work nothing was lost on that Mac
-CHEAPER = 0.95  # what a smaller block has to come to, beside the larger one: 0.7 is one point of one model, and a near tie would hang on it
+BUSY = 18.5  # so many groups of 32 threads have to be at work in each core, or the memory of that Mac waits
+CHEAPER = 0.95  # what a smaller block has to come to, beside the larger one: a near tie would hang on the last digit of BUSY
 FINEST = 32  # the output matrix and the token table
 
 
@@ -43,15 +46,16 @@ def threads_a_row(rows, columns, cores=CORES):
     return y
 
 
-def at_work(rows, columns, block):
-    """The part of the threads of a row that has blocks to read, on average until the last thread is done."""
+def rounds(rows, columns, block):
+    """[(the part of the blocks that a round takes, how many groups of 32 threads are at work in a core)]. Every four rows have threads of their own."""
     blocks, threads = -(-columns // block), threads_a_row(rows, columns)
-    return blocks / (threads * -(-blocks // threads))
+    taken = [min(threads, blocks - first) for first in range(0, blocks, threads)]
+    return [(n / blocks, -(-rows // 4) * n / 32 / CORES) for n in taken]
 
 
 def cost(rows, columns, block):
-    """The bits of a row, 4 for each weight and 16 for each scale, and more where threads wait."""
-    return columns * (4 + 16 / block) * max(1, ENOUGH / at_work(rows, columns, block))
+    """The bits of a row, 4 for each weight and 16 for each scale, and more for each round in which the memory waits."""
+    return columns * (4 + 16 / block) * sum(part * max(1, BUSY / busy) for part, busy in rounds(rows, columns, block))
 
 
 def largest(columns, limit=SIZES[0]):
@@ -70,11 +74,14 @@ def weights_a_scale(rows, columns):
 
 def by_matrix(scales, output, c):
     """{role: weights a scale} for a decoder whose q, k and v lie in one matrix and gate and up in another, as this tool writes them.
-    `scales` is the word behind --scales: fit, or a number that each layer takes as far as its widths allow. `output` is the number for the
-    output matrix and the token table."""
+    `scales` is the word behind --scales: fit, row, mixed, or a number that each layer takes as far as its widths allow; or spread, for --spread alone.
+    `output` is the word for the output matrix and the token table: a number, or row."""
     whole = {"qkv": ((c.heads + 2 * c.kv_heads) * c.head_dim, c.hidden), "gate up": (2 * c.ffn, c.hidden), "o": (c.hidden, c.heads * c.head_dim), "down": (c.hidden, c.ffn)}
-    made = {role: weights_a_scale(*shape) if scales == "fit" else largest(shape[1], int(scales)) for names, shape in whole.items() for role in (names if names == "qkv" else names.split())}
-    return made | dict.fromkeys(("head", "embed"), largest(c.hidden, int(output or FINEST)))
+    number = lambda role, shape: weights_a_scale(*shape) if scales in ("fit", "spread") else largest(shape[1], int(scales)) if scales not in ("row", "mixed") else weights_per_scale(scales, role)
+    made = {role: number(role, shape) for names, shape in whole.items() for role in (names if names == "qkv" else names.split())}
+    if scales == "spread":  # a spread hidden state needs one scale a row alone in what reads it, see spread.py
+        made |= dict.fromkeys(("q", "k", "v", "gate", "up"), 0)
+    return made | dict.fromkeys(("head", "embed"), 0 if output == "row" else largest(c.hidden, int(output or FINEST)))
 
 
 def in_words(scales, table=4):

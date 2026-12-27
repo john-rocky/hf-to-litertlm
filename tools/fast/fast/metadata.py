@@ -6,6 +6,7 @@
 the original, and what a person should look at. What would make the file answer badly is refused instead.
 """
 import json
+import re
 import zlib
 
 from litert_lm_builder.runtime.proto.executor_metadata_pb2 import ExecutorMetadata, StateBuffer
@@ -14,8 +15,10 @@ from litert_lm_builder.runtime.proto.llm_metadata_pb2 import LlmMetadata
 from . import chat_template
 from .errors import Refused, Unusable
 from .read_hf import read_json
+from .tool_calls import MINICPM5
 
 SPECIAL = "bos_token", "eos_token", "pad_token", "unk_token"
+TYPES = "generic_model", "qwen3", "qwen2p5", "minicpm5"  # what --type can name
 # Settings of generation_config.json that change the answers and that a file can not carry, with the value that changes nothing.
 NOT_CARRIED = {
     "repetition_penalty": 1.0,
@@ -150,21 +153,46 @@ def describe_chat(chat, tokenizer, meta, notes):
         meta.start_token.token_str = chat.start
     elif tokenizer.starts_plain_text() and not chat.cases()[0][3].startswith(chat.start):
         notes.append(f"The tokenizer puts {chat.start} in front of plain text, the chat template does not. The file follows the chat template.")
+    if chat.forgets:
+        notes.append(FORGOTTEN)
+    if chat.stops:
+        advice = "" if not chat.can_think else " Turn thinking off where you offer tools." if "tool" in chat.stops else " Turn thinking off."
+        notes.append(STOPS.format(chat.stops) + advice)
+    kind = meta.llm_model_type.WhichOneof("model_type")
+    if kind != TYPES[0] and not chat.calls and (kind == "minicpm5" or chat.tool_cases()):
+        raise Refused(NOT_READ.format(kind))
     if chat.calls:
         set_calls(meta, chat.calls)
+        if chat.calls is MINICPM5:
+            notes.append(ONE_CALL)
     elif chat.offers_tools:
         notes.append(CALLS_ARE_TEXT)
     elif chat.tool_cases():
         notes.append(NO_TOOLS)
 
 
+FORGOTTEN = "The model does not see its earlier thoughts again, also not those in front of a call of a tool. The author's template shows some of them, and with it the runtime can stop with an error."
+STOPS = "With thoughts, the runtime can stop with an error at the end of an answer, for example behind {}."
+OTHER_THOUGHTS = "The runtime writes {}, in another way than the library of the template's author. Turn thinking off where you offer tools."
+ONE_CALL = "With --type minicpm5 the runtime takes one call out of an answer and drops the text behind it. A second call is lost, and its arguments go into the first. Every value comes as a text, also a number."
+NOT_READ = "--type {} is not for this model: its chat template offers tools, and with that type the runtime does not read the calls that it writes. Leave --type out."
 CALLS_ARE_TEXT = "The chat template can offer tools to the model. A call of a tool comes back as plain text, so an application has to find it in the answer by itself."
 NO_TOOLS = "The chat template can offer tools to the model, but the runtime writes them in another way than its author. Do not offer tools with this file."
 
 
 def set_calls(meta, form):
-    """With this the runtime hands a call over with its name and its arguments. It knows patterns since version 0.19."""
+    """With this the runtime hands a call over with its name and its arguments. It knows patterns since version 0.19. For a type with a name of
+    its own it refuses them: there it reads JSON between the two marks that the type names."""
     meta.supports_function_calling = True
+    kind = meta.llm_model_type.WhichOneof("model_type")
+    if kind == "minicpm5":
+        return
+    if kind != TYPES[0]:
+        if form.argument:  # JSON alone is read there
+            raise Refused(NOT_READ.format(kind))
+        named = getattr(meta.llm_model_type, kind)
+        named.code_fence_start, named.code_fence_end = form.start, form.end
+        return
     meta.tool_call_config.fence_start, meta.tool_call_config.fence_end = form.start, form.end
     meta.tool_call_config.regex_syntax.tool_call_regex = form.call
     if form.argument:
@@ -196,13 +224,13 @@ def caches(config):
     return meta
 
 
-def describe(folder, config, template=None):
+def describe(folder, config, template=None, kind=TYPES[0]):
     notes, generation = [], optional(folder, "generation_config.json")
     tokenizer = Tokenizer(folder, config.vocab)
     try:
-        chat = chat_template.Chat(template or chat_template.read(folder), tokenizer.special)
+        chat = chat_template.Chat(template or chat_template.read(folder), tokenizer.special, kind)
         meta = LlmMetadata(max_num_tokens=config.cache)
-        meta.llm_model_type.generic_model.SetInParent()
+        getattr(meta.llm_model_type, kind).SetInParent()
         describe_chat(chat, tokenizer, meta, notes)
     except chat_template.TemplateError as e:
         raise Refused(f"The chat template can not write a simple question ({e}). Give another one with --template FILE.") from None

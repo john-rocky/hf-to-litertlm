@@ -148,8 +148,8 @@ class Rounded(Matrix):
     `weights` has a shape and a method rows(start, count) that returns 32 bit numbers.
     """
 
-    def __init__(self, weights, bits, pool, block=0, search=None):
-        self.weights, self.shape, self.bits, self.block, self.search = weights, weights.shape, bits, block, search
+    def __init__(self, weights, bits, pool, block=0, search=None, least=0.0):
+        self.weights, self.shape, self.bits, self.block, self.search, self.least = weights, weights.shape, bits, block, search, least
         self.scale_bits = 16 if block else 32
         self.pool, self.found = pool, None
         if bits == 4:
@@ -163,7 +163,7 @@ class Rounded(Matrix):
 
     def find_scales(self, run):
         w = self.weights.rows(*run)
-        scales = block_scales(w, self.block, self.search) if self.bits == 4 else row_scales(w)
+        scales = block_scales(w, self.block, self.search) if self.bits == 4 else np.maximum(row_scales(w), np.float32(self.least))
         if not np.isfinite(scales).all():
             raise Unusable(f"{self.weights.name} holds values that are not finite numbers.")
         if self.block and scales.max() > LARGEST_BLOCK_SCALE:
@@ -197,7 +197,8 @@ def rounded(weights, bits, pool, search="error", scales="32", table=8):
     """
     made = {}
     for name, w in weights.items():
-        small = bits == 4 and (name != "embed" or table == 4)
+        small = bits == 4 and name != "back" and (name != "embed" or table == 4)
         key = id(w), small
-        made[key] = made.get(key) or Rounded(w, 4 if small else 8, pool, weights_per_scale(scales, name) if small else 0, search if small else None)
+        least = LEAST_BLOCK_SCALE if name == "back" else 0.0  # a GPU raises a smaller scale
+        made[key] = made.get(key) or Rounded(w, 4 if small else 8, pool, weights_per_scale(scales, name) if small else 0, search if small else None, least)
         yield name, made[key]

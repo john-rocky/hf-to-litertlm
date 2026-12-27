@@ -10,7 +10,7 @@ import numpy as np
 from litert_lm_builder import litertlm_header_schema_py_generated as container
 from litert_lm_builder import tflite_schema_py_generated as tfl
 
-from . import precision
+from . import precision, spread
 from .errors import Refused, Unusable
 
 container.VDataCreator = container.VdataCreator  # the generated code calls its own function by another spelling
@@ -62,6 +62,9 @@ class File:
         note = next((item.value.value for item in section.items or [] if item.key == precision.NOTE.encode()), None)
         self.activation_note = note.decode("utf-8", "replace") if isinstance(note, bytes) else note
         self.rounding = _item(section, b"model_rounding") or "plain"
+        self.spread = _item(section, b"model_spread")
+        if self.spread not in ("", spread.KIND):
+            raise Refused(f"The hidden state of {path} was spread in a way that this tool does not know ({self.spread}).")
         self.only_on_a_gpu = "gpu" in backends and "cpu" not in backends
         self.helpers = [g for g in graphs if g is not self.decoder]
 
@@ -331,14 +334,38 @@ def matrices(graph, signature):
     (layer, step): how many layers have written their cache before it, and how many products lie behind each other since then.
     So the q, k and v of a layer share one place, whether they are one matrix or three. A table of angles, which is looked up by position,
     is no weight and is left out."""
+    return _in_order(graph, signature)[0]
+
+
+def last_for_the_caches(graph, signature):
+    """The place of the last product that goes into a cache, or None without caches. What stands behind it only the answer needs."""
+    here, outputs = _in_order(graph, signature)[1], _caches(graph.ports(signature)[1])
+    made = {i: op for op in graph.subgraph(signature).operators for i in op.outputs}
+    todo, seen, last = [i for i, layer in outputs.items() if layer == max(outputs.values())], set(), (0, 0)
+    while todo:  # back from the caches of the last layer
+        tensor = todo.pop()
+        if here.get(tensor, last)[1]:
+            last = max(last, here.get(tensor, last))
+        elif tensor in made and tensor not in seen:  # a cache that was written or got another shape
+            seen.add(tensor)
+            todo.extend(made[tensor].inputs)
+    return last if last[1] else None
+
+
+def _caches(ports):
+    """{tensor: layer} of the caches and other states among the inputs or the outputs of a graph."""
+    ends = {i: name.rsplit("_", 1)[1] for name, i in ports.items() if name.startswith("kv_cache")}
+    return {i: int(end) for i, end in ends.items() if end.isdigit()}
+
+
+def _in_order(graph, signature):
     sub, (inputs, _) = graph.subgraph(signature), graph.ports(signature)
-    here, found, positions = {}, [], {inputs.get("input_pos")}
+    found, positions = [], {inputs.get("input_pos")}
     turns = changes_of_basis(graph, signature)
-    for name, tensor in inputs.items():
-        if name.startswith("kv_cache"):
-            here[tensor] = int(name.rsplit("_", 1)[1]) + 1, 0
+    here = {tensor: (layer + 1, 0) for tensor, layer in _caches(inputs).items()}
     for op in sub.operators:
-        layer, step = max((here[i] for i in op.inputs if i in here), default=(0, 0))
+        before = [here[i] for i in op.inputs if i in here]
+        layer, step = max(before, default=(0, 0))
         name = graph.name(op)
         if name in ("RESHAPE", "CAST", "SQUEEZE", "EXPAND_DIMS") and op.inputs[0] in positions:
             positions.add(op.outputs[0])
@@ -352,7 +379,7 @@ def matrices(graph, signature):
                     found.append(((layer, step) if name == "FULLY_CONNECTED" else ("table", 0), graph.matrix(sub, op)))
         for i in op.outputs:
             here[i] = layer, step
-    return found
+    return found, here
 
 
 def source_of_angles(graph):

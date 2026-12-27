@@ -27,6 +27,7 @@ from pathlib import Path
 import numpy as np
 
 from .check_file import TYPE, Line, Refused, layers, matrices, tables
+from .check_spread import in_the_coordinates_of_the_file
 from .hf_config import TYPES
 from .quantize import LEAST, LEAST_BLOCK_SCALE
 
@@ -48,6 +49,7 @@ PARTS = {  # how the tensors of a layer end, and what they are; two names for on
 }  # fmt: skip
 ENDS = {"embed_tokens.weight": "table", "norm.weight": "last norm", "lm_head.weight": "head"}
 NUMBERS = {"BF16": "<u2", "F16": "<f2", "F32": "<f4"}
+BACK = "the matrix in front of the output matrix"  # of a file with a spread hidden state, see spread.py
 
 
 class Tensor:
@@ -65,7 +67,9 @@ class Tensor:
 def compare_with_original(file, folder, threads, by_text=None):
     """`file` is a check_file.File, `folder` holds config.json and the safetensors files. `by_text`: 4 bits are rounded by the inputs of a text."""
     by_text = file.rounding == "text" if by_text is None else by_text
-    original, extra, passes, tied = _original(Path(folder))
+    original, extra, passes, groups, tied = _original(Path(folder))
+    if file.spread and not extra:
+        original = in_the_coordinates_of_the_file(original, tied, groups)
     count, own = layers(file.decoder), len({layer for layer, _ in original if layer is not None})
     if extra:
         return Line(False, f"the original has {extra[0]}, and these checks do not know where it belongs")
@@ -83,8 +87,8 @@ def compare_with_original(file, folder, threads, by_text=None):
             elif (pair := (tuple(m.identity for m in stack), tuple(words for words, *_ in wanted[place]))) not in compared:
                 compared.add(pair)  # the same matrix in the same role: another graph, or another pass through the layers
                 jobs.append((signature, wanted[place], stack, by_text))
-        wrong += [f"{signature}, {fault}" for fault in _compare_gains(file.decoder, signature, gains, all_of_them=signature == "decode")]
-    heads = {m.identity for places in stored.values() for m in places.get((count, 4), [])}
+        wrong += [f"{signature}, {fault}" for fault in _compare_gains(file.decoder, signature, gains, signature == "decode", bool(file.spread), groups)]
+    heads = {m.identity for places in stored.values() for m in places.get((count, 4 + ((None, "back") in original)), [])}
     lookups = tables(file)
     shared = all(m.identity in heads for m in lookups)
     if len({m.bits for m in lookups}) != 1:
@@ -120,7 +124,8 @@ def compare_with_original(file, folder, threads, by_text=None):
 
 
 def _original(folder):
-    """The original tensors, any unknown names, the number of passes through the layers, and whether the tables are tied."""
+    """The original tensors, any unknown names, the number of passes through the layers, over how many groups of channels the norms run,
+    and whether the tables are tied."""
     outer = json.loads((folder / "config.json").read_text(encoding="utf-8"))
     whole = "text_config" in outer
     settings = outer.get("text_config", outer)
@@ -148,7 +153,7 @@ def _original(folder):
     if tied and (None, "table") in found:
         found[None, "head"] = Tensor.__new__(Tensor)
         found[None, "head"].__dict__ = found[None, "table"].__dict__ | {"factor": np.float32(factors["head"])}
-    return found, extra, settings.get("num_loops") or 1, tied
+    return found, extra, settings.get("num_loops") or 1, settings.get("layernorm_num_groups") or 1, tied
 
 
 def _tensors(folder):
@@ -167,25 +172,27 @@ def _tensors(folder):
     return found
 
 
-def product_places(count):
-    """Yields (layer, the parts that lie below each other there, place) for every product of a decoder with so many layers."""
+def product_places(count, back=False):
+    """Yields (layer, the parts that lie below each other there, place) for every product of a decoder with so many layers. `back`: see spread.py."""
     for i in range(count):
         yield i, ("q", "k", "v"), (i, 4) if i else (0, 1)
         yield i, ("o",), (i + 1, 1)
         yield i, ("gate", "up"), (i + 1, 2)
         yield i, ("down",), (i + 1, 3)
-    yield None, ("head",), (count, 4)
+    if back:
+        yield None, ("back",), (count, 4)
+    yield None, ("head",), (count, 4 + back)
 
 
 def _by_place(original, count, own):
     """({place: [(words, Tensor, bias or None)] in the order of the rows}, {(place, position there): (words, Tensor)} for the gains).
     A model that runs its `own` layers several times has the last norm behind every pass."""
     wanted, gains = defaultdict(list), {}
-    for i, parts, place in product_places(count):
+    for i, parts, place in product_places(count, (None, "back") in original):
         for part in dict.fromkeys([*parts, " ".join(parts)]):  # some originals have them in one matrix
             n = i if i is None else i % own
             if (n, part) in original:
-                words = f"{part} of layer {n}" if n is not None else "the matrix that gives the scores"
+                words = f"{part} of layer {n}" if n is not None else "the matrix that gives the scores" if part == "head" else BACK
                 wanted[place].append((words, original[n, part], original.get((n, f"{part} bias"))))
     for i in range(count):
         n, first = i % own, (i, 4) if i else (0, 1)
@@ -252,7 +259,7 @@ def _some_rows(words, m, start, stop, tensor, first, bias, by_text):
         return f"{words} is not the original's: a number is {furthest:.2f} steps of its scale away (allowed: half a step)", furthest, 0, None
     # Half a step says little where the steps are too large: with a scale that is far too coarse even zeros are "half a step" away.
     most = 7 if m.bits == 4 else 127
-    least = LEAST_BLOCK_SCALE if m.bits == 4 and m.block else LEAST / np.float32(most)
+    least = LEAST_BLOCK_SCALE if m.bits == 4 and m.block or words == BACK else LEAST / np.float32(most)
     plain = np.maximum(np.abs(x).max(2) / np.float32(most), least)
     kept = KEPT if m.block or m.bits != 4 else 0
     blocks = (scales > plain * (1 + kept)) | cut.any(-1)
@@ -293,11 +300,12 @@ def finer(file):
     return ", or take --scales 32" if any(block != 32 for block, _ in blocks) and not any(columns % 32 for _, columns in blocks) else ""
 
 
-def plain(x, block):
+def plain(x, block, back=False):
     """Rows of the original rounded one by one to 4 bits, with one scale for `block` numbers or, 0, for the row; and those scales. Where the
-    numbers lie on such a grid already the error is nearly 0, so what is held against it also gets that of evenly spread errors, scale^2 / 12."""
-    parts = x.reshape(len(x), -1, block or x.shape[1])
-    scales = np.maximum(np.abs(parts).max(2) / np.float32(7), LEAST_BLOCK_SCALE if block else LEAST / np.float32(7))
+    numbers lie on such a grid already the error is nearly 0, so what is held against it also gets that of evenly spread errors, scale^2 / 12.
+    `back`: the matrix in front of the output matrix, which has 8 bits and a scale that no GPU has to raise."""
+    parts, most = x.reshape(len(x), -1, block or x.shape[1]), np.float32(127 if back else 7)
+    scales = np.maximum(np.abs(parts).max(2) / most, LEAST_BLOCK_SCALE if block or back else LEAST / most)
     return (np.rint(parts / scales[:, :, None]) * scales[:, :, None]).reshape(x.shape), scales
 
 
@@ -310,28 +318,35 @@ def _rows_by_text(words, block, x, y):
     return None, float(times.max()), 0, (times, np.flatnonzero(~(times <= LOOK)))
 
 
-def _compare_gains(graph, signature, gains, all_of_them):
-    """What is wrong with the vectors that a graph multiplies by. Those of one place are compared in the order of the graph."""
+def _compare_gains(graph, signature, gains, all_of_them, spread, groups):
+    """What is wrong with the vectors that a graph multiplies by. Those of one place are compared in the order of the graph. `spread`: every gain
+    of the hidden state is one number for all channels. `groups`: its norms run over so many groups of channels, each beside a row of ones."""
     sub, (inputs, _) = graph.subgraph(signature), graph.ports(signature)
     here = {tensor: (int(name.rsplit("_", 1)[1]) + 1, 0) for name, tensor in inputs.items() if name.startswith("kv_cache")}
     sizes, found = {t.data.size for _, _, t in gains.values()}, defaultdict(list)
     rows = [(place, t.floats(0, len(t.data)).ravel()) for place, _, t in gains.values()]
-    equal = {(place, float(x[0])) for place, x in rows if np.all(x == x[0])}
+    equal, ones, wrong = {(place, float(x[0])) for place, x in rows if np.all(x == x[0])}, np.ones(max(sizes) // groups, "f4"), []
     for op in sub.operators:
         place, name = max((here[i] for i in op.inputs if i in here), default=(0, 0)), graph.name(op)
         stored = [i for i in op.inputs if i >= 0 and i not in here and sub.tensors[i].type == TYPE.FLOAT32 and graph.stored(sub.tensors[i]) is not None]
+        sure = spread and name == "odml.rms_norm"  # what stands beside the state there is its gain, whatever the numbers are
         if name == "FULLY_CONNECTED":
             place = place[0], place[1] + 1
         elif name != "EMBEDDING_LOOKUP":
             values = [graph.constant(sub.tensors[i]).ravel() for i in stored]
+            if sure and groups > 1 and not all(np.array_equal(x, ones) for x in values):
+                wrong.append(f"a norm of layer {place[0]} does not run over {groups} groups of channels with nothing but ones beside it")
             # a row of equal numbers is a scale of the graph's own, unless the original has such a gain in this place
-            found[place] += [x for x in values if x.size in sizes and (not np.all(x == x[0]) or (place, float(x[0])) in equal)]
+            found[place] += [x for x in values if x.size in sizes and (sure or not np.all(x == x[0]) or (place, float(x[0])) in equal)]
         here.update({i: place for i in op.outputs})
-    wrong = []
+    last = max(layer for (layer, _), *_ in gains.values())
     for place in {place for place, *_ in gains.values()}:
         wanted, there = [(words, t) for at, words, t in gains.values() if at == place], found.get(place, [])
-        if not all_of_them and len(there) < len(wanted):  # a prompt graph leaves out what it does not need
-            wanted = [w for w in wanted if any(np.array_equal(w[1].floats(0, w[1].data.size).ravel(), x) for x in there)]
+        if not all_of_them and len(there) < len(wanted):  # a prompt graph leaves out what only its end needs
+            if spread:  # there the query of the last layer and all behind it
+                wanted = [w for w in wanted if not (place[0] == last or place == (last - 1, 4) and "gain qn" in w[0])]
+            else:
+                wanted = [w for w in wanted if any(np.array_equal(w[1].floats(0, w[1].data.size).ravel(), x) for x in there)]
         for n, (words, tensor) in enumerate(wanted):
             if n >= len(there) or not np.array_equal(tensor.floats(0, len(tensor.data)).ravel(), there[n]):
                 wrong.append(f"{words} is not the original's")

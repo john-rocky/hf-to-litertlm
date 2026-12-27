@@ -71,7 +71,7 @@ class Commands(unittest.TestCase):
         self.assertEqual((any("mv" in line.split() for line in said), f"run {failed} --prompt" in said[1]), (False, True), said)
 
     def test_a_file_that_followed_a_text_should_be_read(self):
-        said = "\n".join(next_steps.read_it("a file.litertlm"))
+        said = "\n".join(next_steps.read_it("a file.litertlm", ["en", "novel"]))
         for words in ("fast.py pieces pieces.json --kinds en,", "fast.py read 'a file.litertlm' pieces.json new.json", "fast.py read GOOD.litertlm pieces.json good.json", "fast.py compare good.json new.json"):
             self.assertIn(words, said)
 

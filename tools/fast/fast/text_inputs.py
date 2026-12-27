@@ -78,13 +78,24 @@ def sample_talks(chat, path=None):
     return found
 
 
-def in_pieces(talks, most=None):
-    """The tokens of the talks behind each other, with the conversation opener at the start of every piece. Of more talks than there is room
-    for, `most` takes some from everywhere, because a file may be sorted by language."""
-    room = 1 + (most or PIECES) * (LONG - 1)
+def chosen(talks, most=None):
+    """The numbers of the talks that there is room for, in the order in which they are read. Of more talks, `most` takes some from everywhere, because a
+    file may be sorted by language. Of the last one only a part may be read."""
+    room, numbers = 1 + (most or PIECES) * (LONG - 1), range(len(talks))
     if most and sum(map(len, talks)) > room + LONG:
-        talks = [talks[n] for n in sorted(range(len(talks)), key=lambda n: n * 0.6180339887498949 % 1)]
-    tokens = [token for talk in talks for token in talk][:room]
+        numbers = sorted(numbers, key=lambda n: n * 0.6180339887498949 % 1)
+    found = []
+    for n in numbers:
+        if room <= 0:
+            break
+        found.append(n)
+        room -= len(talks[n])
+    return found
+
+
+def in_pieces(talks, most=None):
+    """The tokens of the talks behind each other, with the conversation opener at the start of every piece."""
+    tokens = [token for n in chosen(talks, most) for token in talks[n]][: 1 + (most or PIECES) * (LONG - 1)]
     pieces = [[tokens[0], *tokens[at : at + LONG - 1]] for at in range(1, len(tokens) - LONG + 2, LONG - 1)]
     if len(pieces) < FEWEST:
         raise Unusable(f"The text for the rounding has only {len(tokens):,} tokens with this tokenizer, and {1 + FEWEST * (LONG - 1):,} are needed. Give more talks with --text, or take --rounding plain.")

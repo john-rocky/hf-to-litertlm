@@ -14,7 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 from litert_lm_builder.runtime.proto.llm_metadata_pb2 import LlmMetadata
 
-from .check_file import KIND, TYPE, Line, Refused, changes_of_basis, matrices, tables
+from .check_file import KIND, TYPE, Line, Refused, changes_of_basis, last_for_the_caches, matrices, tables
 from .embedder import EMBEDDER
 
 TABLE = "table", 0
@@ -76,10 +76,11 @@ def compare_weights(old, new, threads, *, checked_embedder=False, related=True):
     main = len(jobs)
     lacks = []
     for file, own, whose in ((new, decode, ""),) if related else ((new, decode, ""), (old, reference, " of the old file")):
+        last = None if related else last_for_the_caches(file.decoder, "decode")
         for signature in file.decoder.signatures:
             places = _by_place(file.decoder, signature)
             if not related:
-                lacks += [f"{signature}{whose}, {_words(place, reference)}: {n:,} rows of decode are missing" for place, n in _left_out(places, own)]
+                lacks += [f"{signature}{whose}, {_words(place, reference)}: {n:,} rows of decode are missing" for place, n in _left_out(places, own, last)]
             for place, stack in places.items():
                 known = {m.identity for m in own.get(place, [])}
                 if place != TABLE and (more := [m for m in stack if m.identity not in known]):
@@ -89,6 +90,8 @@ def compare_weights(old, new, threads, *, checked_embedder=False, related=True):
         results = list(pool.map(lambda job: _tables(*job[1:3]) if job[3] is None else _match(*job[1:], related), jobs))
         wrong = [f"{name}: {reason}" for (name, *_), (reason, *_) in zip(jobs, results) if reason] + lacks
         changed = _changed_settings(old, new)
+        if related and old.spread != new.spread:
+            wrong.append("the note model_spread is not the old file's")
         wrong += _other_graphs(old, new, checked_embedder or not related)  # two programs make this graph for other prompts; its table is compared above
         if related:
             wrong += _tokenizer(old, new) + [f"the settings: {name} is not the old file's" for name in changed if name != OLDEST]
@@ -115,15 +118,15 @@ def compare_weights(old, new, threads, *, checked_embedder=False, related=True):
     )
 
 
-def _left_out(places, decode):
-    """[(place, rows)]: what a prompt graph lacks of the matrices of decode. It writes every cache, so it needs all that stands in front of the last one. If it
-    goes on behind that, it has to hold everything in front of its own last place. Of the last place itself a part is enough: the keys and values."""
+def _left_out(places, decode, last):
+    """[(place, rows)]: what a prompt graph lacks of the matrices of decode. It writes every cache, so it needs everything up to `last`, the last product that
+    a cache takes in. If it goes on behind that, it has to hold everything up to its own last place. Of the last place itself a part is enough: the keys and values."""
     rows = lambda stack: sum({m.identity: m.rows for m in stack}.values())
     order = lambda place: (place[0], place[1] if place[1] > 0 else -place[1] - 0.5)  # a change of basis stands in front of the matrix that it belongs to
     seen, own = (sorted((place for place in side if place != TABLE), key=order) for side in (places, decode))
     if not seen:
         return []
-    end = max(order(seen[-1]), *(order(place) for place in own if place[0] < own[-1][0]))
+    end = max(order(place) for place in (seen[-1], last) if place)
     found = [(place, rows(decode[place]) - rows(places.get(place, []))) for place in own if order(place) <= end]
     return [(place, n) for place, n in found if n > 0 and (order(place) < end or place not in places)]
 
@@ -274,6 +277,8 @@ def _words(place, reference):
     last = max(p for p in reference if p != TABLE)
     if place == last:
         return "the matrix that gives the scores"
+    if last[1] == 5 and place == (last[0], 4):
+        return "the matrix in front of the output matrix"  # of a model with a spread hidden state
     if layer == 0:
         step = 4
     return f"layer {layer - 1 if step < 4 else layer}, {STEPS.get(step, f'product {step} behind the attention')}"
