@@ -1,0 +1,29 @@
+# The tests of tools/faster_tflite. They need no model and no download beside the packages.
+name: tools/faster_tflite
+on:
+  push:
+    branches: [main]
+    paths: ["tools/faster_tflite/**", ".github/workflows/tools-faster-tflite.yml"]
+  pull_request:
+    paths: ["tools/faster_tflite/**", ".github/workflows/tools-faster-tflite.yml"]
+permissions:
+  contents: read
+jobs:
+  tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        python: ["3.12", "3.14"]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: tools/faster_tflite
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+      - run: pip install -r requirements.txt pytest
+      - run: python -m pytest -q tests

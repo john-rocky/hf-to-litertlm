@@ -39,6 +39,17 @@ The large Nemotron 3 and 3.5 models have a script of their own, [`nemotron_h_fas
 
 To change a file in place instead, with a way back and no room needed for a second one, there is [`decode_form.py`](docs/decode-form.md). It changes the reply part only, in files that already compute a layer's queries, keys and values with one matrix.
 
+## Make a finished `.tflite` file faster
+
+For speech, embedding and image models. In a clone of this repository (needs [uv](https://docs.astral.sh/uv/)):
+
+```bash
+uv run tools/faster_tflite/faster.py look model.tflite                      # what may help; writes nothing
+uv run tools/faster_tflite/faster.py cut model.tflite short.tflite 256=64   # a shorter form of a model with one fixed length
+```
+
+It works on the finished file alone, without the original model. `cut` makes a shorter form, for inputs that are mostly padding today, and compares its answers with the full one. Other commands put several lengths into one file that stores equal weights once, find numbers that are too large for the 16-bit floats of a GPU and mend the usual places, and store the weights in 16 or 8 bits. See [which command helps with which problem](tools/faster_tflite/README.md).
+
 ## Needle 3 text
 
 ```bash

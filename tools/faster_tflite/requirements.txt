@@ -1,0 +1,5 @@
+# Python 3.12, 3.13 or 3.14. The same packages stand at the head of faster.py.
+ai-edge-litert==2.5.0
+numpy==2.5.5
+# For the command `bundle` alone.
+litert-lm-builder==0.21.0
