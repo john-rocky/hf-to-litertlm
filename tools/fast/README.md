@@ -49,10 +49,19 @@ The new Qwen3.5-0.8B file also opened in 1.7 seconds instead of 27.6 (without Li
 - **Little or nothing changes** in files with other layers, such as Gemma 3 and gpt-oss-120b. The large Nemotron 3 and 3.5 models have [a script of their own](../nemotron_h_fast/README.md).
 - **Not taken:** most Gemma 4 files, files compiled for one chip, and files that LiteRT-LM does not open as a text model, such as text-to-speech. The tool says why and writes nothing.
 
+### From the original model
+
+`model` goes by the type that the model's `config.json` names: Llama, Mistral, Ministral 3, Qwen 2 to 3.5, Granite, Olmo 2 and 3, SmolLM3, Phi-3, Hunyuan, K2 Horizon, Nanbeige, LFM2.5 or LFM3. Many models with other names have one of these types; MiniCPM5 and G9v3-3B, for example, are `llama`.
+
+`model` also takes models that read pictures, such as Ministral 3, Qwen 3.5, Qwen3-VL, MiniCPM-V 4.7 and MiniCPM-OCR. The new file then holds the text part alone.
+
+Where `model` cannot take a model, such as one with a mixture of experts, it says why and writes nothing. In the new file, prompt and reply share up to 4,096 tokens; `--context` changes that.
+
 ## Before you use the new file
 
 - For an Android phone, add `--path opencl` to the `file` command. For a CPU, add `--path cpu`, and time with `--backend cpu` instead of `gpu`. Time both files on the machine they are for.
 - LiteRT-LM 0.20.0 or later opens most new files. Files with experts need 0.21.0; so do LFM3 files on a GPU. `look` and `file` print the oldest version that opens yours.
+- With thinking switched off, a model can still write a thought. With a file from `model`, LiteRT-LM 0.21.0 can then end the message with the error `The new rendered string ...`. In Python, create the conversation with `filter_channel_content_from_kv_cache=False` to get such a reply.
 - Keep the old file, and time both again after an update of LiteRT-LM. The new steps were chosen by timings with 0.21.0.
 
 `file` compares the weights of both files and then runs both on your CPU. Their scores for the next token have to agree to about one part in ten thousand, and the new file has to do small tasks as well as the old one. A long reply can still take other words at some point.
@@ -66,7 +75,7 @@ With `--gpu`, `file` and `test` also run the check on your GPU. Without it, and 
 | `look FILE` | what would change. `FILE` can be an https address, and `--why` gives the reasons |
 | `file OLD NEW` | writes the faster file and checks it |
 | `test OLD NEW` | checks a new file again; `OLD` can also be the original model's folder |
-| `model MODEL NEW --bits 4` | writes a file with 4 bits (or 8) from the original model, a folder or its name on Hugging Face; text part only. `--rounding text` (4 bits), also with `--spread`: [smaller](SMALLER.md) |
+| `model MODEL NEW --bits 4` | writes a file with 4 bits (or 8) from the original model, a folder or its name on Hugging Face: [which models](#from-the-original-model). `--rounding text` (4 bits), also with `--spread`: [smaller](SMALLER.md) |
 | `pieces`, `read`, `compare` | has a file lost a language, or the thread in a longer text? [How to look](LANGUAGES.md) |
 | `replace OLD NEW OUT` | when a new file with the same main graph and chat template takes the name of a published one: `OUT` is `NEW`, laid out so that a download of `OLD` that broke off can go on with it. `replace --help` names the one exception |
 

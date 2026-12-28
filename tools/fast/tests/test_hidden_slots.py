@@ -133,6 +133,21 @@ class HiddenSlots(unittest.TestCase):
         for wrong in (exchanged, want * 1.11, want[:, 1:]):
             self.assertGreater(padded._apart(wrong, want), padded.HALF)
 
+    def test_a_nearly_silent_row_of_a_state(self):
+        """The matrix of a head in linear attention is made of a few tokens. Where the key of the last one is near zero, a row holds little more than rounding."""
+        numbers = np.random.default_rng(0)
+        k, v = numbers.normal(size=(2, 4, 16, 128))
+        k[:, 5, 79] *= 0.05
+        want = np.einsum("t,thi,thj->hij", [1, 0.4, 0.2, 0.1], k / np.sqrt(np.square(k).sum(-1, keepdims=True)), v)
+        size = np.sqrt(np.square(want).mean())
+        rounded = want + numbers.normal(size=want.shape) * 0.013 * size
+        rounded[5, 79] = want[5, 79] + numbers.normal(size=128) * 0.06 * size
+        self.assertLess(padded._apart(rounded, want), padded.HALF)
+        for row in ((5, 78), (0, 0), (15, 127)):
+            missing = rounded.copy()
+            missing[row] = 0
+            self.assertGreater(padded._apart(missing, want), padded.HALF)
+
     def test_an_old_graph_is_proved_with_its_own_number(self):
         with mock.patch.object(operators, "HIDDEN", -1e4):
             data, c, weights = parts("one_operator", **SHARED)

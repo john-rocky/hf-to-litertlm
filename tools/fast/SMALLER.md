@@ -8,9 +8,9 @@ uv run fast.py model openbmb/MiniCPM5-2B smaller.litertlm --bits 4 --rounding te
 
 The new file has 1.35 GB, the README's `faster.litertlm` 1.54 GB: the same model in 4 bits. On the GPU of an Apple M5 Max, the new file replied at 244 tokens a second, `faster.litertlm` at 235, and one without `--scales fit` at 212. All three read the prompt equally fast. These are medians of six launches each, in turn, with LiteRT-LM 0.21.0, 1,024 prompt and 256 reply tokens. [One scale for a whole row](#one-scale-for-a-whole-row) can reply faster still on a Mac; its answers need more care.
 
-The original model, 5 GB, is first downloaded into the Hugging Face cache, so have 10 GB of disk free. The rest took about 21 minutes and 10 GB of memory on an 8-core Linux PC with `--no-gpu`.
+The original model, 5 GB, is first downloaded into the Hugging Face cache, so have 10 GB of disk free. On an 8-core Linux PC that was busy with other work, the rest took 32 minutes and 10 GB of memory with `--no-gpu`.
 
-For each matrix, the tool looks for 4-bit weights with a small error on a sample text. For about two thirds of the weights, 128 share one scale (step size), not 32; the token table has 4 bits, not 8.
+For each matrix, the tool looks for 4-bit weights with a small error on a sample text. For about two thirds of the weights, 128 share one scale (step size), not 32; the token table has 4 bits, not 8. In models of the Qwen 3.5 family, the token table and the output matrix keep 8 bits; `--output-bits 8` does the same for any other model.
 
 `--scales fit` is for the GPU of a large Mac, such as the M5 Max: in some matrices of this model, 128 weights a scale leave part of it idle. `--scales fit` was not timed on a phone or a smaller GPU: there, leave it out (1.33 GB) or time both.
 
@@ -40,6 +40,8 @@ In many models a few numbers of the hidden state, which each layer hands to the 
 
 We timed files made this way on Macs only. On a phone, time the new file and your present one first, the prompt too.
 
-**Count right answers before you use such a file.** That it finds your texts as likely as before does not show that it still solves problems: ask it and the file that you use now the same 300 or more questions. If it gets clearly fewer right, keep your present file, or leave `--scales row` out and ask again: the two matrices that write into the hidden state then keep finer scales.
+**Count right answers before you use such a file.** That it finds your texts as likely as before does not show that it still solves problems: ask it and the file that you use now the same 300 or more questions, a few hundred short calculations among them (`What is 17 + 25? Reply with the number only.`). If it gets clearly fewer right, keep your present file, or leave `--scales row` out and ask again: the two matrices that write into the hidden state then keep finer scales.
 
-`--spread` does not take models with a norm behind the attention or the feed-forward part (Olmo 2 and 3), or models that run their layers twice (Nanbeige 4.3).
+If the model thinks before it answers, allow long replies: the new file can think much longer, and a reply that meets its limit can come back empty. Compare the length of the thoughts too, on the GPU or CPU that you will use.
+
+`--spread` does not take models with a norm behind the attention or the feed-forward part (Olmo 2 and 3, LFM3), or models that run their layers twice (Nanbeige 4.3).

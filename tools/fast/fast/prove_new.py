@@ -49,4 +49,6 @@ def prove_graph(graph, config, weights, limit=LIMIT, front=None, rounded=True):
     config = replace(config, q_scale=float(scale))
     progress.step("comparing the new graph with a plain decoder")
     front = front and front.of_new(Model(source))
+    if config.conv_layers and not config.mamba_heads:
+        weights = weights.quiet(config)
     return prove_model(lambda sizes: Model(source, sizes=sizes), config, weights, stand_in_by_name(weights), limit=limit, front=front, rounded=rounded)

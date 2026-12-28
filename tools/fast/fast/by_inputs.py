@@ -12,16 +12,18 @@ import tempfile
 import time
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
-from contextlib import contextmanager, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 from functools import partial
 from multiprocessing import get_context
 from pathlib import Path
+from threading import Lock
 
 import numpy as np
 
 from . import spread
+from .cores import Cores, ahead, several
 from .errors import Unusable
-from .quantize import LARGEST_BLOCK_SCALE, LEAST, LEAST_BLOCK_SCALE, Rounded, as_stored, check_width, weights_per_scale
+from .quantize import LARGEST_BLOCK_SCALE, LEAST, LEAST_BLOCK_SCALE, Rounded, as_stored, check_width, rounded, weights_per_scale
 from .record import Matrix
 from .text_inputs import GROUPS, Reading
 
@@ -35,6 +37,7 @@ CLIPS = np.linspace(1.0, 0.3, 29, dtype="f4")
 FACTORS = np.array([0.9, 1.0, 1.1], "f4")
 # Fraction of the mean diagonal added to each diagonal entry of H: at least, at most.
 DOUBT = 0.1, 1.0
+AT_ONCE = 4  # groups of matrices that are rounded at the same time
 
 
 class Inputs:
@@ -233,58 +236,84 @@ def doubt(inputs, tokens):
     return min(most, max(least, (4 * inputs / tokens) ** 2))
 
 
-def rounded_by_inputs(original, pieces, pool, folder, tell, scales="32", table=8, timings=None, threads=1, reader=None):
-    """Round the products by their inputs and keep their codes in `folder` until the new file is written.
+def rounded_by_inputs(original, pieces, pool, folder, tell, scales="32", table=8, timings=None, threads=1, reader=None, output=4):
+    """Round the products by their inputs and keep their codes in `folder` until the new file is written. An output matrix of 8 bits is rounded
+    number by number.
 
     `reader`: the model that reads the text, where the hidden state of `original` was spread (see spread.py)."""
     weights, made, waiting = {name: w for name, w in original.weights.items() if name != "back"}, {}, {}
     last = {id(w): name for name, w in weights.items() if name != "embed"}  # some models run their layers several times: where a matrix comes last
+    alone = {name: w for name, w in weights.items() if name != "embed" and (name.rpartition(".")[2] not in GROUPS or name == "head" and output == 8)}
     for name, w in weights.items():
-        if name != "embed" or table == 4:
+        if name not in alone and (name != "embed" or table == 4):
             check_width(w.shape[1], weights_per_scale(scales, name))
-    read, rounded, tokens = 0., 0., sum(map(len, pieces))
+    tokens, cores, began, factor = sum(map(len, pieces)), Cores(threads), time.monotonic(), Lock()
     # Separate interpreters can run the little steps of the column loop at the same time.
     # A persistent pool of spawned workers also works on systems that cannot fork.
     workers = own_workers(threads) if threads > 1 and weights["head"].shape[0] >= 4 * ROWS else nullcontext(pool)
-    with spread.Writes.in_use(), tempfile.TemporaryDirectory(dir=folder) as scratch, tempfile.TemporaryFile(dir=folder) as file, tempfile.TemporaryFile(dir=folder) as sums, workers as jobs:
-        root_file = Path(scratch) / "root" if jobs is not pool else None
-        reading = Reading(reader or original, pieces, pool, tell)
-        began = time.monotonic()
-        for layer, group, total in reading:
-            read += time.monotonic() - began
-            began = time.monotonic()
-            front = "" if layer is None else f"{layer}."
-            names = [front + role for role, of in GROUPS.items() if of == group]
-            first = id(weights[names[0]])
-            if first in waiting:
-                total.add_saved(sums, waiting[first])
-            if last[first] != names[0]:
-                total.save(sums, waiting.setdefault(first, sums.seek(0, 2)))
-                read += time.monotonic() - began
-                began = time.monotonic()
-                continue
-            tell(f"rounding {group} of layer {layer + 1}" if front else "rounding the matrix that gives the scores")
-            passes = sum(w is weights[names[0]] for name, w in weights.items() if name != "embed")  # more than one where the layers run twice
-            h = total.whole()
-            if reader and group not in spread.BEHIND:  # what goes into o and down is the same as before
-                h = spread.spread_sums(h, original.config.norm_groups)
-            inputs = Inputs(h, weights_per_scale(scales, names[0]), doubt(weights[names[0]].shape[1], tokens * passes))
-            if root_file is not None:
-                inputs.root.tofile(root_file)
-                inputs.root = None
-            products = round_group([weights[name] for name in names], inputs, jobs, root_file=root_file)
+    reading = Reading(reader or original, pieces, cores.of(pool), tell, output == 4, max(8, threads))
+
+    def whole_sums():
+        """Of each group (its layer, its name, its matrices, the sum). Where the layers run twice, the first sum waits for the second."""
+        with closing(ahead(reading)) as ready:
+            for layer, group, total in ready:
+                front = "" if layer is None else f"{layer}."
+                names = [front + role for role, of in GROUPS.items() if of == group and front + role in weights]
+                first = id(weights[names[0]])
+                if first in waiting:
+                    total.add_saved(sums, waiting[first])
+                if last[first] == names[0]:
+                    yield layer, group, names, total
+                else:
+                    total.save(sums, waiting.setdefault(first, sums.seek(0, 2)))
+
+    def factored(group, name, total, root_file):
+        passes = sum(w is weights[name] for other, w in weights.items() if other != "embed")  # more than one where the layers run twice
+        h, total.half = total.whole(), None
+        if reader and group not in spread.BEHIND:  # what goes into o and down is the same as before
+            h = spread.spread_sums(h, original.config.norm_groups)
+        inputs = Inputs(h, weights_per_scale(scales, name), doubt(len(h), tokens * passes))
+        if root_file is not None:
+            inputs.root.tofile(root_file)
+            inputs.root = None
+        return inputs
+
+    def round_one(found):
+        """The names of a group, its block, and codes and scales of each of its matrices."""
+        layer, group, names, total = found
+        root_file = Path(scratch) / f"root.{layer}.{group}" if jobs is not pool else None
+        with factor:  # one at a time: it takes several times the memory of the sum
+            tell(f"rounding {group} of layer {layer + 1}" if layer is not None else "rounding the matrix that gives the scores")
+            inputs = next(cores.of(pool).map(factored, [group], [names[0]], [total], [root_file]))
+        products = list(round_group([weights[name] for name in names], inputs, cores.of(jobs), root_file=root_file))
+        if root_file is not None:
+            root_file.unlink()
+        return names, inputs.block, products
+
+    def stop():
+        cores.unwanted.set()
+        if jobs is not pool:
+            jobs.shutdown(wait=False, cancel_futures=True)
+
+    with (
+        spread.Writes.in_use(), tempfile.TemporaryDirectory(dir=folder) as scratch, tempfile.TemporaryFile(dir=folder) as file, tempfile.TemporaryFile(dir=folder) as sums,
+        workers as jobs, closing(whole_sums()) as found, closing(several(found, round_one, AT_ONCE if threads > 1 else 1, stop)) as groups,
+    ):  # fmt: skip
+        for names, block, products in groups:
             for name, (codes, found) in zip(names, products, strict=True):
-                made[id(weights[name])] = file.tell(), codes.shape, found, inputs.block
+                made[id(weights[name])] = file.tell(), codes.shape, found, block
                 codes.tofile(file)
-            rounded += time.monotonic() - began
-            began = time.monotonic()
         file.flush()
         stored = np.memmap(file, "u1", "r")
     if timings is not None:
-        timings.update(reading_text=round(read, 1), rounding_matrices=round(rounded, 1),
+        ended = time.monotonic()  # most matrices are rounded while the text is read; this tells how long the last ones took behind it
+        timings.update(reading_text=round(reading.ended - began, 1), rounding_matrices=round(ended - reading.ended, 1),
                        decoder=round(reading.forward_seconds, 1), input_sums=round(reading.sum_seconds, 1))
     made = {key: Kept(stored[at : at + shape[0] * shape[1]].reshape(shape), found, block) for key, (at, shape, found, block) in made.items()}
     embed = weights["embed"]
     token_table = made[id(embed)] if table == 4 and embed is weights["head"] else Rounded(embed, table, pool, weights_per_scale(scales, "embed") if table == 4 else 0, "error")
     back = {"back": Rounded(original.weights["back"], 8, pool, least=LEAST_BLOCK_SCALE)} if original.config.back else {}  # a GPU raises a smaller scale
-    return {name: token_table if name == "embed" else made[id(w)] for name, w in weights.items()} | back
+    others = dict(rounded(alone, 4, pool, output=output))
+    if table == output == 8 and embed is weights["head"]:
+        others["head"] = token_table
+    return {name: token_table if name == "embed" else others[name] if name in alone else made[id(w)] for name, w in weights.items()} | back

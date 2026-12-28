@@ -8,9 +8,11 @@ import json
 from dataclasses import dataclass, field, replace
 
 from .errors import Refused, Unusable
+from .graph import frequencies
 from .hf_rotation import read_rotation
 from .lengths import other_sizes
-from .record import Config
+from .record import Config, LinearConfig, MixedConfig
+from .wholes import WHOLES
 
 CONTEXT = 4096  # room for the prompt and the answer, when nobody asks for more
 
@@ -43,6 +45,9 @@ HANDLED = set(SIZES.values()) | set(ONLY) | set(
     "head_dim layer_types max_position_embeddings max_window_layers rope_parameters rope_scaling rope_theta sliding_window tie_word_embeddings use_sliding_window".split()
 )
 WHOLE_TEXT = "full_attention", "attention"  # what layer_types calls a layer that sees the whole text
+LINEAR = "linear_attention"                   # and one that keeps a matrix for each head in place of the text
+SHORT = "conv"                                # or the last few tokens, for a convolution
+PICTURES = "mrope_interleaved", "mrope_section"  # how three positions share a head where a picture is read; in a text the three are the same number
 
 # Where Llama keeps its weights. The other types name only what differs.
 ENDS = {"embed": "model.embed_tokens.weight", "norm": "model.norm.weight", "head": "lm_head.weight"}
@@ -63,6 +68,11 @@ LAYER = {
     "kn": "self_attn.k_norm.weight",
 }
 BEHIND = {"attn_post_norm": "post_attention_layernorm.weight", "ffn_post_norm": "post_feedforward_layernorm.weight"}
+LFM = {
+    "norm": "model.embedding_norm.weight", "in_norm": "operator_norm.weight", "post_norm": "ffn_norm.weight",
+    "gate": "feed_forward.w1.weight", "up": "feed_forward.w3.weight", "down": "feed_forward.w2.weight",
+}  # fmt: skip
+CONVOLUTION = {"abc": "conv.in_proj.weight", "filter": "conv.conv.weight", "o": "conv.out_proj.weight"}
 
 
 @dataclass(frozen=True)
@@ -75,11 +85,21 @@ class Type:
     config: dict = field(default_factory=dict)    # fields of record.Config that the type decides
     tensors: dict = field(default_factory=dict)   # weights that have another name than in Llama
     joined: dict = field(default_factory=dict)    # matrices that are one in the checkpoint, by the names of pack.JOINED
+    mixed: str = ""                               # what layer_types calls its layers without such an attention
+    other: dict = field(default_factory=dict)     # and the names of the weights in these layers
+    by_head: tuple = ()                           # two matrices whose rows take turns in one of the checkpoint, head by head; it has the name of the first
+    less_one: tuple = ()                          # gains that are stored as what they are more than 1
+    rope: tuple = ()                              # further rotary settings that this module knows
+    begin: dict = field(default_factory=dict)     # {another beginning of the names of weights: how they begin with the other authors}
+    others: tuple = ()                            # what the names of weights begin with that no answer needs
     sizes: dict = field(default_factory=dict)     # sizes that have another name than in Llama
+    output_bits: int = 4                          # of the output matrix in a file with --bits 4, where the user says nothing
     only: dict = field(default_factory=dict)      # values that it takes in place of those in ONLY
     ways: tuple = ("default", "llama3", "yarn")   # the ways of scaling the rotary positions that the type can have
     # What the transformers library takes where config.json is silent:
+    head_dim: int | None = None                   # else the hidden size by the number of heads
     window: int | None = None                     # how far a layer looks back
+    near: bool = False                            # the layers with a window get it in the graph; else no file has room for more tokens than the window
     tied: bool = False                            # the last matrix is the token table
     same: dict = field(default_factory=dict)      # {size: the size that it is equal to}
     base: float | None = None                     # rope_theta
@@ -93,6 +113,7 @@ TYPES = {
     "ministral3": Type("Ministral3ForCausalLM"),
     "qwen2": Type("Qwen2ForCausalLM", config={"qkv_bias": True}, only={"attention_bias": (True, False, None)}),  # it has them, and never reads the key
     "qwen3": Type("Qwen3ForCausalLM", config={"qk_norm": "before"}),
+    "qwen3_vl_text": Type("Qwen3VLTextModel", config={"qk_norm": "before"}, rope=PICTURES, ways=("default",)),
     "granite": Type("GraniteForCausalLM", GRANITE),
     "granitemoehybrid": Type(  # Granite 4.0; only its plain models, without state space layers and without experts
         "GraniteMoeHybridForCausalLM",
@@ -139,6 +160,54 @@ TYPES = {
         ),
         ways=("default",),
     ),
+    "qwen3_5_text": Type(  # three layers of four have linear attention
+        "Qwen3_5ForCausalLM",
+        "full_attention_interval linear_num_key_heads linear_num_value_heads linear_value_head_dim mamba_ssm_dtype mtp_num_hidden_layers mtp_use_dedicated_embeddings partial_rotary_factor",
+        must={"attn_output_gate": (True, None), "rms_norm_eps": 1e-6, "linear_conv_kernel_dim": 4, "linear_key_head_dim": 128, "output_gate_type": (None, "silu", "swish"), "mlp_only_layers": ([], None)},
+        config={"qk_norm": "before", "channel_gates": True, "gate_groups": ("z", "ba"), "log_rate": True},
+        mixed=LINEAR,
+        other={
+            "channels": "linear_attn.in_proj_qkv.weight", "filter": "linear_attn.conv1d.weight", "z": "linear_attn.in_proj_z.weight",
+            "b": "linear_attn.in_proj_b.weight", "a": "linear_attn.in_proj_a.weight", "a_bias": "linear_attn.dt_bias", "a_log": "linear_attn.A_log",
+            "out_norm": "linear_attn.norm.weight", "o": "linear_attn.out_proj.weight",
+        },
+        by_head=("q", "channel_gate"),
+        less_one=("in_norm", "post_norm", "qn", "kn", "norm"),
+        rope=(*PICTURES, "partial_rotary_factor"),
+        begin={"model.language_model.": "model."},
+        others=("mtp.", "model.visual."),
+        ways=("default",),
+        head_dim=256,
+        output_bits=8,  # as in the files that are published for this family
+    ),
+    "lfm2": Type(  # LFM 2 and 2.5: a short convolution in place of the attention in two layers of three; what only its training used is read by nobody
+        "Lfm2ForCausalLM",
+        "block__name_mlp block_auto_adjust_ff_dim block_ffn_dim_multiplier block_ffn_te_autocast block_ffn_use_quantized_params block_mlp_init_scale block_multiple_of "
+        "block_out_init_scale block_sequence_parallel_norm_across_tp block_use_xavier_init conv_use_xavier_init ffn_te_autocast ffn_use_quantized_params full_attn_idxs "
+        "lfm2_attention_backend lfm2_flash_varlen_blhd_fastpath lfm2_frozen_input_grad_only_linear mm_config_image_embedder sequence_parallel_norm_across_tp",
+        must={"conv_L_cache": 3, "conv_bias": (False, None), "block_use_swiglu": (True, None), "use_pos_enc": (True, None), "output_softcap": (0.0, None)},
+        config={"qk_norm": "before"},
+        tensors={**LFM, "qn": "self_attn.q_layernorm.weight", "kn": "self_attn.k_layernorm.weight", "o": "self_attn.out_proj.weight"},
+        mixed=SHORT,
+        other=CONVOLUTION,
+        sizes={"norm_eps": "norm_eps"},
+        ways=("default",),
+        tied=True,
+        base=1000000.0,
+    ),
+    "lfm3": Type(  # half of its layers have the convolution, over seven tokens; a norm before and behind each part, and a gate for each head
+        "Lfm3ForCausalLM",
+        must={"conv_L_cache": 7, "conv_bias": (False, None), "use_sandwich_norm": (True, None), "use_attention_gate": (True, None)},
+        config={"qk_norm": "before", "head_gates": True, "extra_norms": True},
+        tensors={**LFM, "attn_post_norm": "post_operator_norm.weight", "ffn_post_norm": "post_ffn_norm.weight", "head_gate": "self_attn.gate_proj.weight"},
+        mixed=SHORT,
+        other=CONVOLUTION,
+        sizes={"norm_eps": "norm_eps"},
+        ways=("default",),
+        window=256,
+        near=True,
+        tied=True,
+    ),
 }
 # Code that the author ships beside the model. Phi's class is in the transformers library too. K2 Horizon and Nanbeige have nothing but this code,
 # and it was read for the table above.
@@ -154,28 +223,12 @@ OWN_CODE = {
         "AutoModel": "modeling_nanbeige.NanbeigeModel",
         "AutoModelForCausalLM": "modeling_nanbeige.NanbeigeForCausalLM",
     },
-}
-
-
-@dataclass(frozen=True)
-class Whole:
-    """A model of several parts, of which this tool takes the decoder."""
-
-    name: str
-    keys: str
-    prefix: str            # in front of the names of the decoder's weights
-    others: tuple          # what the names of the other parts begin with
-    note: str
-
-
-WHOLES = {
-    "mistral3": Whole(
-        "Mistral3ForConditionalGeneration",
-        "image_token_index multimodal_projector_bias projector_hidden_act spatial_merge_size vision_config vision_feature_layer",
-        "language_model.",
-        ("vision_tower.", "multi_modal_projector."),
-        "The model also looks at pictures. The file holds its language part only.",
-    )
+    "lfm3": {"AutoConfig": "configuration_lfm3.Lfm3Config", "AutoModel": "modeling_lfm3.Lfm3Model", "AutoModelForCausalLM": "modeling_lfm3.Lfm3ForCausalLM"},
+    "lfm3_vl": {
+        "AutoConfig": "configuration_lfm3_vl.Lfm3VlConfig",
+        "AutoModel": "modeling_lfm3_vl.Lfm3VlModel",
+        "AutoModelForImageTextToText": "modeling_lfm3_vl.Lfm3VlForConditionalGeneration",
+    },
 }
 
 
@@ -191,18 +244,43 @@ def language_part(c):
         raise Refused("The weights are already rounded (quantization_config). Take the original model instead; some authors keep it under a name with BF16 at its end.")
     whole = WHOLES.get(c.get("model_type"))
     if whole is None:
-        return c, None
+        return settled(c), None
     check_class(c, whole.name)
-    inner = dict(needed(c, "text_config"))
+    inner = settled(dict(needed(c, "text_config")))
     tie = "tie_word_embeddings"
     if len(said := {x[tie] for x in (c, inner) if x.get(tie) is not None}) > 1:
         raise Refused(f"config.json says both true and false for {tie}.")
     inner |= {tie: said.pop()} if said else {}
-    outside = unknown({k: v for k, v in c.items() if k != "text_config" and v != inner.get(k)}, set(whole.keys.split()) | SILENT)
+    inside = {**rope_settings(inner), **inner}  # some authors write a setting of the rotation once more outside
+    outside = unknown({k: v for k, v in c.items() if k != "text_config" and v != inside.get(k)}, set(whole.keys.split()) | SILENT | own_code(c))
     refuse_unknown(outside)
     if inner.get("model_type") not in TYPES:
         raise Refused(unknown_type(inner.get("model_type")))
     return {**outside, **inner, "architectures": [TYPES[inner["model_type"]].name]}, whole
+
+
+def settled(c):
+    """LFM has names of its own for three settings, and they win over the usual names; a fourth says how the width of the feed-forward part is made.
+    The settings with the usual names alone, as the classes of these models make them."""
+    if c.get("model_type") not in ("lfm2", "lfm3"):
+        return c
+    c = dict(c)
+    for own, usual in (("tie_embedding", "tie_word_embeddings"), ("block_ff_dim", "intermediate_size")):
+        if (said := c.pop(own, None)) is not None:
+            c[usual] = said
+    attention, count = c.get("full_attn_idxs"), c.get("num_hidden_layers")
+    if c.get("layer_types") is None and attention is not None and count:
+        c["layer_types"] = ["full_attention" if i in attention else SHORT for i in range(count)]
+    if c["model_type"] == "lfm2" and c.get("block_auto_adjust_ff_dim", True) and c.get("intermediate_size"):
+        width, times, every = int(2 * c["intermediate_size"] / 3), c.get("block_ffn_dim_multiplier", 1.0), c.get("block_multiple_of", 256)
+        c["intermediate_size"] = width if times is None else -(-int(times * width) // every) * every
+    return c
+
+
+def own_code(c):
+    """{"auto_map"} where it names the code that this module was written for, or none."""
+    code = {k: v for k, v in (c.get("auto_map") or {}).items() if k != "AutoTokenizer"}
+    return {"auto_map"} if code == OWN_CODE.get(c["model_type"], {}) else set()
 
 
 def unknown_type(kind):
@@ -215,7 +293,10 @@ def check_class(c, name):
 
 
 # Other names for the same numbers, as some tools for training write them beside the known ones.
-SAME = {"ffn_hidden_size": "intermediate_size", "kv_channels": "head_dim", "num_query_groups": "num_key_value_heads", "rotary_base": "rope_theta", "seq_length": "max_position_embeddings"}
+SAME = {
+    "ffn_hidden_size": "intermediate_size", "kv_channels": "head_dim", "num_query_groups": "num_key_value_heads", "rotary_base": "rope_theta", "seq_length": "max_position_embeddings",
+    "block_dim": "hidden_size", "conv_dim": "hidden_size", "conv_dim_out": "hidden_size", "num_heads": "num_attention_heads", "block_norm_eps": "norm_eps", "theta": "rope_theta",
+}  # fmt: skip
 
 
 def unknown(c, known):
@@ -233,9 +314,7 @@ def refuse_unknown(found):
 
 def known_keys(c):
     t = TYPES[c["model_type"]]
-    code = {k: v for k, v in (c.get("auto_map") or {}).items() if k != "AutoTokenizer"}
-    keys = SILENT | HANDLED | set(t.keys.split()) | set(t.must) | set(t.sizes.values()) | {"lm_head_bias"}
-    return keys | ({"auto_map"} if code == OWN_CODE.get(c["model_type"]) else set())
+    return SILENT | HANDLED | set(t.keys.split()) | set(t.must) | set(t.sizes.values()) | {"lm_head_bias"} | own_code(c)
 
 
 def notes(c, whole):
@@ -243,7 +322,8 @@ def notes(c, whole):
     found = [f"{k} = {json.dumps(v)[:60]}" for k, v in sorted(unknown(c, known_keys(c)).items())]
     told = f"config.json also holds {', '.join(found)}. This tool does not know that and takes it for a remark that changes nothing."
     again = f"The model runs its {c['num_hidden_layers']} layers {passes(c)} times. Here every pass counts as layers of its own; their weights are stored once."
-    return ([whole.note] if whole else []) + ([again] if passes(c) > 1 else []) + ([told] if found else [])
+    ahead = "The author's layers for guessing several tokens ahead (mtp), if the checkpoint has them, are left out. No answer depends on them."
+    return ([whole.note] if whole else []) + ([ahead] if c.get("mtp_num_hidden_layers") else []) + ([again] if passes(c) > 1 else []) + ([told] if found else [])
 
 
 def check(c):
@@ -260,8 +340,8 @@ def check(c):
         allowed = value if isinstance(value, tuple) else (value,)
         if c.get(key) not in allowed:
             raise Refused(f"config.json sets {key} to {json.dumps(c.get(key))}; for the type {kind} this tool can only write {json.dumps(allowed[0])}.")
-    if other := sorted(set(c.get("layer_types") or ()) - {*WHOLE_TEXT, "sliding_attention"}):
-        raise Refused(f"Some layers are of the kind {other[0]} (layer_types); this tool only writes layers with attention.")
+    if other := sorted(set(c.get("layer_types") or ()) - {*WHOLE_TEXT, "sliding_attention", t.mixed}):
+        raise Refused(f"Some layers are of the kind {other[0]} (layer_types); for the type {kind} this tool can not write them.")
 
 
 # The rotary positions
@@ -293,8 +373,10 @@ def one_rotation(c, rope, width):
         raise Refused(f"config.json gives two values for {before}.")
     for key in (before, "partial_rotary_factor"):  # some authors keep these two beside the other settings
         rope[key] = c.get(key) or rope.get(key)
-    if rope.pop("partial_rotary_factor") not in (None, c.get("partial_rotary_factor") or 1.0):
+    if rope.pop("partial_rotary_factor") not in (None, turned_share(c)):
         raise Refused("config.json gives no single partial_rotary_factor, and this tool does not guess it.")
+    for key in TYPES[c["model_type"]].rope:
+        rope.pop(key, None)
     way = rope.get("rope_type", "default")
     if way not in TYPES[c["model_type"]].ways:
         raise Refused(f"The rotary positions are scaled in a way that this tool does not know for the type {c['model_type']} ({way}).")
@@ -303,18 +385,84 @@ def one_rotation(c, rope, width):
     return read_rotation(rope, base, width, needed(c, "max_position_embeddings"))
 
 
+def turned_share(c):
+    """The part of a head that the positions turn. Some types read it among the rotary settings, and there it has to be given."""
+    key = "partial_rotary_factor"
+    if key not in TYPES[c["model_type"]].rope:
+        return c.get(key) or 1.0
+    said = {x for x in (c.get(key), rope_settings(c).get(key)) if x}
+    if len(said) != 1:
+        raise Refused(f"config.json gives no single {key}, and this tool does not guess it.")
+    return said.pop()
+
+
+def kinds_of_layers(c):
+    kinds = c.get("layer_types") or ()
+    if len(kinds) != needed(c, "num_hidden_layers"):
+        raise Refused("config.json does not say for every layer which kind it is (layer_types).")
+    return kinds
+
+
+def mixed_layers(c):
+    """The class of record that knows the layers of this type of model, and its fields about those without an ordinary attention."""
+    mixed = TYPES[c["model_type"]].mixed
+    if not mixed:
+        return Config, {}
+    fields = {"conv_layers": tuple(i for i, kind in enumerate(kinds_of_layers(c)) if kind == mixed)}
+    if mixed == SHORT:
+        return MixedConfig, fields | {"conv_length": needed(c, "conv_L_cache")}
+    sizes = {"linear_heads": "linear_num_value_heads", "linear_keys": "linear_num_key_heads", "linear_value": "linear_value_head_dim"}
+    return LinearConfig, fields | {ours: needed(c, theirs) for ours, theirs in sizes.items()}
+
+
+def window(c):
+    return c["sliding_window"] if "sliding_window" in c else TYPES[c["model_type"]].window
+
+
+def near_layers(c, cache):
+    """The fields of record.Config about the layers that see only the last tokens, where the file has room for more."""
+    if not TYPES[c["model_type"]].near or not window(c) or window(c) >= cache:
+        return {}
+    layers = tuple(i for i, kind in enumerate(kinds_of_layers(c)) if kind == "sliding_attention")
+    return {"window": window(c), "window_layers": layers} if layers else {}
+
+
+def in_groups(turned, width):
+    """How many numbers of a head turn. A graph for a GPU has no way to turn a part of a head but in groups of eight."""
+    if turned != width and turned % 8:
+        raise Refused(f"The positions turn {turned} of the {width} numbers of a head. This tool can only write that for a multiple of eight.")
+    return turned
+
+
+def two_rotations(c, width):
+    """LFM 3: the layers with a window turn whole heads, by a base of their own. The others turn the first numbers of both halves of a head, and the rest
+    stays as it is. The author's code calls that `default` as well, the transformers library `proportional`."""
+    rope = rope_settings(c)
+    near, far = (one_spelling(rope.get(kind) or {}) for kind in ("sliding_attention", "full_attention"))
+    share = far.pop("partial_rotary_factor", None)
+    if set(rope) != {"sliding_attention", "full_attention"} or not share or near.get("partial_rotary_factor") not in (None, 1):
+        raise Refused("config.json does not say for both kinds of layers how their heads turn (rope_parameters), and this tool does not guess it.")
+    if far.get("rope_type") == "proportional":
+        far["rope_type"] = "default"
+    near, far = one_rotation(c, near, width), one_rotation(c, far, width)
+    turns = frequencies(far.base, width)
+    turns[in_groups(int(share * width), width) // 2 :] = 0
+    layers = tuple(i for i, kind in enumerate(kinds_of_layers(c)) if kind in WHOLE_TEXT)
+    return {"theta": near.base, "frequencies": tuple(turns.tolist()), "frequency_layers": layers}, None
+
+
 def rotation_fields(c, head_dim):
     """(the fields of record.Config about the rotation, the number of positions up to which they hold)"""
-    turned = int(head_dim * (c.get("partial_rotary_factor") or 1.0))
-    rope, kinds, layers = rope_settings(c), c.get("layer_types") or (), ()
+    if c["model_type"] == "lfm3":
+        return two_rotations(c, head_dim)
+    turned = in_groups(int(head_dim * turned_share(c)), head_dim)
+    rope, layers = rope_settings(c), ()
     if c["model_type"] == "olmo3":  # the layers with a window turn by the base alone, the others by what the settings say
         if "full_attention" in rope or "sliding_attention" in rope:
             near, rope = rope.get("sliding_attention") or {}, rope.get("full_attention") or {}
             if one_rotation(c, near, turned) != one_rotation(c, {"rope_theta": rope.get("rope_theta")}, turned):
                 raise Refused("config.json scales the rotary positions of the layers with a window, which this tool does not know.")
-        if len(kinds) != needed(c, "num_hidden_layers"):
-            raise Refused("config.json does not say for every layer whether it has a window (layer_types).")
-        layers = tuple(i for i, kind in enumerate(kinds) if kind in WHOLE_TEXT)
+        layers = tuple(i for i, kind in enumerate(kinds_of_layers(c)) if kind in WHOLE_TEXT)
     r = one_rotation(c, rope, turned)
     fields = {"theta": r.base, "frequencies": r.frequencies, "rope_gain": r.gain, "turned": 0 if turned == head_dim else turned}
     return fields | ({"frequency_layers": layers} if r.frequencies else {}), r.longest
@@ -343,9 +491,9 @@ def passes(c):
 def limits(c, turn_limit):
     """[(positions, why no more)]"""
     found = [(needed(c, "max_position_embeddings"), "The model was made for {} positions")]
-    window = c["sliding_window"] if "sliding_window" in c else TYPES[c["model_type"]].window
-    if window and c.get("use_sliding_window") is not False:
-        found.append((window, "The model looks back over {} positions only"))
+    if window(c) and c.get("use_sliding_window") is not False:
+        if not TYPES[c["model_type"]].near:
+            found.append((window(c), "The model looks back over {} positions only"))
     elif "sliding_attention" in (c.get("layer_types") or ()):
         raise Refused("Some layers look back over a window (layer_types), but config.json does not say how long it is.")
     if turn_limit:
@@ -377,9 +525,10 @@ def to_config(c, context=None):
     check(c)
     t = TYPES[c["model_type"]]
     sizes = {ours: needed(c, theirs if c.get(theirs) is not None else t.same.get(theirs, theirs)) for ours, theirs in {**SIZES, **t.sizes}.items()}
-    if c.get("head_dim") is None and sizes["hidden"] % sizes["heads"]:
+    head_dim = c.get("head_dim") or t.head_dim
+    if head_dim is None and sizes["hidden"] % sizes["heads"]:
         raise Refused("config.json gives no head_dim, and hidden_size is not a multiple of num_attention_heads.")
-    head_dim = c.get("head_dim") or sizes["hidden"] // sizes["heads"]
+    head_dim = head_dim or sizes["hidden"] // sizes["heads"]
     for key in ("attention_head_dim", "kv_channels", "rope_head_dim"):
         if c.get(key) not in (None, head_dim):
             raise Refused(f"config.json gives two sizes of a head (head_dim and {key}).")
@@ -388,8 +537,9 @@ def to_config(c, context=None):
     scale = float(needed(c, "attention_multiplier")) if "attention_multiplier" in t.keys else 0.0
     own, sizes["layers"] = sizes["layers"], sizes["layers"] * passes(c)
     between = tuple(range(own - 1, sizes["layers"] - 1, own))
+    kind, more = mixed_layers(c)
     try:
-        config = Config(**sizes, head_dim=head_dim, cache=cache, q_scale=scale, unrotated=unturned_layers(c), norms_between=between, **rotation, **t.config)
+        config = kind(**sizes, head_dim=head_dim, cache=cache, q_scale=scale, unrotated=unturned_layers(c), norms_between=between, **rotation, **more, **near_layers(c, cache), **t.config)
         if context in (config.kv_heads, config.head_dim):
             raise Unusable(f"{context} is also a size of this model, and the test of the file could not tell the two apart. Take --context {context + 4}.")
         return config if context else without_doubles(config)

@@ -1,0 +1,199 @@
+"""The chat template of an original model: what the released runtime makes of it, and what the tool says where the two do not agree.
+
+    python -m unittest tests.test_prompts        or        python tests/test_prompts.py"""
+import importlib.util
+import json
+import sys
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from fast import chat_template, check_agreement  # noqa: E402
+from fast.check_original import compare_prompts, error_line, judge_answers, no_room  # noqa: E402
+from fast.check_template import check_template  # noqa: E402
+from fast.errors import Refused  # noqa: E402
+from fast.read_hf import read_settings  # noqa: E402
+from test_original import TEMPLATE, Folder, write_original  # noqa: E402
+
+
+@unittest.skipUnless(importlib.util.find_spec("litert_lm"), "litert-lm is not installed")
+class Runtime(Folder):
+    def test_the_runtime_is_asked_about_the_template(self):
+        write_original(self.folder, "llama")
+        config = read_settings(self.folder)[2]
+        for more, wrong in (("", None), ("{{ messages[0].role.title() }}{{ messages[0].content.split(' ', 2)[2] }}", None), ("{{ messages[0].role.swapcase() }}", "no method named swapcase")):
+            with self.subTest(wrong=wrong):
+                chat = chat_template.Chat(more + TEMPLATE, {})
+                chat.check()  # the library writes both
+                if wrong:
+                    self.assertRaisesRegex(Refused, wrong, check_template, self.folder, config, more + TEMPLATE, chat)
+                else:
+                    self.assertIn("writes all", check_template(self.folder, config, more + TEMPLATE, chat)[0])
+
+    def test_questions_that_have_no_room_are_left_out(self):
+        cases = [("a question", [], {}, "Hi"), ("a longer talk", [], {}, "Hi, hi")]
+        for written, second, passed, words in (
+            (["Hi", "Hi, hi"], True, True, "writes all 2 prompts as the author's template does, and takes a second question"),
+            (["Hi", None], False, True, "writes 1 of 2 prompts as the author's template does; left out, because the file has no room for them: 1 longer ones and the second question of a talk"),
+            (["Ho", None], False, False, "for a question the released runtime writes 'Ho'"),
+        ):
+            with self.subTest(written=written), mock.patch("fast.check_original.written_prompts", return_value=((written, second), None)):
+                line = compare_prompts("file", cases)
+                self.assertEqual(line.passed, passed)
+                self.assertIn(words, line.sentence)
+        for found, too_long, words in (([("a", "b", True)], ["c"], "1 of 1 small tasks are right on a CPU; 1 left out, because the file has no room"), ([], ["c"], "not asked: the file has no room")):
+            with mock.patch("fast.check_answers.answers", return_value=(found, [], too_long, None)):
+                line = judge_answers("file", 1)
+                self.assertTrue(line.passed)
+                self.assertIn(words, line.sentence)
+
+    def test_a_gpu_is_asked_as_well(self):
+        """The last line tells the verdict that a real GPU has answered. A software driver is none."""
+        file = SimpleNamespace(path="file", rounding="text", only_on_a_gpu=False)
+        for software in (False, True):
+            adapter = {"name": "a name", "software": software}
+            with self.subTest(software=software), mock.patch("fast.check_answers.answers", return_value=([("a", "b", True)], [], [], adapter)) as asked:
+                line = judge_answers(file.path, 1, "gpu")
+                self.assertEqual(asked.call_args.args, ("file", "gpu", 1))
+                self.assertEqual(line.details.get("gpu", False), not software)
+                self.assertIn("a name", line.sentence)
+
+    def test_too_few_places_show_nothing(self):
+        said = json.dumps({"tokens": [5] * 216, "places": [24, 216], "picks": ["a", "b"]})
+        with mock.patch("fast.check_agreement.subprocess.run", return_value=mock.Mock(returncode=0, stderr="", stdout=said)):
+            line = check_agreement.compare_agreement("file", mock.Mock(config=mock.Mock(cache=4096)), 1)
+        self.assertIn("Next-token agreement was skipped. The passage has too few token-preserving split points (2 found, 30 needed).", line.sentence)
+        self.assertFalse(line.details["shown"])
+
+    def test_a_tokenizer_that_begins_every_text_as_a_word(self):
+        def tokenize(text):
+            return [x for word in text.split() for x in ("_" + word[:3], word[3:]) if x]
+
+        def detokenize(tokens):
+            return "".join(tokens).replace("_", " ").strip()
+
+        tokens = tokenize("one longer day the weather was milder and " * 12)
+        found = check_agreement.pieces(tokenize, detokenize, tokens)
+        self.assertGreater(len(found), 30)
+        self.assertTrue(all(tokens[start].startswith("_") for start, _ in found))
+        self.assertEqual([start for start, _ in found][1:], [end for _, end in found][:-1])
+        letters = list("a text of letters, which any piece gives back " * 5)
+        self.assertEqual([check_agreement.some(list(range(n))) for n in (0, 3)], [[], [0, 1, 2]])
+        fewer = check_agreement.some(list(range(97)))
+        self.assertEqual((len(set(fewer)), fewer[0], fewer == sorted(fewer), max(b - a for a, b in zip(fewer, fewer[1:]))), (check_agreement.ANEW, 0, True, 3))
+        found = check_agreement.pieces(list, "".join, letters)
+        self.assertEqual([end for _, end in found], list(range(24, len(letters) + 1, 2)))
+
+    def test_an_error_that_is_no_lack_of_room(self):
+        self.assertIsNone(no_room(RuntimeError("Input token ids are too long. Exceeding the maximum number of tokens allowed: 88 >= 64")))
+        self.assertRaisesRegex(RuntimeError, "no such filter", no_room, RuntimeError("no such filter"))
+
+    def test_the_line_with_the_error(self):
+        self.assertEqual(error_line("Traceback\nRuntimeError: no such thing\nINFO: [a.cc:43] closed\n"), "RuntimeError: no such thing")
+        self.assertEqual(error_line("W0000 1\nstopped\n  ^^^^\n"), "stopped")
+        self.assertEqual(error_line(""), "no message")
+
+
+class Template(unittest.TestCase):
+    def test_a_last_answer_that_is_written_in_another_way(self):
+        chat = chat_template.Chat(TEMPLATE, {})
+        chat.check()
+        self.assertFalse(chat.second_question_fails())
+        talk = chat_template.parts([chat_template.USER, chat_template.ASSISTANT])
+        self.assertNotIn("<think>", chat_template.render(chat.template, talk, add_generation_prompt=False))
+
+    def test_thoughts_that_only_the_last_answer_keeps(self):
+        template = (
+            "{% for m in messages %}<|start|>{{ m.role }}\n{% if m.role == 'assistant' %}<think>{% if loop.last and m.reasoning_content %}{{ m.reasoning_content }}{% endif %}</think>{% endif %}"
+            "{{ m.content }}<|end|>\n{% endfor %}{% if add_generation_prompt %}{{ '<|start|>assistant\n<think>\n' }}{% endif %}"
+        )
+        chat = chat_template.Chat(template, {})
+        chat.check()
+        self.assertFalse(chat.second_question_fails())
+        self.assertIn("cut_at", chat.template)
+        chat.template = chat_template.FRONT + template  # without the open end
+        self.assertTrue(chat.second_question_fails())
+
+    def test_a_start_token_in_front_of_every_question(self):
+        template = "{% for m in messages %}{% if m.role == 'user' %}{{ bos_token + '[INST] ' + m.content.strip() + ' [/INST]' }}{% else %}{{ ' ' + m.content + ' ' + eos_token }}{% endif %}{% endfor %}"
+        chat = chat_template.Chat(template, {"bos_token": "<s>", "eos_token": "</s>"})
+        chat.check()
+        self.assertFalse(chat.second_question_fails())
+        talk = chat_template.render(chat.template, chat_template.parts([chat_template.USER, chat_template.ASSISTANT, chat_template.AGAIN]), add_generation_prompt=True)
+        self.assertTrue(talk.startswith("[INST]"))
+        self.assertIn(" </s><s>[INST] And of Italy?", talk)
+
+    def test_the_filters_of_the_runtime(self):
+        self.assertEqual(chat_template.render("{{ messages[0].content | lstrip('\\n') }}|{{ ' a ' | rstrip }}", [{"content": "\n\n a"}]), " a| a")
+
+    def test_a_template_that_begins_with_white_space(self):
+        plain = "{% for m in messages %}{{ m.role }}: {{ m.content }}\n{% endfor %}{% if add_generation_prompt %}assistant:{% endif %}"
+        for begin, rest, wanted in (("\n", plain, "\n"), ("\n  ", plain, "\n"), (" \n ", "{{ '' }}" + plain, " \n "), ("\n", "{%- if true %}" + plain + "{% endif %}", ""), ("\n", TEMPLATE, "\n")):
+            with self.subTest(begin=begin, rest=rest[:14]):
+                chat = chat_template.Chat(begin + rest, {})
+                chat.check()
+                self.assertFalse(chat.second_question_fails())
+                text = chat_template.render(chat.template, chat_template.parts([chat_template.USER]), add_generation_prompt=True)
+                self.assertEqual(text[: len(text) - len(text.lstrip())], wanted)
+
+    def test_tools_are_none_only_where_it_is_needed(self):
+        """In the runtime `none is iterable` is true, and the length of none is an error."""
+        plain = chat_template.Chat("{% if tools is iterable and tools | length > 0 %}tools{% endif %}" + TEMPLATE, {})
+        self.assertNotIn("default(none)", plain.template)
+        needed = chat_template.Chat("{% if tools is not none %}{{ tools | tojson }}{% endif %}{% if tools is iterable and tools | length > 0 %}tools{% endif %}" + TEMPLATE, {})
+        needed.check()
+        self.assertIn("set tools = tools | default(none)", needed.template)
+        self.assertIn("(tools is iterable and tools is not none) and tools | length", needed.template)
+
+    def test_what_the_engine_of_the_runtime_lacks(self):
+        for author, ours in (
+            ("{{ m['role'].title() + ': ' }}", "{{ (m['role'] | title) + ': ' }}"),
+            ("{{ m.role.capitalize().strip() }}", "{{ (m.role | capitalize).strip() }}"),
+            ("{% set x = m.content.split('</think>', 1)[1] %}", "{% set x = (m.content.split('</think>', 1))[1] %}"),
+            ("{{ a.split('(')[1].split(')')[2] }}", "{{ ((a.split('('))[1].split(')'))[2] }}"),
+            ("{{ a.split('x')[0] + a.split('x')[-1] + b[1] + c.lstrip('\\n') }}",) * 2,  # all of this it knows
+            ("write m.title() and f(x)[1]",) * 2,  # words of the prompt, not of the template
+            ("{% endif %}\n\n", "{% endif %}\n"),
+            ("{% endif %}\n",) * 2,
+        ):
+            with self.subTest(author=author):
+                self.assertEqual(chat_template.in_words_of_the_runtime(author), ours)
+
+    def test_lines_that_end_as_on_windows(self):
+        chat = chat_template.Chat(TEMPLATE.replace("\n", "\r\n"), {})
+        chat.check()
+        self.assertNotIn("\r", chat.template)
+
+    def test_marks_for_training_keep_the_white_space_beside_them(self):
+        """What transformers 5.10.2 writes for these: K2 Horizon has the first form."""
+        for template, wanted in (
+            ("{{- 'assistant' }}\n   {% generation %}\n   {%- if true -%}thoughts{%- endif -%}\n   {{- '|' -}}\n   {%- endgeneration -%}\n   end", "assistant\nthoughts|end"),
+            ("{{- 'assistant' }}\n   {%- generation -%}\n   thoughts {% endgeneration %}\nend", "assistantthoughts end"),
+        ):
+            self.assertEqual(chat_template.render(template, []), wanted)
+
+    def test_what_the_library_gives_to_every_template(self):
+        chat = chat_template.Chat("{% if tools is none %}no tools{% else %}{{ tools | tojson }}{% endif %}" + TEMPLATE, {})
+        chat.check()
+        self.assertTrue(chat_template.render(chat.template, chat_template.parts([chat_template.USER])).startswith("no tools"))
+
+    def test_a_template_that_wants_the_thoughts_of_every_answer(self):
+        thoughts = "{% if m.role == 'assistant' %}{% if m.reasoning_content is not defined %}{{ raise_exception('no thoughts') }}{% endif %}<my|think>\n{{ m.reasoning_content }}</my|think>{% endif %}"
+        template = "{% for m in messages %}<|start|>{{ m.role }}\n" + thoughts + "{{ m.content }}<|end|>\n{% endfor %}{% if add_generation_prompt %}{{ '<|start|>assistant\n<my|think>\n' }}{% endif %}"
+        chat = chat_template.Chat(template, {})
+        chat.check()
+        self.assertTrue(chat.wants_thoughts)
+        self.assertFalse(chat.second_question_fails())
+        self.assertEqual(chat.thought, ("<my|think>\n", "</my|think>"))
+        self.assertEqual(len(chat.cases()), 4)
+
+    def test_a_talk_that_begins_anew_is_noticed(self):
+        chat = chat_template.Chat("{{ (messages | last).content }}{% for m in messages %}[{{ m.role }}]{{ m.content }}{% endfor %}", {})
+        self.assertTrue(chat.second_question_fails())
+
+
+if __name__ == "__main__":
+    unittest.main()

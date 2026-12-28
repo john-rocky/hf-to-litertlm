@@ -17,7 +17,7 @@ from .check_file import File, layers, tables
 from .check_logits import Comparison, slots_first
 from .check_rounding import product_places, stored_by_place
 from .check_run import look_up, multiply
-from .reference import decoder
+from .reference import before_a_text, decoder
 
 
 class Measure:
@@ -48,17 +48,34 @@ class AgainstTheOriginal(Comparison):
         with ThreadPoolExecutor(self.threads) as pool:
             numbers = Numbers(self.new, self.original, pool, [*ends, *range(size, n)])
             *caches, scores = decoder(
-                c, numbers, numbers.vectors(tokens), positions, np.arange(n), np.tri(n, dtype="?"), lambda layer, q: empty.copy(), lambda layer: empty.copy(), in_32_bits=True
+                c, numbers, numbers.vectors(tokens), positions, np.arange(n), np.tri(n, dtype="?"), lambda layer, q: empty.copy(), lambda layer: empty.copy(), in_32_bits=True,
+                history=before_a_text(c), ends=self._ends(n) if c.linear_heads else None, stand=positions,
             )
+        states = {name: x for layer in c.conv_layers for name, x in (zip(c.states(layer), caches[layer]) if c.linear_heads else [(f"kv_cache_c_{layer}", caches[layer])])}
         rows = {}
         for layer, pair in enumerate(caches):
+            if layer in c.conv_layers:
+                continue
             for part, x in zip("kv", pair):
                 name = f"kv_cache_{part}_{layer}"
                 shape = slots_first(np.empty(programs["decode"].port(name)[1], "?"), programs["decode"].slots).shape[1:]
                 rows[name] = x.swapaxes(0, 1).astype("f4").reshape(n, *shape)
         self.text.cache = {name: x[:size] for name, x in rows.items()}
+        behind = {}
+        for name, x in states.items():
+            if isinstance(x, dict):  # the matrices of the heads, by how many tokens were read
+                x = {end: state[None].astype("f4") for end, state in x.items()}
+                self.text.cache[name], behind[name] = x, x[n]
+            else:  # the rows of the convolution, behind those before the text
+                x, before = x.astype("f4"), c.conv_length - 1
+                self.text.cache[name], behind[name] = x[before : before + size], x[-before:]
         at_places = zip([*ends, *range(size, n)], scores)
-        self.measure = {int(positions[at]): Measure(row, {name: x[at : at + 1] for name, x in rows.items()}) for at, row in at_places}
+        self.measure = {int(positions[at]): Measure(row, {name: x[at : at + 1] for name, x in rows.items()} | (behind if at == n - 1 else {})) for at, row in at_places}
+
+    def _ends(self, tokens):
+        """Behind how many tokens a question begins or ends: there the matrices of the heads are kept."""
+        spans = [(at, self.programs[self.new][name].count) for at, name in self.places] + [(at, 1) for at in (0, self.size // 2, self.size - 1)]
+        return {p for at, count in spans for p in (at, at + count)} | {tokens}
 
 
 class Numbers:
@@ -71,6 +88,8 @@ class Numbers:
             first = 0
             for part in parts:
                 name = part if layer is None else f"{layer}.{part}"
+                if name not in original.weights:  # a part of the other kind of layers
+                    continue
                 rows = original.weights[name].shape[0]
                 self.parts[name] = stored[place], first, rows
                 first += rows
@@ -82,7 +101,7 @@ class Numbers:
     def __call__(self, name):
         if name in self.parts:
             return Part(self, name)
-        if name.endswith("_bias"):
+        if name.endswith(("q_bias", "k_bias", "v_bias")):
             return np.float32(0)  # the products hold it already
         return np.frombuffer(self.original.vectors[name].codes(0, 1), "<f4")
 

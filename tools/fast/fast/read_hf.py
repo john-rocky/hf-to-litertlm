@@ -44,33 +44,64 @@ def read_json(folder, name):
 # The tensors
 
 
-class Weight:
-    """One matrix or row of the checkpoint, or some rows of one. They are read from the disk when they are asked for, as 32 bit numbers."""
+SMALLEST = np.finfo("f4").tiny
 
-    def __init__(self, path, name, kind, shape, offset, factor=1.0):
+
+def without_dust(x):
+    """Numbers below the smallest normal 32 bit float become 0, as they do on a GPU. Whole channels of LFM2.5-2.6B are such numbers, and with
+    them a CPU needs fifty times as long for a product."""
+    dust = np.abs(x) < SMALLEST
+    dust &= x != 0
+    return np.where(dust, np.float32(0), x) if dust.any() else x
+
+
+class Weight:
+    """One matrix or row of the checkpoint, or some rows of one. They are read from the disk when they are asked for, as 32 bit numbers.
+    `run`: so many rows stand together, and as many of another matrix follow them."""
+
+    def __init__(self, path, name, kind, shape, offset, factor=1.0, run=0):
         self.path, self.name, self.kind, self.shape, self.offset = path, name, NUMBERS[kind], tuple(shape), offset
-        self.brain, self.factor = kind == "BF16", np.float32(factor)
+        self.brain, self.factor, self.run = kind == "BF16", np.float32(factor), run
 
     def rows(self, start, count):
+        if not self.run or not count:
+            return self.read(start, count)
+        at = np.arange(start, start + count)
+        at += at // self.run * self.run
+        return self.read(int(at[0]), int(at[-1] - at[0]) + 1)[at - at[0]]
+
+    def pass_over(self):
+        """Reads the bytes once from the first to the last, so that single rows come out of memory afterwards. Thousands of them from here and there
+        can take a disk that turns many minutes."""
+        with open(self.path, "rb", buffering=0) as file:
+            file.seek(self.offset)
+            left = self.shape[0] * self.shape[-1] * np.dtype(self.kind).itemsize
+            while left > 0 and (n := len(file.read(min(left, 1 << 24)))):
+                left -= n
+
+    def read(self, start, count):
         columns = self.shape[-1]
         x = np.fromfile(self.path, self.kind, count * columns, offset=self.offset + start * columns * np.dtype(self.kind).itemsize)
         x = (x.astype("<u4") << 16).view("<f4") if self.brain else x.astype("<f4")
+        x = without_dust(x)
         return (x if self.factor == 1 else x * self.factor).reshape(count, columns)
 
 
 class Vector(Matrix):
-    """The gain of a norm or a bias: one row, kept as 32 bit numbers."""
+    """The gain of a norm, a bias or a filter: one row, kept as 32 bit numbers. `more` is added to them. A checkpoint keeps a filter channel by
+    channel, and here all channels of the oldest token come first."""
 
     bits, scale_bits = 32, 0
 
-    def __init__(self, weight):
-        self.weight, self.shape = weight, (1, weight.shape[0])
+    def __init__(self, weight, more=0.0):
+        self.weight, self.shape, self.more = weight, (1, math.prod(weight.shape)), np.float32(more)
 
     def codes(self, start, count):
-        x = self.weight.rows(0, 1)
+        x = self.weight.rows(0, 1 if len(self.weight.shape) == 1 else self.weight.shape[0])
         if not np.isfinite(x).all():
             raise Unusable(f"{self.weight.name} holds values that are not finite numbers.")
-        return x[start : start + count].tobytes()
+        x = x.T.reshape(self.shape) if len(self.weight.shape) > 1 else x
+        return (x + self.more if self.more else x)[start : start + count].tobytes()
 
     def scales(self, start, count):
         return b""
@@ -163,27 +194,45 @@ def shapes(c):
     if c.head_gates:
         layer["head_gate"] = c.heads, c.hidden
     norms = ("attn_post_norm", "ffn_post_norm") if c.norms_behind else ("in_norm",) if c.side_by_side else ("in_norm", "post_norm")
-    layer |= {name: (c.hidden,) for name in norms}
+    norms = dict.fromkeys(norms + (("attn_post_norm", "ffn_post_norm") if c.extra_norms else ()), (c.hidden,))
+    layer |= norms
     if c.qk_norm != "none":
         layer |= dict(qn=(q,), kn=(k,)) if c.qk_norm == "whole" else dict(qn=(c.head_dim,), kn=(c.head_dim,))
     if c.qkv_bias:
         layer |= dict(q_bias=(q,), k_bias=(k,), v_bias=(k,))
+    if c.channel_gates:
+        layer["channel_gate"] = q, c.hidden
     ends = dict(embed=(c.vocab, c.hidden), norm=(c.hidden,), head=(c.vocab, c.hidden))
     if c.back:
         ends["back"] = c.hidden, c.hidden
-    return ends | {f"{i}.{role}": shape for i in range(c.layers) for role, shape in layer.items()}
+    shared = norms | {role: layer[role] for role in ("gate", "up", "down")}  # the norms and the feed-forward part are the same in all layers
+    other = shared | (linear_shapes(c) if c.linear_heads else {"abc": (3 * c.hidden, c.hidden), "filter": (c.hidden, c.conv_length), "o": (c.hidden, c.hidden)})
+    return ends | {f"{i}.{role}": shape for i in range(c.layers) for role, shape in (other if i in c.conv_layers else layer).items()}
+
+
+def linear_shapes(c):
+    """{role: shape} of what only a layer with linear attention has."""
+    heads, wide = c.linear_heads, c.linear_heads * c.linear_value
+    own = dict(channels=(c.channels, c.hidden), z=(wide, c.hidden), b=(heads, c.hidden), a=(heads, c.hidden), o=(c.hidden, wide))
+    return own | dict(filter=(c.channels, 4), a_bias=(heads,), a_log=(heads,), out_norm=(c.linear_value,))
 
 
 def place(name, sizes, kind):
-    """(tensor, its first row that belongs to the weight, the shape that the whole tensor has to have)"""
+    """(tensor, its first row that belongs to the weight, the shape that the whole tensor has to have, how many rows stand together: see Weight)"""
     i, _, role = name.rpartition(".")
     if not i:
-        return ENDS[name], 0, sizes[name]
+        return {**ENDS, **kind.tensors}[name], 0, sizes[name], 0
+    if f"{i}.filter" in sizes:  # a layer without an ordinary attention
+        rows, *more = sizes[name]
+        return f"model.layers.{i}.{ {**LAYER, **kind.tensors, **kind.other}[role] }", 0, (rows, 1, *more) if role == "filter" else sizes[name], 0
+    if role in kind.by_head:
+        run = sizes[f"{i}.qn"][0]
+        return f"model.layers.{i}.{ {**LAYER, **kind.tensors}[kind.by_head[0]] }", run * kind.by_head.index(role), (2 * sizes[name][0], *sizes[name][1:]), run
     for one, tensor in kind.joined.items():
         if role in JOINED[one]:
             rows = [sizes[f"{i}.{part}"][0] for part in JOINED[one]]
-            return f"model.layers.{i}.{tensor}", sum(rows[: JOINED[one].index(role)]), (sum(rows), *sizes[name][1:])
-    return f"model.layers.{i}.{ {**LAYER, **kind.tensors}[role] }", 0, sizes[name]
+            return f"model.layers.{i}.{tensor}", sum(rows[: JOINED[one].index(role)]), (sum(rows), *sizes[name][1:]), 0
+    return f"model.layers.{i}.{ {**LAYER, **kind.tensors}[role] }", 0, sizes[name], 0
 
 
 def same_numbers(a, b):
@@ -194,28 +243,39 @@ def same_numbers(a, b):
 class Checkpoint:
     """The tensors of the decoder, by the names that they have in a model which is nothing but this decoder."""
 
-    def __init__(self, folder, whole):
-        prefix, others = (whole.prefix, whole.others) if whole else ("", ())
-        self.prefix = prefix
-        self.tensors = {k.removeprefix(prefix): x for k, x in read_tensors(folder).items() if not (others and k.startswith(others))}
-        self.used = set()
+    def __init__(self, folder, kind, whole):
+        self.begin, others = (whole.begin, whole.others) if whole else (kind.begin, kind.others)
+        self.tensors, self.names, self.used = {}, {}, set()
+        for name, entry in read_tensors(folder).items():
+            begin = next((x for x in self.begin if name.startswith(x)), None)
+            if begin is None and name.startswith(others):
+                continue
+            tensor = name if begin is None else self.begin[begin] + name[len(begin) :]
+            if tensor in self.tensors:
+                raise Refused(f"The checkpoint holds {self.names[tensor]} and {name}, and a decoder has one such weight.")
+            self.tensors[tensor], self.names[tensor] = entry, name
+        self.renamed = bool(whole) or any(k != name for k, name in self.names.items())
 
-    def weight(self, tensor, first, whole, shape, factor=1.0):
-        name = self.prefix + tensor
+    def name(self, tensor):
+        """What the author calls this weight, or would call it."""
+        begin = next((x for x, ours in self.begin.items() if self.renamed and tensor.startswith(ours)), None)
+        return self.names.get(tensor) or (tensor if begin is None else begin + tensor[len(self.begin[begin]) :])
+
+    def weight(self, tensor, first, whole, run, shape, factor=1.0):
         if tensor not in self.tensors:
-            raise Refused(f"The checkpoint has no {name}.")
+            raise Refused(f"The checkpoint has no {self.name(tensor)}.")
         self.used.add(tensor)
-        return weight_at(name, self.tensors[tensor], first, whole, shape, factor)
+        return weight_at(self.name(tensor), self.tensors[tensor], first, whole, shape, factor, run)
 
     def tie(self, shape):
         """The last matrix is the token table. Some checkpoints hold it a second time, and then the two have to be the same."""
         if ENDS["head"] in self.tensors:
-            if not same_numbers(*(self.weight(ENDS[name], 0, shape, shape) for name in ("embed", "head"))):
+            if not same_numbers(*(self.weight(ENDS[name], 0, shape, 0, shape) for name in ("embed", "head"))):
                 raise Refused("config.json says that the token table is also the last matrix, but the checkpoint holds two different ones.")
 
     def check_all_used(self):
         if left := sorted(set(self.tensors) - self.used):
-            raise Refused(f"The checkpoint holds {len(left)} tensors that such a decoder does not have, such as {self.prefix}{left[0]}.")
+            raise Refused(f"The checkpoint holds {len(left)} tensors that such a decoder does not have, such as {self.name(left[0])}.")
 
 
 def read_settings(folder, context=None):
@@ -226,8 +286,9 @@ def read_settings(folder, context=None):
 
 def read_model(folder, context=None):
     c, whole, config = read_settings(folder, context)
-    factor, checkpoint = factors(c), Checkpoint(Path(folder), whole)
-    kind, sizes, tied, found = TYPES[c["model_type"]], shapes(config), c.get("tie_word_embeddings", TYPES[c["model_type"]].tied), {}
+    kind = TYPES[c["model_type"]]
+    factor, checkpoint = factors(c), Checkpoint(Path(folder), kind, whole)
+    sizes, tied, found = shapes(config), c.get("tie_word_embeddings", kind.tied), {}
     if tied:
         checkpoint.tie(sizes["embed"])
     own = config.layers // passes(c)  # the layers that the checkpoint holds; the weights of a further pass are the same ones
@@ -241,18 +302,19 @@ def read_model(folder, context=None):
     checkpoint.check_all_used()
     if tied and found["head"].factor == found["embed"].factor:
         found["head"] = found["embed"]
-    weights = {k: w for k, w in found.items() if len(w.shape) == 2}
-    vectors = {k: Vector(w) for k, w in found.items() if len(w.shape) == 1}
+    rows = {k for k, w in found.items() if len(w.shape) == 1 or k.endswith(".filter")}
+    weights = {k: w for k, w in found.items() if k not in rows}
+    vectors = {k: Vector(w, float(k.rpartition(".")[2] in kind.less_one)) for k, w in found.items() if k in rows}
     return Original(c["model_type"], config, weights, vectors, notes(c, whole))
 
 
-def weight_at(name, entry, first, whole, shape, factor):
+def weight_at(name, entry, first, whole, shape, factor, run=0):
     path, kind, there, offset = entry
     if tuple(there) != whole:
         raise Refused(f"{name} has the shape {there}; config.json asks for {list(whole)}.")
     if kind not in NUMBERS:
         raise Refused(f"{name} is stored as {kind}; this tool reads {', '.join(NUMBERS)}.")
-    return Weight(path, name, kind, shape, offset + first * whole[-1] * np.dtype(NUMBERS[kind]).itemsize, factor)
+    return Weight(path, name, kind, shape, offset + first * whole[-1] * np.dtype(NUMBERS[kind]).itemsize, factor, run)
 
 
 def read_head(source, shape):

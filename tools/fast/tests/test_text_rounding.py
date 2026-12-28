@@ -209,7 +209,7 @@ class Matrices(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as d, ThreadPoolExecutor(2) as pool:
             original = read_model(write_original(Path(d), "llama"), 256)
-            a = SimpleNamespace(new=Path(d) / "out.litertlm", no_test=True, scales="32", table=8, threads=2)
+            a = SimpleNamespace(new=Path(d) / "out.litertlm", no_test=True, scales="32", table=8, output_bits=4, threads=2)
             for target, error, word in (("fast.text_inputs.Sum", MemoryError(), "memory"),
                                         ("fast.by_inputs.tempfile.TemporaryFile", OSError(28, "No space"), "No space")):
                 with mock.patch(target, side_effect=error), self.assertRaisesRegex(Unusable, word):
@@ -226,7 +226,7 @@ class Matrices(unittest.TestCase):
             (folder := Path(d) / "tied").mkdir()
             tied, reader = spread.turned(read_model(write_original(folder, "llama", weights, tie_word_embeddings=True), 256))
             for original, reader, table, names in ((original, None, 8, ["embed"]), (tied, reader, 8, ["embed", "back"]), (tied, reader, 4, ["embed", "back"])):
-                rounding = Rounding(SimpleNamespace(new=Path(d) / "out.litertlm", no_test=False, scales="32", table=table, threads=2), [[1, 2, 3, 4]])
+                rounding = Rounding(SimpleNamespace(new=Path(d) / "out.litertlm", no_test=False, scales="32", table=table, output_bits=4, threads=2), [[1, 2, 3, 4]])
                 with ThreadPoolExecutor(2) as pool:
                     made = rounding.matrices(original, pool, reader)
                     first = [made[name].codes(0, 1) for name in names]

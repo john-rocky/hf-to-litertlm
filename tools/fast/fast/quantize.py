@@ -190,14 +190,40 @@ class Rounded(Matrix):
         return b"".join(self.pool.map(self.round_run, self.runs(start, count)))
 
 
-def rounded(weights, bits, pool, search="error", scales="32", table=8):
-    """{name: Matrix} for {name: weights}, using the requested size of scale and token table.
+class Kept(Matrix):
+    """A matrix that keeps its 32-bit numbers. In a layer with linear attention these are `a` and `b`, one row for each head: they decide how fast a
+    head forgets and how much it takes in, and are so small that nothing is gained by rounding them."""
+
+    bits, scale_bits = 32, 0
+
+    def __init__(self, weights):
+        self.weights, self.shape = weights, weights.shape
+
+    def codes(self, start, count):
+        x = self.weights.rows(start, count)
+        if not np.isfinite(x).all():
+            raise Unusable(f"{self.weights.name} holds values that are not finite numbers.")
+        return x.tobytes()
+
+    def scales(self, start, count):
+        return b""
+
+
+KEPT = "a", "b"  # the roles of such matrices
+FINE = "head_gate",  # one row for each head too: 8 bits, whatever the others have, make no file noticeably larger
+
+
+def rounded(weights, bits, pool, search="error", scales="32", table=8, output=4):
+    """{name: Matrix} for {name: weights}, using the requested size of scale, and the bits of the token table and of the output matrix.
 
     Two names for the same weights get the same Matrix as long as they have the same bits: a tied table is stored once.
     """
     made = {}
     for name, w in weights.items():
-        small = bits == 4 and name != "back" and (name != "embed" or table == 4)
+        if name.rpartition(".")[2] in KEPT:
+            yield name, Kept(w)
+            continue
+        small = bits == 4 and name != "back" and name.rpartition(".")[2] not in FINE and (name != "embed" or table == 4) and (name != "head" or output == 4)
         key = id(w), small
         least = LEAST_BLOCK_SCALE if name == "back" else 0.0  # a GPU raises a smaller scale
         made[key] = made.get(key) or Rounded(w, 4 if small else 8, pool, weights_per_scale(scales, name) if small else 0, search if small else None, least)

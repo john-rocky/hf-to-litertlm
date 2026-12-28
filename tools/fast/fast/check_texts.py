@@ -24,7 +24,7 @@ import numpy as np
 from . import progress
 from .check_file import Line, tables
 from .check_stopped import NotFinished, not_finished
-from .reference import decoder
+from .reference import before_a_text, decoder
 
 TEXTS = Path(__file__).with_name("texts.json")  # [language, text]
 GIVEN, LONGEST = 24, 400  # tokens of a text that are not judged, and that are read
@@ -57,7 +57,8 @@ def chances(original, rows, look_up, texts, pool, tell):
     def reading(tokens):
         n, places = len(tokens), np.arange(len(tokens))
         empty = np.zeros((c.kv_heads, n, c.head_dim), "f4")
-        return decoder(c, weight, look_up(tokens), places, places, np.tri(n, dtype="?"), lambda layer, q: empty.copy(), lambda layer: empty.copy(), attention=np.float32)
+        return decoder(c, weight, look_up(tokens), places, places, np.tri(n, dtype="?"), lambda layer, q: empty.copy(), lambda layer: empty.copy(), attention=np.float32,
+                       history=before_a_text(c))
 
     def of_tokens(pair):
         with np.errstate(over="ignore", invalid="ignore"):

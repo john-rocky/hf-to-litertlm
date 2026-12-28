@@ -8,7 +8,10 @@ Rounding alone changes some of the words, and a small fault in the graph changes
 of 8 bits still agreed at 75 of 97 places, and a right one of 4 bits at 67. So this line only refuses what no rounding does, such as q
 and k exchanged (36 of 97). Faults of the graph are the business of the line logits, which leaves the rounding out.
 
-    python -m fast.check_agreement FILE THREADS LENGTH        prints the text as tokens and the file's next word at each place, as JSON"""
+A model with running states (a convolution, linear attention) is asked anew, from the first token on, for every place. The runtime lets a copy of a talk
+work on the states of the first one until the two differ, and a state can not go back: a token that only the copy read would stay in it.
+
+    python -m fast.check_agreement FILE THREADS LENGTH [some|others]        prints the text as tokens and the file's next word at each place, as JSON"""
 import json
 import subprocess
 import sys
@@ -21,44 +24,64 @@ import numpy as np
 from .check_file import File, Line
 from .check_stopped import not_finished, was_stopped, why_stopped
 from .check_text import TEXT, Vocabulary
-from .reference import decoder
+from .reference import before_a_text, decoder
 
 PLACES = 96
 FIRST = 24  # so many tokens stand in front of the first place
 FEWEST = 30  # places; fewer show nothing
+ANEW = 40  # places at which a model with running states is asked, because each of them reads the text from its beginning
+SURE = 0.6  # of these places; where fewer agree, all the others are asked too, so that chance does not decide
 SPARE = 8  # places of the context that stay free
 FLOOR = 0.5  # of the places: a choice, set well below what right files of small models reach
 ROWS = 1024  # rows of a matrix that a thread takes at once
 
 
-def compare_agreement(path, original, threads, products=None):
-    """`original` is a read_hf.Original. `products`: see check_products.py."""
+def asked(path, threads, length, *which):
+    """What the runtime picks behind so many beginnings of the text (see main), or the line that tells why it did not get through."""
     from .check_original import error_line
 
-    length = min(2 * PLACES + FIRST, original.config.cache - SPARE)
-    if length < FIRST + 2 * FEWEST:
-        return Line(True, f"not compared: a text of {FIRST + 2 * FEWEST} tokens has no room in this file", {"shown": False})
-    command = [sys.executable, "-m", __name__, str(Path(path).resolve()), str(threads), str(length)]
     for _ in range(2):
-        done = subprocess.run(command, capture_output=True, text=True, cwd=Path(__file__).resolve().parents[1])
+        done = subprocess.run([sys.executable, "-m", __name__, str(Path(path).resolve()), str(threads), str(length), *which],
+                              capture_output=True, text=True, cwd=Path(__file__).resolve().parents[1])
         if not was_stopped(done.returncode, done.stderr):
             break
     found = next((json.loads(line) for line in done.stdout.splitlines() if line.startswith("{")), None)
-    if done.returncode or not found:
-        reason = error_line(done.stderr)[:200]
-        text = f"the runtime does not get through the file: {reason} (exit {done.returncode})"
-        return not_finished(why_stopped(done.stderr, text)) if was_stopped(done.returncode, done.stderr) else Line(False, text)
+    if found and not done.returncode:
+        return found
+    text = f"the runtime does not get through the file: {error_line(done.stderr)[:200]} (exit {done.returncode})"
+    return not_finished(why_stopped(done.stderr, text)) if was_stopped(done.returncode, done.stderr) else Line(False, text)
+
+
+def compare_agreement(path, original, threads, products=None):
+    """`original` is a read_hf.Original. `products`: see check_products.py."""
+    length = min(2 * PLACES + FIRST, original.config.cache - SPARE)
+    if length < FIRST + 2 * FEWEST:
+        return Line(True, f"not compared: a text of {FIRST + 2 * FEWEST} tokens has no room in this file", {"shown": False})
+    states = bool(original.config.conv_layers)
+    found = asked(path, threads, length, *(["some"] if states else []))
+    if isinstance(found, Line):
+        return found
     if len(found["picks"]) < FEWEST:
         text = f"Next-token agreement was skipped. The passage has too few token-preserving split points ({len(found['picks'])} found, {FEWEST} needed)."
         return Line(True, text, {"found": len(found["picks"]), "shown": False})
-    vocabulary, picks = Vocabulary(File(path)), found["picks"]
+    vocabulary = Vocabulary(File(path))
     tokens = vocabulary.beginning + found["tokens"]  # the runtime puts this one in front by itself
-    places = [len(vocabulary.beginning) + place for place in found["places"]]
-    wanted = next_scores(original, tokens, threads, products)[[place - 1 for place in places]].argmax(1).tolist()
-    same = sum(pick.strip() == ("" if word in vocabulary.special.values() else vocabulary.text(word) or "").strip() for word, pick in zip(wanted, picks))
-    details = {"places": len(places), "same": same, "floor": FLOOR}
-    text = f"the file picks the same next word as the original at {same} of {len(places)} places of an English text"
-    return Line(same >= FLOOR * len(places), text + ("" if same >= FLOOR * len(places) else f"; rounding alone leaves far more than {FLOOR:.0%}"), details)
+    likeliest = next_scores(original, tokens, threads, products).argmax(1)
+
+    def agree(found):
+        wanted = [int(likeliest[len(vocabulary.beginning) + place - 1]) for place in found["places"]]
+        words = ["" if word in vocabulary.special.values() else vocabulary.text(word) or "" for word in wanted]
+        return sum(pick.strip() == word.strip() for word, pick in zip(words, found["picks"], strict=True))
+
+    same, places = agree(found), len(found["places"])
+    if states and same < SURE * places:
+        more = asked(path, threads, length, "others")
+        if isinstance(more, Line):
+            return more
+        same, places = same + agree(more), places + len(more["places"])
+    details = {"places": places, "same": same, "floor": FLOOR}
+    text = f"the file picks the same next word as the original at {same} of {places} places of an English text"
+    return Line(same >= FLOOR * places, text + ("" if same >= FLOOR * places else f"; rounding alone leaves far more than {FLOOR:.0%}"), details)
 
 
 class Matrix:
@@ -93,7 +116,7 @@ def next_scores(original, tokens, threads, products=None):
 
         vectors = np.concatenate([original.weights["embed"].rows(token, 1) for token in tokens])
         places = np.arange(n)
-        steps = decoder(c, weight, vectors, places, places, np.tri(n, dtype="?"), lambda layer, q: empty.copy(), lambda layer: empty.copy())
+        steps = decoder(c, weight, vectors, places, places, np.tri(n, dtype="?"), lambda layer, q: empty.copy(), lambda layer: empty.copy(), history=before_a_text(c))
         with np.errstate(over="ignore"):  # exp of a large number, whose inverse is the 0 that is wanted
             for last in steps:
                 pass
@@ -112,7 +135,14 @@ def pieces(tokenize, detokenize, tokens):
     return found
 
 
-def main(path, threads, length):
+def some(ends):
+    """At most ANEW of them, evenly spread."""
+    n = min(len(ends), ANEW)
+    return [ends[i * len(ends) // n] for i in range(n)]
+
+
+def main(path, threads, length, which=None):
+    """`which`: a model with running states reads the text anew for each place; "some" of them, or all the "others"."""
     import litert_lm as lm
 
     greedy = lm.SamplerConfig(top_k=1, top_p=1.0, temperature=0.0, seed=1)
@@ -120,9 +150,17 @@ def main(path, threads, length):
         path, backend=lm.Backend.CPU(thread_count=int(threads)), max_num_tokens=512, cache_dir=cache, enable_ynnpack=False
     ) as engine:
         tokens = engine.tokenize(TEXT)[: int(length)]
-        places, picks = [], []
-        with engine.create_session(apply_prompt_template=False, sampler_config=greedy, max_output_tokens=1) as base:
-            for start, end in pieces(engine.tokenize, engine.detokenize, tokens):
+        places, picks, cuts = [], [], pieces(engine.tokenize, engine.detokenize, tokens)
+        session = lambda: engine.create_session(apply_prompt_template=False, sampler_config=greedy, max_output_tokens=1)
+        ends = [end for _, end in cuts if engine.tokenize(engine.detokenize(tokens[:end])) == tokens[:end]] if which else []
+        first = some(ends)
+        for end in first if which == "some" else [end for end in ends if end not in first]:
+            with session() as own:
+                own.run_prefill([engine.detokenize(tokens[:end])])
+                picks.append(own.run_decode().texts[0])
+            places.append(end)
+        with session() as base:
+            for start, end in () if which else cuts:
                 base.run_prefill([engine.detokenize(tokens[start:end])])
                 with base.clone() as copy:
                     picks.append(copy.run_decode().texts[0])

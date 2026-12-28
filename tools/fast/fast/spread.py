@@ -6,6 +6,7 @@ decide the scale of a whole row, so a row with one scale loses the fine steps fo
     h' = h R, with R orthonormal                     the hidden state of the new model
     a norm                                           takes the mean square, which R leaves as it is; its gain becomes one number, the mean of its sizes
     q, k, v, gate, up and the output matrix          read a normed state:   W' = W diag(gain / mean) R
+    a convolution, a linear attention, gates of heads  read it too, with every matrix behind the first norm
     o and down                                       write into the state:  W' = R^T W
     the token table                                  begins it:             W' = W R
 
@@ -29,7 +30,7 @@ from .errors import Refused
 from .record import Matrix
 
 KIND = "cosines 1"  # goes into the header of a file: a reader that knows no other must refuse another
-FRONT = {"q": "in_norm", "k": "in_norm", "v": "in_norm", "head_gate": "in_norm", "gate": "post_norm", "up": "post_norm"}  # what reads which norm
+FRONT = dict.fromkeys(("q", "k", "v", "head_gate", "channel_gate", "abc", "channels", "z", "a", "b"), "in_norm") | {"gate": "post_norm", "up": "post_norm"}  # what reads which norm
 BEHIND = "o", "down"
 COLUMNS = 4096  # so many columns of a matrix that writes into the state are turned at once
 
@@ -82,6 +83,9 @@ class Part:
 
     def __init__(self, weight, groups):
         self.weight, self.groups, self.shape, self.name, self.path = weight, groups, weight.shape, weight.name, weight.path
+
+    def pass_over(self):
+        self.weight.pass_over()
 
 
 class Reads(Part):
@@ -148,7 +152,7 @@ def fits(config):
         return "it has a norm behind its attention and its feed-forward part, whose gain has no matrix behind it that could take it up"
     if config.centered_norms:
         return "its norms take the mean of the hidden state away, which a rotation does not keep"
-    if config.norms_between or config.vectors_between or config.conv_layers or config.expert_layers or config.mamba_heads or config.linear_heads or config.head_gates or config.side_by_side:
+    if config.norms_between or config.vectors_between or config.expert_layers or config.mamba_heads or config.side_by_side:
         return "something in it reads or writes the hidden state that this tool can not turn yet"
 
 

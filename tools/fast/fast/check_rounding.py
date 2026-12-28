@@ -28,7 +28,7 @@ import numpy as np
 
 from .check_file import TYPE, Line, Refused, layers, matrices, tables
 from .check_spread import in_the_coordinates_of_the_file
-from .hf_config import TYPES
+from .hf_config import TYPES, settled
 from .quantize import LEAST, LEAST_BLOCK_SCALE
 
 HALF = 0.5 + 1e-3  # of a step; the rest is for the rounding of x / scale itself
@@ -46,22 +46,42 @@ PARTS = {  # how the tensors of a layer end, and what they are; two names for on
     "shared_mlp.input_linear": "gate up", "shared_mlp.output_linear": "down",
     "self_attn.q_norm": "qn", "self_attn.k_norm": "kn", "self_attn.query_layernorm": "qn", "self_attn.key_layernorm": "kn",
     "input_layernorm": "first norm", "post_attention_layernorm": "second norm", "post_feedforward_layernorm": "third norm",
+    "linear_attn.in_proj_qkv": "channels", "linear_attn.in_proj_z": "z", "linear_attn.in_proj_b": "b", "linear_attn.in_proj_a": "a", "linear_attn.out_proj": "o",
+    "linear_attn.conv1d": "filter", "linear_attn.A_log": "a_log", "linear_attn.dt_bias": "a_bias", "linear_attn.norm": "norm in front of z",
+    "conv.in_proj": "a b c", "conv.conv": "filter", "conv.out_proj": "o", "self_attn.out_proj": "o", "self_attn.gate_proj": "head gate",
+    "self_attn.q_layernorm": "qn", "self_attn.k_layernorm": "kn", "feed_forward.w1": "gate", "feed_forward.w3": "up", "feed_forward.w2": "down",
+    "operator_norm": "first norm", "post_operator_norm": "norm behind the first part", "ffn_norm": "second norm", "post_ffn_norm": "third norm",
 }  # fmt: skip
-ENDS = {"embed_tokens.weight": "table", "norm.weight": "last norm", "lm_head.weight": "head"}
+NOT_THE_DECODER = "visual.", "vision_tower.", "multi_modal_projector.", "merger.", "mtp."  # what may stand beside it in a checkpoint; the file has none of it
+GATE_IN_Q = "qwen3_5_text",  # the types whose q_proj holds, for each head, its rows of q and then those of the gate behind the attention
+FROM_ONE = "qwen3_5_text",  # and those that store the gains of these norms as what they are more than 1
+FROM_ONE_NORMS = "first norm", "second norm", "qn", "kn", "last norm"
+ENDS = {"embed_tokens.weight": "table", "norm.weight": "last norm", "embedding_norm.weight": "last norm", "lm_head.weight": "head"}
 NUMBERS = {"BF16": "<u2", "F16": "<f2", "F32": "<f4"}
 BACK = "the matrix in front of the output matrix"  # of a file with a spread hidden state, see spread.py
+ANSWER = "channel_gate ", "head gate ", "z "  # what of the last layer only the answer needs: a prompt graph that ends with the states has no such product
 
 
 class Tensor:
-    """A tensor of the original, times the factor that the weights of the file carry for it."""
+    """A tensor of the original, times the factor that the weights of the file carry for it. `more`: what is added to its numbers."""
 
-    def __init__(self, data, kind, shape, factor):
-        self.data, self.brain, self.factor = data.view(NUMBERS[kind]).reshape(shape[0], -1), kind == "BF16", np.float32(factor)
+    def __init__(self, data, kind, shape, factor, more=0.0):
+        self.data, self.brain, self.factor, self.more = data.view(NUMBERS[kind]).reshape(shape[0], -1), kind == "BF16", np.float32(factor), np.float32(more)
 
     def floats(self, start, stop):
         x = self.data[start:stop]
-        x = (x.astype("<u4") << 16).view("<f4") if self.brain else x.astype("<f4")
-        return x if self.factor == 1 else x * self.factor
+        x = (np.ascontiguousarray(x).astype("<u4") << 16).view("<f4") if self.brain else x.astype("<f4")
+        x[np.abs(x) < np.finfo("f4").tiny] = 0  # a GPU does the same, and a CPU is slow with such numbers
+        x = x if self.factor == 1 else x * self.factor
+        return x + self.more if self.more else x
+
+    def cut(self, run):
+        """Two tensors: the rows that take turns in this one, `run` of the first and then `run` of the second."""
+        rows = self.data.reshape(-1, 2, run, self.data.shape[1])
+        parts = [Tensor.__new__(Tensor) for _ in range(2)]
+        for n, part in enumerate(parts):
+            part.__dict__ = self.__dict__ | {"data": rows[:, n].reshape(-1, self.data.shape[1])}
+        return parts
 
 
 def compare_with_original(file, folder, threads, by_text=None):
@@ -86,7 +106,10 @@ def compare_with_original(file, folder, threads, by_text=None):
                 wrong.append(f"{signature} has a matrix that the original has not, behind {place[1]} products of layer {place[0]}")
             elif (pair := (tuple(m.identity for m in stack), tuple(words for words, *_ in wanted[place]))) not in compared:
                 compared.add(pair)  # the same matrix in the same role: another graph, or another pass through the layers
-                jobs.append((signature, wanted[place], stack, by_text))
+                parts = wanted[place]
+                if signature != "decode" and place == ((count - 1, 4) if count > 1 else (0, 1)) and sum(m.rows for m in stack) < sum(len(t.data) for _, t, _ in parts):
+                    parts = [p for p in parts if not p[0].startswith(ANSWER)]
+                jobs.append((signature, parts, stack, by_text))
         wrong += [f"{signature}, {fault}" for fault in _compare_gains(file.decoder, signature, gains, signature == "decode", bool(file.spread), groups)]
     heads = {m.identity for places in stored.values() for m in places.get((count, 4 + ((None, "back") in original)), [])}
     lookups = tables(file)
@@ -127,8 +150,8 @@ def _original(folder):
     """The original tensors, any unknown names, the number of passes through the layers, over how many groups of channels the norms run,
     and whether the tables are tied."""
     outer = json.loads((folder / "config.json").read_text(encoding="utf-8"))
-    whole = "text_config" in outer
-    settings = outer.get("text_config", outer)
+    settings = settled(outer.get("text_config", outer))
+    model_type = settings.get("model_type")
     tie = "tie_word_embeddings"
     said = {s[tie] for s in (outer, settings) if s.get(tie) is not None}
     if len(said) > 1:
@@ -138,17 +161,21 @@ def _original(folder):
     factors = {"table": table, "head": table, "o": part, "down": part, "last norm": 1 / (table * settings.get("logits_scaling", 1.0))}
     found, extra = {}, []
     for name, (data, kind, shape) in _tensors(folder).items():
-        short = name.partition("model.")[2] if "model." in name else name
-        if name.endswith("rotary_emb.inv_freq") or whole and not name.startswith("language_model."):
+        short = re.sub(r"^(model\.|language_model\.)+", "", name)
+        if name.endswith("rotary_emb.inv_freq") or short.startswith(NOT_THE_DECODER):
             continue
-        layer = re.fullmatch(r"layers\.(\d+)\.(.+)\.(weight|bias)", short.removeprefix("model."))
-        key = (int(layer[1]), PARTS.get(layer[2])) if layer else (None, ENDS.get(short.rpartition("model.")[2] if "lm_head" not in name else "lm_head.weight"))
+        layer = re.fullmatch(r"layers\.(\d+)\.(.+?)(?:\.(weight|bias))?", short)
+        key = (int(layer[1]), PARTS.get(layer[2])) if layer else (None, ENDS.get(short))
         if key[1] is None or kind not in NUMBERS:
             extra.append(name)
             continue
         key = (key[0], f"{key[1]} bias") if layer and layer[3] == "bias" else key
-        found[key] = Tensor(data, kind, shape, factors.get(key[1], 1.0))
-    kind = TYPES.get(settings.get("model_type"))
+        found[key] = Tensor(data, kind, shape, factors.get(key[1], 1.0), float(model_type in FROM_ONE and key[1] in FROM_ONE_NORMS))
+        if key[1] == "filter":  # stored channel by channel; the file has the channels of the oldest token first
+            found[key].data = found[key].data.T
+        if key[1] == "q" and model_type in GATE_IN_Q:
+            found[key], found[key[0], "channel_gate"] = found[key].cut(shape[0] // (2 * settings["num_attention_heads"]))
+    kind = TYPES.get(model_type)
     tied = bool(next(iter(said), settings.get(tie, kind and kind.tied))) or (None, "head") not in found  # null means no
     if tied and (None, "table") in found:
         found[None, "head"] = Tensor.__new__(Tensor)
@@ -175,7 +202,8 @@ def _tensors(folder):
 def product_places(count, back=False):
     """Yields (layer, the parts that lie below each other there, place) for every product of a decoder with so many layers. `back`: see spread.py."""
     for i in range(count):
-        yield i, ("q", "k", "v"), (i, 4) if i else (0, 1)
+        first = "q", "k", "v", "channel_gate", "head_gate", "abc", "channels", "z", "b", "a"  # of these a layer has the ones that its kind needs
+        yield i, first, (i, 4) if i else (0, 1)
         yield i, ("o",), (i + 1, 1)
         yield i, ("gate", "up"), (i + 1, 2)
         yield i, ("down",), (i + 1, 3)
@@ -189,7 +217,8 @@ def _by_place(original, count, own):
     A model that runs its `own` layers several times has the last norm behind every pass."""
     wanted, gains = defaultdict(list), {}
     for i, parts, place in product_places(count, (None, "back") in original):
-        for part in dict.fromkeys([*parts, " ".join(parts)]):  # some originals have them in one matrix
+        for part in dict.fromkeys([*parts, "q k v" if "q" in parts else " ".join(parts)]):  # some originals have them in one matrix
+            part = {"head_gate": "head gate", "abc": "a b c"}.get(part, part)
             n = i if i is None else i % own
             if (n, part) in original:
                 words = f"{part} of layer {n}" if n is not None else "the matrix that gives the scores" if part == "head" else BACK
@@ -198,7 +227,8 @@ def _by_place(original, count, own):
         n, first = i % own, (i, 4) if i else (0, 1)
         if i and n == 0:
             gains[len(gains)] = (i, 3), "the gain of the last norm", original[None, "last norm"]
-        for part, place in (("first norm", (i, 3) if i else (0, 0)), ("qn", first), ("kn", first), ("second norm", (i + 1, 1)), ("third norm", (i + 1, 3))):
+        inner = [(part, (i + 1, 0)) for part in ("filter", "a_log", "a_bias", "norm in front of z")]
+        for part, place in (("first norm", (i, 3) if i else (0, 0)), ("qn", first), ("kn", first), *inner, ("norm behind the first part", (i + 1, 1)), ("second norm", (i + 1, 1)), ("third norm", (i + 1, 3))):
             if (n, part) in original:
                 gains[len(gains)] = place, f"the gain {part} of layer {n}", original[n, part]
     gains[len(gains)] = (count, 3), "the gain of the last norm", original[None, "last norm"]

@@ -17,7 +17,7 @@ SAME = 0.01  # of the spread of the scores; numbers of 32 bits leave far less
 NEAR = 1e-4  # of the length of a row; numbers of 32 bits leave far less
 AT_ONCE = 32  # rows or columns of a matrix that are computed once more, beside the first and the last
 NORMS = "first norm", "second norm", "last norm"
-READS = {"q": 0, "k": 0, "v": 0, "q k v": 0, "gate": 1, "up": 1, "gate up": 1}  # which of these norms stands in front of a matrix
+READS = dict.fromkeys(("q", "k", "v", "q k v", "head gate", "channel_gate", "a b c", "channels", "z", "a", "b"), 0) | {"gate": 1, "up": 1, "gate up": 1}  # which of these norms stands in front of a matrix
 
 
 class Asked:

@@ -22,6 +22,8 @@ seven differences between them, 0.19 to 0.83 ms a token, with an error of 0.05 m
 one of these models miss its differences by up to 0.15 ms. On a GPU with fewer cores each core has more of the threads, so smaller blocks should
 bring less there, or nothing; that was not timed, and phones were not. The numbers of threads were read in the source of LiteRT-LM 0.21.0 for
 WebGPU, which is what it uses on a Mac (ML Drift, ml_drift/common/kernels/fully_connected.cc, GetWorkGroupSize and the loop over src_groups)."""
+import math
+
 from .quantize import weights_per_scale
 
 SIZES = 128, 64, 32
@@ -76,17 +78,22 @@ def by_matrix(scales, output, c):
     """{role: weights a scale} for a decoder whose q, k and v lie in one matrix and gate and up in another, as this tool writes them.
     `scales` is the word behind --scales: fit, row, mixed, or a number that each layer takes as far as its widths allow; or spread, for --spread alone.
     `output` is the word for the output matrix and the token table: a number, or row."""
-    whole = {"qkv": ((c.heads + 2 * c.kv_heads) * c.head_dim, c.hidden), "gate up": (2 * c.ffn, c.hidden), "o": (c.hidden, c.heads * c.head_dim), "down": (c.hidden, c.ffn)}
+    linear = c.linear_heads * c.linear_value if c.linear_heads else 0  # the width of what a linear attention gives to `o`
+    whole = {"q k v channel_gate": ((c.heads + 2 * c.kv_heads) * c.head_dim, c.hidden), "gate up": (2 * c.ffn, c.hidden), "o": (c.hidden, math.gcd(c.heads * c.head_dim, linear)), "down": (c.hidden, c.ffn)}
+    if c.linear_heads:
+        whole["channels z"] = c.channels, c.hidden
+    elif c.conv_layers:
+        whole["abc"] = 3 * c.hidden, c.hidden
     number = lambda role, shape: weights_a_scale(*shape) if scales in ("fit", "spread") else largest(shape[1], int(scales)) if scales not in ("row", "mixed") else weights_per_scale(scales, role)
-    made = {role: number(role, shape) for names, shape in whole.items() for role in (names if names == "qkv" else names.split())}
+    made = {role: number(role, shape) for names, shape in whole.items() for role in names.split() if role != "channel_gate" or c.channel_gates}
     if scales == "spread":  # a spread hidden state needs one scale a row alone in what reads it, see spread.py
-        made |= dict.fromkeys(("q", "k", "v", "gate", "up"), 0)
+        made |= {role: 0 for role in made if role not in ("o", "down")}
     return made | dict.fromkeys(("head", "embed"), 0 if output == "row" else largest(c.hidden, int(output or FINEST)))
 
 
-def in_words(scales, table=4):
-    """The number that most matrices take, and those that take another. A token table of 8 bits has a scale a row."""
-    roles = [role for role in scales if role != "embed" or table == 4]
+def in_words(scales, table=4, output=4):
+    """The number that most matrices take, and those that take another. A token table or an output matrix of 8 bits has a scale a row."""
+    roles = [role for role in scales if {"embed": table, "head": output}.get(role, 4) == 4]
     names = {"head": "output matrix", "embed": "token table"}
     most = max(roles, key=lambda role: ([scales[r] for r in roles].count(scales[role]), scales[role]))
     name = lambda n: f"one 16-bit scale for {n} weights" if n else "one 32-bit scale a row"

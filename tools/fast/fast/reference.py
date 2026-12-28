@@ -52,8 +52,18 @@ def rotations(c, weight, positions, in_32_bits=False):
     return by_theta, computed(c.frequencies, c.rope_gain) if c.frequencies else by_theta
 
 
-def linear(c, weight, x, p, initial, epsilon):
-    """Convolve the projected channels, then read the updated matrix of each value head."""
+def before_a_text(c):
+    """What the layers without an ordinary attention hold before the first token, as `history` of decoder() wants it."""
+    from .gated_delta import KEY_WIDTH
+
+    if not c.linear_heads:
+        return lambda layer: np.zeros((c.conv_length - 1, c.hidden), "f4")
+    return lambda layer: (np.zeros((c.conv_length - 1, c.channels), "f4"), np.zeros((c.linear_heads, KEY_WIDTH, c.linear_value), "f4"))
+
+
+def linear(c, weight, x, p, initial, epsilon, ends=None):
+    """Convolve the projected channels, then read the updated matrix of each value head. Its states are the rows of the convolution, and the matrices in
+    front of the last token and behind it, or with `ends` {how many tokens were read: the matrices}."""
     from .gated_delta import KEY_WIDTH, update
 
     previous, state = initial
@@ -84,15 +94,19 @@ def linear(c, weight, x, p, initial, epsilon):
     rate = -np.exp(weight(p + "a_log")) if c.log_rate else weight(p + "rate")
     keep = np.exp(rate * np.logaddexp(0, a))
     # Keep both ends for the proof of a short prompt followed by one token.
-    y, before = update(q[:-1], k[:-1], v[:-1], b[:-1], keep[:-1], state)
-    last, after = update(q[-1:], k[-1:], v[-1:], b[-1:], keep[-1:], before)
-    y = norm(np.concatenate([y, last]), weight(p + "out_norm"), epsilon)
+    at, results, states = 0, [], {0: state}
+    for end in sorted({len(x) - 1, len(x), *(ends or ())} - {0}):
+        y, state = update(*(z[at:end] for z in (q, k, v, b, keep)), state)
+        at, states[end] = end, state
+        results.append(y)
+    y = norm(np.concatenate(results), weight(p + "out_norm"), epsilon)
     z_input = projected * weight(p + "z_gain") if c.z_gain else projected
-    return (rows, before, after), y.reshape(len(x), -1) * ACTIVATIONS["silu"](weight(p + "z").times(z_input))
+    found = (rows, states[len(x) - 1], states[len(x)]) if ends is None else (rows, states)
+    return found, y.reshape(len(x), -1) * ACTIVATIONS["silu"](weight(p + "z").times(z_input))
 
 
 def decoder(config, weight, h, positions, slots, allowed, keys, values, hidden=-np.inf, outside=None, given=None, between=None, in_32_bits=False, history=None, last_only=False,
-            attention=np.float64):
+            attention=np.float64, ends=None, stand=None):
     """Yield each layer's cache updates, including attention keys and values, convolution history, and recurrent state where applicable.
     Finally yield logits for all input tokens, or just the final token with last_only=True.
 
@@ -109,6 +123,8 @@ def decoder(config, weight, h, positions, slots, allowed, keys, values, hidden=-
     between       {layer: [tokens, hidden]}, what is added to the hidden state behind a layer
     in_32_bits    see rotations
     attention     the kind of number that it is computed in; 32 bits are enough, and twice as fast, where nothing is compared
+    ends          see linear()
+    stand         the positions of the tokens that the slots hold, where a slot has not the number of its token's position
     """
     c, t = config, len(positions)
     epsilon = float(np.float32(c.norm_eps))
@@ -117,7 +133,8 @@ def decoder(config, weight, h, positions, slots, allowed, keys, values, hidden=-
     by_theta, by_own = ([x.astype(attention) for x in pair] for pair in rotations(c, weight, positions, in_32_bits))
     heads = lambda x, n: x.reshape(t, n, c.head_dim).swapaxes(0, 1)
     h = h * c.embed_scale
-    near = np.arange(allowed.shape[1]) > positions[:, None] - c.window  # with the slots behind a token, which `allowed` leaves out
+    stand = np.arange(allowed.shape[1]) if stand is None else stand
+    near = stand > positions[:, None] - c.window  # with the slots behind a token, which `allowed` leaves out
     for layer in range(c.layers):
         p = f"{layer}."
         x = h if c.norms_behind else stream(h, p + "in_norm")
@@ -131,7 +148,7 @@ def decoder(config, weight, h, positions, slots, allowed, keys, values, hidden=-
                 yield states
                 a = weight(p + "o").times(y)
         if c.linear_heads and layer in c.conv_layers:
-            states, y = linear(c, weight, x, p, history(layer), epsilon)
+            states, y = linear(c, weight, x, p, history(layer), epsilon, ends)
             yield states
             a = weight(p + "o").times(changed(weight, y, c.basis))
         elif layer in c.conv_layers and not c.mamba_heads:
@@ -163,7 +180,7 @@ def decoder(config, weight, h, positions, slots, allowed, keys, values, hidden=-
             if layer not in c.window_layers:
                 scores = np.where(allowed, scores, hidden)
             elif c.position_window:
-                scores = np.where(near & (np.arange(c.cache) <= positions[:, None]), scores, hidden)
+                scores = np.where(near & (stand <= positions[:, None]), scores, hidden)
             elif outside is None:
                 scores = np.where(allowed & near, scores, hidden)
             else:

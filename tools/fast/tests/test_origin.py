@@ -39,7 +39,7 @@ class OriginTest(Folder):
         code, text = run_model(self.folder, self.new, "--bits", "4", "--context", 64)
         self.assertEqual(code, 0, text)
         said = Container(self.new).system
-        self.assertEqual((said["made_from"], said["made_with"]), ("a folder", "model --bits 4 --rounding plain --scales 32 --table 8 --context 64"))
+        self.assertEqual((said["made_from"], said["made_with"]), ("a folder", "model --bits 4 --rounding plain --scales 32 --output-bits 4 --table 8 --context 64"))
         write_original(self.folder, "qwen3")
         code, text = run_model(self.folder, self.folder / "named.litertlm", "--bits", "8", "--context", 64, "--type", "qwen3")
         self.assertEqual(code, 0, text)
@@ -48,12 +48,12 @@ class OriginTest(Folder):
 
     def test_a_model_with_its_revision(self):
         (talks := self.folder / "talks.json").write_text("[]")
-        a = SimpleNamespace(bits=4, rounding="text", spread=False, type="generic_model", scales="fit", output_scales="128", table=4, context=None, text=talks, template=None, form=["activations.fp16"], path=None, runtime=None)
+        a = SimpleNamespace(bits=4, rounding="text", spread=False, type="generic_model", scales="fit", output_scales="128", output_bits=4, table=4, context=None, text=talks, template=None, form=["activations.fp16"], path=None, runtime=None)
         said = origin.of_a_model(a, SimpleNamespace(name="owner/model", revision="0123abcd"))
         self.assertEqual(said["made_from"], "owner/model@0123abcd")
         said["made_with"], n = re.subn(r"( --table 4) (--loops avx\w*|\(on \w+\))", r"\1", said["made_with"])
         self.assertEqual(n, 1)
-        self.assertEqual(said["made_with"], f"model --bits 4 --rounding text --scales fit --output-scales 128 --table 4 --text FILE (sha256 {hashlib.sha256(b'[]').hexdigest()}) --form activations.fp16")
+        self.assertEqual(said["made_with"], f"model --bits 4 --rounding text --scales fit --output-scales 128 --output-bits 4 --table 4 --text FILE (sha256 {hashlib.sha256(b'[]').hexdigest()}) --form activations.fp16")
 
     def test_a_revision_in_the_name(self):
         """The server is asked for it, and a wrong one gets a sentence of its own."""

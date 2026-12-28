@@ -27,7 +27,7 @@ from fast.quantize import LEAST_BLOCK_SCALE  # noqa: E402
 from fast.read_hf import read_model  # noqa: E402
 from fast.read_lm import read  # noqa: E402
 
-NOT = {"olmo2": "a norm behind", "olmo3": "a norm behind", "nanbeige": "reads or writes the hidden state"}
+NOT = {"olmo2": "a norm behind", "olmo3": "a norm behind", "nanbeige": "reads or writes the hidden state", "lfm3": "a norm behind"}
 
 
 def gain_of_a_prompt_graph(file, one_number, skip=0, ones=False):
@@ -261,9 +261,9 @@ class Model(unittest.TestCase):
     def test_the_command(self):
         """The words in the header are words that the command takes, and one scale a row can be asked for in every matrix of the layers."""
         _, new = self.write("llama", False, "--no-test")
-        self.assertIn(b"model --bits 4 --rounding text --spread --table 4 ", new.read_bytes()[:16384])
+        self.assertIn(b"model --bits 4 --rounding text --spread --output-bits 4 --table 4 ", new.read_bytes()[:16384])
         _, new = self.write("qwen3", True, "--scales", "row", "--no-test")
-        self.assertIn(b"model --bits 4 --rounding text --spread --scales row --table 4 ", new.read_bytes()[:16384])
+        self.assertIn(b"model --bits 4 --rounding text --spread --scales row --output-bits 4 --table 4 ", new.read_bytes()[:16384])
         stored = stored_by_place(File(new).decoder, "decode")
         self.assertEqual({(place == max(stored), m.bits, m.block) for place, stack in stored.items() for m in stack}, {(False, 4, 0), (False, 8, 0), (True, 4, 32)})
         with self.assertRaisesRegex(Unusable, "--spread requires --bits 4 and --rounding text"):

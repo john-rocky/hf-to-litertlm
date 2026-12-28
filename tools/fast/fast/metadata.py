@@ -67,11 +67,26 @@ class Tokenizer:
         self.settings = optional(folder, "tokenizer_config.json")
         named = {**optional(folder, "special_tokens_map.json"), **{k: v for k, v in self.settings.items() if v is not None}}
         self.special = {k: named[k]["content"] if isinstance(named[k], dict) else named[k] for k in SPECIAL if named.get(k)}
+        self.new = self.add_missing(vocab)
         self.check_all_there(folder)
 
+    def add_missing(self, vocab):
+        """The transformers library adds the tokens that only the files beside tokenizer.json name, behind all others. The runtime reads
+        tokenizer.json alone and would cut them into letters, so they are written into it here. Returns their names. The runtime gives an
+        added token the number behind the last word, whatever stands beside it, so it is not done where the numbers of the words have a hole."""
+        beside = self.settings.get("added_tokens_decoder") or {}
+        missing = sorted((int(i), x["content"]) for i, x in beside.items() if x["content"] not in self.ids)
+        first = max(self.ids.values(), default=-1) + 1
+        if not missing or first != len(set(self.ids.values())) or [i for i, _ in missing] != list(range(first, missing[-1][0] + 1)) or missing[-1][0] >= vocab:
+            return []  # check_all_there names the first one
+        for i, name in missing:
+            self.read["added_tokens"].append({"id": i} | {k: beside[str(i)].get(k, k == "content" and name) for k in ("content", "single_word", "lstrip", "rstrip", "normalized", "special")})
+            self.added[name] = self.ids[name] = i
+        self.data = json.dumps(self.read, ensure_ascii=False).encode()
+        return [name for _, name in missing]
+
     def check_all_there(self, folder):
-        """The transformers library adds the tokens that only the files beside tokenizer.json name. The runtime reads tokenizer.json alone and
-        would cut them into letters: a mark of the chat template would be no mark, and the model would never stop."""
+        """A mark of the chat template that is cut into letters is no mark, and the model would never stop."""
         beside = {x["content"]: int(i) for i, x in (self.settings.get("added_tokens_decoder") or {}).items()} | optional(folder, "added_tokens.json")
         for token, i in beside.items():
             if self.ids.get(token) != i:
@@ -211,10 +226,17 @@ def without_tools(sections, notes):
 
 
 def caches(config):
-    """The keys and values that the runtime carries from one call to the next, and along which axis they grow."""
+    """The keys and values that the runtime carries from one call to the next, and along which axis they grow. The states of a layer with linear
+    attention or a convolution do not grow, and an earlier one can not be had again: so the notes say that there is no history."""
     meta = ExecutorMetadata()
-    meta.llm_executor_metadata.max_history_size = config.cache
+    meta.llm_executor_metadata.max_history_size = 0 if config.conv_layers else config.cache
     for i in range(config.layers):
+        if i in config.conv_layers:
+            for port in config.states(i) if config.linear_heads else (f"kv_cache_c_{i}",):
+                meta.llm_executor_metadata.state_buffers.add(
+                    prefill_input_name=port, prefill_output_name=port, decode_input_name=port, decode_output_name=port, type=StateBuffer.TYPE_LINEAR_ATTENTION
+                )
+            continue
         for name, axis, kind in (("k", 2, StateBuffer.TYPE_GLOBAL_KEY_CACHE), ("v", 3, StateBuffer.TYPE_GLOBAL_VALUE_CACHE)):
             port = f"kv_cache_{name}_{i}"
             meta.llm_executor_metadata.state_buffers.add(
@@ -227,6 +249,8 @@ def caches(config):
 def describe(folder, config, template=None, kind=TYPES[0]):
     notes, generation = [], optional(folder, "generation_config.json")
     tokenizer = Tokenizer(folder, config.vocab)
+    if tokenizer.new:
+        notes.append(f"tokenizer.json lacks {len(tokenizer.new)} tokens that tokenizer_config.json names, such as {tokenizer.new[0]}. The file has them behind the others, where the transformers library puts them too.")
     try:
         chat = chat_template.Chat(template or chat_template.read(folder), tokenizer.special, kind)
         meta = LlmMetadata(max_num_tokens=config.cache)

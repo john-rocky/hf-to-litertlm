@@ -7,6 +7,7 @@ wrong size, a wrong scale, a wrong epsilon or an operator that was overlooked ch
 What this can not show: that a GPU's kernel for a composite does what the body of the composite does.
 """
 import zlib
+from copy import copy
 from itertools import islice
 
 import numpy as np
@@ -20,6 +21,7 @@ from .simulate import StandIn, gain, random, run
 LIMIT = 1e-11  # largest difference, relative to the largest number; both sides compute in 64 bits, and a right graph stays below 1e-12
 PASSING = 1e-7  # the same for a graph whose norm on q and k only lets the numbers pass: each layer changes them by about 1e-10, and that adds up
 SMALL = 0.03  # the hidden state is kept this small so that the epsilon of a norm counts
+QUIET = 1 / 64  # so much less than in other models do most layers add to it where layers keep states of their own (see Weights.quiet)
 HIDDEN = -0.7 * float(np.finfo("f4").max)  # what the runtime puts into a mask of 32-bit numbers (litert_compiled_model_executor_utils.cc)
 LOWEST = -50000.0  # the lowest score that a graph has to take for what it is: below what real models reach, above the lowest number in 16 bits
 APART = 60  # so far from the number that hides a slot, a score decides alone; nearer than about 45 the softmax mixes both
@@ -34,12 +36,25 @@ class Weights:
     def __init__(self, shapes, same=None, on_q=1.0):
         self.shapes, self.same, self.made = shapes, same or {}, {}
         self.on_q, self.holds_q = on_q, ".qn" if any(name.endswith(".qn") for name in shapes) else ".q"
+        self.low = {}
+
+    def quiet(self, config):
+        """The same for a model with layers that keep a state. They multiply numbers that all come from the hidden state, and with stand-ins that add as much
+        as the token table gives, the rounding of 16 bits grows from layer to layer: a right graph of LFM2.5-2.6B was off by a third, and so was the plain decoder.
+        So all layers but the last one of each kind add little. A layer that adds nothing at all is still seen, in the scores: of each kind one adds as much as ever."""
+        found, ends = copy(self), (".attn_post_norm", ".ffn_post_norm") if config.extra_norms else (".o", ".down")
+        last = {(i in config.conv_layers, i in config.window_layers): i for i in range(config.layers)}
+        size = SMALL * QUIET if config.extra_norms else QUIET  # a gain behind a layer is about 1 where the matrices of others are SMALL
+        found.low = {f"{i}{end}": size for i in range(config.layers) if i not in last.values() for end in ends}
+        found.made = {name: numbers for name, numbers in self.made.items() if name not in found.low}
+        return found
 
     def __call__(self, name):
         name = self.same.get(name, name)
         if name not in self.made:
             rows, columns = self.shapes[name]
             size = SMALL if name == "embed" or name.endswith((".o", ".down", ".mo")) else self.on_q if name.endswith(self.holds_q) else 1.0
+            size *= self.low.get(name, 1.0)
             gate = name.endswith((".head_gate", ".shared_gate", ".a", ".b"))
             self.made[name] = gain(name, columns) * size if rows == 1 and not gate else StandIn(name, (rows, columns), size)
         return self.made[name]

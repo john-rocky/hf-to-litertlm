@@ -16,13 +16,13 @@ import time
 from datetime import datetime
 from functools import partial
 from pathlib import Path
-from threading import Lock
+from threading import Event, Lock
 
 import numpy as np
 
 from .chat_template import TemplateError
 from .errors import Unusable
-from .reference import decoder
+from .reference import before_a_text, decoder
 
 LONG, PIECES = 512, 96  # tokens of a piece, and how many pieces are read
 MOST = 192  # pieces of a text that the user gives
@@ -31,8 +31,11 @@ ENOUGH = 4  # tokens for every input of the widest matrix; with fewer there is a
 TEXT = f"{FEWEST} to {PIECES} pieces of {LONG} tokens"
 DAY = datetime(2026, 12, 26)  # some chat templates write today's date; the text has one fixed day instead, so that a command writes the same file on any day
 
-GROUPS = {"q": "qkv", "k": "qkv", "v": "qkv", "o": "o", "gate": "gate up", "up": "gate up", "down": "down", "head": "head"}  # which matrices get the same input
-WATCH = {"q", "o", "gate", "down", "head"}  # of each group, the one that is asked first
+GROUPS = {  # which matrices get the same input; a layer has those that its kind needs
+    "q": "qkv", "k": "qkv", "v": "qkv", "channel_gate": "qkv", "abc": "abc", "channels": "channels", "z": "channels", "o": "o", "gate": "gate up", "up": "gate up", "down": "down",
+    "head": "head",
+}  # fmt: skip
+WATCH = {"q", "abc", "channels", "o", "gate", "down", "head"}  # of each group, the one that is asked first
 FIRST = 32  # the first input counts as this many ordinary tokens
 LARGE = 3.0  # clip the other inputs at this multiple of the usual size
 RUN = 512  # columns of the sum that are added at once
@@ -179,17 +182,20 @@ class Watched:
 
 
 class Reading:
-    """`original` is a read_hf.Original, `pieces` are lists of tokens. Gives (layer or None, group, sum) as soon as a sum is whole."""
+    """`original` is a read_hf.Original, `pieces` are lists of tokens. Gives (layer or None, group, sum) as soon as a sum is whole, that of the
+    output matrix only with `head`. So many pieces are read `together`; the sums do not depend on that."""
 
-    def __init__(self, original, pieces, pool, tell):
-        self.original, self.pieces, self.pool, self.tell = original, pieces, pool, tell
+    def __init__(self, original, pieces, pool, tell, head=True, together=8):
+        self.original, self.pieces, self.pool, self.tell, self.head, self.together = original, pieces, pool, tell, head, together
+        self.unwanted = Event()
         self.here, self.sums, self.lock = {}, {}, Lock()
-        self.forward_seconds, self.sum_seconds = 0., 0.
+        self.forward_seconds, self.sum_seconds, self.ended = 0., 0., 0.
 
     def __iter__(self):
         c = self.original.config
         seen = [[] for _ in self.pieces]
         table = self.original.weights["embed"]
+        table.pass_over()
         rows = {token: table.rows(token, 1) for token in dict.fromkeys(token for piece in self.pieces for token in piece)}
         empty = {n: np.zeros((c.kv_heads, n, c.head_dim), "f4") for n in {len(piece) for piece in self.pieces}}
         steps = [
@@ -215,13 +221,15 @@ class Reading:
             self.tell(f"the original reads the text, layer {min(layer + 1, c.layers)} of {c.layers}")
             # Float32 sums depend on order. Add each column in text order, with
             # different columns and groups on different threads.
-            for at in range(0, len(steps), 8):
+            for at in range(0, len(steps), self.together):
+                if self.unwanted.is_set():
+                    return
                 began = time.monotonic()
-                list(self.pool.map(advance, steps[at : at + 8]))
+                list(self.pool.map(advance, steps[at : at + self.together]))
                 self.forward_seconds += time.monotonic() - began
                 began = time.monotonic()
                 groups = {}
-                for part in seen[at : at + 8]:
+                for part in seen[at : at + self.together]:
                     for total, x in part:
                         groups.setdefault(total, []).append(x)
                     part.clear()
@@ -234,12 +242,17 @@ class Reading:
             for key in [k for k in self.sums if k[1] != "head"]:
                 yield *key, self.sums.pop(key)
             self.here = {name: x for name, x in self.here.items() if name.startswith(f"{layer}.")}
-        yield None, "head", self.sums.pop((None, "head"))
+        self.ended = time.monotonic()
+        if self.head:
+            yield None, "head", self.sums.pop((None, "head"))
 
     def steps(self, vectors, empty, seen):
         c, n = self.original.config, len(vectors)
         places = np.arange(n)
-        return decoder(c, lambda name: self.weight(name, seen), vectors, places, places, np.tri(n, dtype="?"), lambda layer, q: empty.copy(), lambda layer: empty.copy(), attention=np.float32)
+        return decoder(
+            c, lambda name: self.weight(name, seen), vectors, places, places, np.tri(n, dtype="?"), lambda layer, q: empty.copy(), lambda layer: empty.copy(),
+            history=before_a_text(c), attention=np.float32,
+        )  # fmt: skip
 
     def weight(self, name, seen):
         if name in self.original.vectors:
@@ -248,7 +261,7 @@ class Reading:
             if name not in self.here:
                 w = self.original.weights[name]
                 layer, _, role = name.rpartition(".")
-                key = (int(layer) if layer else None, GROUPS[role])
-                group = self.sums.setdefault(key, Sum(w.shape[1])) if role in WATCH else None
+                key = (int(layer) if layer else None, GROUPS.get(role))
+                group = self.sums.setdefault(key, Sum(w.shape[1])) if role in WATCH and (self.head or role != "head") else None
                 self.here[name] = (None if role == "head" else np.ascontiguousarray(w.rows(0, w.shape[0]))), group
             return Watched(*self.here[name], seen)

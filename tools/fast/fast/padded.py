@@ -186,10 +186,11 @@ def _apart(got, want):
     whole = np.sqrt(error.sum() / max(signal.sum(), tiny))
 
     # A missing channel can be cheap in the whole cache. Compare its energy over
-    # the rows too. A nearly silent group gets a floor to allow for rounding noise.
+    # the rows too. A nearly silent group may be off by as much as the whole cache: of
+    # the many rows in the matrices of a linear attention, some can lie close to zero.
     def local(axes):
         power = signal.sum(axis=axes)
-        floor = max(power.mean() * HALF**2, tiny)
+        floor = max(power.mean() * (HALF / FAR) ** 2, tiny)
         return np.sqrt((error.sum(axis=axes) / np.maximum(power, floor)).max())
 
     worst = max(difference(got, want), local(-1), local(tuple(range(want.ndim - 1))))

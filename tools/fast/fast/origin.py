@@ -34,7 +34,7 @@ def of_a_model(a, source):
     words = ["model", "--bits", a.bits]
     if a.bits == 4:
         scales = ["--spread"] if a.scales == "spread" else [*(["--spread"] if a.spread else []), "--scales", a.scales]
-        words += ["--rounding", a.rounding, *scales, *(["--output-scales", a.output_scales] if a.output_scales else []), "--table", a.table]
+        words += ["--rounding", a.rounding, *scales, *(["--output-scales", a.output_scales] if a.output_scales else []), "--output-bits", a.output_bits, "--table", a.table]
         if a.rounding == "text":  # which loops added the sums has a say in what the file holds
             words += ["--loops", running()] if running() else [f"(on {platform.machine()})"]
     if a.context:

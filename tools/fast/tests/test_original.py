@@ -2,25 +2,22 @@
 does not understand is refused before anything is written. No download and no torch; only the class Runtime needs litert-lm.
 
     python -m unittest tests.test_original        or        python tests/test_original.py"""
-import importlib.util
 import json
 import struct
 import sys
 import tempfile
 import unittest
+import zlib
 from argparse import ArgumentParser
 from contextlib import redirect_stdout
 from io import StringIO
 from pathlib import Path
-from types import SimpleNamespace
 from unittest import mock
 
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from fast import chat_template, check_agreement, find_model, quantize  # noqa: E402
-from fast.check_original import compare_prompts, error_line, judge_answers, no_room  # noqa: E402
-from fast.check_template import check_template  # noqa: E402
+from fast import find_model, metadata, quantize  # noqa: E402
 from fast.errors import Refused, Unusable  # noqa: E402
 from fast.graph import frequencies  # noqa: E402
 from fast.hf_config import TYPES  # noqa: E402
@@ -35,6 +32,7 @@ BASE = dict(
     hidden_act="silu", hidden_size=HIDDEN, intermediate_size=FFN, max_position_embeddings=8192, num_attention_heads=HEADS, num_hidden_layers=LAYERS,
     num_key_value_heads=KEYS, rms_norm_eps=1e-6, rope_theta=10000.0, tie_word_embeddings=False, vocab_size=VOCAB, eos_token_id=2,
 )  # fmt: skip
+PICTURES = dict(mrope_section=[2, 3, 3], mrope_interleaved=True)  # what is said about pictures there and says nothing for a text
 GRANITE = dict(attention_multiplier=0.25, embedding_multiplier=3.0, residual_multiplier=0.5, logits_scaling=4.0)
 YARN = dict(rope_type="yarn", factor=8.0, original_max_position_embeddings=4096, beta_fast=32.0, beta_slow=1.0)
 PLAIN_GRANITE = dict(shared_intermediate_size=FFN, num_local_experts=0, position_embedding_type="rope", normalization_function="rmsnorm", layer_types=["attention"] * LAYERS)
@@ -44,20 +42,48 @@ OWN = {  # what config.json of a type says besides BASE
     "ministral": dict(layer_types=["full_attention", "sliding_attention"] * 2, sliding_window=4096),
     "ministral3": dict(rope_theta=None, rope_parameters=YARN | dict(rope_theta=10000.0, llama_4_scaling_beta=0.1)),
     "mistral": dict(sliding_window=None),
-    "olmo3": dict(layer_types=["sliding_attention", "full_attention"] * 2, sliding_window=4096, rope_scaling=YARN | dict(attention_factor=1.2)),
+    "olmo3": dict(rope_theta=500000.0, layer_types=["sliding_attention", "full_attention"] * 2, sliding_window=4096, rope_scaling=YARN | dict(attention_factor=1.2)),
     "phi3": dict(partial_rotary_factor=0.5, original_max_position_embeddings=4096, rope_scaling=dict(type="longrope", short_factor=[1, 1.1, 1.2, 1.3], long_factor=[1, 2, 3, 4])),
     "smollm3": dict(no_rope_layers=[1, 1, 1, 0]),
     "hunyuan_v1_dense": dict(use_qk_norm=True, use_rotary_pos_emb=True, norm_type="rms", rope_scaling=dict(type="dynamic", alpha=1000.0, factor=1.0)),
     "k2_horizon": dict(layernorm_num_groups=4, num_experts=0, mova_num_experts=0, query_key_norm=False, attention_gate_func=None),
     "nanbeige": dict(num_loops=2, loop_loss_weights=[], skip_loop_final_norm=False, kv_channels=WIDTH),
-}
+    "qwen3_vl_text": dict(rope_theta=None, rope_parameters=PICTURES | dict(rope_type="default", rope_theta=5000.0)),
+    "qwen3_5_text": dict(
+        rope_theta=None, rope_parameters=PICTURES | dict(rope_type="default", rope_theta=10000.0, partial_rotary_factor=0.5), head_dim=WIDTH, attn_output_gate=True, linear_conv_kernel_dim=4,
+        linear_key_head_dim=128, linear_num_key_heads=1, linear_num_value_heads=2, linear_value_head_dim=32, layer_types=["linear_attention"] * 3 + ["full_attention"],
+    ),
+    "lfm2": dict(conv_L_cache=3, norm_eps=1e-5, rms_norm_eps=None, block_auto_adjust_ff_dim=False, layer_types=["conv", "full_attention", "conv", "conv"]),
+    "lfm3": dict(
+        rope_theta=None, rope_parameters={"full_attention": dict(rope_type="proportional", rope_theta=1e6, partial_rotary_factor=0.5), "sliding_attention": dict(rope_type="default", rope_theta=10000.0)},
+        conv_L_cache=7, norm_eps=1e-5, rms_norm_eps=None, use_sandwich_norm=True, sliding_window=10, layer_types=["conv", "full_attention", "sliding_attention", "conv"],
+    ),
+}  # fmt: skip
 Q, K = (HEADS * WIDTH, HIDDEN), (KEYS * WIDTH, HIDDEN)
 FRONT = {"input_layernorm.weight": (HIDDEN,), "post_attention_layernorm.weight": (HIDDEN,)}
 BEHIND = {"post_attention_layernorm.weight": (HIDDEN,), "post_feedforward_layernorm.weight": (HIDDEN,)}
 ATTENTION = {"self_attn.q_proj.weight": Q, "self_attn.k_proj.weight": K, "self_attn.v_proj.weight": K, "self_attn.o_proj.weight": Q[::-1]}
 FEED = {"mlp.gate_proj.weight": (FFN, HIDDEN), "mlp.up_proj.weight": (FFN, HIDDEN), "mlp.down_proj.weight": (HIDDEN, FFN)}
+HEAD_NORMS = {"self_attn.q_norm.weight": (WIDTH,), "self_attn.k_norm.weight": (WIDTH,)}
+LINEAR = {
+    "linear_attn.in_proj_qkv.weight": (320, HIDDEN), "linear_attn.conv1d.weight": (320, 1, 4), "linear_attn.in_proj_z.weight": (64, HIDDEN), "linear_attn.in_proj_b.weight": (2, HIDDEN),
+    "linear_attn.in_proj_a.weight": (2, HIDDEN), "linear_attn.dt_bias": (2,), "linear_attn.A_log": (2,), "linear_attn.norm.weight": (32,), "linear_attn.out_proj.weight": (HIDDEN, 64),
+}  # fmt: skip
+LFM = {
+    "operator_norm.weight": (HIDDEN,), "ffn_norm.weight": (HIDDEN,),
+    "feed_forward.w1.weight": (FFN, HIDDEN), "feed_forward.w3.weight": (FFN, HIDDEN), "feed_forward.w2.weight": (HIDDEN, FFN),
+}  # fmt: skip
+LFM3 = LFM | {"post_operator_norm.weight": (HIDDEN,), "post_ffn_norm.weight": (HIDDEN,)}
+LFM2_ATTENTION = {k: v for k, v in ATTENTION.items() if "o_proj" not in k} | {"self_attn.q_layernorm.weight": (WIDTH,), "self_attn.k_layernorm.weight": (WIDTH,), "self_attn.out_proj.weight": Q[::-1]}
+LFM3_ATTENTION = ATTENTION | HEAD_NORMS | {"self_attn.gate_proj.weight": (HEADS, HIDDEN)}
 WHOLE_NORMS = {"self_attn.q_norm.weight": Q[:1], "self_attn.k_norm.weight": K[:1]}
-OTHER_LAYERS = {  # the tensors of a layer as the author of the type calls them, where they differ from Llama's
+
+
+def short(tokens):
+    return {"conv.in_proj.weight": (3 * HIDDEN, HIDDEN), "conv.conv.weight": (HIDDEN, 1, tokens), "conv.out_proj.weight": (HIDDEN, HIDDEN)}
+
+
+OTHER_LAYERS = {  # the tensors of a layer, or of each layer, as the author of the type calls them, where they differ from Llama's
     "qwen2": FRONT | ATTENTION | FEED | {"self_attn.q_proj.bias": Q[:1], "self_attn.k_proj.bias": K[:1], "self_attn.v_proj.bias": K[:1]},
     "qwen3": FRONT | ATTENTION | FEED | {"self_attn.q_norm.weight": (WIDTH,), "self_attn.k_norm.weight": (WIDTH,)},
     "hunyuan_v1_dense": FRONT | ATTENTION | FEED | {"self_attn.query_layernorm.weight": (WIDTH,), "self_attn.key_layernorm.weight": (WIDTH,)},
@@ -67,6 +93,10 @@ OTHER_LAYERS = {  # the tensors of a layer as the author of the type calls them,
     "phi3": FRONT
     | {"self_attn.qkv_proj.weight": (Q[0] + 2 * K[0], HIDDEN), "self_attn.o_proj.weight": Q[::-1]}
     | {"mlp.gate_up_proj.weight": (2 * FFN, HIDDEN), "mlp.down_proj.weight": (HIDDEN, FFN)},
+    "qwen3_vl_text": FRONT | ATTENTION | FEED | HEAD_NORMS,
+    "qwen3_5_text": [FRONT | FEED | LINEAR] * 3 + [FRONT | FEED | ATTENTION | HEAD_NORMS | {"self_attn.q_proj.weight": (2 * Q[0], HIDDEN)}],
+    "lfm2": [LFM | short(3), LFM | LFM2_ATTENTION, LFM | short(3), LFM | short(3)],
+    "lfm3": [LFM3 | short(7), LFM3 | LFM3_ATTENTION, LFM3 | LFM3_ATTENTION, LFM3 | short(7)],
 }
 TEMPLATE = (
     "{% for m in messages %}{{ '<|start|>' + m.role + '\n' }}{% if m.role == 'assistant' and loop.last %}{{ '<think>\n\n</think>\n\n' }}{% endif %}"
@@ -74,12 +104,16 @@ TEMPLATE = (
 )
 
 
+def shapes(kind):
+    layers = OTHER_LAYERS.get(kind, FRONT | ATTENTION | FEED)
+    last = "model.embedding_norm.weight" if kind in ("lfm2", "lfm3") else "model.norm.weight"
+    found = {"model.embed_tokens.weight": (VOCAB, HIDDEN), last: (HIDDEN,), "lm_head.weight": (VOCAB, HIDDEN)}
+    return found | {f"model.layers.{i}.{name}": shape for i in range(LAYERS) for name, shape in (layers[i] if isinstance(layers, list) else layers).items()}
+
+
 def tensors(kind):
-    layer = OTHER_LAYERS.get(kind, FRONT | ATTENTION | FEED)
-    shapes = {"model.embed_tokens.weight": (VOCAB, HIDDEN), "model.norm.weight": (HIDDEN,), "lm_head.weight": (VOCAB, HIDDEN)}
-    shapes |= {f"model.layers.{i}.{name}": shape for i in range(LAYERS) for name, shape in layer.items()}
     numbers = np.random.default_rng(1)
-    return {name: numbers.normal(1.0 if len(shape) == 1 else 0.0, 0.1, shape).astype("<f4") for name, shape in shapes.items()}
+    return {name: numbers.normal(1.0 if len(shape) == 1 else 0.0, 0.1, shape).astype("<f4") for name, shape in shapes(kind).items()}
 
 
 def write_original(folder, kind, weights=None, name="model.safetensors", **changes):
@@ -104,6 +138,58 @@ class Folder(unittest.TestCase):
         keep = tempfile.TemporaryDirectory()
         self.addCleanup(keep.cleanup)
         self.folder = Path(keep.name)
+
+
+class MissingTokens(Folder):
+    """Ornith-1.5-9B: tokenizer_config.json names seven tokens for sound behind the last one of tokenizer.json."""
+
+    def tokenizer(self, *ids, hole=None):
+        write_original(self.folder, "llama")
+        there = json.loads((self.folder / "tokenizer.json").read_text())
+        there["model"]["vocab"] = {word: i for word, i in there["model"]["vocab"].items() if i < 100 and i != hole}
+        (self.folder / "tokenizer.json").write_text(json.dumps(there))
+        beside = {str(i): dict(content=f"<sound_{i}>", single_word=False, lstrip=False, rstrip=True, normalized=False, special=True) for i in ids}
+        beside["1"] = dict(content="<|start|>", special=True)
+        (self.folder / "tokenizer_config.json").write_text(json.dumps({"added_tokens_decoder": beside}))
+        return metadata.Tokenizer(self.folder, VOCAB)
+
+    def test_they_are_added(self):
+        made = self.tokenizer(101, 100)
+        self.assertEqual(made.new, ["<sound_100>", "<sound_101>"])
+        section = made.section()
+        written = json.loads(zlib.decompress(section[8:]))
+        self.assertEqual(len(section[8:]) and int.from_bytes(section[:8], "little"), len(zlib.decompress(section[8:])))
+        self.assertEqual(written["added_tokens"][-1], dict(id=101, content="<sound_101>", single_word=False, lstrip=False, rstrip=True, normalized=False, special=True))
+        self.assertEqual([x["id"] for x in written["added_tokens"]], [0, 1, 2, 100, 101])
+        _, notes, _ = metadata.describe(self.folder, read_settings(self.folder, 256)[2])
+        self.assertTrue(any("lacks 2 tokens" in note and "<sound_100>" in note for note in notes), notes)
+
+    def test_a_gap_is_refused(self):
+        for ids in ((101,), (100, 102), range(100, VOCAB + 1)):
+            with self.subTest(ids=ids):
+                self.assertRaisesRegex(Refused, "does not hold '<sound_10[01]>' as token 10[01]", self.tokenizer, *ids)
+
+    def test_a_vocabulary_with_a_hole_is_refused(self):
+        """The runtime counts the words, and would give the added token the number 99."""
+        self.assertRaisesRegex(Refused, "does not hold '<sound_100>' as token 100", self.tokenizer, 100, hole=50)
+
+
+class Dust(Folder):
+    def test_numbers_that_a_gpu_takes_for_zero(self):
+        """LFM2.5-2.6B: whole channels of the checkpoint are numbers around 3e-39."""
+        weights = tensors("llama")
+        up, down, gain = (f"model.layers.1.{name}.weight" for name in ("mlp.up_proj", "mlp.down_proj", "input_layernorm"))
+        weights[up][3], weights[down][:, 3], weights[gain][5] = 3e-39, -3e-39, 1e-40
+        write_original(self.folder, "llama", weights)
+        read = read_model(self.folder)
+        read.weights["embed"].pass_over()
+        rows = read.weights["1.up"].rows(0, FFN)
+        self.assertFalse(rows[3].any() or read.weights["1.down"].rows(0, HIDDEN)[:, 3].any())
+        np.testing.assert_array_equal(np.delete(rows, 3, 0), np.delete(weights[up], 3, 0))
+        for bits in ("8", "4"):
+            with self.subTest(bits=bits):
+                code, told = run_model(self.folder, self.folder / f"new{bits}.litertlm", "--bits", bits, "--context", "256")
+                self.assertEqual(code, 0, told)
 
 
 class EveryType(Folder):
@@ -396,179 +482,6 @@ class Rotation(unittest.TestCase):
         self.assertAlmostEqual(r.frequencies[24], 0.01, delta=1e-16)
         self.assertAlmostEqual(r.gain, 1.1902380714238083, delta=1e-14)
         self.assertEqual(r.longest, 4096)
-
-
-@unittest.skipUnless(importlib.util.find_spec("litert_lm"), "litert-lm is not installed")
-class Runtime(Folder):
-    def test_the_runtime_is_asked_about_the_template(self):
-        write_original(self.folder, "llama")
-        config = read_settings(self.folder)[2]
-        for more, wrong in (("", None), ("{{ messages[0].role.title() }}{{ messages[0].content.split(' ', 2)[2] }}", None), ("{{ messages[0].role.swapcase() }}", "no method named swapcase")):
-            with self.subTest(wrong=wrong):
-                chat = chat_template.Chat(more + TEMPLATE, {})
-                chat.check()  # the library writes both
-                if wrong:
-                    self.assertRaisesRegex(Refused, wrong, check_template, self.folder, config, more + TEMPLATE, chat)
-                else:
-                    self.assertIn("writes all", check_template(self.folder, config, more + TEMPLATE, chat)[0])
-
-    def test_questions_that_have_no_room_are_left_out(self):
-        cases = [("a question", [], {}, "Hi"), ("a longer talk", [], {}, "Hi, hi")]
-        for written, second, passed, words in (
-            (["Hi", "Hi, hi"], True, True, "writes all 2 prompts as the author's template does, and takes a second question"),
-            (["Hi", None], False, True, "writes 1 of 2 prompts as the author's template does; left out, because the file has no room for them: 1 longer ones and the second question of a talk"),
-            (["Ho", None], False, False, "for a question the released runtime writes 'Ho'"),
-        ):
-            with self.subTest(written=written), mock.patch("fast.check_original.written_prompts", return_value=((written, second), None)):
-                line = compare_prompts("file", cases)
-                self.assertEqual(line.passed, passed)
-                self.assertIn(words, line.sentence)
-        for found, too_long, words in (([("a", "b", True)], ["c"], "1 of 1 small tasks are right on a CPU; 1 left out, because the file has no room"), ([], ["c"], "not asked: the file has no room")):
-            with mock.patch("fast.check_answers.answers", return_value=(found, [], too_long, None)):
-                line = judge_answers("file", 1)
-                self.assertTrue(line.passed)
-                self.assertIn(words, line.sentence)
-
-    def test_a_gpu_is_asked_as_well(self):
-        """The last line tells the verdict that a real GPU has answered. A software driver is none."""
-        file = SimpleNamespace(path="file", rounding="text", only_on_a_gpu=False)
-        for software in (False, True):
-            adapter = {"name": "a name", "software": software}
-            with self.subTest(software=software), mock.patch("fast.check_answers.answers", return_value=([("a", "b", True)], [], [], adapter)) as asked:
-                line = judge_answers(file.path, 1, "gpu")
-                self.assertEqual(asked.call_args.args, ("file", "gpu", 1))
-                self.assertEqual(line.details.get("gpu", False), not software)
-                self.assertIn("a name", line.sentence)
-
-    def test_too_few_places_show_nothing(self):
-        said = json.dumps({"tokens": [5] * 216, "places": [24, 216], "picks": ["a", "b"]})
-        with mock.patch("fast.check_agreement.subprocess.run", return_value=mock.Mock(returncode=0, stderr="", stdout=said)):
-            line = check_agreement.compare_agreement("file", mock.Mock(config=mock.Mock(cache=4096)), 1)
-        self.assertIn("Next-token agreement was skipped. The passage has too few token-preserving split points (2 found, 30 needed).", line.sentence)
-        self.assertFalse(line.details["shown"])
-
-    def test_a_tokenizer_that_begins_every_text_as_a_word(self):
-        def tokenize(text):
-            return [x for word in text.split() for x in ("_" + word[:3], word[3:]) if x]
-
-        def detokenize(tokens):
-            return "".join(tokens).replace("_", " ").strip()
-
-        tokens = tokenize("one longer day the weather was milder and " * 12)
-        found = check_agreement.pieces(tokenize, detokenize, tokens)
-        self.assertGreater(len(found), 30)
-        self.assertTrue(all(tokens[start].startswith("_") for start, _ in found))
-        self.assertEqual([start for start, _ in found][1:], [end for _, end in found][:-1])
-        letters = list("a text of letters, which any piece gives back " * 5)
-        found = check_agreement.pieces(list, "".join, letters)
-        self.assertEqual([end for _, end in found], list(range(24, len(letters) + 1, 2)))
-
-    def test_an_error_that_is_no_lack_of_room(self):
-        self.assertIsNone(no_room(RuntimeError("Input token ids are too long. Exceeding the maximum number of tokens allowed: 88 >= 64")))
-        self.assertRaisesRegex(RuntimeError, "no such filter", no_room, RuntimeError("no such filter"))
-
-    def test_the_line_with_the_error(self):
-        self.assertEqual(error_line("Traceback\nRuntimeError: no such thing\nINFO: [a.cc:43] closed\n"), "RuntimeError: no such thing")
-        self.assertEqual(error_line("W0000 1\nstopped\n  ^^^^\n"), "stopped")
-        self.assertEqual(error_line(""), "no message")
-
-
-class Template(unittest.TestCase):
-    def test_a_last_answer_that_is_written_in_another_way(self):
-        chat = chat_template.Chat(TEMPLATE, {})
-        chat.check()
-        self.assertFalse(chat.second_question_fails())
-        talk = chat_template.parts([chat_template.USER, chat_template.ASSISTANT])
-        self.assertNotIn("<think>", chat_template.render(chat.template, talk, add_generation_prompt=False))
-
-    def test_thoughts_that_only_the_last_answer_keeps(self):
-        template = (
-            "{% for m in messages %}<|start|>{{ m.role }}\n{% if m.role == 'assistant' %}<think>{% if loop.last and m.reasoning_content %}{{ m.reasoning_content }}{% endif %}</think>{% endif %}"
-            "{{ m.content }}<|end|>\n{% endfor %}{% if add_generation_prompt %}{{ '<|start|>assistant\n<think>\n' }}{% endif %}"
-        )
-        chat = chat_template.Chat(template, {})
-        chat.check()
-        self.assertFalse(chat.second_question_fails())
-        self.assertIn("cut_at", chat.template)
-        chat.template = chat_template.FRONT + template  # without the open end
-        self.assertTrue(chat.second_question_fails())
-
-    def test_a_start_token_in_front_of_every_question(self):
-        template = "{% for m in messages %}{% if m.role == 'user' %}{{ bos_token + '[INST] ' + m.content.strip() + ' [/INST]' }}{% else %}{{ ' ' + m.content + ' ' + eos_token }}{% endif %}{% endfor %}"
-        chat = chat_template.Chat(template, {"bos_token": "<s>", "eos_token": "</s>"})
-        chat.check()
-        self.assertFalse(chat.second_question_fails())
-        talk = chat_template.render(chat.template, chat_template.parts([chat_template.USER, chat_template.ASSISTANT, chat_template.AGAIN]), add_generation_prompt=True)
-        self.assertTrue(talk.startswith("[INST]"))
-        self.assertIn(" </s><s>[INST] And of Italy?", talk)
-
-    def test_the_filters_of_the_runtime(self):
-        self.assertEqual(chat_template.render("{{ messages[0].content | lstrip('\\n') }}|{{ ' a ' | rstrip }}", [{"content": "\n\n a"}]), " a| a")
-
-    def test_a_template_that_begins_with_white_space(self):
-        plain = "{% for m in messages %}{{ m.role }}: {{ m.content }}\n{% endfor %}{% if add_generation_prompt %}assistant:{% endif %}"
-        for begin, rest, wanted in (("\n", plain, "\n"), ("\n  ", plain, "\n"), (" \n ", "{{ '' }}" + plain, " \n "), ("\n", "{%- if true %}" + plain + "{% endif %}", ""), ("\n", TEMPLATE, "\n")):
-            with self.subTest(begin=begin, rest=rest[:14]):
-                chat = chat_template.Chat(begin + rest, {})
-                chat.check()
-                self.assertFalse(chat.second_question_fails())
-                text = chat_template.render(chat.template, chat_template.parts([chat_template.USER]), add_generation_prompt=True)
-                self.assertEqual(text[: len(text) - len(text.lstrip())], wanted)
-
-    def test_tools_are_none_only_where_it_is_needed(self):
-        """In the runtime `none is iterable` is true, and the length of none is an error."""
-        plain = chat_template.Chat("{% if tools is iterable and tools | length > 0 %}tools{% endif %}" + TEMPLATE, {})
-        self.assertNotIn("default(none)", plain.template)
-        needed = chat_template.Chat("{% if tools is not none %}{{ tools | tojson }}{% endif %}{% if tools is iterable and tools | length > 0 %}tools{% endif %}" + TEMPLATE, {})
-        needed.check()
-        self.assertIn("set tools = tools | default(none)", needed.template)
-        self.assertIn("(tools is iterable and tools is not none) and tools | length", needed.template)
-
-    def test_what_the_engine_of_the_runtime_lacks(self):
-        for author, ours in (
-            ("{{ m['role'].title() + ': ' }}", "{{ (m['role'] | title) + ': ' }}"),
-            ("{{ m.role.capitalize().strip() }}", "{{ (m.role | capitalize).strip() }}"),
-            ("{% set x = m.content.split('</think>', 1)[1] %}", "{% set x = (m.content.split('</think>', 1))[1] %}"),
-            ("{{ a.split('(')[1].split(')')[2] }}", "{{ ((a.split('('))[1].split(')'))[2] }}"),
-            ("{{ a.split('x')[0] + a.split('x')[-1] + b[1] + c.lstrip('\\n') }}",) * 2,  # all of this it knows
-            ("write m.title() and f(x)[1]",) * 2,  # words of the prompt, not of the template
-            ("{% endif %}\n\n", "{% endif %}\n"),
-            ("{% endif %}\n",) * 2,
-        ):
-            with self.subTest(author=author):
-                self.assertEqual(chat_template.in_words_of_the_runtime(author), ours)
-
-    def test_lines_that_end_as_on_windows(self):
-        chat = chat_template.Chat(TEMPLATE.replace("\n", "\r\n"), {})
-        chat.check()
-        self.assertNotIn("\r", chat.template)
-
-    def test_marks_for_training_keep_the_white_space_beside_them(self):
-        """What transformers 5.10.2 writes for these: K2 Horizon has the first form."""
-        for template, wanted in (
-            ("{{- 'assistant' }}\n   {% generation %}\n   {%- if true -%}thoughts{%- endif -%}\n   {{- '|' -}}\n   {%- endgeneration -%}\n   end", "assistant\nthoughts|end"),
-            ("{{- 'assistant' }}\n   {%- generation -%}\n   thoughts {% endgeneration %}\nend", "assistantthoughts end"),
-        ):
-            self.assertEqual(chat_template.render(template, []), wanted)
-
-    def test_what_the_library_gives_to_every_template(self):
-        chat = chat_template.Chat("{% if tools is none %}no tools{% else %}{{ tools | tojson }}{% endif %}" + TEMPLATE, {})
-        chat.check()
-        self.assertTrue(chat_template.render(chat.template, chat_template.parts([chat_template.USER])).startswith("no tools"))
-
-    def test_a_template_that_wants_the_thoughts_of_every_answer(self):
-        thoughts = "{% if m.role == 'assistant' %}{% if m.reasoning_content is not defined %}{{ raise_exception('no thoughts') }}{% endif %}<my|think>\n{{ m.reasoning_content }}</my|think>{% endif %}"
-        template = "{% for m in messages %}<|start|>{{ m.role }}\n" + thoughts + "{{ m.content }}<|end|>\n{% endfor %}{% if add_generation_prompt %}{{ '<|start|>assistant\n<my|think>\n' }}{% endif %}"
-        chat = chat_template.Chat(template, {})
-        chat.check()
-        self.assertTrue(chat.wants_thoughts)
-        self.assertFalse(chat.second_question_fails())
-        self.assertEqual(chat.thought, ("<my|think>\n", "</my|think>"))
-        self.assertEqual(len(chat.cases()), 4)
-
-    def test_a_talk_that_begins_anew_is_noticed(self):
-        chat = chat_template.Chat("{{ (messages | last).content }}{% for m in messages %}[{{ m.role }}]{{ m.content }}{% endfor %}", {})
-        self.assertTrue(chat.second_question_fails())
 
 
 if __name__ == "__main__":

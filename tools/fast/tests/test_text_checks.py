@@ -132,7 +132,7 @@ class Talks(unittest.TestCase):
 
 
 class Room(unittest.TestCase):
-    def test_saved_sums_and_the_worker_factor_need_room_together(self):
+    def test_saved_sums_and_the_factors_need_room_together(self):
         with tempfile.TemporaryDirectory() as folder:
             original = read_model(write_original(Path(folder), "nanbeige"), 256)
             weights = dict(original.weights)
@@ -140,11 +140,11 @@ class Room(unittest.TestCase):
             down = SimpleNamespace(shape=(weights["0.down"].shape[0], 2 * text_inputs.RUN))
             weights = {name: down if w is weights["0.down"] else w for name, w in weights.items()}
             original = SimpleNamespace(weights=weights)
-            a = SimpleNamespace(new=Path(folder) / "out.litertlm", no_test=False, scales="32", table=8, threads=2)
+            a = SimpleNamespace(new=Path(folder) / "out.litertlm", no_test=False, scales="32", table=8, output_bits=4, threads=2)
             first = [name for name in weights if name.split(".")[-1] in ("q", "o", "gate", "down")]
             first = first[:len(first) // 2]
             sums = 4 * (sum(weights[name].shape[1] ** 2 for name in first) - text_inputs.RUN ** 2)
-            root = 4 * max(w.shape[1] for w in weights.values()) ** 2
+            root = model.AT_ONCE * 4 * max(w.shape[1] for w in weights.values()) ** 2
             kept = sum(w.shape[0] * w.shape[1] // 2 for w in {id(w): w for name, w in weights.items() if name != "embed"}.values())
             with mock.patch.object(model.pack, "need_room") as room, mock.patch.object(model, "rounded_by_inputs"):
                 model.Rounding(a, [[1, 2, 3, 4]]).matrices(original, None)
