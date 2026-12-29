@@ -41,7 +41,8 @@ class Command(unittest.TestCase):
 
     def test_help(self):
         self.ends(0, "look", "--help")
-        for command in ("look", "file", "model", "test"):
+        self.ends(0, "REPLIES.part, including after an input or runtime error", "--help")
+        for command in ("look", "file", "model", "test", "ask"):
             self.ends(0, f"{command} [-h]", command, "--help")
 
     def test_the_new_file(self):

@@ -44,6 +44,9 @@ OWN = {  # what config.json of a type says besides BASE
     "mistral": dict(sliding_window=None),
     "olmo3": dict(rope_theta=500000.0, layer_types=["sliding_attention", "full_attention"] * 2, sliding_window=4096, rope_scaling=YARN | dict(attention_factor=1.2)),
     "phi3": dict(partial_rotary_factor=0.5, original_max_position_embeddings=4096, rope_scaling=dict(type="longrope", short_factor=[1, 1.1, 1.2, 1.3], long_factor=[1, 2, 3, 4])),
+    "relic": dict(  # config.json calls it qwen3
+        model_type="qwen3", rope_theta=1e6, rope_local_base_freq=10000.0, use_sliding_window=True, sliding_window=10, max_window_layers=LAYERS, layer_types=["sliding_attention", "full_attention"] * 2,
+    ),
     "smollm3": dict(no_rope_layers=[1, 1, 1, 0]),
     "hunyuan_v1_dense": dict(use_qk_norm=True, use_rotary_pos_emb=True, norm_type="rms", rope_scaling=dict(type="dynamic", alpha=1000.0, factor=1.0)),
     "k2_horizon": dict(layernorm_num_groups=4, num_experts=0, mova_num_experts=0, query_key_norm=False, attention_gate_func=None),
@@ -94,6 +97,7 @@ OTHER_LAYERS = {  # the tensors of a layer, or of each layer, as the author of t
     | {"self_attn.qkv_proj.weight": (Q[0] + 2 * K[0], HIDDEN), "self_attn.o_proj.weight": Q[::-1]}
     | {"mlp.gate_up_proj.weight": (2 * FFN, HIDDEN), "mlp.down_proj.weight": (HIDDEN, FFN)},
     "qwen3_vl_text": FRONT | ATTENTION | FEED | HEAD_NORMS,
+    "relic": FRONT | ATTENTION | FEED | HEAD_NORMS,
     "qwen3_5_text": [FRONT | FEED | LINEAR] * 3 + [FRONT | FEED | ATTENTION | HEAD_NORMS | {"self_attn.q_proj.weight": (2 * Q[0], HIDDEN)}],
     "lfm2": [LFM | short(3), LFM | LFM2_ATTENTION, LFM | short(3), LFM | short(3)],
     "lfm3": [LFM3 | short(7), LFM3 | LFM3_ATTENTION, LFM3 | LFM3_ATTENTION, LFM3 | short(7)],
@@ -164,6 +168,24 @@ class MissingTokens(Folder):
         _, notes, _ = metadata.describe(self.folder, read_settings(self.folder, 256)[2])
         self.assertTrue(any("lacks 2 tokens" in note and "<sound_100>" in note for note in notes), notes)
 
+    def test_line_ends_come_before_the_bytes(self):
+        """Nanbeige 4.3: a line end is the byte <0x0A>, and the decoder joins bytes that stand side by side."""
+        write_original(self.folder, "llama")
+        path = self.folder / "tokenizer.json"
+        there = json.loads(path.read_text())
+        space, join, line = dict(type="Replace", pattern=dict(String="▁"), content=" "), dict(type="ByteFallback"), dict(type="Replace", pattern=dict(String="<0x0A>"), content="\n")
+        words = {word: i for word, i in there["model"]["vocab"].items() if i < 100}
+
+        def decoders(steps, **more):
+            path.write_text(json.dumps(there | dict(decoder=dict(type="Sequence", decoders=steps), model=there["model"] | dict(vocab=words | more))))
+            made = metadata.Tokenizer(self.folder, VOCAB)
+            return json.loads(zlib.decompress(made.section()[8:]))["decoder"]["decoders"], made.data == path.read_bytes()
+
+        self.assertEqual(decoders([space, join], **{"<0x0A>": 100}), ([space, line, join], False))
+        for steps, more in (([space, line, join], {"<0x0A>": 100}), ([space, join], {"<0x0A>": 100, "\n": 101}), ([space, join], {}), ([space], {"<0x0A>": 100})):
+            with self.subTest(steps=steps, more=more):
+                self.assertEqual(decoders(steps, **more), (steps, True))
+
     def test_a_gap_is_refused(self):
         for ids in ((101,), (100, 102), range(100, VOCAB + 1)):
             with self.subTest(ids=ids):
@@ -218,6 +240,11 @@ class EveryType(Folder):
 
 
 class Settings(Folder):
+    def test_yarn_needs_whole_pairs(self):
+        for kind in ("ministral3", "olmo3"):
+            with self.subTest(kind=kind), self.assertRaisesRegex(Refused, "even"):
+                read_settings(write_original(self.folder, kind, head_dim=WIDTH + 1))
+
     WRONG = (
         ("llama", dict(hidden_act="gelu"), "hidden_act"),
         ("llama", dict(attention_bias=True), "attention_bias"),

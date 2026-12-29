@@ -6,9 +6,8 @@ kernels   a GPU can open the operators of the file, and what they tell it is wha
 logits    with every prompt graph and in every part of the cache the file computes what the plain decoder computes with the same numbers
 control   a copy of the graph with one wrong scale is refused by the line above
 limits    no score of an attention is so low that a GPU would take it for a hidden one; a CPU has no such limit, so no other line can see it
-prompts   the released runtime writes for the conversations of this test what the author's chat template writes in the transformers library, and it takes a
-          second question
-agreement how often the released runtime picks the next word that the original picks; only a gross fault shows here
+prompts   compare selected normalized prompts and try a second question with default settings
+agreement how often the released runtime agrees on stripped next-token text; only a gross fault shows here
 products  only for weights that were rounded with a text: see check_products.py
 texts     only for weights that were rounded with a text: see check_texts.py
 answers   the runtime gets through the file and it says something. What it gets wrong is told and is no fault by itself, because a
@@ -25,7 +24,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from . import progress, spread
+from . import chat_template, metadata, progress, read_hf, spread
 from .check import run_lines
 from .check_advice import advised
 from .check_agreement import compare_agreement
@@ -36,7 +35,9 @@ from .check_rounding import compare_with_original
 from .check_spread import same_model
 from .check_stopped import TOO_SMALL, NotFinished, not_finished, was_stopped, why_stopped
 from .check_texts import compare_texts
+from .container import Container
 from .errors import Unusable
+from .thought_rewind import outcome
 
 
 def checks(path, chat, original, threads, by_text=False, author=None):
@@ -51,7 +52,7 @@ def checks(path, chat, original, threads, by_text=False, author=None):
 
 def checkpoint_lines(folder, file, gpu, threads, *, no_gpu=False):
     """Run the same checks as the model command, using an original checkpoint on disk."""
-    from . import chat_template, metadata, read_hf
+
     from .model import ends_told, opens_alone
 
     if file.only_on_a_gpu:
@@ -67,6 +68,7 @@ def checkpoint_lines(folder, file, gpu, threads, *, no_gpu=False):
     content = metadata.LlmMetadata.FromString(bytes(file.bytes[begin:end]))
     tokenizer = metadata.Tokenizer(folder, original.config.vocab)
     chat = chat_template.Chat(content.jinja_prompt_template, tokenizer.special)
+    chat.template = content.jinja_prompt_template
     yield from ends_told(checks(file.path, chat, original, threads, file.rounding == "text", author))
     line = opens_alone(file.path, no_gpu, asked=gpu)
     yield "opens", line
@@ -82,12 +84,13 @@ def _lines(path, chat, original, threads, by_text):
     try:
         progress.step("the check weights")
         yield "weights", compare_with_original(File(path), folder, threads, by_text)
-        yield from run_lines("fast.check_model", Path(path).resolve(), folder.resolve(), original.config.cache, threads)
+        yield from run_lines("fast.check_model", Path(path).absolute(), folder.resolve(), original.config.cache, threads)
     except Refused as error:
         yield "graph", Line(False, f"these checks do not understand the file: {error}")
         return
     progress.step("the check prompts")
-    yield "prompts", compare_prompts(path, chat.cases())
+    again = chat.read_again()
+    yield "prompts", compare_prompts(path, chat.cases(), again, chat.thought, chat.excluded(again))
     progress.step("the check agreement: the original model reads a text on this CPU", progress.BY_SIZE)
     products = Products(File(path), original) if by_text else None
     yield "agreement", compare_agreement(path, original, threads, products)
@@ -103,22 +106,28 @@ def _lines(path, chat, original, threads, by_text):
     yield "answers", judge_answers(path, threads)
 
 
-def compare_prompts(path, cases):
+def compare_prompts(path, cases, again=(), marks=None, excluded=()):
     try:
-        written, error = written_prompts(path, cases)
+        written, error = written_prompts(path, cases, again, marks)
     except NotFinished as why:
         return not_finished(str(why), why.again)
     if error:
         return Line(False, f"the released runtime does not get through the file: {error}")
-    written, second_question = written
-    details = {"prompts": [{"case": what, "runtime": got, "author": wanted} for (what, _, _, wanted), got in zip(cases, written)], "second_question_fits": second_question}
+    written, second_question, stop, *skips = written
+    details = {"prompts": [{"case": what, "runtime": got, "author": wanted} for (what, _, _, wanted), got in zip(cases, written)], "second_question_fits": second_question,
+               "stops_behind_a_thought": stop}
     for p in details["prompts"]:
         if p["runtime"] not in (p["author"], None):
             return Line(False, f"for {p['case']} the released runtime writes {p['runtime'][:200]!r}, and the author's template {p['author'][:200]!r}", details)
+
     fits = len(cases) - written.count(None)
-    text = f"the released runtime writes {'all ' if fits == len(cases) else ''}{fits}{'' if fits == len(cases) else f' of {len(cases)}'} prompts as the author's template does"
-    left = [f"{len(cases) - fits} longer ones"] * (fits < len(cases)) + ["the second question of a talk"] * (not second_question)
-    return Line(True, text + (f"; left out, because the file has no room for them: {' and '.join(left)}" if left else ", and takes a second question"), details)
+    text = f"the released runtime matched {fits} of {len(cases)} normalized prompts"
+    if fits < len(cases):
+        text += f". Skipped {len(cases) - fits} for lack of room"
+    text += ". The second question with default settings " + ("fit" if second_question else "had no room")
+    if rewind := outcome(stop, again, excluded, skips[0] if skips else []):
+        text += ". " + rewind
+    return Line(stop is None, text, details)
 
 
 def judge_answers(path, threads, backend="cpu"):
@@ -142,14 +151,15 @@ def judge_answers(path, threads, backend="cpu"):
     return Line(True, line + (f"; no fault by itself, look whether the original does better: {'; '.join(wrong)}" if wrong else ""), details)
 
 
-def written_prompts(path, cases):
-    """([the prompts, whether a second question was asked], None), or (None, why it did not work). A prompt without room is None."""
-    return in_own_process(__name__, path, data=json.dumps([(messages, context) for _, messages, context, _ in cases]))
+def written_prompts(path, cases, again=(), marks=None):
+    """([the prompts, whether a second question was asked, where the runtime stops behind a thought or None], None), or (None, why it did not work). A prompt without room is None."""
+    data = {"prompts": [(messages, context) for _, messages, context, _ in cases], "again": again, "marks": marks}
+    return in_own_process(__name__, path, data=json.dumps(data))
 
 
 def in_own_process(module, path, *arguments, data=""):
     """(what the module prints, None), or (None, why it did not work). A crash there is an answer too, and the file is closed behind it."""
-    command = [sys.executable, "-m", module, str(Path(path).resolve()), *map(str, arguments)]
+    command = [sys.executable, "-m", module, str(Path(path).absolute()), *map(str, arguments)]
     place = Path(__file__).resolve().parents[1]
     done = subprocess.run(command, input=data, capture_output=True, text=True, cwd=place)
     messages = "\n".join((done.stdout, done.stderr))
@@ -175,9 +185,12 @@ def error_line(text):
 def main(path):
     import litert_lm as lm
 
+    from .check_template import runtime_stop
+
+    data = json.load(sys.stdin)
     prompts, second_question = [], True
     with tempfile.TemporaryDirectory(prefix="fast-test-") as cache, lm.Engine(path, backend=lm.Backend.CPU(), cache_dir=cache) as engine:  # with all the room that the file has: some models write a long system text by themselves
-        for messages, context in json.load(sys.stdin):
+        for messages, context in data["prompts"]:
             thinking = lm.ThinkingConfig(context["enable_thinking"]) if context else None
             try:
                 with engine.create_conversation(messages=messages[:-1], thinking_config=thinking) as talk:
@@ -190,12 +203,21 @@ def main(path):
                     talk.send_message(message, max_output_tokens=8)
         except RuntimeError as error:
             second_question = bool(no_room(error))
-    print(json.dumps([prompts, second_question]))
+        stop, short = None, []
+        if data["again"]:
+            box = Container(path)
+            template = metadata.LlmMetadata.FromString(bytes(box.data(next(s for s in box.sections if s.kind == "LlmMetadataProto")))).jinja_prompt_template
+            stop, short = runtime_stop(engine, lm, data["again"], data["marks"], template)
+    print(json.dumps([prompts, second_question, stop, short]))
+
+
+def lacks_room(error):
+    return bool(re.search(r"too long|not enough space left in the context window|context(?: window)? (?:is )?too small", str(error), re.I))
 
 
 def no_room(error):
     """None when the text was longer than the file has room for. Any other error is a fault."""
-    if not any(words in str(error) for words in ("too long", "Not enough space left in the context window")):
+    if not lacks_room(error):
         raise error
     return None
 

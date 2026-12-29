@@ -95,7 +95,7 @@ def _timeout(size):
 
 
 def _probe(path, size, threads=None):
-    command = [sys.executable, "-m", __name__, str(Path(path).resolve())]
+    command = [sys.executable, "-m", __name__, str(Path(path).absolute())]
     env = os.environ | {"MESA_SHADER_CACHE_DISABLE": "true"}
     if threads is not None:
         env["LP_NUM_THREADS"] = str(threads)

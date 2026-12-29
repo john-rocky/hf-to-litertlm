@@ -43,7 +43,7 @@ def add_in_place(parser):
 
 
 def add_threads(parser, used="the rounding and the test"):
-    parser.add_argument("--threads", type=above_zero, default=min(8, os.cpu_count() or 1), metavar="N", help=f"threads of the processor for {used}; default here: %(default)s")
+    parser.add_argument("--threads", type=above_zero, default=min(8, os.cpu_count() or 1), metavar="N", help=f"CPU threads for {used} (default %(default)s)")
 
 
 def add_original(parser, writes=True):

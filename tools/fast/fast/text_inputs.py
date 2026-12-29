@@ -159,6 +159,20 @@ class Sum:
         for part in self.runs():
             part += np.fromfile(file, "f4", part.size).reshape(part.shape)
 
+    def diagonal(self):
+        size = self.half.diagonal()
+        if self.unit is not None:
+            size = size + np.float32(FIRST * self.weight) * np.square(self.unit)
+        return size
+
+    def part(self, rows, columns):
+        """A tile in any order. Only the upper half has the sums of every piece."""
+        i, j = rows[:, None], columns[None, :]
+        part = self.half[np.minimum(i, j), np.maximum(i, j)]
+        if self.unit is not None:
+            part += np.float32(FIRST * self.weight) * np.outer(self.unit[rows], self.unit[columns])
+        return part
+
     def whole(self):
         upper = np.triu(self.half)
         h = upper + np.triu(upper, 1).T

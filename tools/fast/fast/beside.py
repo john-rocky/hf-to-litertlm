@@ -1,43 +1,51 @@
-"""The command `compare` lays readings of the command `read` side by side. Has the new file lost a language, or the thread in a text?
+"""Compare pairs of replies from ask or readings from read.
 
-    python fast.py compare REFERENCE NEW                     one set of pieces
-    python fast.py compare REFERENCE NEW REFERENCE_2 NEW_2   the same two files on a second set, and so on
+    python fast.py compare REFERENCE NEW
+    python fast.py compare REFERENCE NEW REFERENCE2 NEW2
 
-REFERENCE is the reading of a file of the same model that is known to be good, such as the file that NEW shall replace. Both have to be read by the
-same version of the runtime, on GPUs of one name or both on a CPU, and both with --fp32 or both without. Say --stronger when you took a reference that
-should score higher, such as the original, or a file of 8 bits beside one of 4: then the kinds of text are told, and only lost pieces are judged.
+Sums and only
+  BELOW   In either wording NEW loses more than it wins with two-sided sign test p < 0.05.
+  CLEAR   Otherwise the paired 95% interval starts above -2 points in both wordings from the start.
+  OPEN    Finish --sets sums,only first. If still OPEN, add --sets sums2,only2 and compare both pairs.
+  After 2,000 calculations keep the reference if still OPEN.
+  Both wordings together give one sign per calculation for information only.
+  Judge at most three files of one model by these questions. The best of many scores too well.
 
-A difference is that of the logarithms of a token's chance, NEW minus REFERENCE. They count to five decimals, as `read` writes them.
+All replies
+  Use each set once. Match settings and model hashes or pinned revisions across pairs.
+  The worst judged set decides. Extra cuts and broken replies are advisory for calculations.
+  For problems and copies, more cuts or broken replies with paired sign p < 0.05 give BELOW.
+  At 300 questions or more, a rise over 1 point in cut or 0.5 points in broken replies also counts.
+  For example, a rise from 0.5% to 3% is 2.5 points. For copies use 57 questions.
+  For problems, an accuracy loss over 3 percentage points at 300 questions gives BELOW.
+  For copies the limit is 5 points at 57 questions. Both sets also use the sign test above.
+  Shorter runs of these two sets stay OPEN unless BELOW. Otherwise they are CLEAR.
+  VOID means incompatible runs or no successful decode on one side.
+  Read the notes on prompts and machines.
 
-  LOST    in a piece, from some token on, 10 or more tokens lie more than 3 lower, a fifth or more of all up to the end, and in the whole piece more than
-          four times as many lie more than 3 lower as lie more than 3 higher; or a piece lies more than 1 a token lower in the mean. One such piece is
-          enough: do not publish the file as it was read. Where this tool can take both files apart, read them again with --plain: is the piece lost
-          there as well?
-  BELOW   in two sets the same kind (20 pieces or more) lies more than 0.03 a token lower in the mean, with a two-sided chance below 5 percent by the signs
-          of its pieces, most of them lower, or by turning those signs around at random (for more than 30 pieces that differ this chance is drawn,
-          and three standard errors are taken off).
-  OPEN    a kind looked lower in the last set that judged it. Among many kinds one can do so by chance. The last line says what both files read next: the
-          next set of the command pieces, or more text of your own behind set 4 and behind a list of your own. Give all readings to this command.
-          OPEN too when no kind was judged, because none has 20 pieces or all stand behind --told, and in place of CLEAR when the files were read with
-          --fp32: then read every set again without it.
-  CLEAR   no piece is lost, and no kind that is judged is below or open.
-  VOID    the readings can not be compared, for example because the files read other tokens. The reason is given, and nothing else.
+Readings only
+  Use the same runtime, backend, GPU and --fp32 setting. Supply sets in order, then any
+  extra text. Differences are NEW minus REFERENCE in log probability to five decimals.
+  LOST    A piece drops over 1 per token on average. Or a suffix has at least 10 drops
+          over 3 covering at least a fifth of it, and such drops outnumber rises over 3
+          by more than four to one in the piece. Check again with --plain if available.
+  BELOW   In two sets a kind with at least 20 pieces drops over .03 per token on average
+          with two-sided p below .05 by signs (mostly lower) or sign flips. Above 30
+          differences the flip test samples and subtracts three standard errors.
+  OPEN    Gather more evidence. With --stronger, unjudged kinds alone allow CLEAR.
+          --fp32 turns CLEAR into OPEN. LOST and BELOW take precedence.
+  CLEAR   No lost piece or judged kind below or open. Check speed and right answers too.
+  VOID    The readings cannot be paired, for example because the tokens differ.
+  Other piece and heavy-tail notes are advisory. Heavy counts mean changes over .3.
 
-Two lines change no word. A line "piece" without LOST: a stretch like that in a piece where for every token far higher there are no more than four far
-lower. The line "heavy": how many pieces of all sets lie more than 0.3 a token lower in the mean, and how many higher. It speaks of a heavy tail when
-chance seldom gives so many more lower ones: then look for the reason.
-
-The sets of the command pieces are taken in their order, from the first on, so that none is left out because of what it says; text of your own comes
-behind them. These bounds are a choice, fitted to readings of files that were known to be broken and of files that were known to be good. CLEAR holds
-for one file, one version of the runtime and one kind of machine. It says nothing about speed, and right answers have to be counted as well.
-
-Exit code: 0 CLEAR · 1 LOST or BELOW · 2 VOID, or a file that can not be read · 3 OPEN
+Exit codes are 0 for CLEAR, 1 for LOST or BELOW, 2 for VOID or unreadable input and 3 for OPEN.
 """
 import json
 import math
 import statistics
 from bisect import bisect_left
 from collections import Counter
+from decimal import Decimal, InvalidOperation
 from fractions import Fraction
 from pathlib import Path
 
@@ -261,16 +269,31 @@ def in_words(found, pairs):
     return lines
 
 
+def _loss_points(text):
+    from argparse import ArgumentTypeError
+
+    try:
+        points = Decimal(text)
+        if points.is_finite() and 0 <= points <= 100:
+            return points
+    except InvalidOperation:
+        pass
+    raise ArgumentTypeError("give --most-lost a number from 0 to 100 in percentage points")
+
+
 def add_compare_command(parsers):
     import argparse
 
+    from .arguments import above_zero
     from .pieces import names
 
-    p = parsers.add_parser("compare", help="lays readings side by side: has a file lost something?", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("readings", metavar="READING", nargs="+", help="REFERENCE NEW, and behind them the same for every further set")
-    p.add_argument("--stronger", action="store_true", help="you expect REFERENCE to score higher, such as the original, or a file of 8 bits beside one of 4: only lost pieces are judged")
-    p.add_argument("--told", type=names, default=[], metavar="KINDS", help="kinds that are printed and not judged, such as a language that the model is not made for; a lost piece counts in them too. Choose them before you read")
-    p.add_argument("--json", metavar="REPORT", help="write a report for programs into this new file: the word, the SHA-256 of the files and of the pieces, and every number when the readings can be compared")
+    p = parsers.add_parser("compare", help="lay readings or replies side by side", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("readings", metavar="FILE", nargs="+", help="REFERENCE NEW for each pair of files")
+    p.add_argument("--stronger", action="store_true", help="read only, expect a stronger reference and judge only lost pieces")
+    p.add_argument("--told", type=names, metavar="KINDS", help="read only, choose descriptive kinds in advance. Lost pieces still count")
+    p.add_argument("--json", metavar="REPORT", help="new report with verdict and run details. For replies it includes totals, tests, bounds and notes. Original model hashes may be null")
+    p.add_argument("--show", type=above_zero, metavar="N", help="replies only, up to N ids per set and direction with expected answer and first 80 characters of each reply")
+    p.add_argument("--most-lost", type=_loss_points, metavar="POINTS", help="replies only, set the sums interval margin (default 2 points). Also cap observed loss on problems and copies. Use 0 to 100 percentage points")
     p.set_defaults(run=_run)
 
 
@@ -301,10 +324,25 @@ def _load(path):
 
 
 def _run(a):
+    from . import right
     from .new_file import whole_or_none
 
     if len(a.readings) % 2:
-        raise Unusable("compare takes a pair of readings for every set, REFERENCE and NEW")
+        raise Unusable("Give compare two reply files per pair or a pair of readings for every set.")
+    show = getattr(a, "show", None)
+    most_lost = getattr(a, "most_lost", None)
+    replies = [right.is_replies(path) for path in a.readings]
+    if any(replies):
+        if not all(replies):
+            raise Unusable("Compare replies separately from readings.")
+        if a.stronger or a.told is not None:
+            raise Unusable("Leave out --stronger and --told when comparing replies.")
+        return right.compare(a.readings, a.json, show, most_lost)
+    if show is not None:
+        raise Unusable("Leave out --show when comparing readings.")
+    if most_lost is not None:
+        raise Unusable("Leave out --most-lost when comparing readings.")
+    a.told = a.told or []
     readings = [_load(path) for path in a.readings]
     pairs = list(zip(readings[::2], readings[1::2]))
     found = verdict(pairs, a.told, a.stronger)

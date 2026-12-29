@@ -48,6 +48,8 @@ def fields(a):
 
 def sentence(a):
     """What the user reads. `a`: the arguments of the command."""
+    if a.command == "ask" and os.path.exists(a.replies + ".part"):
+        return f"Stopped. Run the same command with the original name {a.replies}. It resumes from {a.replies}.part and skips saved errors."
     if a.command not in ("file", "model") or os.path.exists(a.new):
         return "Stopped."
     waiting = waiting_name(a.new)

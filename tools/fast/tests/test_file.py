@@ -48,6 +48,18 @@ class Folder(unittest.TestCase):
 
 
 class Written(Folder):
+    def test_a_link_of_the_hub_cache(self):
+        """The cache of the hub holds a file under a name without a suffix, and a link with the right name points to it."""
+        blob, link = self.folder / "0123456789abcdef", self.folder / "linked.litertlm"
+        write_tiny_file(self.old)
+        self.old.rename(blob)
+        try:
+            link.symlink_to(blob)
+        except OSError:
+            self.skipTest("no links on this disk")
+        code, said = fast("file", link, self.new)
+        self.assertEqual((code, self.new.exists()), (0, True), said)
+
     def test_new_file(self):
         for bits in (8, 4):
             with self.subTest(bits=bits):

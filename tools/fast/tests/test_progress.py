@@ -12,6 +12,7 @@ from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE.parent), str(HERE)]
+from test_original import write_original  # noqa: E402
 from tiny_file import write_tiny_file  # noqa: E402
 
 from fast import progress  # noqa: E402
@@ -73,6 +74,18 @@ class Marks(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertTrue(json.loads(done.stdout)["taken"])
         self.assertRegex(done.stderr, r"working   comparing the (old|new) graph with a plain decoder")
+
+    def test_a_long_rounding_has_its_own_name(self):
+        """The plain rounding of a large model takes hours, and the step before it must not seem to go on."""
+        with tempfile.TemporaryDirectory() as folder:
+            original = write_original(Path(folder), "qwen3")
+            slow = ("import functools, runpy, sys, time; from fast import progress, quantize; progress.FIRST = 0.05; find = quantize.Rounded.find_scales; "
+                    "quantize.Rounded.find_scales = lambda self, run: (time.sleep(0.05), find(self, run))[1]; "
+                    "progress.told = functools.partial(progress.told, look_every=0.001); sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name='__main__')")
+            command = [sys.executable, "-B", "-c", slow, "fast.py", "model", str(original), str(Path(folder) / "new.litertlm"), "--bits", "4", "--no-test"]
+            done = subprocess.run(command, capture_output=True, text=True, cwd=HERE.parent)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertRegex(done.stderr, r"working   finding the scales of the weights: matrix \d+ of \d+ ")
 
     def test_words(self):
         self.assertEqual([progress.in_words(s) for s in (30, 60.2, 120.4, 960)], ["30 seconds", "60 seconds", "2 minutes", "16 minutes"])

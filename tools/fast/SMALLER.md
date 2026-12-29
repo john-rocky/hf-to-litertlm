@@ -8,23 +8,59 @@ uv run fast.py model openbmb/MiniCPM5-2B smaller.litertlm --bits 4 --rounding te
 
 The new file has 1.35 GB, the README's `faster.litertlm` 1.54 GB: the same model in 4 bits. On the GPU of an Apple M5 Max, the new file replied at 244 tokens a second, `faster.litertlm` at 235, and one without `--scales fit` at 212. All three read the prompt equally fast. These are medians of six launches each, in turn, with LiteRT-LM 0.21.0, 1,024 prompt and 256 reply tokens. [One scale for a whole row](#one-scale-for-a-whole-row) can reply faster still on a Mac; its answers need more care.
 
-The original model, 5 GB, is first downloaded into the Hugging Face cache, so have 10 GB of disk free. On an 8-core Linux PC that was busy with other work, the rest took 32 minutes and 10 GB of memory with `--no-gpu`.
+The original model, 5 GB, is first downloaded into the Hugging Face cache, so have 10 GB of disk free. On an 8-core Linux PC that was busy with other work, the rest took 34 minutes and 10 GB of memory with `--no-gpu`.
 
 For each matrix, the tool looks for 4-bit weights with a small error on a sample text. For about two thirds of the weights, 128 share one scale (step size), not 32; the token table has 4 bits, not 8. In models of the Qwen 3.5 family, the token table and the output matrix keep 8 bits; `--output-bits 8` does the same for any other model.
 
 `--scales fit` is for the GPU of a large Mac, such as the M5 Max: in some matrices of this model, 128 weights a scale leave part of it idle. `--scales fit` was not timed on a phone or a smaller GPU: there, leave it out (1.33 GB) or time both.
 
-**Answers can change, and the checks are too small to tell how much.** The sample text, 162 question-answer pairs of OpenAssistant oasst2 (Apache 2.0, `fast/sample_text_source.json`), holds no Korean or Arabic. Next to `faster.litertlm`, a token (piece of a word) became 6 to 8% less likely in Korean and about 4% in Arabic.
+**This example costs right answers.** Asked for nothing but the number, `faster.litertlm` had 994 of 1,000 short calculations right and `smaller.litertlm` 975. Asked for a brief answer, they had 970 and 976 ([the whole count](#before-the-new-file-replaces-another)). Where short exact answers matter, keep `faster.litertlm`. The checks that `model` itself runs are too small to show such a loss.
 
-If you need Korean or Arabic, add `--text fast/sample_text_ko_ar.json` to the command. It adds 30 Korean and 12 Arabic pairs from oasst2 and Cohere's [aya_dataset](https://huggingface.co/datasets/CohereLabs/aya_dataset) (Apache 2.0, `fast/sample_text_ko_ar_source.json`). The run takes longer, but the file is no larger. Next to `faster.litertlm` on an Apple M4 Max, a token then became 3.6% more likely in Korean and 1.2% in Arabic, in 80 pieces of text each. [The comparison](LANGUAGES.md) found no loss there, nor in English, German, French, Spanish, Japanese, Russian, English novels, Python, C or Chinese, the lowest at 2% less likely in 20 pieces.
+The sample text, 162 question-answer pairs of OpenAssistant oasst2 (Apache 2.0, `fast/sample_text_source.json`), holds no Korean or Arabic. Next to `faster.litertlm`, a token (piece of a word) became 6 to 9% less likely in Korean and 3 to 4% in Arabic.
 
-Before the new file replaces another:
+If you need Korean or Arabic, add `--text fast/sample_text_ko_ar.json` to the command. It adds 30 Korean and 12 Arabic pairs from oasst2 and Cohere's [aya_dataset](https://huggingface.co/datasets/CohereLabs/aya_dataset) (Apache 2.0, `fast/sample_text_ko_ar_source.json`). The run takes longer, but the file is no larger.
 
-1. Let both read text in your languages, as [LANGUAGES.md](LANGUAGES.md) shows with these two.
-2. Ask both 100 or more questions of your own. If the new one gets clearly fewer right, keep the other.
-3. With a GPU, run `uv run fast.py test FOLDER smaller.litertlm --gpu`; `model` prints it with the original model's `FOLDER`. It repeats the checks, asks up to 150 small sums on the GPU, and counts replies that repeat themselves or hold a word very unlikely for the original.
+With these pairs, a token became 3.6% more likely in Korean and 1.2% in Arabic next to `faster.litertlm` on an Apple M4 Max, in 80 pieces of text each. [The comparison](LANGUAGES.md) found no loss there, nor in English, German, French, Spanish, Japanese, Russian, English novels, Python, C or Chinese, the lowest at 2% less likely in 20 pieces. That says nothing about right answers: count them [as below](#before-the-new-file-replaces-another).
 
 `--text FILE` takes your own pairs instead, in your languages and kinds of text: JSON like `[["Question", "Answer"]]`, at least 12,300 tokens (24,600 for this model); at most 98,304 are used. Compare the files on other text than this. What your own pairs gain is not measured.
+
+## Before the new file replaces another
+
+Let both files answer the same questions, then compare their replies:
+
+```sh
+uv run fast.py ask faster.litertlm trusted.replies
+uv run fast.py ask smaller.litertlm new.replies
+uv run fast.py compare trusted.replies new.replies
+```
+
+`ask` puts 2,357 questions to a file on your GPU, each in a chat of its own: 1,000 short calculations in two wordings, 57 long numbers to copy, and 300 word problems from [GSM8K](https://github.com/openai/grade-school-math) (MIT), which it downloads. That took 11 minutes a file on an Apple M4 Max. After a stop, the same command goes on where it was. Without a GPU, add `--cpu` to both `ask` commands; that is much slower.
+
+`compare` goes by the questions that only one of the two files got right, and ends with one word:
+
+| Word | Exit code | What to do |
+|---|---|---|
+| `CLEAR` | 0 | No clear loss, and a loss of 2 in 100 calculations is unlikely. Go on with the steps below |
+| `BELOW` | 1 | The new file lost right answers, or more of its replies broke off: keep the other |
+| `OPEN` | 3 | Too close to tell. Above the word, `compare` says what to ask next, mostly 1,000 more calculations (`--sets sums2,only2`). Then give `compare` all replies: `trusted.replies new.replies trusted2.replies new2.replies`. If it says `OPEN` again, keep the other file |
+| `VOID` | 2 | The replies cannot be compared; the reason follows |
+
+On an Apple M4 Max with LiteRT-LM 0.21.0, these two files gave `BELOW`:
+
+| Right answers | `faster.litertlm` | `smaller.litertlm` |
+|---|---|---|
+| 1,000 calculations, asked for a brief answer | 970 | 976 |
+| the same, asked for nothing but the number | 994 | 975 |
+| 57 long numbers | 57 | 57 |
+| 300 word problems | 265 | 260 |
+
+Do not try more than three new files of one model this way: the best of many looks better than it is. To compare a file with the original model, give `ask` the model's name instead of a file; that runs on the CPU, and much slower.
+
+After `CLEAR`:
+
+1. Let both read text in your languages, as [LANGUAGES.md](LANGUAGES.md) shows with these two.
+2. Give both some questions of your own, of the kind that you need answered.
+3. With a GPU, run `uv run fast.py test FOLDER smaller.litertlm --gpu`; `model` prints it with the original model's `FOLDER`. It repeats the checks, asks up to 150 small sums on the GPU, and counts replies that repeat themselves or hold a word very unlikely for the original.
 
 ## One scale for a whole row
 
@@ -40,8 +76,8 @@ In many models a few numbers of the hidden state, which each layer hands to the 
 
 We timed files made this way on Macs only. On a phone, time the new file and your present one first, the prompt too.
 
-**Count right answers before you use such a file.** That it finds your texts as likely as before does not show that it still solves problems: ask it and the file that you use now the same 300 or more questions, a few hundred short calculations among them (`What is 17 + 25? Reply with the number only.`). If it gets clearly fewer right, keep your present file, or leave `--scales row` out and ask again: the two matrices that write into the hidden state then keep finer scales.
+**Count right answers before you use such a file**, with [`ask` and `compare`](#before-the-new-file-replaces-another). That it finds your texts as likely as before does not show that it still solves problems. Unless `compare` says `CLEAR`, keep your present file, or leave `--scales row` out and ask again: the two matrices that write into the hidden state then keep finer scales.
 
-If the model thinks before it answers, allow long replies: the new file can think much longer, and a reply that meets its limit can come back empty. Compare the length of the thoughts too, on the GPU or CPU that you will use.
+If you let the model think before it answers, ask that way too: add `--think --tokens 3000` to both `ask` commands. The new file can think much longer, and a reply that meets its limit counts as wrong: `compare` shows how many were `cut` for each file.
 
 `--spread` does not take models with a norm behind the attention or the feed-forward part (Olmo 2 and 3, LFM3), or models that run their layers twice (Nanbeige 4.3).

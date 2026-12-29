@@ -2,6 +2,7 @@
 
     python -m unittest tests.test_prompts        or        python tests/test_prompts.py"""
 import importlib.util
+import subprocess
 import json
 import sys
 import unittest
@@ -11,7 +12,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from fast import chat_template, check_agreement  # noqa: E402
+from fast import chat_template, check_agreement, check_original, metadata  # noqa: E402
 from fast.check_original import compare_prompts, error_line, judge_answers, no_room  # noqa: E402
 from fast.check_template import check_template  # noqa: E402
 from fast.errors import Refused  # noqa: E402
@@ -33,14 +34,56 @@ class Runtime(Folder):
                 else:
                     self.assertIn("writes all", check_template(self.folder, config, more + TEMPLATE, chat)[0])
 
+    def test_syntax_error_exit_codes(self):
+        write_original(self.folder, "llama")
+        (self.folder / "chat_template.jinja").write_text("{% if %}")
+        path = self.folder / "new.litertlm"
+        model = subprocess.run([sys.executable, "fast.py", "model", str(self.folder), str(path), "--bits", "8", "--no-test"],
+                               capture_output=True, text=True)
+        self.assertEqual(model.returncode, 3, model.stderr)
+        self.assertIn("Expected an expression", model.stderr + model.stdout)
+        code = """
+import runpy
+from unittest.mock import patch, Mock
+from fast import check_original as check
+data = check.metadata.LlmMetadata(jinja_prompt_template="{% if %}").SerializeToString()
+file = Mock(only_on_a_gpu=False, spread=False, sections=[(check.KIND.LlmMetadataProto, {}, 0, len(data))], bytes=data)
+with patch("fast.check_file.File", return_value=file), patch.object(check.read_hf, "read_model") as read:
+    read.return_value.config.vocab = 256
+    with patch.object(check.metadata, "Tokenizer", return_value=Mock(special={})):
+        runpy.run_path("fast.py", run_name="__main__")
+"""
+        test = subprocess.run([sys.executable, "-c", code, "test", str(self.folder), str(path)], capture_output=True, text=True)
+        self.assertEqual(test.returncode, 4, test.stderr)
+        self.assertIn("Expected an expression", test.stderr)
+
+    def test_finished_file_uses_the_preliminary_histories(self):
+        from fast.check_template import small_model
+        from test_thought_rewind import BROKEN
+
+        write_original(self.folder, "llama")
+        config = read_settings(self.folder)[2]
+        chat = chat_template.Chat(BROKEN, {})
+        original = SimpleNamespace(config=config, weights={"embed": SimpleNamespace(path=self.folder / "model.safetensors")})
+        with (small_model(self.folder, config, BROKEN) as path,
+              mock.patch.object(check_original, "compare_with_original"),
+              mock.patch.object(check_original, "run_lines", return_value=[])):
+            lines = check_original._lines(path, chat, original, 1, False)
+            next(lines)
+            name, line = next(lines)
+        self.assertEqual(name, "prompts")
+        self.assertTrue(line.passed, line.sentence)
+        self.assertIn("14 attempted thought cases", line.sentence)
+        self.assertIn("skipped 7 histories, starting with a question", line.sentence)
+
     def test_questions_that_have_no_room_are_left_out(self):
         cases = [("a question", [], {}, "Hi"), ("a longer talk", [], {}, "Hi, hi")]
         for written, second, passed, words in (
-            (["Hi", "Hi, hi"], True, True, "writes all 2 prompts as the author's template does, and takes a second question"),
-            (["Hi", None], False, True, "writes 1 of 2 prompts as the author's template does; left out, because the file has no room for them: 1 longer ones and the second question of a talk"),
+            (["Hi", "Hi, hi"], True, True, "matched 2 of 2 normalized prompts. The second question with default settings fit"),
+            (["Hi", None], False, True, "matched 1 of 2 normalized prompts. Skipped 1 for lack of room. The second question with default settings had no room"),
             (["Ho", None], False, False, "for a question the released runtime writes 'Ho'"),
         ):
-            with self.subTest(written=written), mock.patch("fast.check_original.written_prompts", return_value=((written, second), None)):
+            with self.subTest(written=written), mock.patch("fast.check_original.written_prompts", return_value=((written, second, None), None)):
                 line = compare_prompts("file", cases)
                 self.assertEqual(line.passed, passed)
                 self.assertIn(words, line.sentence)
@@ -98,6 +141,47 @@ class Runtime(Folder):
 
 
 class Template(unittest.TestCase):
+    def test_unrepairable_end_keeps_the_original(self):
+        for body in ("{{ (messages | last).content }}{% for m in messages %}[{{ m.role }}]{{ m.content }}{% endfor %}",
+                     "{% for m in messages %}{{ m.content | join(' ') }}{% endfor %}"):
+            with self.subTest(body=body):
+                chat = chat_template.Chat(body, {})
+                talk = [chat_template.USER, chat_template.ASSISTANT]
+                self.assertEqual(chat_template.render(chat.template, chat_template.parts(talk), add_generation_prompt=False),
+                                 chat.prompt(talk, add_generation_prompt=False))
+
+    def test_start_depends_on_the_first_role(self):
+        body = "{% for m in messages %}{% if m.role == 'user' %}{{ bos_token }}{% endif %}{{ m.content }}{% endfor %}"
+        chat = chat_template.Chat(body, {"bos_token": "<s>"})
+        for talk in chat_template.TALKS.values():
+            got = chat_template.render(chat.template, chat_template.parts(talk), add_generation_prompt=True)
+            self.assertEqual((chat.start if chat.begins else "") + got, chat.prompt(talk))
+
+    def test_text_fallback_for_changed_or_missing_questions(self):
+        for body in ("{{ m.content|upper if m.role == 'user' else m.content }}",
+                     "{{ m.content if m.role == 'assistant' else '' }}", "{{ m.content|join(' ') }}"):
+            chat = chat_template.Chat("{% for m in messages %}" + body + "{% endfor %}", {})
+            self.assertFalse(chat.as_parts)
+            chat.check()
+        with self.assertRaisesRegex(chat_template.TemplateError, "Expected an expression|unexpected"):
+            chat_template.Chat("{% if %}", {})
+        self.assertFalse(issubclass(chat_template.TemplateError, chat_template.Refused))
+
+    def test_list_only_template_keeps_the_question(self):
+        body = "{% for m in messages %}{% for p in m.content %}{{ p.text }}{% endfor %}{% endfor %}"
+        chat = chat_template.Chat(body, {})
+        messages = chat_template.parts([chat_template.USER])
+        self.assertIn(chat_template.QUESTION, chat_template.render(chat.author, messages, add_generation_prompt=True))
+        self.assertIn(chat_template.QUESTION, chat_template.render(chat.template, messages, add_generation_prompt=True))
+
+    def test_metadata_example(self):
+        self.assertIn("sections, notes, chat = describe", metadata.__doc__)
+
+    def test_failed_rewind_fails_the_check(self):
+        with mock.patch.object(check_original, "written_prompts", return_value=((["prompt"], True, "a question"), None)):
+            result = check_original.compare_prompts("x", [("question", [chat_template.USER], {}, "prompt")], [True])
+        self.assertFalse(result.passed)
+
     def test_a_last_answer_that_is_written_in_another_way(self):
         chat = chat_template.Chat(TEMPLATE, {})
         chat.check()
@@ -123,7 +207,8 @@ class Template(unittest.TestCase):
         chat.check()
         self.assertFalse(chat.second_question_fails())
         talk = chat_template.render(chat.template, chat_template.parts([chat_template.USER, chat_template.ASSISTANT, chat_template.AGAIN]), add_generation_prompt=True)
-        self.assertTrue(talk.startswith("[INST]"))
+        self.assertFalse(chat.begins)  # only a user message opens with the start token
+        self.assertTrue(talk.startswith("<s>[INST]"))
         self.assertIn(" </s><s>[INST] And of Italy?", talk)
 
     def test_the_filters_of_the_runtime(self):

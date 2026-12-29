@@ -5,6 +5,7 @@ express, and a key that this module does not know all end the work with one sent
 remarks when their key is not known, and the user is told; what changes a model comes with a number, a list or a switch that is on.
 """
 import json
+import math
 from dataclasses import dataclass, field, replace
 
 from .errors import Refused, Unusable
@@ -113,6 +114,14 @@ TYPES = {
     "ministral3": Type("Ministral3ForCausalLM"),
     "qwen2": Type("Qwen2ForCausalLM", config={"qkv_bias": True}, only={"attention_bias": (True, False, None)}),  # it has them, and never reads the key
     "qwen3": Type("Qwen3ForCausalLM", config={"qk_norm": "before"}),
+    "relic": Type(  # Qwen 3, but the layers with a window turn by a base of their own. config.json calls it qwen3, see `settled`
+        "Y2kSwaForCausalLM",
+        "rope_local_base_freq",
+        must={"use_sliding_window": True, "attention_bias": (False, None)},
+        config={"qk_norm": "before"},
+        ways=("default",),
+        near=True,
+    ),
     "qwen3_vl_text": Type("Qwen3VLTextModel", config={"qk_norm": "before"}, rope=PICTURES, ways=("default",)),
     "granite": Type("GraniteForCausalLM", GRANITE),
     "granitemoehybrid": Type(  # Granite 4.0; only its plain models, without state space layers and without experts
@@ -212,6 +221,7 @@ TYPES = {
 # Code that the author ships beside the model. Phi's class is in the transformers library too. K2 Horizon and Nanbeige have nothing but this code,
 # and it was read for the table above.
 OWN_CODE = {
+    "relic": {"AutoModelForCausalLM": "modeling_relic.RelicForCausalLM"},
     "phi3": {"AutoConfig": "configuration_phi3.Phi3Config", "AutoModelForCausalLM": "modeling_phi3.Phi3ForCausalLM"},
     "k2_horizon": {
         "AutoConfig": "configuration_k2_horizon.K2HorizonConfig",
@@ -261,7 +271,9 @@ def language_part(c):
 
 def settled(c):
     """LFM has names of its own for three settings, and they win over the usual names; a fourth says how the width of the feed-forward part is made.
-    The settings with the usual names alone, as the classes of these models make them."""
+    The settings with the usual names alone, as the classes of these models make them. Relic is told from Qwen 3 by its class alone."""
+    if c.get("model_type") == "qwen3" and c.get("architectures") == [TYPES["relic"].name]:
+        return {**c, "model_type": "relic"}
     if c.get("model_type") not in ("lfm2", "lfm3"):
         return c
     c = dict(c)
@@ -455,6 +467,14 @@ def rotation_fields(c, head_dim):
     """(the fields of record.Config about the rotation, the number of positions up to which they hold)"""
     if c["model_type"] == "lfm3":
         return two_rotations(c, head_dim)
+    if c["model_type"] == "relic":
+        far, layers = one_rotation(c, rope_settings(c), head_dim), tuple(i for i, kind in enumerate(kinds_of_layers(c)) if kind in WHOLE_TEXT)
+        if not layers:
+            raise Refused("Relic needs at least one full_attention layer in layer_types.")
+        base = needed(c, "rope_local_base_freq")
+        if type(base) not in (int, float) or not 0 < base < math.inf:
+            raise Refused("Relic needs a positive finite number for rope_local_base_freq.")
+        return {"theta": float(base), "frequencies": tuple(frequencies(far.base, head_dim).tolist()), "frequency_layers": layers}, far.longest
     turned = in_groups(int(head_dim * turned_share(c)), head_dim)
     rope, layers = rope_settings(c), ()
     if c["model_type"] == "olmo3":  # the layers with a window turn by the base alone, the others by what the settings say

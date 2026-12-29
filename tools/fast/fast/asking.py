@@ -1,0 +1,434 @@
+"""The command ask runs the questions and saves replies in groups for original weights."""
+import errno
+import json
+import os
+import platform
+import stat
+import subprocess
+import sys
+import tempfile
+from contextlib import ExitStack, contextmanager, suppress
+from datetime import date
+from functools import partial
+from importlib.metadata import PackageNotFoundError, version
+from pathlib import Path
+
+from . import progress
+from .ask_prompt import allowance, for_replies, template_of
+from .errors import Unusable
+from .questions import DEFAULTS, SETS, SIZES, digest, questions
+from .right import ABOUT, BROKEN_WORDS, FORMAT, grade, regrade, reply_line
+
+BREAKS = 3
+
+
+def names_of(text):
+    names = [name.strip() for name in text.split(",")]
+    if any(name not in SETS for name in names) or len(names) != len(set(names)):
+        raise Unusable(f"Choose each set once from {', '.join(SETS)}.")
+    return names
+
+
+def about(path, cpu):
+    from .pack import digest_of
+    from .reading import bits_of, floats_of
+
+    try:
+        runtime = version("litert-lm-api")
+    except PackageNotFoundError:
+        raise Unusable("Install litert-lm 0.21.0 to run ask.") from None
+    if not path.is_file() or path.suffix != ".litertlm":
+        raise Unusable(f"Give ask a readable .litertlm file in place of {path}.")
+    progress.step("reading the model file")
+    return {
+        "format": FORMAT, "file": path.name, "bytes": path.stat().st_size, "sha256": digest_of(path),
+        "bits": bits_of(path), "runtime": f"LiteRT-LM {runtime}", "backend": "cpu" if cpu else "gpu",
+        "floats": floats_of(path, False),
+    }
+
+
+def _line(process):
+    for line in process.stdout:
+        if line.startswith("{"):
+            row = json.loads(line)
+            if "unusable" in row:
+                raise Unusable(row["unusable"])
+            return row
+    return None
+
+
+class Engine:
+    """One pipe for questions and one for replies."""
+    def __init__(self, process, log, start):
+        from .check_answers import _adapter
+        from .check_original import error_line
+
+        self.process = process
+        self._send(start)
+        self.ready = _line(process)
+        said = log.read_text(encoding="utf-8", errors="replace")
+        if self.ready is None:
+            code = process.wait()
+            raise Unusable(f"Use a file and backend that LiteRT-LM can open (exit {code}, {error_line(said)[:200]}).")
+        self.gpu = None if start["backend"] == "cpu" else _adapter(said)
+
+    def _send(self, value):
+        try:
+            print(json.dumps(value), file=self.process.stdin, flush=True)
+        except BrokenPipeError:
+            return False
+        return True
+
+    def reply(self, index):
+        return _line(self.process) if self._send(index) else None
+
+    def groups(self, start):
+        for index in range(start, len(self.ready["ready"])):
+            name = self.ready["ready"][index]["id"]
+            progress.part(f"question {index + 1} of {len(self.ready['ready'])}, {name}")
+            yield [self.reply(index)]
+
+
+@contextmanager
+def engine(path, settings):
+    from .check_answers import _own_process
+
+    with tempfile.TemporaryDirectory(prefix="fast-ask-") as folder:
+        log = Path(folder, "log.txt")
+        command = [sys.executable, "-B", "-m", "fast.ask_engine", str(path.absolute()), folder]
+        with log.open("wb") as errors, _own_process(
+            command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors, text=True, encoding="utf-8",
+            cwd=Path(__file__).resolve().parents[1],
+        ) as process:
+            try:
+                yield Engine(process, log, settings)
+            finally:
+                with suppress(BrokenPipeError):
+                    process.stdin.close()
+
+
+def _occupied(path):
+    if os.path.lexists(path):
+        raise Unusable(f"Choose another name because {path} is there already.")
+
+
+@contextmanager
+def _plain_file(path):
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    if os.path.lexists(path) and not stat.S_ISREG(os.lstat(path).st_mode):
+        raise _take_away(path, "it is not a plain file")
+    fd = os.open(path, flags, 0o666)
+    with os.fdopen(fd, "r+b") as stream:
+        opened = os.fstat(stream.fileno())
+        if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(opened, os.lstat(path)):
+            raise _take_away(path, "it is not a plain file")
+        yield stream
+
+
+def _lock(stream, part):
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as error:
+        if error.errno in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+            raise Unusable(f"Wait for the other run of ask to finish with {part}.") from None
+        raise
+
+
+@contextmanager
+def _part(path, part, header=None):
+    from .pack import give_name
+
+    _occupied(path)
+    try:
+        with ExitStack() as files:
+            if os.name == "nt":
+                # Windows needs the part closed before it can be renamed.
+                lock = files.enter_context(_plain_file(part.with_suffix(".part.lock")))
+                _lock(lock, part)
+                _occupied(path)
+            if header is not None:
+                # Never expose an empty or half-written header as a resumable file.
+                with tempfile.TemporaryDirectory(dir=part.parent) as folder:
+                    fresh = Path(folder, "header")
+                    with fresh.open("xb") as stream:
+                        _save(stream, header)
+                    give_name(fresh, part)
+            with _plain_file(part) as stream:
+                if os.name != "nt":
+                    _lock(stream, part)
+                _occupied(path)
+                _check_name(stream, part)
+                yield stream
+                if os.name != "nt":
+                    _check_name(stream, part)
+                    give_name(part, path)
+            if os.name == "nt":
+                give_name(part, path)
+    except OSError as error:
+        raise Unusable(f"Use a writable place for {part} and {path} ({error.strerror}).") from None
+
+
+def _take_away(part, why):
+    return Unusable(f"Take {part} away or choose another name because {why}.")
+
+
+def _check_name(stream, part):
+    opened = os.fstat(stream.fileno())
+    if opened.st_nlink != 1 or not os.path.samestat(opened, os.lstat(part)):
+        raise _take_away(part, "the file changed or has another name")
+
+
+def _read(stream, part):
+    """Return saved records, the position to resume at and any pending start count."""
+    rows, end, starts = [], 0, 0
+    for line in stream:
+        if not rows and not line.endswith(b"\n"):
+            raise _take_away(part, "the first line needs a complete ask header")
+        try:
+            row = json.loads(line)
+        except ValueError:
+            if not line.endswith(b"\n"):
+                break
+            raise _take_away(part, "it has a line that can not be read") from None
+        if not isinstance(row, dict):
+            raise _take_away(part, "it has a line that is not a record")
+        if not rows and (row.get("format") != FORMAT or not all(k in row for k in ABOUT)):
+            raise _take_away(part, "the first line needs an ask header")
+        if starts:
+            raise _take_away(part, "it has records after a pending start")
+        if rows and set(row) == {"starting"}:
+            starts = row["starting"]
+            if type(starts) is not int or starts < 1:
+                raise _take_away(part, "its start count is invalid")
+            continue
+        rows.append(row)
+        end += len(line)
+    return rows, end, starts
+
+
+def _same(before, after, part):
+    if before["day"] != after["day"] and (before.get("dated") or after.get("dated")):
+        raise _take_away(part, "the chat template puts the day in the prompt, so ask all questions on one day")
+    ignore = {"day", "threads"} if after["backend"] == "gpu" else {"day"}
+    if fields := [key for key, value in after.items() if key not in ignore and (key not in before or before[key] != value)]:
+        raise _take_away(part, f"the run differs in {', '.join(fields)}")
+
+
+def _save(stream, row):
+    stream.write(json.dumps(row).encode() + b"\n")
+    stream.flush()
+    os.fsync(stream.fileno())
+
+
+def _resume(lines, plan, part):
+    rows = lines[1:]
+    ended = len(rows) == len(plan) + 1 and rows[-1] == {"asked": len(plan)}
+    if ended:
+        rows.pop()
+    ids = [row["id"] for row in rows if isinstance(row.get("id"), str)]
+    if len(set(ids)) != len(ids):
+        raise _take_away(part, "it holds more than one reply to the same question")
+    if len(rows) > len(plan) or any(
+        not reply_line(row) or for_replies(row) != for_replies(expected)
+        for row, expected in zip(rows, plan)
+    ):
+        raise _take_away(part, "its replies do not follow the questions of this run")
+    for row, expected in zip(rows, plan):
+        if row.get("limit") != expected.get("limit"):
+            raise _take_away(part, f"the reply limit changed for {row['id']}")
+        if any(row[key] != expected[key] for key in ("prompt_sha256", "prompt_tokens")):
+            raise _take_away(part, f"the prompt or its token count changed for {row['id']}")
+    changed = regrade(rows)
+    if lines:
+        progress.say(f"regraded  {changed} of {len(rows)} saved replies had different grades")
+    return rows, ended, changed
+
+
+def _rewrite(stream, part, lines, pending, files):
+    """Replace only after every saved reply is durable. Keep the replacement locked."""
+    with tempfile.TemporaryDirectory(dir=part.parent) as folder:
+        path = Path(folder, "regraded")
+        with path.open("xb") as updated:
+            for row in lines:
+                updated.write(json.dumps(row).encode() + b"\n")
+            end = updated.tell()
+            if pending:
+                updated.write(json.dumps({"starting": pending}).encode() + b"\n")
+            updated.flush()
+            os.fsync(updated.fileno())
+        _check_name(stream, part)
+        if os.name == "nt":
+            stream.close()
+            os.replace(path, part)
+            stream = files.enter_context(_plain_file(part))
+        else:
+            with path.open("r+b") as locked:
+                _lock(locked, part)
+                os.replace(path, part)
+                os.dup2(locked.fileno(), stream.fileno(), inheritable=False)
+    return stream, end
+
+
+def _judged(row, reply):
+    if reply is None:
+        reply = {"cut": False, "tokens": None, "text": "", "thought": ""}
+    found = row | reply
+    return found | grade(found)
+
+
+def ask(path, out, sets=DEFAULTS, first=None, cpu=False, threads=8, think=False, tokens=None, template=None):
+    """Ask the selected questions and give the file its name when all replies are in it."""
+    model, path, out, sets = str(path), Path(path), Path(out), list(sets)
+    template_text, template_hash = template_of(template)
+    part = Path(str(out) + ".part")
+    _occupied(out)
+    with ExitStack() as files:
+        lines, end, starts = [], 0, 0
+        if os.path.lexists(part):
+            stream = files.enter_context(_part(out, part))
+            lines, end, starts = _read(stream, part)
+            if not lines:
+                raise _take_away(part, "the first line needs an ask header")
+        if path.suffix == ".litertlm" and not path.is_dir():
+            settings = about(path, cpu)
+            open_worker = partial(engine, path)
+            progress.step("the released runtime answers questions")
+        else:
+            from .plain_replies import Plain
+
+            original = Plain(model)
+            settings, open_worker = original.about, original.worker
+            progress.step("the author's weights answer questions on the processor")
+        settings |= {"day": date.today().isoformat(), "template": template_hash, "machine": platform.machine(), "system": platform.system(),
+                     "sets": sets, "first": first, "think": think, "tokens": tokens, "threads": threads}
+        if lines:
+            if not isinstance(lines[0].get("day"), str):
+                raise _take_away(part, "it has no day for this run of ask")
+            _same(lines[0], settings, part)
+        fixed = {name: questions([name], first) for name in sets if name != "copies"}
+        crashes, errors = [], []
+        while True:
+            with open_worker(settings | {"fixed": fixed, "chat_template": template_text}) as worker:
+                plan = worker.ready["ready"]
+                header = settings | {key: worker.ready[key] for key in ("dated", "questions_sha256")} | {"gpu": worker.gpu}
+                if "set_sha256" in worker.ready:
+                    header["set_sha256"] = worker.ready["set_sha256"]
+                if "embedded_template" in worker.ready:
+                    header["embedded_template"] = worker.ready["embedded_template"]
+                add_digests = bool(lines) and "set_sha256" in header and "set_sha256" not in lines[0]
+                if lines:
+                    if add_digests:
+                        lines[0]["set_sha256"] = header["set_sha256"]
+                    _same(lines[0], header, part)
+                    if "embedded_template" in lines[0] and "embedded_template" not in header:
+                        raise _take_away(part, "the run differs in embedded_template")
+                rows, ended, changed = _resume(lines, plan, part)
+                header["prompts_sha256"] = digest(plan)
+                if lines:
+                    if "prompts_sha256" not in lines[0]:
+                        lines[0]["prompts_sha256"] = header["prompts_sha256"]
+                        add_digests = True
+                    elif lines[0]["prompts_sha256"] != header["prompts_sha256"]:
+                        raise _take_away(part, "the planned prompts or reply limits changed")
+                if changed or add_digests:
+                    stream, end = _rewrite(stream, part, lines, starts, files)
+                saved = max((row.get("starts", 1) for row in rows), default=int(bool(lines)))
+                starts = max(starts, saved) + 1
+                if not lines:
+                    stream = files.enter_context(_part(out, part, header))
+                    stream.seek(0, os.SEEK_END)
+                    lines = [header]
+                else:
+                    stream.truncate(end)
+                    stream.seek(end - 1)
+                    if stream.read(1) != b"\n":
+                        stream.write(b"\n")
+                        end += 1
+                pending = starts > 1 and len(rows) < len(plan)
+                if pending:
+                    # Keep the count until a reply is ready.
+                    _save(stream, {"starting": starts})
+                if rows and not crashes and not ended:
+                    progress.say(f"resuming  {part} after {len(rows)} of {len(plan)} questions")
+                for group in worker.groups(len(rows)):
+                    for reply in group:
+                        question = plan[len(rows)]
+                        row = _judged(question, reply)
+                        row["starts"] = starts
+                        if len(rows) + 1 == len(plan):
+                            row["end_day"] = date.today().isoformat()
+                        if pending:
+                            pending = False
+                            stream.seek(end)
+                            stream.truncate()
+                        _save(stream, row)
+                        lines.append(row)
+                        rows.append(row)
+                        if "error" in row:
+                            errors.append(question["id"])
+                            progress.say(f"broken    the runtime could not answer {question['id']}")
+                        else:
+                            errors.clear()
+                    if len(errors) == BREAKS:
+                        raise Unusable(f"Run ask again to go on after errors on {', '.join(errors)}.")
+                    if group[-1] is None:
+                        crashes.append(question["id"])
+                        progress.say(f"broken    the runtime stopped while answering {question['id']}")
+                        break
+                end = stream.tell()
+            if len(crashes) == BREAKS:
+                raise Unusable(f"Run ask again to go on after the runtime stopped on {', '.join(crashes)}.")
+            if len(rows) == len(plan):
+                if not ended:
+                    _save(stream, {"asked": len(rows)})
+                return rows
+
+
+def add_ask_command(parsers):
+    from .arguments import above_zero, add_threads
+
+    p = parsers.add_parser("ask", help="ask a model questions and count right answers", description=(
+        "Save completed replies in REPLIES.part, in batches for original weights. Restart with unchanged inputs and arguments. "
+        "Saved errors are skipped. Dated prompts may need a fresh run. A cut reply reached the cap, even on a stop token. "
+        "Numeric replies need digits and must finish before the cap. The grader can miss a correct number or accept a wrong reply. "
+        "Review disagreements. A cut copy can pass with one complete 48-digit ASCII serial. Some separators are allowed. "
+        "Withdraw conflicting serials explicitly. " + BROKEN_WORDS))
+    p.add_argument("file", metavar="MODEL", help="a .litertlm file, a model folder, or a name on Hugging Face")
+    p.add_argument("replies", metavar="REPLIES", help="a new output name")
+    p.add_argument("--sets", default=",".join(DEFAULTS), help=(
+        "Default sets are sums,only,copies,problems. Sums and only repeat 1,000 calculations (250 per kind). "
+        "Use --sets sums2,only2 for the next 1,000. Copies uses 57 prompts at 19 lengths. Problems downloads GSM8K for 300 questions."))
+    p.add_argument("--first", type=above_zero, metavar="N", help="ask only the first N questions of each set")
+    p.add_argument("--cpu", action="store_true", help="use CPU for packaged files (default GPU). Original weights always use CPU")
+    p.add_argument("--template", metavar="FILE", help="check and use this Jinja template")
+    add_threads(p, "asking on a CPU")
+    p.add_argument("--think", action="store_true", help="request enable_thinking (default off). Templates can ignore it")
+    p.add_argument("--tokens", type=above_zero, metavar="N", help="cap per reply (1024, copies 160). Context can reduce it. Need 64 free slots or N if smaller")
+    p.set_defaults(run=_run)
+
+
+def _run(a):
+    from .next_steps import quoted
+
+    sets = names_of(a.sets)
+    sizes = {name: min(SIZES[name], a.first or SIZES[name]) for name in sets}
+    counts = ", ".join(f"{name} {count}" for name, count in sizes.items())
+    low, *rest = sorted({allowance({"set": name}, a.tokens) for name in sets})
+    limits = f"{low} for copies and {rest[-1]} otherwise" if rest else str(low)
+    print(f"questions {sum(sizes.values())} ({counts}), requested token cap {limits}", flush=True)
+    rows = ask(a.file, a.replies, sets, a.first, a.cpu, a.threads, a.think, a.tokens, a.template)
+    print(BROKEN_WORDS)
+    for name in sets:
+        found = [row for row in rows if row["set"] == name]
+        print(f"{name:<9} {sum(row['right'] for row in found)} of {len(found)} right, "
+              f"{sum(row['cut'] for row in found)} reached the limit, {sum(row['broken'] for row in found)} broken")
+    print(f"written   {a.replies}")
+    print(f"compare   python fast.py compare REFERENCE {quoted(a.replies)}")
+    return 0

@@ -20,17 +20,17 @@ reference faster.litertlm, read by LiteRT-LM 0.21.0 on Apple M4 Max, floats: as 
 new       smaller.litertlm, read by LiteRT-LM 0.21.0 on Apple M4 Max, floats: as the runtime chooses
 set 1     120 pieces, 29,949 tokens; new minus reference:
 kind       pieces   a token   lower in   chance by signs, by size
-en             20    +0.002     9 of 20      0.82       0.82
-zh             20    -0.029    15 of 20     0.041      0.009
-ko             20    -0.081    20 of 20   1.9e-06    1.9e-06  LOWER
-ar             20    -0.037    16 of 20     0.012    0.00036  LOWER
-novel          20    -0.017    13 of 20      0.26       0.13
-python         20    -0.021    13 of 20      0.26        0.1
+en             20    +0.001     9 of 20      0.82       0.91
+zh             20    -0.029    15 of 20     0.041     0.0084
+ko             20    -0.079    19 of 20     4e-05    3.8e-06  LOWER
+ar             20    -0.036    16 of 20     0.012    0.00046  LOWER
+novel          20    -0.018    13 of 20      0.26       0.13
+python         20    -0.021    13 of 20      0.26      0.097
 ...
 OPEN      ko, ar looked lower in the last set: read set 2 with both files.
 ```
 
-`a token` is the mean difference in the logarithm of a token's chance, new minus trusted: Korean, at -0.081, is about 8% less likely. `LOWER` marks a kind more than 0.03 lower, and more than chance would give. One word sums up:
+`a token` is the mean difference in the logarithm of a token's chance, new minus trusted: Korean, at -0.079, is about 8% less likely. `LOWER` marks a kind more than 0.03 lower, and more than chance would give. One word sums up:
 
 | Word | Exit code | What to do |
 |---|---|---|
@@ -46,4 +46,4 @@ For a model that knows only its own chats, add `--front TEXT` to both `read` com
 
 `read --plain` and `read --original MODEL` compute on a CPU in 32-bit floats, with the numbers in the file or the author's weights. `compare --stronger` is for this pair, original first: it shows what the rounding cost, not what a GPU does. Beside a GPU reading, both give `VOID`.
 
-None of this measures speed or right answers.
+None of this measures speed or right answers. To count right answers, see [`ask`](SMALLER.md#before-the-new-file-replaces-another).

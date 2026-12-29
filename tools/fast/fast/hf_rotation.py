@@ -59,6 +59,8 @@ def llama3(s, base, width, longest):
 
 
 def yarn(s, base, width, longest):
+    if width % 2:
+        raise Refused("YaRN needs an even number of rotary dimensions in each head.")
     before = s["original_max_position_embeddings"]
     factor = s.get("factor", longest / before)
 

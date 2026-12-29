@@ -255,9 +255,11 @@ def write_and_test(a, plan, folder, rounding, report, clock):
         items = {"model_type": "tf_lite_prefill_decode", "model_rounding": a.rounding} | ({"model_spread": spread.KIND} if a.spread else {}) if rounding.made else None
         size = codes_in_bytes(matrices.values())
         pack.need_room(waiting_name(a.new), size, 0 if a.no_test else size)
-        for m in matrices.values():
-            m.scales(0, 0)  # finds the scales of the whole matrix; the graph holds them, and it comes first in the file
+        progress.step("finding the scales of the weights")  # with plain rounding this is the long part
+        for _ in progress.counted((m.scales(0, 0) for m in matrices.values()), len(matrices), "matrix"):
+            pass  # the graph holds the scales, and it comes first in the file
         clock.stop("scales")
+        progress.step("writing the new file")
         output = report["output"] = pack.write_file(waiting_name(a.new), plan.graph, matrices, plan.sections, items=items, system=a.origin, runtime=plan.oldest_runtime)
         report |= {"changed": True, "why_not": None, "weights": {name: scheme(matrices[name]) for name in ROLES if name in matrices}}
         clock.stop("codes and file")

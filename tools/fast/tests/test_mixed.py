@@ -75,6 +75,11 @@ class MixedSettings(Folder):
         ("lfm3", dict(use_attention_gate=False), "use_attention_gate"),
         ("lfm3", dict(rope_parameters=dict(rope_type="default", rope_theta=10000.0)), "both kinds of layers"),
         ("lfm3", dict(auto_map={"AutoModelForCausalLM": "mine.Mine"}), "auto_map"),
+        ("relic", dict(rope_local_base_freq=None), "rope_local_base_freq"),
+        ("relic", dict(use_sliding_window=False), "use_sliding_window"),
+        ("relic", dict(sliding_window=None), "how long it is"),
+        ("relic", dict(auto_map={"AutoModelForCausalLM": "mine.Mine"}), "auto_map"),
+        ("qwen3", dict(rope_local_base_freq=10000.0), "rope_local_base_freq"),
     )
 
     def test_what_is_not_understood_is_refused(self):
@@ -109,6 +114,25 @@ class MixedSettings(Folder):
         self.assertEqual((config.cache, config.window, config.window_layers), (256, 10, (2,)))
         config = read_settings(write_original(self.folder, "lfm3", sliding_window=256), 256)[2]
         self.assertEqual((config.cache, config.window, config.window_layers), (256, 0, ()))
+
+    def test_layers_with_a_window_and_a_base_of_their_own(self):
+        c = read_settings(write_original(self.folder, "relic"), 256)[2]
+        self.assertEqual((c.window, c.window_layers, c.theta, c.frequency_layers), (10, (0, 2), 10000.0, (1, 3)))
+        np.testing.assert_allclose(c.frequencies, 1e6 ** (-np.arange(0, WIDTH, 2) / WIDTH), rtol=1e-7)
+
+    def test_relic_schedule_and_local_rotation(self):
+        schedule = (["sliding_attention"] * 4 + ["full_attention"]) * 10
+        folder = write_original(self.folder, "relic", num_hidden_layers=50, max_window_layers=50, layer_types=schedule)
+        c = read_settings(folder, 256)[2]
+        self.assertEqual(c.frequency_layers, tuple(range(4, 50, 5)))
+        self.assertEqual(c.window_layers, tuple(i for i in range(50) if i % 5 != 4))
+        self.assertEqual(c.theta, 10000.0)
+        np.testing.assert_allclose(c.frequencies, 1e6 ** (-np.arange(0, WIDTH, 2) / WIDTH), rtol=1e-7)
+        with self.assertRaisesRegex(Refused, "full_attention"):
+            read_settings(write_original(self.folder, "relic", layer_types=["sliding_attention"] * LAYERS))
+        for base in (0, -1.0, "wrong", "10000", True, float("inf"), float("nan")):
+            with self.subTest(base=base), self.assertRaisesRegex(Refused, "rope_local_base_freq"):
+                read_settings(write_original(self.folder, "relic", rope_local_base_freq=base))
 
     def test_two_names_for_heads_that_turn_in_part(self):
         found = []

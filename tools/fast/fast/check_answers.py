@@ -321,7 +321,7 @@ def _ask_once(path, context, backend, threads, tasks=ALL, graphs=()):
 
     ({task: (right, text)}, None, adapter), or (None, why it did not work, adapter)."""
     scoring = isinstance(tasks, dict)
-    command = [sys.executable, "-m", __name__, str(Path(path).resolve()), str(context), backend, str(threads), SCORE_NUMBERS if scoring else tasks]
+    command = [sys.executable, "-m", __name__, str(Path(path).absolute()), str(context), backend, str(threads), SCORE_NUMBERS if scoring else tasks]
     command += [json.dumps(graphs)] if graphs is None or graphs else []
     done = _run_process(command, input=json.dumps(tasks) if scoring else None)
     raise_own_fault(done.returncode, done.stderr)

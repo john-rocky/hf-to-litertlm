@@ -100,7 +100,7 @@ def read(path, pieces, cpu=False, floats32=False, threads=8, front=""):
     with tempfile.TemporaryDirectory(prefix="fast-read-") as folder:
         given, log = Path(folder, "pieces.json"), Path(folder, "log.txt")
         given.write_text(json.dumps([p | {"given": front + p["given"]} for p in pieces]), encoding="utf-8")
-        command = [sys.executable, "-m", __name__, str(Path(path).resolve()), str(given), about["backend"], str(int(floats32)), str(threads), folder]
+        command = [sys.executable, "-m", __name__, str(Path(path).absolute()), str(given), about["backend"], str(int(floats32)), str(threads), folder]
         with open(log, "wb") as errors, _own_process(command, stdout=subprocess.PIPE, stderr=errors, text=True, cwd=Path(__file__).resolve().parents[1]) as process:
             for line in process.stdout:
                 if line.startswith("{"):

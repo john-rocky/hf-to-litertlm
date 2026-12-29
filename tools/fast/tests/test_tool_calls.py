@@ -114,7 +114,7 @@ class Calls(unittest.TestCase):
                 self.assertTrue(write(chat, loop).startswith(write(chat, loop[:2])))
                 self.assertEqual(chat_template.A_THOUGHT["reasoning_content"] in write(chat, loop), name == "always kept")
                 self.assertIsNone(chat.difference(chat.tool_cases()))
-                with patch.object(chat_template.Chat, "stops_when_read_again", return_value=None):
+                with patch.object(chat_template.Chat, "stops_when_read_again", return_value=None), patch.object(chat_template.Chat, "stops_where", return_value=None):
                     before = chat_template.Chat(template(FUNCTION, thoughts=thoughts, end=end), {})
                 self.assertEqual(write(before, loop).startswith(write(before, loop[:2])), not forgets)
 
@@ -122,7 +122,7 @@ class Calls(unittest.TestCase):
         """Qwen3.5 has a template of this kind: marks in front of the answers since the last question, also without thoughts. To leave the thoughts out does not help here, so the user is told."""
         chat = chat_template.Chat(template(FUNCTION, thoughts=UNTIL_ASKED.replace("m.reasoning_content and ", "").replace("+ m.reasoning_content +", "+ (m.reasoning_content or '') +").replace("{{ '<think></think>' }}", ""), end="{{ '<|start|>assistant\\n<think>\\n' }}"), {})
         self.assertIsNotNone(chat.calls)
-        self.assertEqual((chat.forgets, chat.stops), (False, "the answer of a tool"))
+        self.assertEqual((chat.forgets, chat.stops), (False, "the answer of a tool, when the answer is read again"))
         self.assertIsNone(chat.difference(chat.tool_cases()))
 
     def test_talks_without_thoughts_stay_as_they_are(self):
@@ -132,7 +132,10 @@ class Calls(unittest.TestCase):
         self.assertTrue(chat.forgets)
         self.assertIsNone(chat.difference() or chat.difference(chat.tool_cases()))
         with patch.object(chat_template, "FORGET", chat_template.FORGET.replace(" and message.reasoning_content else", " else")):
-            self.assertFalse(chat_template.Chat(template(FUNCTION, thoughts=UNTIL_ASKED + mark, end=opened), {}).forgets)
+            refused = chat_template.Chat(template(FUNCTION, thoughts=UNTIL_ASKED + mark, end=opened), {})
+            self.assertNotIn("set thoughts =", refused.template)
+            self.assertIsNone(refused.difference() or refused.difference(refused.tool_cases()))
+            self.assertFalse(refused.forgets)
 
     def test_a_talk_that_the_template_declines(self):
         """It takes the thoughts of one answer only. Such a talk is left out, and the others are still written."""
@@ -215,6 +218,9 @@ class File(unittest.TestCase):
         other = "{% if none is iterable %}{{ 'another' }}{% endif %}"
         shown_once = template(JSON, thoughts="").replace("{% if tools %}", "{% if tools and messages | length == 1 %}").replace("{{ m.content }}", "{{ m.content }}{% if m.role == 'tool' %}" + other + "{% endif %}")
         switched_off = "{% if tools and enable_thinking is defined and not enable_thinking %}" + other + "{% endif %}" + template(JSON)
+        for text in shown_once, switched_off:
+            with self.subTest(text=text):
+                self.assertFalse(ask(text, "generic_model")[1])
         for text in shown_once, switched_off, template(JSON, thoughts=ALWAYS + "{% if m.reasoning_content %}" + other + "{% endif %}"):
             with self.assertRaisesRegex(Refused, "--type qwen3 is not for this model: the runtime writes its prompts with a tool in another way"):
                 ask(text)
@@ -240,7 +246,7 @@ class File(unittest.TestCase):
 
     @unittest.skipUnless(importlib.util.find_spec("litert_lm"), "needs litert-lm")
     def test_the_runtime_is_asked_with_a_tool_as_well(self):
-        for call, more in ((JSON, 3), (KEYS, 3), (PYTHON, 1)):  # talks whose text the author's template gives
+        for call, more in ((JSON, 9), (KEYS, 9), (PYTHON, 3)):  # all three settings of the thinking switch
             sentence, same, other = check_template(self.folder, self.config, template(call), self.about(template(call))[3])
             self.assertEqual((same, other), (True, None))
             self.assertIn(f"and {more} more with a tool", sentence)

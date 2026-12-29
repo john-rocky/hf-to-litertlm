@@ -122,7 +122,7 @@ LOG = re.compile(r"\s*(INFO|WARNING|[IW]\d{4} )")  # what the runtime tells besi
 
 
 def lines_of(command, path, threads, turned=()):
-    call = [sys.executable, "-m", __name__, command, str(Path(path).resolve()), str(threads), *turned]
+    call = [sys.executable, "-m", __name__, command, str(Path(path).absolute()), str(threads), *turned]
     done = subprocess.run(call, capture_output=True, text=True, cwd=Path(__file__).resolve().parents[1])
     lines = [json.loads(x) for x in done.stdout.splitlines() if x.startswith("{")]
     if done.returncode or not lines:

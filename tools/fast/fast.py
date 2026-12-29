@@ -20,10 +20,12 @@
     python fast.py test  OLD NEW            same weights? same answers?
     python fast.py replace OLD NEW OUT      NEW in a form that may take OLD's name: a broken-off download of OLD ends as a whole file (`replace --help` names one exception)
     python fast.py pieces, read, compare    has a file lost a language, or the thread in a text?
+    python fast.py ask MODEL REPLIES        count right answers for a file, folder or repository
 
 Exit code: 0 done, or nothing to do · 1 a check failed or did not finish · 2 a file, an argument or a download can not be used
-3 not a model for this tool: one sentence says why, and nothing is written · 4 a fault of this tool
-compare: 0 clear · 1 something was lost · 2 the readings can not be compared · 3 open, read another set
+3 unsupported model · 4 a fault of this tool
+An interrupted or unsuccessful ask can leave REPLIES.part, including after an input or runtime error.
+compare: 0 clear · 1 something was lost · 2 the readings can not be compared · 3 open, the last lines say what to read or ask next
 
 The file command uses the requested name when the required checks pass, with answer tests omitted under --no-test.
 It uses .failed.litertlm after a failure and .unchecked.litertlm when verification is incomplete.
@@ -50,7 +52,8 @@ OTHERS = {
     "replace": ("fast.replace", "add_replace_command", "lay out a new file so that it may take the name of an old one"),
     "pieces": ("fast.pieces", "add_pieces_command", "fetch text for the command read"),
     "read": ("fast.reading", "add_read_command", "how likely a file finds pieces of text"),
-    "compare": ("fast.beside", "add_compare_command", "lays readings side by side: has a file lost something?"),
+    "ask": ("fast.asking", "add_ask_command", "ask a model questions and count right answers"),
+    "compare": ("fast.beside", "add_compare_command", "lay readings or replies side by side"),
 }
 
 

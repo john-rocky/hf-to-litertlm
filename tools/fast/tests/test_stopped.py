@@ -65,7 +65,7 @@ class Stopped(unittest.TestCase):
                   mock.patch.object(check_template, "small_model") as small):
                 small.return_value.__enter__.return_value = "small"
                 chat = mock.Mock(offers_tools=False)
-                chat.cases.return_value = []
+                chat.cases.return_value = chat.read_again.return_value = []
                 with self.assertRaisesRegex(NotFinished, "system ended"):
                     check_template.check_template(None, None, None, chat)
                 with self.assertRaisesRegex(NotFinished, "system ended"):

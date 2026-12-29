@@ -61,22 +61,20 @@ def before_a_text(c):
     return lambda layer: (np.zeros((c.conv_length - 1, c.channels), "f4"), np.zeros((c.linear_heads, KEY_WIDTH, c.linear_value), "f4"))
 
 
-def linear(c, weight, x, p, initial, epsilon, ends=None):
-    """Convolve the projected channels, then read the updated matrix of each value head. Its states are the rows of the convolution, and the matrices in
-    front of the last token and behind it, or with `ends` {how many tokens were read: the matrices}."""
-    from .gated_delta import KEY_WIDTH, update
+def linear_parts(c, weight, x, p, previous, epsilon):
+    """The inputs to the recurrence, with or without a question axis before the tokens."""
+    from .gated_delta import KEY_WIDTH
 
-    previous, state = initial
     projected = changed(weight, x, c.basis)
-    rows = np.concatenate([previous, weight(p + "channels").times(projected)])
+    rows = np.concatenate([previous, weight(p + "channels").times(projected)], axis=-2)
     w = weight(p + "filter").reshape(4, c.channels)
-    first = len(previous) - 3
-    mixed = sum(rows[first + i : first + i + len(x)] * part for i, part in enumerate(w))
+    first, tokens = previous.shape[-2] - 3, x.shape[-2]
+    mixed = sum(rows[..., first + i : first + i + tokens, :] * part for i, part in enumerate(w))
     k_width = c.linear_keys * KEY_WIDTH
-    q, k, v = np.split(ACTIVATIONS["silu"](mixed), [k_width, 2 * k_width], axis=1)
+    q, k, v = np.split(ACTIVATIONS["silu"](mixed), [k_width, 2 * k_width], axis=-1)
 
     def heads(y, query):
-        y = y.reshape(len(x), c.linear_keys, KEY_WIDTH)
+        y = y.reshape(*x.shape[:-1], c.linear_keys, KEY_WIDTH)
         scale = float(np.float32(KEY_WIDTH ** -0.5))
         if c.linear_mean:
             y = y / np.sqrt((y * y).mean(-1, keepdims=True) + epsilon / KEY_WIDTH)
@@ -85,30 +83,45 @@ def linear(c, weight, x, p, initial, epsilon, ends=None):
             y = y / np.sqrt((y * y).sum(-1, keepdims=True) + epsilon)
             if query:
                 y *= scale
-        return np.repeat(y, c.linear_heads // c.linear_keys, axis=1)
+        return np.repeat(y, c.linear_heads // c.linear_keys, axis=-2)
 
     q, k = heads(q, True), heads(k, False)
-    v = v.reshape(len(x), c.linear_heads, c.linear_value)
+    v = v.reshape(*x.shape[:-1], c.linear_heads, c.linear_value)
     b = 1 / (1 + np.exp(-weight(p + "b").times(x)))
     a = weight(p + "a").times(x) + weight(p + "a_bias")
     rate = -np.exp(weight(p + "a_log")) if c.log_rate else weight(p + "rate")
     keep = np.exp(rate * np.logaddexp(0, a))
+    return rows, projected, (q, k, v, b, keep)
+
+
+def linear_out(c, weight, p, y, projected, epsilon):
+    y = norm(y, weight(p + "out_norm"), epsilon)
+    z_input = projected * weight(p + "z_gain") if c.z_gain else projected
+    return y.reshape(*projected.shape[:-1], -1) * ACTIVATIONS["silu"](weight(p + "z").times(z_input))
+
+
+def linear(c, weight, x, p, initial, epsilon, ends=None):
+    """Convolve the projected channels, then read the updated matrix of each value head. Its states are the rows of the convolution, and the matrices in
+    front of the last token and behind it, or with `ends` {how many tokens were read: the matrices}."""
+    from .gated_delta import update
+
+    previous, state = initial
+    rows, projected, inputs = linear_parts(c, weight, x, p, previous, epsilon)
     # Keep both ends for the proof of a short prompt followed by one token.
     at, results, states = 0, [], {0: state}
     for end in sorted({len(x) - 1, len(x), *(ends or ())} - {0}):
-        y, state = update(*(z[at:end] for z in (q, k, v, b, keep)), state)
+        y, state = update(*(z[at:end] for z in inputs), state)
         at, states[end] = end, state
         results.append(y)
-    y = norm(np.concatenate(results), weight(p + "out_norm"), epsilon)
-    z_input = projected * weight(p + "z_gain") if c.z_gain else projected
     found = (rows, states[len(x) - 1], states[len(x)]) if ends is None else (rows, states)
-    return found, y.reshape(len(x), -1) * ACTIVATIONS["silu"](weight(p + "z").times(z_input))
+    return found, linear_out(c, weight, p, np.concatenate(results), projected, epsilon)
 
 
 def decoder(config, weight, h, positions, slots, allowed, keys, values, hidden=-np.inf, outside=None, given=None, between=None, in_32_bits=False, history=None, last_only=False,
-            attention=np.float64, ends=None, stand=None):
+            attention=np.float64, ends=None, stand=None, batch=None):
     """Yield each layer's cache updates, including attention keys and values, convolution history, and recurrent state where applicable.
-    Finally yield logits for all input tokens, or just the final token with last_only=True.
+    With a batch, update caches in place and yield logits only for batch.read, possibly zero rows.
+    Otherwise yield logits for all input tokens, or just the final token with last_only=True.
 
     weight(name)  the stand-in of a matrix, or the numbers of a gain
     h             [tokens, hidden]
@@ -125,6 +138,7 @@ def decoder(config, weight, h, positions, slots, allowed, keys, values, hidden=-
     attention     the kind of number that it is computed in; 32 bits are enough, and twice as fast, where nothing is compared
     ends          see linear()
     stand         the positions of the tokens that the slots hold, where a slot has not the number of its token's position
+    batch         a group of independent texts, with their own caches and positions, for ask
     """
     c, t = config, len(positions)
     epsilon = float(np.float32(c.norm_eps))
@@ -133,8 +147,9 @@ def decoder(config, weight, h, positions, slots, allowed, keys, values, hidden=-
     by_theta, by_own = ([x.astype(attention) for x in pair] for pair in rotations(c, weight, positions, in_32_bits))
     heads = lambda x, n: x.reshape(t, n, c.head_dim).swapaxes(0, 1)
     h = h * c.embed_scale
-    stand = np.arange(allowed.shape[1]) if stand is None else stand
-    near = stand > positions[:, None] - c.window  # with the slots behind a token, which `allowed` leaves out
+    if batch is None:
+        stand = np.arange(allowed.shape[1]) if stand is None else stand
+        near = stand > positions[:, None] - c.window  # with the slots behind a token, which `allowed` leaves out
     for layer in range(c.layers):
         p = f"{layer}."
         x = h if c.norms_behind else stream(h, p + "in_norm")
@@ -148,15 +163,18 @@ def decoder(config, weight, h, positions, slots, allowed, keys, values, hidden=-
                 yield states
                 a = weight(p + "o").times(y)
         if c.linear_heads and layer in c.conv_layers:
-            states, y = linear(c, weight, x, p, history(layer), epsilon, ends)
+            states, y = linear(c, weight, x, p, history(layer), epsilon, ends) if batch is None else batch.linear(layer, x, p, epsilon)
             yield states
             a = weight(p + "o").times(changed(weight, y, c.basis))
         elif layer in c.conv_layers and not c.mamba_heads:
             left, gate, right = np.split(weight(p + "abc").times(x), 3, axis=-1)
-            rows = np.concatenate([history(layer), left * right])
-            yield rows
             w = weight(p + "filter").reshape(c.conv_length, c.hidden)
-            y = np.stack([(w * rows[i : i + c.conv_length]).sum(0) for i in range(t)])
+            if batch is None:
+                rows = np.concatenate([history(layer), left * right])
+                yield rows
+                y = np.stack([(w * rows[i : i + c.conv_length]).sum(0) for i in range(t)])
+            else:
+                y = batch.convolve(layer, left * right, w)
             a = weight(p + "o").times(gate * y)
         elif c.parallel_attention or layer not in c.conv_layers:
             x = changed(weight, x, c.basis)
@@ -171,22 +189,25 @@ def decoder(config, weight, h, positions, slots, allowed, keys, values, hidden=-
                 q, k = turn(q, *waves), turn(k, *waves)
             if c.qk_norm == "after":
                 q, k = unit(q, p + "qn"), unit(k, p + "kn")
-            yield (*states, (k, v)) if c.parallel_attention else (k, v)
             scale = c.unrotated_q_scale or c.q_scale if layer in c.unrotated else c.q_scale
-            all_k, all_v = keys(layer, q * scale), values(layer)
-            all_k[:, slots], all_v[:, slots] = k, v
-            share = c.heads // c.kv_heads
-            scores = q * scale @ np.repeat(all_k, share, axis=0).swapaxes(1, 2)
-            if layer not in c.window_layers:
-                scores = np.where(allowed, scores, hidden)
-            elif c.position_window:
-                scores = np.where(near & (stand <= positions[:, None]), scores, hidden)
-            elif outside is None:
-                scores = np.where(allowed & near, scores, hidden)
+            if batch is not None:
+                a = batch.attend(layer, q * scale, k, v)
             else:
-                scores = np.where(allowed, scores, hidden) + np.where(near, 0.0, outside)
-            scores = np.exp(scores - scores.max(-1, keepdims=True))
-            a = scores / scores.sum(-1, keepdims=True) @ np.repeat(all_v, share, axis=0)
+                yield (*states, (k, v)) if c.parallel_attention else (k, v)
+                all_k, all_v = keys(layer, q * scale), values(layer)
+                all_k[:, slots], all_v[:, slots] = k, v
+                share = c.heads // c.kv_heads
+                scores = q * scale @ np.repeat(all_k, share, axis=0).swapaxes(1, 2)
+                if layer not in c.window_layers:
+                    scores = np.where(allowed, scores, hidden)
+                elif c.position_window:
+                    scores = np.where(near & (stand <= positions[:, None]), scores, hidden)
+                elif outside is None:
+                    scores = np.where(allowed & near, scores, hidden)
+                else:
+                    scores = np.where(allowed, scores, hidden) + np.where(near, 0.0, outside)
+                scores = np.exp(scores - scores.max(-1, keepdims=True))
+                a = scores / scores.sum(-1, keepdims=True) @ np.repeat(all_v, share, axis=0)
             if c.head_gates:
                 a = a / (1 + np.exp(-weight(p + "head_gate").times(x))).T[:, :, None]
             a = a.swapaxes(0, 1).reshape(t, -1)
@@ -220,6 +241,11 @@ def decoder(config, weight, h, positions, slots, allowed, keys, values, hidden=-
         # Many of these steps may wait side by side at the keys of the next layer. What only this layer needed must not wait with them.
         gate = y = scores = all_k = all_v = q = k = v = x = a = None
     # A proof compares the last row. The others can take gigabytes for a long prompt.
+    if batch is not None:
+        h = h[batch.read]
+        if not len(h):
+            yield np.empty((0, c.vocab), "f4")
+            return
     h = stream(h[-1:] if last_only else h, "norm")
     if c.back:
         h = h + weight("back").times(h)

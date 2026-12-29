@@ -1,5 +1,5 @@
 """The line "agreement" for a file that was made from an original model: at how many places of an ordinary text does the file pick the
-same next word as the original?
+same next-token text as the original? We strip whitespace. Special tokens can give empty text.
 
 The original is computed here, in 32-bit floats, from its own weights and with the plain decoder of reference.py. The file answers in the
 released runtime on a CPU, in a process of its own, and reads the text with the tokenizer that it holds.
@@ -11,7 +11,7 @@ and k exchanged (36 of 97). Faults of the graph are the business of the line log
 A model with running states (a convolution, linear attention) is asked anew, from the first token on, for every place. The runtime lets a copy of a talk
 work on the states of the first one until the two differ, and a state can not go back: a token that only the copy read would stay in it.
 
-    python -m fast.check_agreement FILE THREADS LENGTH [some|others]        prints the text as tokens and the file's next word at each place, as JSON"""
+    python -m fast.check_agreement FILE THREADS LENGTH [some|others]        prints the text as tokens and the file's next-token text at each place, as JSON"""
 import json
 import subprocess
 import sys
@@ -41,7 +41,7 @@ def asked(path, threads, length, *which):
     from .check_original import error_line
 
     for _ in range(2):
-        done = subprocess.run([sys.executable, "-m", __name__, str(Path(path).resolve()), str(threads), str(length), *which],
+        done = subprocess.run([sys.executable, "-m", __name__, str(Path(path).absolute()), str(threads), str(length), *which],
                               capture_output=True, text=True, cwd=Path(__file__).resolve().parents[1])
         if not was_stopped(done.returncode, done.stderr):
             break
@@ -80,7 +80,7 @@ def compare_agreement(path, original, threads, products=None):
             return more
         same, places = same + agree(more), places + len(more["places"])
     details = {"places": places, "same": same, "floor": FLOOR}
-    text = f"the file picks the same next word as the original at {same} of {places} places of an English text"
+    text = f"stripped next-token text agrees with the original at {same} of {places} places of an English text"
     return Line(same >= FLOOR * places, text + ("" if same >= FLOOR * places else f"; rounding alone leaves far more than {FLOOR:.0%}"), details)
 
 
@@ -92,6 +92,8 @@ class Matrix:
 
     def times(self, x):
         x, rows = np.asarray(x, "f4"), self.weight.shape[0]
+        shape = x.shape[:-1]
+        x = x.reshape(-1, x.shape[-1])
 
         def some(start):
             weights = self.weight.rows(start, min(ROWS, rows - start))
@@ -100,7 +102,7 @@ class Matrix:
                 self.products.add(self.name, start, weights, x, y)
             return y
 
-        return np.concatenate(list(self.pool.map(some, range(0, rows, ROWS))), -1)
+        return np.concatenate(list(self.pool.map(some, range(0, rows, ROWS))), -1).reshape(*shape, rows)
 
 
 def next_scores(original, tokens, threads, products=None):

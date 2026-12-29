@@ -1,9 +1,9 @@
 """What a file says about its model besides the graph and the weights: tokenizer, chat template, stop tokens, sampling, caches.
 
-    sections, notes = describe(folder, config, template=None)
+    sections, notes, chat = describe(folder, config, template=None)
 
 `sections` go into the file as they are: [(kind, items, bytes)]. `notes` are sentences for the user: what could not be taken over from
-the original, and what a person should look at. What would make the file answer badly is refused instead.
+the original, and what a person should look at. Some compatibility issues produce notes.
 """
 import json
 import re
@@ -68,6 +68,7 @@ class Tokenizer:
         named = {**optional(folder, "special_tokens_map.json"), **{k: v for k, v in self.settings.items() if v is not None}}
         self.special = {k: named[k]["content"] if isinstance(named[k], dict) else named[k] for k in SPECIAL if named.get(k)}
         self.new = self.add_missing(vocab)
+        self.line_ends_first()
         self.check_all_there(folder)
 
     def add_missing(self, vocab):
@@ -84,6 +85,18 @@ class Tokenizer:
             self.added[name] = self.ids[name] = i
         self.data = json.dumps(self.read, ensure_ascii=False).encode()
         return [name for _, name in missing]
+
+    def line_ends_first(self):
+        """ByteFallback shows a run of bytes only when all of them make whole letters. In a vocabulary that has a line end only as the byte <0x0A>, a line end
+        that is already on the screen would be taken back when half an emoji follows, and a runtime may stop there. As a letter of its own it stays."""
+        decoder = self.read.get("decoder") or {}
+        steps = decoder.get("decoders") or []
+        at = next((i for i, step in enumerate(steps) if step.get("type") == "ByteFallback"), None)
+        byte = {"String": "<0x0A>"}
+        if at is None or byte["String"] not in self.ids or "\n" in self.ids or any(step.get("pattern") == byte for step in steps[:at]):
+            return
+        steps.insert(at, {"type": "Replace", "pattern": byte, "content": "\n"})
+        self.data = json.dumps(self.read, ensure_ascii=False).encode()
 
     def check_all_there(self, folder):
         """A mark of the chat template that is cut into letters is no mark, and the model would never stop."""
@@ -156,23 +169,29 @@ def set_thinking(meta, chat, notes):
     if chat.wants_thoughts:
         notes.append("The chat template wants the thoughts of earlier answers. Where an application hands over a talk without them, the file writes empty ones.")
     if chat.left_open:
-        notes.append("The chat template does not say whether the model thinks first when nobody asks for it. The file then answers at once.")
+        notes.append("The chat template does not say whether the model thinks first when nobody asks for it. The file requests thinking off by default, though the model may still think.")
 
 
 def describe_chat(chat, tokenizer, meta, notes):
     chat.check()
     if chat.second_question_fails():
-        raise Refused("The chat template changes earlier answers when the talk goes on, and the runtime then stops at the second question. Give another one with --template FILE.")
+        raise Refused("The template cannot keep the previous answer intact on the next turn, so give another one with --template FILE.")
     meta.jinja_prompt_template = chat.template
     if chat.begins:
         meta.start_token.token_str = chat.start
     elif tokenizer.starts_plain_text() and not chat.cases()[0][3].startswith(chat.start):
         notes.append(f"The tokenizer puts {chat.start} in front of plain text, the chat template does not. The file follows the chat template.")
+    if chat.other_switch:
+        notes.append(f"The template uses {chat.other_switch} and the file does not repair thought history for that switch.")
+
     if chat.forgets:
         notes.append(FORGOTTEN)
-    if chat.stops:
-        advice = "" if not chat.can_think else " Turn thinking off where you offer tools." if "tool" in chat.stops else " Turn thinking off."
-        notes.append(STOPS.format(chat.stops) + advice)
+    for switch in chat.retention:
+        notes.append(f"Check later prompts with {switch}=false and true. The file can remove reasoning to repair a failing prefix.")
+    if stop := chat.stops or chat.thinking_off_stops:
+        mode = "With thinking off" if stop == chat.thinking_off_stops else "With this template"
+        advice = "turn thinking off" if chat.can_think and not chat.stops_where([chat_template.OFF]) else "try another template with --template FILE"
+        notes.append(f"{mode}, the runtime can stop after a thought ({stop}), so {advice}.")
     kind = meta.llm_model_type.WhichOneof("model_type")
     if kind != TYPES[0] and not chat.calls and (kind == "minicpm5" or chat.tool_cases()):
         raise Refused(NOT_READ.format(kind))
@@ -186,8 +205,7 @@ def describe_chat(chat, tokenizer, meta, notes):
         notes.append(NO_TOOLS)
 
 
-FORGOTTEN = "The model does not see its earlier thoughts again, also not those in front of a call of a tool. The author's template shows some of them, and with it the runtime can stop with an error."
-STOPS = "With thoughts, the runtime can stop with an error at the end of an answer, for example behind {}."
+FORGOTTEN = "The file removes some earlier reasoning. It can insert empty thought markers, including before tool calls."
 OTHER_THOUGHTS = "The runtime writes {}, in another way than the library of the template's author. Turn thinking off where you offer tools."
 ONE_CALL = "With --type minicpm5 the runtime takes one call out of an answer and drops the text behind it. A second call is lost, and its arguments go into the first. Every value comes as a text, also a number."
 NOT_READ = "--type {} is not for this model: its chat template offers tools, and with that type the runtime does not read the calls that it writes. Leave --type out."

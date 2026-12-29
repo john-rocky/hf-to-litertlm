@@ -23,6 +23,7 @@ from test_original import run_model, tensors, write_original  # noqa: E402
 from fast import by_inputs, check_agreement, check_products, check_rounding, check_texts, spread, text_inputs  # noqa: E402
 from fast.check_file import File, tables  # noqa: E402
 from fast.check_rounding import compare_with_original, stored_by_place  # noqa: E402
+from fast.cores import Cores, Ended  # noqa: E402
 from fast.errors import Refused, Unusable  # noqa: E402
 from fast.hf_config import TYPES  # noqa: E402
 from fast.quantize import LEAST, block_scales, check_width  # noqa: E402
@@ -122,6 +123,67 @@ class Rounding(unittest.TestCase):
         self.assertTrue(np.isfinite(scales).all() and (scales > 0).all())
         self.assertFalse(stored[3].any())
         self.assertLess(np.abs(stored - w)[:, 40:70].mean(), 0.02)
+
+
+class Factor(unittest.TestCase):
+    def test_from_the_upper_half(self):
+        random = np.random.default_rng(42)
+        for n, block in ((64, 32), (2 * by_inputs.TILE + 13, 0), (by_inputs.TILE + 96, 32)):
+            x = random.standard_normal((130, n), dtype="f4")
+            x[:, :3] = 0
+            total = text_inputs.Sum(n)
+            total.add(x)
+            half = total.half
+            half[np.tril_indices(n, -1)] = np.nan
+            h = total.whole()
+            width = block or 1
+            blocks = np.argsort(-h.diagonal().reshape(-1, width).sum(1), kind="stable")
+            order = (blocks[:, None] * width + np.arange(width)).ravel()
+            h = h[np.ix_(order, order)]
+            size = h.diagonal().copy()
+            size[size <= 0] = 1
+            np.fill_diagonal(h, size + np.float32(0.1) * size.mean())
+            expected = np.linalg.cholesky(h[::-1, ::-1])[::-1, ::-1]
+            with tempfile.TemporaryDirectory() as folder:
+                path = Path(folder) / "root"
+                for count in (1, 2, 3, 5):
+                    with self.subTest(n=n, threads=count), ThreadPoolExecutor(count) as pool:
+                        total.half = half
+                        inputs = by_inputs.Inputs(total, block, 0.1, Cores(count).of(pool), path if count == 3 else None)
+                        self.assertIsNone(total.half)
+                        np.testing.assert_array_equal(inputs.order, order)
+                        np.testing.assert_array_equal(inputs.size, size)
+                        root = inputs.root
+                        if count == 3:
+                            self.assertIsNone(root)
+                            root = np.fromfile(path, "f4").reshape(n, n)
+                        self.assertEqual(root.dtype, np.dtype("f4"))
+                        self.assertTrue(root.flags.c_contiguous)
+                        self.assertFalse(np.tril(root, -1).any())
+                        if count == 1:
+                            np.testing.assert_allclose(root, expected, rtol=2e-6, atol=1e-7)
+                            first = root.tobytes()
+                        self.assertEqual(root.tobytes(), first)
+
+    def test_no_factor(self):
+        total = text_inputs.Sum(by_inputs.TILE + 2)
+        np.fill_diagonal(total.half, 1)
+        total.half[0, 1] = 2
+        with ThreadPoolExecutor(1) as pool, self.assertRaisesRegex(Unusable, "Could not factor .* Retry with --rounding plain"):
+            by_inputs.Inputs(total, 0, 0.1, Cores(1).of(pool))
+
+    def test_stopped_between_tiles(self):
+        cores, factor = Cores(2), np.linalg.cholesky
+
+        def stop(tile):
+            made = factor(tile)
+            cores.unwanted.set()
+            return made
+
+        with ThreadPoolExecutor(2) as pool, mock.patch.object(np.linalg, "cholesky", side_effect=stop) as seen:
+            with self.assertRaises(Ended):
+                by_inputs.Inputs(text_inputs.Sum(2 * by_inputs.TILE), 0, 0.1, cores.of(pool))
+            seen.assert_called_once()
 
 
 class Sums(unittest.TestCase):

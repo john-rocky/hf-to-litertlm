@@ -14,10 +14,11 @@ import numpy as np
 
 from . import forms, metadata, pack, read_hf
 from .chat_template import parts
-from .check_original import in_own_process
+from .check_original import in_own_process, lacks_room
 from .decoder import write_graph
 from .errors import Refused, Unusable
 from .record import Config, Matrix
+from .thought_rewind import outcome, rewind_failure
 
 SMALL = dict(layers=1, hidden=16, heads=1, kv_heads=1, head_dim=16, ffn=16, prefill_input="tokens", decode_input="tokens")
 LENGTHS = 16, 4, 1
@@ -38,14 +39,16 @@ class Ones(Matrix):
 
 
 @contextmanager
-def small_model(folder, config, template, kind="generic_model"):
+def small_model(folder, config, template, kind="generic_model", sections=None):
     """The path of a model of one small layer with this tokenizer, this template and this name of the type."""
     small = Config(**SMALL, vocab=config.vocab, cache=config.cache, theta=10000.0, norm_eps=1e-6)
     with tempfile.TemporaryDirectory(prefix="fast-template-") as place:
         path = Path(place) / "small.litertlm"
         form, _ = forms.choose(small, "llama", 8, None, None, [])
         weights = {name: Ones(shape) for name, shape in read_hf.shapes(small).items()}
-        pack.write_file(path, write_graph(small, form, LENGTHS), weights, metadata.describe(folder, small, template, kind)[0])
+        if sections is None:
+            sections = metadata.describe(folder, small, template, kind)[0]
+        pack.write_file(path, write_graph(small, form, LENGTHS), weights, sections)
         yield path
 
 
@@ -61,7 +64,7 @@ def tokens_of(folder, config, template, texts):
 
 
 def check_template(folder, config, template, chat, kind="generic_model"):
-    """Refuses a template that the runtime writes in another way than its author. Returns a sentence for the user; whether that is true for conversations with
+    """Check selected runtime renderings against normalized local prompts. Returns a sentence for the user; whether that is true for conversations with
     a tool as well, which alone are no reason to refuse the model; and the first talk with a tool and thoughts that the runtime writes in another way.
     With a named type the runtime takes calls out of an answer, declared or not, so there one other prompt with a tool refuses the type."""
     named = kind != metadata.TYPES[0]
@@ -71,14 +74,19 @@ def check_template(folder, config, template, chat, kind="generic_model"):
         return "not asked, because litert-lm is not installed: whether the runtime writes the prompts of this chat template as its author does", True, None
     with small_model(folder, config, template, kind) as path:
         cases = chat.cases()
-        with_tools, thoughts = (chat.tool_cases(every=named), chat.thought_cases(every=named)) if named or chat.offers_tools else ([], [])
-        written, error = in_own_process(__name__, path, data=json.dumps([(messages, context) for _, messages, context, _ in cases + with_tools + thoughts]))
+        # A switch can change only a tool prompt, and only the first turn may list the tools.
+        with_tools, thoughts = (chat.tool_cases(every=True), chat.thought_cases(every=named)) if named or chat.offers_tools else ([], [])
+        data = {"prompts": [(messages, context) for _, messages, context, _ in cases + with_tools + thoughts]}
+        if again := chat.read_again():
+            data.update(again=again, marks=chat.thought, template=chat.template)
+        result, error = in_own_process(__name__, path, data=json.dumps(data))
     if error:
         error = error.partition("Failed to apply template: ")[2] or error
         raise Refused(f"The released runtime can not use the chat template: {error}. Give another one with --template FILE.")
+    written, stop, *skips = result
     for (what, _, _, wanted), got in zip(cases, written):
         if got != wanted:
-            raise Refused(f"The released runtime writes the chat template in another way. For {what} it writes {got[:150]!r}, and the author's library {wanted[:150]!r}. Give another one with --template FILE.")
+            raise Refused(f"The released runtime writes the chat template in another way. For {what} it writes {got[:150]!r}, and the local check expected {wanted[:150]!r}. Give another one with --template FILE.")
     behind = len(cases) + len(with_tools)
     same = [wanted for *_, wanted in with_tools] == written[len(cases) : behind]
     other = next((what for (what, *_, wanted), got in zip(thoughts, written[behind:]) if got != wanted), None)
@@ -86,8 +94,12 @@ def check_template(folder, config, template, chat, kind="generic_model"):
         same = False  # there is no switch that a user could turn
     if named and not (same and other is None):
         raise Refused(f"--type {kind} is not for this model: the runtime writes its prompts with a tool in another way than the chat template's author. Leave --type out.")
+    rewind = outcome(stop, again, chat.excluded(again), skips[0] if skips else [])
+    if stop:
+        raise Refused(f"{rewind} Give another one with --template FILE.")
     tools = f", and {len(with_tools)} more with a tool" if with_tools and same else ""
-    return f"the released runtime writes all {len(cases)} prompts of the chat template as its author does{tools}; asked with a model of one small layer", same, other
+    rewind = ". " + rewind if rewind else ""
+    return f"the released runtime writes all {len(cases)} normalized test prompts as expected{tools} on a one-layer model{rewind}", same, other
 
 
 def as_handed_over(message):
@@ -95,14 +107,8 @@ def as_handed_over(message):
     return parts([message])[0] if message["role"] == "tool" else message
 
 
-def main(path, what="prompts"):
-    import litert_lm as lm
 
-    if what == "tokens":
-        with tempfile.TemporaryDirectory(prefix="fast-template-") as cache, lm.Engine(path, backend=lm.Backend.CPU(), max_num_tokens=512, cache_dir=cache) as engine:
-            print(json.dumps([engine.tokenize(text) for text in json.load(sys.stdin)]))
-        return
-
+def prompt_writer(engine, lm):
     class Given(lm.Tool):
         """A tool that is only described; nothing calls it here."""
 
@@ -115,19 +121,78 @@ def main(path, what="prompts"):
         def execute(self, param):
             return None
 
+    def write(messages, context, template=None):
+        thinking = lm.ThinkingConfig(context["enable_thinking"]) if "enable_thinking" in context else None
+        tools, messages = [Given(x) for x in context.get("tools", [])], [as_handed_over(m) for m in messages]
+        with engine.create_conversation(messages=messages[:-1], thinking_config=thinking, tools=tools or None, chat_template=template) as talk:
+            return talk.render_message_to_string(messages[-1])
+
+    return write
+
+
+def runtime_stop(engine, lm, cases, marks, template):
+    """The first of these talks in which the two texts of the runtime itself do not fit. Its call for a text always asks for an answer too, so a line in front of the template takes that back."""
+    write = prompt_writer(engine, lm)
+    finished = "{% set add_generation_prompt = false %}" + template
+
+    def prompt(messages, ask, context):
+        return write(messages, context, template if ask else finished)
+
+    short = []
+    for case in cases:
+        try:
+            if stop := rewind_failure([case], marks, prompt, ()):
+                return stop, short
+        except RuntimeError as error:
+            if not lacks_room(error):
+                return f"Template error for {case[0]} in the thought check. {error}", short
+            short.append(case[0])
+    return None, short
+
+
+def tokenizer_pipe(engine, lm):
+    """Keep the tokenizer open for the changing prompts and replies of ask."""
+    for line in sys.stdin:
+        action, value = json.loads(line)
+        try:
+            if action == "check":
+                template, think, question = value
+                with engine.create_conversation(chat_template=template, extra_context={"enable_thinking": think},
+                                                thinking_config=lm.ThinkingConfig(enable_thinking=think)) as talk:
+                    result = talk.render_message_to_string(parts([{"role": "user", "content": question}])[0])
+            else:
+                result = getattr(engine, action)(value)
+        except (RuntimeError, ValueError, UnicodeError):
+            print(json.dumps({"error": True}), flush=True)
+        else:
+            print(json.dumps({"value": result}), flush=True)
+
+
+def main(path, what="prompts"):
+    import litert_lm as lm
+
+    if what == "tokens":
+        with tempfile.TemporaryDirectory(prefix="fast-template-") as cache, lm.Engine(path, backend=lm.Backend.CPU(), max_num_tokens=512, cache_dir=cache) as engine:
+            print(json.dumps([engine.tokenize(text) for text in json.load(sys.stdin)]))
+        return
+    if what == "tokenizer":
+        with lm.Engine(path, backend=lm.Backend.CPU(thread_count=1), max_num_tokens=512, cache_dir=str(Path(path).parent)) as engine:
+            tokenizer_pipe(engine, lm)
+        return
+
+    data = json.load(sys.stdin)
     prompts = []
     with tempfile.TemporaryDirectory(prefix="fast-template-") as cache, lm.Engine(path, backend=lm.Backend.CPU(), max_num_tokens=512, cache_dir=cache) as engine:
-        for messages, context in json.load(sys.stdin):
-            thinking = lm.ThinkingConfig(context["enable_thinking"]) if "enable_thinking" in context else None
-            tools, messages = [Given(x) for x in context.get("tools", [])], [as_handed_over(m) for m in messages]
+        write = prompt_writer(engine, lm)
+        for messages, context in data["prompts"]:
             try:
-                with engine.create_conversation(messages=messages[:-1], thinking_config=thinking, tools=tools or None) as talk:
-                    prompts.append(talk.render_message_to_string(messages[-1]))
+                prompts.append(write(messages, context))
             except RuntimeError as error:
-                if not tools:
+                if not context.get("tools"):
                     raise
                 prompts.append(f"an error, {error}")
-    print(json.dumps(prompts))
+        stop, short = runtime_stop(engine, lm, data["again"], data["marks"], data["template"]) if data.get("again") else (None, [])
+    print(json.dumps([prompts, stop, short]))
 
 
 if __name__ == "__main__":

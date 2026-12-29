@@ -25,7 +25,7 @@ from .cores import Cores, ahead, several
 from .errors import Unusable
 from .quantize import LARGEST_BLOCK_SCALE, LEAST, LEAST_BLOCK_SCALE, Rounded, as_stored, check_width, rounded, weights_per_scale
 from .record import Matrix
-from .text_inputs import GROUPS, Reading
+from .text_inputs import GROUPS, Reading, Sum
 
 # Fractions of the largest adjusted weight magnitude divided by seven, with a floor on the magnitude.
 PARTS = np.array([1.0, 0.94, 0.88, 0.82, 0.76, 0.7, 0.64, 0.58, 0.52], "f4")
@@ -38,25 +38,93 @@ FACTORS = np.array([0.9, 1.0, 1.1], "f4")
 # Fraction of the mean diagonal added to each diagonal entry of H: at least, at most.
 DOUBT = 0.1, 1.0
 AT_ONCE = 4  # groups of matrices that are rounded at the same time
+TILE = 384  # the same at every thread count: it sets the order of the sums
+
+
+def lower(tiles):
+    return ((i, j) for i in tiles for j in tiles if j.start <= i.start)
+
+
+def cholesky(a, tiles, each):
+    """Replace the lower half of a with its factor. Finish one column of tiles before subtracting its products from the rest."""
+
+    def diagonal(k):
+        a[k, k] = np.linalg.cholesky(a[k, k])
+        if k.stop < len(a):
+            return np.linalg.inv(a[k, k]).T
+
+    def panel(i):
+        a[i, k] = a[i, k] @ back
+
+    def behind(pair):
+        i, j = pair
+        a[i, j] -= a[i, k] @ a[j, k].T
+
+    for at, k in enumerate(tiles):
+        back = next(each(diagonal, [k]))
+        rest = tiles[at + 1 :]
+        list(each(panel, rest))
+        list(each(behind, lower(rest)))
+
+
+def reversed_root(a, tiles, each, root_file):
+    """Reverse both axes. The diagonal tiles already have zeros above the diagonal, the tiles above them were never touched."""
+    n = len(a)
+
+    def copy(i):
+        root[n - i.stop : n - i.start, n - i.stop :] = a[i, : i.stop][::-1, ::-1]
+
+    if root_file is None:
+        root = np.zeros((n, n), "f4")
+        list(each(copy, tiles))
+        return root
+
+    def write(i):
+        rows = np.zeros((i.stop - i.start, n), "f4")
+        rows[:, n - i.stop :] = a[i, : i.stop][::-1, ::-1]
+        rows.tofile(file)
+
+    with root_file.open("wb") as file:
+        for i in reversed(tiles):
+            next(each(write, [i]))
 
 
 class Inputs:
     """What the rounding needs to know about the inputs of a group of matrices: the order of the columns, and R."""
 
-    def __init__(self, h, block, doubt):
-        self.block, size = block, h.diagonal()
-        width = block or 1
-        blocks = np.argsort(-size.reshape(-1, width).sum(1), kind="stable")
-        self.blocks, self.order = blocks, (blocks[:, None] * width + np.arange(width)).ravel()
-        h = h[np.ix_(self.order, self.order)]
-        size = h.diagonal().copy()
-        size[size <= 0] = 1  # a column that never got an input
-        self.size = size
-        np.fill_diagonal(h, size + np.float32(doubt) * size.mean())
+    def __init__(self, h, block, doubt, pool=None, root_file=None):
+        each = pool.map if pool is not None else map
+        self.block = block
+        raised = next(each(self.arrange, [h], [doubt]))
+        n, order = len(raised), self.order[::-1]
+        tiles = [slice(i, min(i + TILE, n)) for i in range(0, n, TILE)]
+        a = np.empty((n, n), "f8")
+
+        def fill(pair):
+            i, j = pair
+            rows, columns = order[i], order[j]
+            a[i, j] = h.part(rows, columns) if isinstance(h, Sum) else h[np.ix_(rows, columns)]
+            if i == j:
+                np.fill_diagonal(a[i, i], raised[::-1][i])
+
+        list(each(fill, lower(tiles)))
+        if isinstance(h, Sum):
+            h.half = None
         try:
-            self.root = np.linalg.cholesky(h[::-1, ::-1])[::-1, ::-1].astype("f4", order="C")
+            cholesky(a, tiles, each)
         except np.linalg.LinAlgError:
             raise Unusable("Could not factor the matrix of input statistics for text rounding. Retry with --rounding plain.") from None
+        self.root = reversed_root(a, tiles, each, root_file)
+
+    def arrange(self, h, doubt):
+        """Keep the original precision and order when raising the diagonal."""
+        size, width = h.diagonal(), self.block or 1
+        blocks = np.argsort(-size.reshape(-1, width).sum(1), kind="stable")
+        self.blocks, self.order = blocks, (blocks[:, None] * width + np.arange(width)).ravel()
+        size = size[self.order]
+        size[size <= 0] = 1  # a column that never got an input
+        self.size = size
+        return size + np.float32(doubt) * size.mean()
 
 
 def try_scales(w, owed, root, scale, step=STEP):
@@ -81,9 +149,13 @@ def try_scales(w, owed, root, scale, step=STEP):
             codes_error *= codes_error
             error += codes_error
             if j + 1 < z:
-                left[j + 1 : z] += d * root[j, j + 1 : z, None, None]
+                # The columns behind this one have no codes yet. Use their space for the products.
+                part = codes[j + 1 : z]
+                np.multiply(d, root[j, j + 1 : z, None, None], out=part)
+                left[j + 1 : z] += part
         if z < n:
-            left[z:] += (root[a:z, z:].T @ lost[: z - a].reshape(z - a, -1)).reshape(left[z:].shape)
+            np.matmul(root[a:z, z:].T, lost[: z - a].reshape(z - a, -1), out=codes[z:].reshape(n - z, -1))
+            left[z:] += codes[z:]
     return codes, error
 
 
@@ -129,7 +201,7 @@ def rows_in_order(w, inputs):
     if not block:
         return whole_rows(w, inputs)
     w = w[:, inputs.order]
-    owed, codes = np.zeros_like(w), np.empty(w.shape, "i1")
+    owed, codes = np.zeros(w.shape, "f4"), np.empty(w.shape, "i1")
     scales = np.empty((len(w), len(inputs.blocks)), "f4")
     step = BATCH * block
     for a in range(0, w.shape[1], step):
@@ -150,9 +222,10 @@ def whole_rows(w, inputs):
     w = np.ascontiguousarray(w[:, inputs.order].T)
     plain = np.maximum(np.abs(w).max(0), LEAST) / np.float32(7)
     best, least = plain, np.full(len(plain), np.inf, "f4")
+    d = np.empty_like(w)
     for clip in CLIPS:
         scale = plain * clip
-        d = w / scale
+        np.divide(w, scale, out=d)
         np.clip(np.rint(d, out=d), -8, 7, out=d)
         d *= scale
         d -= w
@@ -267,16 +340,18 @@ def rounded_by_inputs(original, pieces, pool, folder, tell, scales="32", table=8
                 else:
                     total.save(sums, waiting.setdefault(first, sums.seek(0, 2)))
 
+    def turned(total):
+        h, total.half = total.whole(), None
+        return spread.spread_sums(h, original.config.norm_groups)
+
     def factored(group, name, total, root_file):
         passes = sum(w is weights[name] for other, w in weights.items() if other != "embed")  # more than one where the layers run twice
-        h, total.half = total.whole(), None
+        amount = doubt(len(total.half), tokens * passes)
+        shared = cores.of(pool)
         if reader and group not in spread.BEHIND:  # what goes into o and down is the same as before
-            h = spread.spread_sums(h, original.config.norm_groups)
-        inputs = Inputs(h, weights_per_scale(scales, name), doubt(len(h), tokens * passes))
-        if root_file is not None:
-            inputs.root.tofile(root_file)
-            inputs.root = None
-        return inputs
+            total = next(shared.map(turned, [total]))
+        # The caller waits for the tiles without holding a core, even when there is only one.
+        return Inputs(total, weights_per_scale(scales, name), amount, shared, root_file)
 
     def round_one(found):
         """The names of a group, its block, and codes and scales of each of its matrices."""
@@ -284,7 +359,7 @@ def rounded_by_inputs(original, pieces, pool, folder, tell, scales="32", table=8
         root_file = Path(scratch) / f"root.{layer}.{group}" if jobs is not pool else None
         with factor:  # one at a time: it takes several times the memory of the sum
             tell(f"rounding {group} of layer {layer + 1}" if layer is not None else "rounding the matrix that gives the scores")
-            inputs = next(cores.of(pool).map(factored, [group], [names[0]], [total], [root_file]))
+            inputs = factored(group, names[0], total, root_file)
         products = list(round_group([weights[name] for name in names], inputs, cores.of(jobs), root_file=root_file))
         if root_file is not None:
             root_file.unlink()

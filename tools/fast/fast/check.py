@@ -199,7 +199,7 @@ def _lines(old, new, gpu, threads, original=None, *, checked_embedder=False, no_
     yield "weights", compare_weights(old, new, threads, checked_embedder=checked_embedder)
     if line := _pictures(old.path, new.path):
         yield "pictures", line
-    paths = Path(old.path).resolve(), Path(new.path).resolve()
+    paths = Path(old.path).absolute(), Path(new.path).absolute()
 
     def cpu_advice(line):
         if line.passed is False and "now" not in line.details and [source_of_angles(file.decoder) for file in (old, new)] == ["COS", "table"]:

@@ -61,12 +61,12 @@ Where `model` cannot take a model, such as one with a mixture of experts, it say
 
 - For an Android phone, add `--path opencl` to the `file` command. For a CPU, add `--path cpu`, and time with `--backend cpu` instead of `gpu`. Time both files on the machine they are for.
 - LiteRT-LM 0.20.0 or later opens most new files. Files with experts need 0.21.0; so do LFM3 files on a GPU. `look` and `file` print the oldest version that opens yours.
-- With thinking switched off, a model can still write a thought. With a file from `model`, LiteRT-LM 0.21.0 can then end the message with the error `The new rendered string ...`. In Python, create the conversation with `filter_channel_content_from_kv_cache=False` to get such a reply.
+- After a model's thought, LiteRT-LM 0.21.0 can end a message with the error `The new rendered string ...`, even with thinking off. A file from this version of `model` avoids this, or `model` says that it cannot. With any other file, create the conversation in Python with `filter_channel_content_from_kv_cache=False`.
 - Keep the old file, and time both again after an update of LiteRT-LM. The new steps were chosen by timings with 0.21.0.
 
 `file` compares the weights of both files and then runs both on your CPU. Their scores for the next token have to agree to about one part in ten thousand, and the new file has to do small tasks as well as the old one. A long reply can still take other words at some point.
 
-With `--gpu`, `file` and `test` also run the check on your GPU. Without it, and always in `model`, your GPU only opens the new file and writes a short reply. `--no-gpu` skips that, for example while you time something.
+With `--gpu`, `file` and `test` also run the check on your GPU. Without it, and always in `model`, your GPU only opens the new file and writes a short reply. `--no-gpu` skips that, for example during a timing.
 
 ## All commands
 
@@ -76,6 +76,7 @@ With `--gpu`, `file` and `test` also run the check on your GPU. Without it, and 
 | `file OLD NEW` | writes the faster file and checks it |
 | `test OLD NEW` | checks a new file again; `OLD` can also be the original model's folder |
 | `model MODEL NEW --bits 4` | writes a file with 4 bits (or 8) from the original model, a folder or its name on Hugging Face: [which models](#from-the-original-model). `--rounding text` (4 bits), also with `--spread`: [smaller](SMALLER.md) |
+| `ask`, `compare` | does a file still answer as many questions right? [How to count](SMALLER.md#before-the-new-file-replaces-another) |
 | `pieces`, `read`, `compare` | has a file lost a language, or the thread in a longer text? [How to look](LANGUAGES.md) |
 | `replace OLD NEW OUT` | when a new file with the same main graph and chat template takes the name of a published one: `OUT` is `NEW`, laid out so that a download of `OLD` that broke off can go on with it. `replace --help` names the one exception |
 
@@ -93,7 +94,7 @@ Rarely needed options of `file`:
 | 3 | not a model for this tool, or nothing in it that it can change; from `replace`: the new file needs another name. No file is written |
 | 4 | a fault of this tool |
 
-`compare` has [exit codes of its own](LANGUAGES.md). If you stop `file` during its checks, it prints the `test` command that repeats them. Where a printed command begins with `python` and you use uv, write `uv run` in its place. `look` and `test` take `--json`; `file`, `model`, `compare` and `replace` take it with a file name.
+`compare` has its own, for [right answers](SMALLER.md#before-the-new-file-replaces-another) and [languages](LANGUAGES.md). If you stop `file` during its checks, it prints the `test` command that repeats them. With uv, write `uv run` where a printed command says `python`. `look` and `test` take `--json`; `file`, `model`, `compare` and `replace` take it with a file name.
 
 ## Other pages
 
