@@ -11,9 +11,12 @@ from .model import (
     OP, TYPE, Error, Model, append_buffer, append_tensor, code, fixed, items, name, op_name,
     operation, payload_size, shape, staging, write_verified,
 )
+from .weights import execution_model, weight_session
 from .runtime import CpuRunner, FLOAT_TYPES, FP16_MAX, NUMPY_TYPES, matched, output_metrics
 
-MIN_ROOT_INPUT = 1.6e-5
+from .segments import invocations
+
+MIN_ROOT_INPUT = 1.6e-5  # Existing norm/GPU margin. ARM CPU checks use the half normal limit.
 
 
 @dataclass
@@ -89,21 +92,21 @@ def _normalized_axes(axes, rank):
     return tuple(sorted({i % rank for i in axes}))
 
 
-def trace(source, cases_by_signature, *, sums=False):
+def trace(source, cases_by_signature, *, sums=False, observe=None):
     results = defaultdict(Trace)
     for key, cases in cases_by_signature.items():
         if not cases:
             continue
         signature = source.signatures[key]
-        runner = CpuRunner(source, signature, preserve=True)
         graph = source.model.subgraphs[signature.graph]
-        reductions = defaultdict(list)
+        reductions = {}
         for op in graph.operators:
-            if not sums and _kind(source.model, op) != OP.MEAN:
+            kind = _kind(source.model, op)
+            if kind != OP.MEAN and not (sums and kind == OP.SUM):
                 continue
             axes = _axes(source.model, graph, op)
-            if axes is not None:
-                reductions[int(op.inputs[0])].append((int(op.outputs[0]), axes))
+            # Both inputs are available in the block that produces the result.
+            reductions[int(op.outputs[0])] = (int(op.inputs[0]), axes, int(op.inputs[1]))
         stats = results[signature.graph]
         graph_inputs = set(items(graph.inputs))
         constants = {}
@@ -114,29 +117,35 @@ def trace(source, cases_by_signature, *, sums=False):
             dtype = NUMPY_TYPES.get(tensor.type)
             data = source.model.buffers[tensor.buffer].data
             if (dtype is not None and payload_size(data)
-                    and not tensor.isVariable and index not in graph_inputs and index not in reductions):
+                    and not tensor.isVariable and index not in graph_inputs):
                 constants[index] = np.frombuffer(data, dtype=dtype.newbyteorder("<"))
             else:
                 live.append(index)
         for index, value in constants.items():
             stats.ranges.setdefault(index, Range()).add(value)
-        for case, values in cases:
-            runner.invoke(values)
-            for index in live:
+        for case, runner, indices, available in invocations(source, signature, cases, live):
+            if observe is not None:
+                observe(key, case, runner, available)
+            for index in indices:
                 try:
                     value = runner.tensor_view(index)
                 except (ValueError, RuntimeError):
                     stats.unread.add(index)
                     continue
                 stats.ranges.setdefault(index, Range()).add(value, case.path)
-                for output, axes in reductions.get(index, ()):
+                if index in reductions:
+                    operand, axes, axis_index = reductions[index]
+                    value = runner.tensor_view(operand)
+                    if axes is None:
+                        axes = tuple(map(int, runner.tensor(axis_index).flat))
                     axes = _normalized_axes(axes, value.ndim)
                     if axes:
                         # Absolute sum bounds any accumulation order in the reduction.
                         subtotal = np.sum(np.abs(value), axis=axes, dtype=np.float64)
                         bound = float(subtotal.max(initial=0))
-                        stats.reductions[output] = max(stats.reductions.get(output, 0), bound)
+                        stats.reductions[index] = max(stats.reductions.get(index, 0), bound)
                 del value
+            del runner
     return results
 
 
@@ -258,7 +267,7 @@ class Matcher:
         return name(self.graph.tensors[index].name) or f"square_{index}"
 
     def match(self, square):
-        return self._match_full(square) or self._match_path(square)
+        return self._match_full(square) or self.square_path(square)
 
     def _match_full(self, square):
         model, graph = self.model, self.graph
@@ -347,7 +356,7 @@ class Matcher:
             return None, None
         return other[0], _constant(self.model, self.graph, other[0], TYPE.FLOAT32, "<f4")
 
-    def _match_path(self, square):
+    def square_path(self, square, *, cpu=False):
         model, graph = self.model, self.graph
         first = self.square_input(square)
         if first is None or not _plain(square):
@@ -369,6 +378,9 @@ class Matcher:
             kind = _kind(model, op)
             if kind == OP.RESHAPE and op.inputs[0] == index:
                 pass
+            elif cpu and reductions and add is None and kind == OP.MUL and list(op.inputs).count(index) == 1:
+                # A mask correction (total length / valid length) can be dynamic.
+                pending_sum = False
             elif pending_sum:
                 if kind != OP.MUL:
                     return None
@@ -387,7 +399,7 @@ class Matcher:
                     return None
                 add = op
             elif kind in (OP.RSQRT, OP.SQRT) and len(op.inputs) == 1:
-                if None in self.users[op.outputs[0]]:
+                if not cpu and None in self.users[op.outputs[0]]:
                     return None
                 break
             else:
@@ -533,12 +545,14 @@ def _rewrite(model, graph, site, bounds, exponent, before, after, tag):
     bounds.linear = tuple(scaled if i == site.base else i for i in bounds.linear)
 
 
-def normalize(src, dst, cases, margin=2, prefer_overflow=False):
+@weight_session()
+def normalize(src, dst, cases, margin=2, prefer_overflow=False, *, check_cases=()):
     source = Model(src)
     if source.model.externalBuffers or source.model.externalBufferGroups:
         raise Error("Export weights into the TFLite file before using norm")
     picked = matched(source, cases)
-    measured = trace(source, picked, sums=True)
+    reference_model = execution_model(source, "cpu16")
+    measured = trace(reference_model, picked, sums=True)
     summaries, checks = [], []
     explicit_squares = 0
     with staging(dst, [src, *(case.path for case in cases)]) as temporary:
@@ -584,6 +598,8 @@ def normalize(src, dst, cases, margin=2, prefer_overflow=False):
             suffix = f" ({details})" if details else ""
             raise Error("Supply representative cases that require rescaling a normalization" + suffix)
         output = write_verified(temporary, source.model, source.archive())
+        size = len(output.data)
+        output = execution_model(output, "cpu16")
         verified = trace(output, matched(output, cases), sums=True)
         for row, (square, bounds) in zip(summaries, checks):
             stats = verified[row["graph"]]
@@ -597,10 +613,10 @@ def normalize(src, dst, cases, margin=2, prefer_overflow=False):
                         max(stats.ranges[i].maximum for i in (bounds.root, bounds.raw_root)) > FP16_MAX) or
                     (row["root_after"] <= MIN_ROOT_INPUT and not prefer_overflow)):
                 raise Error(message)
-        for key, selected in picked.items():
+        for key, selected in matched(source, [*cases, *check_cases]).items():
             if not selected:
                 continue
-            before = CpuRunner(source, source.signatures[key], reference=True)
+            before = CpuRunner(reference_model, source.signatures[key], reference=True)
             after = CpuRunner(output, output.signatures[key], reference=True)
             for _, values in selected:
                 references, candidates = before.call(values), after.call(values)
@@ -608,5 +624,4 @@ def normalize(src, dst, cases, margin=2, prefer_overflow=False):
                     db, _, _, _, _ = output_metrics(reference, candidates[label])
                     if db < 60:
                         raise Error(f"Keep the source because norm changed output {label!r} below 60 dB")
-        size = len(output.data)
     return {"bytes": size, "norms": summaries}

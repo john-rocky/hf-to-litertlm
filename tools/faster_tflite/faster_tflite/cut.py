@@ -809,12 +809,13 @@ def compare_cut(base, short, cases, signature=None, *, reference=False, answers=
     return rows
 
 
-def compare_on_random_inputs(base, short, key, old, axes, fills, min_db):
+def compare_on_random_inputs(base, short, key, old, axes, fills, min_db, *, details=None):
     """Compare both forms on random inputs with `fills` real entries, the most first.
 
     Returns the rows and the most real entries up to which the answers agree, or 0 if random inputs do not show any.
     A file does not say whether its mask multiplies or adds, so both kinds are tried. Agreement counts only when
     every output that the model computes has changed with the input, in the entries that are compared.
+    For auto, put fresh cases at the chosen limit and any probe diagnostics in details.
     """
     source, small, tried, partial = Model(base), Model(short), [], []
     signature, target = source.signatures[key], small.signatures[key]
@@ -830,8 +831,11 @@ def compare_on_random_inputs(base, short, key, old, axes, fills, min_db):
         if j in small_unknown:
             unknown.add(i)
 
+    def samples(fills, additive):
+        return random_cases(source, signature, moved, fills, additive=additive, ranges=(sizes, unknown))
+
     def run(fills, additive, answers=None):
-        cases = random_cases(source, signature, moved, fills, additive=additive, ranges=(sizes, unknown))
+        cases = samples(fills, additive)
         rows, size = compare_cut(base, short, cases, key, answers=answers), len(signature.outputs)
         return rows, [all(row[2][0] >= min_db for row in rows[i:i + size]) for i in range(0, len(rows), size)]
 
@@ -839,18 +843,44 @@ def compare_on_random_inputs(base, short, key, old, axes, fills, min_db):
         shared = tuple(map(slice, map(min, one.shape, other.shape)))
         return not np.array_equal(one[shared], other[shared])
 
+    def result(rows, limit, additive, reason=None):
+        if details is not None:
+            details["reason"] = reason
+            counts = fills if limit == fills[0] else (limit, max(1, limit * 3 // 4))
+            details["cases"] = samples(counts, additive) if limit else []
+        return rows, limit
+
+    def probe(counts, additive):
+        answers = {}
+        rows, good = run(counts, additive, answers)
+        reason = None
+        if any(metrics[2] for _, _, metrics in rows):
+            reason = "non-finite reference"
+        elif not computed:
+            reason = "no computed outputs"
+        else:
+            for label in sorted(computed):
+                if not changed(*answers[label]):
+                    why = "all zero" if not any(np.any(a) for a in answers[label]) else "unchanged"
+                    reason = f"{label} {why}"
+                    break
+        if details is not None and reason:
+            mask = "additive mask" if additive else "0/1 mask" if floats else "random inputs"
+            details.setdefault("skipped", []).append(f"{mask} ({reason})")
+        return rows, good, reason
+
     floats = any(graph.tensors[i].type in (TYPE.FLOAT16, TYPE.FLOAT32) for i in mask_inputs(graph, signature, moved, sizes.keys() | unknown))
     for additive in (False, True) if floats else (False,):
-        answers = {}
-        rows, good = run(fills, additive, answers)
-        if computed and all(changed(*answers[label]) for label in computed):
+        rows, good, reason = probe(fills, additive)
+        if not reason:
             if all(good):
-                return rows, fills[0]
+                return result(rows, fills[0], additive)
             if good[-1]:
                 partial.append((additive, rows))
-        tried.append(rows)
+        tried.append((rows, additive, reason))
 
-    best = 0, max(tried, key=lambda rows: min((row[2][0] for row in rows), default=0))
+    rows, additive, reason = max(tried, key=lambda t: (not t[2], min((r[2][0] for r in t[0]), default=0)))
+    best = 0, rows, additive, reason
     for additive, rows in partial:  # the end of the input matters, so find how much of it has to stay free
         most, too_many = fills[-1], fills[0]
         while too_many - most > 1:
@@ -858,5 +888,13 @@ def compare_on_random_inputs(base, short, key, old, axes, fills, min_db):
             more, passed = run((middle,), additive)
             rows += more
             most, too_many = (middle, too_many) if passed[0] else (most, middle)
-        best = max(best, (most, rows), key=lambda found: found[0])
-    return best[1], best[0]
+        if most > best[0]:
+            # A count tested second uses a different seed when it becomes the
+            # first case. Check both cases at the proposed limit before reporting it.
+            more, passed, reason = probe((most, max(1, most * 3 // 4)), additive)
+            rows += more
+            if not reason and all(passed):
+                best = most, rows, additive, None
+            elif not best[0] and rows is best[1]:
+                best = 0, rows, additive, reason
+    return result(best[1], best[0], best[2], best[3])

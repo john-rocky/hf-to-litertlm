@@ -6,7 +6,6 @@ from datetime import datetime, timezone
 import json
 import math
 from pathlib import Path
-import shlex
 import statistics
 import sys
 import tempfile
@@ -14,16 +13,23 @@ from time import perf_counter
 import zipfile
 
 from . import Buckets
+from .auto import auto, tool_command
+from .worker import isolated
 from .cut import compare_cut, compare_on_random_inputs, cut, suggestions
+from .deconv import ComparisonFailed, deconv, multiply_adds
+from .fuse import DEFAULT_PARTS, candidate_parts, fuse, print_result
+from .half_cpu import native
 from .model import (
     OP, TYPE, TYPE_NAMES, Buffers, Error, Model, code, ensure_destination, fixed, items, name, op_name,
-    payload_size, publish, shape, staging,
+    CPU16_VALUE, NO_PAIR, PRECISION_KEY, has_cpu16, mark_cpu16, payload_size, publish, shape, small_weights, staging,
 )
 from .norm import MIN_ROOT_INPUT, Matcher, normalize, trace
 from .probe import random_values
+from .roots import protect
+from .weights import execution_model, weight_session
 from .runtime import (
     FP16_MAX, Case, CompiledRunner, CpuRunner, case_selectors, compile_model, delegation, gpu_available,
-    input_values, load_cases, matched, output_metrics,
+    input_values, load_cases, matched, output_metrics, split_cases,
 )
 from .transforms import (
     constant_matmuls, convert_weights, fully_connect, join, lift, mean, rank3_sites, split,
@@ -115,7 +121,7 @@ def _weights(model):
         print(f"  {shared:,} weight bytes are already shared across subgraphs.")
     if f32_ops:
         print(f"Float32 weights on {', '.join(sorted(f32_ops))}.")
-        print("  Try half for storage or int8 for CPU throughput and verify with check.")
+        print("  Try half for storage" + ("" if has_cpu16(model) else " or int8 for CPU throughput") + " and verify with check.")
 
 
 def _gpu_summary(report):
@@ -147,7 +153,6 @@ def _show_cuts(source):
     src = str(source.path)
     if src.startswith("-"):
         src = "./" + src
-    tool = sys.argv[0] if Path(sys.argv[0]).name == "faster.py" else "faster.py"
     number = 0
     for signature, old, new, axes, explicit in suggestions(source):
         while True:
@@ -156,7 +161,7 @@ def _show_cuts(source):
             destinations = (Path(stem + suffix) for suffix in (".tflite", ".unchecked.tflite"))
             if not any(path.exists() or path.is_symlink() for path in destinations):
                 break
-        command = ["uv", "run", tool, "cut", src, f"{stem}.tflite", f"{old}={new}"]
+        command = ["cut", src, f"{stem}.tflite", f"{old}={new}"]
         if len(source.signatures) > 1:
             key = signature.key
             command.extend([f"--signature={key}"] if key.startswith("-") else ["--signature", key])
@@ -166,7 +171,7 @@ def _show_cuts(source):
                 command.extend(f"--axis={label}" for label in labels)
             else:
                 command.extend(["--axis", *labels])
-        print(f"cut can shorten {old} ({', '.join(labels)}): {shlex.join(command)}")
+        print(f"cut can shorten {old} ({', '.join(labels)}): {tool_command(*command)}")
     if number:
         print("  Change the second number to the length that you need. cut compares the answers of both forms.")
 
@@ -175,6 +180,10 @@ def look(args):
     source = Model(args.file)
     model = source.model
     print(f"{Path(args.file).name} {len(source.data):,} bytes, {len(model.subgraphs)} subgraph(s)")
+    if has_cpu16(model):
+        print(f"cpu16 metadata {PRECISION_KEY}={CPU16_VALUE.decode()}")
+        if small_weights(model):
+            print(f"WARNING: {NO_PAIR}.")
     for key, signature in source.signatures.items():
         graph = model.subgraphs[signature.graph]
         print(f"Signature {key if signature.named else key + ' (unnamed)'}")
@@ -183,6 +192,10 @@ def look(args):
                 print(f"  {heading} {_row(label, graph.tensors[index])}")
     ops = Counter(op_name(model, op) for graph in model.subgraphs for op in graph.operators)
     print(f"Operators {_operator_counts(ops)}")
+    if ops["TRANSPOSE_CONV"]:
+        part, total = multiply_adds(model)
+        share = f"{part / total:.2%}" if total else "unknown share"
+        print(f"TRANSPOSE_CONV {share} of multiply-adds at declared shapes, on ARM CPUs try deconv.")
     _weights(model)
 
     if len(source.signatures) == 1:
@@ -208,7 +221,15 @@ def look(args):
 
     scaled_sums = {}
     matchers = [Matcher(model, graph) for graph in model.subgraphs]
+    entry_graphs = {signature.graph for signature in source.signatures.values()}
     for gi, graph in enumerate(model.subgraphs):
+        if gi in entry_graphs:
+            parts = list(candidate_parts(model, graph))
+            if any(site.kind == "LayerNorm" for site in matchers[gi].norms()):
+                parts.append("layernorm")
+            if parts:
+                print(f"Graph {gi} has possible transformer fusion sites.")
+                print(f"  Try fuse --parts {','.join(parts)}, then use check and time on the target GPU.")
         for oi, op in constant_matmuls(model, graph):
             output = op.outputs[0]
             label = name(graph.tensors[output].name) or f"#{output}"
@@ -321,9 +342,37 @@ def _same_input(reference, candidate):
     return memoryview(reference.reshape(-1)).cast("B") == memoryview(candidate.reshape(-1)).cast("B")
 
 
-def check(args):
+_SIMULATED = "Checking in simulated 16-bit floats. Check the new files on the device they are for."
+
+
+def _half_notice(simulated=False):
+    if simulated or not native():
+        print("Simulating cpu16 rounding at operator boundaries. Float32 kernels can miss errors "
+              "from ARM fusion and accumulation. Check accuracy and speed on the target device.")
+
+
+@weight_session()
+def check(args, *, references=None, cases=None):
+    tap = getattr(args, "tap", False)
+    if tap:
+        if args.backend.startswith("gpu"):
+            raise Error("--tap runs on the host CPU. Choose cpu or cpu16")
+        args.backend = "cpu16"
     base, left_keys = _source_signatures(args.base)
     candidate, right_keys = _source_signatures(args.fast)
+    if args.backend == "cpu" and has_cpu16(candidate.model):
+        if native():
+            print(f"{Path(args.fast).name} is marked for 16-bit floats, which this CPU uses. Checking as with --backend cpu16.")
+            args.backend = "cpu16"
+        else:
+            print("This CPU ignores the cpu16 mark and computes in 32-bit floats. "
+                  "Also run check --backend cpu16, which simulates 16-bit floats.")
+    if args.backend == "cpu16":
+        _half_notice(tap and small_weights(candidate.model))
+        if small_weights(candidate.model):
+            print(f"WARNING: {NO_PAIR}. One right result here proves nothing.")
+    base = execution_model(base, args.backend)
+    candidate = execution_model(candidate, args.backend, candidate=True)
     if set(left_keys) == set(right_keys):
         pairs = [(key, key) for key in left_keys]
     elif len(left_keys) == 1:
@@ -332,7 +381,8 @@ def check(args):
         pairs = [(key, right_keys[0]) for key in left_keys]
     else:
         raise Error("Use models with matching signature names or select FILE:signature on each side")
-    cases = load_cases(args.inputs) if args.inputs else []
+    if cases is None:
+        cases = load_cases(args.inputs) if args.inputs else []
     if not cases:
         print("Random inputs. Real ones (--inputs) tell more, above all after int8.")
     coverage = set()
@@ -346,36 +396,50 @@ def check(args):
     passed = True
     # In 16-bit floats, right answers measured 37 to 55 dB on a GPU and wrong ones less than 20.
     limit = args.min_db if args.min_db is not None else 30 if args.backend.endswith("16") else 60
-    compiled = compile_model(candidate.path, args.backend) if args.backend != "cpu" else None
+    compiled = compile_model(candidate.path, args.backend) if args.backend != "cpu" and not tap else None
     for left_key, right_key in pairs:
         left, right = base.signatures[left_key], candidate.signatures[right_key]
         if not left.outputs or set(left.outputs) != set(right.outputs) or set(left.inputs) != set(right.inputs):
-            if len(pairs) == 1:
-                raise Error("Supply models whose selected signatures have matching input and output names")
-            problems[left_key, right_key].append("input or output names differ")
-            continue
+            raise Error("Supply models whose selected signatures have matching input and output names "
+                        f"({left_key}/{right_key})")
         runners = None
         pair_cases = cases or [Case(Path(f"random inputs {seed + 1}"), random_values(base, left, seed=seed))
                                for seed in range(2)]
         for index, case in enumerate(pair_cases):
             selectors = case_selectors(case, base.signatures.keys() | candidate.signatures.keys()) if cases else set()
-            if selectors and not selectors & {left_key, right_key}:
+            if references is not None:
+                if (left_key, case.path) not in references:
+                    continue
+            elif (selectors and not selectors & {left_key, right_key}
+                  and not set(left.inputs) <= case.values.keys()):
                 continue
             try:
                 expected, actual = _case_pair(base, candidate, left, right, case)
             except Error as error:
+                # In a one-to-many comparison only the many side selects a
+                # particular pair. Never drop an explicitly selected case.
+                selected = right_key if len(right_keys) > 1 else left_key
+                if references is not None or selected in selectors:
+                    raise Error(f"Supply a matching case for {case.path}, signature {selected} ({error})") from error
                 problems[left_key, right_key].append(str(error))
                 continue
-            if runners is None:
+            if tap:
+                from .tap import compare
+                runners = True
+                base_answers, answers = compare(base, left, expected, candidate, right, actual,
+                                                f"{right_key}/{case.path.name}")
+            elif runners is None:
                 fast = (CpuRunner(candidate, right) if compiled is None
                         else CompiledRunner(candidate, right, args.backend, compiled))
                 if isinstance(fast, CompiledRunner) and fast.delegation is not None:
                     _gpu_summary(fast.delegation)
-                runners = CpuRunner(base, left, reference=True), fast
-            reference, optimized = runners
-            if isinstance(optimized, CompiledRunner):
-                optimized.prepare(actual)
-            base_answers, answers = reference.call(expected), optimized.call(actual)
+                runners = (CpuRunner(base, left, reference=True) if references is None else None), fast
+            if not tap:
+                reference, optimized = runners
+                if isinstance(optimized, CompiledRunner):
+                    optimized.prepare(actual)
+                base_answers = reference.call(expected) if references is None else references[left_key, case.path]
+                answers = optimized.call(actual)
             coverage.add(index)
             if right.graph in norm_graphs:
                 range_cases[right_key][index] = (case, actual)
@@ -387,7 +451,7 @@ def check(args):
                 print(f"{left_key}/{right_key} {case.path.name} {label}  {db:.2f} dB  "
                       f"max_abs={difference:.7g}  nonfinite={base_bad}/{fast_bad}  argmax={argmax}  "
                       f"{'PASS' if good else 'FAIL'}")
-        if runners is None:
+        if runners is None and references is None:
             detail = problems[left_key, right_key]
             first = f" ({detail[0]})" if detail else ""
             raise Error(f"Supply a matching case for {left_key}/{right_key}{first}")
@@ -413,6 +477,115 @@ def _timing_report(path, data):
             raise Error("Retry the timing run because its round report did not verify")
 
 
+def _timing_graphs(argument, source, keys, cases, covered, backend, compiled):
+    graphs = []
+    for key in keys:
+        signature = source.signatures[key]
+        usable = []
+        for i, case in enumerate(cases):
+            selectors = case_selectors(case, source.signatures)
+            if selectors and key not in selectors and not signature.inputs.keys() <= case.values.keys():
+                continue
+            try:
+                values = input_values(source, signature, case.values)
+            except Error as error:
+                if key in selectors:
+                    raise Error(f"Supply a matching case for {case.path}, signature {key} ({error})") from error
+                continue
+            usable.append((str(case.path), values))
+            covered.add(i)
+        if not cases:
+            usable.append(("random inputs", random_values(source, signature)))
+        if not usable:
+            raise Error(f"Supply matching timing inputs for {argument} signature {key}")
+        runner = CompiledRunner(source, signature, backend, compiled, timing=True)
+        runner.prepare(usable[0][1])
+        row = {"file": str(source.path), "signature": key, "samples_ms": [], "cases": []}
+        if runner.delegation is not None:
+            row["delegation"] = runner.delegation
+        graphs.append((runner, usable, row))
+    return graphs
+
+
+def _time_round(graphs, round_index):
+    start = round_index % len(graphs)
+    for runner, usable, row in graphs[start:] + graphs[:start]:
+        label, values = usable[round_index % len(usable)]
+        runner.prepare(values)
+        before = perf_counter()
+        runner.call(values)
+        elapsed = (perf_counter() - before) * 1000
+        samples = row["samples_ms"]
+        samples.append(elapsed)
+        row["cases"].append(label)
+        row.update(median_ms=statistics.median(samples), min_ms=min(samples),
+                   first_ms=samples[0], last_ms=samples[-1])
+
+
+# XNNPACK packs the 16-bit copies of the weights, which the cache does not know, and ends the process.
+NO_CACHE = ("An ARM CPU can not compute in 16-bit floats with a weight cache (xnnpack_weight_cache_path): "
+            "LiteRT 2.5.0 then ends the whole app")
+
+
+def _share_run(path, keys, inputs, backend, rounds, shared):
+    """Time LiteRT compilation and measure peak RSS for one file and mode."""
+    import resource
+
+    cases = load_cases(inputs)
+    source = Model(path)
+    covered = set()
+    with tempfile.TemporaryDirectory(prefix="timing-") as directory:
+        cache = Path(directory) / "weights.cache"
+        start = perf_counter()
+        compiled = compile_model(path, backend, share=shared, cache_path=cache)
+        load_ms = (perf_counter() - start) * 1000
+        graphs = _timing_graphs(path, source, keys, cases, covered, backend, compiled)
+        for i in range(rounds):
+            _time_round(graphs, i)
+        peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        peak_mib = peak / (1024 ** 2 if sys.platform == "darwin" else 1024)
+        if sys.platform.startswith("linux"):
+            # ru_maxrss can include the parent's footprint before exec.
+            # VmHWM belongs to the current process image and is in KiB.
+            for line in Path("/proc/self/status").read_text().splitlines():
+                if line.startswith("VmHWM:"):
+                    peak_mib = int(line.split()[1]) / 1024
+                    break
+        rows = []
+        for _, _, row in graphs:
+            row.update(shared=shared, load_ms=load_ms, peak_rss_mib=peak_mib)
+            rows.append(row)
+        return rows, covered
+
+
+def _compare_sharing(args, specifications, cases, output):
+    inputs = [case.path.absolute() for case in cases]
+    report = dict(backend=args.backend, rounds=args.rounds, rows=[])
+    covered = set()
+    for _, source, _ in specifications:
+        if native() and (args.backend == "cpu16" or args.backend == "cpu" and has_cpu16(source.model)):
+            raise Error(f"{source.path.name}: {NO_CACHE}. Leave out --share")
+    for _, source, keys in specifications:
+        runs = []
+        for shared in (False, True):
+            rows, hits = isolated(_share_run, source.path.absolute(), keys, inputs,
+                                  args.backend, args.rounds, shared)
+            covered.update(hits)
+            runs.append(rows)
+            report["rows"].extend(rows)
+        option = "GPU constant sharing" if args.backend.startswith("gpu") else "an XNNPACK packed-weight cache"
+        print(f"{source.path.name}  without / with {option}")
+        for field, label, unit in (("load_ms", "LiteRT load", "ms"), ("peak_rss_mib", "peak RSS", "MiB")):
+            print(f"  {label} {runs[0][0][field]:.2f} / {runs[1][0][field]:.2f} {unit}")
+        for plain, shared in zip(*runs, strict=True):
+            print(f"  {plain['signature']}  median {plain['median_ms']:.3f} / {shared['median_ms']:.3f} ms")
+    if len(covered) != len(cases):
+        raise Error("Supply timing cases that match at least one requested signature")
+    _timing_report(output, report)
+    print(f"The times of all {args.rounds} rounds are in {output}.")
+    return 0
+
+
 def time_models(args):
     cases = load_cases(args.inputs) if args.inputs else []
     graphs = []
@@ -424,31 +597,11 @@ def time_models(args):
     specifications = [(argument, *_source_signatures(argument)) for argument in args.files]
     destinations.extend(source.path for _, source, _ in specifications)
     ensure_destination(output, destinations)
+    if args.share:
+        return _compare_sharing(args, specifications, cases, output)
     for argument, source, keys in specifications:
         compiled = compile_model(source.path, args.backend)
-        for key in keys:
-            signature = source.signatures[key]
-            usable = []
-            for i, case in enumerate(cases):
-                selectors = case_selectors(case, source.signatures)
-                if selectors and key not in selectors:
-                    continue
-                try:
-                    values = input_values(source, signature, case.values)
-                except Error:
-                    continue
-                usable.append((str(case.path), values))
-                covered.add(i)
-            if not args.inputs:
-                usable.append(("random inputs", random_values(source, signature)))
-            if not usable:
-                raise Error(f"Supply matching timing inputs for {argument} signature {key}")
-            runner = CompiledRunner(source, signature, args.backend, compiled)
-            runner.prepare(usable[0][1])
-            row = {"file": str(source.path), "signature": key, "samples_ms": [], "cases": []}
-            if runner.delegation is not None:
-                row["delegation"] = runner.delegation
-            graphs.append((runner, usable, row))
+        graphs.extend(_timing_graphs(argument, source, keys, cases, covered, args.backend, compiled))
     if len(covered) != len(cases):
         raise Error("Supply timing cases that match at least one requested signature")
 
@@ -457,18 +610,7 @@ def time_models(args):
         previous = None
         try:
             for round_index in range(args.rounds):
-                start = round_index % len(graphs)
-                for runner, usable, row in graphs[start:] + graphs[:start]:
-                    label, values = usable[round_index % len(usable)]
-                    runner.prepare(values)
-                    before = perf_counter()
-                    runner.call(values)
-                    elapsed = (perf_counter() - before) * 1000
-                    samples = row["samples_ms"]
-                    samples.append(elapsed)
-                    row["cases"].append(label)
-                    row.update(median_ms=statistics.median(samples), min_ms=min(samples),
-                               first_ms=samples[0], last_ms=samples[-1])
+                _time_round(graphs, round_index)
                 report["rounds"] = round_index + 1
                 saved = Path(directory) / f"{round_index}.json"
                 _timing_report(saved, report)
@@ -497,8 +639,75 @@ def _weight_command(args):
     return 0
 
 
+@weight_session()
+def _cpu16_command(args):
+    cases = load_cases(args.inputs) if args.inputs else []
+    with staging(args.dst, [args.src, *(c.path for c in cases)]) as temporary:
+        source = Model(args.src)
+        if small_weights(source.model):
+            raise Error(f"{NO_PAIR}. Run cpu16 on a file without 8-bit weights")
+        references = {}
+        if cases:
+            protect(source, matched(source, cases), args.unmeasured, references=references)
+        else:
+            print("No --inputs supplied. Writing the mark only. Nothing was measured.")
+        output = mark_cpu16(source, temporary)
+        if args.inputs:
+            result = check(argparse.Namespace(base=args.src, fast=str(temporary), backend="cpu16",
+                                              inputs=args.inputs, min_db=args.min_db),
+                           references=references, cases=cases)
+            if result:
+                raise Error("The cpu16 check failed. Nothing written")
+    print(f"Wrote {Path(args.dst).name} ({len(output.data):,} bytes) and verified the mark "
+          f"{PRECISION_KEY}={CPU16_VALUE.decode()}.")
+    print(f"{NO_CACHE}.")
+    return 0
+
+
+def _fit16_command(args):
+    from .fit16 import HALF_FALLBACK, fit16
+    if args.links or args.out_dir or args.inputs_dir or args.print_scales or len(args.files) != 2:
+        from .pipeline import pipeline
+        if not (args.out_dir and args.inputs_dir) or args.inputs or (len(args.files) > 1 and not args.links):
+            raise Error("Use fit16 OLD NEW --inputs CASES for one file. For a pipeline use "
+                        "--out-dir and --inputs-dir, plus --links for multiple files")
+        links = json.loads(args.links.read_text()) if args.links else []
+        print(_SIMULATED)
+        pipeline(args.files, links, args.out_dir, args.inputs_dir, margin=args.margin,
+                 print_scales=args.print_scales, check_inputs=args.check_inputs)
+        return 0
+    args.src, args.dst = args.files
+    if not args.inputs:
+        raise Error("Supply --inputs for fit16")
+    cases, held = split_cases(args.inputs, args.check_inputs)
+    result = fit16(args.src, args.dst, cases, args.margin, check_cases=held)
+    for line in result["trouble"] + result["masks"]:
+        print(line)
+    if result["masks"]:
+        print("Softmax mask changes are approximate. Include fractional and overlapping masks "
+              "in --check-inputs if your app uses them.")
+    if result["reused"]:
+        print(f"Reused scales for {result['reused']} matching graph(s).")
+    print(f"Rewrote {result['constants']} constants and added {result['added']} MUL operators.")
+    print(f"Largest magnitude {result['before']:.7g} -> {result['after']:.7g}. "
+          f"CPU float32 minimum {result['db']:.2f} dB. Solved in {result['seconds']:.3f} s.")
+    if "held" in result:
+        print(f"On the held cases, the lowest output reached {result['held']:.2f} dB in simulated 16-bit floats.")
+    if result["half"] is not None:
+        print(f"Calibration outputs reached {result['half']:.2f} dB in simulated 16-bit floats.")
+    elif not held:
+        print("The answers in 16-bit floats were not checked.")
+    if not result["arm"]:
+        print(f"{HALF_FALLBACK}" + ("" if small_weights(Model(args.dst).model) else
+              " For an ARM CPU, run cpu16 on the new file with --inputs. It tries to repair that."))
+    print("Run check with real inputs and the backend of your app, such as --backend gpu16.")
+    print(f"Wrote {args.dst} ({result['bytes']:,} bytes).")
+    return 0
+
+
 def _norm_command(args):
-    result = normalize(args.src, args.dst, load_cases(args.inputs), args.margin, args.prefer_overflow)
+    cases, held = split_cases(args.inputs, args.check_inputs)
+    result = normalize(args.src, args.dst, cases, args.margin, args.prefer_overflow, check_cases=held)
     for row in result["norms"]:
         before, after = row["before"], row["after"]
         print(f"{row['kind']} graph {row['graph']} {row['tensor']}  scale=2^{row['exponent']}  "
@@ -548,6 +757,25 @@ def _split_command(args):
     result = split(args.src, args.dst)
     print(f"Split {result['split']} BATCH_MATMUL operator(s) along the output columns.")
     print(f"Wrote and verified {Path(args.dst).name} ({result['bytes']:,} bytes).")
+    return 0
+
+
+def _deconv_command(args):
+    cases = load_cases(args.inputs) if args.inputs else []
+    try:
+        changed, skipped, rows, size = deconv(args.src, args.dst, force=args.all, cases=cases, minimum=args.min_db)
+    except ComparisonFailed as error:
+        print(f"{error}.", file=sys.stderr)
+        return 1
+    for label in skipped:
+        print(f"Left {label}.")
+    if not changed:
+        raise Error("No TRANSPOSE_CONV here can be rewritten. Nothing written")
+    for label in changed:
+        print(f"Rewrote {label}.")
+    for row in rows:
+        print(row)
+    print(f"Wrote and verified {Path(args.dst).name} ({size:,} bytes).")
     return 0
 
 
@@ -639,6 +867,22 @@ def _bundle_command(args):
     return 0
 
 
+def _fuse_command(args):
+    cases = load_cases(args.inputs) if args.inputs else ()
+    result = fuse(args.src, args.dst, args.parts, args.signature, cases=cases)
+    print_result(result)
+    print(f"Wrote {Path(args.dst).name} ({result['after']:,} bytes from {result['before']:,} source bytes).")
+    if result["checked"]:
+        if cases:
+            print("The CPU answers agree on the supplied cases.")
+        else:
+            print("The CPU answers agree on random inputs. Try real cases with --inputs too.")
+        print("Run check and time on the target GPU.")
+    else:
+        print("No groups fused. No CPU answers were compared. Keep the original.")
+    return 0
+
+
 def _pick_command(args):
     try:
         lengths = [float(value) for value in args.lengths.split(",")] if args.lengths else None
@@ -655,7 +899,7 @@ def _single_line(error):
 def _positive_number(value):
     count = int(value)
     if count < 1:
-        raise argparse.ArgumentTypeError("use at least one round")
+        raise argparse.ArgumentTypeError("use a positive whole number")
     return count
 
 
@@ -688,16 +932,47 @@ def parser():
         sub.add_argument("--inputs", metavar="NPZ_OR_DIR", action="extend", nargs="+", required=required,
                          help="NPZ files or directories of NPZ files with named arrays, optionally prefixed by SIGNATURE/")
 
-    def backend(sub):
-        sub.add_argument("--backend", choices=("cpu", "cpu16", "gpu16", "gpu32"), default="cpu")
+    def backend(sub, help_text="execution backend (default cpu)"):
+        sub.add_argument("--backend", choices=("cpu", "cpu16", "gpu16", "gpu32"), default="cpu", help=help_text)
 
+    sub = command("auto", auto, "try rewrites and keep the ones that help", ["file"])
+    sub.add_argument("--out", type=Path, required=True, help="new directory for the reports and any selected model")
+    inputs(sub, required=False)
+    sub.add_argument("--check-inputs", nargs="+", default=[], help="NPZ files or directories for checking, excluded from fitting")
+    backend(sub, "backend to tune (default cpu). On x86, cpu16 accuracy is simulated")
+    sub.add_argument("--min-db", type=_finite_number, help="minimum output dB (default 30 for cpu16 and gpu16, "
+                     "at least 60 for cpu and gpu32)")
+    sub.add_argument("--rounds", type=_positive_number, default=12, help="timed calls per form in each run, at least (default 12)")
+    sub.add_argument("--shortest", type=_positive_number, help="stop before trying a shorter length")
+    sub.add_argument("--minutes", type=_finite_number, default=30,
+                     help="search budget (default 30). Finish the current step and check answers before saving")
+    sub.add_argument("--unmeasured", action="store_true", help="allow unmeasured forms in the optional cpu16 offer")
+    sub.add_argument("--keep-deconv", action="store_true",
+                     help="keep a verified CPU deconv even without a local speedup")
     inputs(command("look", look, "inspect a model and diagnose bottlenecks", ["file"]), required=False)
     command("half", _weight_command, "store weights in FLOAT16 with float compute", ["src", "dst"])
+    sub = command("cpu16", _cpu16_command, "mark a model for FP16 arithmetic on supported ARM CPUs", ["src", "dst"])
+    sub.description = ("With --inputs, repair small operands and check the marked model "
+                       "(simulated on x86). Without inputs, only write the mark.")
+    inputs(sub, required=False)
+    sub.add_argument("--unmeasured", action="store_true", help="allow signatures without input cases")
+    sub.add_argument("--min-db", type=_finite_number, default=30, help="limit for --inputs (default 30)")
     sub = command("int8", _weight_command, "quantize weights for CPU execution", ["src", "dst"])
     sub.add_argument("--ops", action="extend", nargs="+",
                      help="FULLY_CONNECTED (default), CONV_2D, separated by commas or spaces")
+    sub = command("fit16", _fit16_command, "fit measured tensor ranges to float16", [])
+    sub.add_argument("files", nargs="+", type=Path)
+    sub.add_argument("--links", type=Path, help="JSON list of [source file, output, destination file, input] links")
+    sub.add_argument("--out-dir", type=Path, help="directory for changed pipeline stages")
+    sub.add_argument("--inputs-dir", type=Path, help="pipeline NPZ cases with matching filenames under each stage name")
+    sub.add_argument("--print-scales", action="store_true", help="allow host scaling and print the factors your app must apply")
+    inputs(sub, required=False)
+    sub.add_argument("--check-inputs", nargs="+", default=[], help="NPZ files or directories to check after calibration")
+    sub.add_argument("--margin", type=_nonnegative_number, default=2, metavar="BITS",
+                     help="minimum float16 headroom (default 2)")
     sub = command("norm", _norm_command, "rescale norms to fit measured float16 bounds", ["src", "dst"])
     inputs(sub)
+    sub.add_argument("--check-inputs", nargs="+", default=[], help="held cases for comparing float32 outputs")
     sub.add_argument("--margin", type=_nonnegative_number, default=2, metavar="BITS",
                      help="minimum float16 square headroom (default 2)")
     sub.add_argument("--prefer-overflow", action="store_true", help="keep the margin if the root input is too small")
@@ -705,6 +980,10 @@ def parser():
     sub.add_argument("files", metavar="NAME=FILE[:signature]", nargs="+")
     command("lift", _lift_command, "lift fixed rank-3 matrix products to rank 4", ["src", "dst"])
     command("split", _split_command, "repair batched matrix products that give wrong answers on Apple GPUs", ["src", "dst"])
+    sub = command("deconv", _deconv_command, "replace TRANSPOSE_CONV with CONV_2D for the CPU", ["src", "dst"])
+    inputs(sub, required=False)
+    sub.add_argument("--min-db", type=_finite_number, default=60, help="minimum output dB (default 60)")
+    sub.add_argument("--all", action="store_true", help="also try sites above 1.5 times the multiply-adds")
     command("fc", _fc_command, "replace fixed float32 matrix products with constant RHS", ["src", "dst"])
     command("mean", _mean_command, "take means directly where a sum is scaled by one over its count", ["src", "dst"])
     sub = command("cut", _cut_command, "make a shorter form of a fixed-length model from its file alone", ["src", "dst"])
@@ -714,6 +993,12 @@ def parser():
                      help="name every axis to shorten if an input has several axes of the old length")
     inputs(sub, required=False)
     sub.add_argument("--min-db", type=_finite_number, default=60)
+    sub = command("fuse", _fuse_command, "pack transformer projections, attention, GLU and LayerNorm", ["src", "dst"])
+    sub.add_argument("--parts", default=",".join(DEFAULT_PARTS),
+                     help="comma-separated parts from qkv, qkv-vnorm, attention, attention-flash, glu and layernorm "
+                          "(default %(default)s)")
+    sub.add_argument("--signature", action="extend", nargs="+", help="signatures to rewrite (default all)")
+    inputs(sub, required=False)
     sub = command("bundle", _bundle_command, "add shorter forms to a LiteRT-LM bundle", ["src", "dst"])
     sub.add_argument("--lengths", required=True, help="comma-separated lengths smaller than the selected form")
     sub.add_argument("--model-type", help="the model section to rewrite in a bundle that has several")
@@ -722,14 +1007,18 @@ def parser():
                      help="name each input axis carrying the length when shapes are ambiguous")
     inputs(sub, required=False)
     sub = command("check", check, "compare outputs against a CPU reference", ["base", "fast"])
+    sub.add_argument("--tap", action="store_true", help="compare float intermediates on CPU against cpu16")
     inputs(sub, required=False)
-    backend(sub)
+    backend(sub, "comparison backend (default cpu). On x86, cpu16 accuracy is simulated")
     sub.add_argument("--min-db", type=_finite_number, help="the limit (default 60, or 30 with cpu16 and gpu16)")
     sub = command("time", time_models, "measure interleaved model execution", [])
     sub.add_argument("files", metavar="FILE[:signature]", nargs="+")
     inputs(sub, required=False)
-    backend(sub)
+    backend(sub, "backend to time (default cpu). Timings use LiteRT without simulation")
     sub.add_argument("--rounds", type=_positive_number, default=12)
+    sub.add_argument("--share", action="store_true",
+                     help="compare LiteRT load time, peak process RSS and calls in separate runs with and "
+                          "without GPU constant sharing or a CPU XNNPACK packed-weight cache")
     sub.add_argument("--output", type=Path, help="path for the per-round JSON report")
     sub = command("pick", _pick_command, "select the smallest signature that fits", ["file"])
     sub.add_argument("--lengths", help="the length of each signature in file order, if their names are not numbers")

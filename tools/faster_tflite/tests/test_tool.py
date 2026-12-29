@@ -785,6 +785,14 @@ def test_write_and_read_more_than_2gib(tmp_path):
     unpacked = Model(dst).model
     assert len(unpacked.buffers[1].data) == n
     assert np.frombuffer(unpacked.buffers[2].data, "<f4").item() == 7
+    del unpacked
+    marked = tmp_path / "marked.tflite"
+    assert cli("cpu16", dst, marked) == 0
+    assert marked.stat().st_size > n
+    result = Model(marked).model
+    assert len(result.buffers[1].data) == n
+    assert np.frombuffer(result.buffers[2].data, "<f4").item() == 7
+    assert bytes(result.buffers[result.metadata[0].buffer].data) == b"fp16accfp16"
 
 
 def test_optional_torch_export(tmp_path):

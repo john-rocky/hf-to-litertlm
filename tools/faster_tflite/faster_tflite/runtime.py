@@ -17,7 +17,7 @@ from ai_edge_litert.hardware_accelerator import HardwareAccelerator
 from ai_edge_litert.interpreter import Interpreter, OpResolverType
 from ai_edge_litert.options import Options
 
-from .model import Error, TYPE, TYPE_NAMES, items, shape
+from .model import Error, Model, OP, TYPE, TYPE_NAMES, code, has_cpu16, items, name, shape
 
 
 NUMPY_TYPES = {
@@ -40,13 +40,24 @@ class Case:
     values: dict[str, np.ndarray]
 
 
+def case_files(directory):
+    for path in sorted(directory.glob("*.npz")):
+        if not path.is_file():
+            continue
+        if path.name.startswith("._"):
+            with path.open("rb") as stream:
+                if stream.read(4) == b"\x00\x05\x16\x07":  # AppleDouble metadata
+                    continue
+        yield path
+
+
 def load_cases(paths):
     cases = []
     files = []
     for argument in paths:
         path = Path(argument)
         if path.is_dir():
-            children = sorted(child for child in path.glob("*.npz") if child.is_file())
+            children = list(case_files(path))
             if not children:
                 raise Error(f"Supply a directory containing NPZ cases for {path}")
             files.extend(children)
@@ -59,6 +70,19 @@ def load_cases(paths):
         except (ValueError, AttributeError, OSError) as exc:
             raise Error(f"Provide a readable NPZ of named arrays for {path} ({exc})") from exc
     return cases
+
+
+def split_cases(paths, check_paths=()):
+    """Keep held captures out of calibration, even for a directory of both."""
+    cases = load_cases(paths)
+    held = load_cases(check_paths)
+    if not held:
+        held = [c for c in cases if re.search(r"(^|[.])held", c.path.stem)]
+    excluded = {case.path.resolve() for case in held}
+    train = [case for case in cases if case.path.resolve() not in excluded]
+    if held and not train:
+        raise Error("Supply calibration inputs separate from the held cases")
+    return train, held
 
 
 def case_selectors(case, signatures):
@@ -78,6 +102,11 @@ def input_values(source, signature, values, prefixes=()):
             break
     if selected is None:
         selected = values
+    if not set(signature.inputs) <= selected.keys():
+        # Some captures use the interpreter's tensor names instead of signature aliases.
+        names = {label: name(graph.tensors[i].name) for label, i in signature.inputs.items()}
+        if len(set(names.values())) == len(names) and all(n and n in selected for n in names.values()):
+            selected = {label: selected[n] for label, n in names.items()}
     result = {}
     for label, index in signature.inputs.items():
         if label not in selected:
@@ -117,6 +146,8 @@ def matched(source, cases, keys=None):
             try:
                 values = input_values(source, source.signatures[key], case.values)
             except Error as exc:
+                if key in selectors:
+                    raise Error(f"Supply a matching case for {case.path}, signature {key} ({exc})") from exc
                 failures.append(str(exc))
                 continue
             result[key].append((case, values))
@@ -133,9 +164,18 @@ class CpuRunner:
     def __init__(self, source, signature, *, preserve=False, reference=False):
         self.signature = signature
         resolver = OpResolverType.BUILTIN_WITHOUT_DEFAULT_DELEGATES if preserve or reference else OpResolverType.AUTO
-        self.interpreter = Interpreter(model_path=str(source.path), num_threads=THREADS,
-                                       experimental_preserve_all_tensors=preserve,
-                                       experimental_op_resolver_type=resolver)
+        options = dict(num_threads=THREADS, experimental_preserve_all_tensors=preserve,
+                       experimental_op_resolver_type=resolver)
+        if (reference or preserve) and any(
+            code(source.model.operatorCodes[op.opcodeIndex]) == OP.RSQRT and g.tensors[op.inputs[0]].type == TYPE.FLOAT16
+            for g in source.model.subgraphs for op in g.operators
+        ):
+            from .half_cpu import simulate
+            with tempfile.TemporaryDirectory() as work:
+                plain = simulate(source, Path(work) / "reference.tflite", reference=True)
+                self.interpreter = Interpreter(model_path=str(plain.path), **options)
+        else:
+            self.interpreter = Interpreter(model_path=str(source.path), **options)
         self.runner = self.interpreter.get_signature_runner(signature.key) if signature.named else None
         self.dimensions = None
 
@@ -191,7 +231,7 @@ def _gpu_operator_report(log):
     return sorted(names - {"INFO", "WARNING", "ERROR", "DEBUG", "FATAL", "Note"})
 
 
-def compile_model(path, backend):
+def compile_model(path, backend, *, share=False, cache_path=None):
     hardware = HardwareAccelerator.CPU
     gpu = backend.startswith("gpu")
     if gpu:
@@ -199,12 +239,16 @@ def compile_model(path, backend):
             raise Error("Run the GPU backend on a machine with a supported GPU")
         hardware |= HardwareAccelerator.GPU
     flags = {"xnnpack_flags": XNNPACK_FORCE_FP16} if backend == "cpu16" else {}
+    if share and not gpu:
+        if not cache_path or not hasattr(CpuOptions, "xnnpack_weight_cache_path"):
+            raise Error("CPU sharing requires LiteRT with an XNNPACK weight cache path")
+        flags["xnnpack_weight_cache_path"] = str(cache_path)
     cpu = CpuOptions(num_threads=THREADS, **flags)
-    options = Options(hardware, cpu_options=cpu,
-                      gpu_options=GpuOptions(enforce_f32=backend == "gpu32"))
-    if not gpu:
+    gpu_options = GpuOptions(enforce_f32=backend == "gpu32", constant_tensor_sharing=gpu and share)
+    options = Options(hardware, cpu_options=cpu, gpu_options=gpu_options)
+    if backend == "cpu":
         return CompiledModel.from_file(str(path), options=options), ""
-    # Capture the official delegate's native report, which is written to stderr.
+    # Capture the delegate's native report, which is written to stderr.
     # This runs only during CLI compilation, before any timed calls.
     with tempfile.TemporaryFile() as logs:
         original = os.dup(2)
@@ -214,8 +258,22 @@ def compile_model(path, backend):
         finally:
             os.dup2(original, 2)
             os.close(original)
-        logs.seek(0)
-        return model, logs.read().decode(errors="replace")
+            logs.seek(0)
+            log = logs.read().decode(errors="replace")
+            # Compilation can return a model which fails only at buffer allocation.
+            if backend == "cpu16":
+                refused = re.search(r"failed to delegate (\w+) node #\d+", log)
+                if refused:
+                    hint = (" Try fc for a constant right side, then check again."
+                            if refused[1] == "BATCH_MATMUL" else " Try --backend cpu.")
+                    raise Error(f"cpu16 {refused[0]}.{hint}")
+    if backend == "cpu16":
+        from .half_cpu import native
+        if native() and has_cpu16(Model(path).model):
+            # Run it as an app does, by the mark alone. The flag chooses other kernels and can hide a wrong answer.
+            plain = Options(hardware, cpu_options=CpuOptions(num_threads=THREADS), gpu_options=gpu_options)
+            model = CompiledModel.from_file(str(path), options=plain)
+    return model, log
 
 
 def delegation(model, log):
@@ -233,7 +291,17 @@ def delegation(model, log):
 class CompiledRunner:
     """Reuse allocated buffers so timing covers writes, execution, and reads."""
 
-    def __init__(self, source, signature, backend, compiled=None):
+    def __init__(self, source, signature, backend, compiled=None, *, timing=False):
+        self.simulation = None
+        if backend == "cpu16" and not timing:
+            from .half_cpu import native, runner
+            if not native():
+                # Keep the native preflight (e.g. constant BATCH_MATMUL refusal).
+                if not compiled:
+                    compile_model(source.path, backend)
+                self.delegation = None
+                self.simulation = runner(source, signature)
+                return
         self.model, log = compiled or compile_model(source.path, backend)
         self.delegation = delegation(self.model, log) if backend.startswith("gpu") else None
         if self.delegation is not None and not self.delegation["gpu_nodes"]:
@@ -258,6 +326,8 @@ class CompiledRunner:
         self.dimensions = None
 
     def prepare(self, values):
+        if self.simulation is not None:
+            return
         dimensions = {label: value.shape for label, value in values.items()}
         if dimensions == self.dimensions:
             return
@@ -274,6 +344,8 @@ class CompiledRunner:
         self.dimensions = dimensions
 
     def call(self, values):
+        if self.simulation is not None:
+            return self.simulation.call(values)
         for label, actual in self.inputs.items():
             self.input_buffers[actual].write(values[label])
         self.model.run_by_name(self.key, self.input_buffers, self.output_buffers)
@@ -295,7 +367,7 @@ def output_metrics(reference, candidate):
     a_bad, b_bad = int(reference.size - a_finite.sum()), int(candidate.size - b_finite.sum())
     if np.iscomplexobj(reference) or np.iscomplexobj(candidate):
         dtype = np.complex128
-    elif reference.dtype.kind in "uib" and candidate.dtype.kind in "uib":
+    elif reference.dtype.kind in "uib" or candidate.dtype.kind in "uib":
         dtype = np.longdouble
     else:
         dtype = np.float64
@@ -304,7 +376,18 @@ def output_metrics(reference, candidate):
     delta = np.abs(a[common] - b[common])
     maximum = float(delta.max(initial=0)) if a_bad == b_bad == 0 else float("inf")
     # Whole numbers of 32 or 64 bits are often indices, where a near number is another answer.
-    whole = reference.dtype.kind == "b" or reference.dtype.kind in "ui" and reference.itemsize >= 4
+    whole = any(v.dtype.kind == "b" or v.dtype.kind in "ui" and v.itemsize >= 4
+                for v in (reference, candidate))
+    if whole and not maximum and np.finfo(dtype).nmant < 63 and any(
+        v.dtype.kind in "ui" and v.itemsize == 8 for v in (reference, candidate)
+    ):
+        # Some platforms have only 53 bits of precision even in longdouble.
+        if reference.dtype == candidate.dtype:
+            equal = np.array_equal(reference, candidate)
+        else:
+            equal = np.array_equal(reference.astype(object), candidate.astype(object))
+        if not equal:
+            return -math.inf, math.inf, a_bad, b_bad, None
     if a_bad or b_bad or (whole and maximum):
         db = -float("inf")
     elif not maximum:

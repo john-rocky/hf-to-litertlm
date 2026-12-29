@@ -44,11 +44,10 @@ To change a file in place instead, with a way back and no room needed for a seco
 For speech, embedding and image models. In a clone of this repository (needs [uv](https://docs.astral.sh/uv/)):
 
 ```bash
-uv run tools/faster_tflite/faster.py look model.tflite                      # what may help; writes nothing
-uv run tools/faster_tflite/faster.py cut model.tflite short.tflite 256=64   # a shorter form of a model with one fixed length
+uv run tools/faster_tflite/faster.py auto model.tflite --out trial
 ```
 
-It works on the finished file alone, without the original model. `cut` makes a shorter form, for inputs that are mostly padding today, and compares its answers with the full one. Other commands put several lengths into one file that stores equal weights once, find numbers that are too large for the 16-bit floats of a GPU and mend the usual places, and store the weights in 16 or 8 bits. See [which command helps with which problem](tools/faster_tflite/README.md).
+It works on the finished file alone, without the original model. `auto` tries the changes that the tool knows, compares the answers with those of the original after each one, times both, and writes `trial/model.new.tflite` if something helped. A model with one fixed length can gain most, by shorter forms for inputs that are mostly padding today. With `--backend gpu16` and inputs of your own, it also repairs the usual places where the 16-bit floats of a GPU give wrong answers. Every change is a command of its own too: see [which command for which problem](tools/faster_tflite/README.md#which-command-for-which-problem).
 
 ## Needle 3 text
 

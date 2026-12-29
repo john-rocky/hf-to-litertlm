@@ -18,6 +18,9 @@ OP = schema.BuiltinOperator
 TYPE = schema.TensorType
 OP_NAMES = {value: name for name, value in vars(OP).items() if name.isupper()}
 TYPE_NAMES = {value: name for name, value in vars(TYPE).items() if name.isupper()}
+PRECISION_KEY = "reduced_precision_support"
+CPU16_VALUE = b"fp16accfp16"
+SMALL_TYPES = {getattr(TYPE, k) for k in ("INT8", "INT4", "INT2") if hasattr(TYPE, k)}
 
 
 class Error(ValueError):
@@ -79,6 +82,59 @@ def append_tensor(graph, tag, tensor_type, dimensions, buffer=0):
 def append_buffer(model, value):
     model.buffers.append(schema.BufferT(data=np.asarray(value).reshape(-1).view(np.uint8)))
     return len(model.buffers) - 1
+
+
+def has_cpu16(model):
+    for entry in items(model.metadata):
+        if name(entry.name) == PRECISION_KEY and 0 < entry.buffer < len(model.buffers):
+            data = model.buffers[entry.buffer].data
+            if payload_size(data) == len(CPU16_VALUE) and bytes(data) == CPU16_VALUE:
+                return True
+    return False
+
+
+# Activation input port. TRANSPOSE_CONV takes the output shape first.
+HYBRID = {OP.FULLY_CONNECTED: 0, OP.CONV_2D: 0, OP.DEPTHWISE_CONV_2D: 0, OP.BATCH_MATMUL: 0, OP.TRANSPOSE_CONV: 2}
+NO_PAIR = ("8-bit weights and 16-bit floats do not go together on an ARM CPU. "
+           "LiteRT 2.5.0 can then give wrong answers, sometimes others in the next run")
+
+
+def small_weights(model):
+    """Whether an operator computes in floats with constant weights of 8 bits or fewer."""
+    for graph in model.subgraphs:
+        for op in graph.operators:
+            port = HYBRID.get(code(model.operatorCodes[op.opcodeIndex]))
+            if port is None or graph.tensors[op.inputs[port]].type not in (TYPE.FLOAT32, TYPE.FLOAT16):
+                continue
+            for i in {int(op.inputs[p]) for p in (0, 1)} - {int(op.inputs[port])}:
+                t = graph.tensors[i]
+                if t.type in SMALL_TYPES and payload_size(model.buffers[t.buffer].data):
+                    return True
+    return False
+
+
+def mark_cpu16(source, path):
+    model = source.model
+    old = {e.buffer for e in items(model.metadata) if name(e.name) == PRECISION_KEY}
+    model.metadata = [e for e in items(model.metadata) if name(e.name) != PRECISION_KEY]
+    # A previous metadata buffer may also hold a tensor or another entry.
+    unused = {i for i in old if 0 < i < len(model.buffers)} - _used_buffers(model)
+    value = np.frombuffer(CPU16_VALUE, np.uint8)
+    if unused:
+        index = min(unused)
+        model.buffers[index] = schema.BufferT(data=value)
+        for i in unused - {index}:
+            model.buffers[i] = schema.BufferT()
+    else:
+        index = append_buffer(model, value)
+    packed = schema.Model.GetRootAs(source.data)
+    inline = {e.buffer for e in model.metadata if e.buffer < packed.BuffersLength()
+              and packed.Buffers(e.buffer).DataLength()}
+    model.metadata.append(schema.MetadataT(name=PRECISION_KEY.encode(), buffer=index))
+    output = write_verified(path, model, source.archive(), inline_buffers=inline)
+    if not has_cpu16(output.model):
+        raise Error("The cpu16 metadata did not verify")
+    return output
 
 
 @dataclass(frozen=True)
@@ -220,12 +276,16 @@ class Buffers:
         return index
 
 
-def storage(model, omit):
-    """Clear unreferenced buffers after a rewrite while retaining buffer indices."""
+def _used_buffers(model):
     used = {tensor.buffer for graph in model.subgraphs for tensor in graph.tensors}
     used.update(entry.buffer for entry in items(model.metadata))
     used.update(items(model.metadataBuffer))
-    for index in omit - used:
+    return used
+
+
+def storage(model, omit):
+    """Clear unreferenced buffers after a rewrite while retaining buffer indices."""
+    for index in omit - _used_buffers(model):
         model.buffers[index] = schema.BufferT()
 
 
@@ -269,8 +329,12 @@ def _align(offset):
     return (offset + 15) & ~15
 
 
-def _header_and_payloads(model):
-    buffers = [(index, buf, buf.data) for index, buf in enumerate(model.buffers) if payload_size(buf.data)]
+def _header_and_payloads(model, inline_buffers=()):
+    # FlatBufferModel::ReadAllMetadata reads Buffer.data, ignoring external offsets.
+    inline = set(inline_buffers)
+    inline.update(e.buffer for e in items(model.metadata) if name(e.name) == PRECISION_KEY)
+    buffers = [(index, buf, buf.data) for index, buf in enumerate(model.buffers)
+               if index not in inline and payload_size(buf.data)]
     custom = [(si, oi, op, op.customOptions) for si, graph in enumerate(model.subgraphs)
               for oi, op in enumerate(graph.operators) if payload_size(op.customOptions)]
     try:
@@ -300,23 +364,34 @@ def _header_and_payloads(model):
     return header, payloads, offset
 
 
-def write_verified(path, model, archive=None):
+def write_verified(path, model, archive=None, *, inline_buffers=()):
     """Write a small header and aligned external payloads, then check every byte."""
-    header, payloads, end = _header_and_payloads(model)
+    if has_cpu16(model) and small_weights(model):
+        raise Error(f"{NO_PAIR}. Use int8 or cpu16, not both on one file")
+    header, payloads, end = _header_and_payloads(model, inline_buffers)
     if payload_size(archive):
         payloads.append((end, archive))
         end += len(archive)
     with path.open("wb") as stream:
         stream.write(header)
+        hashes = {}
         for offset, data in payloads:
             stream.write(b"\0" * (offset - stream.tell()))
-            stream.write(data)
+            if hasattr(data, "chunks"):
+                checksum = hashlib.sha256()
+                for chunk in data.chunks():
+                    stream.write(chunk)
+                    checksum.update(chunk)
+                hashes[offset] = checksum.digest()
+            else:
+                stream.write(data)
         stream.write(b"\0" * (end - stream.tell()))
     output = Model(path)
     if len(output.data) != end or output.data[:len(header)] != header:
         raise Error("Retry the write because the output header did not verify")
     for offset, data in payloads:
-        if not equal_payloads(memoryview(output.data)[offset:offset + len(data)], data):
+        actual = memoryview(output.data)[offset:offset + len(data)]
+        if not (digest(actual) == hashes[offset] if offset in hashes else equal_payloads(actual, data)):
             raise Error("Retry the write because an output payload did not verify")
     if output.signatures != signatures(model):
         raise Error("Retry the write because output signatures did not verify")

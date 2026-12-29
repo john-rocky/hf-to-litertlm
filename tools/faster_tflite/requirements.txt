@@ -3,3 +3,5 @@ ai-edge-litert==2.5.0
 numpy==2.5.5
 # For the command `bundle` alone.
 litert-lm-builder==0.21.0
+# For fit16 and its repair step in auto.
+scipy>=1.9

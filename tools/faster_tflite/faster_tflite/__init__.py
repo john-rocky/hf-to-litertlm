@@ -22,9 +22,6 @@ def _bucket_table(source, lengths):
     if (len(entries) != len(lengths) or len(set(lengths)) != len(lengths)
             or any(not math.isfinite(number) or number <= 0 for number in lengths)):
         raise Error("Supply one positive length for each signature in file order, each only once")
-    numeric_keys = {f"{length:g}" for length in lengths}
-    if set(entries) == numeric_keys:
-        entries = [f"{length:g}" for length in lengths]
     return zip(*sorted(zip(lengths, entries)))
 
 
