@@ -9,20 +9,26 @@ import tempfile
 
 import flatbuffers
 import numpy as np
-from litert_lm_builder import externalize_tflite_flatbuffer, litertlm_core as core
+from litert_lm_builder import externalize_tflite_flatbuffer, litertlm_builder as builder, litertlm_core as core
 from litert_lm_builder import litertlm_header_schema_py_generated as header_schema
 from litert_lm_builder.litertlm_peek import get_model_type, read_litertlm_header
+from litert_lm_builder.runtime.proto import embedding_metadata_pb2, llm_metadata_pb2
 
-from .cut import compare_cut, compare_on_random_inputs, cut
+from .accept import compatible, passes, verify
+from .cut import _verify, add_forms, compare_cut, compare_on_random_inputs, finish_forms, form_cases, limit_on_cases
 from .model import (
     Error, Model, append_buffer, digest, ensure_destination, equal_payloads, fixed, items, name, schema,
     shape, staging, write_verified,
 )
-from .transforms import join
+from .runtime import load_cases, matched
 
 
 MODEL = header_schema.AnySectionDataType.TFLiteModel
 WEIGHTS = header_schema.AnySectionDataType.TFLiteWeights
+METADATA = {
+    header_schema.AnySectionDataType.EmbeddingMetadataProto: embedding_metadata_pb2.EmbeddingMetadata,
+    header_schema.AnySectionDataType.LlmMetadataProto: llm_metadata_pb2.LlmMetadata,
+}
 WEIGHT_GROUP = "tflite_weights"
 MIN_DB = 60
 AOT = "Choose a bundle with portable TFLite graphs because this bundle contains a chip-compiled model section"
@@ -75,8 +81,7 @@ class BundleFile:
         self.header = header_schema.LiteRTLMMetaDataT(metadata, header_schema.SectionMetadataT(self.sections))
 
     def write(self, path, replacements, model_index):
-        # Use the builder's wire schema directly so protobuf metadata and opaque sections
-        # can be copied verbatim. A TOML round trip reserializes them.
+        # Preserve opaque sections and unknown protobuf fields without a TOML round trip.
         sections, payloads, changed = list(self.sections), list(self.payloads), []
         for i, replacement in replacements.items():
             payload = _mapped(replacement)
@@ -90,10 +95,18 @@ class BundleFile:
                 payloads[i] = payload
                 kind = core.any_section_data_type_to_string(sections[i].dataType)
                 changed.append(f"{kind} {self.types[i] or f'#{i}'}")
-                for item in items(sections[i].items):
-                    if name(item.key) == "sha256":
-                        item.value.value = digest(payload).hex().encode()
 
+        external = any(s.dataType == WEIGHTS for s in sections)
+        for i, section in enumerate(sections):
+            if external and section.dataType in METADATA:
+                metadata = METADATA[section.dataType].FromString(bytes(payloads[i]))
+                minimum = builder.MIN_RUNTIME_VERSION_FOR_EXTERNAL_WEIGHTS
+                if builder._version_less_than(metadata.min_runtime_version, minimum):
+                    metadata.min_runtime_version = minimum
+                    payloads[i] = metadata.SerializeToString()
+            checksum = builder.Metadata("sha256", digest(payloads[i]).hex(), builder.DType.STRING)
+            section.items = [item for item in items(section.items) if name(item.key) != "sha256"]
+            section.items.append(checksum.to_key_value_pair())
         self.header.sectionMetadata.objects = sections
         for section in sections:
             section.beginOffset = section.endOffset = 1
@@ -138,7 +151,7 @@ def _portable(payload):
 def _inline(source, owner, weights):
     model = source.model
     entries = {entry.id: entry for entry in items(model.externalBuffers)}
-    restored = {}
+    restored, external = {}, {}
     for graph in model.subgraphs:
         for tensor in graph.tensors:
             identifier = tensor.externalBuffer
@@ -158,8 +171,10 @@ def _inline(source, owner, weights):
             region = key, entry.offset, end
             if region not in restored:
                 restored[region] = append_buffer(model, np.frombuffer(payload[entry.offset:end], np.uint8))
+            external[restored[region]] = identifier
             tensor.buffer, tensor.externalBuffer = restored[region], 0
     model.externalBuffers = model.externalBufferGroups = None
+    return external
 
 
 def _form(source, signature, axes):
@@ -225,40 +240,44 @@ def bundle(src, dst, lengths, model_type, signature, axes, inputs):
     with tempfile.TemporaryDirectory(prefix=f".{dst.name}.", dir=dst.parent) as directory:
         work = Path(directory)
         extracted, full, joined = (work / f"{label}.tflite" for label in ("extracted", "full", "joined"))
+        # A mark also affects models in sections the caller did not select.
+        for other in models.keys() - {index}:
+            path = work / f"section-{other}"
+            path.write_bytes(original.payloads[other])
+            compatible(Model(path).model)
         extracted.write_bytes(original.payloads[index])
         source = Model(extracted)
         old, key, prefix = _form(source, signature, axes)
         if lengths[-1] >= old:
             raise Error(f"Choose lengths smaller than {old} for signature {key}")
-        _inline(source, owner, {k: original.payloads[i] for k, i in weights.items()})
-        write_verified(full, source.model, source.archive())
-        originals = [key, *(k for k in source.signatures if k != key)]
-        specs = [f"{k}={full}:{k}" for k in originals]
+        model = source.model
+        entries, groups = model.externalBuffers, model.externalBufferGroups
+        external_ids = _inline(source, owner, {k: original.payloads[i] for k, i in weights.items()})
+        base = write_verified(full, source.model, source.archive())
+        # Keep the original graphs together. Reading the entire model again
+        # for every signature and each cut is expensive on large bundles.
+        if not source.model.signatureDefs:
+            from .transforms import _signature_entry
+            source.model.signatureDefs = [_signature_entry(source.signatures[key], key, 0)]
+        source.model.signatureDefs.sort(key=lambda s: name(s.signatureKey) != key)
         notes = set()
-        for length in lengths:
-            label, short = f"{prefix}{length}", work / f"{length}.tflite"
-            if label in source.signatures:
-                raise Error(f"Signature {label} already exists in the selected model section")
-            try:
-                result = cut(full, short, old, length, key, axes)
-                # Check the shipped CPU execution path, including XNNPACK.
-                if inputs:
-                    rows = compare_cut(full, short, inputs, key)
-                else:
-                    # The runtime uses a form up to its last place, so it has to be right when it is full.
-                    rows, most = compare_on_random_inputs(full, short, key, old, axes, (length, length), MIN_DB)
-                for case, output, (db, *_) in rows:
-                    if not db >= MIN_DB:
-                        raise Error(f"the outputs differ on {case} for {output}, with agreement of {db:.2f} dB")
-                if not rows or not inputs and not most:
-                    raise Error("random inputs did not settle whether the outputs agree, so use --inputs")
-            except (Error, KeyError, OSError, RuntimeError, ValueError) as error:
-                raise Error(f"The {length}-entry form failed its check ({error})") from error
-            notes.update(result["notes"])
-            specs.append(f"{label}={short}:{key}")
-        forms = join(joined, specs)["signatures"]
+        added = {f"{prefix}{n}": (key, {old: n}) for n in lengths}
+        add_forms(source, added, axes=axes, notes=notes)
+        forms = list(source.signatures)
+        # A cut only appends buffers. Relink untouched weights to their
+        # original regions instead of copying and externalizing them again.
+        if external_ids:
+            model.externalBuffers, model.externalBufferGroups = entries, groups
+            for graph in model.subgraphs:
+                for t in graph.tensors:
+                    if t.buffer in external_ids:
+                        t.externalBuffer, t.buffer = external_ids[t.buffer], 0
+            for i in external_ids:
+                model.buffers[i] = schema.BufferT()
+        final = write_verified(joined, model, source.archive())
         replacements = {index: joined}
-        if owner:
+        payloads = {k: original.payloads[i] for k, i in weights.items()}
+        if owner and not external_ids:
             weight_index = weights.get(owner)
             shared = (WEIGHT_GROUP + ":" + owner).encode()
             existing = None
@@ -275,8 +294,47 @@ def bundle(src, dst, lengths, model_type, signature, axes, inputs):
             weights_file = external / WEIGHT_GROUP
             if weights_file.stat().st_size:
                 replacements[len(original.sections) if weight_index is None else weight_index] = weights_file
-        if list(Model(replacements[index]).signatures) != forms:
+                payloads[owner] = _mapped(weights_file)
+            final = Model(replacements[index])
+        # Run the actual rebuilt section with the exact weight bytes that
+        # will ship, including any reused external groups.
+        if list(final.signatures) != forms:
             raise Error("The rebuilt model failed its signature check")
+        _inline(final, owner, payloads)
+        checked = write_verified(work / "checked", final.model)
+        cases = load_cases(inputs) if inputs else []
+        notes.update(verify(base, checked, cases, command="bundle"))
+        selected = matched(base, cases) if cases else {}
+        limits = {}
+        for length in lengths:
+            label = f"{prefix}{length}"
+            samples, sample = form_cases(base.signatures[key], selected, length, len(lengths) > 1)
+            _verify(checked, checked.signatures[label], sample)
+            if samples:
+                rows = compare_cut(base, checked, samples, key, target=label, primary=old)
+                limit = limit_on_cases(base, checked, key, old, length, axes, samples, rows, MIN_DB, target=label)
+                if not limit:
+                    raise Error(f"The {length}-entry form failed its check (the outputs differ)")
+                limits[label] = limit
+                if limit < length:
+                    notes.add(f"{length}-entry form: USE IT UP TO {limit} REAL ENTRIES.")
+            else:
+                if cases:
+                    notes.add(f"No supplied inputs fit {label}. Checked on random inputs.")
+                rows, decided = compare_on_random_inputs(base, checked, key, old, axes,
+                                                         (length, length), MIN_DB, target=label)
+                if rows and not passes(rows, MIN_DB):
+                    raise Error(f"The {length}-entry form failed its check (the outputs differ)")
+                if not rows or not decided:
+                    raise Error("Random inputs did not settle whether the outputs agree, so use --inputs")
+                limits[label] = decided
+        if cases:
+            limited, kept = finish_forms(replacements[index], work / "limited.tflite", added, limits, prefix)
+            if limited:
+                replacements[index] = limited.path
+                forms = list(limited.signatures)
+                for label in added.keys() - kept.keys():
+                    notes.add(f"Left out {label} because a shorter form has the same limit of {limits[label]}.")
         with staging(dst, [src]) as staged:
             size, changed = original.write(staged, replacements, index)
 

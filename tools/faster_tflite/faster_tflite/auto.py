@@ -1,7 +1,6 @@
 """Try rewrites, checking every candidate against the original CPU answers."""
 
 from dataclasses import dataclass, replace
-import filecmp
 from hashlib import blake2b
 from importlib.metadata import version
 import json
@@ -19,18 +18,21 @@ from time import monotonic, perf_counter
 
 import numpy as np
 
-from .cut import compare_on_random_inputs, cut, proven_length, real_entries, same_on_cpu, suggestions
+from .accept import CutComparison, Gate, publish_all, require_copy
+from .cut import (
+    compare_on_random_inputs, cut, masked_lengths, proven_length, real_entries, same_on_cpu, shortest_forms, suggestions,
+)
 from .deconv import deconv
 from .fuse import fuse
 from .model import (
-    NO_PAIR, OP, Error, Model, code, ensure_destination, has_cpu16, mark_cpu16, shape, small_weights, staging,
+    NO_PAIR, OP, Error, Model, publish, code, ensure_destination, has_cpu16, mark_cpu16, shape, small_weights, staging,
 )
 from .norm import normalize
 from .probe import random_values
 from .weights import execution_model, weight_session
 from .worker import isolated
 from .runtime import (Case, CompiledRunner, CpuRunner, compile_model, input_values, split_cases,
-                      matched, output_metrics)
+                      matched, worst_db)
 from .transforms import constant, convert_weights, fully_connect, join, lift, mean, split
 
 
@@ -57,7 +59,7 @@ def decide(step, db, minimum, before, after, old_bytes, new_bytes, noise=0):
     """before and after are the best old and worst new medians."""
     if step == "int8":
         return "preview"
-    if db < minimum:
+    if not db >= minimum:
         return "answers differ"
     if _faster(step, before, after, noise):
         return "faster"
@@ -69,7 +71,7 @@ def decide(step, db, minimum, before, after, old_bytes, new_bytes, noise=0):
 def closeness(row, limit):
     """How close all outputs are together, so that a repair which mends some of the cases counts."""
     values = [o["db"] for o in row["outputs"]] or [row["db"]]
-    return sum(min(max(db, -20), limit) if db == db else -20 for db in values) / len(values)
+    return sum(float(np.clip(db, -20, limit)) if db == db else -20 for db in values) / len(values)
 
 
 @dataclass
@@ -82,6 +84,8 @@ class Form:
     random: bool = False
     limit: int = 0                    # usable entries, excluding required padding
     work: Path = None
+    joint: tuple = ()                 # sequences cut together
+    masked: bool = False
 
 
 def full_forms(source, cases, work):
@@ -118,21 +122,6 @@ def _inputs(model, sig, values, shorten):
     return input_values(model, sig, values)
 
 
-def _prefix(truth, answer, form, valid):
-    """Compare only real entries, including outputs with several samples per entry."""
-    if not form.new:
-        return truth, answer
-    slices = []
-    for old, new in zip(truth.shape, answer.shape, strict=True):
-        if new > old:
-            raise Error("An output grew in the shorter form")
-        count = new
-        if valid and old * form.new == new * form.old:
-            count = max(1, valid * old // form.old)
-        slices.append(slice(count))
-    return truth[tuple(slices)], answer[tuple(slices)]
-
-
 def references(base, form):
     """Only the private work directory is shared between checks. Probe names can repeat."""
     runner = None
@@ -151,23 +140,27 @@ def compare(original, candidate, forms, backend):
     base = Model(original)
     model = base if original == candidate else Model(candidate)
     compiled = compile_model(candidate, backend) if backend != "cpu" else None
-    outputs = []
+    outputs, gate = [], Gate(None)
     reason = None
     for form in forms:
         left, right = base.signatures[form.key], model.signatures[form.target]
+        if not form.cases:
+            raise Error(f"Supply cases for {form.key}")
         if (left.inputs.keys() != right.inputs.keys() or not left.outputs
                 or left.outputs.keys() != right.outputs.keys()):
             raise Error("The input or output names changed")
         runner = (CompiledRunner(model, right, backend, compiled) if compiled else CpuRunner(model, right))
+        comparison = CutComparison(base, left, model, right, form.old) if form.new else None
         first = {}
         for name, values, valid, truth in references(base, form):
             actual = _inputs(model, right, values, form.new)
             if compiled:
                 runner.prepare(actual)
             answers = runner.call(actual)
+            metrics = gate.compare(left, name, truth, answers, prefix=comparison.prefix if comparison else None,
+                                   valid=valid)
             for label, i in left.outputs.items():
-                a, b = _prefix(truth[label], answers[label], form, valid)
-                db, _, bad, _, _ = output_metrics(a, b)
+                db, _, bad, _, _ = metrics[label]
                 if bad:
                     reason = "non-finite reference"
                 outputs.append(dict(signature=form.target, case=name, output=label, db=db, reference_bad=bad))
@@ -175,7 +168,7 @@ def compare(original, candidate, forms, backend):
                     graph = base.model.subgraphs[left.graph]
                     if i in graph.inputs or not constant(base.model, graph.tensors[i]):
                         # The second probe is shorter. Remember just the shared prefix's digest.
-                        common, _ = _prefix(truth[label], answers[label], form, form.cases[-1][2])
+                        common, _ = comparison.prefix(label, truth[label], answers[label], form.cases[-1][2])
                         if common.dtype.kind in "fc":
                             common = common + 0  # Signed zeros compare equal.
                         data = pickle.dumps(common.tolist()) if common.dtype.hasobject else common.tobytes()
@@ -184,10 +177,10 @@ def compare(original, candidate, forms, backend):
                             reason = reason or f"{label} unchanged"
                         first[label] = digest
                         del common, data
-            del truth, a
+            del truth
         if form.new and form.random and not first:
             reason = reason or "no computed outputs"
-    return dict(db=min(o["db"] for o in outputs), outputs=outputs, exercised=not reason, reason=reason)
+    return dict(db=gate.db, outputs=outputs, exercised=not reason, reason=reason)
 
 
 TURN_SECONDS = .3  # a dozen calls of a small model take less than a tenth, and one interruption moves their median
@@ -247,14 +240,13 @@ def time_pair(row, old, new, forms, backend, rounds, *, original=False):
 
 
 def rewrite(step, src, dst, cases):
+    if step == "layout":
+        from .layout import layout
+        count, _, _ = layout(src, dst, cases=cases)
+        return f"{count} inverse transposes replaced" if count else None
     if step == "deconv":
         changed, _, _, _ = deconv(src, dst, cases=cases)
         return f"{len(changed)} TRANSPOSE_CONV replaced" if changed else None
-    if step in PARTS:
-        result = fuse(src, dst, [step], cases=cases)
-        rows = {id(row): row for row in result["signatures"].values()}
-        count = sum(row["parts"][step][0] for row in rows.values())
-        return f"{count} patterns fused" if count else None
     if step in ("half", "int8"):
         result = convert_weights(src, dst, step)
         return f"{step} weights, {result['bytes']:,} bytes"
@@ -318,6 +310,8 @@ class Run:
             args.min_db = self.exact
         self.deadline = monotonic() + args.minutes * 60
         self.work, self.out = work, args.out.absolute()
+        self.delivery = work / "delivery"
+        self.delivery.mkdir()
         self.original = self.best = Path(args.file).absolute()
         self.inputs = [str(Path(p).absolute()) for p in args.inputs or ()]
         self.held = []
@@ -335,7 +329,7 @@ class Run:
         self.timings = ""
 
     def path(self, path):
-        return path if path == self.original else self.replay / path.name
+        return path if path == self.original or path.parent == self.out else self.replay / path.name
 
     def start(self, name, change="–"):
         if monotonic() >= self.deadline:
@@ -362,7 +356,7 @@ class Run:
         if low and exact_candidate != base and row["step"] != "half":
             result = isolated(compare, base, exact_candidate, forms, "cpu")
             row["cpu_db"] = result["db"]
-            if not result["exercised"] or result["db"] < self.exact:
+            if not result["exercised"] or not result["db"] >= self.exact:
                 row.update(result, changed_on_cpu=True)
                 return False
         result = isolated(compare, reference, checked, forms, backend)
@@ -378,11 +372,23 @@ class Run:
     def time(self, row, old, new, forms, *, original=False):
         time_pair(row, old, new, forms, self.args.backend, self.args.rounds, original=original)
 
-    def rewrite_command(self, step, src, dst):
+    def rewrite_command(self, step, src, dst, *, max_keys=None):
         flags = ["--parts", step] if step in PARTS else []
-        if self.inputs and (step in PARTS or step in ("norm", "fit16", "deconv")):
+        if max_keys is not None:
+            flags.extend(["--max-keys", max_keys])
+        if self.inputs and (step in PARTS or step in ("norm", "fit16", "deconv", "layout")):
             flags.extend(["--inputs", *self.inputs])
         return tool_command("fuse" if step in PARTS else step, self.path(src), self.path(dst), *flags)
+
+    def fusion(self, step, src, dst):
+        result = fuse(src, dst, [step], cases=self.cases)
+        rows = {id(row): row for row in result["signatures"].values()}
+        count = sum(row["parts"][step][0] for row in rows.values())
+        for (keys, reason), skipped in result["key_skips"].items():
+            retry = self.out / f"{step}-{keys}.tflite"
+            command = self.rewrite_command(step, src, retry, max_keys=keys)
+            self.notes.append(f"{step} skipped {skipped} for {reason} To try it anyway, run {command}")
+        return f"{count} patterns fused" if count else None
 
     def trial(self, step, *, repair=False):
         row = self.start(step)
@@ -393,11 +399,11 @@ class Run:
             row["result"] = "excluded"
             return
         dst = self.work / f"{step}.tflite"
-        # int8 needs float32 weights, even when half won. Time it against the current best.
+        # Avoid a second rounding if half won. Time int8 against the current best.
         src = self.before_half if step == "int8" else self.best
         row["command"] = self.rewrite_command(step, src, dst)
         try:
-            change = rewrite(step, src, dst, self.cases)
+            change = self.fusion(step, src, dst) if step in PARTS else rewrite(step, src, dst, self.cases)
             if not change:
                 row["result"] = "inapplicable"
                 return
@@ -502,35 +508,83 @@ class Run:
         details = {}
         new = form.new
         rows, limit = compare_on_random_inputs(self.best, dst, form.key, form.old, axes,
-                                               (new, max(1, new * 3 // 4)), self.exact, details=details)
+                                               (new, max(1, new * 3 // 4)), self.exact, details=details,
+                                               lengths=dict(form.joint) or None)
         row["probes"] = [dict(case=name, output=label, db=db, reference_bad=bad, candidate_bad=other)
                          for name, label, (db, _, bad, other, _) in rows]
         for skipped in details.get("skipped", []):
             self.notes.append(f"{row['step']} skipped the {skipped}.")
         if not limit:
-            row.update(reason=details["reason"], db=min(p["db"] for p in row["probes"]))
+            row["reason"] = details["reason"]
+            if rows:
+                row["db"] = worst_db(p["db"] for p in row["probes"])
             return
         sig = self.source.signatures[form.key]
         form.limit = limit
         form.cases = [(str(c.path), input_values(self.source, sig, c.values), int(c.values["valid"]))
                       for c in details["cases"]]
 
-    def shorten(self, full, old, new, axes, longer):
-        label = f"{old}={new}"
+    def save_case(self, tag, key, values):
+        # Qualify every input, including a model input literally named "valid".
+        path = self.out / "cases" / f"{tag}.npz"
+        local = self.delivery / "cases" / path.name
+        local.parent.mkdir(exist_ok=True)
+        with staging(local) as temp, temp.open("wb") as stream:
+            np.savez(stream, **{f"{key}/{k}": value for k, value in values.items()})
+        return path
+
+    def check_short(self, row, dst, form, axes):
+        """Discard failures and longer cases, then recheck the retained cases on the app backend."""
+        def agrees(*case):
+            # Keep a probe local to this comparison, out of the report and timing set.
+            return self.check({"step": row["step"], "change": ""}, dst, [replace(form, cases=[case])])
+
+        cpu = same_on_cpu(self.best, dst, self.source.signatures[form.key], self.exact, primary=form.old)
+        passed = bool(form.cases) and self.check(row, dst, [form])
+        while form.cases and not (form.random or form.masked or row.get("reason")):
+            floor = self.exact if row.get("changed_on_cpu") else self.args.min_db
+            wrong = {o["case"] for o in row["outputs"] if not o["db"] >= floor}
+            agreed = [name not in wrong for name, _, _ in form.cases]
+            if not passed and all(agreed):
+                return False
+            form.limit, form.cases = proven_length(
+                self.best, form.key, form.old, form.new, axes, form.cases, agreed, cpu, agrees,
+                lengths=dict(form.joint))
+            if not form.cases:
+                return False
+            if passed:
+                break
+            # CPU failure can hide a second, shorter failure on the backend.
+            row.pop("changed_on_cpu", None)
+            passed = self.check(row, dst, [form])
+            if passed:
+                break
+        return passed
+
+    def shorten(self, full, old, new, axes, longer, *, joint=None, masked=False):
+        labels = [f"{a}={b}" for a, b in (joint or {old: new}).items()]
+        label = " ".join(labels)
         row = self.start("cut " + label, full.key)
         dst = self.work / f"cut-{len(self.rows)}.tflite"
         flags = [f"--signature={full.key}", "--min-db", self.exact]
         if axes:
             flags.extend(f"--axis={key}:{i}" for key, positions in axes.items() for i in positions)
         cases = [] if full.random else [case for case in full.cases if case[2] is None or case[2] <= new]
-        form = replace(full, old=old, new=new, limit=new, cases=cases, random=not cases)
+        if masked:
+            # A scalar valid can refer to a different stream. Check every
+            # retained output, including padding, on all the supplied cases.
+            cases = [(name, values, None) for name, values, _ in full.cases]
+        form = replace(full, old=old, new=new, limit=new, cases=cases, random=not cases,
+                       joint=tuple(joint.items()) if joint else (), masked=masked)
         if cases:
-            flags.extend(["--inputs", *(name for name, _, _ in cases)])
+            paths = [self.save_case(f"{dst.stem}-{i}", full.key, values) if masked and valid is not None else name
+                     for i, (name, values, valid) in enumerate(full.cases if masked else cases)]
+            flags.extend(["--inputs", *paths])
         elif self.inputs:
             row["change"] += " (random)"
-        row["command"] = tool_command("cut", self.path(self.best), self.path(dst), label, *flags)
+        row["command"] = tool_command("cut", self.path(self.best), self.path(dst), *labels, *flags)
         try:
-            result = cut(self.best, dst, old, new, full.key, axes)
+            result = cut(self.best, dst, old, new, full.key, axes, lengths=joint)
             row["notes"] = result["notes"]
             if form.random:
                 self.probe(row, dst, form, axes)
@@ -540,34 +594,17 @@ class Run:
                     if form.limit * 2 < new:
                         row["result"] = "below half"
                         return None
-            passed = bool(form.cases) and self.check(row, dst, [form])
-            while form.cases and not form.random and not row.get("reason"):  # each turn leaves out the inputs that are too long
-                floor = self.args.min_db if self.args.backend.endswith("16") and not row.get("changed_on_cpu") else self.exact
-                wrong = {o["case"] for o in row["outputs"] if o["db"] < floor}
-
-                def agrees(*case):
-                    return self.check({"step": row["step"], "change": ""}, dst, [replace(form, cases=[case])])
-
-                form.limit, form.cases = proven_length(self.best, full.key, old, new, axes, form.cases,
-                                                       [case[0] not in wrong for case in form.cases],
-                                                       same_on_cpu(self.best, dst, self.source.signatures[full.key], self.exact), agrees)
-                if passed or not form.cases:
-                    break
-                row.pop("changed_on_cpu", None)
-                passed = self.check(row, dst, [form])
-                if passed:
-                    break
-            if not passed:
+            if not self.check_short(row, dst, form, axes):
                 row["result"] = disagreement(row)
                 if row["result"] == "answers differ" and any(word in note for note in result["notes"]
                        for word in ("mean along", "sum along", "normalizes over")):
                     row["show"] = True
                     if self.best == self.original:
-                        row["command"] = tool_command("cut", self.best, self.out / dst.name, label, *flags)
+                        row["command"] = tool_command("cut", self.best, self.out / dst.name, *labels, *flags)
                 return None
             if not form.random:
                 row["limit"] = form.limit
-                row["change"] += f", up to {form.limit}"
+                row["change"] += ", masked inputs" if masked else f", up to {form.limit}"
                 if form.limit * 2 < new:
                     row["result"] = "not filled"
                     return longer
@@ -587,7 +624,49 @@ class Run:
 
     def lengths(self):
         full = {form.key: form for form in self.full}
-        for sig, old, first, axes, explicit in suggestions(Model(self.best)):
+        proposed = set()
+        for form in self.full:
+            if form.random:
+                continue
+            samples = [values for name, values, _ in form.cases if name not in self.held]
+            sig = self.source.signatures[form.key]
+            masks = list(masked_lengths(self.source, sig, samples))
+            empty = [label for label, _, used, _ in masks if not used]
+            if not empty and len({old for _, old, _, _ in masks}) < 2:
+                continue
+            joint, selected = {}, {}
+            for label, old, used, axes in masks:
+                # For a nonempty mask, retain a power-of-two bucket large
+                # enough for all training cases, including holes in the mask.
+                floor = self.args.shortest or (8 if used else 1)
+                target = max(floor, 1 << (used - 1).bit_length()) if used else floor
+                if target < old:
+                    joint[old] = max(target, joint.get(old, 1))
+                    selected.update(axes)
+            if joint and (empty or len(joint) > 1):
+                old, new = next(iter(joint.items()))
+                self.shorten(form, old, new, selected, self.best, joint=joint, masked=True)
+                proposed.add(form.key)
+        # Without a mask hint, try the first legal size of each independent
+        # length together. Keep the individual searches and their thresholds.
+        choices = list(suggestions(Model(self.best)))
+        for key, form in full.items():
+            if key in proposed:
+                continue
+            joint, selected = {}, {}
+            for sig, old, first, axes, explicit in choices:
+                if sig.key != key:
+                    continue
+                new = next(lengths(old, first, self.args.shortest, self.args.backend), None)
+                if new:
+                    joint[old] = new
+                    if explicit:
+                        for label, positions in axes.items():
+                            selected.setdefault(label, []).extend(positions)
+            if len(joint) > 1:
+                old, new = next(iter(joint.items()))
+                self.shorten(form, old, new, selected or None, self.best, joint=joint)
+        for sig, old, first, axes, explicit in choices:
             longer = self.best
             for new in lengths(old, first, self.args.shortest, self.args.backend):
                 self.remaining[0] = f"cut {sig.key} {old}={new} and further lengths"
@@ -596,19 +675,27 @@ class Run:
                     break
 
     def assemble(self):
-        kept = {(form.key, form.old, form.limit): cut for cut in self.cuts for form in [cut[1]]}  # the shortest for each limit
-        self.cuts = list(kept.values())
+        self.cuts = shortest_forms(
+            ((path, form, row), (form.key, form.masked), form.joint or ((form.old, form.new),), form.limit)
+            for path, form, row in self.cuts)
         if not self.cuts:
             return self.best, self.full
-        single = len(self.full) == 1 and len({form.old for _, form, _ in self.cuts}) == 1
+        single = (len(self.full) == 1 and len({form.old for _, form, _ in self.cuts}) == 1
+                  and not any(form.joint for _, form, _ in self.cuts))
         forms, specs, commands = [], [], []
+        names = set(self.source.signatures)
         for path, form in ([(self.best, f) for f in self.full] + [(p, f) for p, f, _ in self.cuts]):
-            if single:
+            if form.joint:
+                suffix = "masked" if form.masked else "joint"
+                name = f"{form.key}-{suffix}-" + "-".join(
+                    f"{a}to{form.limit if a == form.old else b}" for a, b in form.joint)
+            elif single:
                 name = str(form.limit or self.cuts[0][1].old)
             else:
                 name = f"{form.key}-{form.old}-{form.limit}" if form.new else form.key
-                while form.new and name in self.source.signatures:
-                    name += "-new"
+            while form.new and not single and name in names:
+                name += "-new"
+            names.add(name)
             forms.append(replace(form, target=name))
             suffix = f":{form.key}" if len(self.full) > 1 else ""
             specs.append(f"{name}={path}{suffix}")
@@ -621,14 +708,13 @@ class Run:
 
     def save(self, path):
         name = f"{self.original.stem}.new.tflite"
-        destination = self.out / name
+        destination = self.delivery / name
         self.copy = shlex.join(["cp", "-n", str(self.path(path)), str(self.replay / name)])
         copied = None
         try:
             with staging(destination, [self.original]) as temporary:
                 shutil.copyfile(path, temporary)
-                if not filecmp.cmp(path, temporary, shallow=False):
-                    raise Error("Retry the write because the copy differs from the checked file")
+                require_copy(path, temporary)
                 copied = temporary.stat()
             self.file = name
         except KeyboardInterrupt:
@@ -668,9 +754,9 @@ class Run:
             dst = self.out / f"{self.original.stem}.cpu16.tflite"
             inputs = self.inputs + self.held
             if self.cuts:
-                inputs = ["FORM_CASES"]
-                self.notes.append("For FORM_CASES, save the real inputs sliced to each measured form "
-                                  "with keys SIGNATURE/NAME.")
+                inputs = [self.save_case(f"cpu16-{i}-{j}", key, actual)
+                          for i, (key, samples) in enumerate(picked.items())
+                          for j, (_, actual) in enumerate(samples)]
             flags = ["--unmeasured"] if self.args.unmeasured else []
             row.update(result="optional", command=tool_command("cpu16", src, dst, *flags,
                        "--min-db", self.cpu16_limit, "--inputs", *inputs))
@@ -680,7 +766,7 @@ class Run:
 
     def search(self):
         self.source = Model(self.original)
-        if self.args.backend == "cpu16" and small_weights(self.source.model):
+        if (self.args.backend == "cpu16" or has_cpu16(self.source.model)) and small_weights(self.source.model):
             raise Error(f"{NO_PAIR}. Choose --backend cpu, or start from a file without 8-bit weights")
         self.cases, held = split_cases(self.inputs, [Path(p).absolute() for p in self.args.check_inputs])
         if held:
@@ -697,10 +783,12 @@ class Run:
         if self.inputs:
             repairs.append("norm")
         speed = list(SPEED)
-        if self.args.backend.startswith("cpu") and any(
-            code(op) == OP.TRANSPOSE_CONV for op in self.source.model.operatorCodes
-        ):
-            speed.insert(0, "deconv")
+        if self.args.backend.startswith("cpu"):
+            kinds = {code(op) for op in self.source.model.operatorCodes}
+            if OP.TRANSPOSE in kinds:
+                speed.insert(0, "layout")
+            if OP.TRANSPOSE_CONV in kinds:
+                speed.insert(0, "deconv")
         self.remaining.extend([*repairs, *speed, "lengths", "final check"])
         if not self.repair(repairs):
             return 1
@@ -782,7 +870,7 @@ class Run:
                 if name in self.held:
                     continue
                 eligible = [i for i, f in enumerate(forms) if f.key == full.key and not f.random
-                            and (not f.new or valid is not None and valid <= f.limit
+                            and (not f.new or f.masked or valid is not None and valid <= f.limit
                                  and any(case == name for case, _, _ in f.cases))]
                 i = min(eligible, key=lambda j: forms[j].limit or math.inf)
                 counts[i] += 1
@@ -851,7 +939,7 @@ class Run:
                                   "Supply cases for the others and remove --unmeasured to check them too.")
                 inputs.insert(0, "--unmeasured")
             elif self.cuts:
-                self.notes.append("This command only sets the mark. For a checked cpu16 repair, add --inputs "
+                self.notes.append("This command tries random numbers. For a checked cpu16 repair, add --inputs "
                                   "with cases sliced for each form using SIGNATURE/NAME keys "
                                   f"and --min-db {self.args.min_db:g}.")
             self.notes.append("By default, an ARM CPU uses 16-bit floats only for a file with the mark. Add it with "
@@ -884,10 +972,16 @@ class Run:
                       machine={k: v for k, v in platform.uname()._asdict().items() if k != "node"}, versions=versions, rounds=self.args.rounds,
                       minutes=self.args.minutes, shortest=self.args.shortest, min_db=self.args.min_db, inputs=self.inputs,
                       check_inputs=self.held, steps=self.rows, commands=commands, status=self.status, notes=warnings + self.notes)
-        with staging(self.out / "report.json") as temp:
+        with staging(self.delivery / "report.json") as temp:
             temp.write_text(json.dumps(_json(report), allow_nan=False, indent=2) + "\n", encoding="utf-8")
-        with staging(self.out / "report.md") as temp:
+        with staging(self.delivery / "report.md") as temp:
             temp.write_text("\n\n".join(md) + "\n", encoding="utf-8")
+        pending = {self.out / path.relative_to(self.delivery): path
+                   for path in self.delivery.rglob("*") if path.is_file()}
+        for dst in pending:
+            dst.parent.mkdir(exist_ok=True)
+            ensure_destination(dst, [self.original])
+        publish_all(pending, publish)
         print(table, *self.notes, tail, *warnings, self.status, sep="\n")
 
 

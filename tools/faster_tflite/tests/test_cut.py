@@ -606,3 +606,132 @@ def test_cut_drops_graphs_that_no_signature_reaches(tmp_path):
     result = Model(short)
     assert len(result.model.subgraphs) == 1 and result.signatures["main"].graph == 0
     assert shape(result.model.subgraphs[0].tensors[result.signatures["main"].inputs["x"]]) == (1, 6, 8)
+
+
+def test_cut_position_lookup_keeps_vocabulary(tmp_path):
+    f = Builder()
+    x = f.tensor("x", (8, 3))
+    start = f.tensor("start", (1,), INT)
+    offsets = f.tensor("offsets", (8,), INT, np.arange(8, dtype="<i4"))
+    ids = f.tensor("ids", (8,), INT)
+    table = f.tensor("table", (16, 3), data=np.arange(48, dtype="<f4"))
+    pos = f.tensor("pos", (8, 3))
+    y = f.tensor("y", (8, 3))
+    f.op(B.ADD, [start, offsets], ids, S.AddOptionsT())
+    f.op(B.EMBEDDING_LOOKUP, [ids, table], pos)
+    f.op(B.ADD, [x, pos], y, S.AddOptionsT())
+    f.graph.inputs, f.graph.outputs = [x, start], [y]
+    src, dst = f.save(tmp_path / "full.tflite"), tmp_path / "short.tflite"
+    probe = tmp_path / "case.npz"
+    np.savez(probe, x=np.ones((8, 3), np.float32), start=np.array([8], np.int32), valid=3)
+    assert main(["cut", str(src), str(dst), "8=3", "--inputs", str(probe)]) == 0
+    g = Model(dst).model.subgraphs[0]
+    assert shape(g.tensors[table]) == (16, 3)
+    assert shape(g.tensors[g.operators[1].inputs[0]]) == (3,)
+
+
+def test_add_forms_simultaneous_shared(tmp_path):
+    from faster_tflite.cut import add_forms
+    from faster_tflite.model import Error
+    from faster_tflite.runtime import CpuRunner
+    f = Builder()
+    x = f.tensor("x", (8, 4, 2))
+    bias = f.tensor("bias", (2,), data=np.array([0.5, 1.5], np.float32))
+    y = f.tensor("y", (8, 4, 2))
+    f.op(B.ADD, [x, bias], y, S.AddOptionsT())
+    f.graph.inputs, f.graph.outputs = [x], [y]
+    src = Model(f.save(tmp_path / "full.tflite"))
+    add_forms(src, {"both": ("main", {8: 4, 4: 1}), "rows": ("main", {8: 3})})
+    result = write_verified(tmp_path / "joined.tflite", src.model)
+    assert len({g.tensors[bias].buffer for g in result.model.subgraphs}) == 1
+    for key, dims in [("main", (8, 4, 2)), ("both", (4, 1, 2)), ("rows", (3, 4, 2))]:
+        values = np.ones(dims, np.float32)
+        runner = CpuRunner(result, result.signatures[key])
+        assert shape(result.model.subgraphs[runner.signature.graph].tensors[x]) == dims
+        np.testing.assert_array_equal(runner.call({"x": values})["y"], values + [0.5, 1.5])
+    with pytest.raises(Error, match="unique"):
+        add_forms(src, {"rows": ("main", {8: 2})})
+    with pytest.raises(Error, match="between"):
+        add_forms(src, {"larger": ("main", {8: 9})})
+def test_cut_constant_update_inside_prefix(tmp_path):
+    _, x, const, add, files = small_graph(tmp_path)
+    y = add(B.DYNAMIC_UPDATE_SLICE, [x, const('values', [4,5], S.TensorType.FLOAT32),
+                                   const('start',[2])], (8,), S.DynamicUpdateSliceOptionsT())
+    src, dst = files(y)
+    assert try_cut(src,dst) == 0
+    np.testing.assert_array_equal(answer(dst,np.arange(4,dtype=np.float32))[0], [0,1,4,5])
+
+
+def test_cut_dynamic_start_and_update(tmp_path):
+    from faster_tflite.cut import variants
+    from faster_tflite.runtime import CpuRunner
+    f, x, const, add, files = small_graph(tmp_path)
+    start = f.tensor("start", (1,), INT)
+    patch = f.tensor("patch", (4,))
+    f.graph.inputs = [x, start, patch]
+    y = add(B.DYNAMIC_UPDATE_SLICE, [x, patch, start], (8,), S.DynamicUpdateSliceOptionsT())
+    src, dst = files(y)
+    notes = variants(src,dst,{"small":("main",[(4,2),(8,4)]),"full":("main",[])}, verify=False)
+    assert any("start coordinates" in msg for msg in notes['small'])
+    m=Model(dst)
+    for k,n in [('small',4),('full',8)]:
+        r = CpuRunner(m,m.signatures[k])
+        result, = r.call(dict(x=np.zeros(n,np.float32),patch=np.ones(n//2,np.float32),
+                              start=np.array([1],np.int32))).values()
+        expected = np.zeros(n)
+        expected[1:1+n//2] = 1
+        np.testing.assert_array_equal(result, expected)
+
+
+def test_cut_too_large_update(tmp_path):
+    _, x, const, add, files = small_graph(tmp_path)
+    y = add(B.DYNAMIC_UPDATE_SLICE, [x, const("patch", np.ones(5), S.TensorType.FLOAT32),
+                                    const("start", [0])], (8,), S.DynamicUpdateSliceOptionsT())
+    src, dst = files(y)
+    assert try_cut(src,dst) == 2 and not dst.exists()
+
+
+def test_cut_folded_ids_and_last_position(tmp_path):
+    _, x, const, add, files = small_graph(tmp_path, (2,8), INT)
+    ids = add(B.RESHAPE,[x,const("flat",[16])],(16,),S.ReshapeOptionsT(),INT)
+    table = const("emb",np.arange(12).reshape(6,2),S.TensorType.FLOAT32)
+    lookup = add(B.EMBEDDING_LOOKUP,[ids,table],(16,2))
+    seq = add(B.RESHAPE,[lookup,const("restore",[2,8,2])],(2,8,2),S.ReshapeOptionsT())
+    y = add(B.SLICE,[seq,const("begin",[0,7,0]),const("size",[2,1,2])],(2,1,2),S.SliceOptionsT())
+    src,dst=files(y)
+    from faster_tflite.cut import cut
+    notes = cut(src,dst,8,4)["notes"]
+    assert any("new last entry" in n for n in notes)
+    data = np.arange(8,dtype=np.int32).reshape(2,4)%6
+    np.testing.assert_array_equal(answer(dst,data)[0], [[[6,7]],[[2,3]]])
+
+
+def test_cut_repeated_folded_rows_and_columns(tmp_path):
+    _, x, const, add, files = small_graph(tmp_path, (2,8,8))
+    folded = add(B.RESHAPE,[x,const("flat",[16,8])],(16,8),S.ReshapeOptionsT())
+    mask = const("mask",np.tile(np.arange(64).reshape(8,8),(2,1)),S.TensorType.FLOAT32)
+    combined = add(B.ADD,[folded,mask],(16,8),S.AddOptionsT())
+    y = add(B.RESHAPE,[combined,const("restore",[2,8,8])],(2,8,8),S.ReshapeOptionsT())
+    src,dst=files(y)
+    from faster_tflite.cut import cut
+    cut(src,dst,8,4,axes={'x':[1,2]})
+    a = np.arange(128,dtype=np.float32).reshape(2,8,8)
+    np.testing.assert_array_equal(answer(dst,a[:,:4,:4])[0],answer(src,a)[0][:,:4,:4])
+
+
+def test_split_sequence(tmp_path):
+    from faster_tflite.cut import split_sequence
+    from faster_tflite.runtime import CpuRunner
+    _, x, const, add, files = small_graph(tmp_path)
+    h = add(B.NEG,[x],(8,))
+    z = add(B.SQUARE,[h],(8,))
+    y = add(B.ADD,[h,z],(8,),S.AddOptionsT())
+    src,dst=files(y)
+    with pytest.raises(ValueError,match='live intermediate'):
+        split_sequence(src,dst,z,0,4)
+    split_sequence(src,dst,h,0,4)
+    m=Model(dst)
+    a=np.arange(8,dtype=np.float32)
+    features=CpuRunner(m,m.signatures['front']).call({'x':a})['features']
+    result,=CpuRunner(m,m.signatures['back']).call({'features':features[2:6]}).values()
+    np.testing.assert_array_equal(result,answer(src,a)[0][2:6])

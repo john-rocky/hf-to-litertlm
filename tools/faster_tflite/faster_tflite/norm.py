@@ -12,7 +12,8 @@ from .model import (
     operation, payload_size, shape, staging, write_verified,
 )
 from .weights import execution_model, weight_session
-from .runtime import CpuRunner, FLOAT_TYPES, FP16_MAX, NUMPY_TYPES, matched, output_metrics
+from .accept import check_ranges, verify
+from .runtime import FLOAT_TYPES, FP16_MAX, NUMPY_TYPES, matched
 
 from .segments import invocations
 
@@ -24,6 +25,7 @@ class Range:
     maximum: float = 0.0
     minimum: float = math.inf
     nonfinite: int = 0
+    negative_inf: int = 0
     worst_case: Path | None = None
 
     @property
@@ -45,6 +47,7 @@ class Range:
             lo, hi = float(part.min()), float(part.max())
             if not (math.isfinite(lo) and math.isfinite(hi)):
                 finite = np.isfinite(part)
+                self.negative_inf += int(np.count_nonzero(np.isneginf(part)))
                 self.nonfinite += int(part.size - np.count_nonzero(finite))
                 lo = float(np.min(part, where=finite, initial=np.inf))
                 hi = float(np.max(part, where=finite, initial=-np.inf))
@@ -551,12 +554,16 @@ def normalize(src, dst, cases, margin=2, prefer_overflow=False, *, check_cases=(
     if source.model.externalBuffers or source.model.externalBufferGroups:
         raise Error("Export weights into the TFLite file before using norm")
     picked = matched(source, cases)
-    reference_model = execution_model(source, "cpu16")
+    reference_model = execution_model(Model(src), "cpu16")
     measured = trace(reference_model, picked, sums=True)
+    from .stable import stabilize
+    stable = stabilize(source.model, set(measured))
     summaries, checks = [], []
     explicit_squares = 0
     with staging(dst, [src, *(case.path for case in cases)]) as temporary:
         for index, graph in enumerate(source.model.subgraphs):
+            if index not in measured:
+                continue
             matcher = Matcher(source.model, graph)
             stats = measured[index]
             before, after = defaultdict(list), defaultdict(list)
@@ -590,9 +597,9 @@ def normalize(src, dst, cases, margin=2, prefer_overflow=False, *, check_cases=(
                     _rewrite(source.model, graph, site, bounds, exponent, before, after, tag)
                 checks.append((square_index, bounds))
             graph.operators = [node for op in graph.operators for node in (*before[id(op)], op, *after[id(op)])]
-        if not explicit_squares:
+        if not stable and not explicit_squares:
             raise Error("Export decomposed LayerNorm or RMSNorm because norm found no explicit square pattern")
-        if not any(row["exponent"] for row in summaries):
+        if not stable and not any(row["exponent"] for row in summaries):
             details = ", ".join(f"graph {row['graph']} {row['tensor']} has {row['before'].room:.2f} bits "
                                 f"of square room (worst case {row['before'].worst_case})" for row in summaries)
             suffix = f" ({details})" if details else ""
@@ -601,6 +608,9 @@ def normalize(src, dst, cases, margin=2, prefer_overflow=False, *, check_cases=(
         size = len(output.data)
         output = execution_model(output, "cpu16")
         verified = trace(output, matched(output, cases), sums=True)
+        check_ranges(reference_model, output, verified)
+        if check_cases:
+            check_ranges(reference_model, output, trace(output, matched(output, check_cases)))
         for row, (square, bounds) in zip(summaries, checks):
             stats = verified[row["graph"]]
             message = (f"Use gpu32 because the rewritten normalization at graph {row['graph']} tensor "
@@ -613,15 +623,5 @@ def normalize(src, dst, cases, margin=2, prefer_overflow=False, *, check_cases=(
                         max(stats.ranges[i].maximum for i in (bounds.root, bounds.raw_root)) > FP16_MAX) or
                     (row["root_after"] <= MIN_ROOT_INPUT and not prefer_overflow)):
                 raise Error(message)
-        for key, selected in matched(source, [*cases, *check_cases]).items():
-            if not selected:
-                continue
-            before = CpuRunner(reference_model, source.signatures[key], reference=True)
-            after = CpuRunner(output, output.signatures[key], reference=True)
-            for _, values in selected:
-                references, candidates = before.call(values), after.call(values)
-                for label, reference in references.items():
-                    db, _, _, _, _ = output_metrics(reference, candidates[label])
-                    if db < 60:
-                        raise Error(f"Keep the source because norm changed output {label!r} below 60 dB")
+        verify(reference_model, output, cases, held=check_cases, reference=True, half=True, command="norm")
     return {"bytes": size, "norms": summaries}

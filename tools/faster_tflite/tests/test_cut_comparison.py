@@ -64,16 +64,15 @@ def test_changes_only_in_padding_do_not_show_that_an_output_was_exercised(tmp_pa
     assert "did not show" in capsys.readouterr().out
 
 
-def test_gather_nd_probe_uses_the_smaller_table(tmp_path, capsys):
+def test_gather_nd_probe_cannot_certify_a_smaller_table(tmp_path, capsys):
     builder, x, _, add, files = small_graph(tmp_path)
     ids = builder.tensor("indices", (4, 1), T.INT32)
     builder.graph.inputs.append(ids)
     read = add(B.GATHER_ND, [x, ids], (4,), S.GatherNdOptionsT(), label="read")
     src, dst = files(read)
     command = ["cut", str(src), str(dst), "8=4"]
-    assert main(command) == 0
-    printed = capsys.readouterr().out
-    assert "PASS" in printed
+    assert main(command) == 1
+    assert not dst.exists() and dst.with_suffix(".unchecked.tflite").exists()
 
 
 def test_timing_keeps_a_round_when_the_next_sync_fails(tmp_path, monkeypatch):

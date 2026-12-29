@@ -17,6 +17,7 @@ from ai_edge_litert.hardware_accelerator import HardwareAccelerator
 from ai_edge_litert.interpreter import Interpreter, OpResolverType
 from ai_edge_litert.options import Options
 
+from .accept import output_metrics, worst_db
 from .model import Error, Model, OP, TYPE, TYPE_NAMES, code, has_cpu16, items, name, shape
 
 
@@ -76,8 +77,8 @@ def split_cases(paths, check_paths=()):
     """Keep held captures out of calibration, even for a directory of both."""
     cases = load_cases(paths)
     held = load_cases(check_paths)
-    if not held:
-        held = [c for c in cases if re.search(r"(^|[.])held", c.path.stem)]
+    explicit = {c.path.resolve() for c in held}
+    held.extend(c for c in cases if re.search(r"(^|[.])held", c.path.stem) and c.path.resolve() not in explicit)
     excluded = {case.path.resolve() for case in held}
     train = [case for case in cases if case.path.resolve() not in excluded]
     if held and not train:
@@ -133,8 +134,16 @@ def input_values(source, signature, values, prefixes=()):
     return result
 
 
-def matched(source, cases, keys=None):
-    """Match case files by signature prefix, input names, shape, and dtype."""
+def _fits(source, signature, values):
+    try:
+        input_values(source, signature, values)
+    except Error:
+        return False
+    return True
+
+
+def matched(source, cases, keys=None, *, partial=False):
+    """Match case files by signature prefix, input names, shape, and dtype. With partial, a case may belong to a form not in keys."""
     result = {key: [] for key in (keys if keys is not None else source.signatures)}
     for case in cases:
         selectors = case_selectors(case, source.signatures)
@@ -152,7 +161,9 @@ def matched(source, cases, keys=None):
                 continue
             result[key].append((case, values))
             hits += 1
-        if not hits and (keys is None or not selectors or selectors & result.keys()):
+        elsewhere = partial and any(_fits(source, sig, case.values) for key, sig in source.signatures.items()
+                                    if key not in result)
+        if not hits and not elsewhere and (keys is None or not selectors or selectors & result.keys()):
             detail = "; ".join(failures) or "use input names from look"
             raise Error(f"Supply a matching case for {case.path} ({detail})")
     return result
@@ -231,7 +242,7 @@ def _gpu_operator_report(log):
     return sorted(names - {"INFO", "WARNING", "ERROR", "DEBUG", "FATAL", "Note"})
 
 
-def compile_model(path, backend, *, share=False, cache_path=None):
+def compile_model(path, backend, *, share=False, cache_path=None, threads=THREADS):
     hardware = HardwareAccelerator.CPU
     gpu = backend.startswith("gpu")
     if gpu:
@@ -243,7 +254,7 @@ def compile_model(path, backend, *, share=False, cache_path=None):
         if not cache_path or not hasattr(CpuOptions, "xnnpack_weight_cache_path"):
             raise Error("CPU sharing requires LiteRT with an XNNPACK weight cache path")
         flags["xnnpack_weight_cache_path"] = str(cache_path)
-    cpu = CpuOptions(num_threads=THREADS, **flags)
+    cpu = CpuOptions(num_threads=threads, **flags)
     gpu_options = GpuOptions(enforce_f32=backend == "gpu32", constant_tensor_sharing=gpu and share)
     options = Options(hardware, cpu_options=cpu, gpu_options=gpu_options)
     if backend == "cpu":
@@ -271,7 +282,7 @@ def compile_model(path, backend, *, share=False, cache_path=None):
         from .half_cpu import native
         if native() and has_cpu16(Model(path).model):
             # Run it as an app does, by the mark alone. The flag chooses other kernels and can hide a wrong answer.
-            plain = Options(hardware, cpu_options=CpuOptions(num_threads=THREADS), gpu_options=gpu_options)
+            plain = Options(hardware, cpu_options=CpuOptions(num_threads=threads), gpu_options=gpu_options)
             model = CompiledModel.from_file(str(path), options=plain)
     return model, log
 
@@ -357,51 +368,3 @@ class CompiledRunner:
         return result
 
 
-def output_metrics(reference, candidate):
-    if reference.shape != candidate.shape:
-        raise Error(f"Use models with equal output shapes (got {reference.shape} and {candidate.shape})")
-    if reference.dtype.kind in "OSU" or candidate.dtype.kind in "OSU":
-        equal = np.array_equal(reference, candidate)
-        return float("inf") if equal else -float("inf"), float(not equal), 0, 0, None
-    a_finite, b_finite = np.isfinite(reference), np.isfinite(candidate)
-    a_bad, b_bad = int(reference.size - a_finite.sum()), int(candidate.size - b_finite.sum())
-    if np.iscomplexobj(reference) or np.iscomplexobj(candidate):
-        dtype = np.complex128
-    elif reference.dtype.kind in "uib" or candidate.dtype.kind in "uib":
-        dtype = np.longdouble
-    else:
-        dtype = np.float64
-    a, b = reference.astype(dtype), candidate.astype(dtype)
-    common = a_finite & b_finite
-    delta = np.abs(a[common] - b[common])
-    maximum = float(delta.max(initial=0)) if a_bad == b_bad == 0 else float("inf")
-    # Whole numbers of 32 or 64 bits are often indices, where a near number is another answer.
-    whole = any(v.dtype.kind == "b" or v.dtype.kind in "ui" and v.itemsize >= 4
-                for v in (reference, candidate))
-    if whole and not maximum and np.finfo(dtype).nmant < 63 and any(
-        v.dtype.kind in "ui" and v.itemsize == 8 for v in (reference, candidate)
-    ):
-        # Some platforms have only 53 bits of precision even in longdouble.
-        if reference.dtype == candidate.dtype:
-            equal = np.array_equal(reference, candidate)
-        else:
-            equal = np.array_equal(reference.astype(object), candidate.astype(object))
-        if not equal:
-            return -math.inf, math.inf, a_bad, b_bad, None
-    if a_bad or b_bad or (whole and maximum):
-        db = -float("inf")
-    elif not maximum:
-        db = float("inf")
-    else:
-        signal = np.abs(a).max(initial=0)
-        if not signal:
-            db = -float("inf")
-        else:
-            db = float(20 * (np.log10(signal) - np.log10(maximum)) +
-                       10 * np.log10(np.sum((np.abs(a) / signal) ** 2) / np.sum((delta / maximum) ** 2)))
-    argmax = None
-    if a.ndim and a.size:
-        rows = (a_finite & b_finite).all(axis=-1)
-        if rows.any():
-            argmax = float(np.mean((np.argmax(a, axis=-1) == np.argmax(b, axis=-1))[rows]))
-    return db, maximum, a_bad, b_bad, argmax

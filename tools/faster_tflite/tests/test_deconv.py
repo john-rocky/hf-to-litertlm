@@ -264,6 +264,25 @@ def test_unequal_strides_with_free_width(tmp_path):
     assert "TRANSPOSE" in names(out)
 
 
+def test_deconv_variants_share_convolution(tmp_path):
+    from faster_tflite.cut import variants
+    from faster_tflite.runtime import CpuRunner
+    src = example((1,2), (1,2), VALID).save(tmp_path/'input')
+    dst = tmp_path/'output'
+    variants(src, dst, {'6': ('main', [(12,6)]), '12': ('main', [])}, convert_deconv=True)
+    base, result = Model(src), Model(dst)
+    a = np.random.default_rng(42).standard_normal((2,1,12,3)).astype('f')
+    y, = CpuRunner(base,base.signatures['main']).call({'x':a}).values()
+    buffers = set()
+    for key,sig in result.signatures.items():
+        g = result.model.subgraphs[sig.graph]
+        conv = next(op for op in g.operators if op_name(result.model,op) == 'CONV_2D')
+        buffers.add(g.tensors[conv.inputs[1]].buffer)
+        z, = CpuRunner(result,sig).call({'x':a[:,:,:int(key)].copy()}).values()
+        np.testing.assert_allclose(z,y[:,:,:2*int(key)],atol=1.e-6)
+    assert len(buffers) == 1
+
+
 @pytest.mark.parametrize("kernel,scales,reason", [
     (2, None, "1x1 int8"), (4, [.01], "equal int8"), (4, [.01] * 4, "equal int8"),
 ])

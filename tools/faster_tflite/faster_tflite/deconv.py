@@ -10,8 +10,8 @@ from .model import (
     OP, TYPE, Error, Model, append_buffer, append_tensor, code, fixed, items, operation,
     schema as S, shape, staging, storage, write_verified,
 )
-from .probe import random_values
-from .runtime import CpuRunner, NUMPY_TYPES, matched, output_metrics
+from .accept import ComparisonFailed, verify
+from .runtime import CpuRunner, NUMPY_TYPES, matched
 from .transforms import _check_sidecars, constant
 
 
@@ -45,10 +45,6 @@ def multiply_adds(model, dimensions=None):
 
 class Unsupported(Exception):
     pass
-
-
-class ComparisonFailed(Error):
-    """The candidate did not meet the requested dB threshold."""
 
 
 def require(condition, reason):
@@ -371,28 +367,6 @@ def rewrite(source, force=False, cases=()):
         builder.finish()
     storage(model, set(range(1, len(model.buffers))))
     return changed, skipped
-
-
-def verify(source, output, cases, minimum):
-    picked = matched(source, cases) if cases else {}
-    rows = []
-    for key, sig in source.signatures.items():
-        samples = ([(case.path.name, values) for case, values in picked[key]] if cases else
-                   [(f"random {seed + 1}", random_values(source, sig, seed=seed)) for seed in range(2)])
-        if not samples or not sig.outputs:
-            raise Error(f"Supply a matching case with --inputs and outputs for signature {key}")
-        original = CpuRunner(source, sig)
-        candidate = CpuRunner(output, output.signatures[key])
-        for label, values in samples:
-            truth, answers = original.call(values), candidate.call(values)
-            for name, value in truth.items():
-                db, *_ = output_metrics(value, answers[name])
-                row = f"{key} {label} {name}  {db:.2f} dB"
-                if not db >= minimum:
-                    raise ComparisonFailed(f"{row} below {minimum:g} dB. Nothing written")
-                rows.append(row)
-        del original, candidate
-    return rows
 
 
 def deconv(src, dst, *, force=False, cases=(), minimum=60):

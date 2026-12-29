@@ -1,6 +1,5 @@
 """No file of the user is lost, and a name is given only to what has passed."""
 
-import numpy as np
 import pytest
 from ai_edge_litert import schema_py_generated as S
 

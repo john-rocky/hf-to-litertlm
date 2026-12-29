@@ -6,27 +6,24 @@ description: Make a finished .tflite model faster or smaller, or repair its wron
 # A faster .tflite file in an app
 
 The work is done when all three hold:
-
-1. **The answers agree.** On real inputs that no repair has seen, the new file on the backend of the app answers like the old one on a CPU: `auto` had such inputs (step 2) and wrote the file with exit code 0, or `check` exited with 0 on them. The limit of both is 60 dB on `cpu` and `gpu32` (the error as a whole is a thousandth of the answer) and 30 dB on `gpu16` (about 3 %).
+1. **The answers agree.** On real inputs that no repair has seen, the new file on the backend of the app answers like the old one on a CPU: `auto` had such inputs (step 2) and wrote the file with exit code 0, or `check` exited with 0 on them. The limit of both is 60 dB on `cpu` and `gpu32` (the error as a whole is a thousandth of the answer) and 30 dB on `gpu16` and `cpu16` (about 3 %).
 2. **The app uses it.** If the file has several forms, the app picks one by the length of the input, and it has run on the device. A form is the model for one input length; LiteRT calls it a signature.
 3. **It is better there.** Both files were timed on the device. The new one stays only if it is faster or smaller, or right where the old one was wrong.
 
-The model is not converted again, but reliable results need inputs of the app (step 2). The [README of the tool](../../tools/faster_tflite/README.md) explains every command. Run the commands from the root of this repository, on Linux or a Mac with Apple silicon, with [uv](https://docs.astral.sh/uv/). They use a public file, the part of the text-to-speech model Matcha-TTS that reads the text. Put your model and your folder in its place.
-
+The model is not converted again, but reliable results need inputs of the app (step 2). The [README of the tool](../../tools/faster_tflite/README.md) explains every command. Run the commands from the root of this repository, the folder `hf-to-litertlm`, on Linux or a Mac with Apple silicon, with [uv](https://docs.astral.sh/uv/). They use a public file, the part of the text-to-speech model Matcha-TTS that reads the text. Put your model and your folder in its place.
 ```sh
 git clone https://github.com/john-rocky/hf-to-litertlm && cd hf-to-litertlm
 uvx --from huggingface-hub==2.8.0 hf download litert-community/Matcha-TTS matcha_textenc_fp16.tflite --local-dir ~/tflite-work
 ```
 
 **1. Find three facts in the code of the app**, before you run the tool on its model:
-
 - **Where the model runs.** On a CPU, `--backend` is `cpu`. On a GPU it is `gpu16`, or `gpu32` if the app sets 32-bit floats (`Precision.FP32` in Kotlin, `enforce_f32=True` in Python). Note a weight cache too (`xnnPackWeightCachePath` in Kotlin, `xnnpack_weight_cache_path` in Python): it rules out `cpu16`.
 - **How the inputs are made:** the preprocessing, what fills up a short input, and which axis holds the length.
 - **How long typical inputs are.** Shorter forms help where much of the input is padding.
 
-**2. Save real inputs.** Run the app's own preprocessing and save the inputs of each call as an NPZ file, filled up as in the app ([format](../../tools/faster_tflite/README.md#inputs-of-your-own)). Without recorded data, typical texts, sounds or images of your own count as real once they have gone through that preprocessing. The `look` command of step 3, without `--inputs`, prints the names, types and shapes of the inputs. The random numbers in this example only make the commands run:
-
+**2. Save real inputs.** Run the app's own preprocessing and save the inputs of each call as an NPZ file, filled up as in the app ([format](../../tools/faster_tflite/README.md#inputs-of-your-own)). Without recorded data, typical texts, sounds or images of your own count as real once they have gone through that preprocessing. The first command, `look`, prints the names, types and shapes of the inputs: use these names in your files. The random numbers in this example only make the commands run:
 ```sh
+uv run tools/faster_tflite/faster.py look ~/tflite-work/matcha_textenc_fp16.tflite
 mkdir -p ~/tflite-work/cases
 uv run --no-project --python 3.12 --with numpy==2.5.5 python - ~/tflite-work/cases <<'EOF'
 import sys, numpy as np
@@ -38,15 +35,12 @@ for name in "a-41", "b-57", "c-200", "held-15", "held-31", "held-62", "held-125"
     np.savez(f"{sys.argv[1]}/{name}.npz", args_0=x, args_1=mask, valid=n)
 EOF
 ```
+- Files whose names begin with `held` are kept back: the repairs of `auto`, `fit16` and `norm` do not see them, but every change is checked on them. `cpu16` uses every input that it gets, and the command that `auto` prints for it names the held ones too. Give it only the others, then run `check --backend cpu16` on the held ones.
+- `valid` is the number of real entries, always one whole number: all that the app's mask marks as real, special tokens and blanks included. If the model has no mask, it is what the app has before it fills up the rest. Without `valid`, the tool takes the padding for input.
+- Cover every signature that the app calls, and the lengths it meets. `auto` usually makes each form half as long as the one before, so a model for 256 can get 128, 64, 32 and 16: add held inputs just under these lengths, such as 125, 62 and 31. If you have none of that length, cut a longer one down to it and fill it up again, but never make a held input and one that is not held from the same original. Some models look past the end of the input, so a form can be wrong when it is nearly full. `auto` then offers it only up to the length that is right. Where your inputs leave the end of a form empty, it repeats the longest one to test the end.
 
-- Files whose names begin with `held` are kept back: the repairs of `auto`, `fit16` and `norm` do not see them, but every change is checked on them. `cpu16` uses every input that it gets: give it only the others, then run `check --backend cpu16` on the held ones.
-- `valid` is the number of real entries: all that the app's mask marks as real, special tokens and blanks included. Without it, the tool takes the padding for input.
-- Cover every signature that the app calls, and the lengths it meets. `auto` usually makes each form half as long as the one before, so a model for 256 can get 128, 64, 32 and 16: add held inputs just under these lengths, such as 125, 62 and 31. Some models look past the end of the input, so a form can be wrong when it is nearly full. `auto` then offers it only up to the length that is right. Where your inputs leave the end of a form empty, it repeats the longest one to test the end.
-
-**3. Run `look`, then `auto`.** With inputs, `look` also names the steps whose numbers are too large for 16-bit floats. `auto` runs the model on your computer, so `gpu16` and `gpu32` need a GPU there. Give every run a new `--out` folder.
-
+**3. Run `auto`.** It runs the model on your computer, so `gpu16` and `gpu32` need a GPU there. Give every run of `auto` a new `--out` folder. `--minutes` (30 if you leave it out) is not a hard stop: a comparison that has begun runs to its end. On a slow machine or with a large model, go straight to `cut` in step 4.
 ```sh
-uv run tools/faster_tflite/faster.py look ~/tflite-work/matcha_textenc_fp16.tflite --inputs ~/tflite-work/cases
 uv run tools/faster_tflite/faster.py auto ~/tflite-work/matcha_textenc_fp16.tflite --backend cpu --inputs ~/tflite-work/cases --out ~/tflite-work/trial
 ```
 
@@ -54,9 +48,9 @@ uv run tools/faster_tflite/faster.py auto ~/tflite-work/matcha_textenc_fp16.tfli
 |---|---|---|
 | 0 | `Wrote` | Step 5 |
 | 0 | `The original is already the best` | There is no new file. Keep the old one, or try step 4. The times are those of your computer, so a phone can gain where it does not |
-| 0 | `Time ran out` | It names the steps left, and the file if it saved one. Run again with more than 30 `--minutes` |
+| 0 | `Time ran out` | It names the steps left, if any, and the file if it saved one. Run again with more than 30 `--minutes`, or use `cut` in step 4 |
 | 1 | `Could not confirm the answers` or `The original CPU answers were non-finite` | Non-finite: the old file gives infinite or NaN answers on the CPU too, so try other inputs. Otherwise `auto` can not repair the answers on this backend, or your computer has no GPU: step 4. If the line goes on with `The original agrees on gpu32`, the app can also use that; with `on cpu`, only the GPU is wrong or missing |
-| 1 | `The last comparison failed` or `The last check failed` | No file was written. Keep the old one |
+| 1 | `The last comparison failed` or `The last check failed` | No model was written. Keep the old one |
 
 Exit code 2 comes with a message that names the file or argument to mend, or says why the command can not change this model. 130 means that the run was interrupted. After `Wrote`, read `report.md` in the `--out` folder. The table with `original ms` and `new ms` lists the forms by name, each with the time of one call. `(random)` behind a name means that none of your inputs fits that form: add one and run `auto` again before the app uses it.
 
@@ -69,10 +63,16 @@ Exit code 2 comes with a message that names the file or argument to mend, or say
 | Too slow on the CPU of a phone | "16-bit floats on a phone's CPU" |
 | The file is too large | "A smaller file, or a faster one on a CPU" |
 
-`cut`, `join`, `fit16` and `check --tap` run without a GPU. Compare every file that you make by hand with the old one, by `check OLD NEW` with `--backend` and held `--inputs`. If the new file has several forms, name the full one, as in `NEW:256`. `cut` compares the shorter form itself; give it `--inputs` that fit the new length.
+One command makes shorter forms by hand. It writes them into one file with the old form and names them all as `auto` does. If the old file has several signatures, choose one with `--signature`. Give at least two new lengths: with one, such as `256=64`, the new file holds only the shorter form.
+```sh
+uv run tools/faster_tflite/faster.py cut ~/tflite-work/matcha_textenc_fp16.tflite ~/tflite-work/by_hand.tflite 256=128,64 --inputs ~/tflite-work/cases
+```
 
-**5. Change the app.** Without shorter forms, only the file changes. With them, pick the shortest form that holds the input, cut the padding from the inputs to its shape, and expect shorter outputs where they grow with the length. For an input longer than the largest form, do what the app did before. `report.md` has the names: the full form can have a new one too, here `256`. In a file that had several signatures, those keep their names, and a shorter form is called `NAME-OLD-LIMIT`, for example `encode-256-64`. In Python:
+`cut` compares each shorter form with the old one itself, on the inputs that fit it: files as in step 2, filled up to the old length, with a `valid` no larger than the new one. After `No supplied inputs fit`, that form was tried on random numbers only: add an input for it. Compare every other file that you make by hand with the old one, by `check OLD NEW` with `--backend` and held `--inputs`. `check` needs the same shapes on both sides: if the new file has several forms, name the full one, as in `NEW:256`. `cut`, `join`, `fit16` and `check --tap` run without a GPU. For wrong answers on a GPU, `look` with `--inputs` names the steps whose numbers are too large for 16-bit floats. That reads the result of every step and takes long, so leave `--inputs` out if the model is only slow on a CPU.
 
+**5. Change the app.** Without shorter forms, only the file changes. With them, every form has a limit and a width, and the limit can be smaller. The limit is the number of real entries up to which its answers are right: `auto`, and `cut` as in step 4, make it the name of the form, such as `121`. The width is the shape that its inputs must have, such as 128: `look` on the new file prints it. Pick the shortest form whose limit holds the real entries, and fill the inputs up to its width. Picked by its width, this form answers wrongly from 122 entries on.
+
+Expect shorter outputs where they grow with the length. For an input longer than the largest form, do what the app did before. `report.md` has the names: the full form can have a new one too, here `256`. In a file that had several signatures, those keep their names, and a shorter form is called `NAME-OLD-LIMIT`, for example `encode-256-64`; with two lengths cut at once, `NAME-joint-256to64-32to16`. If the app unpacks the model from its assets only once, make it replace the old copy. In Python, if every name is a number:
 ```python
 model = Interpreter(model_path=path)  # from ai_edge_litert.interpreter
 form = min((name for name in model.get_signature_list() if int(name) >= real), key=int)  # real: symbols in use
@@ -82,29 +82,29 @@ answers = runner(args_0=x[:, :n], args_1=mask[:, :, :n])
 answers = {name: a[..., :real] for name, a in answers.items()}  # shorter than before: keep the real entries
 ```
 
-With `CompiledModel` in Python, `get_signature_index(name)` gives the number that `create_input_buffers`, `create_output_buffers` and `run_by_index` take. In Kotlin, with `CompiledModel` of LiteRT 2.5.0, the form is a string argument:
-
+With `CompiledModel` in Python, `get_signature_index(name)` gives the number that `create_input_buffers`, `create_output_buffers` and `run_by_index` take. In Kotlin, with `CompiledModel` of LiteRT 2.5.0, the form is a string argument. This example is the last part of Matcha-TTS, which turns up to 512 frames of 80 numbers into sound. The [page of the model](https://huggingface.co/litert-community/Matcha-TTS#how-to-use) has the Kotlin code for all three parts; its forms are named after their widths, so for the last part it adds 8 to the number of frames before it picks one.
 ```kotlin
-fun fit(n: Int, vararg forms: Int) = forms.first { it >= n }.toString()
-val teForm = fit(symbols, 64, 256)  // symbols in use; instead of 64 and 256, the forms of your report.md, the shortest first
-val teIn = textenc.createInputBuffers(teForm); val teOut = textenc.createOutputBuffers(teForm)
-teIn[0].writeFloat(emb)    // [1, L, 192], filled up to L, the length of the form, no longer to 256
-teIn[1].writeFloat(tmask)  // [1, 1, L], the same
-textenc.run(teIn, teOut, teForm)  // then read teOut and close both: (teIn + teOut).forEach { it.close() }
+class Form(model: CompiledModel, val limit: Int, val width: Int, val name: String = "$limit") {
+    val inputs = model.createInputBuffers(name); val outputs = model.createOutputBuffers(name)  // made once; close them before the model
+}
+// Your own forms here, the shortest first: limit, width and, if it is not the limit, the name that `look` prints.
+val forms = listOf(Form(vocoder, 121, 128), Form(vocoder, 512, 512))
+
+val form = forms.first { frames <= it.limit }  // frames: the real entries of this call
+val padded = FloatArray(80 * form.width)       // [1, 80, width]: the rows are `width` apart, no longer 512
+for (row in 0 until 80) for (i in 0 until frames) padded[row * form.width + i] = mel[80 * i + row]  // mel: the app's frames, one after the other
+form.inputs[0].writeFloat(padded)
+vocoder.run(form.inputs, form.outputs, form.name)
+val sound = form.outputs[0].readFloat().copyOf(256 * frames)  // shorter than before: keep the 256 samples of each real frame
 ```
 
-In an input or output such as `[1, 80, L]`, the rows are `L` apart, no longer 256. The [Matcha-TTS page](https://huggingface.co/litert-community/Matcha-TTS#how-to-use) has the Kotlin code for three models that pick their forms this way.
-
 **6. Check it on the device.** `auto` and `check` ran on your computer.
-
 - Run the app on inputs of different lengths, at least one for each form, and compare with the old file. Where that one is wrong on the GPU, compare with the old file on the CPU. Compare what the app makes of the answers too, because a small difference can turn a close decision.
-- Time both files, from writing the inputs to reading the outputs: a first call for each form that does not count, then the two files in turn, about 20 calls each, and the middle value. Compare the time to open them and the memory too, because more forms can cost both. If the memory is too much, see "Several forms take too much memory" under [Which command for which problem](../../tools/faster_tflite/README.md#which-command-for-which-problem).
-- Keep the old file until all three conditions at the top hold. If you can not reach the device, tell your user which of them are open.
+- Time both files, from writing the inputs to reading the outputs: a first call for each form that does not count, then the two files in turn, about 20 calls of each file for every form, and the middle value. Every form also costs memory, and time when the app opens the file: on the device, compare the memory of the whole app and the time to open the file, with the old file and with the new one. If the memory is too much, see "Several forms take too much memory" under [Which command for which problem](../../tools/faster_tflite/README.md#which-command-for-which-problem).
+- Keep the old file, outside the app's assets, until all three conditions at the top hold. If you can not reach the device, tell your user which of them are open.
 
 ## What gives wrong answers or a crash
-
 - **`cpu16` with a weight cache or with 8-bit weights.** On an ARM CPU, LiteRT 2.5.0 ends the whole app if it opens a file marked by `cpu16` with such a cache: take the cache out of the app first. With 8-bit weights, such as those of `int8`, the answers can be wrong and change from run to run: use `int8` or `cpu16`, not both.
 - **`fuse` inside a `.litertlm` file.** On a GPU, LiteRT-LM older than 0.19.0 can give wrong answers without an error.
-- **A form whose name is smaller than its shape.** The form `121` can have inputs for 128: pick it for up to 121 real entries, but fill its inputs up to 128. `look` on the new file prints the shapes.
 - **A model that averages over the padding.** Its shorter forms answer differently, so `auto` stops at the first one and puts the `cut` command that makes it at the top of `report.md`. For a shorter one, change the new length and the file name in it, and leave out the inputs that no longer fit. `cut` compares with the old file, so it ends with exit code 1 and puts `.failed` into the name. The form can still be right: compare both forms with the original model. That comparison then stands in for condition 1 at the top.
 - **Random inputs.** Without `--inputs`, `auto` takes them, skips the repairs that need real ones and can not decide every case. Never ship a file with `.unchecked` or `.failed` in its name, unless that comparison with the original model has shown it right.

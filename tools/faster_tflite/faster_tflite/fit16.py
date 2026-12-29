@@ -4,6 +4,8 @@ from collections import Counter, defaultdict
 from copy import copy
 import math
 from time import monotonic
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import warnings
 
 import numpy as np
@@ -12,12 +14,11 @@ from .model import (
     OP, TYPE, Error, Model, append_buffer, append_tensor, items, op_name, operation,
     payload_size, shape, staging, storage, write_verified,
 )
-from .half_cpu import runner as simulated
 from .norm import Matcher, _kind, trace
+from .stable import stabilize
 from .weights import execution_model, weight_session
-from .runtime import (
-    FP16_MAX, NUMPY_TYPES, matched, output_metrics,
-)
+from .accept import check_trace as _check, fitted_peak, mask_fills, simulate_cases
+from .runtime import FP16_MAX, NUMPY_TYPES, matched
 
 NORMAL = 2 ** -14
 SAME = {
@@ -237,7 +238,7 @@ def _mask_paths(match, stats, constants, disabled):
     for i in constants:
         r = stats.ranges.get(i)
         t = match.graph.tensors[i]
-        if not r or r.minimum > -1000 or t.type not in (TYPE.FLOAT16, TYPE.FLOAT32):
+        if not r or r.nonfinite or r.minimum > -1000 or t.type not in (TYPE.FLOAT16, TYPE.FLOAT32):
             continue
         data = _array(match.model, t)
         if np.all((data == 0) | (data <= -1000)):
@@ -354,8 +355,9 @@ class Plan:
         self.before = max(self.peaks.values(), default=0.)
         self.trouble = {}
         self.masks = {}
+        masks = mask_fills(model, g, stats)
         for i, peak in self.peaks.items():
-            if stats.ranges[i].nonfinite:
+            if stats.ranges[i].nonfinite and i not in masks:
                 raise Error(f"Supply finite CPU ranges for graph {number} tensor {i}")
             if _lower(peak, margin) <= 0:
                 continue
@@ -682,31 +684,9 @@ def _measure(source, picked):
     return stats, references, roots
 
 
-def _check(references, candidates, limit, backend):
-    worst = math.inf
-    for (key, path), answers in references.items():
-        for label, reference in answers.items():
-            db = output_metrics(reference, candidates[key, path][label])[0]
-            if db < limit:
-                raise Error(f"Keep the source because fit16 gave {db:.2f} dB on {backend} for "
-                            f"{key}/{label} in {path}, below {limit} dB")
-            worst = min(worst, db)
-    return worst
-
-
 HALF_FALLBACK = ("These answers passed when only rounded to 16-bit floats, but not in the simulation of an ARM CPU, "
                  "which also turns very small numbers into zero and gets some operators wrong. "
                  "A GPU can be right where that CPU is not.")
-
-
-def _verify_half(output, picked, references, arm):
-    answers = {}
-    for key, selected in picked.items():
-        if selected:
-            half = simulated(output, output.signatures[key], arm=arm)
-            for case, values in selected:
-                answers[key, case.path] = half.call(values)
-    return _check(references, answers, 30, "simulated 16-bit floats")
 
 
 @weight_session()
@@ -718,6 +698,8 @@ def fit16(src, dst, cases, margin=2, *, check_cases=()):
         raise Error("Export weights into the TFLite file before using fit16")
     picked = matched(source, cases)
     for key, selected in picked.items():
+        if not selected:
+            raise Error(f"Supply calibration cases for signature {key}")
         for case, values in selected:
             for label, value in values.items():
                 if value.dtype.kind != "f":
@@ -726,15 +708,24 @@ def fit16(src, dst, cases, margin=2, *, check_cases=()):
                 if not math.isfinite(peak) or _lower(peak, margin) > 0:
                     raise Error(f"Use gpu32 because {key} input {label!r} peaked at {peak:.7g} "
                                 f"in {case.path} and must keep a fixed scale")
-    with staging(dst, [src, *(case.path for case in cases)]) as temporary:
+    with TemporaryDirectory() as work, staging(dst, [src, *(case.path for case in cases)]) as temporary:
         reference = execution_model(source, "cpu16")
         measurements = _measure(reference, picked)
         if check_cases:
-            # The reference may be source itself. Read it before _fit adds tensors.
+            # The reference may be source itself. Read it before any rewrites.
             held = matched(source, check_cases)
             truth = _measure(reference, held)[1]
+        stable = stabilize(source.model, set(measurements[0]))
+        if stable:
+            before = max(max((r.maximum for r in stats.ranges.values()), default=0.)
+                         for stats in measurements[0].values())
+            before = max(before, *(max(stats.reductions.values(), default=0.) for stats in measurements[0].values()))
+            src = Path(work) / "stable.tflite"
+            source = write_verified(src, source.model, source.archive())
+            stats, _, roots = _measure(execution_model(source, "cpu16"), picked)
+            measurements = stats, measurements[1], roots
         try:
-            result = _fit(source, temporary, picked, margin, *measurements)
+            result = _fit(source, temporary, picked, margin, *measurements, stable=stable)
         except MaskMismatch as failure:
             # Retry one at a time against the original answers. Keep earlier
             # successes while reverting only masks that lose agreement.
@@ -743,28 +734,21 @@ def fit16(src, dst, cases, margin=2, *, check_cases=()):
             for mask in sorted(failure.masks):
                 disabled.remove(mask)
                 try:
-                    result = _fit(Model(src), temporary, picked, margin, *measurements, disabled)
+                    result = _fit(Model(src), temporary, picked, margin, *measurements, disabled, stable=stable)
                 except Error:
                     disabled.add(mask)
                     result = None
             if result is None:
-                result = _fit(Model(src), temporary, picked, margin, *measurements, disabled)
-        result.update(half=None, arm=True)
-        if result["relaxed"] or check_cases:
-            candidate = execution_model(Model(temporary), "cpu16")
-            if check_cases:
-                _check(truth, _measure(candidate, held)[1], 60, "held CPU float32")
-            # Use one simulation for both calibration and held cases.
-            for arm in (True, False):
-                try:
-                    result["half"] = _verify_half(candidate, picked, measurements[1], arm)
-                    if check_cases:
-                        result["held"] = _verify_half(candidate, held, truth, arm)
-                    result["arm"] = arm
-                    break
-                except (ValueError, RuntimeError):
-                    if not arm:
-                        raise
+                result = _fit(Model(src), temporary, picked, margin, *measurements, disabled, stable=stable)
+        if stable:
+            result["before"] = before
+        candidate = execution_model(Model(temporary), "cpu16")
+        if check_cases:
+            checked, answers, _ = _measure(candidate, held)
+            _check(truth, answers, 60, "held CPU float32", candidate.signatures)
+            for index, stats in checked.items():
+                fitted_peak(candidate.model, index, stats, {i: r.maximum for i, r in stats.ranges.items()}, 0)
+        result.update(simulate_cases(candidate, (picked, measurements[1]), (held, truth) if check_cases else None))
     return result
 
 
@@ -774,7 +758,7 @@ class MaskMismatch(Error):
         self.masks = masks
 
 
-def _fit(source, temporary, picked, margin, measured, references, roots, disabled=()):
+def _fit(source, temporary, picked, margin, measured, references, roots, disabled=(), *, stable=False):
     model = source.model
     uses = Counter(t.buffer for g in model.subgraphs for t in g.tensors)
     uses.update(m.buffer for m in items(model.metadata))
@@ -782,7 +766,7 @@ def _fit(source, temporary, picked, margin, measured, references, roots, disable
     shared = {i for i, count in uses.items() if count > 1}
     plans = [Plan(model, j, s, roots, margin, shared, {i for n, i in disabled if n == j}) for j, s in measured.items()]
     trouble = [line for plan in plans for line in plan.trouble.values()]
-    if not trouble:
+    if not trouble and not stable:
         raise Error("Supply representative cases that require rescaling because all measured tensors fit float16. No solve needed")
     before = max(plan.before for plan in plans)
     constants = added = 0
@@ -820,12 +804,10 @@ def _fit(source, temporary, picked, margin, measured, references, roots, disable
     verified, candidates, _ = _measure(output, picked)
     after = 0
     for j, stats in verified.items():
-        for i, peak in _peaks(output.model, output.model.subgraphs[j], stats).items():
-            if stats.ranges[i].nonfinite or _lower(peak, margin) > 0:
-                raise Error(f"Use gpu32 because graph {j} tensor {i} missed its float16 bounds after fit16 ({peak:g})")
-            after = max(after, peak)
+        peaks = _peaks(output.model, output.model.subgraphs[j], stats)
+        after = max(after, fitted_peak(output.model, j, stats, peaks, margin))
     try:
-        db = _check(references, candidates, 60 if masks else 100, "CPU float32")
+        db = _check(references, candidates, 60 if masks else 100, "CPU float32", output.signatures)
     except Error as exc:
         changed = {(plan.number, i) for plan in plans for i in plan.masks} - set(disabled)
         if changed:

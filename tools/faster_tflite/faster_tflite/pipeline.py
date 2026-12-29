@@ -15,7 +15,8 @@ from .half_cpu import runner as simulated
 from .model import (
     Error, Model, TYPE, ensure_destination, items, name, publish, shape, small_weights, write_verified,
 )
-from .runtime import Case, CpuRunner, case_files, input_values, load_cases, output_metrics
+from .accept import Gate, check_chain, compatible, fitted_peak, publish_all, worst_db
+from .runtime import Case, CpuRunner, case_files, input_values, load_cases
 from .weights import execution_model, weight_session
 
 
@@ -245,82 +246,49 @@ def _host_scales(stage):
                 print(f"In your app, multiply {stage.file}/{label} by {factor:.12g} {when}")
 
 
-def _score(stage, key, values, refs):
-    scores = {}
-    for label, i in stage.sig.outputs.items():
-        value = values[label]
-        if stage.scales.get(i):
-            value = np.ldexp(value, stage.scales[i])
-        scores[label] = output_metrics(refs[stage.file, key][label], value)[0]
-    return scores
+def _run(stage, previous, arm):
+    with weight_session():
+        candidate = execution_model(Model(stage.path), "cpu16")
+        sig = candidate.signatures[stage.sig.key]
+        cases = _cases(stage, stage.train | stage.held)
+        inputs = [(case, _inputs(stage, case, previous, stage.scales, forwarded=True)) for case in cases]
+        if arm is None:
+            measured, answers, _ = _measure(candidate, {sig.key: inputs})
+            stats = measured[sig.graph]
+            peaks = _peaks(candidate.model, candidate.model.subgraphs[sig.graph], stats)
+            # Finish the handoff checks so the diagnostic identifies the failing case and output.
+            stage.range_error = None
+            try:
+                fitted_peak(candidate.model, sig.graph, stats, peaks, 0)
+            except Error as exc:
+                stage.range_error = str(exc)
+            for case, _ in inputs:
+                yield case.path.name, answers[sig.key, case.path]
+            return
+        runner = simulated(candidate, sig, arm=arm)
+        for case, values in inputs:
+            yield case.path.name, runner.call(values)
 
 
-@weight_session()
-def verify(stage, candidate, refs, forwarded32, margin):
-    ref = execution_model(candidate, "cpu16")
-    sig = stage.sig
-    selected = [(case, _inputs(stage, case, refs, stage.scales)) for case in _cases(stage, stage.train)]
-    measured, answers, _ = _measure(ref, {sig.key: selected})
-    stats = measured[sig.graph]
-    peak = max(_peaks(ref.model, ref.model.subgraphs[sig.graph], stats).values(), default=0.)
-    if _lower(peak, margin) > 0 or any(r.nonfinite for r in stats.ranges.values()):
-        raise Error(f"{stage.file} missed the float16 bounds after fitting (peak {peak:g})")
-    exact = min(min(_score(stage, path.name, values, refs).values()) for (_, path), values in answers.items())
-    if exact < (60 if stage.plan.masks else 100):
-        raise Error(f"{stage.file} changed the 32-bit answers ({exact:.2f} dB)")
-    # Keep the stage-local calibration check above. Also check the composed
-    # float32 answers, since later stages can amplify a small mask change.
-    checks = stage.held
-    if stage.incoming:
-        checks = stage.train | stage.held
-    else:
-        forwarded32.update({(stage.file, path.name): value for (_, path), value in answers.items()})
-    if checks:
-        runner = CpuRunner(ref, sig, reference=True)
-        for case in _cases(stage, checks):
-            inputs = _inputs(stage, case, forwarded32, stage.scales, forwarded=True)
-            answer = runner.call(inputs)
-            forwarded32[stage.file, case.path.name] = answer
-            for label, db in _score(stage, case.path.name, answer, refs).items():
-                exact = min(exact, db)
-                if db < 60:
-                    raise Error(f"Float32 output {stage.file}/{label} reached {db:.2f} dB "
-                                f"on {case.path.name}, below 60 dB. No files written")
-        del runner
-    return peak, exact
-
-
-@weight_session()
-def _forward(stage, path, refs, previous, arm):
-    ref = execution_model(Model(path), "cpu16")
-    runner = simulated(ref, stage.sig, arm=arm)
-    worst = terminal = math.inf
-    for case in _cases(stage, stage.train | stage.held):
-        answer = runner.call(_inputs(stage, case, previous, stage.scales, forwarded=True))
-        previous[stage.file, case.path.name] = answer
-        for label, db in _score(stage, case.path.name, answer, refs).items():
-            worst = min(worst, db)
-            if label not in stage.outgoing:
-                terminal = min(terminal, db)
-            elif db < 30 and answer[label].dtype.kind in "iub":
-                raise Error(f"Linked integer output {stage.file}/{label} changed on {case.path.name}. "
-                            "No files written")
-            if db < 30 and not arm:
-                print(f"Below 30 dB at {stage.file}/{label} on {case.path.name} ({db:.2f} dB).", flush=True)
-    return worst, terminal
-
-
-def pipeline(files, links, out_dir, inputs_dir, *, margin=2, print_scales=False, check_inputs=()):
+def pipeline(files, links, out_dir, inputs_dir, *, margin=2, print_scales=False, check_inputs=(), allowed=()):
     if not math.isfinite(margin) or margin < 0:
         raise Error("Supply a finite nonnegative margin")
     chain = stages(files, links)
+    choices = {f"{s.file}/{key}" for s in chain.values() for key in s.outgoing
+               if s.graph.tensors[s.sig.outputs[key]].type in (TYPE.INT8, TYPE.INT16, TYPE.INT32, TYPE.INT64,
+                                                                TYPE.UINT8, TYPE.UINT16, TYPE.UINT32, TYPE.UINT64, TYPE.BOOL)}
+    if set(allowed) - choices:
+        raise Error("Name a linked integer as FILE/OUTPUT with --allow-linked-difference")
+    for stage in chain.values():
+        compatible(stage.source.model)
+        stage.allowed = {key for key in stage.outgoing if f"{stage.file}/{key}" in allowed}
     refs = calibrate(chain, inputs_dir, check_inputs)
     groups = _interfaces(chain, margin, print_scales)
     start = monotonic()
     _solve(chain, groups, margin)
     elapsed = monotonic() - start
     print(f"Solved the pipeline in {elapsed:.3f} s.", flush=True)
-    forwarded32, pending, summaries = {}, {}, {}
+    pending, summaries = {}, {}
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix=".pipeline-", dir=out_dir) as work:
@@ -340,32 +308,36 @@ def pipeline(files, links, out_dir, inputs_dir, *, margin=2, print_scales=False,
                 candidate = stage.source
             if print_scales:
                 _host_scales(stage)
-            peak, exact = verify(stage, candidate, refs, forwarded32, margin)
+            stage.path = candidate.path
+            with weight_session():
+                ref = execution_model(candidate, "cpu16")
+                selected = [(c, _inputs(stage, c, refs, stage.scales)) for c in _cases(stage, stage.train)]
+                measured, answers, _ = _measure(ref, {stage.sig.key: selected})
+                stats = measured[stage.sig.graph]
+                peaks = _peaks(ref.model, ref.model.subgraphs[stage.sig.graph], stats)
+                peak = fitted_peak(ref.model, stage.sig.graph, stats, peaks, margin)
+                local = Gate(60 if plan.masks else 100)
+                for (_, path), values in answers.items():
+                    local.handoff(stage, path.name, refs, values)
+                local.require(stage.file)
             summaries[stage.file] = (f"{stage.file} peak {plan.before:.7g} -> {peak:.7g}, {ops} -> {ops+added} ops, "
-                                     f"{constants} constants, float32 {exact:.2f} dB")
-            del candidate
-        # A later stage can force a retry. Recheck every earlier output in the same mode.
-        for arm in (True, False):
-            previous, scores, terminal = {}, {}, math.inf
-            try:
-                for stage in chain.values():
-                    path = pending.get(out_dir / stage.file, stage.source.path)
-                    worst, external = _forward(stage, path, refs, previous, arm)
-                    scores[stage.file] = worst
-                    terminal = min(terminal, external)
-                    if terminal < 30:
-                        raise Error(f"Pipeline output reached only {terminal:.2f} dB. No files written")
-                break
-            except (ValueError, RuntimeError):
-                if not arm:
-                    raise
+                                     f"{constants} constants")
+        exact = check_chain(chain, refs, _run, None)
+        try:
+            scores = check_chain(chain, refs, _run, True)
+            arm = True
+        except (ValueError, RuntimeError):
+            scores = check_chain(chain, refs, _run, False)
+            arm = False
+        for stage in chain.values():
+            if stage.range_error:
+                raise Error(f"{stage.file} {stage.range_error}. No files written")
         for file, summary in summaries.items():
-            print(f"{summary}, 16-bit floats {scores[file]:.2f} dB.", flush=True)
-        for dst, path in pending.items():
-            publish(path, dst)
+            print(f"{summary}, float32 {exact[file]:.2f} dB, 16-bit floats {scores[file]:.2f} dB.", flush=True)
+        publish_all(pending, publish)
     if not arm:
         print(HALF_FALLBACK + ("" if any(small_weights(stage.source.model) for stage in chain.values()) else
               " For an ARM CPU, run cpu16 on the new file of each changed stage and on the original "
               "of each other one, with --inputs for that stage. Then check the whole pipeline again."))
     print(f"Wrote {len(pending)} changed files. Use the originals for unchanged stages.")
-    return terminal
+    return worst_db(scores.values())

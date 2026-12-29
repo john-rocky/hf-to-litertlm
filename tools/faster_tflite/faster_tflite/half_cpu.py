@@ -9,6 +9,7 @@ import numpy as np
 from .model import (OP, TYPE, PRECISION_KEY, append_buffer, append_tensor, code,
                     items, name, operation, payload_size, schema as S, shape, storage, write_verified)
 from .runtime import CpuRunner, NUMPY_TYPES
+from .transforms import subgraph_references
 
 NORMAL = 2.0 ** -14
 
@@ -46,6 +47,9 @@ def simulate(source, path, graph=None, *, reference=False, arm=True):
     Reference mode only widens FLOAT16 RSQRT for the undelegated interpreter.
     With arm=False only round: keep half subnormals, and leave out the faults of the ARM kernels.
     """
+    # Keep all indices intact for calls, including composite and nested bodies.
+    if graph is not None and any(subgraph_references(op) for op in source.model.subgraphs[graph].operators):
+        graph = None
     m = copy(source.model)
     m.metadata = [e for e in items(m.metadata) if name(e.name) != PRECISION_KEY]
     m.subgraphs = [copy(g) for g in m.subgraphs]
@@ -146,7 +150,16 @@ def simulate(source, path, graph=None, *, reference=False, arm=True):
                 if out != i:
                     cast(out, i)
         g.operators = nodes
-    storage(m, {index for index, _ in constants})
+    # Standalone entry graphs need no other signatures in this temporary
+    # interpreter. Avoid reserializing every other form for every check.
+    if graph is not None and len(m.subgraphs) > 1:
+        m.subgraphs = [m.subgraphs[graph]]
+        m.signatureDefs = [copy(s) for s in items(m.signatureDefs) if s.subgraphIndex == graph]
+        for s in m.signatureDefs:
+            s.subgraphIndex = 0
+        storage(m, set(range(1, len(m.buffers))))
+    else:
+        storage(m, {index for index, _ in constants})
     return write_verified(path, m)
 
 
@@ -162,11 +175,9 @@ class HalfRunner(CpuRunner):
         return {k: self.tensor(i) for k, i in self.signature.outputs.items()}
 
 
-def runner(source, signature, *, arm=True):
+def runner(source, signature, *, reference=False, arm=True):
     with TemporaryDirectory() as work:
-        control = any(code(source.model.operatorCodes[op.opcodeIndex]) in (OP.IF, OP.WHILE, OP.CALL_ONCE)
-                      for op in source.model.subgraphs[signature.graph].operators)
-        model = simulate(source, Path(work) / "simulation.tflite", None if control else signature.graph, arm=arm)
-        half = HalfRunner(model, signature)
+        model = simulate(source, Path(work) / "simulation.tflite", signature.graph, arm=arm)
+        half = HalfRunner(model, model.signatures[signature.key], reference=reference)
         half.arm = arm
         return half

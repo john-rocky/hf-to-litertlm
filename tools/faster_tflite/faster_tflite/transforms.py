@@ -1,7 +1,7 @@
 """Weight transforms, signature joining, and matrix product rewrites."""
 
 from collections import Counter, defaultdict
-from copy import copy
+from copy import copy, deepcopy
 from dataclasses import replace
 from pathlib import Path
 import math
@@ -12,10 +12,11 @@ import numpy as np
 
 from .model import (
     OP, OP_NAMES, TYPE, Buffers, Error, Model, append_buffer, append_tensor, code, digest,
-    fixed, items, name, op_name, opcode_index, operation, payload_size, schema, shape,
-    staging, storage, write_verified,
+    fixed, has_cpu16, items, name, op_name, opcode_index, operation, payload_size, schema, shape,
+    signatures, staging, storage, write_verified,
 )
-from .runtime import CpuRunner, FP16_MAX, output_metrics
+from .accept import ComparisonFailed, compatible, verify
+from .runtime import FP16_MAX
 
 
 # Parameter positions with a defined role in the TFLite operator schema.
@@ -27,6 +28,7 @@ WEIGHTS = {
 }
 INT8_PARAMETERS = {
     "FULLY_CONNECTED": (0, 12), "CONV_2D": (0, 5), "DEPTHWISE_CONV_2D": (3, 6),
+    "TRANSPOSE_CONV": (0, 5),
 }
 
 
@@ -84,7 +86,7 @@ def _int8_bytes(original, dimensions, axis):
         for start in range(0, original.size, chunk_size):
             stop = min(start + chunk_size, original.size)
             channel = np.arange(start, stop, dtype=np.int64) // inner % channels
-            yield original[start:stop], channel
+            yield original[start:stop].astype(np.float32, copy=False), channel
 
     maxima = np.zeros(channels, dtype=np.float32)
     for block, channel in chunks():
@@ -108,7 +110,13 @@ def _hybrid(graph, op, label):
     tensors = graph.tensors
     if len(op.outputs) != 1 or len(op.inputs) < 2:
         raise Error(f"Export a standard {label} before using int8")
-    if any(tensors[i].type != TYPE.FLOAT32 for i in [op.inputs[0], *op.outputs, *op.inputs[2:]] if i >= 0):
+    transpose = label == "TRANSPOSE_CONV"
+    if transpose and (len(op.inputs) < 3 or tensors[op.inputs[0]].type != TYPE.INT32):
+        raise Error("Export TRANSPOSE_CONV with an INT32 output shape")
+    activations = [*op.outputs, *op.inputs[2:]]
+    if not transpose:
+        activations.append(op.inputs[0])
+    if any(tensors[i].type != TYPE.FLOAT32 for i in activations if i >= 0):
         raise Error(f"Export float32 activations and bias before using int8 on {label}")
     if label == "FULLY_CONNECTED":
         options = copy(op.builtinOptions) if op.builtinOptions is not None else schema.FullyConnectedOptionsT()
@@ -119,42 +127,91 @@ def _hybrid(graph, op, label):
         op.builtinOptionsType = schema.BuiltinOptions.FullyConnectedOptions
 
 
-def _rewire_weights(model, half, selected):
+def _rewire_weights(model, half, selected, only=None, trials=None):
     counters = Counter()
     converted = {}
     originals = set()
-    for graph in model.subgraphs:
+    for gi, graph in enumerate(model.subgraphs):
+        numbers = {id(op): j for j, op in enumerate(graph.operators)}
         graph_inputs = set(items(graph.inputs))
         graph_outputs = set(items(graph.outputs))
         uses = Counter(i for op in graph.operators for i in items(op.inputs))
         uses.update(i for op in graph.operators for i in items(op.intermediates))
+        decoded_half = {}
+        if not half:
+            for op in graph.operators:
+                if (code(model.operatorCodes[op.opcodeIndex]) != OP.DEQUANTIZE
+                        or len(op.inputs) != 1 or len(op.outputs) != 1):
+                    continue
+                raw, decoded = int(op.inputs[0]), int(op.outputs[0])
+                stored = graph.tensors[raw]
+                if (stored.type == TYPE.FLOAT16 and raw not in graph_inputs and constant(model, stored)
+                        and graph.tensors[decoded].type == TYPE.FLOAT32
+                        and shape(stored) == shape(graph.tensors[decoded])):
+                    decoded_half[decoded] = op
         sites = defaultdict(list)
-        for op, position, index, tensor in weight_sites(model, graph):
+        for op, position, index, tensor in weight_sites(model, graph, through_dequantize=not half):
+            if only is not None and (gi, numbers[id(op)]) not in only:
+                continue
             label = op_name(model, op)
-            if tensor.type != TYPE.FLOAT32 or index in graph_inputs or label not in selected:
+            if index in graph_inputs or label not in selected:
+                continue
+            if index not in decoded_half and (tensor is not graph.tensors[index] or tensor.type != TYPE.FLOAT32):
                 continue
             if tensor.sparsity is not None or not fixed(tensor):
-                raise Error(f"Export dense fixed FLOAT32 weights before converting {label}")
+                raise Error(f"Export dense fixed float weights before converting {label}")
             sites[index].append((op, position, label))
 
         before = defaultdict(list)
+        remove = set()
+        # XNNPACK cannot combine a folded half bias with a dynamic-range
+        # filter. Materialize the exact float32 bias once, even when shared.
+        if not half:
+            for consumers in sites.values():
+                for op, _, label in consumers:
+                    pos = 3 if label == "TRANSPOSE_CONV" else 2
+                    if len(op.inputs) <= pos:
+                        continue
+                    bias = int(op.inputs[pos])
+                    decode = decoded_half.get(bias)
+                    if decode is None or id(decode) in remove or bias in sites:
+                        continue
+                    raw = int(decode.inputs[0])
+                    stored = graph.tensors[raw]
+                    data = model.buffers[stored.buffer].data
+                    values = np.frombuffer(data, "<f2").astype("<f4")
+                    graph.tensors[bias].buffer = append_buffer(model, values)
+                    remove.add(id(decode))
+                    uses[raw] -= 1
+                    if not uses[raw] and raw not in graph_outputs:
+                        originals.add(stored.buffer)
+                        stored.buffer = 0
         for index, consumers in sites.items():
-            tensor = graph.tensors[index]
+            decode = decoded_half.get(index)
+            raw_index = int(decode.inputs[0]) if decode else index
+            tensor = graph.tensors[raw_index]
             dimensions = shape(tensor)
-            original = np.frombuffer(model.buffers[tensor.buffer].data, dtype="<f4")
+            original = np.frombuffer(model.buffers[tensor.buffer].data, dtype="<f2" if decode else "<f4")
             if math.prod(dimensions) != original.size or original.size == 0:
                 raise Error("Export weight tensors with a valid shape and payload")
             originals.add(tensor.buffer)
             tag = name(tensor.name) or f"weight_{index}"
             replacement = {}
             use_original = uses[index] == len(consumers) and index not in graph_outputs
+            if trials is not None:
+                # The scratch model can switch between two constant inputs.
+                # Keep the original value in the form consumed by CPU kernels.
+                full = index
+                if decode and use_original:
+                    full = append_tensor(graph, tag + "/trial", TYPE.FLOAT32, dimensions,
+                                         append_buffer(model, original.astype("<f4")))
             for op, position, label in consumers:
                 axis, version = INT8_PARAMETERS[label] if not half else (None, None)
                 if axis is not None and (len(dimensions) != (2 if label == "FULLY_CONNECTED" else 4)
                                          or dimensions[axis] < 1):
                     raise Error(f"Export a standard {label} weight layout before using int8")
                 if axis not in replacement:
-                    key = (tensor.buffer, dimensions if not half else (), axis)
+                    key = (tensor.buffer, tensor.type, dimensions if not half else (), axis)
                     if key not in converted:
                         if half:
                             raw, scales = _half_bytes(original), None
@@ -176,19 +233,31 @@ def _rewire_weights(model, half, selected):
                         replacement[axis] = stored
                 op.inputs = list(op.inputs)
                 op.inputs[position] = replacement[axis]
+                if trials is not None:
+                    trials[gi, numbers[id(op)]] = (op, full, replacement[axis])
                 if not half:
                     _hybrid(graph, op, label)
                     version = max(version, model.operatorCodes[op.opcodeIndex].version)
                     op.opcodeIndex = opcode_index(model, getattr(OP, label), version)
                 counters[label] += 1
-            if use_original:
-                tensor.buffer = 0
-        graph.operators = [node for op in graph.operators for node in (*before[id(op)], op)]
+            if use_original and (decode or trials is None):
+                if decode:
+                    remove.add(id(decode))
+                    uses[raw_index] -= 1
+                if not decode or (not uses[raw_index] and raw_index not in graph_outputs):
+                    tensor.buffer = 0
+            elif decode and index in graph_outputs:
+                # A public weight must still be materialized. XNNPACK can
+                # discard a constant DEQUANTIZE or fail if its FC is gone.
+                decode.opcodeIndex = opcode_index(model, OP.CAST, 1)
+                decode.builtinOptionsType = schema.BuiltinOptions.CastOptions
+                decode.builtinOptions = schema.CastOptionsT(inDataType=TYPE.FLOAT16, outDataType=TYPE.FLOAT32)
+        graph.operators = [node for op in graph.operators if id(op) not in remove for node in (*before[id(op)], op)]
     storage(model, originals)
     return counters
 
 
-def convert_weights(src, dst, kind, requested=None):
+def convert_weights(src, dst, kind, requested=None, *, only=None):
     source = Model(src)
     half = kind == "half"
     _check_sidecars(source.model)
@@ -197,17 +266,26 @@ def convert_weights(src, dst, kind, requested=None):
         raise Error(f"Choose int8 operators from {', '.join(INT8_PARAMETERS)}")
     archive = source.archive()
     with staging(dst, [src]) as temporary:
-        changed = _rewire_weights(source.model, half, selected)
+        changed = _rewire_weights(source.model, half, selected, only)
         if not changed:
-            raise Error(f"Choose a model with dense FLOAT32 weights for {', '.join(sorted(selected))}")
+            types = "FLOAT32" if half else "FLOAT32 or dequantized FLOAT16"
+            raise Error(f"Choose a model with dense {types} weights for {', '.join(sorted(selected))}")
         output = write_verified(temporary, source.model, archive)
+        far = False
+        if only is None:
+            try:
+                verify(Model(src), output, minimum=30, command=kind)
+            except ComparisonFailed as failed:
+                if half or failed.broken:
+                    raise
+                far = True  # noise says little about 8 bits: the answers to real inputs decide
         found = Counter(op_name(output.model, op) for graph in output.model.subgraphs
                         for op, _, _, tensor in weight_sites(output.model, graph, through_dequantize=half)
                         if tensor.type == (TYPE.FLOAT16 if half else TYPE.INT8))
         if any(found[label] < count for label, count in changed.items()):
             raise Error("Keep the source because the converted weights did not verify")
         size = len(output.data)
-    return {"operators": dict(sorted(changed.items())), "bytes": size}
+    return {"operators": dict(sorted(changed.items())), "bytes": size, "far": far}
 
 
 def split_model_argument(value):
@@ -227,13 +305,47 @@ def _signature_entry(signature, label, offset):
                                 inputs=mapping(signature.inputs), outputs=mapping(signature.outputs))
 
 
-def _map_subgraphs(options, change):
-    """Pass every subgraph index in an operator's options through `change`."""
-    for field, value in list(vars(options).items()) if options is not None else ():
+def _subgraph_fields(options):
+    for field, value in vars(options).items() if options is not None else ():
         if field in ("branchSubgraphIndices", "calledComputations"):
-            setattr(options, field, [change(int(index)) for index in items(value)])
+            yield field, list(map(int, items(value)))
         elif field == "subgraph" or field.endswith("SubgraphIndex"):
-            setattr(options, field, change(int(value)))
+            yield field, int(value)
+
+
+def subgraph_references(op):
+    return {i for options in (op.builtinOptions, op.builtinOptions2)
+            for _, value in _subgraph_fields(options)
+            for i in (value if isinstance(value, list) else [value])}
+
+
+def _map_subgraphs(options, change):
+    """Pass every subgraph index in an operator's options through change."""
+    for field, value in _subgraph_fields(options):
+        setattr(options, field, [change(i) for i in value] if isinstance(value, list) else change(value))
+
+
+def isolate_signatures(source, keys):
+    """Detach selected entries from unselected signatures, keeping weight buffers shared."""
+    model = source.model
+    shared = {sig.graph for sig in source.signatures.values() if sig.key not in keys}
+    pending = list(shared)
+    for index in pending:
+        for op in model.subgraphs[index].operators:
+            for body in subgraph_references(op) - shared:
+                shared.add(body)
+                pending.append(body)
+    copies = {}
+    for entry in items(model.signatureDefs):
+        number = entry.subgraphIndex
+        if name(entry.signatureKey) not in keys or number not in shared:
+            continue
+        if number not in copies:
+            copies[number] = len(model.subgraphs)
+            model.subgraphs.append(deepcopy(model.subgraphs[number]))
+        entry.subgraphIndex = copies[number]
+    if copies:
+        source.signatures = signatures(model)
 
 
 def _retain_subgraphs(model, roots):
@@ -246,13 +358,12 @@ def _retain_subgraphs(model, roots):
         if index not in place:
             place[index] = len(order)
             order.append(index)
-        return index
 
     place = {number: i for i, number in enumerate(order)}
     for index in order:  # grows while it is read
         for op in items(model.subgraphs[index].operators):
-            for options in (op.builtinOptions, op.builtinOptions2):
-                _map_subgraphs(options, visit)
+            for child in sorted(subgraph_references(op)):
+                visit(child)
     if order != list(range(len(model.subgraphs))):
         model.subgraphs = [model.subgraphs[index] for index in order]
         for graph in model.subgraphs:
@@ -270,6 +381,11 @@ def _prune(source, key):
     return replace(signature, graph=place[signature.graph])
 
 
+def _runtime_version(buffer):
+    value = bytes(items(buffer.data)).partition(b"\0")[0]
+    return tuple(map(int, value.split(b"."))) if value else ()
+
+
 def join(dest, specifications):
     inputs = []
     used_names = set()
@@ -281,6 +397,8 @@ def join(dest, specifications):
         inputs.append((label, path, signature))
         used_names.add(label)
     sources = [Model(path) for _, path, _ in inputs]
+    marks = {has_cpu16(source.model) for source in sources}
+    variables = set()
     merged = schema.ModelT(version=3, description=sources[0].model.description, operatorCodes=[],
                            subgraphs=[], signatureDefs=[], buffers=[schema.BufferT()], metadata=[])
     codes, buffers, metadata = {}, Buffers(), {}
@@ -303,6 +421,11 @@ def join(dest, specifications):
         if key not in source.signatures:
             raise Error(f"Choose a signature in {source.path} from {', '.join(source.signatures)}")
         signature = _prune(source, key)
+        handles = {(op.builtinOptions.container or b"", op.builtinOptions.sharedName or b"")
+                   for graph in model.subgraphs for op in graph.operators if op_name(model, op) == "VAR_HANDLE"}
+        for _, shared in handles & variables:
+            raise Error(f"Joined signatures would share mutable variable {name(shared)!r}. Export distinct variable names")
+        variables.update(handles)
         graph_offset = len(merged.subgraphs)
         index_map = []
         for opcode in model.operatorCodes:
@@ -351,9 +474,13 @@ def join(dest, specifications):
             label_data = entry.name
             index = remap[entry.buffer]
             if label_data not in metadata:
-                merged.metadata.append(schema.MetadataT(name=label_data, buffer=index))
-                metadata[label_data] = index
-            elif metadata[label_data] != index:
+                metadata[label_data] = schema.MetadataT(name=label_data, buffer=index)
+                merged.metadata.append(metadata[label_data])
+            elif name(label_data) == "min_runtime_version":
+                previous = metadata[label_data]
+                if _runtime_version(merged.buffers[index]) > _runtime_version(merged.buffers[previous.buffer]):
+                    previous.buffer = index
+            elif metadata[label_data].buffer != index:
                 metadata_conflicts.add(name(label_data))
         associated = source.archive()
         if payload_size(associated) and digest(associated) not in seen_archives:
@@ -362,11 +489,18 @@ def join(dest, specifications):
                 seen_archives.add(digest(archive))
             else:
                 metadata_conflicts.add("associated files")
+    if len(marks) > 1:
+        compatible(merged)
+        raise Error("The cpu16 mark affects every signature. Join unmarked files first, then run cpu16 on the joined file")
     merged.metadataBuffer = list(dict.fromkeys([
         entry.buffer for entry in merged.metadata
     ]))
     with staging(dest, [path for _, path, _ in inputs]) as temporary:
         result = write_verified(temporary, merged, archive)
+        for label, path, key in inputs:
+            original = Model(path)
+            verify(original, result, mapping={label: key or next(iter(original.signatures))},
+                   command="join", reference=True)
         size = len(result.data)
     return {"signatures": [label for label, _, _ in inputs], "bytes": size, "payload_bytes_before": total,
             "shared_bytes": shared, "weight_bytes_before": tensor_bytes, "cross_graph_weight_bytes": cross_graph_bytes,
@@ -421,6 +555,7 @@ def lift(src, dst):
         if not count:
             raise Error("Choose a model with a rank-3 BATCH_MATMUL whose operands are runtime tensors")
         result = write_verified(temporary, model, source.archive())
+        verify(Model(src), result, reference=True)
         if any(list(rank3_sites(result.model, graph)) for graph in result.model.subgraphs):
             raise Error("Keep the source because rank-3 BATCH_MATMUL operators remain after lift")
     return {"lifted": count, "bytes": len(result.data)}
@@ -495,6 +630,7 @@ def split(src, dst):
                     operators.append(op)
             graph.operators = operators
         result = write_verified(temporary, model, source.archive())
+        verify(Model(src), result, command="split")
     return {"split": count, "bytes": len(result.data)}
 
 
@@ -599,43 +735,13 @@ def _fc_nodes(model, graph, op, tag, weight_buffers):
     return nodes, count
 
 
-def _verify_fc(path, model, graph, original, nodes, tag):
-    """Run the original and replacement in isolation, including sites inside loops."""
-    lhs, out = int(original.inputs[0]), int(original.outputs[0])
-    probe = schema.SubGraphT(name=b"probe", tensors=[], operators=[])
-    test = schema.ModelT(version=3, buffers=[schema.BufferT()], operatorCodes=model.operatorCodes,
-                         subgraphs=[probe])
-    indices = {}
-    for index in dict.fromkeys(i for op in (original, *nodes) for i in (*op.inputs, *op.outputs) if i >= 0):
-        tensor = graph.tensors[index]
-        buffer = tensor.buffer
-        if index != lhs and buffer:
-            test.buffers.append(model.buffers[buffer])
-            buffer = len(test.buffers) - 1
-        indices[index] = append_tensor(probe, str(index), tensor.type, shape(tensor), buffer if index != lhs else 0)
-    candidate = indices[out]
-    reference = append_tensor(probe, "reference", TYPE.FLOAT32, shape(graph.tensors[out]))
-    for op in (original, *nodes):
-        node = copy(op)
-        node.inputs = [indices[i] if i >= 0 else -1 for i in op.inputs]
-        node.outputs = [indices[i] for i in op.outputs] if op is not original else [reference]
-        probe.operators.append(node)
-    probe.inputs, probe.outputs = [indices[lhs]], [reference, candidate]
-    source = write_verified(path, test)
-    values = np.random.default_rng(0).standard_normal(shape(graph.tensors[lhs]), dtype=np.float32)
-    answers = CpuRunner(source, source.signatures["default"], reference=True).call({str(lhs): values})
-    db, _, _, _, _ = output_metrics(answers["reference"], answers[str(out)])
-    if db < 60:
-        raise Error(f"Keep the source because fc changed the CPU output at {tag} below 60 dB")
-
-
 def fully_connect(src, dst):
     source = Model(src)
     model = source.model
     _check_sidecars(model)
     matmuls = dense = 0
     weight_buffers, discarded = {}, set()
-    with staging(dst, [src]) as temporary, tempfile.TemporaryDirectory() as work:
+    with staging(dst, [src]) as temporary:
         for gi, graph in enumerate(model.subgraphs):
             selected = dict(constant_matmuls(model, graph))
             operators, originals = [], set()
@@ -645,7 +751,6 @@ def fully_connect(src, dst):
                     continue
                 tag = name(graph.tensors[op.outputs[0]].name) or f"graph_{gi}_node_{oi}"
                 nodes, count = _fc_nodes(model, graph, op, tag, weight_buffers)
-                _verify_fc(Path(work) / "probe.tflite", model, graph, op, nodes, tag)
                 operators.extend(nodes)
                 originals.add(int(op.inputs[1]))
                 matmuls += 1
@@ -661,6 +766,7 @@ def fully_connect(src, dst):
             raise Error("Choose a model with a BATCH_MATMUL whose RHS is constant")
         storage(model, discarded)
         output = write_verified(temporary, model, source.archive())
+        verify(Model(src), output, command="fc", reference=True)
     return {"matmuls": matmuls, "dense": dense, "bytes": len(output.data)}
 
 
@@ -723,4 +829,5 @@ def mean(src, dst):
         if not count:
             raise Error("Choose a model with a SUM that a constant turns into a mean")
         result = write_verified(temporary, model, source.archive())
+        verify(Model(src), result, reference=True)
     return {"means": count, "bytes": len(result.data)}

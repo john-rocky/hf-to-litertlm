@@ -4,6 +4,7 @@ import math
 
 import numpy as np
 
+from .accept import energy, energy_db
 from .model import items, name, op_name
 from .runtime import FLOAT_TYPES
 from .segments import invocations
@@ -33,21 +34,7 @@ def _range(value):
     return f"[{value.min():.7g}, {value.max():.7g}]"
 
 
-def _db(a, b):
-    # Limit scratch space even for a very large convolution result.
-    signal = error = 0.
-    a, b = a.reshape(-1), b.reshape(-1)
-    for begin in range(0, a.size, 1 << 19):
-        x = a[begin:begin + (1 << 19)].astype(np.float64)
-        delta = x - b[begin:begin + (1 << 19)]
-        signal += float(np.sum(x*x))
-        error += float(np.sum(delta*delta))
-    if not math.isfinite(error):
-        return -math.inf
-    return (10 * math.log10(signal/error) if signal else -math.inf) if error else math.inf
-
-
-def compare(base, left, expected, candidate, right, actual, label):
+def compare(base, left, expected, candidate, right, actual, label, *, verbose=False):
     """Stream both graphs in execution order. Added operators need no
     counterpart to be checked for nonfinite outputs."""
     truth, answers = {}, {}
@@ -69,12 +56,14 @@ def compare(base, left, expected, candidate, right, actual, label):
             if current and current[1] == positions[i] and i in current[2].outputs:
                 a = current[3].tensor_view(i)
                 if a.shape == value.shape:
-                    db = _db(a, value) if finite else -math.inf
+                    db = energy_db(*energy(a, value)) if finite else -math.inf
                 del a
         if db is None:
             unmatched += 1
         else:
             checked += 1
+        if verbose and db is not None:
+            print(f"{pos} {op_name(candidate.model, op)} {i} {db:.2f} dB {_range(value)}")
         if not finite or db is not None and db < 25:
             bad += int(not finite)
             low += int(finite)

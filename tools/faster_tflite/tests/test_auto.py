@@ -2,6 +2,7 @@
 
 import json
 import os
+from pathlib import Path
 import shlex
 import subprocess
 import sys
@@ -21,7 +22,9 @@ def run(src, *options, code=0):
     out = src.parent / "out"
     assert cli("auto", src, "--out", out, *options) == code
     data = json.loads((out / "report.json").read_text())
-    assert set(p.name for p in out.iterdir()) == {"report.md", "report.json"} | (
+    saved = {str(p) for p in (out / "cases").glob("*.npz")}
+    assert all(path in json.dumps(data["steps"]) for path in saved)
+    assert set(p.name for p in out.iterdir()) == {"report.md", "report.json"} | ({"cases"} if saved else set()) | (
         {data["file"]} if data["file"] else set())
     return data, {r["step"]: r for r in data["steps"]}
 
@@ -233,7 +236,7 @@ def test_lengths_and_replay(tmp_path, monkeypatch, controlled):
         args = shlex.split(command)
         if args[0] not in ("mkdir", "cp"):
             assert args[:3] == ["uv", "run", "faster.py"]
-            args[:2] = [sys.executable]
+            args[:3] = [sys.executable, str(Path(__file__).resolve().parents[1] / "faster.py")]
         subprocess.run(args, check=True)
     assert (out / "replay" / data["file"]).read_bytes() == (out / data["file"]).read_bytes()
 

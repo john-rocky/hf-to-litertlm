@@ -9,6 +9,7 @@ from ai_edge_litert import schema_py_generated as S
 
 from .model import OP, code, fixed, items, mark_cpu16, payload_size, shape, small_weights, write_verified
 from .runtime import CpuRunner, NUMPY_TYPES
+from .transforms import subgraph_references
 
 BLOCK_BYTES = 1536 << 20
 
@@ -33,13 +34,28 @@ def _blocks(model, graph, limit=BLOCK_BYTES):
     yield start, len(graph.operators)
 
 
-def _runner(model, sig, tap, work):
+def _runner(model, sig, tap, work, *, reference=False):
     if tap == "half":
         from .half_cpu import native, runner
         if not native() or small_weights(model.model):
-            return runner(model, sig)
-        model = mark_cpu16(model, Path(work) / "marked.tflite")
-    return CpuRunner(model, sig, reference=tap != "half")
+            return runner(model, sig, reference=reference)
+        if not reference:
+            model = mark_cpu16(model, Path(work) / "marked.tflite")
+    return CpuRunner(model, sig, reference=reference or tap != "half")
+
+
+def _invoke(model, sig, tap, work, runner, values):
+    try:
+        runner = runner or _runner(model, sig, tap, work)
+        runner.invoke(values)
+    except (RuntimeError, ValueError) as error:
+        if not any(word in str(error).lower() for word in ("xnnpack", "delegate", "failed to invoke")):
+            raise
+        action = f"Tap {tap}" if tap else "Range scan"
+        print(f"{action} for {sig.key} failed with XNNPACK. Retrying without delegates.")
+        runner = _runner(model, sig, tap, work, reference=True)
+        runner.invoke(values)
+    return runner
 
 
 def invocations(source, signature, cases, live, *, tap=None):
@@ -50,15 +66,18 @@ def invocations(source, signature, cases, live, *, tap=None):
     blocks = list(_blocks(model, graph, BLOCK_BYTES // 2 if tap else BLOCK_BYTES))
     if (len(blocks) < 2 or blocks[-1][1] != len(graph.operators)
             or any(t.isVariable or not fixed(t) for t in graph.tensors)
-            or any(code(model.operatorCodes[op.opcodeIndex]) in (OP.IF, OP.WHILE, OP.CALL_ONCE, OP.CUSTOM)
+            or any(subgraph_references(op) or code(model.operatorCodes[op.opcodeIndex]) == OP.CUSTOM
                    for op in graph.operators)):
         if tap:
             from .roots import _observed_model
             with TemporaryDirectory() as work:
                 observed = _observed_model(source, Path(work) / "tap.tflite", {signature.graph: set(live)})
-                runner = _runner(observed, signature, tap, work)
-        else:
-            runner = CpuRunner(source, signature, preserve=True)
+                runner = None
+                for case, values in cases:
+                    runner = _invoke(observed, signature, tap, work, runner, values)
+                    yield case, runner, live, None
+            return
+        runner = CpuRunner(source, signature, preserve=True)
         for case, values in cases:
             runner.invoke(values)
             yield case, runner, live, None
@@ -89,12 +108,12 @@ def invocations(source, signature, cases, live, *, tap=None):
             path = Path(work) / f"{start}.tflite"
             export = write_verified(path, piece)
             sig = export.signatures["default"]
-            runner = _runner(export, sig, tap, work)
+            runner = None
             available = made | (set(part.inputs) & set(graph.inputs)) | {
                 i for i in read if payload_size(model.buffers[graph.tensors[i].buffer].data)}
             indices = live & available
             for (case, _), state in zip(cases, saved):
-                runner.invoke({k: state[i] for k, i in sig.inputs.items()})
+                runner = _invoke(export, sig, tap, work, runner, {k: state[i] for k, i in sig.inputs.items()})
                 yield case, runner, indices, available
                 for i in list(state):
                     if last.get(i, -1) < end:

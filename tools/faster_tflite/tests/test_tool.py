@@ -1,5 +1,4 @@
 import os
-from pathlib import Path
 import struct
 import zipfile
 
@@ -530,6 +529,27 @@ def test_look_reports_indexed_step_as_evidence_not_runtime_fact(tmp_path, capsys
     output = capsys.readouterr().out
     assert "Possible whole-sequence work before an indexed step on ADD, GATHER." in output
     assert "Profile successive decoder steps" in output
+
+
+def test_int8_leaves_the_verdict_on_noise_to_the_reader(tmp_path, capsys, monkeypatch):
+    from faster_tflite import transforms
+    from faster_tflite.accept import ComparisonFailed
+
+    def verdict(broken):
+        def verify(*args, **options):
+            failed = ComparisonFailed("Keep the source")
+            failed.broken = broken
+            raise failed
+        return verify
+
+    src = fc(tmp_path / "src")
+    monkeypatch.setattr(transforms, "verify", verdict(False))
+    assert cli("int8", src, tmp_path / "int8") == 0
+    assert "On random numbers, some answers differ" in capsys.readouterr().out
+    assert cli("half", src, tmp_path / "half") == 2
+    monkeypatch.setattr(transforms, "verify", verdict(True))
+    assert cli("int8", src, tmp_path / "broken") == 2
+    assert not (tmp_path / "broken").exists()
 
 
 def test_unnamed_half_int8_check_and_time(tmp_path, capsys):

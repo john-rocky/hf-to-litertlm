@@ -165,25 +165,25 @@ def glu_graph(kind=TYPE.FLOAT32, activation="gelu", refusal=None):
     return b
 
 
-def attention_graph(*, refusal=None, scaled=False):
+def attention_graph(*, refusal=None, scaled=False, keys=5):
     b = Builder()
     q = b.tensor("q", (1, 4, 3, 8))
-    k = b.tensor("k", (1, 2, 5, 8), TYPE.INT8 if refusal == "quantized key" else TYPE.FLOAT32)
-    v = b.tensor("v", (1, 2, 8, 5))
-    mask_dims = (1, 2, 6, 5) if refusal == "packed mask" else (1, 1, 3, 5)
+    k = b.tensor("k", (1, 2, keys, 8), TYPE.INT8 if refusal == "quantized key" else TYPE.FLOAT32)
+    v = b.tensor("v", (1, 2, 8, keys))
+    mask_dims = (1, 2, 6, keys) if refusal == "packed mask" else (1, 1, 3, keys)
     mask = b.tensor("mask", mask_dims, TYPE.BOOL if refusal == "boolean mask" else TYPE.FLOAT32)
     b.graph.inputs = [q, k, v, mask]
     if refusal == "cache update":
-        k = composite(b, "odml.cache_update", {}, [k], lambda i: view(b, i, (1, 2, 5, 8)))
+        k = composite(b, "odml.cache_update", {}, [k], lambda i: view(b, i, (1, 2, keys, 8)))
     if scaled:
         q = node(b, OP.MUL, [const(b, .25, TYPE.FLOAT32), q], (1, 4, 3, 8), S.MulOptionsT())
     q = view(b, q, (1, 2, 6, 8))
-    first = node(b, OP.BATCH_MATMUL, [q, k], (1, 2, 6, 5),
+    first = node(b, OP.BATCH_MATMUL, [q, k], (1, 2, 6, keys),
                  S.BatchMatMulOptionsT(adjY=refusal != "adjoint"))
     if refusal != "packed mask":
-        mask = node(b, OP.CONCATENATION, [mask, mask], (1, 1, 6, 5), S.ConcatenationOptionsT(axis=2))
-    add = node(b, OP.ADD, [mask, first], (1, 2, 6, 5), S.AddOptionsT())
-    soft = node(b, OP.SOFTMAX, [add], (1, 2, 6, 5),
+        mask = node(b, OP.CONCATENATION, [mask, mask], (1, 1, 6, keys), S.ConcatenationOptionsT(axis=2))
+    add = node(b, OP.ADD, [mask, first], (1, 2, 6, keys), S.AddOptionsT())
+    soft = node(b, OP.SOFTMAX, [add], (1, 2, 6, keys),
                 S.SoftmaxOptionsT(beta=.5 if refusal == "beta" else 1.))
     second = node(b, OP.BATCH_MATMUL, [soft, v], (1, 2, 6, 8), S.BatchMatMulOptionsT(adjY=True))
     y = transpose(b, view(b, second, (1, 4, 3, 8)), (0, 2, 1, 3))
@@ -381,9 +381,9 @@ def test_glu_refuses(tmp_path, reason):
     assert counts == (0, 1)
 
 
-@pytest.mark.parametrize("reason", ["epsilon", "v scale", "proportion"])
-def test_qkv_refuses(tmp_path, reason):
-    _, _, counts = rewrite(tmp_path, qkv_graph(refusal=reason), "qkv")
+@pytest.mark.parametrize("reason, part", [("epsilon", "qkv"), ("v scale", "qkv-vnorm"), ("proportion", "qkv")])
+def test_qkv_refuses(tmp_path, reason, part):
+    _, _, counts = rewrite(tmp_path, qkv_graph(refusal=reason), part)
     assert counts == (0, 1)
 
 
@@ -618,7 +618,7 @@ def test_fuse_unnamed_model_uses_look_names_for_cases(tmp_path, capsys):
 
 
 def test_fuse_discards_staged_output_when_answers_disagree(tmp_path, capsys, monkeypatch):
-    from faster_tflite import fuse as fusion
+    from faster_tflite import accept as fusion
 
     src = glu_graph().save(tmp_path / "source.tflite")
     dst = tmp_path / "fused.tflite"
@@ -650,7 +650,7 @@ def test_attention_head_mask_is_not_a_query_mask(tmp_path, part, capsys):
     case["mask"][:] = [[[[0, -100, -100]], [[-100, -100, 0]]]]
     compare(src, dst, case)
     printed = capsys.readouterr().out
-    assert "matched 0 of 1" in printed and "No CPU answers were compared" in printed
+    assert "matched 0 of 1" in printed and "CPU answers agree" in printed and "No groups fused" in printed
 
 
 def test_flash_shared_scaled_query_and_key(tmp_path):

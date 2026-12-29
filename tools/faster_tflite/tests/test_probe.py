@@ -97,6 +97,70 @@ def test_a_clamped_token_number_is_still_bounded_by_its_table(tmp_path):
     assert main(["cut", str(source.path), str(tmp_path / "short.tflite"), "8=4"]) == 0
 
 
+def test_an_index_that_counts_back_from_the_end_is_bounded_by_its_table(tmp_path):
+    fixture = Builder()
+    x = fixture.tensor("tokens", (1, 8), T.INT32)
+    zero, size = (fixture.tensor(str(v), (), T.INT32, np.array(v, np.int32)) for v in (0, 5))
+    below = fixture.tensor("below", (1, 8), T.BOOL)
+    above, whole = (fixture.tensor(label, (1, 8), T.INT32) for label in ("above", "whole"))
+    table = fixture.tensor("table", (5, 3), data=np.arange(15, dtype=np.float32).reshape(5, 3))
+    y = fixture.tensor("y", (1, 8, 3))
+    fixture.graph.inputs, fixture.graph.outputs = [x], [y]
+    fixture.op(B.LESS, [x, zero], below)
+    fixture.op(B.ADD, [x, size], above, S.AddOptionsT())
+    fixture.op(B.SELECT_V2, [below, above, x], whole)
+    fixture.op(B.GATHER, [table, whole], y, S.GatherOptionsT(axis=0))
+    source = Model(fixture.save(tmp_path / "full.tflite"))
+    assert index_ranges(source.model, source.model.subgraphs[0]) == ({x: 5}, set())
+    assert main(["cut", str(source.path), str(tmp_path / "short.tflite"), "8=4"]) == 0
+
+
+@pytest.mark.parametrize("rows, width", [(2, 8), (1, 8), (4, 1)])
+def test_a_small_table_beside_the_tokens_does_not_leave_the_check_open(tmp_path, rows, width):
+    fixture = Builder()  # like token_type_ids in BERT, a single speaker or a language
+    ids, kind = fixture.tensor("tokens", (1, 8), T.INT32), fixture.tensor("token_type_ids", (1, width), T.INT32)
+    words = fixture.tensor("words", (50, 3), data=np.arange(1, 151, dtype=np.float32).reshape(50, 3))
+    kinds = fixture.tensor("kinds", (rows, 3), data=np.arange(1, 3 * rows + 1, dtype=np.float32).reshape(rows, 3) * 100)
+    a, b, y = fixture.tensor("a", (1, 8, 3)), fixture.tensor("b", (1, width, 3)), fixture.tensor("y", (1, 8, 3))
+    fixture.graph.inputs, fixture.graph.outputs = [ids, kind], [y]
+    fixture.op(B.GATHER, [words, ids], a, S.GatherOptionsT(axis=0))
+    fixture.op(B.GATHER, [kinds, kind], b, S.GatherOptionsT(axis=0))
+    fixture.op(B.ADD, [a, b], y, S.AddOptionsT())
+    source = fixture.save(tmp_path / "full.tflite")
+    assert main(["cut", str(source), str(tmp_path / "short.tflite"), "8=4"]) == 0
+    assert main(["cpu16", str(source), str(tmp_path / "half.tflite")]) == 0
+
+def test_random_numbers_do_not_hide_padding_or_a_second_axis(tmp_path, capsys):
+    for case in ("one row beside two", "two rows", "a wrapped index of two rows"):
+        folder = tmp_path / case.replace(" ", "-")
+        folder.mkdir()
+        dims, nd = (8,), case.startswith("one")
+        fixture, x, const, add, files = small_graph(folder, (8, 2) if nd else dims, T.INT32)
+        index = x
+        if case.startswith("a wrapped"):
+            below = add(B.LESS, [x, const("zero", 0)], dims, dtype=T.BOOL)
+            above = add(B.ADD, [x, const("rows", 2)], dims, S.AddOptionsT(), T.INT32)
+            index = add(B.SELECT_V2, [below, above, x], dims, dtype=T.INT32)
+        table = const("table", [[0, 1e5]] if nd else [0, 1e5], T.FLOAT32)
+        read = add(B.GATHER_ND if nd else B.GATHER, [table, index], dims, S.GatherNdOptionsT() if nd else S.GatherOptionsT())
+        fixture.graph.inputs.append(z := fixture.tensor("z", ()))
+        least = add(B.REDUCE_MIN, [read, const("axis", [0])], (), S.ReducerOptionsT())  # sees the padding too
+        src, dst = files(add(B.ADD, [z, least], (), S.AddOptionsT()))
+        code, printed = main(["cut", str(src), str(dst), "8=4"]), capsys.readouterr().out
+        # With three real entries both forms see a zero of the padding, with four only the long one does.
+        assert code == 1 and not dst.exists() if nd else code == 0 and "USE IT UP TO 3 REAL" in printed
+        assert main(["cpu16", str(src), str(folder / "half.tflite")]) != 0  # 100,000 does not fit 16 bits
+
+
+def test_a_branch_from_another_input_stays_unbounded(tmp_path):
+    fixture, x, const, add, files = small_graph(tmp_path, (8,), T.INT32)
+    chosen = const("chosen", [-1, 0] * 4)
+    below = add(B.LESS, [chosen, const("zero", 0)], (8,), dtype=T.BOOL)
+    index = add(B.SELECT_V2, [below, x, chosen], (8,), dtype=T.INT32)
+    src, _ = files(add(B.GATHER, [const("table", [42], T.FLOAT32), index], (8,), S.GatherOptionsT()))
+    source = Model(src)
+    assert x in index_ranges(source.model, source.model.subgraphs[0])[1]
+
 @pytest.mark.parametrize("name, value", [("n_valid", 6), ("valid_frames", 6), ("input_lengths", 6), ("speaker", 0)])
 def test_the_number_of_real_entries_goes_to_the_input_named_for_it(tmp_path, name, value):
     fixture = Builder()

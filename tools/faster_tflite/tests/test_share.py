@@ -67,13 +67,28 @@ def test_linux_peak_ignores_rss_before_exec(tmp_path, monkeypatch):
     assert 0 < rows[0]["peak_rss_mib"] < 2**30
 
 
+def test_time_threads(tmp_path, monkeypatch):
+    from faster_tflite import cli as commands
+    path = fc(tmp_path / "model")
+    report = tmp_path / "times.json"
+    threads = []
+
+    def compile(*args, **kwargs):
+        threads.append(kwargs["threads"])
+        return runtime.compile_model(*args, **kwargs)
+
+    monkeypatch.setattr(commands, "compile_model", compile)
+    assert cli("time", path, "--threads", 4, "--rounds", 1, "--output", report) == 0
+    assert threads == [4] and json.loads(report.read_text())["threads"] == 4
+
+
 @pytest.mark.parametrize("arm", [False, True])
 def test_no_weight_cache_with_half_precision(tmp_path, monkeypatch, capsys, arm):
     """LiteRT 2.5.0 aborts there on ARM, and would take the caller with it."""
     from faster_tflite import cli as commands
     seen = []
 
-    def run(path, keys, inputs, backend, rounds, shared):
+    def run(path, keys, inputs, backend, rounds, shared, threads):
         seen.append(backend)
         return [dict(signature=k, shared=shared, load_ms=1, peak_rss_mib=1, median_ms=1) for k in keys], set()
 

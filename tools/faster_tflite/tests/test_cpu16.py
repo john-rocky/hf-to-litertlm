@@ -259,6 +259,39 @@ def test_split_lift_preserves_outliers_and_silence(tmp_path):
     assert cli("check", src, dst, "--inputs", case, "--backend", "cpu16") == 0
 
 
+@pytest.mark.parametrize('paired',[False,True])
+def test_epsilon_split_through_reshape(tmp_path,paired):
+    from test_tool import Builder
+    b = Builder()
+    op = S.BuiltinOperator
+    x = b.tensor('x',(1,64))
+    b.graph.inputs = [x]
+    def emit(kind, ins, dims, opt=None):
+        out = b.tensor(str(len(b.graph.tensors)),dims)
+        b.op(kind,ins,out,opt)
+        return out
+    axis = b.tensor('axis',(1,),S.TensorType.INT32,np.array([1],'<i4'))
+    eps = b.tensor('eps',(),data=np.array(1.e-6,'<f4'))
+    sq = emit(op.SQUARE,[x],(1,64))
+    mean = emit(op.MEAN,[sq,axis],(1,),S.ReducerOptionsT())
+    var = emit(op.ADD,[mean,eps],(1,))
+    dims = b.tensor('shape',(2,),S.TensorType.INT32,np.array([1,1],'<i4'))
+    var = emit(op.RESHAPE,[var,dims],(1,1),S.ReshapeOptionsT())
+    root = emit(op.RSQRT,[var],(1,1))
+    b.graph.outputs = [emit(op.MUL,[x,root],(1,64)) if paired else root]
+    path = b.save(tmp_path/'base')
+    dst,case=tmp_path/'marked',tmp_path/'data.npz'
+    a=np.zeros((1,64),'f')
+    a[0,0]=100
+    np.savez(case,x=a)
+    assert cli('cpu16',path,dst,'--inputs',case)==0
+    from faster_tflite.half_cpu import native
+    # An ARM CPU runs the marked file in 16-bit floats here too.
+    assert cli('check',path,dst,'--inputs',case,'--min-db',60 if native() else 96)==0
+    np.savez(case,x=np.zeros_like(a))
+    assert cli('check',path,dst,'--inputs',case,'--backend','cpu16')==0
+
+
 def test_mixed_signature_inputs_are_all_checked(tmp_path):
     from faster_tflite.transforms import join
     one = fc(tmp_path / "fc")
@@ -447,6 +480,49 @@ def test_check_obeys_the_mark(tmp_path, capsys):
     assert ("met the 30 dB" in text and "is marked for 16-bit floats" in text) if native() else ("met the 60 dB" in text and "ignores the cpu16 mark" in text)
 
 
+@pytest.mark.parametrize("kind", ["COS", "SIN"])
+def test_large_angles_repaired(tmp_path, kind):
+    src = _unary(tmp_path / "source", kind, 5)
+    case, dst = tmp_path / "angle.npz", tmp_path / "result"
+    np.savez(case, x=np.array([-1440, -440, 0, 0.125, 980], "f"))
+    assert cli("cpu16", src, dst, "--inputs", case, "--min-db", 40) == 0
+    assert cli("check", src, dst, "--inputs", case) == 0
+
+
+def test_split_frequency_pair(tmp_path):
+    from test_tool import Builder
+    b = Builder()
+    op = S.BuiltinOperator
+    x = b.tensor("x", (5, 1))
+    w = b.tensor("freq", (2,), data=np.array([1., 0.123], "f"))
+    a = b.tensor("angles", (5, 2))
+    b.op(op.MUL, [x, w], a, S.MulOptionsT())
+    t = b.tensor("repeat", (5, 4))
+    b.op(op.CONCATENATION, [a, a], t, S.ConcatenationOptionsT(axis=-1))
+    s = b.tensor("sin", (5, 4))
+    c = b.tensor("cos", (5, 4))
+    b.op(op.SIN, [t], s)
+    b.op(op.COS, [t], c)
+    b.graph.inputs, b.graph.outputs = [x], [s,c]
+    src = b.save(tmp_path / "source")
+    case, dst = tmp_path / "angle.npz", tmp_path / "result"
+    np.savez(case, x=np.array([[-800], [0], [1.25], [501], [2080]], "f"))
+    assert cli("cpu16", src, dst, "--inputs", case, "--min-db", 40) == 0
+    assert cli("check", src, dst, "--inputs", case) == 0
+
+
+def test_half_runner_isolates_selected_signature(tmp_path):
+    from faster_tflite.half_cpu import simulate, runner
+    src = tmp_path / "joined"
+    assert cli("join", src, f"small={fc(tmp_path/'a', 2)}", f"big={fc(tmp_path/'b', 8)}") == 0
+    source = Model(src)
+    simulation = simulate(source, tmp_path / "sim", 1)
+    assert list(simulation.signatures) == ["big"]
+    assert simulation.signatures["big"].graph == 0 and source.signatures["big"].graph == 1
+    result = runner(source, source.signatures["big"]).call({"x": np.ones((8, 4), "f")})
+    np.testing.assert_array_equal(result["y"], [[1., -2., 3.]] * 8)
+ 
+
 def test_never_with_small_weights(tmp_path, capsys):
     """On an ARM CPU, LiteRT 2.5.0 answers wrong with both, so no command may write such a file."""
     from faster_tflite.model import NO_PAIR, small_weights
@@ -458,7 +534,7 @@ def test_never_with_small_weights(tmp_path, capsys):
     assert small_weights(Model(small).model) and not small_weights(Model(marked).model)
     capsys.readouterr()
     both = tmp_path / "both"
-    for command in (["cpu16", small, both], ["int8", marked, both], ["join", both, f"a={marked}", f"b={small}"],
+    for command in (["cpu16", small, both], ["int8", marked, both], ["int8", marked, both, "--inputs", case], ["join", both, f"a={marked}", f"b={small}"],
                     ["join", both, f"a={small}", f"b={marked}"], ["auto", small, "--backend", "cpu16", "--out", both]):
         assert cli(*command) == 2 and NO_PAIR in capsys.readouterr().err, command
         assert not both.is_file()

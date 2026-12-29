@@ -13,7 +13,7 @@ from faster_tflite.model import Model, shape, write_verified
 from faster_tflite.transforms import join
 
 from test_cut import attention, small_graph
-from test_tool import fc
+from test_tool import Builder, fc
 
 B = S.BuiltinOperator
 
@@ -178,3 +178,19 @@ def test_no_dynamic_signature(tmp_path, commands):
     f.graph.tensors[x].shapeSignature = [1, -1]
     src, _ = files(add(B.NEG, [x], (1, 16)))
     assert not commands(src)
+
+
+def test_operator_listing(tmp_path, capsys):
+    source = fc(tmp_path / "model")
+    assert main(["look", str(source), "--operators"]) == 0
+    assert "FULLY_CONNECTED (" in capsys.readouterr().out
+
+
+def test_look_warns_of_an_output_that_is_an_input(tmp_path, capsys):
+    for passed in (False, True):
+        fixture = Builder()
+        x, y = fixture.tensor("x", (1, 8)), fixture.tensor("y", (1, 8))
+        fixture.op(B.ABS, [x], y)
+        fixture.graph.inputs, fixture.graph.outputs = [x], [y, x] if passed else [y]
+        assert main(["look", str(fixture.save(tmp_path / f"{passed}.tflite"))]) == 0
+        assert ("output(s) x are inputs of the model" in capsys.readouterr().out) == passed

@@ -691,8 +691,12 @@ def test_kernel_failure_does_not_imply_underflow(tmp_path, capsys, monkeypatch):
     assert cli("fit16", src, dst, "--inputs", tmp_path) == 0
     text = capsys.readouterr().out
     assert "not in the simulation of an ARM CPU" in text and "with --inputs" in text
-    assert cli("cpu16", dst, tmp_path / "marked", "--inputs", tmp_path) == 2
-    assert not (tmp_path / "marked").exists()
+    # Rounding alone passes. The large sine still needs cpu16's angle reduction.
+    assert cli("check", src, dst, "--backend", "cpu16", "--inputs", tmp_path) == 1
+    marked = tmp_path / "marked"
+    assert cli("cpu16", dst, marked, "--inputs", tmp_path) == 0
+    assert "reducing angle" in capsys.readouterr().out
+    assert cli("check", src, marked, "--backend", "cpu16", "--inputs", tmp_path) == 0
 
 
 @pytest.mark.parametrize("pipeline", [False, True])

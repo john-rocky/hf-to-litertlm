@@ -20,7 +20,7 @@ OP_NAMES = {value: name for name, value in vars(OP).items() if name.isupper()}
 TYPE_NAMES = {value: name for name, value in vars(TYPE).items() if name.isupper()}
 PRECISION_KEY = "reduced_precision_support"
 CPU16_VALUE = b"fp16accfp16"
-SMALL_TYPES = {getattr(TYPE, k) for k in ("INT8", "INT4", "INT2") if hasattr(TYPE, k)}
+SMALL_TYPES = {getattr(TYPE, k) for k in ("INT8", "UINT8", "INT4", "INT2") if hasattr(TYPE, k)}
 
 
 class Error(ValueError):
@@ -99,16 +99,54 @@ NO_PAIR = ("8-bit weights and 16-bit floats do not go together on an ARM CPU. "
            "LiteRT 2.5.0 can then give wrong answers, sometimes others in the next run")
 
 
+_MOVES = {OP.RESHAPE, OP.TRANSPOSE, OP.SQUEEZE, OP.EXPAND_DIMS, OP.SLICE, OP.STRIDED_SLICE,
+          OP.SPLIT, OP.SPLIT_V, OP.CONCATENATION, OP.PACK, OP.UNPACK, OP.GATHER, OP.GATHER_ND,
+          OP.PAD, OP.PADV2, OP.BROADCAST_TO, OP.TILE}
+
+
 def small_weights(model):
-    """Whether an operator computes in floats with constant weights of 8 bits or fewer."""
-    for graph in model.subgraphs:
-        for op in graph.operators:
-            port = HYBRID.get(code(model.operatorCodes[op.opcodeIndex]))
-            if port is None or graph.tensors[op.inputs[port]].type not in (TYPE.FLOAT32, TYPE.FLOAT16):
-                continue
-            for i in {int(op.inputs[p]) for p in (0, 1)} - {int(op.inputs[port])}:
-                t = graph.tensors[i]
-                if t.type in SMALL_TYPES and payload_size(model.buffers[t.buffer].data):
+    """Follow small constant values through rearrangements and call boundaries."""
+    from .transforms import subgraph_references
+
+    small = [{i for i, t in enumerate(graph.tensors) if t.type in SMALL_TYPES and not t.isVariable
+              and i not in items(graph.inputs) and (payload_size(model.buffers[t.buffer].data) or t.externalBuffer)}
+             for graph in model.subgraphs]
+    if not any(small):
+        return False
+    # Callees need not follow callers in the file. Propagate until no new
+    # tensor carries a weight, including across loop back edges.
+    previous = -1
+    while previous != (count := sum(map(len, small))):
+        previous = count
+        for graph, known in zip(model.subgraphs, small):
+            for op in graph.operators:
+                kind = code(model.operatorCodes[op.opcodeIndex])
+                ins, outs = list(items(op.inputs)), items(op.outputs)
+                for number in subgraph_references(op):
+                    if not 0 <= number < len(model.subgraphs):
+                        raise Error("Provide valid operator subgraph indices")
+                    body = model.subgraphs[number]
+                    args = ins[1:] if kind == OP.IF else ins
+                    small[number].update(j for i, j in zip(args, items(body.inputs)) if i in known)
+                    if kind in (OP.WHILE, OP.STABLEHLO_WHILE):
+                        if number != (op.builtinOptions or op.builtinOptions2).bodySubgraphIndex:
+                            continue
+                        known.update(i for i, j in zip(args, items(body.outputs)) if j in small[number])
+                    known.update(i for i, j in zip(outs, items(body.outputs)) if j in small[number])
+                if not known.intersection(ins):
+                    continue
+                if kind in _MOVES or kind == OP.DEQUANTIZE:
+                    # SPLIT has its axis first. Other shape and index operands
+                    # do not contribute weight values.
+                    data = ins if kind in (OP.CONCATENATION, OP.PACK) else [ins[1 if kind == OP.SPLIT else 0]]
+                    if known.intersection(data):
+                        known.update(i for i in outs if i >= 0)
+                    continue
+                port = HYBRID.get(kind)
+                if port is not None and graph.tensors[ins[port]].type in (TYPE.FLOAT32, TYPE.FLOAT16):
+                    return True
+                if (any(graph.tensors[i].type in (TYPE.FLOAT16, TYPE.FLOAT32) for i in known.intersection(ins))
+                        and any(graph.tensors[i].type in (TYPE.FLOAT16, TYPE.FLOAT32) for i in outs)):
                     return True
     return False
 
@@ -311,8 +349,13 @@ def publish(temporary, destination):
         raise Error(f"Choose a new output path because {destination} already exists") from error
 
 
+def unchecked_path(destination):
+    path = Path(destination)
+    return path.with_name(f"{path.stem}.unchecked{path.suffix}")
+
+
 @contextmanager
-def staging(destination, sources=()):
+def staging(destination, sources=(), *, undecided=None):
     """Publish a verified sibling file atomically and without clobbering."""
     destination = Path(destination)
     ensure_destination(destination, sources)
@@ -322,6 +365,9 @@ def staging(destination, sources=()):
         yield temporary
         with temporary.open("rb") as stream:
             os.fsync(stream.fileno())
+        if undecided:
+            destination = unchecked_path(destination)
+            ensure_destination(destination, sources)
         publish(temporary, destination)
 
 
@@ -366,8 +412,8 @@ def _header_and_payloads(model, inline_buffers=()):
 
 def write_verified(path, model, archive=None, *, inline_buffers=()):
     """Write a small header and aligned external payloads, then check every byte."""
-    if has_cpu16(model) and small_weights(model):
-        raise Error(f"{NO_PAIR}. Use int8 or cpu16, not both on one file")
+    from .accept import compatible
+    compatible(model)
     header, payloads, end = _header_and_payloads(model, inline_buffers)
     if payload_size(archive):
         payloads.append((end, archive))
