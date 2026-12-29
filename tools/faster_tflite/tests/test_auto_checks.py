@@ -1,13 +1,14 @@
 """Regression cases for published files, probes and timing reports."""
 import errno
+from importlib import import_module
 
 import numpy as np
 import pytest
 
 from faster_tflite import auto, model
 from faster_tflite.cut import compare_on_random_inputs, cut
-from faster_tflite.model import OP, TYPE, has_cpu16, schema as S
-from test_auto import controlled, run
+from faster_tflite.model import OP, TYPE, Model, has_cpu16, schema as S
+from test_auto import controlled, lookahead, run
 from test_cut import small_graph
 from test_split import matmul
 from test_tool import Builder, cli, fc
@@ -342,3 +343,157 @@ def test_worker_timeout_counts_steps():
         steps, left = [], iter(answers)
         assert _answered(SimpleNamespace(poll=lambda seconds: steps.append(seconds) or next(left)), 2.5) == expected
         assert steps == [1, 1, .5]
+
+
+@pytest.fixture
+def quick_forms(monkeypatch):
+    """Run the actual comparisons. The time of a call grows with the length of the form in the file."""
+    def turn(function, *args):
+        if function == auto.compare:
+            return function(*args)
+        file = Model(args[0])
+
+        def length(form):
+            sig = file.signatures.get(form.target) or file.signatures[form.key]
+            return model.shape(file.model.subgraphs[sig.graph].tensors[sig.inputs["x"]])[0]
+
+        ms = [100 if args[0].name == "full.tflite" else 6 * length(form) for form in args[1]]
+        return dict(samples_ms=[], median_ms=sum(ms), forms=[dict(median_ms=m) for m in ms])
+
+    monkeypatch.setattr(auto, "isolated", turn)
+    monkeypatch.setattr(auto, "SPEED", ())
+
+
+def short_inputs(tmp_path, *counts):
+    for n in counts:
+        x = np.zeros(16, "f")
+        x[:n] = np.arange(1, n + 1)
+        np.savez(tmp_path / f"case{n}.npz", x=x, valid=n)
+    return [tmp_path / f"case{n}.npz" for n in counts]
+
+
+def cut_and_auto(src, *options, inputs):
+    """What `cut` prints for a form of 8, and what `auto` does."""
+    assert cli("cut", src, src.with_name("short"), "16=8", "--inputs", *inputs) == 0
+    return run(src, *options, "--inputs", *inputs)
+
+
+def test_short_inputs_do_not_prove_a_full_form(tmp_path, quick_forms, capsys):
+    """The form for 8 is right up to 7 entries. An input of 5 agrees and says nothing about 8."""
+    src = lookahead(tmp_path)
+    data, rows = cut_and_auto(src, inputs=short_inputs(tmp_path, 3, 5))
+    assert "USE IT UP TO 7 REAL ENTRIES" in capsys.readouterr().out
+    assert rows["cut 16=8"]["limit"] == 7 and rows["cut 16=8"]["result"] == "faster"
+    names = set(Model(tmp_path / "out" / data["file"]).signatures)
+    assert names >= {"16", "7"} and "8" not in names
+
+
+def test_an_input_past_the_limit_does_not_cost_the_form(tmp_path, quick_forms, capsys):
+    """An input of 8 fills the form and fails. The form stays for the shorter ones."""
+    src = lookahead(tmp_path)
+    data, rows = cut_and_auto(src, inputs=short_inputs(tmp_path, 3, 5, 8))
+    text = capsys.readouterr().out
+    assert "FAIL" in text and "USE IT UP TO 7 REAL ENTRIES" in text
+    assert rows["cut 16=8"]["limit"] == 7 and rows["cut 16=8"]["result"] == "faster" and rows["cut 16=8"]["db"] == "inf"
+    used = {(o["signature"], o["case"].rsplit("/")[-1]) for o in rows["final check"]["outputs"]}
+    assert ("7", "case5.npz") in used and ("7", "case8.npz") not in used and ("16", "case8.npz") in used
+
+
+def test_repeated_inputs_keep_the_kind_of_each(tmp_path):
+    builder, x, const, add, files = small_graph(tmp_path, (1, 8, 2))
+    more = dict(added=((1, 1, 8), TYPE.FLOAT32), ids=((1, 8), TYPE.INT32), positions=((1, 8), TYPE.INT32),
+                length=((2, 1), TYPE.INT32), speaker=((1,), TYPE.INT32))
+    for label, (dims, kind) in more.items():
+        builder.graph.inputs.append(builder.tensor(label, dims, kind))
+    src, _ = files(add(OP.ADD, [x, const("one", 1, TYPE.FLOAT32)], (1, 8, 2), S.AddOptionsT()))
+    source, module = Model(src), import_module("faster_tflite.cut")
+    sig = source.signatures["main"]
+    values = dict(x=np.zeros((1, 8, 2), "f"), added=np.full((1, 1, 8), -1e4, "f"), ids=np.zeros((1, 8), "i4"),
+                  positions=np.arange(8, dtype="i4")[None], length=np.array([[3], [3]], "i4"), speaker=np.array([1], "i4"))
+    values["x"][0, :3], values["added"][..., :3], values["ids"][0, :3] = [[1, 2], [3, 4], [5, 6]], 0, [7, 5, 7]
+    made = module.repeated(source, sig, module._axes(source, sig, 8, None), values, 3, 5)
+    assert made["x"][0].tolist() == [[1, 2], [3, 4], [5, 6], [1, 2], [3, 4], [0, 0], [0, 0], [0, 0]]
+    assert made["added"][0, 0].tolist() == [0] * 5 + [-1e4] * 3
+    assert made["ids"][0].tolist() == [7, 5, 7, 7, 5, 0, 0, 0]
+    assert made["positions"][0].tolist() == list(range(8))
+    assert made["length"].tolist() == [[5], [5]] and made["speaker"].tolist() == [1]
+    assert values["x"][0, 3:].sum() == 0 and all(made[k].dtype == v.dtype for k, v in values.items())
+
+
+@pytest.mark.parametrize("counts", [(3, 5), (3, 5, 7, 8)])
+def test_a_limit_has_to_hold_on_the_backend_too(tmp_path, monkeypatch, quick_forms, counts):
+    """The form for 8 is right up to 7 entries on a CPU, and up to 6 on this GPU."""
+    src, turn = lookahead(tmp_path), auto.isolated
+
+    def backend(function, *args):
+        if function != auto.compare:
+            return turn(function, *args)
+        result = turn(function, *args[:3], "cpu")
+        if args[3] == "gpu16":
+            for form in args[2]:
+                late = {name for name, _, valid in form.cases if form.new == 8 and valid > 6}
+                for output in result["outputs"]:
+                    if output["signature"] == form.target and output["case"] in late:
+                        output["db"] = result["db"] = 0
+        return result
+
+    monkeypatch.setattr(auto, "isolated", backend)
+    data, rows = run(src, "--backend", "gpu16", "--inputs", *short_inputs(tmp_path, *counts))
+    assert rows["cut 16=8"]["limit"] == 6 and rows["cut 16=8"]["result"] == "faster"
+    names = set(Model(tmp_path / "out" / data["file"]).signatures)
+    assert names >= {"16", "6"} and not names & {"7", "8"}
+
+
+def test_the_mask_of_the_app_decides_the_limit(tmp_path, quick_forms, capsys):
+    """The model looks past the end only if a mask of 0 and 1 has more than five real entries. The input has five."""
+    builder, x, const, add, files = small_graph(tmp_path, (16,))
+    mask = builder.tensor("mask", (16,))
+    builder.graph.inputs.append(mask)
+    total = add(OP.SUM, [mask, const("axis", [0])], (), S.ReducerOptionsT())
+    positive = add(OP.GREATER, [total, const("five", 5, TYPE.FLOAT32)], (), dtype=TYPE.BOOL)
+    scale = add(OP.CAST, [positive], (), S.CastOptionsT(inDataType=TYPE.BOOL, outDataType=TYPE.FLOAT32))
+    table = add(OP.ADD, [x, const("ones", np.ones(16), TYPE.FLOAT32)], (16,), S.AddOptionsT())
+    later = add(OP.STRIDED_SLICE, [table, const("begin", [1]), const("end", [0]), const("step", [1])],
+                (15,), S.StridedSliceOptionsT(endMask=1))
+    shifted = add(OP.PAD, [later, const("right", [[0, 1]])], (16,), S.PadOptionsT())
+    src, dst = files(add(OP.ADD, [x, add(OP.MUL, [shifted, scale], (16,), S.MulOptionsT())], (16,), S.AddOptionsT()))
+    [case] = short_inputs(tmp_path, 5)
+    values = dict(np.load(case), mask=(np.arange(16) < 5).astype("f"))
+    np.savez(case, **values)
+    assert cli("cut", src, dst, "16=8", "--inputs", case) == 0
+    assert "USE IT UP TO 7 REAL ENTRIES" in capsys.readouterr().out
+
+
+@pytest.fixture
+def no_longer_run(monkeypatch):
+    def fail(*_):
+        raise RuntimeError("The model does not take this input")
+    monkeypatch.setattr(import_module("faster_tflite.cut"), "repeated", fail)
+
+
+def test_a_failed_longer_run_keeps_what_the_inputs_showed(tmp_path, quick_forms, no_longer_run, capsys):
+    data, rows = cut_and_auto(lookahead(tmp_path), "--shortest", 4, inputs=short_inputs(tmp_path, 4))
+    assert "USE IT UP TO 4 REAL ENTRIES" in capsys.readouterr().out
+    assert rows["cut 16=8"]["limit"] == 4 and rows["cut 16=8"]["result"] == "faster"
+    assert rows["cut 16=4"]["result"] == "answers differ"
+    assert set(Model(tmp_path / "out" / data["file"]).signatures) == {"16", "4"}
+
+
+@pytest.mark.parametrize("count", [3, 4])
+def test_the_shortest_form_for_a_limit_is_kept(tmp_path, quick_forms, no_longer_run, count):
+    _, x, const, add, files = small_graph(tmp_path, (16,))
+    src, _ = files(add(OP.ADD, [x, const("one", 1, TYPE.FLOAT32)], (16,), S.AddOptionsT()))
+    data, rows = run(src, "--shortest", 4, "--inputs", *short_inputs(tmp_path, count))
+    assert rows["cut 16=8"]["result"] == ("faster" if count == 4 else "not filled")
+    made = Model(tmp_path / "out" / data["file"])
+    assert set(made.signatures) == {"16", str(count)}
+    form = made.signatures[str(count)]
+    assert model.shape(made.model.subgraphs[form.graph].tensors[form.inputs["x"]]) == (4,)
+
+
+def test_a_form_does_not_take_the_name_of_another(tmp_path, quick_forms):
+    src, both = lookahead(tmp_path), tmp_path / "both" / "full.tflite"
+    both.parent.mkdir()
+    assert cli("join", both, f"main={src}", f"main-16-7={src}") == 0
+    data, _ = run(both)
+    assert {"main", "main-16-7", "main-16-7-new"} <= set(Model(both.parent / "out" / data["file"]).signatures)

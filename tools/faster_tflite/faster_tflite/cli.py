@@ -15,7 +15,7 @@ import zipfile
 from . import Buckets
 from .auto import auto, tool_command
 from .worker import isolated
-from .cut import compare_cut, compare_on_random_inputs, cut, suggestions
+from .cut import compare_cut, compare_on_random_inputs, cut, limit_on_cases, suggestions
 from .deconv import ComparisonFailed, deconv, multiply_adds
 from .fuse import DEFAULT_PARTS, candidate_parts, fuse, print_result
 from .half_cpu import native
@@ -824,7 +824,7 @@ def _cut_command(args):
             print(f"  {note}")
         if cases:
             rows = compare_cut(args.src, candidate, cases, result["signature"])
-            good = new if rows and all(row[2][0] >= args.min_db for row in rows) else 0
+            good = limit_on_cases(args.src, candidate, result["signature"], old, new, axes, cases, rows, args.min_db)
         else:
             rows, good = compare_on_random_inputs(args.src, candidate, result["signature"], old, axes,
                                                   (new, max(1, new * 3 // 4)), args.min_db)
@@ -838,6 +838,8 @@ def _cut_command(args):
     if cases:
         if not good:
             print("Keep the full length: the shorter form gives other answers on these cases.")
+        elif good < new:
+            print(f"USE IT UP TO {good} REAL ENTRIES. At {good + 1}, the answers differ or the model does not run.")
     elif not good:
         print("Random inputs did not show that its answers are right. Compare it on real cases with --inputs before using it.")
     elif good < new:

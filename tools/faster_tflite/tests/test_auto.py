@@ -397,15 +397,18 @@ def test_zero_minutes_skips_measurement(tmp_path, monkeypatch):
     assert "original is already the best" not in data["status"]
 
 
-def test_lookahead_limits_the_name_comparisons_and_timing(tmp_path, monkeypatch, controlled, capsys):
-    # Read the next entry, with a bias even on the padding. The last output of a cut is wrong.
+def lookahead(tmp_path):
+    """Read the next entry, with a bias even on the padding. The last output of a cut is wrong."""
     _, x, const, add, files = small_graph(tmp_path, (16,))
     table = add(S.BuiltinOperator.ADD, [x, const("ones", np.ones(16), S.TensorType.FLOAT32)],
                 (16,), S.AddOptionsT())
     later = add(S.BuiltinOperator.STRIDED_SLICE, [table, const("start", [1]), const("end", [0]),
                 const("step", [1])], (15,), S.StridedSliceOptionsT(endMask=1))
-    y = add(S.BuiltinOperator.PAD, [later, const("right", [[0, 1]])], (16,), S.PadOptionsT())
-    src, _ = files(y)
+    return files(add(S.BuiltinOperator.PAD, [later, const("right", [[0, 1]])], (16,), S.PadOptionsT()))[0]
+
+
+def test_lookahead_limits_the_name_comparisons_and_timing(tmp_path, monkeypatch, controlled, capsys):
+    src = lookahead(tmp_path)
     monkeypatch.setattr(auto, "SPEED", ())
     calls = []
 

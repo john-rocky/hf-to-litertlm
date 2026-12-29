@@ -19,7 +19,7 @@ from time import monotonic, perf_counter
 
 import numpy as np
 
-from .cut import compare_on_random_inputs, cut, suggestions
+from .cut import compare_on_random_inputs, cut, proven_length, real_entries, same_on_cpu, suggestions
 from .deconv import deconv
 from .fuse import fuse
 from .model import (
@@ -90,15 +90,7 @@ def full_forms(source, cases, work):
     for key, sig in source.signatures.items():
         samples = []
         if cases:
-            for case, values in selected[key]:
-                valid = None
-                if "valid" not in sig.inputs or all(f"{key}/{k}" in case.values for k in sig.inputs):
-                    valid = case.values.get("valid")
-                    if valid is not None:
-                        if valid.ndim or valid.dtype.kind not in "iu" or valid < 1:
-                            raise Error(f"Supply a positive count of real entries in {case.path}")
-                        valid = int(valid)
-                samples.append((str(case.path), values, valid))
+            samples = [(str(case.path), values, real_entries(sig, case)) for case, values in selected[key]]
         random = not samples
         if random:
             samples = [(f"random {seed + 1}", random_values(source, sig, seed=seed), None)
@@ -542,13 +534,30 @@ class Run:
             row["notes"] = result["notes"]
             if form.random:
                 self.probe(row, dst, form, axes)
-            if form.cases:
-                row["limit"] = form.limit
-                row["change"] += f", up to {form.limit}"
-                if form.limit * 2 < new:
-                    row["result"] = "below half"
-                    return None
-            if not form.cases or not self.check(row, dst, [form]):
+                if form.cases:
+                    row["limit"] = form.limit
+                    row["change"] += f", up to {form.limit}"
+                    if form.limit * 2 < new:
+                        row["result"] = "below half"
+                        return None
+            passed = bool(form.cases) and self.check(row, dst, [form])
+            while form.cases and not form.random and not row.get("reason"):  # each turn leaves out the inputs that are too long
+                floor = self.args.min_db if self.args.backend.endswith("16") and not row.get("changed_on_cpu") else self.exact
+                wrong = {o["case"] for o in row["outputs"] if o["db"] < floor}
+
+                def agrees(*case):
+                    return self.check({"step": row["step"], "change": ""}, dst, [replace(form, cases=[case])])
+
+                form.limit, form.cases = proven_length(self.best, full.key, old, new, axes, form.cases,
+                                                       [case[0] not in wrong for case in form.cases],
+                                                       same_on_cpu(self.best, dst, self.source.signatures[full.key], self.exact), agrees)
+                if passed or not form.cases:
+                    break
+                row.pop("changed_on_cpu", None)
+                passed = self.check(row, dst, [form])
+                if passed:
+                    break
+            if not passed:
                 row["result"] = disagreement(row)
                 if row["result"] == "answers differ" and any(word in note for note in result["notes"]
                        for word in ("mean along", "sum along", "normalizes over")):
@@ -556,6 +565,12 @@ class Run:
                     if self.best == self.original:
                         row["command"] = tool_command("cut", self.best, self.out / dst.name, label, *flags)
                 return None
+            if not form.random:
+                row["limit"] = form.limit
+                row["change"] += f", up to {form.limit}"
+                if form.limit * 2 < new:
+                    row["result"] = "not filled"
+                    return longer
             self.time(row, longer, dst, [form])
             row["result"] = decide("cut", row["db"], self.args.min_db, row["before"], row["after"],
                                    longer.stat().st_size, dst.stat().st_size, row.get("noise_ms", 0))
@@ -581,6 +596,8 @@ class Run:
                     break
 
     def assemble(self):
+        kept = {(form.key, form.old, form.limit): cut for cut in self.cuts for form in [cut[1]]}  # the shortest for each limit
+        self.cuts = list(kept.values())
         if not self.cuts:
             return self.best, self.full
         single = len(self.full) == 1 and len({form.old for _, form, _ in self.cuts}) == 1
@@ -590,6 +607,8 @@ class Run:
                 name = str(form.limit or self.cuts[0][1].old)
             else:
                 name = f"{form.key}-{form.old}-{form.limit}" if form.new else form.key
+                while form.new and name in self.source.signatures:
+                    name += "-new"
             forms.append(replace(form, target=name))
             suffix = f":{form.key}" if len(self.full) > 1 else ""
             specs.append(f"{name}={path}{suffix}")

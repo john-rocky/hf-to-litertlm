@@ -7,6 +7,7 @@ length from the inputs through the graph and rewrites shape operands and tables 
 from collections import Counter
 from copy import copy, deepcopy
 from math import prod
+from pathlib import Path
 
 import numpy as np
 from flatbuffers import flexbuffers
@@ -757,6 +758,17 @@ def _verify(source, signature):
                 raise Error(f"Keep the source because {op_name(source.model, op)} gives {actual}, not {shape(graph.tensors[index])}")
 
 
+def real_entries(signature, case):
+    """The number under `valid` in a case, or None. If the model has an input of this name, all inputs stand under SIGNATURE/."""
+    if "valid" not in case.values or "valid" in signature.inputs and not all(
+            f"{signature.key}/{label}" in case.values for label in signature.inputs):
+        return None
+    valid = case.values["valid"]
+    if valid.ndim or valid.dtype.kind not in "iu" or valid < 1:
+        raise Error(f"Supply a positive whole number of real entries in {case.path}")
+    return int(valid)
+
+
 def compare_cut(base, short, cases, signature=None, *, reference=False, answers=None):
     """Compare the short form with the full one on cases (or their files) padded to the full length.
 
@@ -788,16 +800,9 @@ def compare_cut(base, short, cases, signature=None, *, reference=False, answers=
 
     for case in (c for given in cases for c in ([given] if isinstance(given, Case) else load_cases([given]))):
         values = input_values(full, left, case.values)
-        limit = None
-        # A model can have an input of this name. Then all inputs stand under SIGNATURE/.
-        prefixed = all(f"{left.key}/{label}" in case.values for label in left.inputs)
-        if "valid" in case.values and ("valid" not in left.inputs or prefixed):
-            valid = case.values["valid"]
-            if valid.ndim != 0 or valid.dtype.kind not in "iu" or valid < 1:
-                raise Error(f"Supply a positive whole number of real entries in {case.path}")
-            limit = int(valid)
-            if fit is not None and limit > fit:
-                raise Error(f"Choose cases that fit the new length ({case.path} has {limit} real entries)")
+        limit = real_entries(left, case)
+        if None not in (limit, fit) and limit > fit:
+            raise Error(f"Choose cases that fit the new length ({case.path} has {limit} real entries)")
         cuts = {label: np.require(first(array, input_sizes[label]), requirements="C") for label, array in values.items()}
         a, b = runners[0].call(values), runners[1].call(cuts)
         for label in a:
@@ -807,6 +812,83 @@ def compare_cut(base, short, cases, signature=None, *, reference=False, answers=
                 answers.setdefault(label, []).append(wanted)
             rows.append((case.path.name, label, output_metrics(wanted, first(b[label], dims, limit))))
     return rows
+
+
+def repeated(source, signature, moved, values, valid, count):
+    """The same inputs with `count` real entries: the first `valid` again and again, then the padding as it was.
+
+    The kind of the mask, the range of the indices and the size of the numbers stay those of the app. Positions
+    (0, 1, 2, ...) go on, and an input that only holds the length gets the new one.
+    """
+    result = {}
+    for label, i in signature.inputs.items():
+        value, axes = values[label], moved.get(i, ())
+        for axis in axes:
+            entries = np.arange(value.shape[axis])
+            entries[valid:count] %= valid
+            longer = value.take(entries, axis)
+            line = np.moveaxis(value, axis, 0)[:valid]
+            if len(axes) == 1 < valid and value.dtype.kind in "iu" and np.all(line[1:] == line[:-1] + 1):
+                more = np.arange(valid, count, dtype=value.dtype).reshape(-1, *[1] * (value.ndim - 1))
+                np.moveaxis(longer, axis, 0)[valid:count] = line[:1] + more
+            value = longer
+        if not axes and value.dtype.kind in "iuf" and value.size and np.all(value == valid):
+            value = np.full_like(value, count)
+        result[label] = value
+    return result
+
+
+def proven_length(base, key, old, new, axes, cases, agreed, *questions):
+    """Up to how many real entries a shorter form is right, and the cases = (name, inputs, real entries) up to there.
+
+    `agreed` says for each case whether the answers were the same. A model can look past the end of the input, so a
+    form can fail only when it is nearly full. Between the longest case that agreed and the shortest that did not, or
+    the full form, each question(name, inputs, real entries) is asked about the longest case, repeated. The first finds
+    the number, so it should be a quick one, and the next ones confirm it or lower it.
+    """
+    def entries(case):
+        return new if case[2] is None else case[2]
+
+    beyond = min((entries(case) for case, same in zip(cases, agreed, strict=True) if not same), default=new + 1)
+    cases = [case for case in cases if entries(case) < beyond]
+    if not cases:
+        return 0, []
+    source = Model(base)
+    signature = source.signatures[key]
+    moved = _axes(source, signature, old, axes)
+    longest = max(cases, key=entries)
+    for agrees in questions:
+        most, count = entries(longest), beyond - 1
+        while beyond - most > 1:
+            try:
+                same = agrees(f"{longest[0]}, repeated to {count} entries",
+                              repeated(source, signature, moved, longest[1], longest[2], count), count)
+            except (ValueError, RuntimeError, OverflowError):  # the model does not take this input
+                same = False
+            most, beyond = (count, beyond) if same else (most, count)
+            count = (most + beyond) // 2
+    return most, cases
+
+
+def same_on_cpu(base, short, signature, min_db):
+    """The question for proven_length whether both forms give the same answers on this CPU."""
+    prefix = f"{signature.key}/" if "valid" in signature.inputs else ""
+
+    def agrees(name, values, count):
+        case = Case(Path(name), {"valid": np.array(count), **{prefix + k: v for k, v in values.items()}})
+        return all(row[2][0] >= min_db for row in compare_cut(base, short, [case], signature.key))
+
+    return agrees
+
+
+def limit_on_cases(base, short, key, old, new, axes, cases, rows, min_db):
+    """Up to how many real entries the shorter form is right, from the rows that compare_cut gave for the cases."""
+    source = Model(base)
+    signature = source.signatures[key]
+    size = len(signature.outputs)
+    known = [(case.path.name, input_values(source, signature, case.values), real_entries(signature, case)) for case in cases]
+    agreed = [all(row[2][0] >= min_db for row in rows[i:i + size]) for i in range(0, len(rows), size)]
+    return proven_length(base, key, old, new, axes, known, agreed, same_on_cpu(base, short, signature, min_db))[0]
 
 
 def compare_on_random_inputs(base, short, key, old, axes, fills, min_db, *, details=None):
