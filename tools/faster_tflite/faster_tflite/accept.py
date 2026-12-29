@@ -1,6 +1,7 @@
 """One acceptance policy for staged files, live runs and cached traces."""
 
 from copy import copy
+from dataclasses import dataclass
 import filecmp
 from itertools import zip_longest
 import math
@@ -137,6 +138,47 @@ class ComparisonFailed(Error):
     broken = False  # whether an answer that was finite is NaN or infinite now
 
 
+@dataclass
+class FastCheck:
+    """What the kernels of an app still have to meet if only the plain ones reach the limit."""
+
+    baseline: float
+    db: float
+
+    def failure(self, minimum):
+        limit = min(minimum, self.baseline - 6)
+        # Even a silent reference can give a floor of -inf. Never accept invalid answers.
+        if self.db > -math.inf and self.db >= limit:
+            return None
+        return (f"answers differ on the fast kernels ({self.db:.2f} dB, limit {limit:.2f} dB, "
+                f"old plain vs fast {self.baseline:.2f} dB)")
+
+
+def two_kernels(plain, fast, score=output_metrics):
+    """Compare (old, new) on both kernels. By default, an app uses the fast ones, so their agreement is enough.
+
+    With only the length changed, the plain ones alone can give other answers.
+    """
+    slow, used = score(*plain), score(*fast)
+    if used[0] >= slow[0]:
+        return used, None
+    return slow, FastCheck(score(plain[0], fast[0])[0], used[0])
+
+
+def settled(old, new, prefix=None, valid=None):
+    """Whether the fast kernels give the same finite answers. The plain ones, which can be slow, then add nothing."""
+    if old.keys() != new.keys() or nonfinite(old):
+        return False
+    pairs = (prefix(k, a, new[k], valid) if prefix else (a, new[k]) for k, a in old.items())
+    return all(a.shape == b.shape and a.dtype == b.dtype and np.array_equal(a, b) for a, b in pairs)
+
+
+def fast_failure(metrics, minimum):
+    # Cuts keep both scores until the caller chooses a limit.
+    if len(metrics) > 5 and metrics[0] >= minimum:
+        return metrics[5].failure(minimum)
+
+
 class Gate:
     """Compare complete calls. Streaming callers need not retain any output arrays."""
 
@@ -145,10 +187,13 @@ class Gate:
         self.scores = []
         self.failures = []
         self.broken = False
+        self.fast_failure = None
 
-    def compare(self, signature, case, expected, actual, *, prefix=None, valid=None, exact=(), stage=None):
+    def compare(self, signature, case, expected, actual, *, prefix=None, valid=None, exact=(), stage=None, fast=None):
         if not signature.outputs or expected.keys() != signature.outputs.keys() or actual.keys() != expected.keys():
             raise Error(f"Supply matching nonempty outputs for signature {signature.key} on {case}")
+        if fast and any(outputs.keys() != expected.keys() for outputs in fast):
+            raise Error(f"Missing fast outputs for signature {signature.key} on {case}")
         rows = {}
         for label, a in expected.items():
             b = actual[label]
@@ -156,9 +201,22 @@ class Gate:
                 a, b = prefix(label, a, b, valid)
             if label in exact and a.dtype.kind in "iub" and not np.array_equal(a, b):
                 raise ComparisonFailed(f"Linked integer output {stage}/{label} changed on {case}. No files written")
-            rows[label] = metrics = output_metrics(a, b)
+            check = None
+            if fast:
+                old, new = fast[0][label], fast[1][label]
+                if prefix:
+                    old, new = prefix(label, old, new, valid)
+                metrics, check = two_kernels((a, b), (old, new))
+                self.broken |= nonfinite({label: new}) > nonfinite({label: old})
+            else:
+                metrics = output_metrics(a, b)
             self.broken |= metrics[3] > metrics[2]
             db = metrics[0]
+            rows[label] = (*metrics, check) if check else metrics
+            if check and self.minimum is not None and not self.fast_failure:
+                failure = fast_failure(rows[label], self.minimum)
+                if failure:
+                    self.fast_failure = f"{signature.key}/{label} on {case}: {failure}, plain {db:.2f} dB"
             self.scores.append(db)
             if self.minimum is not None and not db >= self.minimum:
                 self.failures.append((signature.key, case, label, db))
@@ -178,9 +236,13 @@ class Gate:
 
     @property
     def passed(self):
-        return self.db >= self.minimum
+        return self.db >= self.minimum and not self.fast_failure
 
     def require(self, command):
+        if self.fast_failure and not self.failures:
+            failed = ComparisonFailed(f"Keep the source after {command}. {self.fast_failure}. Nothing written")
+            failed.broken = self.broken
+            raise failed
         if not self.passed:
             key, case, label, db = self.failures[0]
             failed = ComparisonFailed(f"Keep the source because {command} changed output {label!r} of signature {key} "
@@ -279,6 +341,7 @@ def verify(source, output, cases=(), minimum=60, *, held=(), command="rewrite", 
     compatible(output.model)
     mapping = mapping or {key: key for key in source.signatures}
     retained = command in ("cut", "bundle")
+    dual = not half and command != "cpu16" and small_weights(source.model)
     checked = set()
     samples = matched(source, [*cases, *held], set(mapping.values()), partial=retained)
     rows = []
@@ -310,22 +373,28 @@ def verify(source, output, cases=(), minimum=60, *, held=(), command="rewrite", 
             if cases and (retained or required is None or key in required):
                 raise Error(f"Supply a matching case with --inputs for signature {key}")
             selected = [(f"random {i+1}", random_values(source, left, seed=i)) for i in range(2)]
-        plain = reference and left.graph not in large
+        plain = dual or reference and left.graph not in large
+        fast = (CpuRunner(source, left), CpuRunner(output, right)) if dual else None
         before = CpuRunner(source, left, reference=plain or command in ("int8", "half"))
         after = CpuRunner(output, right, reference=plain)
         sim = runner(output, right, arm=False) if half else None
         for name, values in selected:
+            extra = (fast[0].call(values), fast[1].call(values)) if fast else None
+            if extra and settled(*extra):
+                metrics = gate.compare(left, name, *extra)
+                rows.extend(f"{key} {name} {label}  {m[0]:.2f} dB" for label, m in metrics.items())
+                continue
             truth = before.call(values)
             if retained and nonfinite(truth):
                 if cases or undecided is None:
                     raise Error(f"The source has non-finite output for signature {key} on {name}")
                 undecided.append(key)
                 continue
-            metrics = gate.compare(left, name, truth, after.call(values))
+            metrics = gate.compare(left, name, truth, after.call(values), fast=extra)
             rows.extend(f"{key} {name} {label}  {m[0]:.2f} dB" for label, m in metrics.items())
             if half:
                 rounded.compare(left, name, truth, sim.call(values))
-        del before, after, sim
+        del before, after, sim, fast
     if gate.scores or not (retained and undecided):
         gate.require(command)
     if half:
@@ -333,7 +402,7 @@ def verify(source, output, cases=(), minimum=60, *, held=(), command="rewrite", 
     return rows
 
 
-def random_gate(source, sig, call, minimum, command, *, half=False):
+def random_gate(source, sig, call, minimum, command, *, half=False, fast_call=None):
     """Check a complete call, including both stages of a split pipeline."""
     from .probe import binary_inputs, index_ranges, random_values
     from .runtime import CpuRunner
@@ -344,7 +413,8 @@ def random_gate(source, sig, call, minimum, command, *, half=False):
     if unknown:
         return False
     computed = [k for k, i in sig.outputs.items() if i in graph.inputs or not constant(source.model, graph.tensors[i])]
-    before = CpuRunner(source, sig, reference=half)
+    before = CpuRunner(source, sig, reference=half or fast_call is not None)
+    fast = CpuRunner(source, sig) if fast_call else None
 
     def prefix(label, a, b, valid):
         if a.ndim != b.ndim or any(n > m for m, n in zip(a.shape, b.shape)):
@@ -369,7 +439,8 @@ def random_gate(source, sig, call, minimum, command, *, half=False):
         # Real inputs may never be as large as the third set, so a miss there only leaves the question open.
         judge = Gate(minimum) if seed == 2 else gate
         metrics = judge.compare(sig, f"random {seed + 1}", truth, actual,
-                                prefix=None if half else prefix)
+                                prefix=None if half else prefix,
+                                fast=(fast.call(values), fast_call(values)) if fast else None)
         if seed == 2 and worst_db(m[0] for m in metrics.values()) < minimum:
             print(f"{sig.key}: 16-bit floats fail on random numbers up to a few hundred. Are yours as large?")
             decided = False
@@ -513,7 +584,7 @@ class CutComparison:
 
 
 def passes(rows, minimum):
-    return bool(rows) and worst_db(m[0] for _, _, m in rows) >= minimum
+    return bool(rows) and all(m[0] >= minimum and not fast_failure(m, minimum) for _, _, m in rows)
 
 
 def check_chain(chain, references, run, arm):

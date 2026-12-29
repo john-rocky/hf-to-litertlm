@@ -8,7 +8,7 @@ import tempfile
 
 import numpy as np
 
-from .model import Error, Model, op_name, schema, shape, staging, write_verified
+from .model import Error, Model, op_name, schema, shape, small_weights, staging, write_verified
 from .accept import Gate, verify
 from .runtime import CpuRunner, matched
 from .transforms import INT8_PARAMETERS, _check_sidecars, _rewire_weights, convert_weights
@@ -97,35 +97,40 @@ def choose(sites, measure, floor):
     def score(subset):
         k = frozenset(subset)
         if k not in cache:
-            cache[k] = measure(k)
+            result = measure(k)
+            cache[k] = (result.db, result.fast_failure) if isinstance(result, Gate) else (result, None)
         return cache[k]
 
-    if score(keys) >= floor:
+    def passes(subset):
+        db, failure = score(subset)
+        return db >= floor and not failure
+
+    if passes(keys):
         return keys
     scores = {}
     for key in probe_order(sites):
-        scores[key] = score([key])
+        scores[key], failure = score([key])
         print(f"graph {key[0]} op {key[1]} {sites[key].kind} alone {scores[key]:.3f} dB "
-              f"({sites[key].macs} MACs)", flush=True)
+              f"({sites[key].macs} MACs)" + (f" — {failure}" if failure else ""), flush=True)
     order = rank(sites, scores)
     if len(order) <= 8:
         # Exact cardinality optimum, breaking ties by saved arithmetic.
         for count in range(len(order)-1, 0, -1):
             subsets = combinations(order, count)
             for subset in sorted(subsets, key=lambda s: -sum(sites[k].macs for k in s)):
-                if score(subset) >= floor:
+                if passes(subset):
                     return frozenset(subset)
         raise Error(f"No nonempty int8 selection reached {floor:g} dB")
     lo, hi = 0, len(order)
     while hi - lo > 1:
         mid = (lo + hi)//2
-        if score(order[:mid]) >= floor:
+        if passes(order[:mid]):
             lo = mid
         else:
             hi = mid
     best = frozenset(order[:lo])
     for key in sorted(keys - best, key=lambda k: (-sites[k].macs, k)):
-        if score(best | {key}) >= floor:
+        if passes(best | {key}):
             best = best | {key}
     if not best:
         raise Error(f"No nonempty int8 selection reached {floor:g} dB")
@@ -136,6 +141,7 @@ def calibrated(src, dst, requested, cases, floor, *, held=()):
     with staging(dst, [src, *(c.path for c in cases)]) as out, tempfile.TemporaryDirectory() as root:
         model = Model(src)
         samples = matched(model, cases)
+        dual = small_weights(model.model)
         refs = []
         for key, pairs in samples.items():
             if not pairs:
@@ -143,28 +149,35 @@ def calibrated(src, dst, requested, cases, floor, *, held=()):
             if not model.signatures[key].outputs:
                 raise Error(f"Supply outputs for calibration of signature {key}")
             runner = CpuRunner(model, model.signatures[key], reference=True)
+            fast = CpuRunner(model, model.signatures[key]) if dual else None
             for case, values in pairs:
                 expected = runner.call(values)
                 if any(a.dtype.kind in "fc" and not np.isfinite(a).all() for a in expected.values()):
                     raise Error(f"Nonfinite original output on {case.path}")
-                refs.append((key, case.path, values, expected))
-        del runner
+                refs.append((key, case.path, values, expected, fast.call(values) if fast else None))
+        del runner, fast
         trials = Trials(model, requested, Path(root)/'trials.tflite')
 
         def worst(candidate):
             runners = {}
             gate = Gate(floor)
-            for key, path, values, expected in refs:
+            for key, path, values, expected, old_fast in refs:
                 if key not in runners:
-                    runners[key] = CpuRunner(candidate, candidate.signatures[key])
-                gate.compare(model.signatures[key], path, expected, runners[key].call(values))
-            return gate.db
+                    sig = candidate.signatures[key]
+                    runners[key] = CpuRunner(candidate, sig, reference=dual), CpuRunner(candidate, sig) if dual else None
+                runner, fast = runners[key]
+                gate.compare(model.signatures[key], path, expected, runner.call(values),
+                             fast=(old_fast, fast.call(values)) if dual else None)
+            return gate
 
         keep = choose(trials.sites, lambda keys: worst(trials.select(keys)), floor)
         path = out.with_name('selected.tflite')
         result = convert_weights(src, path, 'int8', requested, only=keep)
         candidate = Model(path)
-        db = worst(candidate)
+        gate = worst(candidate)
+        db = gate.db
+        if gate.fast_failure:
+            gate.require("int8")
         if held:
             verify(Model(src), candidate, held, floor, command="int8", required=(), reference=False)
         if not db >= floor:

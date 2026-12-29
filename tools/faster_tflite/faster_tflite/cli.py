@@ -15,7 +15,7 @@ import zipfile
 import numpy as np
 
 from . import Buckets
-from .accept import Gate, energy as output_energy, energy_db, random_gate, verify
+from .accept import Gate, energy as output_energy, energy_db, fast_failure, random_gate, verify
 from .auto import auto, tool_command
 from .worker import isolated
 from .cut import (
@@ -37,9 +37,10 @@ from .probe import random_values
 from .roots import protect
 from .weights import execution_model, weight_session
 from .runtime import (
-    THREADS, FP16_MAX, Case, CompiledRunner, CpuRunner, case_selectors, compile_model, delegation, gpu_available,
+    THREADS, FP16_MAX, Case, CompiledRunner, CpuRunner, case_selectors, compile_model, gpu_available, gpu_placement,
     input_values, load_cases, matched, output_metrics, split_cases,
 )
+from .trim import WORTH, saving, trim
 from .transforms import (
     constant_matmuls, convert_weights, fully_connect, join, lift, mean, rank3_sites, split,
     split_model_argument, split_sites, sum_means, weight_sites,
@@ -158,22 +159,34 @@ def _norm_ranges(matcher, sites, gi, stats, *, warn=False):
             print(f"  Warning: {label} has less than 1 bit of float16 square room.")
 
 
-def _show_cuts(source):
+def _hint_source(source):
     src = str(source.path)
-    if src.startswith("-"):
-        src = "./" + src
+    return "./" + src if src.startswith("-") else src
+
+
+def _hint_destinations(base, *, unchecked=False):
     number = 0
+    while True:
+        number += 1
+        stem = base if number == 1 else f"{base}-{number}"
+        path = Path(stem + ".tflite")
+        destinations = (path, unchecked_path(path)) if unchecked else (path,)
+        if not any(p.exists() or p.is_symlink() for p in destinations):
+            yield path
+
+
+def _hint_signature(source, key):
+    if len(source.signatures) == 1:
+        return []
+    return [f"--signature={key}"] if key.startswith("-") else ["--signature", key]
+
+
+def _show_cuts(source):
+    destinations = _hint_destinations("short", unchecked=True)
+    shown = False
     for signature, old, new, axes, explicit in suggestions(source):
-        while True:
-            number += 1
-            stem = "short" if number == 1 else f"short-{number}"
-            destinations = (Path(stem + suffix) for suffix in (".tflite", ".unchecked.tflite"))
-            if not any(path.exists() or path.is_symlink() for path in destinations):
-                break
-        command = ["cut", src, f"{stem}.tflite", f"{old}={new}"]
-        if len(source.signatures) > 1:
-            key = signature.key
-            command.extend([f"--signature={key}"] if key.startswith("-") else ["--signature", key])
+        command = ["cut", _hint_source(source), next(destinations), f"{old}={new}"]
+        command.extend(_hint_signature(source, signature.key))
         labels = [f"{key}:{axis}" for key in axes for axis in axes[key]]
         if explicit:
             if any(label.startswith("-") for label in labels):
@@ -181,8 +194,42 @@ def _show_cuts(source):
             else:
                 command.extend(["--axis", *labels])
         print(f"cut can shorten {old} ({', '.join(labels)}): {tool_command(*command)}")
-    if number:
+        shown = True
+    if shown:
         print("  Change the second number to the length that you need. cut compares the answers of both forms.")
+
+
+def _show_steps(source, ops):
+    from . import kvstep, stream
+
+    src = _hint_source(source)
+    if ops["BATCH_MATMUL"] >= 2 and ops["SOFTMAX"]:
+        try:
+            match = kvstep.suggestion(source)
+        except Exception:
+            # An unsupported graph must not interrupt inspection.
+            match = None
+        if match:
+            counts, rows = match
+            labels = [f"{key} ({n} layer{'s' if n != 1 else ''})" for key, n in counts.items()]
+            options = ["--rows"] if rows else []
+            command = tool_command("kvstep", src, next(_hint_destinations("rows")), *options)
+            print(f"kvstep can rewrite {', '.join(labels)}: {command}")
+
+    destinations = _hint_destinations("pieces")
+    for key, sig in source.signatures.items():
+        try:
+            match = stream.suggestion(source, sig)
+        except Exception:
+            continue
+        if match:
+            info, lookahead = match
+            options = ["--chunk", info["chunk"], *_hint_signature(source, key)]
+            if lookahead:
+                options.append("--lookahead")
+            command = tool_command("stream", src, next(destinations), *options)
+            print(f"stream can split {key} ({info['input']}, {info['window']} frames, "
+                  f"{info['samples_per_frame']:g} output samples per frame): {command}")
 
 
 def look(args):
@@ -232,6 +279,10 @@ def look(args):
     else:
         print("Use time by signature to measure the cost of each input shape.")
     _show_cuts(source)
+    _show_steps(source, ops)
+    if (share := saving(source)) >= WORTH:
+        command = tool_command("trim", _hint_source(source), next(_hint_destinations("trimmed")))
+        print(f"trim can leave out {share:.1%} of the multiplications, for rows that nothing reads: {command}")
 
     rank3 = sum(len(list(rank3_sites(model, graph))) for graph in model.subgraphs)
     if rank3:
@@ -280,9 +331,8 @@ def look(args):
 
     if gpu_available():
         try:
-            compiled, log = compile_model(source.path, "gpu16")
-            with compiled:
-                _gpu_summary(delegation(compiled, log))
+            # A crash in here must not end look.
+            _gpu_summary(isolated(gpu_placement, source.path.resolve()))
         except (Error, RuntimeError, ValueError) as error:
             print(f"Run look on a device where LiteRT can compile the GPU graph ({_single_line(error)}).")
     else:
@@ -528,6 +578,7 @@ def check(args, *, references=None, cases=None):
     # In 16-bit floats, right answers measured 37 to 55 dB on a GPU and wrong ones less than 20.
     limit = args.min_db if args.min_db is not None else 30 if args.backend.endswith("16") else 60
     gate = Gate(limit)
+    dual = args.backend == "cpu" and small_weights(base.model)
     compiled = compile_model(candidate.path, args.backend) if args.backend != "cpu" and not tap else None
     for left_key, right_key in pairs:
         left, right = base.signatures[left_key], candidate.signatures[right_key]
@@ -564,11 +615,13 @@ def check(args, *, references=None, cases=None):
                 base_answers, answers = compare(base, left, expected, candidate, right, actual,
                                                 f"{right_key}/{case.path.name}", verbose=getattr(args, "tap_all", False))
             elif runners is None:
-                fast = (CpuRunner(candidate, right) if compiled is None
-                        else CompiledRunner(candidate, right, args.backend, compiled))
-                if isinstance(fast, CompiledRunner) and fast.delegation is not None:
-                    _gpu_summary(fast.delegation)
-                runners = (CpuRunner(base, left, reference=True) if references is None else None), fast
+                optimized = (CpuRunner(candidate, right, reference=dual) if compiled is None
+                             else CompiledRunner(candidate, right, args.backend, compiled))
+                if isinstance(optimized, CompiledRunner) and optimized.delegation is not None:
+                    _gpu_summary(optimized.delegation)
+                runners = (CpuRunner(base, left, reference=True) if references is None else None), optimized
+                if dual:
+                    old_fast, new_fast = CpuRunner(base, left), CpuRunner(candidate, right)
             if not tap:
                 reference, optimized = runners
                 if isinstance(optimized, CompiledRunner):
@@ -582,14 +635,18 @@ def check(args, *, references=None, cases=None):
                     print(f"FAIL {left_key}/{right_key} unchanged output length for {', '.join(sorted(stale))}. "
                           "Use --allow-longer-outputs only if intentional.")
                     return 1
+            extra = (old_fast.call(expected), new_fast.call(actual)) if dual else None
             if pad:
-                base_answers = {k: a[tuple(map(slice, answers[k].shape))] for k, a in base_answers.items()}
-            metrics = gate.compare(left, case.path, base_answers, answers)
+                crop = {k: tuple(map(slice, v.shape)) for k, v in answers.items()}
+                base_answers = {k: a[crop[k]] for k, a in base_answers.items()}
+                if extra:
+                    extra = {k: a[crop[k]] for k, a in extra[0].items()}, extra[1]
+            metrics = gate.compare(left, case.path, base_answers, answers, fast=extra)
             coverage.add(index)
             if right.graph in norm_graphs:
                 range_cases[right_key][index] = (case, actual)
             for label, truth in base_answers.items():
-                db, difference, base_bad, fast_bad, share = metrics[label]
+                db, difference, base_bad, fast_bad, share = metrics[label][:5]
                 if getattr(args, "energy", False) and truth.dtype.kind == "f":
                     signal, error = output_energy(truth, answers[label])
                     for key in (right_key, None):
@@ -606,11 +663,12 @@ def check(args, *, references=None, cases=None):
                         raise Error("Supply nonempty bias matching the penultimate output dimension")
                     live = output_metrics(truth[..., keep, :], answers[label][..., keep, :])
                     print(f"{case.path.name} {label} {keep.sum()} unmasked entries {live[0]:.2f} dB")
-                good = db >= limit
+                failure = fast_failure(metrics[label], limit)
+                good = db >= limit and not failure
                 argmax = "n/a" if share is None else f"{share:.2%}"
                 print(f"{left_key}/{right_key} {case.path.name} {label}  {db:.2f} dB  "
                       f"max_abs={difference:.7g}  nonfinite={base_bad}/{fast_bad}  argmax={argmax}  "
-                      f"{'PASS' if good else 'FAIL'}")
+                      f"{'PASS' if good else 'FAIL'}" + (f" — {failure}" if failure else ""))
         if runners is None and references is None:
             detail = problems[left_key, right_key]
             first = f" ({detail[0]})" if detail else ""
@@ -634,6 +692,9 @@ def check(args, *, references=None, cases=None):
     if gate.passed:
         print(f"All compared outputs met the {limit:g} dB threshold.")
         return 0
+    if gate.fast_failure and not gate.failures:
+        print("At least one output missed its fast kernel threshold.")
+        return 1
     print(f"At least one output missed the {limit:g} dB threshold.")
     return 1
 
@@ -965,6 +1026,22 @@ def _split_command(args):
     return 0
 
 
+def _trim_command(args):
+    cases = load_cases(args.inputs) if args.inputs else []
+    try:
+        message, rows, size = trim(args.src, args.dst, signature=args.signature, cases=cases, minimum=args.min_db)
+    except ComparisonFailed as error:
+        print(f"{error}.", file=sys.stderr)
+        return 1
+    if not message:
+        raise Error("No operator can work on fewer rows. All rows are needed or the selection cannot move safely. Nothing written")
+    print(message)
+    for row in rows:
+        print(row)
+    print(f"Wrote and verified {Path(args.dst).name} ({size:,} bytes).")
+    return 0
+
+
 def _layout_command(args):
     from .layout import layout
     cases = load_cases(args.inputs) if args.inputs else []
@@ -1145,11 +1222,15 @@ def _cut_command(args):
                 rows, good = compare_on_random_inputs(source, small, key, old, axes,
                                                       (new, max(1, new * 3 // 4)), args.min_db,
                                                       target=target, lengths=lengths)
-            for case, label, (db, difference, source_bad, *_) in rows:
+            for case, label, metrics in rows:
+                db, difference, source_bad = metrics[:3]
                 if source_bad:
                     print(f"{case}  {label}  inconclusive because the source returned non-finite values.")
                     continue
-                print(f"{case}  {label}  {db:.2f} dB  max_abs={difference:.7g}  {'PASS' if db >= args.min_db else 'FAIL'}")
+                failure = fast_failure(metrics, args.min_db)
+                status = "PASS" if db >= args.min_db and not failure else "FAIL"
+                print(f"{case}  {label}  {db:.2f} dB  max_abs={difference:.7g}  {status}" +
+                      (f" — {failure}" if failure else ""))
             if good and good < new:
                 reason = "the answers differ or the model does not run" if samples else "the answers to the random inputs differ"
                 print(f"USE IT UP TO {good} REAL ENTRIES. At {good + 1}, {reason}.")
@@ -1340,6 +1421,10 @@ def parser():
     sub.add_argument("files", metavar="NAME=FILE[:signature]", nargs="+")
     command("lift", _lift_command, "lift fixed rank-3 matrix products to rank 4", ["src", "dst"])
     command("split", _split_command, "repair batched matrix products that give wrong answers on Apple GPUs", ["src", "dst"])
+    sub = command("trim", _trim_command, "compute only the rows that are read", ["src", "dst"])
+    inputs(sub, required=False)
+    sub.add_argument("--signature", help="limit changes to one entry graph")
+    sub.add_argument("--min-db", type=_finite_number, default=60)
     sub = command("layout", _layout_command, "keep channels last between 1-D convolutions", ["src", "dst"])
     inputs(sub, required=False)
     sub.add_argument("--signature", help="limit changes to one entry graph")

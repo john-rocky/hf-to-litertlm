@@ -8,11 +8,11 @@ import sys
 import numpy as np
 from ai_edge_litert.interpreter import Interpreter, OpResolverType
 
-from .accept import ComparisonFailed, compatible, energy, energy_db
+from .accept import ComparisonFailed, compatible, energy, energy_db, two_kernels
 from .cut import UNARY, BROADCAST, NORMALIZE, REDUCE, RESHAPE
 from .model import (
     OP, TYPE, Error, Model, Signature, append_buffer, append_tensor, ensure_destination,
-    fixed, flatbuffer, items, name, op_name, operation, schema as S, shape, signatures, staging, storage,
+    fixed, flatbuffer, items, name, op_name, operation, schema as S, shape, signatures, small_weights, staging, storage,
 )
 from .runtime import NUMPY_TYPES, load_cases, matched
 from .transforms import _signature_entry, constant, _check_sidecars, subgraph_references
@@ -649,6 +649,53 @@ class Plan:
         return m
 
 
+def _chunks(model, graph, windows):
+    preferred = min(16, min(windows) // 2)
+    yield preferred
+    # Strided convolutions can require a multiple of several strides.
+    stride = 1
+    for op in graph.operators:
+        if op_name(model, op) in ("CONV_2D", "DEPTHWISE_CONV_2D"):
+            factor = op.builtinOptions.strideH * op.builtinOptions.strideW
+            if factor > 1:
+                stride *= factor
+                if stride >= max(windows):
+                    return
+                if preferred % stride:
+                    yield stride
+
+
+def suggestion(source, sig):
+    """Find a short piece for a decoder with a single waveform output."""
+    if not sig.inputs or len(sig.outputs) != 1:
+        return None
+    graph = source.model.subgraphs[sig.graph]
+    y, = sig.outputs.values()
+    wave = shape(graph.tensors[y])
+    if sum(n != 1 for n in wave) != 1 or any(graph.tensors[i].type != TYPE.FLOAT32 for i in sig.inputs.values()):
+        return None
+
+    # Rule out impossible lengths before copying a graph. The plan decides the actual axis.
+    x = next(iter(sig.inputs.values()))
+    windows = [n for n in shape(graph.tensors[x]) if 1 < n <= max(wave) // 8]
+    if not windows:
+        return None
+
+    for chunk in _chunks(source.model, graph, windows):
+        for lookahead in (False, True):
+            plan = Plan(source, chunk, sig.key, lookahead=lookahead)
+            try:
+                plan.build()
+            except Error:
+                continue
+            info = plan.expected_info
+            # Padding can make a short window long without producing more samples per frame.
+            if (chunk < info["window"] and wave[info["output_axis"]] >= 8 * info["window"]
+                    and info["samples_per_frame"] >= 8):
+                return info, lookahead
+            return None
+
+
 def pack(model):
     return bytes(flatbuffer.convert_object_to_bytearray(model))
 
@@ -667,10 +714,12 @@ def part(x, a, start, end=None):
 class Stream:
     """Push any number of frames in source axis order. Flush ends and resets the stream."""
 
-    def __init__(self, path, threads=1):
+    def __init__(self, path, threads=1, *, plain=False):
         require(1 <= threads <= 4, "Choose one to four threads")
         self.info = layout(path)
         args = dict(model_content=path) if isinstance(path, bytes) else dict(model_path=str(path))
+        if plain:
+            args["experimental_op_resolver_type"] = OpResolverType.BUILTIN_WITHOUT_DEFAULT_DELEGATES
         self.engine = Interpreter(num_threads=threads, **args)
         self.run = self.engine.get_signature_runner(self.info.get("signature", "stream"))
         self.a, self.b = self.info["axis"], self.info["output_axis"]
@@ -818,8 +867,22 @@ def verify(plan, data, paths=(), minimum=100.):
     cases = load_cases(paths)
     pairs = matched(source, cases, [sig.key])[sig.key]
     require(len(pairs) == len(cases), "Supply captures matching the selected signature")
-    whole = reference(source, sig)
-    stream = Stream(data)
+    dual = small_weights(source.model)
+    kernels = [(reference(source, sig, plain=plain), Stream(data, plain=plain)) for plain in ([True, False] if dual else [False])]
+    stream = kernels[0][1]
+
+    def answers(values, frames, window=False):
+        return [(*whole(**values).values(), np.concatenate([s.push(frames), s.flush(window=window)], s.b)) for whole, s in kernels]
+
+    def judge(tag, pairs, i=0, j=None):
+        pairs = [tuple(part(v, stream.b, i, j) for v in pair) for pair in pairs]
+        if not dual:
+            return score(*pairs[0])
+        result, check = two_kernels(*pairs, score)
+        if check and (failure := check.failure(minimum)):
+            raise ComparisonFailed(f"{tag}: {failure}")
+        return result
+
     require(stream.info == plan.expected_info, "Stream timing metadata differs from the plan")
     rng = np.random.default_rng(42)
     random = {k: rng.standard_normal(plan.original(i), dtype=np.float32) for k, i in sig.inputs.items()}
@@ -828,14 +891,12 @@ def verify(plan, data, paths=(), minimum=100.):
     probes = [("random", random), ("silence", {k: np.zeros_like(v) for k, v in random.items()}),
               ("stress", stress), ("negative stress", {k: -v for k, v in stress.items()})]
     for tag, values in [*probes, *((c.path.name, v) for c, v in pairs)]:
-        truth, = whole(**values).values()
-        y = np.concatenate([stream.push(values), stream.flush()], stream.b)
-        db, bits = score(truth, y)
+        pairs = answers(values, values)
+        db, bits = judge(tag, pairs)
         # Each call returns the samples between two edges.
-        width, length = stream.info["advance"], truth.shape[stream.b]
+        width, length = stream.info["advance"], pairs[0][0].shape[stream.b]
         edges = sorted({0, length, *range(-stream.info["delay"] % width, length, width)})
-        local = min(energy_db(*energy(part(truth, stream.b, i, j), part(y, stream.b, i, j)))
-                    for i, j in zip(edges, edges[1:]))
+        local = min(judge(tag, pairs, i, j)[0] for i, j in zip(edges, edges[1:]))
         print(f"{tag} {db:.2f} dB bitwise {bits}, worst piece {local:.2f} dB")
         worst, exact = min(worst, db, local), exact and bits
     check_history(data, stream.info, plan.states)
@@ -852,12 +913,11 @@ def verify(plan, data, paths=(), minimum=100.):
                 part(x, axis, n).fill(0)
             full[k] = x
             frames[k] = x if axis is None else part(x, axis, 0, n)
-        ref, = whole(**full).values()
-        y = np.concatenate([stream.push(frames), stream.flush(window=True)], stream.b)
+        pairs = answers(full, frames, window=True)
         length = advance(n, plan.flows[plan.y].rates)
-        require(y.shape[stream.b] == length, "Wrong partial window length")
+        require(all(y.shape[stream.b] == length for _, y in pairs), "Wrong partial window length")
         if length:
-            db, bits = score(part(ref, stream.b, 0, length), y)
+            db, bits = judge(f"Window prefix of {n} frames", pairs, 0, length)
             print(f"Window prefix of {n} frames {db:.2f} dB bitwise {bits}")
             worst, exact = min(db, worst), exact and bits
     print(f"Worst {worst:.2f} dB bitwise {exact}")

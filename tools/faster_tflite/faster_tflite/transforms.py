@@ -13,7 +13,7 @@ import numpy as np
 from .model import (
     OP, OP_NAMES, TYPE, Buffers, Error, Model, append_buffer, append_tensor, code, digest,
     fixed, has_cpu16, items, name, op_name, opcode_index, operation, payload_size, schema, shape,
-    signatures, staging, storage, write_verified,
+    signatures, small_weights, staging, storage, write_verified,
 )
 from .accept import ComparisonFailed, compatible, verify
 from .runtime import FP16_MAX
@@ -273,10 +273,11 @@ def convert_weights(src, dst, kind, requested=None, *, only=None):
         output = write_verified(temporary, source.model, archive)
         far = False
         if only is None:
+            original = Model(src)
             try:
-                verify(Model(src), output, minimum=30, command=kind)
+                verify(original, output, minimum=30, command=kind)
             except ComparisonFailed as failed:
-                if half or failed.broken:
+                if half or failed.broken or small_weights(original.model):
                     raise
                 far = True  # noise says little about 8 bits: the answers to real inputs decide
         found = Counter(op_name(output.model, op) for graph in output.model.subgraphs

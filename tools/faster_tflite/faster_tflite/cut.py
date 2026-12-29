@@ -16,9 +16,9 @@ from flatbuffers import flexbuffers
 
 from .model import (
     OP, TYPE, Error, Model, append_buffer, append_tensor, fixed, items, name, op_name, operation, schema,
-    shape, staging, storage, write_verified,
+    shape, small_weights, staging, storage, write_verified,
 )
-from .accept import CutComparison, Gate, nonfinite, passes, probe_ranges, random_gate, verify as verify_outputs, worst_db
+from .accept import CutComparison, Gate, nonfinite, passes, probe_ranges, random_gate, settled, verify as verify_outputs, worst_db
 from .probe import mask_inputs, random_cases
 from .runtime import NUMPY_TYPES, Case, CpuRunner, input_values, load_cases, matched
 from .transforms import _check_sidecars, _retain_subgraphs, constant, isolate_signatures, subgraph_references, sum_means
@@ -979,7 +979,10 @@ def compare_cut(base, short, cases, signature=None, *, reference=False, answers=
     left, right = full.signatures[key], small.signatures[target or key]
     if not left.outputs or left.outputs.keys() != right.outputs.keys():
         raise Error("Supply forms with matching nonempty outputs")
-    runners = CpuRunner(full, left, reference=reference), CpuRunner(small, right, reference=reference)
+    dual = small_weights(full.model)
+    plain = dual or reference
+    runners = CpuRunner(full, left, reference=plain), CpuRunner(small, right, reference=plain)
+    fast = (CpuRunner(full, left), CpuRunner(small, right)) if dual else None
     comparison = CutComparison(full, left, small, right, primary)
     rows, gate = [], Gate(None)
 
@@ -990,7 +993,9 @@ def compare_cut(base, short, cases, signature=None, *, reference=False, answers=
             raise Error(f"Choose cases that fit the new length ({case.path} has {limit} real entries)")
         cuts = {k: np.require(array[comparison.crop[k]], requirements="C")
                 for k, array in values.items()}
-        a = runners[0].call(values)
+        extra = (fast[0].call(values), fast[1].call(cuts)) if fast else None
+        same = extra and settled(*extra, comparison.prefix, limit)
+        a = extra[0] if same else runners[0].call(values)
         if nonfinite(a):
             if not random:
                 raise Error(f"The source has non-finite output for signature {key} on {case.path}")
@@ -999,8 +1004,8 @@ def compare_cut(base, short, cases, signature=None, *, reference=False, answers=
             bad = sum(int(np.count_nonzero(~np.isfinite(v))) for v in a.values() if v.dtype.kind in "fc")
             rows.extend((case.path.name, label, (-np.inf, np.inf, bad, 0, None)) for label in a)
             continue
-        b = runners[1].call(cuts)
-        metrics = gate.compare(left, case.path, a, b, prefix=comparison.prefix, valid=limit)
+        b = extra[1] if same else runners[1].call(cuts)
+        metrics = gate.compare(left, case.path, a, b, prefix=comparison.prefix, valid=limit, fast=None if same else extra)
         for label in a:
             if answers is not None:
                 answers.setdefault(label, []).append(comparison.prefix(label, a[label], b[label], limit)[0])
@@ -1472,15 +1477,22 @@ def split_sequence(src, dst, index, axis, length, *, convert_deconv=False, verif
     with staging(dst, [src], undecided=undecided) as temporary:
         output = write_verified(temporary, m, source.archive())
         if verify:
-            start = CpuRunner(output, output.signatures["front"])
-            end = CpuRunner(output, output.signatures["back"])
+            original = Model(src)
+            dual = small_weights(original.model)
             keep = tuple(slice(length) if i == axis else slice(None) for i in range(len(dims)))
 
-            def run(values):
-                features = start.call(values)["features"]
-                return end.call({"features": np.ascontiguousarray(features[keep])})
+            def pipeline(plain):
+                start = CpuRunner(output, output.signatures["front"], reference=plain)
+                end = CpuRunner(output, output.signatures["back"], reference=plain)
 
-            if not random_gate(Model(src), sig, run, 60, "split_sequence"):
+                def run(values):
+                    features = start.call(values)["features"]
+                    return end.call({"features": np.ascontiguousarray(features[keep])})
+
+                return run
+
+            if not random_gate(original, sig, pipeline(dual), 60, "split_sequence",
+                               fast_call=pipeline(False) if dual else None):
                 undecided.append(sig.key)
                 notes.append("Random inputs were inconclusive. Check the .unchecked file on real inputs.")
     return notes

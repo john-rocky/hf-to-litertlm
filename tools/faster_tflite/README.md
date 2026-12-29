@@ -48,6 +48,7 @@ Medians on a Mac with an M4 Max and LiteRT 2.5.0 (two threads on the CPU unless 
 | Matcha-TTS, the same six sentences | the same five, then `cpu16` | CPU, four threads | 328 to 339 ms | 87 to 255 ms |
 | Its first part, which reads the text | `cut 256=64` | CPU | 5.5 ms | 2.0 ms |
 | [sopro-v2-turbo](https://huggingface.co/litert-community/sopro-v2-turbo), text to speech: one step of `sopro_ar_merged_r6_int8`, with room for about 5 seconds of speech instead of 30 | `cut 1024=384 --signature step` | CPU | 5.5 ms | 2.7 ms |
+| sopro-v2-turbo, from the text "Good morning." to the first piece of sound, with the models open and the voice ready | `cut`, `join`, `kvstep` | CPU, four threads | 0.50 s | 0.22 s |
 | Another of its files, `sopro_acoustic_velocity_r6_wfp16` | `cut 2048=1408` | GPU, 16-bit floats | 24.4 ms | 13.6 ms |
 | [Irodori-TTS-v5-Small-MF](https://huggingface.co/litert-community/Irodori-TTS-v5-Small-MF): `dacvae_decoder_250`, which makes the sound, for its full length of 10 seconds | `deconv` | CPU, four threads | 2,103 ms | 939 ms |
 
@@ -69,7 +70,7 @@ The answers of the same Mac's GPU before and after `fit16`, compared with those 
 
 ## Which command for which problem
 
-`auto` tries changes that fit your backend. Run `stream` and `kvstep` by hand where their description below fits, because `look` does not name them. Each command looks for a few known patterns and says so if a file has none. Start with `look model.tflite`, which prints which of them may help.
+`auto` tries changes that fit your backend. It leaves out `stream` and `kvstep`, because your app has to change with them. Each command looks for a few known patterns and says so if a file has none. Start with `look model.tflite`, which prints which of them may help, these two included.
 
 **Short inputs take as long as long ones.** `cut OLD NEW 256=128,64` writes one file with the old form and shorter ones for 128 and 64 entries, and `pick FILE 60` prints the name of the shortest form that holds 60 entries:
 
@@ -94,13 +95,15 @@ uv run faster.py stream pt_mimi_deconly_fp16.tflite pieces.tflite --chunk 16
 
 The command compares the pieces with the whole window on the CPU. It reports how close they are and whether the bits match. Add `--inputs` to check your own full-window captures. See [Pieces and caches in your app](#pieces-and-caches-in-your-app).
 
-**A token step copies its caches.** Some speech and language models take their key and value caches in and copy them whole inside each step to add the new rows. The caches hold numbers from earlier tokens. `kvstep` rewrites a matching step to read the old caches and the new rows separately. The app keeps the caches. The gain depends on the model, so time both files. This example takes the token step of the older [Pocket TTS](https://huggingface.co/mlboydaisuke/Pocket-TTS-LiteRT) files:
+**A token step copies its caches.** Some speech and language models take their key and value caches in and copy them whole inside each step to add the new rows. The caches hold numbers from earlier tokens. `kvstep` rewrites a matching step to read the old caches and the new rows separately. The app keeps the caches. One step of [sopro-v2-turbo](https://huggingface.co/litert-community/sopro-v2-turbo) went from 3.4 to 2.4 ms with four CPU threads on the Mac above; the new file is `sopro_ar_multi_int8` on its page. The most likely token was another one in 14 of 492 steps. The old file alone changes about as often: in 15 of 479 steps when LiteRT runs it without XNNPACK, its fast code for CPUs. Without XNNPACK, both files gave the same bits. This example takes the token step of the older [Pocket TTS](https://huggingface.co/mlboydaisuke/Pocket-TTS-LiteRT) files:
 
 ```sh
 uv run faster.py kvstep pt_flowlm_step_fp16.tflite rows.tflite
 ```
 
-If the command asks for `--rows`, add it and have your app write the returned rows into its caches.
+If `look` or the command itself asks for `--rows`, add it. With or without it, your app writes the returned rows into its caches.
+
+**Only one token gives the answer.** A reranker or a classifier often reads just the first token at its end, but its last layer computes all of them. `trim OLD NEW` leaves out most of the work for the others: their part of the attention, and the dense layers after it. The keys and values of all tokens stay, because the token that is read looks at every other one. `look` prints how many of the multiplications can go. In `hs_rerank_1_L1024_fp16_int8emb`, one of the older files of [hs-rerank-1](https://huggingface.co/litert-community/hs-rerank-1), it is 10.4 %. That need not save as much time, so time both files. If less than 1 % can go, `look` and `auto` leave it out.
 
 **Upsampling on a CPU.** Speech decoders and image models often grow their output with `TRANSPOSE_CONV`, which is slow on a CPU. `deconv` writes the same arithmetic as `CONV_2D` and steps that only move numbers.
 
@@ -118,14 +121,14 @@ If the command asks for `--rows`, add it and have your app write the returned ro
 - `cut` refuses many files and says why, for example when trained weights lie along the length. Of the 156 files from our own model pages that we tried at half their length, 68 got a shorter form that passed.
 - A model that averages over the padding, as one part of Matcha-TTS does (see above), answers differently in a shorter form. `auto` then leaves that form out and prints the command that makes it. Compare both forms with the original model.
 - Some models look past the end of the input, for example with convolutions, so a short form can be right only until it is nearly full. `cut` looks for that limit by repeating the entries of your longest input that agrees, or with random inputs if you give none. For a form of 128 of the last part of Matcha-TTS it prints `USE IT UP TO 121 REAL ENTRIES`. Give the form that number as its name in `join`, so that `pick` uses it as the limit; its inputs still hold 128. `auto`, and `cut` with several lengths, give the name by themselves.
-- `check OLD NEW` compares two files with the same shapes: the new one on a CPU, or with `--backend gpu16` on your GPU, against the old one on the CPU. It runs where the tool runs, so for a phone, test the new file in the app itself. Always try the whole app: a small difference can turn a close decision or grow in the next part.
+- `check OLD NEW` compares two files with the same shapes: the new one on a CPU, or with `--backend gpu16` on your GPU, against the old one on the CPU. If the old file already computes with weights of 8 bits or less, it can give one answer on a CPU with XNNPACK and another one without it. On a CPU, `check`, `auto`, `cut` and most other commands then compare the old and the new file both ways. By default, an app uses XNNPACK, so it is enough if they agree within the usual limit there. If they do not, they must agree within that limit without XNNPACK, and with XNNPACK they may differ up to twice as much as the old file's own two answers do. The commands print the dB of the better comparison. `check` runs where the tool runs, so for a phone, test the new file in the app itself. Always try the whole app: a small difference can turn a close decision or grow in the next part.
 - A file with more forms takes longer to open: the three joined files of Matcha-TTS took 2.2 seconds together on the GPU, the old ones 1.1 and 0.3 in the two "before" runs, each measured once.
 
 For shorter forms, save the arrays at the new input shapes and run `check OLD NEW --zero-pad --inputs cases/`. `check` adds zeros at the end of each shorter axis for the old run and compares the matching output prefixes. The forms need fixed shapes and matching input and output names and types. It fails if an output keeps its old length although the operators before it show that it should shrink. Use `--allow-longer-outputs` if an output is meant to keep its old size. If the long output is itself the comparison of a table of positions starting at zero with a single input value, `cut --mask-output NAME` can shorten it. `NAME` is the tensor's own name in the file, which can differ from the output name that `look` prints. If a file has several forms, name the one to compare, as in `NEW:64`. `--zero-pad` cannot be used with `--tap` or `--tap-all`.
 
 ## Pieces and caches in your app
 
-A new file can have different inputs and outputs. Read its layout before you call it.
+A new file can have different inputs and outputs. Read its layout before you call it. Run the Python below in this folder, with the packages in `requirements.txt` installed.
 
 For the file from `stream`, use one `Stream` per active sentence. In this example, `batches` are the decoder's input frames in the original layout. `push` can take several frames at once and may return an empty piece. Join the pieces along `decoder.b`, the time axis of the output.
 
@@ -211,6 +214,7 @@ uv run faster.py fit16 A.tflite B.tflite --links links.json --inputs-dir cases/ 
 | `fuse OLD NEW` | steps of a transformer as one, for a GPU. `--parts` from `qkv`, `qkv-vnorm`, `attention`, `attention-flash`, `attention-blocks`, `layernorm`, `glu`; `--merge-lora` folds LoRA weights into their layers |
 | `stream OLD NEW --chunk N` | feed N input frames per call and pass decoder history between calls. Use `--lookahead` if the decoder reads future frames |
 | `kvstep OLD NEW` | rewrite a matching token step so the app keeps its key and value caches. Add `--rows` for supported whole-cache outputs |
+| `trim OLD NEW` | no work on rows, such as tokens, that nothing reads |
 | `deconv OLD NEW` | `TRANSPOSE_CONV` as `CONV_2D`, for a CPU. It leaves a place alone that would need more than 1.5 times the arithmetic, unless you add `--all` |
 | `layout OLD NEW` | no `TRANSPOSE` back and forth between 1-D convolutions, for a CPU |
 | `cpu16 OLD NEW --inputs DIR` | a file that ARM CPUs compute in 16-bit floats |

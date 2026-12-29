@@ -18,7 +18,7 @@ from time import monotonic, perf_counter
 
 import numpy as np
 
-from .accept import CutComparison, Gate, publish_all, require_copy
+from .accept import CutComparison, Gate, fast_failure, publish_all, require_copy, settled
 from .cut import (
     compare_on_random_inputs, cut, masked_lengths, proven_length, real_entries, same_on_cpu, shortest_forms, suggestions,
 )
@@ -34,12 +34,13 @@ from .weights import execution_model, weight_session
 from .worker import isolated
 from .runtime import (Case, CompiledRunner, CpuRunner, compile_model, input_values, split_cases,
                       matched, worst_db)
+from .trim import SELECTORS, WORTH, trim
 from .transforms import constant, convert_weights, fully_connect, join, lift, mean, split
 
 
 SPEED_PARTS = ("layernorm", "attention", "attention-flash", "qkv", "glu")
 PARTS = (*SPEED_PARTS, ATTENTION_BLOCKS)
-SPEED = ("lift", "fc", *SPEED_PARTS, "half", "int8")
+SPEED = ("trim", "lift", "fc", *SPEED_PARTS, "half", "int8")
 STEP_ERRORS = (ValueError, RuntimeError, OSError, TypeError, KeyError, IndexError)
 
 
@@ -124,25 +125,31 @@ def _inputs(model, sig, values, shorten):
     return input_values(model, sig, values)
 
 
-def references(base, form):
+def references(base, form, dual=False):
     """Only the private work directory is shared between checks. Probe names can repeat."""
-    runner = None
+    runner = fast = None
     for name, values, valid in form.cases:
         key = blake2b(pickle.dumps((base.path, form.key, values), protocol=5)).hexdigest()
-        path = form.work / f"reference-{key}"
+        path = form.work / (f"reference-pair-{key}" if dual else f"reference-{key}")
         if not path.exists():
             runner = runner or CpuRunner(base, base.signatures[form.key], reference=True)
+            answers = runner.call(values)
+            if dual:
+                fast = fast or CpuRunner(base, base.signatures[form.key])
+                answers = answers, fast.call(values)
             with staging(path) as temp, temp.open("wb") as stream:
-                pickle.dump(runner.call(values), stream, protocol=5)
+                pickle.dump(answers, stream, protocol=5)
+            del answers
         with path.open("rb") as stream:
             yield name, values, valid, pickle.load(stream)
 
 
-def compare(original, candidate, forms, backend):
+def compare(original, candidate, forms, backend, minimum=60):
     base = Model(original)
     model = base if original == candidate else Model(candidate)
     compiled = compile_model(candidate, backend) if backend != "cpu" else None
-    outputs, gate = [], Gate(None)
+    dual = backend == "cpu" and small_weights(base.model)
+    outputs, gate = [], Gate(minimum if dual else None)
     reason = None
     for form in forms:
         left, right = base.signatures[form.key], model.signatures[form.target]
@@ -151,21 +158,30 @@ def compare(original, candidate, forms, backend):
         if (left.inputs.keys() != right.inputs.keys() or not left.outputs
                 or left.outputs.keys() != right.outputs.keys()):
             raise Error("The input or output names changed")
-        runner = (CompiledRunner(model, right, backend, compiled) if compiled else CpuRunner(model, right))
+        runner = (CompiledRunner(model, right, backend, compiled) if compiled else CpuRunner(model, right, reference=dual))
+        fast = CpuRunner(model, right) if dual else None
         comparison = CutComparison(base, left, model, right, form.old) if form.new else None
         first = {}
-        for name, values, valid, truth in references(base, form):
+        for name, values, valid, truth in references(base, form, dual):
             actual = _inputs(model, right, values, form.new)
-            if compiled:
-                runner.prepare(actual)
-            answers = runner.call(actual)
-            metrics = gate.compare(left, name, truth, answers, prefix=comparison.prefix if comparison else None,
-                                   valid=valid)
+            prefix, extra = comparison.prefix if comparison else None, None
+            if dual:
+                truth, old_fast = truth
+                extra = old_fast, fast.call(actual)
+            if extra and settled(*extra, prefix, valid):
+                (truth, answers), extra = extra, None
+            else:
+                if compiled:
+                    runner.prepare(actual)
+                answers = runner.call(actual)
+            metrics = gate.compare(left, name, truth, answers, prefix=prefix, valid=valid, fast=extra)
             for label, i in left.outputs.items():
-                db, _, bad, _, _ = metrics[label]
+                db, _, bad, _, _ = metrics[label][:5]
                 if bad:
                     reason = "non-finite reference"
                 outputs.append(dict(signature=form.target, case=name, output=label, db=db, reference_bad=bad))
+                if dual and (failure := fast_failure(metrics[label], minimum)):
+                    outputs[-1]["fast_failure"] = failure
                 if form.new and form.random:
                     graph = base.model.subgraphs[left.graph]
                     if i in graph.inputs or not constant(base.model, graph.tensors[i]):
@@ -182,7 +198,10 @@ def compare(original, candidate, forms, backend):
             del truth
         if form.new and form.random and not first:
             reason = reason or "no computed outputs"
-    return dict(db=gate.db, outputs=outputs, exercised=not reason, reason=reason)
+    result = dict(db=gate.db, outputs=outputs, exercised=not reason, reason=reason)
+    if gate.fast_failure and not gate.failures:
+        result["fast_failure"] = gate.fast_failure
+    return result
 
 
 TURN_SECONDS = .3  # a dozen calls of a small model take less than a tenth, and one interruption moves their median
@@ -242,6 +261,9 @@ def time_pair(row, old, new, forms, backend, rounds, *, original=False):
 
 
 def rewrite(step, src, dst, cases):
+    if step == "trim":
+        message, _, _ = trim(src, dst, cases=cases, least=WORTH)
+        return message
     if step == "layout":
         from .layout import layout
         count, _, _ = layout(src, dst, cases=cases)
@@ -281,6 +303,8 @@ def _table(rows):
         result = row["result"]
         if row.get("reason"):
             result += f" ({row['reason']})"
+        if row.get("fast_failure"):
+            result += f" ({row['fast_failure']})"
         cells = (row["step"], row["change"], *times, db, result)
         lines.append("| " + " | ".join(c.replace("|", "\\|") for c in cells) + " |")
     if skipped:
@@ -362,8 +386,12 @@ class Run:
             if not result["exercised"] or not result["db"] >= self.exact:
                 row.update(result, changed_on_cpu=True)
                 return False
-        result = isolated(compare, reference, checked, forms, backend)
+        limits = (self.exact,) if backend == "cpu" and self.exact != 60 and small_weights(self.source.model) else ()
+        result = isolated(compare, reference, checked, forms, backend, *limits)
+        row.pop("fast_failure", None)
         row.update(result)
+        if result.get("fast_failure"):
+            return False
         if low and (row["step"] == "half" or rounded and row["step"] in ("final check", "best check")):
             row["change"] += f" ({backend}, at most 1 dB loss)"
             # Full forms come first in the join, in the same case and output order.
@@ -392,7 +420,7 @@ class Run:
         flags = ["--parts", step] if step in PARTS else []
         if max_keys is not None:
             flags.extend(["--max-keys", max_keys])
-        if self.inputs and (step in PARTS or step in ("norm", "fit16", "deconv", "layout")):
+        if self.inputs and (step in PARTS or step in ("norm", "fit16", "deconv", "layout", "trim")):
             flags.extend(["--inputs", *self.inputs])
         if step == "fit16" and self.uncalibrated():
             flags.append("--unmeasured")
@@ -503,7 +531,7 @@ class Run:
             while self.last["db"] < self.args.min_db and self.remaining[0] in repairs:
                 self.trial(self.remaining[0], repair=True)
                 self.remaining.pop(0)
-            if self.last["db"] >= self.args.min_db:
+            if self.last["db"] >= self.args.min_db and not self.last.get("fast_failure"):
                 self.prune()
                 return True
         if first.get("reason") == "non-finite reference":
@@ -531,14 +559,19 @@ class Run:
         rows, limit = compare_on_random_inputs(self.best, dst, form.key, form.old, axes,
                                                (new, max(1, new * 3 // 4)), self.exact, details=details,
                                                lengths=dict(form.joint) or None)
-        row["probes"] = [dict(case=name, output=label, db=db, reference_bad=bad, candidate_bad=other)
-                         for name, label, (db, _, bad, other, _) in rows]
+        row["probes"] = [dict(case=name, output=label, db=m[0], reference_bad=m[2], candidate_bad=m[3])
+                         for name, label, m in rows]
         for skipped in details.get("skipped", []):
             self.notes.append(f"{row['step']} skipped the {skipped}.")
         if not limit:
             row["reason"] = details["reason"]
             if rows:
                 row["db"] = worst_db(p["db"] for p in row["probes"])
+                if row["db"] >= self.exact:
+                    for name, label, metrics in rows:
+                        if failure := fast_failure(metrics, self.exact):
+                            row["fast_failure"] = f"{form.key}/{label} on {name}: {failure}"
+                            break
             return
         sig = self.source.signatures[form.key]
         form.limit = limit
@@ -564,7 +597,7 @@ class Run:
         passed = bool(form.cases) and self.check(row, dst, [form])
         while form.cases and not (form.random or form.masked or row.get("reason")):
             floor = self.exact if row.get("changed_on_cpu") else self.args.min_db
-            wrong = {o["case"] for o in row["outputs"] if not o["db"] >= floor}
+            wrong = {o["case"] for o in row["outputs"] if not o["db"] >= floor or o.get("fast_failure")}
             agreed = [name not in wrong for name, _, _ in form.cases]
             if not passed and all(agreed):
                 return False
@@ -818,9 +851,9 @@ class Run:
             repairs.append("norm")
         if self.args.backend == "gpu16" and any(code(op) == OP.SOFTMAX for op in self.source.model.operatorCodes):
             repairs.append(ATTENTION_BLOCKS)
-        speed = list(SPEED)
+        kinds = {code(op) for op in self.source.model.operatorCodes}
+        speed = [step for step in SPEED if step != "trim" or kinds & SELECTORS]
         if self.args.backend.startswith("cpu"):
-            kinds = {code(op) for op in self.source.model.operatorCodes}
             if OP.TRANSPOSE in kinds:
                 speed.insert(0, "layout")
             if OP.TRANSPOSE_CONV in kinds:

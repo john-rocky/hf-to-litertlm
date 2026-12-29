@@ -299,6 +299,12 @@ def delegation(model, log):
     }
 
 
+def gpu_placement(path):
+    compiled, log = compile_model(path, "gpu16")
+    with compiled:
+        return delegation(compiled, log)
+
+
 class CompiledRunner:
     """Reuse allocated buffers so timing covers writes, execution, and reads."""
 

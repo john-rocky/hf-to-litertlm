@@ -6,8 +6,10 @@ import numpy as np
 import pytest
 
 from faster_tflite import auto, model
+from faster_tflite.accept import output_metrics
 from faster_tflite.cut import compare_on_random_inputs, cut
 from faster_tflite.model import OP, TYPE, Model, has_cpu16, schema as S
+from faster_tflite.runtime import CpuRunner
 from test_auto import controlled, lookahead, run
 from test_cut import small_graph
 from test_split import matmul
@@ -136,7 +138,20 @@ def test_stored_hybrid_candidate(tmp_path):
     assert cli("cpu16", src, tmp_path / "marked", "--inputs", case) == 2
 
 
-def test_original_must_pass_cpu_floor(tmp_path, controlled):
+def test_original_must_pass_cpu_floor(tmp_path, monkeypatch, controlled):
+    def noisy(function, *args):
+        result = controlled(function, *args)
+        if function == auto.compare:
+            result["db"] = 45
+        return result
+
+    monkeypatch.setattr(auto, "isolated", noisy)
+    data, rows = run(fc(tmp_path / "model.tflite"), "--min-db", 30, code=1)
+    assert rows["original"]["result"] == "answers differ" and "Stopped before tuning" in data["status"]
+    assert data["min_db"] == 60 and "lift" not in rows
+
+
+def test_kernels_that_round_8_bit_weights_apart_do_not_stop_auto(tmp_path, controlled):
     b = Builder()
     x = b.tensor("x", (1, 4))
     w = b.tensor("w", (2, 4), TYPE.INT8, np.array([[-8, -1, 2, 7], [0, 1, 3, 4]], np.int8))
@@ -146,9 +161,14 @@ def test_original_must_pass_cpu_floor(tmp_path, controlled):
     b.graph.inputs, b.graph.outputs = [x], [y]
     src = b.save(tmp_path / "hybrid")
     np.savez(tmp_path / "v.npz", x=np.array([[1., .002, .003, .004]], "f"))
-    data, rows = run(src, "--inputs", tmp_path, "--min-db", 30, code=1)
-    assert 30 < rows["original"]["db"] < 60
-    assert data["min_db"] == 60 and "lift" not in rows
+    values = dict(x=np.array([[1., .002, .003, .004]], "f"))
+    source = Model(src)
+    sig, = source.signatures.values()
+    plain, fast = (CpuRunner(source, sig, reference=r).call(values)["y"] for r in (True, False))
+    assert 30 < output_metrics(plain, fast)[0] < 60
+    data, rows = run(src, "--inputs", tmp_path)
+    assert rows["original"]["db"] == "inf" and rows["original"]["result"] == "agrees"
+    assert data["min_db"] == 60 and "lift" in rows
 
 
 @pytest.mark.parametrize("pipeline", [False, True])

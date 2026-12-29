@@ -13,10 +13,10 @@ from types import SimpleNamespace
 import numpy as np
 
 from . import stream as st
-from .accept import ComparisonFailed
+from .accept import ComparisonFailed, two_kernels
 from .model import (
     OP, TYPE, Error, Model, append_buffer, append_tensor, code, fixed, items,
-    name, op_name, operation, schema as S, shape, signatures, staging, _header_and_payloads,
+    name, op_name, operation, schema as S, shape, signatures, small_weights, staging, _header_and_payloads,
 )
 from .transforms import _check_sidecars, constant, subgraph_references
 
@@ -610,6 +610,26 @@ def rewrite(model, *, split=True, vt=False, rows=False, only=None, no_dus=False)
     return changed, lines
 
 
+def suggestion(source):
+    """Preview the file-wide command, including signatures that share a graph."""
+    original = source.model
+    _check_sidecars(original)
+    # rewrite copies each graph and its buffer list, but updates signature maps in place.
+    model = copy.copy(original)
+    model.subgraphs = list(original.subgraphs)
+    model.signatureDefs = copy.deepcopy(original.signatureDefs)
+    changed, _ = rewrite(model, rows=True)
+    if not changed:
+        return None
+    st.compatible(model)
+    entry = next(e for e in model.metadata if name(e.name) == KEY)
+    layers = json.loads(bytes(model.buffers[entry.buffer].data))["signatures"]
+    counts = {key: len(layers[key]) for key, sig in source.signatures.items() if sig.graph in changed}
+    # Only whole caches converted by --rows have a source_output in the layout.
+    rows = any("source_output" in layer[side] for key in counts for layer in layers[key] for side in ("K", "V"))
+    return counts, rows
+
+
 def register(parser):
     p = parser.commands.add_parser("kvstep", help="keep the key and value caches of a token step in the app", description=NOTE)
     p.add_argument("source")
@@ -623,23 +643,26 @@ def register(parser):
     p.set_defaults(function=command)
 
 
-def compare(a, b, label):
-    need(a.shape == b.shape and a.dtype == b.dtype and a.size,
-         f"Wrong shape or type for {label}")
+def compare(label, *pairs):
+    """Compare (old, new), on the plain kernels and if given also on the fast ones."""
+    for a, b in pairs:
+        need(a.shape == b.shape and a.dtype == b.dtype and a.size, f"Wrong shape or type for {label}")
     if a.dtype.kind != "f":
-        if not np.array_equal(a, b):
+        if not all(np.array_equal(a, b) for a, b in pairs):
             raise ComparisonFailed(f"Different answers for {label}")
         return float("inf")
-    db, _ = st.score(a, b)
+    (db, _), check = two_kernels(*pairs, st.score) if len(pairs) > 1 else (st.score(a, b), None)
     if not db >= 80:
         raise ComparisonFailed(f"Cache comparison failed for {label} at {db:.2f} dB")
+    if check and (failure := check.failure(80)):
+        raise ComparisonFailed(f"{label}: {failure}")
     return db
 
 
-def check_case(layers, x, old, new, right):
+def outputs(layers, x, old, new, right):
     expected = old(**x)
     args = {k: x[k] for k in right.inputs if k in x}
-    blocks, worst = [], float("inf")
+    blocks = []
     for layer in layers:
         for kind in "KV":
             s = layer[kind]
@@ -675,8 +698,7 @@ def check_case(layers, x, old, new, right):
         need(not rem and row_key == key and rows.shape == (*full.shape[:-2], 1, d),
              "Invalid row mapping")
         row = rows.reshape(-1, d)[j:j+h]
-        db = compare(expected[label].reshape(-1, n, d)[j:j+h, pos], row, key)
-        worst = min(worst, db)
+        yield expected[label].reshape(-1, n, d)[j:j+h, pos], row, key
         dest = full.reshape(-1, n, d)[j:j+h]
         dest[:] = cache
         dest[:, pos] = row
@@ -686,7 +708,14 @@ def check_case(layers, x, old, new, right):
         actual.pop(key)
         actual[label] = full
     need(expected.keys() == actual.keys() and expected, "Missing cache result")
-    return min(worst, min(compare(v, actual[k], k) for k, v in expected.items()))
+    for k, v in expected.items():
+        yield v, actual[k], k
+
+
+def check_case(layers, x, old, new, right, fast=None):
+    kernels = [(old, new), fast] if fast else [(old, new)]
+    return min(compare(rows[0][2], *(pair for *pair, _ in rows))
+               for rows in zip(*(outputs(layers, x, *k, right) for k in kernels), strict=True))
 
 
 def verify(source, data, changed, paths=()):
@@ -707,8 +736,8 @@ def verify(source, data, changed, paths=()):
         layers = entries[key]
         need(layers, f"Missing layers for {key}")
         right = other.signatures[key]
-        # On an ARM Mac, the fast kernels gave visibly different scores for a right file with 8-bit weights.
         old, new = st.reference(source, left, plain=True), st.reference(other, right, plain=True)
+        fast = (st.reference(source, left), st.reference(other, right)) if small_weights(source.model) else None
         g = source.model.subgraphs[left.graph]
         worst = float("inf")
         for trial in range(3):
@@ -728,9 +757,9 @@ def verify(source, data, changed, paths=()):
                 if bias and x[bias].ndim and x[bias].shape[-1] == n:
                     x[bias].fill(0)
                     x[bias][..., p+1:] = -1e4
-            worst = min(worst, check_case(layers, x, old, new, right))
+            worst = min(worst, check_case(layers, x, old, new, right, fast))
         for case, x in groups[key]:
-            worst = min(worst, check_case(layers, x, old, new, right))
+            worst = min(worst, check_case(layers, x, old, new, right, fast))
         print(f"{key} 3 cache probes, {len(groups[key])} captures, worst {worst:.2f} dB")
 
 

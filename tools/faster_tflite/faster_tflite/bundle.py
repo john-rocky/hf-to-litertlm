@@ -14,7 +14,7 @@ from litert_lm_builder import litertlm_header_schema_py_generated as header_sche
 from litert_lm_builder.litertlm_peek import get_model_type, read_litertlm_header
 from litert_lm_builder.runtime.proto import embedding_metadata_pb2, llm_metadata_pb2
 
-from .accept import compatible, passes, verify
+from .accept import compatible, fast_failure, passes, verify
 from .cut import _verify, add_forms, compare_cut, compare_on_random_inputs, finish_forms, form_cases, limit_on_cases
 from .model import (
     Error, Model, append_buffer, digest, ensure_destination, equal_payloads, fixed, items, name, schema,
@@ -216,6 +216,13 @@ def _form(source, signature, axes):
     return min(candidates)
 
 
+def _mismatch(length, rows):
+    for case, output, metrics in rows:
+        if failure := fast_failure(metrics, MIN_DB):
+            raise Error(f"The {length}-entry form failed on {case}/{output}: {failure}")
+    raise Error(f"The {length}-entry form failed its check (the outputs differ)")
+
+
 def bundle(src, dst, lengths, model_type, signature, axes, inputs):
     ensure_destination(dst, [src])
     original = BundleFile(src)
@@ -314,7 +321,7 @@ def bundle(src, dst, lengths, model_type, signature, axes, inputs):
                 rows = compare_cut(base, checked, samples, key, target=label, primary=old)
                 limit = limit_on_cases(base, checked, key, old, length, axes, samples, rows, MIN_DB, target=label)
                 if not limit:
-                    raise Error(f"The {length}-entry form failed its check (the outputs differ)")
+                    _mismatch(length, rows)
                 limits[label] = limit
                 if limit < length:
                     notes.add(f"{length}-entry form: USE IT UP TO {limit} REAL ENTRIES.")
@@ -324,7 +331,7 @@ def bundle(src, dst, lengths, model_type, signature, axes, inputs):
                 rows, decided = compare_on_random_inputs(base, checked, key, old, axes,
                                                          (length, length), MIN_DB, target=label)
                 if rows and not passes(rows, MIN_DB):
-                    raise Error(f"The {length}-entry form failed its check (the outputs differ)")
+                    _mismatch(length, rows)
                 if not rows or not decided:
                     raise Error("Random inputs did not settle whether the outputs agree, so use --inputs")
                 limits[label] = decided

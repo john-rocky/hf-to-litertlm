@@ -12,7 +12,8 @@ import zipfile
 
 import numpy as np
 from ai_edge_litert import schema_py_generated as schema
-from ai_edge_litert.tools import flatbuffer_utils as flatbuffer
+
+from . import packing as flatbuffer
 
 OP = schema.BuiltinOperator
 TYPE = schema.TensorType

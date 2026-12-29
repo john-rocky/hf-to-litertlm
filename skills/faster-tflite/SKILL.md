@@ -6,7 +6,7 @@ description: Make a finished .tflite model faster or smaller, or repair its wron
 # A faster .tflite file in an app
 
 The work is done when all three hold:
-1. **The answers agree.** On real inputs that no repair has seen, the new file on the backend of the app answers like the old one on a CPU: `auto` had such inputs (step 2) and wrote the file with exit code 0, or `check` exited with 0 on them. The limit of both is 60 dB on `cpu` and `gpu32` (the error as a whole is a thousandth of the answer) and 30 dB on `gpu16` and `cpu16` (about 3 %).
+1. **The answers agree.** On real inputs that no repair has seen, the new file on the backend of the app answers like the old one on a CPU: `auto` had such inputs (step 2) and wrote the file with exit code 0, or `check` exited with 0 on them. The limit of both is 60 dB on `cpu` and `gpu32` (the error as a whole is a thousandth of the answer) and 30 dB on `gpu16` and `cpu16` (about 3 %). For an old file with 8-bit weights, the limit on a CPU can be much looser, and the printed dB does not show it: see `check` in [Before you use the new file](../../tools/faster_tflite/README.md#before-you-use-the-new-file).
 2. **The app uses it.** If the file has several forms, the app picks one by the length of the input, and it has run on the device. A form is the model for one input length; LiteRT calls it a signature.
 3. **It is better there.** Both files were timed on the device. The new one stays only if it is faster or smaller, or right where the old one was wrong.
 
@@ -61,11 +61,12 @@ Exit code 2 comes with a message that names the file or argument to mend, or say
 | No form of the length you need, or one file for each length | "Short inputs take as long as long ones" |
 | Wrong, infinite or NaN answers on a GPU | "Wrong answers on a GPU, right ones on a CPU", then [When 16 bits still give wrong answers](../../tools/faster_tflite/README.md#when-16-bits-still-give-wrong-answers). For a model of several files: [Several files that feed each other](../../tools/faster_tflite/README.md#several-files-that-feed-each-other) |
 | Too slow on the CPU of a phone | "16-bit floats on a phone's CPU" |
+| The model computes every token and reads one, as a reranker does | "Only one token gives the answer" |
 | The file is too large | "A smaller file, or a faster one on a CPU" |
 | A speech decoder makes a whole window before the first sound | "The first sound waits for a whole window" |
 | A step that makes one token takes its key and value caches in and copies them whole to add the new rows | "A token step copies its caches" |
 
-The last two, `stream` and `kvstep`, are not part of `auto`. Their files can have other inputs, outputs or cache layouts than the old one, so change the app where they differ: see [Pieces and caches in your app](../../tools/faster_tflite/README.md#pieces-and-caches-in-your-app). Both commands compare the new file with the old one themselves, on the CPU, and with `--inputs` also on your inputs. `kvstep` uses LiteRT's plain kernels for this, and an app uses faster ones. So then compare whole results, such as a sentence, made by the app with each file. These two comparisons, the command's with `--inputs` and the app's, stand in for condition 1 at the top. `check` works only where names and shapes stayed the same, and on an ARM CPU it can fail a right file with 8-bit weights.
+The last two, `stream` and `kvstep`, are not part of `auto`. Their files can have other inputs, outputs or cache layouts than the old one, so change the app where they differ: see [Pieces and caches in your app](../../tools/faster_tflite/README.md#pieces-and-caches-in-your-app). Both commands compare the new file with the old one themselves, on the CPU, and with `--inputs` also on your inputs. `kvstep` uses LiteRT's plain kernels for this. It also tries the faster ones, which an app uses, if the old file has 8-bit weights. So then compare whole results, such as a sentence, made by the app with each file. These two comparisons, the command's with `--inputs` and the app's, stand in for condition 1 at the top. `check` works only where names and shapes stayed the same.
 
 One command makes shorter forms by hand. It writes them into one file with the old form and names them all as `auto` does. If the old file has several signatures, choose one with `--signature`. Give at least two new lengths: with one, such as `256=64`, the new file holds only the shorter form.
 ```sh

@@ -1,18 +1,21 @@
 """look prints cut commands, and every one of them has to run."""
 
+import os
 from pathlib import Path
 import shlex
 
 import pytest
 from ai_edge_litert import schema_py_generated as S
 
-from faster_tflite import cli, cut as cutting
+from faster_tflite import cli, cut as cutting, kvstep, stream
 from faster_tflite.cli import main
 from faster_tflite.cut import Cutter
 from faster_tflite.model import Model, shape, write_verified
 from faster_tflite.transforms import join
 
 from test_cut import attention, small_graph
+from test_kvstep import toy
+from test_stream import Graph
 from test_tool import Builder, fc
 
 B = S.BuiltinOperator
@@ -194,3 +197,136 @@ def test_look_warns_of_an_output_that_is_an_input(tmp_path, capsys):
         fixture.graph.inputs, fixture.graph.outputs = [x], [y, x] if passed else [y]
         assert main(["look", str(fixture.save(tmp_path / f"{passed}.tflite"))]) == 0
         assert ("output(s) x are inputs of the model" in capsys.readouterr().out) == passed
+
+
+def _abort(path):
+    os._exit(6)
+
+
+def test_a_dead_gpu_process_does_not_end_look(tmp_path, monkeypatch, capsys):
+    src = tmp_path / "step.tflite"
+    write_verified(src, toy())
+    monkeypatch.setattr(cli, "gpu_available", lambda: True)
+    monkeypatch.setattr(cli, "gpu_placement", _abort)
+    assert main(["look", str(src)]) == 0
+    out = capsys.readouterr().out
+    assert "kvstep can rewrite" in out and "exited with code 6" in out
+
+
+@pytest.fixture
+def step_hints(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli, "gpu_available", lambda: False)
+
+    def run(src):
+        before = set(tmp_path.iterdir())
+        assert main(["look", str(src)]) == 0
+        assert set(tmp_path.iterdir()) == before
+        hints = []
+        for line in capsys.readouterr().out.splitlines():
+            if line.startswith(("kvstep ", "stream ")):
+                label, command = line.split(": uv run faster.py ")
+                hints.append((label, shlex.split(command)))
+        return hints
+
+    return run
+
+
+@pytest.mark.parametrize("mode,named", [("append", True), ("blend", False), ("update", True)])
+def test_cache_command(step_hints, mode, named):
+    src = Path("a user's step.tflite")
+    write_verified(src, toy(mode, layers=2, named=named))
+    Path("rows.tflite").symlink_to("missing")
+    (label, command), = step_hints(src)
+    key = "step" if named else "default"
+    assert f"{key} (2 layers)" in label
+    assert command == ["kvstep", str(src), "rows-2.tflite"] + (["--rows"] if mode == "update" else [])
+    assert main(command) == 0
+    assert len(kvstep.layout(command[2])["signatures"][key]) == 2
+    assert not step_hints(command[2])
+
+
+def test_mixed_cache_and_stream_signatures(step_hints):
+    write_verified(Path("first"), toy("append"))
+    write_verified(Path("second"), toy(layers=2))
+    write_verified(Path("wave"), Graph().resize(96).m)
+    src = Path("-both.tflite")
+    join(src, ["token=first", "update=second", "-say=wave", "other voice=wave"])
+    Path("pieces.tflite").touch()
+    cache, first, second = step_hints("./-both.tflite")
+    assert "token (1 layer)" in cache[0] and "update (2 layers)" in cache[0]
+    assert cache[1] == ["kvstep", "./-both.tflite", "rows.tflite", "--rows"]
+    assert first[1][-1] == "--signature=-say"
+    assert second[1][-2:] == ["--signature", "other voice"]
+    for i, (label, command) in enumerate((first, second), 2):
+        assert "12 frames, 8 output samples per frame" in label
+        assert command[:3] == ["stream", "./-both.tflite", f"pieces-{i}.tflite"]
+        assert 0 < int(command[command.index("--chunk")+1]) < 12
+        assert main([*command, "--dry-run"]) == 0
+
+
+def test_preview_preserves_the_loaded_model(step_hints, monkeypatch):
+    write_verified(Path("token"), toy(layers=2))
+    write_verified(Path("wave"), Graph().resize(96).m)
+    src = Path("both")
+    join(src, ["token=token", "voice=wave"])
+    source = Model(src)
+    before = stream.pack(source.model)
+    monkeypatch.setattr(cli, "Model", lambda path: source)
+    monkeypatch.setattr(stream, "Interpreter", lambda *a, **kw: pytest.fail("ran the model"))
+    assert len(step_hints(src)) == 2
+    assert stream.pack(source.model) == before
+
+
+def test_stream_chunk_and_lookahead(step_hints):
+    graph = Graph((1, 36, 1, 1)).conv(k=1, stride=3).up(same=True, k=26, stride=24)
+    src = Path("wave")
+    write_verified(src, graph.m)
+    (label, command), = step_hints(src)
+    assert "default" in label and "36 frames, 8 output samples per frame" in label
+    assert "--lookahead" in command
+    assert main([*command, "--dry-run"]) == 0
+
+
+def test_stream_needs_waveform_and_growth(step_hints):
+    features = Graph((1, 12, 1, 16))
+    features.op(B.RESIZE_NEAREST_NEIGHBOR, [features.x, features.c([96, 1])],
+                [1, 96, 1, 16], S.ResizeNearestNeighborOptionsT())
+    graphs = [Graph().resize(84), Graph().pad(0, 100), Graph().resize(96).crop(95),
+              features]
+    for i, graph in enumerate(graphs):
+        graph.plan().build()
+        src = Path(f"other-{i}")
+        write_verified(src, graph.m)
+        assert not step_hints(src)
+
+
+def test_waveform_shape_alone_does_not_make_a_plan(step_hints):
+    src = Path("reflected")
+    graph = Graph()
+    graph.op(B.MIRROR_PAD, [graph.x, graph.c([[0, 0], [1, 0], [0, 0], [0, 0]])],
+             [1, 13, 1, 1], S.MirrorPadOptionsT(mode=S.MirrorPadMode.REFLECT))
+    write_verified(src, graph.resize(104).m)
+    assert not step_hints(src)
+
+
+def test_planner_errors_do_not_stop_look(step_hints, monkeypatch):
+    write_verified(Path("token"), toy())
+    write_verified(Path("wave"), Graph().resize(96).m)
+    src = Path("mixed")
+    join(src, ["token=token", "bad=wave", "good=wave"])
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("unsupported")
+
+    build = stream.Plan.build
+
+    def trial(plan):
+        if plan.sig.key == "bad":
+            fail()
+        return build(plan)
+
+    monkeypatch.setattr(kvstep, "rewrite", fail)
+    monkeypatch.setattr(stream.Plan, "build", trial)
+    (label, command), = step_hints(src)
+    assert "good" in label and command[-2:] == ["--signature", "good"]
