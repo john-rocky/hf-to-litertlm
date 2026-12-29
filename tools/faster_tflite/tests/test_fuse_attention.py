@@ -1,11 +1,12 @@
 from itertools import product
+import shlex
 
 import numpy as np
 import pytest
 from flatbuffers import flexbuffers
 
 from faster_tflite.cli import main
-from faster_tflite.fuse import Graph, SWAP_HEADS, fuse, out
+from faster_tflite.fuse import Graph, NoMatch, SWAP_HEADS, fuse, out
 from faster_tflite.model import OP, TYPE, Model, code, schema as S, shape
 from faster_tflite.runtime import CpuRunner
 from test_tool import Builder
@@ -45,10 +46,12 @@ class Tiny(Builder):
 
 
 def attention(t=5, s=7, n=3, center=True, split_q=True, split_k=True, scale=(1., 1.), adj=False,
-              fault=None, head_major=False, block_size=3):
-    b = Tiny()
+              fault=None, head_major=False, block_size=3, q_step=2, constants=False, builder=None):
+    b = builder or Tiny()
     q = b.input((1, t, n, 8))
-    k, v = [b.input((1, s, n, 8)) for _ in range(2)]
+    rng = np.random.default_rng(3)
+    k, v = [b.const(rng.normal(size=(1, s, n, 8)), TYPE.FLOAT32) if constants else b.input((1, s, n, 8))
+            for _ in range(2)]
 
     def scaled(i, factor):
         if factor == 1.:
@@ -67,8 +70,8 @@ def attention(t=5, s=7, n=3, center=True, split_q=True, split_k=True, scale=(1.,
         width = min(block_size, s - start) if split_k else s
         chunks.append((start, width, b.cut(v, 2, start, width)))
     rows = []
-    for start in range(0, t, 2 if split_q else t):
-        length = min(2, t - start) if split_q else t
+    for start in range(0, t, q_step if split_q else t):
+        length = min(q_step, t - start) if split_q else t
         part = b.cut(q, 2, start, length)
         dims = (1, n, length, s)
         logits = b.emit(OP.BATCH_MATMUL, [part, k], dims, S.BatchMatMulOptionsT(adjY=adj))
@@ -89,7 +92,7 @@ def attention(t=5, s=7, n=3, center=True, split_q=True, split_k=True, scale=(1.,
     layout = (1, n, t, 8) if head_major else (1, t, n, 8)
     result = rows[0] if len(rows) == 1 else b.emit(OP.CONCATENATION, rows, layout,
                                                   S.ConcatenationOptionsT(axis=2 if head_major else 1))
-    b.graph.outputs = [result]
+    b.graph.outputs.append(result)
     if fault == 'public':
         b.graph.tensors[p].name = b'prob'
         b.graph.outputs.append(p)
@@ -257,3 +260,337 @@ def test_rank3_key_limit(tmp_path):
     assert not result["checked"]
     reasons = result["signatures"]["main"]["parts"]["attention-flash"][2]
     assert "5 keys exceed --max-keys 4" in next(iter(reasons))
+
+
+@pytest.mark.parametrize('parts', [None, 'attention', 'attention-flash'])
+def test_long_sum_requires_opt_in(tmp_path, capsys, parts):
+    src = attention(s=3072, split_k=False).save(tmp_path / 'src')
+    dst = tmp_path / 'dst'
+    flags = ['--parts', parts] if parts else []
+    assert main(['fuse', str(src), str(dst), *flags]) == 0
+    log = capsys.readouterr().out
+    assert f"{parts or 'attention'} matched 0 of 1 (1 skipped)" in log
+    assert '3072 keys exceed --max-keys 2048' in log
+    assert 'attention-blocks matched' not in log
+    assert ('qkv matched' in log) == (parts is None)
+    assert src.read_bytes() == dst.read_bytes()
+
+
+@pytest.mark.parametrize('width', [1024, 2048])
+def test_short_sums_unchanged(tmp_path, capsys, width):
+    src = attention(t=25, n=16, s=12294, q_step=2, block_size=width).save(tmp_path / 'src')
+    assert not fuse(src, tmp_path / 'default')['checked']
+    assert src.read_bytes() == (tmp_path / 'default').read_bytes()
+    dst = tmp_path / 'dst'
+    result = fuse(src, dst, 'attention-blocks')
+    matched, total, reasons = result['signatures']['main']['parts']['attention-blocks']
+    assert (matched, total) == (0, 1)
+    assert f'{width} keys at a time' in next(iter(reasons))
+    assert src.read_bytes() == dst.read_bytes()
+    assert main(['look', str(src)]) == 0
+    assert 'attention-blocks' not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize('size,width', [(1088, 1088), (2049, 1025), (2050, 1024)])
+def test_blocks_must_shorten_sum(tmp_path, size, width):
+    src = attention(s=size, block_size=width).save(tmp_path / 'src')
+    dst = tmp_path / 'dst'
+    result = fuse(src, dst, 'attention-blocks', max_keys=1000)
+    reasons = result['signatures']['main']['parts']['attention-blocks'][2]
+    assert 'shorten' in next(iter(reasons))
+    assert src.read_bytes() == dst.read_bytes()
+
+
+@pytest.mark.parametrize('part', ['attention', 'attention-flash'])
+def test_pack_and_block_together(tmp_path, capsys, part):
+    b = attention(s=7, split_k=False, split_q=False, center=False)
+    b.graph.tensors[b.graph.outputs[0]].name = b'short'
+    src = attention(s=3072, split_k=False, builder=b).save(tmp_path / 'src')
+    dst = tmp_path / 'dst'
+    assert main(['fuse', str(src), str(dst), '--parts', f'{part},attention-blocks']) == 0
+    log = capsys.readouterr().out
+    assert f'{part} matched 1 of 2' in log and 'attention-blocks matched 1 of 1' in log
+    model = compare(src, dst)
+    g = Graph(model, model.subgraphs[0], {})
+    assert sum(g.kind(op) == OP.STABLEHLO_COMPOSITE for op in g.graph.operators) == 1
+    assert [g.dims(out(op)) for op in g.graph.operators if g.kind(op) == OP.SOFTMAX] == [
+        (1, 3, t, 3072) for t in (2, 2, 1)]
+
+
+def test_look_reports_longest_repairable_sum(tmp_path, capsys):
+    from faster_tflite.transforms import join
+    from test_fuse import attention_graph
+
+    a = attention(s=3000, block_size=2300).save(tmp_path / 'a')
+    b = attention(s=4000, block_size=2800).save(tmp_path / 'b')
+    masked = attention_graph(keys=5000).save(tmp_path / 'masked')
+    shared = attention(s=6000, split_k=False, fault='public').save(tmp_path / 'shared')
+    src = tmp_path / 'several groups.tflite'
+    join(src, [f'a={a}', f'b={b}', f'masked={masked}', f'shared={shared}'])
+    src.with_suffix('.blocked.tflite').touch()
+    assert main(['look', str(src)]) == 0
+    line, = [line for line in capsys.readouterr().out.splitlines() if 'attention-blocks' in line]
+    assert '2800 keys' in line and 'GPU' in line and '16-bit' in line and 'accuracy' in line
+    assert 'check --backend gpu16' in line and 'Try fuse --parts' not in line
+    args = shlex.split(line[line.index('uv run faster.py fuse'):])
+    assert args[-2:] == ['--parts', 'attention-blocks']
+    assert main(args[3:]) == 0
+    assert capsys.readouterr().out.count('attention-blocks matched 1') == 2
+
+
+def test_blocks_ignore_mask_and_rank3(tmp_path, capsys):
+    from test_fuse import attention_graph, vision_attention
+
+    for name, b in [('masked', attention_graph(keys=3072)), ('rank3', vision_attention(rank3=True))]:
+        src, dst = b.save(tmp_path / name), tmp_path / (name + '-out')
+        assert not fuse(src, dst, 'attention-blocks', max_keys=4)['checked']
+        assert src.read_bytes() == dst.read_bytes()
+        assert main(['look', str(src)]) == 0
+        assert 'attention-blocks' not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize('part', ['attention', 'attention-flash'])
+@pytest.mark.parametrize('center,adj,constants,head_major', [(False, True, False, True), (True, False, True, False)])
+def test_reblock_cross(tmp_path, part, center, adj, constants, head_major):
+    src = attention(t=7, s=3101, n=2, center=center, adj=adj, constants=constants,
+                    head_major=head_major, block_size=2400, scale=(.5, 2.)).save(tmp_path / 'src')
+    dst = tmp_path / 'dst'
+    result = fuse(src, dst, f'{part},attention-blocks')
+    assert result['checked'] == ['main']
+    row = result['signatures']['main']
+    assert row['parts'][part][:2] == (0, 1)
+    assert row['parts']['attention-blocks'][:2] == (1, 1)
+    assert row['blocked'] == {3101: 1}
+    model = compare(src, dst)
+    graph, = model.subgraphs
+    g = Graph(model, graph, {})
+    lengths = [2, 2, 2, 1]
+    assert [g.dims(out(op)) for op in graph.operators if g.kind(op) == OP.SOFTMAX] == [
+        (1, 2, t, 3101) for t in lengths]
+    slices = [g.dims(out(op)) for op in graph.operators if g.kind(op) == OP.SLICE]
+    widths = [1024, 1024, 1053]
+    assert [d for d in slices if d[-1] == 8] == [(1, 2, t, 8) for t in [2, *widths, 2, 2, 1]]
+    assert [d for d in slices if d[-1] != 8] == [(1, 2, t, w) for t in lengths for w in widths]
+    assert sum(g.kind(op) == OP.ADD for op in graph.operators) == (2 + center) * len(lengths)
+    again = fuse(dst, tmp_path / 'again', f'{part},attention-blocks')
+    assert not again['checked'] and dst.read_bytes() == (tmp_path / 'again').read_bytes()
+    assert fuse(dst, tmp_path / 'forced', part, max_keys=3101)['checked']
+
+
+def test_reblock_self_shared_values():
+    b = attention(t=12294, s=12294, n=4, q_step=1024, block_size=4096)
+    g = Graph(b.model, b.graph, {'params': {}})
+    g.reblock(next(g.attention_groups()))
+    scores = [g.dims(out(op)) for op in b.graph.operators if g.kind(op) == OP.SOFTMAX]
+    assert scores == [(1, 4, t, 12294) for t in [1024] * 12 + [6]]
+    values = [op for op in b.graph.operators if g.kind(op) == OP.SLICE and g.dims(out(op))[-1] == 8
+              and g.producer(op.inputs[0], OP.SUB)]
+    assert len(values) == 12 and all(len(g.users[out(op)]) == 13 for op in values)
+    assert [g.dims(out(op))[2] for op in values] == [1024] * 11 + [1030]
+
+
+@pytest.mark.parametrize('heads,t,step,width,refusal', [
+    (32, 4097, 512, 4096, None), (32, 4096, 1024, 1024, 'shorten'), (32769, 3, 1, 1024, 'shorten'),
+])
+def test_reblock_score_budget(heads, t, step, width, refusal):
+    b = attention(t=t, s=8192, n=heads, q_step=step, block_size=width, center=False)
+    g = Graph(b.model, b.graph, {'params': {}}, max_keys=1000)
+    group = next(g.attention_groups())
+    if refusal:
+        before = list(b.graph.operators)
+        with pytest.raises(NoMatch, match=refusal):
+            g.reblock(group)
+        assert b.graph.operators == before
+        if heads == 32769:
+            g.max_keys = 8192
+            with pytest.raises(NoMatch, match='1 GiB'):
+                g.fuse_attention(group, False)
+            assert b.graph.operators == before
+    else:
+        g.reblock(group)
+        scores = [g.dims(out(op)) for op in b.graph.operators if g.kind(op) == OP.SOFTMAX]
+        assert [d[2] for d in scores] == [512] * 8 + [1]
+        assert max(map(np.prod, scores)) <= 2 ** 28
+
+
+@pytest.mark.parametrize('force', [False, True])
+def test_long_shared_intermediate(tmp_path, force):
+    src = attention(s=3000, block_size=512 if force else 2500, fault='public').save(tmp_path / 'src')
+    part = 'attention' if force else 'attention-blocks'
+    result = fuse(src, tmp_path / 'dst', part, max_keys=3000 if force else 2048)
+    assert not result['checked']
+    reasons = result['signatures']['main']['parts'][part][2]
+    assert 'outside' in next(iter(reasons))
+    assert src.read_bytes() == (tmp_path / 'dst').read_bytes()
+
+
+def test_existing_long_attention(tmp_path, capsys):
+    src = attention(t=3, s=2049, block_size=512).save(tmp_path / 'src')
+    old, dst = tmp_path / 'old', tmp_path / 'dst'
+    fuse(src, old, max_keys=2049)
+    assert main(['fuse', str(old), str(dst)]) == 0
+    log = capsys.readouterr().out
+    assert '2049 keys' in log and 'Already fused odml.scaled_dot_product_attention' in log
+    assert 'fuse again on the original' in log and old.read_bytes() == dst.read_bytes()
+    assert 'No groups fused. No CPU answers were compared. Keep the original.' in log
+    assert main(['fuse', str(old), str(tmp_path / 'higher'), '--max-keys', '2049']) == 0
+    assert 'Already fused' not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize('attrs,dims,expected', [
+    ({}, [1, 2, 3072, 8], '3072 keys'),
+    ({'k_ts_idx': 2}, [1, 2, 4096, 8], '4096 keys'),
+    ({'k_ts_idx': 3}, [1, 2, 8, 8192], '8192 keys'),
+    ({'k_ts_idx': 3}, [1, 2, 8, -1], 'unknown length'),
+    ({'k_ts_idx': 1}, [1, 2, 8, 8192], 'unknown length'),
+])
+def test_nested_transposed_attention(tmp_path, capsys, attrs, dims, expected):
+    from test_fuse import composite
+
+    b = Tiny()
+    q = b.input((1, 2, 3, 8))
+    k = b.input([max(d, 1) for d in dims])
+    v = b.input((1, 2, 8, max(1, dims[attrs.get('k_ts_idx', 2)])))
+
+    def body(q, k, v):
+        b.graph.tensors[k].shapeSignature = dims
+        return composite(b, 'odml.sdpa_transposed', attrs, [q, k, v], lambda q, k, v: q)
+
+    b.graph.outputs = [composite(b, 'outer', {}, [q, k, v], body)]
+    composite(b, 'unused', {}, [q, k, v], body)
+    b.graph.operators.pop()
+    src = b.save(tmp_path / 'src')
+    assert main(['fuse', str(src), str(tmp_path / 'dst')]) == 0
+    log = capsys.readouterr().out
+    assert 'subgraph 1' in log and log.count(expected) == 1
+
+
+@pytest.mark.parametrize('keys', [2048, 2049])
+@pytest.mark.parametrize('backend', ['cpu', 'cpu16', 'gpu16', 'gpu32'])
+def test_check_warns_about_gpu_accumulation(tmp_path, capsys, monkeypatch, keys, backend):
+    src = attention(t=3, n=1, s=keys, split_q=False, split_k=False, center=False).save(tmp_path / 'src')
+    dst = tmp_path / 'dst'
+    fuse(src, dst, max_keys=keys)
+    if backend.startswith('gpu'):
+        monkeypatch.setattr('faster_tflite.cli.compile_model', lambda *_: None)
+    # LiteRT 2.5.0 can not open the fused step in 16-bit floats on an ARM CPU.
+    assert main(['check', str(src), str(dst), '--backend', backend, '--min-db', '0']) == (2 if backend == 'cpu16' else 0)
+    log = capsys.readouterr().out
+    expected = int(backend == 'gpu16' and keys > 2048)
+    assert log.count('Already fused') == log.count('compare --backend gpu16 with --backend gpu32') == expected
+
+
+def test_reblock_different_head_widths(tmp_path):
+    b = Tiny()
+    q = b.input((2, 3, 1, 5))
+    k = b.input((2, 3, 5, 3072))
+    v = b.input((2, 3, 3072, 7))
+    scores = (2, 3, 1, 3072)
+    logits = b.emit(OP.BATCH_MATMUL, [q, k], scores, S.BatchMatMulOptionsT())
+    p = b.emit(OP.SOFTMAX, [logits], scores, S.SoftmaxOptionsT(beta=1.))
+    b.graph.outputs = [b.emit(OP.BATCH_MATMUL, [p, v], (2, 3, 1, 7), S.BatchMatMulOptionsT())]
+    src = b.save(tmp_path / 'src')
+    dst = tmp_path / 'dst'
+    assert fuse(src, dst, 'attention-blocks')['checked']
+    assert len(compare(src, dst).subgraphs[0].operators) == 13
+
+
+@pytest.mark.parametrize('keys,widths', [(2049, [1024, 1025]), (3071, [1024, 1024, 1023]),
+                                         (4096, [1024] * 4)])
+@pytest.mark.parametrize('split_q,split_k', [(True, False), (False, False), (False, True)])
+def test_shorten_longest_sum(tmp_path, keys, widths, split_q, split_k):
+    src = attention(t=5, s=keys, split_q=split_q, split_k=split_k, center=False,
+                    block_size=2048).save(tmp_path / 'src')
+    dst = tmp_path / 'dst'
+    row = fuse(src, dst, 'attention-blocks', max_keys=2047)['signatures']['main']
+    assert row['parts']['attention-blocks'][:2] == (1, 1)
+    model = compare(src, dst)
+    graph, = model.subgraphs
+    g = Graph(model, graph, {})
+    lengths = [2, 2, 1] if split_q else [5]
+    assert [g.dims(out(op)) for op in graph.operators if g.kind(op) == OP.SOFTMAX] == [
+        (1, 3, t, keys) for t in lengths]
+    products = [op for op in graph.operators if g.kind(op) == OP.BATCH_MATMUL]
+    assert [g.dims(op.inputs[0])[-1] for op in products] == [8, *widths] * len(lengths)
+    assert [g.dims(op.inputs[1])[2] for op in products] == [8, *widths] * len(lengths)
+    assert sum(g.kind(op) == OP.ADD for op in graph.operators) == (len(widths) - 1) * len(lengths)
+
+
+@pytest.mark.parametrize('part', ['attention', 'attention-flash'])
+def test_preserve_long_mask(tmp_path, part):
+    from test_fuse import attention_graph
+
+    src = attention_graph(keys=3071).save(tmp_path / 'src')
+    dst = tmp_path / 'dst'
+    assert not fuse(src, dst, part)['checked']
+    assert src.read_bytes() == dst.read_bytes()
+
+
+def test_warning_once_per_layout(tmp_path, monkeypatch, capsys):
+    from test_fuse import attention_graph
+    from faster_tflite.transforms import join
+
+    src = attention_graph(keys=3071).save(tmp_path / 'src')
+    a, b, both = (tmp_path / name for name in ('a', 'b', 'both'))
+    fuse(src, a, 'attention', max_keys=3071)
+    fuse(src, b, 'attention-flash', max_keys=3071)
+    join(both, [f'a={a}', f'b={b}', f'c={a}'])
+    monkeypatch.setattr('faster_tflite.cli.compile_model', lambda *_: None)
+    monkeypatch.setattr('faster_tflite.cli.gpu_available', lambda: False)
+    for command in (['look', str(both)], ['fuse', str(both), str(tmp_path / 'dst')],
+                    ['check', str(both), str(both), '--backend', 'gpu16']):
+        assert main(command) == 0
+        log = capsys.readouterr().out
+        for label in ('odml.sdpa_transposed', 'odml.scaled_dot_product_attention'):
+            assert log.count('Already fused ' + label) == 1
+        assert log.count('compare --backend gpu16 with --backend gpu32') == 1
+
+
+def test_lower_limit_reblocks_only_above_it(tmp_path):
+    src = attention(s=1536, split_k=False).save(tmp_path / 'src')
+    for limit in (1535, 1536):
+        dst = tmp_path / str(limit)
+        result = fuse(src, dst, 'attention,attention-blocks', max_keys=limit)
+        assert result['checked'] == ['main']
+        model = compare(src, dst)
+        assert len(model.subgraphs) == (1 if limit < 1536 else 2)
+
+
+def test_dynamic_standard_key_axis(tmp_path, monkeypatch, capsys):
+    from faster_tflite.model import write_verified
+
+    src = attention(s=7, center=False).save(tmp_path / 'src')
+    old = tmp_path / 'old'
+    fuse(src, old)
+    model = Model(old).model
+    graph = model.subgraphs[0]
+    op, = graph.operators
+    graph.tensors[op.inputs[1]].shapeSignature = [1, -1, 3, 8]
+    dynamic = tmp_path / 'dynamic'
+    write_verified(dynamic, model)
+    monkeypatch.setattr('faster_tflite.cli.compile_model', lambda *_: None)
+    monkeypatch.setattr('faster_tflite.cli.gpu_available', lambda: False)
+    for command in (['look', str(dynamic)], ['fuse', str(dynamic), str(tmp_path / 'dst')],
+                    ['check', str(src), str(dynamic), '--backend', 'gpu16']):
+        assert main(command) == 0
+        log = capsys.readouterr().out
+        assert 'unknown length' in log and '7 keys' not in log
+
+
+def test_warning_names_every_place(tmp_path, monkeypatch, capsys):
+    from faster_tflite.transforms import join
+
+    src = attention(t=3, n=1, s=3071, split_q=False, split_k=False, center=False).save(tmp_path / 'src')
+    one, both = tmp_path / 'one', tmp_path / 'both'
+    fuse(src, one, max_keys=3071)
+    join(both, [f'a={one}', f'b={one}'])
+    numbers = [i for i, graph in enumerate(Model(both).model.subgraphs)
+               if any(op.builtinOptions2 is not None for op in graph.operators)]
+    assert len(numbers) == 2
+    monkeypatch.setattr('faster_tflite.cli.compile_model', lambda *_: None)
+    monkeypatch.setattr('faster_tflite.cli.gpu_available', lambda: False)
+    for command in (['look', str(both)], ['fuse', str(both), str(tmp_path / 'dst')],
+                    ['check', str(both), str(both), '--backend', 'gpu16']):
+        assert main(command) == 0
+        log = capsys.readouterr().out
+        assert f"3071 keys at 2 places in subgraphs {', '.join(map(str, numbers))})" in log

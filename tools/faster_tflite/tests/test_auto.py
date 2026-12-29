@@ -750,3 +750,146 @@ def test_missing_original_form_is_unmeasured(tmp_path, monkeypatch, controlled):
     data, rows = run(src, "--inputs", case)
     assert "not measured" in rows["cpu16"]["result"] and "command" not in rows["cpu16"]
     assert data["file"] is None
+
+
+def cpu16_commands(data, rows):
+    offer = rows["cpu16"]
+    repair, check = [shlex.split(offer[key])[3:] for key in ("command", "check")]
+    assert check[:6] == ["check", *repair[1:3], "--backend", "cpu16", "--inputs"]
+    assert any(offer["check"] in note for note in data["notes"])
+    assert cli(*repair) == 0
+    assert cli(*check) == 0
+    return repair[repair.index("--inputs") + 1:], [arg for arg in check[6:] if arg.endswith(".npz")]
+
+
+@pytest.mark.parametrize("explicit", [True, False])
+def test_cpu16_holds_out_cases(tmp_path, monkeypatch, controlled, explicit):
+    src = fc(tmp_path / "model.tflite")
+    train, held = tmp_path / "train.npz", tmp_path / ("other.npz" if explicit else "held.npz")
+    np.savez(train, x=np.ones((5, 4), "f"))
+    np.savez(held, x=np.full((5, 4), 2, "f"))
+    monkeypatch.setattr(auto, "SPEED", ())
+    args = [train, "--check-inputs", held] if explicit else [tmp_path]
+    data, rows = run(src, "--inputs", *args)
+    assert len(rows["cpu16"]["outputs"]) == 2
+    assert cpu16_commands(data, rows) == ([str(train)], [str(held)])
+
+
+@pytest.mark.parametrize("train_length", [5, 12])
+def test_cpu16_held_short_forms(tmp_path, monkeypatch, controlled, train_length):
+    src = fc(tmp_path / "model.tflite", length=16)
+    for name, length in (("train", train_length), ("held", 6)):
+        x = np.zeros((16, 4), "f")
+        x[:length] = length
+        np.savez(tmp_path / f"{name}.npz", x=x, valid=length)
+    monkeypatch.setattr(auto, "SPEED", ())
+    monkeypatch.setattr(auto, "time_pair", lambda row, *a, **k: row.update(before=100, after=50))
+    data, rows = run(src, "--inputs", tmp_path)
+    train, held = cpu16_commands(data, rows)
+    assert len(train) == (2 if train_length == 5 else 1) and len(held) == 2
+    for path in train + held:
+        with np.load(path) as case:
+            key, = case.files
+            length = int(key.split("/")[0])
+            assert case[key].shape == (length, 4)
+            assert Path(path).name.startswith("held") == (case[key][0, 0] == 6)
+            assert (path in held) == (case[key][0, 0] == 6)
+
+
+def test_cpu16_only_held_for_one_signature(tmp_path, monkeypatch, controlled):
+    src = tmp_path / "multi.tflite"
+    one = fc(tmp_path / "one")
+    auto.join(src, [f"A={one}", f"B={one}"])
+    np.savez(tmp_path / "train.npz", **{"A/x": np.ones((5, 4), "f")})
+    np.savez(tmp_path / "held.npz", x=np.full((5, 4), 2, "f"))
+    monkeypatch.setattr(auto, "SPEED", ())
+    data, rows = run(src, "--inputs", tmp_path)
+    assert "--unmeasured" in rows["cpu16"]["command"] and "--unmeasured" not in rows["cpu16"]["check"]
+    assert cpu16_commands(data, rows) == ([str(tmp_path / "train.npz")], [str(tmp_path / "held.npz")])
+
+
+@pytest.mark.parametrize("key", ["A", "B", "C"])
+def test_explicit_cpu16_holds_out_cases(tmp_path, monkeypatch, controlled, key):
+    src = tmp_path / "multi.tflite"
+    one = fc(tmp_path / "one")
+    auto.join(src, [f"A={one}", f"B={one}"])
+    train, held = tmp_path / "train.npz", tmp_path / "held.npz"
+    np.savez(train, **({"x": np.ones((5, 4), "f")} if key == "C" else {"A/x": np.ones((5, 4), "f")}))
+    np.savez(held, **{f"{'A' if key == 'C' else key}/x": np.full((5, 4), 2, "f")})
+    monkeypatch.setattr(auto, "SPEED", ())
+    data, _ = run(src, "--inputs", train, "--check-inputs", held, "--backend", "cpu16")
+    note, = [n for n in data["notes"] if "file with the mark" in n]
+    check, = [n for n in data["notes"] if "held inputs" in n]
+    mark = shlex.split(note[note.index("Add it with ") + 12:])[3:]
+    check = shlex.split(check[check.index("separately. ") + 12:])[3:]
+    assert mark[mark.index("--inputs") + 1:] == [str(train)] and str(held) in check
+    assert ("--unmeasured" in mark) == (key != "C") and "--unmeasured" in check
+    assert cli(*mark) == cli(*check) == 0
+
+
+def test_replayed_fit16_keeps_unmeasured_signature(tmp_path, monkeypatch, controlled):
+    from test_fit16 import residual
+
+    one = residual().save(tmp_path / "one.tflite")
+    src = tmp_path / "multi.tflite"
+    auto.join(src, [f"A={one}", f"B={one}"])
+    case = tmp_path / "train.npz"
+    np.savez(case, **{"A/x": np.full((1, 4), 16, "f")})
+    monkeypatch.setattr(auto, "SPEED", ())
+    data, rows = run(src, "--inputs", case, "--backend", "cpu16")
+    assert "no inputs for B" in rows["fit16"]["change"] and "--unmeasured" in rows["fit16"]["command"]
+    folder, *steps = data["commands"]
+    Path(shlex.split(folder)[1]).mkdir()
+    for command in steps:
+        assert not command.startswith("uv") or cli(*shlex.split(command)[3:]) == 0
+
+
+@pytest.mark.parametrize("backend,passes", [
+    ("cpu", False), ("cpu16", False), ("gpu32", False), ("gpu16", True), ("gpu16", False),
+])
+def test_attention_blocks_repair(tmp_path, monkeypatch, controlled, backend, passes):
+    from test_fuse_attention import attention, compare
+
+    b = attention(t=3, n=1, s=3072, split_k=False, center=False)
+    src = b.save(tmp_path / "long attention.tflite")
+    case = tmp_path / "case.npz"
+    rng = np.random.default_rng(5)
+    np.savez(case, **{str(i): rng.standard_normal(b.dims(i), dtype=np.float32) for i in b.graph.inputs})
+    assert "attention-blocks" not in auto.SPEED
+    monkeypatch.setattr(auto, "SPEED", ("attention",))
+    monkeypatch.setattr(auto.Run, "lengths", lambda self: None)
+
+    def repair(step, old, new, cases):
+        if step == "norm":
+            # Leave a redundant repair for auto to prune.
+            new.write_bytes(old.read_bytes())
+            return "one norm"
+        return None
+
+    def check(function, *args):
+        if function == auto.measure or args[3] == "cpu" and backend != "cpu":
+            return controlled(function, *args)
+        _, candidate, _, device = args
+        db = 90 if device != backend or passes or candidate.stem == "attention-blocks" else 10
+        return dict(db=db, exercised=True, outputs=[])
+
+    monkeypatch.setattr(auto, "rewrite", repair)
+    monkeypatch.setattr(auto, "isolated", check)
+    data, rows = run(src, "--backend", backend, "--inputs", case, code=0 if backend == "gpu16" else 1)
+    if backend != "gpu16" or passes:
+        assert "attention-blocks" not in rows
+        return
+    assert list(rows).index("norm") < list(rows).index("attention-blocks") < list(rows).index("attention")
+    assert rows["attention-blocks"]["result"] == "agrees"
+    assert "turns" not in rows["attention-blocks"] and rows["without norm"]["result"] == "agrees"
+    assert rows["norm"]["result"] == "not needed"
+    assert data["file"] and "repaired" in data["status"]
+    out = tmp_path / "out"
+    compare(src, out / data["file"])
+    mkdir, command, copy = map(shlex.split, data["commands"])
+    assert command[3:5] == ["fuse", str(src)]
+    assert command[6:] == ["--parts", "attention-blocks", "--inputs", str(case)]
+    subprocess.run(mkdir, check=True)
+    assert cli(*command[3:]) == 0
+    subprocess.run(copy, check=True)
+    assert (out / data["file"]).read_bytes() == (out / "replay" / data["file"]).read_bytes()

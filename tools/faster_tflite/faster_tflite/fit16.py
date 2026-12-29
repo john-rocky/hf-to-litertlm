@@ -17,8 +17,9 @@ from .model import (
 from .norm import Matcher, _kind, trace
 from .stable import stabilize
 from .weights import execution_model, weight_session
-from .accept import check_trace as _check, fitted_peak, mask_fills, simulate_cases
+from .accept import check_trace as _check, fitted_peak, mask_fills, simulate_cases, verify
 from .runtime import FP16_MAX, NUMPY_TYPES, matched
+from .transforms import isolate_signatures
 
 NORMAL = 2 ** -14
 SAME = {
@@ -690,16 +691,18 @@ HALF_FALLBACK = ("These answers passed when only rounded to 16-bit floats, but n
 
 
 @weight_session()
-def fit16(src, dst, cases, margin=2, *, check_cases=()):
+def fit16(src, dst, cases, margin=2, *, check_cases=(), unmeasured=False):
     if not math.isfinite(margin) or margin < 0:
         raise Error("Supply a finite nonnegative margin for fit16")
-    source = Model(src)
+    original, source = src, Model(src)
     if source.model.externalBuffers or source.model.externalBufferGroups:
         raise Error("Export weights into the TFLite file before using fit16")
     picked = matched(source, cases)
+    missing = [key for key, selected in picked.items() if not selected]
+    if missing and (not unmeasured or len(missing) == len(picked)):
+        raise Error(f"Signature(s) {', '.join(missing)} have no cases and were not measured. "
+                    "Supply inputs or use --unmeasured")
     for key, selected in picked.items():
-        if not selected:
-            raise Error(f"Supply calibration cases for signature {key}")
         for case, values in selected:
             for label, value in values.items():
                 if value.dtype.kind != "f":
@@ -709,6 +712,12 @@ def fit16(src, dst, cases, margin=2, *, check_cases=()):
                     raise Error(f"Use gpu32 because {key} input {label!r} peaked at {peak:.7g} "
                                 f"in {case.path} and must keep a fixed scale")
     with TemporaryDirectory() as work, staging(dst, [src, *(case.path for case in cases)]) as temporary:
+        count = len(source.model.subgraphs)
+        isolate_signatures(source, {key for key, selected in picked.items() if selected})
+        if len(source.model.subgraphs) > count:
+            # A signature without cases keeps its own graph and ranges.
+            src = Path(work) / "isolated.tflite"
+            source = write_verified(src, source.model, source.archive())
         reference = execution_model(source, "cpu16")
         measurements = _measure(reference, picked)
         if check_cases:
@@ -746,9 +755,14 @@ def fit16(src, dst, cases, margin=2, *, check_cases=()):
         if check_cases:
             checked, answers, _ = _measure(candidate, held)
             _check(truth, answers, 60, "held CPU float32", candidate.signatures)
+            repaired = {candidate.signatures[key].graph for key in picked if key not in missing}
             for index, stats in checked.items():
-                fitted_peak(candidate.model, index, stats, {i: r.maximum for i, r in stats.ranges.items()}, 0)
+                if index in repaired:
+                    fitted_peak(candidate.model, index, stats, {i: r.maximum for i, r in stats.ranges.items()}, 0)
         result.update(simulate_cases(candidate, (picked, measurements[1]), (held, truth) if check_cases else None))
+        if missing:
+            verify(Model(original), Model(temporary), reference=True, command="fit16", mapping={key: key for key in missing})
+        result["unmeasured"] = missing
     return result
 
 

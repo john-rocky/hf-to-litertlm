@@ -23,9 +23,10 @@ from .cut import (
     compare_on_random_inputs, cut, masked_lengths, proven_length, real_entries, same_on_cpu, shortest_forms, suggestions,
 )
 from .deconv import deconv
-from .fuse import fuse
+from .fuse import ATTENTION_BLOCKS, fuse
 from .model import (
-    NO_PAIR, OP, Error, Model, publish, code, ensure_destination, has_cpu16, mark_cpu16, shape, small_weights, staging,
+    NO_PAIR, OP, Error, Model, publish, code, ensure_destination, fused_attention, has_cpu16, mark_cpu16, shape,
+    small_weights, staging,
 )
 from .norm import normalize
 from .probe import random_values
@@ -36,8 +37,9 @@ from .runtime import (Case, CompiledRunner, CpuRunner, compile_model, input_valu
 from .transforms import constant, convert_weights, fully_connect, join, lift, mean, split
 
 
-PARTS = ("layernorm", "attention", "attention-flash", "qkv", "glu")
-SPEED = ("lift", "fc", *PARTS, "half", "int8")
+SPEED_PARTS = ("layernorm", "attention", "attention-flash", "qkv", "glu")
+PARTS = (*SPEED_PARTS, ATTENTION_BLOCKS)
+SPEED = ("lift", "fc", *SPEED_PARTS, "half", "int8")
 STEP_ERRORS = (ValueError, RuntimeError, OSError, TypeError, KeyError, IndexError)
 
 
@@ -255,8 +257,9 @@ def rewrite(step, src, dst, cases):
         return f"{sum(bool(n['exponent']) for n in result['norms'])} norms scaled"
     if step == "fit16":
         from .fit16 import fit16
-        result = fit16(src, dst, cases)
-        return f"{result['constants']} constants scaled, {result['added']} MULs added"
+        result = fit16(src, dst, cases, unmeasured=True)
+        kept = f", no inputs for {', '.join(result['unmeasured'])}" if result["unmeasured"] else ""
+        return f"{result['constants']} constants scaled, {result['added']} MULs added{kept}"
     function, key, change = {
         "split": (split, "split", "products split"),
         "mean": (mean, "means", "sums replaced"),
@@ -372,15 +375,32 @@ class Run:
     def time(self, row, old, new, forms, *, original=False):
         time_pair(row, old, new, forms, self.args.backend, self.args.rounds, original=original)
 
+    def uncalibrated(self):
+        """Signatures that no calibration case reaches."""
+        return [form.key for form in self.full if form.random or all(name in self.held for name, *_ in form.cases)]
+
+    def held_check(self, src, dst, inputs, limit, partial):
+        """Check the cases that the cpu16 command does not see."""
+        flags = ["--unmeasured"] if partial else []
+        if limit != 30:
+            flags.extend(["--min-db", limit])
+        command = tool_command("check", src, dst, "--backend", "cpu16", "--inputs", *inputs, *flags)
+        self.notes.append(f"Check the held inputs separately. {command}")
+        return command
+
     def rewrite_command(self, step, src, dst, *, max_keys=None):
         flags = ["--parts", step] if step in PARTS else []
         if max_keys is not None:
             flags.extend(["--max-keys", max_keys])
         if self.inputs and (step in PARTS or step in ("norm", "fit16", "deconv", "layout")):
             flags.extend(["--inputs", *self.inputs])
+        if step == "fit16" and self.uncalibrated():
+            flags.append("--unmeasured")
         return tool_command("fuse" if step in PARTS else step, self.path(src), self.path(dst), *flags)
 
-    def fusion(self, step, src, dst):
+    def apply_step(self, step, src, dst):
+        if step not in PARTS:
+            return rewrite(step, src, dst, self.cases)
         result = fuse(src, dst, [step], cases=self.cases)
         rows = {id(row): row for row in result["signatures"].values()}
         count = sum(row["parts"][step][0] for row in rows.values())
@@ -388,14 +408,15 @@ class Run:
             retry = self.out / f"{step}-{keys}.tflite"
             command = self.rewrite_command(step, src, retry, max_keys=keys)
             self.notes.append(f"{step} skipped {skipped} for {reason} To try it anyway, run {command}")
-        return f"{count} patterns fused" if count else None
+        if count:
+            return f"{count} attention groups split" if step == ATTENTION_BLOCKS else f"{count} patterns fused"
 
     def trial(self, step, *, repair=False):
         row = self.start(step)
         if step == "attention-flash" and any(r["step"] == "attention" for r in self.kept):
             row["result"] = "excluded"
             return
-        if step == "int8" and self.args.backend == "cpu16":
+        if step in ("int8", "attention", "attention-flash") and self.args.backend == "cpu16":
             row["result"] = "excluded"
             return
         dst = self.work / f"{step}.tflite"
@@ -403,7 +424,7 @@ class Run:
         src = self.before_half if step == "int8" else self.best
         row["command"] = self.rewrite_command(step, src, dst)
         try:
-            change = self.fusion(step, src, dst) if step in PARTS else rewrite(step, src, dst, self.cases)
+            change = self.apply_step(step, src, dst)
             if not change:
                 row["result"] = "inapplicable"
                 return
@@ -455,7 +476,7 @@ class Run:
                         continue
                     step = kept["step"]
                     dst = folder / f"{step}.tflite"
-                    rewrite(step, src, dst, self.cases)
+                    self.apply_step(step, src, dst)
                     commands.append(self.rewrite_command(step, src, dst))
                     src = dst
                 if not self.check(row, src, self.full):
@@ -730,19 +751,26 @@ class Run:
             self.notes.append("cpu16 needs --inputs. Skipped the optional check.")
             return
         source = Model(path)
-        if has_cpu16(source.model) or small_weights(source.model):
+        if has_cpu16(source.model) or small_weights(source.model) or fused_attention(source.model):
             return
         row = self.start("cpu16", f"16-bit check at {self.cpu16_limit:g} dB")
         try:
             from .roots import protect
             measured = [form for form in forms if not form.random]
             picked = {key: [] for key in source.signatures}
+            held = set(self.held)
+            checks = {}
             for form in measured:
                 sig = source.signatures[form.target]
+                train, test = picked[form.target], []
                 for name, values, _ in form.cases:
                     actual = _inputs(source, sig, values, form.new)
-                    picked[form.target].append((Case(Path(name), actual), actual))
-            protect(source, picked, self.args.unmeasured, report=self.notes.append)
+                    samples = test if name in held else train
+                    samples.append((Case(Path(name), actual), actual))
+                if test:
+                    checks[form.target] = test
+            missing = {key for key, samples in picked.items() if not samples}
+            protect(source, picked, self.args.unmeasured or missing <= checks.keys(), report=self.notes.append)
             marked = mark_cpu16(source, self.work / "cpu16.tflite")
             reference = execution_model(self.source, "cpu16")
             candidate = execution_model(marked, "cpu16", candidate=True)
@@ -752,15 +780,21 @@ class Run:
                 return
             src = self.out / self.file if self.file else self.original
             dst = self.out / f"{self.original.stem}.cpu16.tflite"
-            inputs = self.inputs + self.held
-            if self.cuts:
-                inputs = [self.save_case(f"cpu16-{i}-{j}", key, actual)
-                          for i, (key, samples) in enumerate(picked.items())
-                          for j, (_, actual) in enumerate(samples)]
-            flags = ["--unmeasured"] if self.args.unmeasured else []
+
+            def paths(groups):
+                if not self.cuts:
+                    return list(dict.fromkeys(c.path for samples in groups.values() for c, _ in samples))
+                return [self.save_case(f"{'held-' if str(c.path) in held else ''}cpu16-{i}-{j}", key, actual)
+                        for i, key in enumerate(source.signatures)
+                        for j, (c, actual) in enumerate(groups.get(key, ()))]
+
+            inputs = paths(picked) if held or self.cuts else self.inputs
+            flags = ["--unmeasured"] if missing else []
             row.update(result="optional", command=tool_command("cpu16", src, dst, *flags,
                        "--min-db", self.cpu16_limit, "--inputs", *inputs))
             self.notes.append(f"Test for a cpu16 speed gain on an ARM CPU with FP16. {row['command']}")
+            if checks:
+                row["check"] = self.held_check(src, dst, paths(checks), self.cpu16_limit, len(checks) < len(picked))
         except STEP_ERRORS as exc:
             row["result"] = _reason(exc)
 
@@ -782,6 +816,8 @@ class Run:
         repairs.extend(["split", "mean"])
         if self.inputs:
             repairs.append("norm")
+        if self.args.backend == "gpu16" and any(code(op) == OP.SOFTMAX for op in self.source.model.operatorCodes):
+            repairs.append(ATTENTION_BLOCKS)
         speed = list(SPEED)
         if self.args.backend.startswith("cpu"):
             kinds = {code(op) for op in self.source.model.operatorCodes}
@@ -932,18 +968,23 @@ class Run:
                 and (self.file or self.status == self.unchanged)):
             path = self.out / self.file if self.file else self.original
             # The cases do not fit the shorter forms. Their answers were checked above.
-            inputs = (["--min-db", self.args.min_db, "--inputs", *self.inputs, *self.held]
+            inputs = (["--min-db", self.args.min_db, "--inputs", *self.inputs]
                       if self.inputs and not self.cuts else [])
-            if inputs and any(form.random for form in self.full):
-                self.notes.append("The mark holds for the whole file, but the command checks only the signatures that have real inputs. "
-                                  "Supply cases for the others and remove --unmeasured to check them too.")
+            if inputs and self.uncalibrated():
+                if any(form.random for form in self.full):
+                    self.notes.append("The mark holds for the whole file, but the command checks only the signatures that have real inputs. "
+                                      "Supply cases for the others and remove --unmeasured to check them too.")
                 inputs.insert(0, "--unmeasured")
             elif self.cuts:
                 self.notes.append("This command tries random numbers. For a checked cpu16 repair, add --inputs "
                                   "with cases sliced for each form using SIGNATURE/NAME keys "
                                   f"and --min-db {self.args.min_db:g}.")
+            marked = self.out / f"{self.original.stem}.cpu16.tflite"
             self.notes.append("By default, an ARM CPU uses 16-bit floats only for a file with the mark. Add it with "
-                              + tool_command("cpu16", path, self.out / f"{self.original.stem}.cpu16.tflite", *inputs))
+                              + tool_command("cpu16", path, marked, *inputs))
+            if inputs and self.held:
+                self.held_check(path, marked, self.held, self.args.min_db, any(
+                    not any(name in self.held for name, *_ in form.cases) for form in self.full))
         tail = "Check the answers in your app. Time each form on the device you use."
         if not self.inputs:
             tail += " Real inputs have not been tried."

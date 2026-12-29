@@ -7,9 +7,10 @@ import numpy as np
 import pytest
 from ai_edge_litert import schema_py_generated as S
 
+from faster_tflite.auto import rewrite
 from faster_tflite.fit16 import Plan, Program, SAME, fit16
 from faster_tflite.model import Error, Model, OP, TYPE
-from faster_tflite.runtime import Case, CpuRunner
+from faster_tflite.runtime import Case, CpuRunner, load_cases
 from test_tool import Builder, cli, normalization
 
 
@@ -721,3 +722,69 @@ def test_retry_when_arm_cannot_return_an_answer(tmp_path, pipeline, capsys):
     else:
         assert cli("fit16", src, dst, "--inputs", tmp_path) == 0
     assert dst.is_file() and "not in the simulation of an ARM CPU" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize('called', [False, True])
+def test_unmeasured_signature_is_kept(tmp_path, capsys, called):
+    b = residual()
+    other = deepcopy(b.graph)
+    b.model.subgraphs.append(other)
+    b.save(tmp_path / 'base.tflite')
+    sig = deepcopy(b.model.signatureDefs[0])
+    sig.subgraphIndex, sig.signatureKey = (0 if called else 1), b'other'
+    b.model.signatureDefs.append(sig)
+    src, dst = b.save(tmp_path / 'two.tflite', named=False), tmp_path / 'out.tflite'
+    case = tmp_path / 'case.npz'
+    np.savez(case, **{'main/x': np.full((1, 4), 16, 'f')})
+    assert cli('fit16', src, dst, '--inputs', case) == 2
+    assert not dst.exists() and 'use --unmeasured' in capsys.readouterr().err
+    assert cli('fit16', src, dst, '--inputs', case, '--unmeasured') == 0
+    assert 'other had no cases' in capsys.readouterr().out
+    assert 'no inputs for other' in rewrite('fit16', src, tmp_path / 'auto.tflite', load_cases([case]))
+    old, new = Model(src), Model(dst)
+    x = {'x': np.random.default_rng(1).normal(size=(1, 4)).astype('f')}
+    for key in ('main', 'other'):
+        np.testing.assert_array_equal(*(CpuRunner(m, m.signatures[key], reference=True).call(x)['y'] for m in (old, new)))
+    if not called:
+        assert len(new.model.subgraphs[1].operators) == len(old.model.subgraphs[1].operators)
+
+
+@pytest.mark.parametrize('held', [False, True])
+def test_unmeasured_signature_keeps_its_mask(tmp_path, held):
+    # Both signatures call one graph. Only the measured one may get a smaller mask.
+    b = Builder()
+    x, z, y = (b.tensor(label, (1, 2)) for label in ('x', 'z', 'y'))
+    mask = b.tensor('mask', (1, 2), data=np.array([[0, -1e9]], 'f'))
+    b.op(OP.ADD, [x, mask], z, S.AddOptionsT())
+    b.op(OP.SOFTMAX, [z], y, S.SoftmaxOptionsT(beta=1.))
+    b.graph.inputs, b.graph.outputs = [x], [y]
+    b.save(tmp_path / 'base.tflite')
+    sig = deepcopy(b.model.signatureDefs[0])
+    sig.signatureKey = b'other'
+    b.model.signatureDefs.append(sig)
+    src, dst = b.save(tmp_path / 'two.tflite', named=False), tmp_path / 'out.tflite'
+    np.savez(tmp_path / 'train.npz', **{'main/x': np.zeros((1, 2), 'f')})
+    probe = np.array([[0, 100]], 'f')
+    np.savez(tmp_path / 'probe.npz', **{'other/x': probe})
+    options = ['--check-inputs', tmp_path / 'probe.npz'] if held else []
+    assert cli('fit16', src, dst, '--inputs', tmp_path / 'train.npz', *options, '--unmeasured') == 0
+    new = Model(dst)
+    assert len(new.model.subgraphs) == 2 and new.signatures['main'].graph != new.signatures['other'].graph
+    np.testing.assert_array_equal(CpuRunner(new, new.signatures['other'], reference=True).call({'x': probe})['y'], [[1, 0]])
+
+
+def test_unmeasured_signature_may_return_nan(tmp_path):
+    # Random inputs are negative in places, so the square root of the kept signature is NaN before and after.
+    b = Builder()
+    x, square, y, root = (b.tensor(label, (1, 4)) for label in ('x', 'square', 'y', 'root'))
+    b.op(OP.MUL, [x, x], square)
+    b.op(OP.SQRT, [square], y)
+    b.op(OP.SQRT, [x], root)
+    b.graph.inputs, b.graph.outputs = [x], [y, root]
+    b.save(tmp_path / 'base.tflite')
+    sig = deepcopy(b.model.signatureDefs[0])
+    sig.signatureKey = b'spare'
+    b.model.signatureDefs.append(sig)
+    src, dst = b.save(tmp_path / 'two.tflite', named=False), tmp_path / 'out.tflite'
+    np.savez(tmp_path / 'train.npz', **{'main/x': np.full((1, 4), 300, 'f')})
+    assert cli('fit16', src, dst, '--inputs', tmp_path / 'train.npz', '--unmeasured') == 0

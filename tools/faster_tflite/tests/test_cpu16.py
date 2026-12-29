@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 from ai_edge_litert import schema_py_generated as S
 
-from faster_tflite.model import Model, append_buffer, has_cpu16, write_verified
+from faster_tflite.model import Model, append_buffer, has_cpu16, shape, write_verified
 from test_split import matmul
 from test_tool import cli, fc
 
@@ -543,6 +543,33 @@ def test_never_with_small_weights(tmp_path, capsys):
     assert cli("auto", src, "--backend", "cpu16", "--out", tmp_path / "trial") == 0
     rows = json.loads((tmp_path / "trial" / "report.json").read_text())["steps"]
     assert [r["result"] for r in rows if r["step"] == "int8"] == ["excluded"]
+
+
+def test_never_with_fused_attention(tmp_path, capsys):
+    """An ARM CPU can not open such a file in 16-bit floats, and x86 would not show it."""
+    from faster_tflite.half_cpu import native
+    from faster_tflite.model import NO_FUSED, fused_attention
+    from test_fuse_attention import attention
+    src = attention(t=3, n=2, s=16, split_q=False, split_k=False, center=False).save(tmp_path / "src")
+    fused, marked, both, case = (tmp_path / n for n in ("fused", "marked", "both", "case.npz"))
+    rng = np.random.default_rng(0)
+    np.savez(case, **{key: rng.normal(0, 1, shape(Model(src).model.subgraphs[0].tensors[i])).astype("f")
+                      for key, i in Model(src).signatures["main"].inputs.items()})
+    assert cli("fuse", src, fused) == 0 and cli("cpu16", src, marked, "--inputs", case) == 0
+    assert fused_attention(Model(fused).model) and not fused_attention(Model(marked).model)
+    capsys.readouterr()
+    for command in (["cpu16", fused, both], ["cpu16", fused, both, "--inputs", case], ["fuse", marked, both],
+                    ["join", both, f"a={marked}", f"b={fused}"]):
+        assert cli(*command) == 2 and NO_FUSED in capsys.readouterr().err, command
+        assert not both.exists()
+    code = cli("check", src, fused, "--backend", "cpu16")
+    said = capsys.readouterr()
+    assert NO_FUSED in said.out + said.err and (native() or code == 2)
+    for backend, offered in (("cpu16", True), ("cpu", False)):
+        trial = tmp_path / backend
+        assert cli("auto", src if offered else fused, "--backend", backend, "--inputs", case, "--out", trial) == 0
+        rows = {r["step"]: r["result"] for r in json.loads((trial / "report.json").read_text())["steps"]}
+        assert rows["attention"] == "excluded" if offered else "cpu16" not in rows
 
 
 def test_a_marked_file_runs_as_in_an_app(tmp_path, monkeypatch):

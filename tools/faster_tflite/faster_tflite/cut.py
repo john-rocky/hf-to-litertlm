@@ -5,6 +5,8 @@ length from the inputs through the graph and rewrites shape operands and tables 
 """
 
 from collections import Counter
+from contextlib import contextmanager
+from contextvars import ContextVar
 from copy import copy, deepcopy
 from math import prod
 from pathlib import Path
@@ -34,6 +36,19 @@ BROADCAST = {
 NORMALIZE = {"SOFTMAX", "LOG_SOFTMAX", "L2_NORMALIZATION"}  # along the last axis
 REDUCE = {"MEAN", "SUM", "REDUCE_MAX", "REDUCE_MIN", "REDUCE_PROD", "REDUCE_ANY", "REDUCE_ALL"}
 RESHAPE = {"RESHAPE", "SQUEEZE", "EXPAND_DIMS"}
+
+_masks = ContextVar("mask_outputs", default=())
+
+
+@contextmanager
+def mask_outputs(*names):
+    token = _masks.set(frozenset(names))
+    try:
+        yield
+    finally:
+        _masks.reset(token)
+
+
 def whole_numbers(value):
     """Every integer inside a composite's attributes, whatever they are nested in."""
     if isinstance(value, dict):
@@ -647,13 +662,73 @@ class Cutter:
         self.replace(1, result if kind == "BROADCAST_TO" else [r // n for r, n in zip(result, (1,) * lead + tuple(now))])
         return tuple(result)
 
+    def mask_table(self, lengths, kind):
+        """Recognize independent ramps. Only change declared graph outputs."""
+        y, = self.op.outputs
+        if y not in self.requested and not (self.preview and y in self.graph.outputs):
+            return
+        for slot, i in enumerate(self.op.inputs):
+            other = self.op.inputs[1-slot]
+            if prod(self.old[other]) != 1 or constant(self.model, self.graph.tensors[other]):
+                continue
+            dims = self.old[i]
+            n = prod(dims)
+            if n <= 1 or n not in dims:
+                continue
+            root = i
+            while root in self.made:
+                op = self.made[root]
+                if op_name(self.model, op) not in RESHAPE | {"CAST"}:
+                    break
+                root = op.inputs[0]
+            t = self.graph.tensors[root]
+            dtype = NUMPY_TYPES.get(t.type)
+            if (not constant(self.model, t) or t.sparsity or dtype is None or dtype.kind not in "iuf"
+                    or len(items(getattr(t.quantization, "scale", None)))):
+                continue
+            data = np.frombuffer(self.model.buffers[t.buffer].data, dtype)
+            if data.size != n or not np.array_equal(data, np.arange(n)):
+                continue
+            # A frame ramp may use a length derived earlier from audio.
+            sizes = {b for a, b in lengths if a == n} | {
+                b for before, after in zip(self.old, self.new)
+                for a, b in zip(before, after) if a == n and 0 < b < a}
+            if not sizes:
+                continue
+            if len(sizes) > 1:
+                if y in self.requested:
+                    raise Error(f"{self.where} has an ambiguous mask length")
+                return
+            size = sizes.pop()
+            if y in self.requested:
+                self.op.inputs[slot] = self.keep_first(i, dims.index(n), size)
+                self.mask_roots.add(y)
+            else:
+                target = tuple(size if d == n else d for d in self.old[y])
+                self.mask_shapes[y] = (target, kind in {"EQUAL", "NOT_EQUAL"})
+            return
+
     def run(self, inputs):
+        self.requested = set()
+        if not self.nested:
+            for label in _masks.get():
+                ids = [i for i in self.graph.outputs if name(self.graph.tensors[i].name) == label]
+                if len(ids) != 1:
+                    raise Error(f"Choose one exported mask tensor named {label!r}")
+                self.requested.update(ids)
+        self.mask_shapes = {}
+        self.mask_roots = set()
+        lengths = {(a, b) for i, dims in inputs.items() for a, b in zip(self.old[i], dims) if a > b > 0}
         for index, dims in inputs.items():
             self.new[index] = dims
         for number, op in enumerate(self.graph.operators):
             self.op, kind = op, op_name(self.model, op)
             self.where = f"Operator {number} ({kind})"
             op.inputs = [int(i) for i in items(op.inputs)]
+            if kind in {"LESS", "LESS_EQUAL", "GREATER", "GREATER_EQUAL", "EQUAL", "NOT_EQUAL"}:
+                self.mask_table(lengths, kind)
+            if self.preview and kind in {"CAST", "LOGICAL_NOT"} and op.inputs[0] in self.mask_shapes:
+                self.mask_shapes[op.outputs[0]] = self.mask_shapes[op.inputs[0]]
             touched = any(i >= 0 and self.new[i] != self.old[i] for i in op.inputs)
             if not touched:
                 self.ops.append(op)
@@ -670,6 +745,8 @@ class Cutter:
             else:
                 self.carry_same(op)
             self.ops.append(op)
+        if self.requested != self.mask_roots:
+            raise Error("Choose a zero-based comparison mask matching a shortened axis")
         for index in self.graph.outputs:
             if any(has_gaps(axis) for axis in self.factors(index)):
                 raise Error("An output folds the shortened length into separated groups of entries")

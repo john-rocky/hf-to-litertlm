@@ -2,7 +2,9 @@
 
 from collections import Counter, defaultdict
 from copy import copy
+from dataclasses import dataclass
 from math import prod
+from struct import error as StructError
 
 import flatbuffers
 import numpy as np
@@ -15,15 +17,17 @@ from .model import (
 from .accept import compatible, require_copy, verify
 from .runtime import matched as matched_cases
 from .stable import half_constants
-from .transforms import _check_sidecars, _retain_subgraphs, constant, isolate_signatures
+from .transforms import _check_sidecars, _retain_subgraphs, constant, isolate_signatures, reachable_subgraphs
 
 
 DEFAULT_PARTS = ("qkv", "attention")
 DEFAULT_MAX_KEYS = 2048
+KEY_BLOCK = 1024
 QKV_VNORM = "qkv-vnorm"
 FLASH = "attention-flash"
+ATTENTION_BLOCKS = "attention-blocks"
 LAYERNORM = "layernorm"
-PARTS = ("qkv", QKV_VNORM, "attention", FLASH, "glu", LAYERNORM)
+PARTS = ("qkv", QKV_VNORM, "attention", FLASH, ATTENTION_BLOCKS, "glu", LAYERNORM)
 # Defaults in the QKV parser before and after V normalization support.
 QKV_DEFAULTS = dict(num_heads=16, num_kv_heads=8, head_dim=128, min_timescale=1.0,
                     max_timescale=1000000.0, proportion=1.0, epsilon=float(np.float32(1e-6)))
@@ -40,6 +44,78 @@ class NoMatch(Exception):
 def require(condition, reason="unsupported graph structure"):
     if not condition:
         raise NoMatch(reason)
+
+
+def blocks(length, step):
+    starts = list(range(0, length, step))
+    if len(starts) > 1 and length - starts[-1] <= 64:
+        starts.pop()
+    return [(a, b - a) for a, b in zip(starts, starts[1:] + [length])]
+
+
+def score_row_limit(batch, heads, keys):
+    limit = (1 << 28) // (batch * heads * keys)
+    require(limit, "one FP32 score row exceeds 1 GiB")
+    return limit
+
+
+def transposed_key_axis(options):
+    if not payload_size(options.compositeAttributes):
+        return 2
+    if options.compositeAttributesFormat != 0:
+        return None
+    try:
+        attrs = flexbuffers.Loads(bytes(options.compositeAttributes))
+    except (ValueError, TypeError, IndexError, KeyError, RuntimeError, StructError):
+        return None
+    if isinstance(attrs, dict):
+        axis = attrs.get("k_ts_idx", 2)
+        if type(axis) is int and axis in (2, 3):
+            return axis
+
+
+def long_attentions(source, keys, max_keys=DEFAULT_MAX_KEYS):
+    model = source.model
+    roots = [source.signatures[key].graph for key in keys]
+    layouts = defaultdict(dict)
+    for number in reachable_subgraphs(model, roots):
+        graph = model.subgraphs[number]
+        for op in graph.operators:
+            if code(model.operatorCodes[op.opcodeIndex]) != OP.STABLEHLO_COMPOSITE:
+                continue
+            opts = op.builtinOptions2
+            if (not isinstance(opts, schema.StableHLOCompositeOptionsT)
+                    or len(items(op.inputs)) < 2 or op.inputs[1] < 0):
+                continue
+            label = name(opts.name)
+            if label == "odml.scaled_dot_product_attention":
+                axis = 1
+            elif label == "odml.sdpa_transposed":
+                axis = transposed_key_axis(opts)
+            else:
+                continue
+            tensor = graph.tensors[op.inputs[1]]
+            dims = tuple(items(tensor.shapeSignature)) or shape(tensor)
+            length = int(dims[axis]) if len(dims) == 4 and axis is not None else -1
+            if length <= 0 or length > max_keys:
+                size = "unknown length" if length <= 0 else f"{length} keys"
+                layouts[label, axis].setdefault(size, []).append(number)
+    return layouts
+
+
+def _places(size, numbers):
+    graphs = list(dict.fromkeys(numbers))
+    count = f" at {len(numbers)} places" if len(numbers) > 1 else ""
+    return f"{size}{count} in subgraph{'s' if len(graphs) > 1 else ''} {', '.join(map(str, graphs))}"
+
+
+def print_attention_advice(layouts):
+    for (label, axis), sizes in layouts.items():
+        layout = f"key axis {axis}" if axis is not None else "unknown key axis"
+        sites = "; ".join(_places(size, numbers) for size, numbers in sizes.items())
+        print(f"Already fused {label} ({layout}, {sites}). GPU FP16 sums can lose accuracy.")
+    if layouts:
+        print("Run fuse again on the original file, or compare --backend gpu16 with --backend gpu32.")
 
 
 def out(op):
@@ -87,11 +163,26 @@ def compact(model, graph, number, *, keep_indices=False):
         entry.tensorIndex = indices[entry.tensorIndex]
 
 
+@dataclass
+class Attention:
+    nodes: set
+    q: int
+    key: int
+    value: int
+    adj: bool
+    target: int
+    head_major: bool
+    sum_nodes: set
+    sums: dict  # Sum output to softmax output, one pair per query block.
+    longest: int
+
+
 class Graph:
     def __init__(self, model, graph, shared, *, max_keys=DEFAULT_MAX_KEYS):
         self.model, self.graph, self.shared = model, graph, shared
         self.max_keys = max_keys
         self.key_skips = Counter()
+        self.blocked = Counter()
         self.needs_new_gpu_runtime = False
         self.large_attention = False
         self.mask_memos = [{}]
@@ -394,6 +485,9 @@ class Graph:
         for site in self.attention_sites(flash):
             if site[1] is not None or self.producer(site[2].inputs[0], OP.RESHAPE):
                 yield site
+        yield from self.unmasked_groups()
+
+    def unmasked_groups(self):
         groups = defaultdict(list)
         for soft in self.graph.operators:
             if self.kind(soft) != OP.SOFTMAX or len(soft.inputs) != 1:
@@ -438,7 +532,7 @@ class Graph:
         return next(iter(self.users[i]))
 
     def weighted_sum(self, p, dims, s, nodes):
-        b, n, _, h = dims
+        b, n, length, _ = dims
         parts = []
         for use in self.users[p]:
             if self.kind(use) == OP.SLICE and len(use.outputs) == 1:
@@ -450,6 +544,9 @@ class Graph:
                 prob, start = p, 0
             require(self.kind(use) == OP.BATCH_MATMUL, "expected probability times value")
             lhs, rhs = self.attention_product(use, nodes)
+            require(len(self.dims(rhs)) == 4, "expected rank-4 V")
+            h = self.dims(rhs)[-1]
+            dims = (b, n, length, h)
             require(lhs == prob and self.dims(out(use)) == dims, "wrong probability product layout")
             v, offset = self.interval(rhs, 2, nodes)
             width = self.dims(prob)[-1]
@@ -474,9 +571,13 @@ class Graph:
             terms.difference_update(add.inputs)
             terms.add(out(add))
             nodes.add(add)
-        y = terms.pop()
+        return v, terms.pop(), max(part[1] for part in parts)
+
+    def restore_mean(self, v, y, nodes):
         sub = self.producer(v, OP.SUB)
         if sub is not None:
+            dims = self.dims(y)
+            b, n, _, h = dims
             raw, mean = self.binary(v, OP.SUB).inputs
             avg = self.producer(mean, OP.MEAN)
             require(avg is not None and len(avg.inputs) == 2 and len(avg.outputs) == 1
@@ -490,10 +591,12 @@ class Graph:
                     and self.dims(out(restore)) == dims, "V mean not restored")
             nodes.update((avg, sub, restore))
             y = out(restore)
-        return v, y
+        return y
 
-    def fuse_blocks(self, group, flash):
+    def match_blocks(self, group):
         nodes, rows = set(), []
+        sum_nodes, sums = set(), {}
+        longest = 0
         for first, soft in group:
             block, key = self.attention_product(first, nodes, scores=True)
             require(len(soft.outputs) == 1 and getattr(soft.builtinOptions, "beta", None) == 1.,
@@ -508,12 +611,16 @@ class Graph:
             require(self.dims(key) == ((b, n, s, h) if adj else (b, n, h, s))
                     and self.dims(out(first)) == self.dims(out(soft)) == (b, n, length, s),
                     "Q, K and score dimensions disagree")
-            value, y = self.weighted_sum(out(soft), dims, s, nodes)
+            value, total, width = self.weighted_sum(out(soft), dims, s, sum_nodes)
+            sums[total] = out(soft)
+            y = self.restore_mean(value, total, nodes)
+            longest = max(longest, width)
             rows.append((start, length, y, q, key, value, adj))
         require(len({r[3:] for r in rows}) == 1, "blocks use different Q, K or V")
         rows.sort()
         t = sum(r[1] for r in rows)
         require(self.dims(q) == (b, n, t, h), "incomplete query coverage")
+        h = self.dims(value)[-1]
         outputs = []
         end = 0
         for start, length, y, *_ in rows:
@@ -547,20 +654,81 @@ class Graph:
             if head_major and target not in self.public:
                 target, head_major = swapped(target), False
 
-        centered = self.producer(value, OP.SUB)
-        v = centered.inputs[0] if centered else value
-        uncut = not any(self.kind(op) == OP.SLICE for op in nodes)
-        self.emit_sdpa(nodes, q, key, v, adj, target, centered=bool(centered), head_major=head_major,
+        # A slice shared by Q and V must stay in the graph.
+        return Attention(nodes | sum_nodes, q, key, value, adj, target, head_major, sum_nodes - nodes, sums, longest)
+
+    def fuse_blocks(self, group, flash):
+        a = self.match_blocks(group)
+        require(self.dims(a.value)[-1] == self.dims(a.q)[-1], "fused Q and V head sizes differ")
+        centered = self.producer(a.value, OP.SUB)
+        v = centered.inputs[0] if centered else a.value
+        uncut = not any(self.kind(op) == OP.SLICE for op in a.nodes)
+        self.emit_sdpa(a.nodes, a.q, a.key, v, a.adj, a.target, centered=bool(centered), head_major=a.head_major,
                        flash_query=flash and uncut and not centered)
+
+    def block_plan(self, group):
+        a = self.match_blocks(group)
+        require(a.longest > self.max_keys,
+                f"the file sums at most {a.longest} keys at a time (--max-keys {self.max_keys})")
+        s = self.dims(a.value)[2]
+        keys = blocks(s, KEY_BLOCK)
+        require(max(width for _, width in keys) < a.longest,
+                "blocking would not shorten the longest sum")
+        self.float_tensors(a.q, a.key, a.value, *(out(op) for op in a.nodes))
+        centered = self.producer(a.value, OP.SUB)
+        if centered:
+            a.nodes.remove(centered)
+            a.nodes.remove(self.producer(centered.inputs[1]))
+        require(all(self.producer(i) not in a.nodes for i in (a.q, a.key, a.value)),
+                "attention inputs overlap intermediates")
+        self.region(a.nodes, [a.target])
+        return a, keys
+
+    def reblock(self, group):
+        a, keys = self.block_plan(group)
+        ops = []
+
+        def emit(kind, inputs, dims, opts=None, dst=None):
+            y = self.new(dims) if dst is None else dst
+            ops.append(operation(self.model, kind, inputs, [y], opts))
+            return y
+
+        def cut(i, axis, start, length):
+            dims = list(self.dims(i))
+            begin = [0] * 4
+            begin[axis], dims[axis] = start, length
+            return emit(OP.SLICE, [i, self.parameter(self.graph, begin), self.parameter(self.graph, dims)], dims)
+
+        # Replace each sum in place. All query blocks share the V slices.
+        parts = []
+        for op in self.graph.operators:
+            if op not in a.sum_nodes:
+                ops.append(op)
+                continue
+            target = out(op)
+            if target not in a.sums:
+                continue
+            if not parts:
+                parts = [(start, width, cut(a.value, 2, start, width)) for start, width in keys]
+            p = a.sums[target]
+            dims = self.dims(target)
+            total = None
+            for offset, width, v in parts:
+                prob = cut(p, 3, offset, width)
+                term = emit(OP.BATCH_MATMUL, [prob, v], dims, schema.BatchMatMulOptionsT())
+                dst = target if offset == keys[-1][0] else None
+                total = term if total is None else emit(OP.ADD, [total, term], dims, schema.AddOptionsT(), dst)
+        self.graph.operators = ops
+        self.refresh()
+        self.blocked[self.dims(a.value)[2]] += 1
+        self.large_attention = True
 
     def emit_sdpa(self, nodes, q, key, v, adj, target, *, centered=False, head_major=False, flash_query=False):
         b, n, t, h = self.dims(q)
         s = self.dims(v)[2]
         self.float_tensors(q, key, v)
         self.flash_shape(t, h)
-        # 2**28 FP32 elements fit both 1 GiB and signed 32-bit indexing.
-        limit = (1 << 28) // (b * n * s)
-        require(limit, "one FP32 score row exceeds 1 GiB")
+        limit = score_row_limit(b, n, s)
         step = t if t < limit else min(1024, limit)
         key_perm = SWAP_HEADS if adj else (0, 2, 3, 1)
         kt = self.producer(key, OP.TRANSPOSE)
@@ -755,18 +923,24 @@ class Graph:
             self.float_tensors(mask)
             require(mask != original)
 
-    def fuse_attention(self, site, flash):
+    def attention_length(self, site):
         # SOFTMAX sees all keys before the probability times V products
         # are split. Its last axis also covers masked and rank-3 products.
         softmaxes = (soft for _, soft in site) if isinstance(site, list) else (site[2],)
+        length = 0
         for soft in softmaxes:
             dims = self.dims(soft.inputs[0])
             require(dims, "missing attention score dimensions")
-            if dims[-1] > self.max_keys:
-                reason = (f"{dims[-1]} keys exceed --max-keys {self.max_keys}. "
-                          "GPU FP16 accumulation can lose accuracy with broad attention weights.")
-                self.key_skips[dims[-1], reason] += 1
-                raise NoMatch(reason)
+            length = max(length, dims[-1])
+        return length
+
+    def fuse_attention(self, site, flash):
+        length = self.attention_length(site)
+        if length > self.max_keys:
+            reason = (f"{length} keys exceed --max-keys {self.max_keys}. "
+                      "GPU FP16 accumulation can lose accuracy with broad attention weights.")
+            self.key_skips[length, reason] += 1
+            raise NoMatch(reason)
         if isinstance(site, list):
             return self.fuse_blocks(site, flash)
         first, add, soft, second, side = site
@@ -1493,17 +1667,40 @@ class Graph:
         self.replace(region, [*projection, fused, *after])
 
 
-def candidate_parts(model, graph):
-    """Find patterns that look can suggest trying without rewriting the graph."""
+def fusion_candidates(model, graph):
+    """Find possible speedups and the longest sum that attention-blocks can shorten."""
     sites = Graph(model, graph, {})
+    parts = []
+    longest = 0
     if next(sites.qkv_sites(), None) is not None:
-        yield "qkv"
-    if next(sites.attention_groups(), None) is not None:
-        yield "attention"
-    elif next(sites.attention_groups(flash=True), None) is not None:
-        yield FLASH
+        parts.append("qkv")
+    short = False
+    for site in sites.unmasked_groups():
+        try:
+            if sites.attention_length(site) <= sites.max_keys:
+                short = True
+            else:
+                attention, _ = sites.block_plan(site)
+                longest = max(longest, attention.longest)
+        except NoMatch:
+            continue
+
+    def has_short_site(flash):
+        for site in sites.attention_sites(flash):
+            try:
+                if sites.attention_length(site) <= sites.max_keys:
+                    return True
+            except NoMatch:
+                continue
+        return False
+
+    if short or has_short_site(False):
+        parts.append("attention")
+    elif has_short_site(True):
+        parts.append(FLASH)
     if next(sites.glu_sites(), None) is not None:
-        yield "glu"
+        parts.append("glu")
+    return parts, longest
 
 
 def fuse(src, dst, parts=DEFAULT_PARTS, selected=None, *, cases=(), merge_lora=False,
@@ -1515,7 +1712,8 @@ def fuse(src, dst, parts=DEFAULT_PARTS, selected=None, *, cases=(), merge_lora=F
     parts = tuple(parts)
     if (not parts or set(parts) - set(PARTS) or len(set(parts)) != len(parts)
             or {"attention", FLASH} <= set(parts)):
-        raise Error("Choose distinct parts from " + ", ".join(PARTS) + " with at most one attention form")
+        raise Error("Choose distinct parts from " + ", ".join(PARTS)
+                    + " with at most one attention form for packing (attention or attention-flash)")
     if {"qkv", QKV_VNORM} <= set(parts):
         raise Error("Choose one QKV form from qkv and qkv-vnorm")
     source = Model(src)
@@ -1524,6 +1722,7 @@ def fuse(src, dst, parts=DEFAULT_PARTS, selected=None, *, cases=(), merge_lora=F
     keys = list(source.signatures if selected is None else dict.fromkeys(selected))
     if not keys or set(keys) - source.signatures.keys():
         raise Error(f"Choose signatures from {', '.join(source.signatures)}")
+    existing = long_attentions(source, source.signatures, max_keys)
     isolate_signatures(source, set(keys))
     shared = {key: {} for key in ("params", "weights", "decoded", "bodies", "mask_views", "layernorm_defaults")}
     shared["norm_constants"] = Buffers()
@@ -1563,6 +1762,7 @@ def fuse(src, dst, parts=DEFAULT_PARTS, selected=None, *, cases=(), merge_lora=F
                     QKV_VNORM: (graph.qkv_sites, lambda site: graph.fuse_qkv(site, True)),
                     "attention": (graph.attention_groups, lambda site: graph.fuse_attention(site, False)),
                     FLASH: (lambda: graph.attention_groups(flash=True), lambda site: graph.fuse_attention(site, True)),
+                    ATTENTION_BLOCKS: (graph.unmasked_groups, graph.reblock),
                     "glu": (graph.glu_sites, graph.fuse_glu),
                     LAYERNORM: (graph.layernorm_sites, graph.fuse_layernorm),
                 }[part]
@@ -1581,7 +1781,7 @@ def fuse(src, dst, parts=DEFAULT_PARTS, selected=None, *, cases=(), merge_lora=F
                 changed_graphs.add(number)
                 graph.drop_unused(graph.producer(i) for i in graph.halves)
             key_skips.update(graph.key_skips)
-            results[number] = dict(before=before, after=len(graph.graph.operators), parts=counts)
+            results[number] = dict(before=before, after=len(graph.graph.operators), parts=counts, blocked=graph.blocked)
             if graph.large_attention:
                 large_graphs.add(number)
             needs_new_gpu_runtime |= graph.needs_new_gpu_runtime
@@ -1608,7 +1808,8 @@ def fuse(src, dst, parts=DEFAULT_PARTS, selected=None, *, cases=(), merge_lora=F
     return {"signatures": {key: results[source.signatures[key].graph] for key in keys},
             "compared": bool(comparisons),
             "before": len(source.data), "after": len(output.data), "checked": changed,
-            "needs_new_gpu_runtime": needs_new_gpu_runtime, "key_skips": key_skips}
+            "needs_new_gpu_runtime": needs_new_gpu_runtime, "key_skips": key_skips,
+            "existing_attentions": existing}
 
 
 def print_result(result):
@@ -1618,5 +1819,8 @@ def print_result(result):
             print(f"  {part} matched {matched} of {candidates} ({candidates - matched} skipped)")
             for reason, count in sorted(reasons.items()):
                 print(f"    {count} skipped for {reason}")
+        for keys, count in row["blocked"].items():
+            print(f"  {count} attention group(s) with {keys} keys summed in blocks of about {KEY_BLOCK} keys for GPU FP16 accuracy. Time both files.")
+    print_attention_advice(result["existing_attentions"])
     if result["needs_new_gpu_runtime"]:
         print("This file needs LiteRT-LM 0.19.0 or later on the GPU. Older versions can give wrong answers without an error.")

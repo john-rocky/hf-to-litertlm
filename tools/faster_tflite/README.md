@@ -10,7 +10,7 @@ uvx --from huggingface-hub==2.8.0 hf download litert-community/Matcha-TTS matcha
 uv run faster.py auto matcha_textenc_fp16.tflite --out trial
 ```
 
-The file to try, 15 MB, is the part of the text-to-speech model Matcha-TTS that reads the text. It takes inputs of one length only, 256 symbols, so a short text is filled up with padding and takes as long as the longest one. `auto` makes shorter forms of it, for up to 128, 64, 32 and 16 symbols, compares their answers with the full one and times them. On our Mac, `trial/matcha_textenc_fp16.new.tflite` was there after 20 to 30 seconds, with the full form and all four shorter ones. On a busy computer, `auto` can leave one out, because it keeps a form only if that saves at least 15 % of the time of the next longer one. Equal weights are stored only once, so it takes about 16 MB.
+The file to try, 15 MB, is the part of the text-to-speech model Matcha-TTS that reads the text. It takes inputs of one length only, 256 symbols, so a short text is filled up with padding and takes as long as the longest one. `auto` makes shorter forms of it, for up to 128, 64, 32 and 16 symbols, compares their answers with the full one and times them. On our Mac, `trial/matcha_textenc_fp16.new.tflite` was there after 20 to 30 seconds, with the full form and all four shorter ones. On a busy computer, `auto` can leave one out, because it keeps a form only if that saves at least 15 % of the time of the next longer one. Equal weights are stored only once, so the new file takes about 16 MB.
 
 Your app then picks a form by its name, which LiteRT calls the signature. The table at the end of `auto` lists them. The inputs are those of the full form, cut to the shape of the chosen one, here the length in its name. In the code they are `x` and `mask`, made as [below](#inputs-of-your-own):
 
@@ -49,6 +49,7 @@ Medians on a Mac with an M4 Max and LiteRT 2.5.0 (two threads on the CPU unless 
 | Its first part, which reads the text | `cut 256=64` | CPU | 5.5 ms | 2.0 ms |
 | [sopro-v2-turbo](https://huggingface.co/litert-community/sopro-v2-turbo), text to speech: one step of `sopro_ar_merged_r6_int8`, with room for about 5 seconds of speech instead of 30 | `cut 1024=384 --signature step` | CPU | 5.5 ms | 2.7 ms |
 | Another of its files, `sopro_acoustic_velocity_r6_wfp16` | `cut 2048=1408` | GPU, 16-bit floats | 24.4 ms | 13.6 ms |
+| [Irodori-TTS-v5-Small-MF](https://huggingface.co/litert-community/Irodori-TTS-v5-Small-MF): `dacvae_decoder_250`, which makes the sound, for its full length of 10 seconds | `deconv` | CPU, four threads | 2,103 ms | 939 ms |
 
 One part of Matcha-TTS gives wrong answers in 16-bit floats on the GPU, so "before" runs it in another way. `mean` and `norm` repair it: in nine test calls, its error against the CPU was below 1 %. Before and after, the speech recognizer Whisper small.en gets all 52 words of the six sentences right. That part of Matcha-TTS also averages over the padding, so its shorter forms answer differently from the full one. We also ran the original PyTorch model on the five sentences that used a shorter form: padded to that length, its answer was closer to the one with almost no padding than when it was padded to the full length.
 
@@ -68,7 +69,7 @@ The answers of the same Mac's GPU before and after `fit16`, compared with those 
 
 ## Which command for which problem
 
-`auto` tries those that fit your backend, except `bundle` and `pick`. Each command looks for a few known patterns and says so if a file has none. By hand, start with `look model.tflite`, which prints which of them may help.
+`auto` tries changes that fit your backend. Run `stream` and `kvstep` by hand where their description below fits, because `look` does not name them. Each command looks for a few known patterns and says so if a file has none. Start with `look model.tflite`, which prints which of them may help.
 
 **Short inputs take as long as long ones.** `cut OLD NEW 256=128,64` writes one file with the old form and shorter ones for 128 and 64 entries, and `pick FILE 60` prints the name of the shortest form that holds 60 entries:
 
@@ -81,13 +82,29 @@ An entry is a symbol or token for text, a sample or frame for sound. If `cut` re
 
 **A text embedding model in a `.litertlm` file.** `bundle OLD NEW --lengths 16,32 --model-type text_encoder` adds the shorter forms inside the file and leaves the other parts as they are. LiteRT-LM 0.21.0 then uses the shortest form that fits, without a change in the app.
 
-**Wrong answers on a GPU, right ones on a CPU.** GPUs often compute in 16-bit floats, which end at 65,504. `check FILE FILE --backend gpu16` compares a file on your GPU with itself on the CPU, and `look model.tflite --inputs cases/` names the steps with larger numbers. `fit16 OLD NEW --inputs cases/` then scales the numbers down before those steps and up again behind them, by powers of two, so that the answers in 32-bit floats stay the same (to within 0.1 % if it has to replace the huge numbers of a mask). Keep some of your inputs back and name them with `--check-inputs`: they show whether the repair also holds on inputs it has not seen. `fit16` keeps the scale of the inputs and outputs of the file. If a number there is already too large, [repair the files together](#several-files-that-feed-each-other). Three commands mend one kind of place each: `mean` for averages that are written as a large sum, `norm` for normalizations that square large numbers (run `mean` first), and `split` for matrix products with 37 to 40 output columns, some of which Apple GPUs get wrong in 32-bit floats too ([LiteRT issue 9661](https://github.com/google-ai-edge/LiteRT/issues/9661)).
+**Wrong answers on a GPU, right ones on a CPU.** GPUs often compute in 16-bit floats, which end at 65,504. `check FILE FILE --backend gpu16` compares a file on your GPU with itself on the CPU, and `look model.tflite --inputs cases/` names the steps with larger numbers. `fit16 OLD NEW --inputs cases/` then scales the numbers down before those steps and up again behind them, by powers of two, so that the answers in 32-bit floats stay the same (to within 0.1 % if it has to replace the huge numbers of a mask). Keep some of your inputs back and name them with `--check-inputs`: they show whether the repair also holds on inputs it has not seen. A file with several forms needs inputs for each of them; with `--unmeasured`, the forms without inputs stay as they are. `fit16` keeps the scale of the inputs and outputs of the file. If a number there is already too large, [repair the files together](#several-files-that-feed-each-other). Three commands mend one kind of place each: `mean` for averages that are written as a large sum, `norm` for normalizations that square large numbers (run `mean` first), and `split` for matrix products with 37 to 40 output columns, some of which Apple GPUs get wrong in 32-bit floats too ([LiteRT issue 9661](https://github.com/google-ai-edge/LiteRT/issues/9661)).
 
-**Attention and normalization in many small steps on a GPU.** `fuse` replaces the steps of a transformer that the GPU can compute as one. It prints how many places it found. It leaves out attention over more than 2,048 entries, where 16-bit floats on a GPU can lose accuracy; `--max-keys` sets another limit. Inside a `.litertlm` file, the new steps need LiteRT-LM 0.19.0 or newer on a GPU: older versions can give wrong answers without an error. The gain depends on the model, so time both files: with `--parts layernorm`, a part of sopro-v2-turbo went from 24.2 to 23.1 ms on the GPU of the Mac above. `--parts layernorm,attention` chooses what to replace; the default is `qkv,attention`.
+**Attention and normalization in many small steps on a GPU.** `fuse` replaces the steps of a transformer that the GPU can compute as one. It prints how many places it found. It leaves attention over more than 2,048 entries as it was, because 16-bit floats on a GPU can lose accuracy in such long sums; `--max-keys` sets another limit. If the file itself holds such a long sum and `fuse` can split it, `look` says so. If `check --backend gpu16` then shows a difference, try `fuse OLD NEW --parts attention-blocks`: it adds up about 1,024 entries at a time, for attention without a mask. That is a repair, not a gain in speed: it can take longer. If an earlier run or another tool has already turned that attention into one step, `look`, `fuse` and `check --backend gpu16` say so: run `fuse` again on the file from before that, or compare the answers with `--backend gpu16` and `--backend gpu32`. Inside a `.litertlm` file, the new steps need LiteRT-LM 0.19.0 or newer on a GPU: older versions can give wrong answers without an error. The gain depends on the model, so time both files: with `--parts layernorm`, a part of sopro-v2-turbo went from 24.2 to 23.1 ms on the GPU of the Mac above. `--parts layernorm,attention` chooses what to replace; the default is `qkv,attention`.
+
+**The first sound waits for a whole window.** Some speech decoders make a fixed window of sound at once. `stream` makes a file that takes a fixed number of frames per call and returns its history for the next call. `--chunk` sets that number. Here it is 16 input frames, which the older decoder of [Pocket TTS](https://huggingface.co/mlboydaisuke/Pocket-TTS-LiteRT) turns into 80 ms of sound. The page shows what pieces can bring on a Galaxy S26: its older files make the whole sound first, 1.63 seconds for 8.2 seconds of speech. Its newer files work in pieces and have the first 80 ms ready after 39 ms. `stream` alone does not bring that: the newer files also have the decoder's transformer in pieces and read the text in blocks. The two sets differ in the version of the model and of LiteRT too, and the older files ran on the GPU, the newer ones on the CPU.
+
+```sh
+uv run faster.py stream pt_mimi_deconly_fp16.tflite pieces.tflite --chunk 16
+```
+
+The command compares the pieces with the whole window on the CPU. It reports how close they are and whether the bits match. Add `--inputs` to check your own full-window captures. See [Pieces and caches in your app](#pieces-and-caches-in-your-app).
+
+**A token step copies its caches.** Some speech and language models take their key and value caches in and copy them whole inside each step to add the new rows. The caches hold numbers from earlier tokens. `kvstep` rewrites a matching step to read the old caches and the new rows separately. The app keeps the caches. The gain depends on the model, so time both files. This example takes the token step of the older [Pocket TTS](https://huggingface.co/mlboydaisuke/Pocket-TTS-LiteRT) files:
+
+```sh
+uv run faster.py kvstep pt_flowlm_step_fp16.tflite rows.tflite
+```
+
+If the command asks for `--rows`, add it and have your app write the returned rows into its caches.
 
 **Upsampling on a CPU.** Speech decoders and image models often grow their output with `TRANSPOSE_CONV`, which is slow on a CPU. `deconv` writes the same arithmetic as `CONV_2D` and steps that only move numbers.
 
-**16-bit floats on a phone's CPU.** `cpu16 OLD NEW --inputs cases/` marks the file, so that LiteRT computes in 16-bit floats on ARM CPUs that can. The app stays as it is, but it must not use a weight cache (see "Several forms take too much memory"). Some things go wrong there without a warning, above all two: numbers below 0.00006 become zero, and a reciprocal square root comes out 1.5 times too large when its input is 16,384 or more. So the command measures your inputs, scales small numbers up, sends you to `fit16` for the large ones, and writes no file if an answer still differs by more than about 3 %. It refuses a file with weights of 8 bits or less, such as one made by `int8`: with both, LiteRT 2.5.0 can give wrong answers on an ARM CPU, and they can change from run to run. Without `--inputs` it only sets the mark and tries random numbers; if they do not decide it, the new file gets `.unchecked` into its name. On a computer without such a CPU it simulates the rounding, so check the file on the phone too, and time it: not every model gains.
+**16-bit floats on a phone's CPU.** `cpu16 OLD NEW --inputs cases/` marks the file, so that LiteRT computes in 16-bit floats on ARM CPUs that can. The app stays as it is, but it must not use a weight cache (see "Several forms take too much memory"). Some things go wrong there without a warning, above all two: numbers below 0.00006 become zero, and a reciprocal square root comes out 1.5 times too large when its input is 16,384 or more. So the command measures your inputs, scales small numbers up, sends you to `fit16` for the large ones, and writes no file if an answer still differs by more than about 3 %. It refuses a file with weights of 8 bits or less, such as one made by `int8`: with both, LiteRT 2.5.0 can give wrong answers on an ARM CPU, and they can change from run to run. It also refuses a file in which `fuse` or the export has made attention one step (`odml.scaled_dot_product_attention`): LiteRT 2.5.0 could not open such a file in 16-bit floats on the CPU of our Mac. Run `cpu16` on the file from before `fuse`. Without `--inputs` it only sets the mark and tries random numbers; if they do not decide it, the new file gets `.unchecked` into its name. On a computer without such a CPU it simulates the rounding, so check the file on the phone too, and time it: not every model gains.
 
 **A smaller file, or a faster one on a CPU.** `half` stores 32-bit weights in 16 bits, and `int8` in 8 bits. `int8` changes only the dense layers unless you name others with `--ops FULLY_CONNECTED,CONV_2D`. The answers can change, so compare them. `int8 OLD NEW --inputs cases/ --min-db 40` does that itself: it changes only so many layers that the answers to your inputs stay at 40 dB or more.
 
@@ -98,15 +115,56 @@ An entry is a symbol or token for text, a sample or frame for sound. If `cut` re
 ## Before you use the new file
 
 - `cut` compares the two forms on random inputs, once with the shorter form full and once with a quarter of it empty. The empty rest is filled with zeros, except in masks, and the answers for it do not count. If the random inputs show no length up to which both agree, the new file gets `.unchecked` into its name. Then run `cut` again with [inputs of your own](#inputs-of-your-own).
-- `cut` refuses many files and says why, for example when trained weights lie along the length. Of the 156 files from our own model pages that we tried at half their length, 64 got a shorter form that passed.
+- `cut` refuses many files and says why, for example when trained weights lie along the length. Of the 156 files from our own model pages that we tried at half their length, 68 got a shorter form that passed.
 - A model that averages over the padding, as one part of Matcha-TTS does (see above), answers differently in a shorter form. `auto` then leaves that form out and prints the command that makes it. Compare both forms with the original model.
 - Some models look past the end of the input, for example with convolutions, so a short form can be right only until it is nearly full. `cut` looks for that limit by repeating the entries of your longest input that agrees, or with random inputs if you give none. For a form of 128 of the last part of Matcha-TTS it prints `USE IT UP TO 121 REAL ENTRIES`. Give the form that number as its name in `join`, so that `pick` uses it as the limit; its inputs still hold 128. `auto`, and `cut` with several lengths, give the name by themselves.
 - `check OLD NEW` compares two files with the same shapes: the new one on a CPU, or with `--backend gpu16` on your GPU, against the old one on the CPU. It runs where the tool runs, so for a phone, test the new file in the app itself. Always try the whole app: a small difference can turn a close decision or grow in the next part.
 - A file with more forms takes longer to open: the three joined files of Matcha-TTS took 2.2 seconds together on the GPU, the old ones 1.1 and 0.3 in the two "before" runs, each measured once.
 
+For shorter forms, save the arrays at the new input shapes and run `check OLD NEW --zero-pad --inputs cases/`. `check` adds zeros at the end of each shorter axis for the old run and compares the matching output prefixes. The forms need fixed shapes and matching input and output names and types. It fails if an output keeps its old length although the operators before it show that it should shrink. Use `--allow-longer-outputs` if an output is meant to keep its old size. If the long output is itself the comparison of a table of positions starting at zero with a single input value, `cut --mask-output NAME` can shorten it. `NAME` is the tensor's own name in the file, which can differ from the output name that `look` prints. If a file has several forms, name the one to compare, as in `NEW:64`. `--zero-pad` cannot be used with `--tap` or `--tap-all`.
+
+## Pieces and caches in your app
+
+A new file can have different inputs and outputs. Read its layout before you call it.
+
+For the file from `stream`, use one `Stream` per active sentence. In this example, `batches` are the decoder's input frames in the original layout. `push` can take several frames at once and may return an empty piece. Join the pieces along `decoder.b`, the time axis of the output.
+
+```python
+import numpy as np
+from faster_tflite.stream import Stream
+
+decoder = Stream("pieces.tflite")
+pieces = [decoder.push(frames) for frames in batches]
+pieces.append(decoder.flush())
+sound = np.concatenate(pieces, axis=decoder.b)
+```
+
+- `flush()` drains the output for the real frames and resets the stream for the next sentence. `flush(window=True)` gives the same length, with the end that the old file gives when its window is filled up with zeros. Use `window=True` only up to the original window length. The two can differ near the end. A decoder that reads a table over time, such as one of positions, can only take as many frames as its original window holds.
+- If the decoder reads future frames, add `--lookahead`. The command prints the delay in output samples.
+- For several inputs, pass a dictionary with all the original input names on each push. Send the same number of frames on each time input. If you set an axis, set one for every input. Repeat `--axis name:2` with the right name and axis for each time input. Use `--axis name:none` for an input that stays the same through the sentence.
+- Choose a form with `--signature` if the file has several. Use `--keep-whole` to keep the original forms too. `--dry-run` prints the plan without writing a file. `--min-db` sets the limit for the comparison.
+- Use a decoder with fixed shapes, 32-bit float inputs and one output. The command refuses recurrent layers, attention, and convolutions whose `SAME` padding would move when the length changes.
+
+For the file from `kvstep`, read the cache layout. `K` is the key cache and `V` is the value cache. A form with an empty list has no converted layers.
+
+```python
+from faster_tflite.kvstep import layout
+
+for name, layers in layout("rows.tflite")["signatures"].items():
+    for layer in layers:
+        for kind in ("K", "V"):
+            cache = layer[kind]
+            print(name, kind, cache["input"], cache["row_output"], cache["row_offset"])
+```
+
+- `row_output` names the output that holds the row. `row_offset` counts elements in that output after flattening. If `row_output` is `None`, the command found no output with the row of that cache. `row_input` names the current row if the app already supplies it.
+- `--rows` replaces supported full cache outputs with row outputs. Write each row into your cache along `position_axis`; after `--turned-v`, swap the last two axes of the value rows first. A packed cache holds the heads of several layers along its leading axes: `head_offset` is the first head of this layer, and `heads` is the number of its heads. Use the layout's `position` for a fixed slot. For a variable slot, read the third entry of the input named by `position_input` and keep it within the cache bounds. If the layout has neither, write the rows where your app did before.
+- By default, the command can split a packed cache input into inputs for each layer. Use `--packed` to keep caches packed, or `--turned-v` to swap the last two axes of the value cache. `--no-dus` refuses attention that reads caches updated with `DYNAMIC_UPDATE_SLICE`.
+- The command looks for a fixed single-token attention pattern in 32-bit floats. Other layers can use 8-bit weights. If no step fits, it says why. Mask every unused cache slot, as for the old step, and fill it with zeros or other finite values of the usual size. Sums run in another order, and the answers can differ. Add `--inputs` with captures in the old cache layout to compare.
+
 ## Inputs of your own
 
-`fit16`, `norm` and the limits in `look` need real inputs, and `auto`, `cut` and `cpu16` are surer with them. Save each as an NPZ file, with the input names that `look` prints. For shorter forms, fill each input up to the old length as your app does, and add `valid`, the number of real entries, to compare only up to there. An output that grows in proportion to the input, such as the sound samples of a vocoder, is compared up to the same moment. With two lengths at once, `valid` counts the first one in the command.
+`fit16`, `norm` and the limits in `look` need real inputs, and `auto`, `cut` and `cpu16` are surer with them. Save each as an NPZ file, with the input names that `look` prints. For shorter forms in `auto` and `cut`, fill each input up to the old length as your app does, and add `valid`, the number of real entries, to compare only up to there. An output that grows in proportion to the input, such as the sound samples of a vocoder, is compared up to the same moment. With two lengths at once, `valid` counts the first one in the command.
 
 ```python
 import numpy as np
@@ -140,7 +198,7 @@ uv run faster.py fit16 A.tflite B.tflite --links links.json --inputs-dir cases/ 
 
 | | |
 |---|---|
-| `auto FILE --out DIR` | tries the commands below, checks and times each change, and writes the best file. `--backend`, `--inputs`, `--minutes`; `--check-inputs` for inputs that the repairs must not see; `--shortest 32` ends the shorter forms there |
+| `auto FILE --out DIR` | tries changes for your backend, checks and times each change, and writes the best file. `--backend`, `--inputs`, `--minutes`; `--check-inputs` for inputs that the repairs must not see; `--shortest 32` ends the shorter forms there |
 | `look FILE` | inputs, operators, weights, and what may help. With `--inputs`: which steps go over the limit of 16-bit floats. With `--operators`: every step |
 | `cut OLD NEW 256=128,64` | shorter forms in one file with the old one |
 | `join NEW NAME=FILE ...` | several forms in one file; equal weights are stored once |
@@ -150,7 +208,9 @@ uv run faster.py fit16 A.tflite B.tflite --links links.json --inputs-dir cases/ 
 | `mean OLD NEW` | averages without the large sum |
 | `norm OLD NEW --inputs DIR` | normalizations scaled so that your inputs stay inside 16-bit floats |
 | `split OLD NEW` | matrix products in two halves, for Apple GPUs |
-| `fuse OLD NEW` | steps of a transformer as one, for a GPU. `--parts` from `qkv`, `qkv-vnorm`, `attention`, `attention-flash`, `layernorm`, `glu`; `--merge-lora` folds LoRA weights into their layers |
+| `fuse OLD NEW` | steps of a transformer as one, for a GPU. `--parts` from `qkv`, `qkv-vnorm`, `attention`, `attention-flash`, `attention-blocks`, `layernorm`, `glu`; `--merge-lora` folds LoRA weights into their layers |
+| `stream OLD NEW --chunk N` | feed N input frames per call and pass decoder history between calls. Use `--lookahead` if the decoder reads future frames |
+| `kvstep OLD NEW` | rewrite a matching token step so the app keeps its key and value caches. Add `--rows` for supported whole-cache outputs |
 | `deconv OLD NEW` | `TRANSPOSE_CONV` as `CONV_2D`, for a CPU. It leaves a place alone that would need more than 1.5 times the arithmetic, unless you add `--all` |
 | `layout OLD NEW` | no `TRANSPOSE` back and forth between 1-D convolutions, for a CPU |
 | `cpu16 OLD NEW --inputs DIR` | a file that ARM CPUs compute in 16-bit floats |

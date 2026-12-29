@@ -9,12 +9,17 @@ import struct
 
 import numpy as np
 
-from .model import Error, NO_PAIR, OP, Signature, code, equal_payloads, has_cpu16, items, schema, shape, small_weights
+from .model import (
+    Error, NO_FUSED, NO_PAIR, OP, Signature, code, equal_payloads, fused_attention, has_cpu16, items, schema, shape,
+    small_weights,
+)
 
 
 def compatible(model):
     if has_cpu16(model) and small_weights(model):
         raise Error(f"{NO_PAIR}. Use int8 or cpu16, not both on one file")
+    if has_cpu16(model) and fused_attention(model):
+        raise Error(f"{NO_FUSED}. Use fuse or cpu16, not both on one file")
 
 
 def require_copy(source, temporary):
@@ -283,7 +288,7 @@ def verify(source, output, cases=(), minimum=60, *, held=(), command="rewrite", 
         left, right = source.signatures[key], output.signatures[target]
         if left.inputs.keys() != right.inputs.keys() or left.outputs.keys() != right.outputs.keys():
             raise Error(f"Changed input or output names for signature {key}")
-        if retained and same_form(source, left, output, right, checked):
+        if (retained or command == "fit16") and same_form(source, left, output, right, checked):
             rows.append(f"Signature {key} has identical graph and weight bytes. No output comparison needed.")
             if command == "cut":
                 print(rows[-1])

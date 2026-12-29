@@ -348,8 +348,8 @@ def isolate_signatures(source, keys):
         source.signatures = signatures(model)
 
 
-def _retain_subgraphs(model, roots):
-    """Keep entry graphs and all the subgraphs their operators call."""
+def reachable_subgraphs(model, roots):
+    """Map entry graphs and their callees to traversal order."""
     order = list(dict.fromkeys(roots))
 
     def visit(index):
@@ -364,8 +364,14 @@ def _retain_subgraphs(model, roots):
         for op in items(model.subgraphs[index].operators):
             for child in sorted(subgraph_references(op)):
                 visit(child)
-    if order != list(range(len(model.subgraphs))):
-        model.subgraphs = [model.subgraphs[index] for index in order]
+    return place
+
+
+def _retain_subgraphs(model, roots):
+    """Keep entry graphs and all the subgraphs their operators call."""
+    place = reachable_subgraphs(model, roots)
+    if list(place) != list(range(len(model.subgraphs))):
+        model.subgraphs = [model.subgraphs[index] for index in place]
         for graph in model.subgraphs:
             for op in items(graph.operators):
                 for options in (op.builtinOptions, op.builtinOptions2):

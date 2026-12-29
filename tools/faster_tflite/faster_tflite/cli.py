@@ -19,14 +19,18 @@ from .accept import Gate, energy as output_energy, energy_db, random_gate, verif
 from .auto import auto, tool_command
 from .worker import isolated
 from .cut import (
+    Cutter, mask_outputs,
     compare_cut, compare_on_random_inputs, cut, finish_forms, form_cases, limit_on_cases, masked_lengths, suggestions, write_forms,
 )
 from .deconv import ComparisonFailed, deconv, multiply_adds
-from .fuse import DEFAULT_MAX_KEYS, DEFAULT_PARTS, candidate_parts, fuse, print_result
+from .fuse import (
+    ATTENTION_BLOCKS, DEFAULT_MAX_KEYS, DEFAULT_PARTS, fuse, fusion_candidates, long_attentions,
+    print_attention_advice, print_result,
+)
 from .half_cpu import native
 from .model import (
     OP, TYPE, TYPE_NAMES, Buffers, Error, Model, code, ensure_destination, fixed, items, name, op_name,
-    CPU16_VALUE, NO_PAIR, PRECISION_KEY, has_cpu16, mark_cpu16, payload_size, publish, shape, small_weights, staging, unchecked_path,
+    CPU16_VALUE, NO_FUSED, NO_PAIR, PRECISION_KEY, fused_attention, has_cpu16, mark_cpu16, payload_size, publish, shape, small_weights, staging, unchecked_path,
 )
 from .norm import MIN_ROOT_INPUT, Matcher, normalize, trace
 from .probe import random_values
@@ -189,6 +193,9 @@ def look(args):
         print(f"cpu16 metadata {PRECISION_KEY}={CPU16_VALUE.decode()}")
         if small_weights(model):
             print(f"WARNING: {NO_PAIR}.")
+        if fused_attention(model):
+            print(f"WARNING: {NO_FUSED}.")
+    print_attention_advice(long_attentions(source, source.signatures))
     for key, signature in source.signatures.items():
         graph = model.subgraphs[signature.graph]
         print(f"Signature {key if signature.named else key + ' (unnamed)'}")
@@ -236,9 +243,11 @@ def look(args):
     scaled_sums = {}
     matchers = [Matcher(model, graph) for graph in model.subgraphs]
     entry_graphs = {signature.graph for signature in source.signatures.values()}
+    longest = 0
     for gi, graph in enumerate(model.subgraphs):
         if gi in entry_graphs:
-            parts = list(candidate_parts(model, graph))
+            parts, width = fusion_candidates(model, graph)
+            longest = max(longest, width)
             if any(site.kind == "LayerNorm" for site in matchers[gi].norms()):
                 parts.append("layernorm")
             if parts:
@@ -252,6 +261,17 @@ def look(args):
         if scaled_sums[gi]:
             print(f"Graph {gi} takes {len(scaled_sums[gi])} mean(s) as SUM times one over the count. "
                   "The sum can pass float16. Use mean.")
+
+    if longest:
+        src = source.path.absolute()
+        dst = src.with_suffix(".blocked.tflite")
+        number = 1
+        while dst.exists() or dst.is_symlink():
+            number += 1
+            dst = src.with_suffix(f".blocked-{number}.tflite")
+        command = tool_command("fuse", src, dst, "--parts", ATTENTION_BLOCKS)
+        print(f"An attention sum over {longest} keys can be split. A GPU can lose accuracy there in 16-bit floats. "
+              f"If check --backend gpu16 shows a difference, try {command}")
 
     evidence = set().union(*(_decoder_evidence(model, matcher.graph, matcher) for matcher in matchers))
     if evidence:
@@ -415,6 +435,41 @@ def _half_notice(simulated=False):
               "from ARM fusion and accumulation. Check accuracy and speed on the target device.")
 
 
+def longer_outputs(base, left, expected, actual, full, short, *, allow_longer=False):
+    """Check complete output shapes before taking any prefixes."""
+    changes = {left.inputs[k]: a.shape for k, a in actual.items() if a.shape != expected[k].shape}
+    if not changes:
+        return set()
+    try:
+        work = Cutter(base.model, left.graph, preview=True)
+        work.run(changes)
+    except Error:
+        # A width alone cannot predict a derived length for an unsupported op.
+        lengths = {x for k, a in actual.items() for x, y in zip(expected[k].shape, a.shape) if x > y}
+        dependent = set(changes)
+        for op in base.model.subgraphs[left.graph].operators:
+            if dependent.intersection(items(op.inputs)):
+                dependent.update(items(op.outputs))
+        return {k for k, a in full.items() if a.ndim != short[k].ndim or
+                not allow_longer and left.outputs[k] in dependent and
+                any(x == y and x in lengths for x, y in zip(a.shape, short[k].shape))}
+    stale = set()
+    for k, a in full.items():
+        i = left.outputs[k]
+        wanted = work.new[i]
+        optional = False
+        if wanted == a.shape and i in work.mask_shapes:
+            wanted, optional = work.mask_shapes[i]
+        got = short[k].shape
+        if got == wanted or optional and got == a.shape:
+            continue
+        if allow_longer and len(got) == len(wanted) == a.ndim and all(
+                y in (x, w) for x, y, w in zip(a.shape, got, wanted)):
+            continue
+        stale.add(k)
+    return stale
+
+
 @weight_session()
 def check(args, *, references=None, cases=None):
     tap = getattr(args, "tap", False) or getattr(args, "tap_all", False)
@@ -424,6 +479,8 @@ def check(args, *, references=None, cases=None):
         args.backend = "cpu16"
     base, left_keys = _source_signatures(args.base)
     candidate, right_keys = _source_signatures(args.fast)
+    if args.backend == "gpu16":
+        print_attention_advice(long_attentions(candidate, right_keys))
     if args.backend == "cpu" and has_cpu16(candidate.model):
         if native():
             print(f"{Path(args.fast).name} is marked for 16-bit floats, which this CPU uses. Checking as with --backend cpu16.")
@@ -435,6 +492,11 @@ def check(args, *, references=None, cases=None):
         _half_notice(tap and small_weights(candidate.model))
         if small_weights(candidate.model):
             print(f"WARNING: {NO_PAIR}. One right result here proves nothing.")
+        if fused_attention(candidate.model):
+            # A later LiteRT may open it, so an ARM CPU tries.
+            if not native():
+                raise Error(f"{NO_FUSED}. Use the file from before fuse")
+            print(f"WARNING: {NO_FUSED}.")
     base = execution_model(base, args.backend)
     candidate = execution_model(candidate, args.backend, candidate=True)
     pad = getattr(args, "zero_pad", False)
@@ -513,6 +575,13 @@ def check(args, *, references=None, cases=None):
                     optimized.prepare(actual)
                 base_answers = reference.call(expected) if references is None else references[left_key, case.path]
                 answers = optimized.call(actual)
+            if pad:
+                stale = longer_outputs(base, left, expected, actual, base_answers, answers,
+                                       allow_longer=getattr(args, "allow_longer_outputs", False))
+                if stale:
+                    print(f"FAIL {left_key}/{right_key} unchanged output length for {', '.join(sorted(stale))}. "
+                          "Use --allow-longer-outputs only if intentional.")
+                    return 1
             if pad:
                 base_answers = {k: a[tuple(map(slice, answers[k].shape))] for k, a in base_answers.items()}
             metrics = gate.compare(left, case.path, base_answers, answers)
@@ -759,6 +828,8 @@ def _cpu16_command(args):
         source = Model(args.src)
         if small_weights(source.model):
             raise Error(f"{NO_PAIR}. Run cpu16 on a file without 8-bit weights")
+        if fused_attention(source.model):
+            raise Error(f"{NO_FUSED}. Run cpu16 on the file from before fuse")
         if len(source.signatures) > 1:
             print(f"Without a weight cache each open form holds a copy of the weights "
                   f"({len(source.signatures)} forms × weights if all are open).")
@@ -800,6 +871,8 @@ def _fit16_command(args):
     from .fit16 import HALF_FALLBACK, fit16
     if args.allow_linked_difference or args.links or args.out_dir or args.inputs_dir or args.print_scales or len(args.files) != 2:
         from .pipeline import pipeline
+        if args.unmeasured:
+            raise Error("Use --unmeasured with one file")
         if not (args.out_dir and args.inputs_dir) or args.inputs or (len(args.files) > 1 and not args.links):
             raise Error("Use fit16 OLD NEW --inputs CASES for one file. For a pipeline use "
                         "--out-dir and --inputs-dir, plus --links for multiple files")
@@ -813,7 +886,9 @@ def _fit16_command(args):
     if not args.inputs:
         raise Error("Supply --inputs for fit16")
     cases, held = split_cases(args.inputs, args.check_inputs)
-    result = fit16(args.src, args.dst, cases, args.margin, check_cases=held)
+    result = fit16(args.src, args.dst, cases, args.margin, check_cases=held, unmeasured=args.unmeasured)
+    if result["unmeasured"]:
+        print(f"Signature(s) {', '.join(result['unmeasured'])} had no cases, so their ranges were not repaired.")
     for line in result["trouble"] + result["masks"]:
         print(line)
     if result["masks"]:
@@ -1026,7 +1101,7 @@ def _cut_command(args):
     source = Model(args.src)
     selected = matched(source, cases) if cases else {}
     undecided = []
-    with tempfile.TemporaryDirectory(prefix=".cut-", dir=dst.parent) as directory:
+    with mask_outputs(*args.mask_output), tempfile.TemporaryDirectory(prefix=".cut-", dir=dst.parent) as directory:
         candidate = Path(directory) / "short.tflite"
         if several:
             notes = set()
@@ -1250,6 +1325,7 @@ def parser():
     sub.add_argument("--allow-linked-difference", action="append", default=[], metavar="FILE/OUTPUT",
                      help="allow this linked integer output to change in the pipeline")
     sub.add_argument("--print-scales", action="store_true", help="allow host scaling and print the factors your app must apply")
+    sub.add_argument("--unmeasured", action="store_true", help="allow signatures without input cases")
     inputs(sub, required=False)
     sub.add_argument("--check-inputs", nargs="+", default=[], help="NPZ files or directories to check after calibration")
     sub.add_argument("--margin", type=_nonnegative_number, default=2, metavar="BITS",
@@ -1275,6 +1351,8 @@ def parser():
     command("fc", _fc_command, "replace fixed float32 matrix products with constant RHS", ["src", "dst"])
     command("mean", _mean_command, "take means directly where a sum is scaled by one over its count", ["src", "dst"])
     sub = command("cut", _cut_command, "make a shorter form of a fixed-length model from its file alone", ["src", "dst"])
+    sub.add_argument("--mask-output", action="append", default=[], metavar="TENSOR",
+                   help="shorten an independent zero-based comparison output by tensor name")
     sub.add_argument("--forms", type=Path, help="JSON mapping new names to simultaneous cuts")
     sub.add_argument("length", nargs="*", metavar="OLD=NEW", help="the length the inputs hold and the shorter one, or several as in 256=128,64")
     sub.add_argument("--signature", help="the signature to cut in a file that has several")
@@ -1285,10 +1363,14 @@ def parser():
     sub = command("fuse", _fuse_command, "pack transformer projections, attention, GLU and LayerNorm", ["src", "dst"])
     sub.add_argument("--merge-lora", action="store_true", help="fold constant gated LoRA weights into linear layers")
     sub.add_argument("--max-keys", type=_positive_number, default=DEFAULT_MAX_KEYS,
-                     help="skip longer attention to limit GPU FP16 accumulation error (default %(default)s)")
+                     help="maximum total keys for attention and attention-flash (default %(default)s). "
+                          "attention-blocks acts only when a single sum over keys exceeds this limit and can be shortened")
     sub.add_argument("--parts", default=",".join(DEFAULT_PARTS),
-                     help="comma-separated parts from qkv, qkv-vnorm, attention, attention-flash, glu and layernorm "
-                          "(default %(default)s)")
+                     help="comma-separated parts from qkv, qkv-vnorm, attention, attention-flash, attention-blocks, "
+                          "glu and layernorm (default %(default)s). Choose at most one of attention and attention-flash. "
+                          "Use attention-blocks alone or with either for GPU FP16 accuracy. "
+                          "It keeps query blocks and splits unmasked rank-4 attention "
+                          "sums into blocks of about 1024 keys")
     sub.add_argument("--signature", action="extend", nargs="+", help="signatures to rewrite (default all)")
     inputs(sub, required=False)
     sub = command("bundle", _bundle_command, "add shorter forms to a LiteRT-LM bundle", ["src", "dst"])
@@ -1302,6 +1384,8 @@ def parser():
     sub.add_argument("--unmeasured", action="store_true", help="allow signatures without input cases")
     sub.add_argument("--padding-bias", help="also report scores on rows with zero attention bias")
     sub.add_argument("--energy", action="store_true", help="also report pooled SNR using all samples")
+    sub.add_argument("--allow-longer-outputs", action="store_true",
+                     help="allow unchanged output lengths when comparing shorter forms")
     sub.add_argument("--zero-pad", action="store_true", help="zero-pad shorter inputs to a compatible reference and compare output prefixes")
     sub.add_argument("--tap-all", action="store_true", help="like --tap with a row for every paired tensor")
     sub.add_argument("--tap", action="store_true", help="compare float intermediates on CPU against cpu16")
@@ -1321,6 +1405,9 @@ def parser():
     sub = command("pick", _pick_command, "select the smallest signature that fits", ["file"])
     sub.add_argument("--lengths", help="the length of each signature in file order, if their names are not numbers")
     sub.add_argument("length", type=_finite_number)
+    from . import stream, kvstep
+    stream.register(main)
+    kvstep.register(main)
     return main
 
 

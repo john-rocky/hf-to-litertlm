@@ -97,11 +97,19 @@ def has_cpu16(model):
 HYBRID = {OP.FULLY_CONNECTED: 0, OP.CONV_2D: 0, OP.DEPTHWISE_CONV_2D: 0, OP.BATCH_MATMUL: 0, OP.TRANSPOSE_CONV: 2}
 NO_PAIR = ("8-bit weights and 16-bit floats do not go together on an ARM CPU. "
            "LiteRT 2.5.0 can then give wrong answers, sometimes others in the next run")
+FUSED_ATTENTION = "odml.scaled_dot_product_attention"
+NO_FUSED = f"LiteRT 2.5.0 can not open attention in one step ({FUSED_ATTENTION}) in 16-bit floats on an ARM CPU"
 
 
 _MOVES = {OP.RESHAPE, OP.TRANSPOSE, OP.SQUEEZE, OP.EXPAND_DIMS, OP.SLICE, OP.STRIDED_SLICE,
           OP.SPLIT, OP.SPLIT_V, OP.CONCATENATION, OP.PACK, OP.UNPACK, OP.GATHER, OP.GATHER_ND,
           OP.PAD, OP.PADV2, OP.BROADCAST_TO, OP.TILE}
+
+
+def fused_attention(model):
+    return any(code(model.operatorCodes[op.opcodeIndex]) == OP.STABLEHLO_COMPOSITE and op.builtinOptions2 is not None
+               and name(getattr(op.builtinOptions2, "name", None)) == FUSED_ATTENTION
+               for graph in model.subgraphs for op in items(graph.operators))
 
 
 def small_weights(model):
