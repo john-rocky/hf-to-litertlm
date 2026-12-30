@@ -316,7 +316,7 @@ def bundle(src, dst, lengths, model_type, signature, axes, inputs):
         for length in lengths:
             label = f"{prefix}{length}"
             plan = plans[label]
-            samples, sample = form_cases(base.signatures[key], selected, length, len(lengths) > 1)
+            samples, sample = form_cases(base.signatures[key], selected, length, len(lengths) > 1, old)
             _verify(checked, checked.signatures[label], sample)
             if samples:
                 rows = compare_cut(base, checked, samples, key, target=label, primary=old, linked=plan.linked)

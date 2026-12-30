@@ -1188,22 +1188,27 @@ def _verify(source, signature, sample=None):
                 raise Error(f"Keep the source because {op_name(source.model, op)} gives {actual}, not {shape(graph.tensors[index])}")
 
 
-def real_entries(signature, case):
-    """The number under `valid` in a case, or None. If the model has an input of this name, all inputs stand under SIGNATURE/."""
-    if "valid" not in case.values or "valid" in signature.inputs and not all(
-            f"{signature.key}/{label}" in case.values for label in signature.inputs):
-        return None
-    valid = case.values["valid"]
-    if valid.ndim or valid.dtype.kind not in "iu" or valid < 1:
-        raise Error(f"Supply a positive whole number of real entries in {case.path}")
-    return int(valid)
+def real_entries(signature, case, old=None):
+    """How many entries of the length `old` are real: the number under `valid_OLD` in a case, else that under `valid`, or None.
+
+    If the model has an input of this name, all inputs stand under SIGNATURE/.
+    """
+    qualified = all(f"{signature.key}/{label}" in case.values for label in signature.inputs)
+    for name in ([f"valid_{old}"] if old else []) + ["valid"]:
+        if name not in case.values or name in signature.inputs and not qualified:
+            continue
+        valid = case.values[name]
+        if valid.ndim or valid.dtype.kind not in "iu" or valid < 1:
+            raise Error(f"Supply a positive whole number of real entries under {name} in {case.path}")
+        return int(valid)
+    return None
 
 
-def form_cases(signature, selected, length, multiple):
+def form_cases(signature, selected, length, multiple, old=None):
     """Keep single-form checks strict. A shorter sibling may need random probes instead."""
     samples = selected.get(signature.key, ())
     if multiple:
-        samples = [(c, v) for c, v in samples if (real_entries(signature, c) or 0) <= length]
+        samples = [(c, v) for c, v in samples if (real_entries(signature, c, old) or 0) <= length]
     elif selected and not samples:
         raise Error(f"Supply a matching case for {signature.key}")
     return [c for c, _ in samples], samples[0][1] if samples else None
@@ -1230,7 +1235,7 @@ def compare_cut(base, short, cases, signature=None, *, reference=False, answers=
 
     for case in (c for given in cases for c in ([given] if isinstance(given, Case) else load_cases([given]))):
         values = input_values(full, left, case.values)
-        limit = real_entries(left, case)
+        limit = real_entries(left, case, primary)
         if comparison.fit is not None and limit is not None and limit > comparison.fit:
             raise Error(f"Choose cases that fit the new length ({case.path} has {limit} real entries)")
         cuts = {k: np.require(array[comparison.crop[k]], requirements="C")
@@ -1355,7 +1360,7 @@ def limit_on_cases(base, short, key, old, new, axes, cases, rows, min_db, *, tar
     """Up to how many real entries the shorter form is right, from the rows that compare_cut gave for the cases."""
     source = _model(base)
     signature = source.signatures[key]
-    known = [(case.path.name, input_values(source, signature, case.values), real_entries(signature, case)) for case in cases]
+    known = [(case.path.name, input_values(source, signature, case.values), real_entries(signature, case, old)) for case in cases]
     question = same_on_cpu(source, short, signature, min_db, target=target, primary=old, linked=linked)
     return proven_length(source, key, old, new, axes, known, _agreements(rows, signature, min_db),
                          question, lengths=lengths, linked=linked)[0]
@@ -1608,7 +1613,8 @@ def write_forms(src, dst, forms, axes=None, *, cases=(), undecided=None, notes=N
         verify_outputs(base, output, cases, command="cut", undecided=undecided)
         selected = matched(base, cases) if cases else {}
         for label, (key, lengths) in forms.items():
-            _, sample = form_cases(base.signatures[key], selected, next(iter(lengths.values())), len(forms) > 1)
+            old, new = next(iter(lengths.items()))
+            _, sample = form_cases(base.signatures[key], selected, new, len(forms) > 1, old)
             _verify(output, output.signatures[label], sample)
         return len(output.data), plans
 

@@ -323,3 +323,15 @@ def test_auto_halves_to_whole_groups(tmp_path, quick_forms):
     data, rows = run(src, "--shortest", 4)
     assert [step for step in rows if step.startswith("cut")] == ["cut 48=24", "cut 48=12", "cut 48=4"]
     assert "4" in Model(tmp_path / "out" / data["file"]).signatures
+
+
+@pytest.mark.parametrize("edge, status", [(False, 0), (True, 1)])
+def test_check_fills_each_rate_up_to_its_own_length(tmp_path, capsys, edge, status):
+    src, dst = half_rate(tmp_path, edge=edge)
+    cli("cut", src, dst, "16=8")
+    dst = next(p for p in tmp_path.iterdir() if p.name.startswith(dst.name))
+    case = tmp_path / "short.npz"
+    np.savez(case, x=np.arange(1, 9, dtype="f"), mask=np.ones(4, "f"))
+    capsys.readouterr()
+    # The full form gets 8 frames and 4 steps of zeros. With `edge`, the last real step sees them.
+    assert cli("check", src, dst, "--zero-pad", "--inputs", case) == status

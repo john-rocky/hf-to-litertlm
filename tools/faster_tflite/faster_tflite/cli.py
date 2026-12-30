@@ -1214,7 +1214,7 @@ def _cut_command(args):
             whole = [f"{label} {list(a)}" for label, (a, b) in shapes.items() if a == b]
             if len(whole) < len(shapes) and whole:
                 print(f"These outputs keep their full shape: {', '.join(whole)}. Cut them in your app if the next step expects the new length.")
-            samples, _ = form_cases(source.signatures[key], selected, new, len(specs) > 1)
+            samples, _ = form_cases(source.signatures[key], selected, new, len(specs) > 1, old)
             if samples:
                 rows = compare_cut(source, small, samples, key, target=target, primary=old, linked=plan.linked)
                 good = limit_on_cases(source, small, key, old, new, plan.axes, samples, rows, args.min_db,
@@ -1238,7 +1238,7 @@ def _cut_command(args):
             if good and good < new:
                 reason = "the answers differ or the model does not run" if samples else "the answers to the random inputs differ"
                 if samples and plan.linked:
-                    reason = "some answers differ or could not all be compared"
+                    reason = "the answers differ, or not all of them could be compared"
                 print(f"USE IT UP TO {good} REAL ENTRIES. At {good + 1}, {reason}.")
             limits[target or key] = good
         passed = all(limits.values()) and not undecided

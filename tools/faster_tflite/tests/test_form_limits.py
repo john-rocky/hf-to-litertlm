@@ -12,7 +12,7 @@ from test_auto import lookahead, run
 from test_auto_checks import no_longer_run, quick_forms, short_inputs
 from test_bundle import pack, read_bundle
 from test_cut import small_graph
-from test_tool import cli
+from test_tool import Builder, cli
 
 
 @pytest.fixture
@@ -240,3 +240,85 @@ def test_bundle_keeps_smallest_capacity(tmp_path, pack, no_longer_run):
     assert list(model.signatures) == ["main", "main_5"]
     sig = model.signatures["main_5"]
     assert shape(model.model.subgraphs[sig.graph].tensors[sig.inputs["x"]]) == (8,)
+
+
+def count(case, **numbers):
+    """Give a case further numbers of real entries."""
+    with np.load(case) as data:
+        values = dict(data)
+    np.savez(case, **values, **{name: np.array(n) for name, n in numbers.items()})
+
+
+def real_numbers(monkeypatch):
+    """What `auto` takes for the number of real entries in each comparison, by the lengths of the form."""
+    seen, turn = {}, auto.isolated
+
+    def isolated(function, *args):
+        if function == auto.compare:
+            for form in args[2]:
+                if form.new and not form.random:
+                    seen.setdefault((form.old, form.new, bool(form.joint)), set()).update(n for name, _, n in form.cases if "repeated" not in name)
+        return turn(function, *args)
+
+    monkeypatch.setattr(auto, "isolated", isolated)
+    return seen
+
+
+def test_auto_takes_the_number_of_each_length(tmp_path, monkeypatch, quick_forms):
+    src, cases = two_streams(tmp_path, 3, 5)
+    for case, n in zip(cases, (10, 20)):
+        count(case, valid_32=n)
+    seen = real_numbers(monkeypatch)
+    data, rows = run(src, "--inputs", *cases)
+    assert seen[16, 8, False] == {3, 5}
+    assert seen[32, 16, False] == {10}  # 20 real entries do not fit
+    assert not any("valid_32" in note for note in data["notes"])
+    assert rows["cut 32=16"]["limit"] >= 10
+
+
+def test_auto_does_not_take_valid_for_another_length(tmp_path, monkeypatch, quick_forms):
+    src, cases = two_streams(tmp_path, 3, 5)
+    seen = real_numbers(monkeypatch)
+    data, rows = run(src, "--inputs", *cases)
+    assert seen[16, 8, False] == {3, 5}
+    assert seen[32, 16, False] == {None}
+    assert any("Add valid_32" in note for note in data["notes"])
+    # The printed command must not read the number of the other length either.
+    assert not any(case.name in rows["cut 32=16"]["command"] for case in cases)
+    assert all(case.name in rows["cut 16=8"]["command"] for case in cases)
+
+
+def test_cut_takes_the_number_of_its_length(tmp_path, capsys):
+    src, (case,) = two_streams(tmp_path, 5)
+    count(case, valid_32=20)
+    assert cli("cut", src, tmp_path / "short", "32=16", "--inputs", case) != 0
+    assert "20 real entries" in capsys.readouterr().err
+    assert cli("cut", src, tmp_path / "short", "16=8", "--inputs", case) == 0
+
+
+def test_auto_shortens_an_input_without_a_mask_of_its_own(tmp_path, monkeypatch):
+    monkeypatch.setattr(auto, "SPEED", ())
+    monkeypatch.setattr(auto.Run, "offer_cpu16", lambda *args: None)
+    monkeypatch.setattr(auto.Run, "time", lambda self, row, *a, **kw: row.update(before=10, after=5))
+    monkeypatch.setattr(auto, "isolated", lambda fn, *args: fn(*args))
+    b, values = Builder(), {}
+    for label, n, real in (("voice", 16, 5), ("text", 32, 12)):
+        x, mask = b.tensor(label, (1, n)), b.tensor(label + "_mask", (1, n), TYPE.BOOL)
+        y = b.tensor("out_" + label, (1, n))
+        b.graph.inputs.extend([x, mask])
+        b.graph.outputs.append(y)
+        if label == "text":  # one more number for each entry, which no mask names
+            pace = b.tensor("pace", (1, n))
+            b.graph.inputs.append(pace)
+            b.op(OP.ADD, [x, pace], y)
+            values["pace"] = np.ones((1, n), "f")
+        else:
+            b.op(OP.NEG, [x], y)
+        values[label] = np.ones((1, n), "f")
+        values[label + "_mask"] = np.arange(n)[None] < real
+    case = tmp_path / "case.npz"
+    np.savez(case, **values, valid=5, valid_32=12)
+    data, rows = run(b.save(tmp_path / "src"), "--inputs", case)
+    assert rows["cut 16=8 32=16"]["result"] == "faster"
+    assert "--axis=pace:1" in rows["cut 16=8 32=16"]["command"]
+    assert [row["step"] for row in data["steps"]].count("cut 16=8 32=16") == 1

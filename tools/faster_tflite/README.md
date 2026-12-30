@@ -144,9 +144,10 @@ sound = np.concatenate(pieces, axis=decoder.b)
 
 - `flush()` drains the output for the real frames and resets the stream for the next sentence. `flush(window=True)` gives the same length, with the end that the old file gives when its window is filled up with zeros. Use `window=True` only up to the original window length. The two can differ near the end. A decoder that reads a table over time, such as one of positions, can only take as many frames as its original window holds.
 - If the decoder reads future frames, add `--lookahead`. The command prints the delay in output samples.
-- For several inputs, pass a dictionary with all the original input names on each push. Send the same number of frames on each time input. If you set an axis, set one for every input. Repeat `--axis name:2` with the right name and axis for each time input. Use `--axis name:none` for an input that stays the same through the sentence.
+- Some decoders take the number of real frames as an input of their own, such as `valid_frames`, and mask the rest. Leave that input out of `push` and `--axis`, because the stream counts the frames itself. Files for `--inputs` still need it.
+- For several inputs, pass a dictionary with all the original input names, apart from that number, on each push. Send the same number of frames on each time input. If you set an axis, set one for every input. Repeat `--axis name:2` with the right name and axis for each time input. Use `--axis name:none` for an input that stays the same through the sentence.
 - Choose a form with `--signature` if the file has several. Use `--keep-whole` to keep the original forms too. `--dry-run` prints the plan without writing a file. `--min-db` sets the limit for the comparison.
-- Use a decoder with fixed shapes, 32-bit float inputs and one output. The command refuses recurrent layers, attention, and convolutions whose `SAME` padding would move when the length changes.
+- Use a decoder with fixed shapes and one output. Every input must be 32-bit floats, apart from the number of real frames. The command refuses recurrent layers, attention, and convolutions whose `SAME` padding would move when the length changes.
 
 For the file from `kvstep`, read the cache layout. `K` is the key cache and `V` is the value cache. A form with an empty list has no converted layers.
 
@@ -167,7 +168,7 @@ for name, layers in layout("rows.tflite")["signatures"].items():
 
 ## Inputs of your own
 
-`fit16`, `norm` and the limits in `look` need real inputs, and `auto`, `cut` and `cpu16` are surer with them. Save each as an NPZ file, with the input names that `look` prints. For shorter forms in `auto` and `cut`, fill each input up to the old length as your app does, and add `valid`, the number of real entries, to compare only up to there. An output that grows in proportion to the input, such as the sound samples of a vocoder, is compared up to the same moment. With several lengths or rates, `valid` counts the entries of the first length in the command. For `auto`, that is the one that `look` names after `cut can shorten`. If `look` names several for one signature, make the shorter forms with `cut`, because `auto` takes the same `valid` for each of them.
+`fit16`, `norm` and the limits in `look` need real inputs, and `auto`, `cut` and `cpu16` are surer with them. Save each as an NPZ file, with the input names that `look` prints. For shorter forms in `auto` and `cut`, fill each input up to the old length as your app does, and add `valid`, the number of real entries, to compare only up to there. An output that grows in proportion to the input, such as the sound samples of a vocoder, is compared up to the same moment. With several lengths or rates, `valid` counts the entries of the first length in the command. For `auto`, that is the one that `look` names first for the signature after `cut can shorten`. If `look` names more, add a number for each of them, such as `valid_256` for the length 256.
 
 ```python
 import numpy as np

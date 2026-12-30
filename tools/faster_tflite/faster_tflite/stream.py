@@ -1,6 +1,7 @@
 """Convert a fixed float decoder into a stateful chunk signature."""
 from copy import copy, deepcopy
 from dataclasses import dataclass, replace
+from functools import cache
 import json
 from math import ceil, isfinite, prod
 import sys
@@ -18,6 +19,15 @@ from .runtime import NUMPY_TYPES, load_cases, matched
 from .transforms import _signature_entry, constant, _check_sidecars, subgraph_references
 
 KEY = "faster_tflite.stream"
+
+# How a graph can turn the number of real frames into a mask.
+COUNTING = {
+    "LESS": np.less, "LESS_EQUAL": np.less_equal, "GREATER": np.greater, "GREATER_EQUAL": np.greater_equal,
+    "EQUAL": np.equal, "NOT_EQUAL": np.not_equal, "LOGICAL_AND": np.logical_and, "LOGICAL_OR": np.logical_or,
+    "LOGICAL_NOT": np.logical_not, "SIGN": np.sign, "ADD": np.add, "SUB": np.subtract, "MUL": np.multiply,
+    "FLOOR_DIV": np.floor_divide, "FLOOR_MOD": np.mod, "MINIMUM": np.minimum, "MAXIMUM": np.maximum,
+    "SELECT": np.where, "SELECT_V2": np.where, "CAST": np.asarray,
+}
 
 
 def require(ok, reason):
@@ -70,6 +80,13 @@ def stream_metadata(model):
     return None
 
 
+def frame_count(graph, sig):
+    """The input that holds how many frames are real, or None."""
+    counts = [label for label, i in sig.inputs.items()
+              if graph.tensors[i].type in (TYPE.INT32, TYPE.INT64) and prod(shape(graph.tensors[i])) == 1]
+    return counts[0] if len(counts) == 1 < len(sig.inputs) else None
+
+
 class Plan:
     def __init__(self, source, chunk, signature=None, axis=None, keep=False, verbose=False, lookahead=False):
         self.src, self.chunk, self.keep, self.verbose = source, chunk, keep, verbose
@@ -93,6 +110,7 @@ class Plan:
         self.axis = axis
         self.allow_delay = lookahead
         self.tables = []
+        self.count, self.counted = frame_count(self.old, self.sig), {}
 
     def log(self, *args):
         if self.verbose:
@@ -212,32 +230,32 @@ class Plan:
         return f"zero insertion x{s} to phase convolutions"
 
     def setup(self):
-        sig = self.sig
-        self.y, = sig.outputs.values()
+        self.y, = self.sig.outputs.values()
+        ports = {k: i for k, i in self.sig.inputs.items() if k != self.count}
         specs = [self.axis] if isinstance(self.axis, str) else self.axis or []
         axes = {}
         for spec in specs:
             key, sep, arg = spec.rpartition(":")
-            require(sep and key in sig.inputs and key not in axes, f"Specify --axis once per input ({spec})")
-            rank = len(self.original(sig.inputs[key]))
+            require(sep and key in ports and key not in axes, f"Specify --axis once per input ({spec})")
+            rank = len(self.original(ports[key]))
             if arg == "none":
                 axes[key] = None
             else:
                 require(arg.lstrip("-").isdigit() and -rank <= int(arg) < rank, f"Invalid axis {spec}")
                 axes[key] = int(arg) % rank
         if not axes:
-            key, i = next(iter(sig.inputs.items()))
+            key, i = next(iter(ports.items()))
             axes[key] = self.infer(key, i)
             window = self.original(i)[axes[key]]
-            for key, i in list(sig.inputs.items())[1:]:
+            for key, i in list(ports.items())[1:]:
                 d = self.original(i)
                 require(d.count(window) == 1, f"Specify --axis {key}:AXIS or {key}:none and all other axes")
                 axes[key] = d.index(window)
-        require(axes.keys() == sig.inputs.keys(), "Specify --axis for each input")
+        require(axes.keys() == ports.keys(), "Specify --axis for each input")
         self.inputs, self.outputs = {}, {"piece": self.y}
         self.specs, self.masks, self.lines = {}, {}, {}
         first = None
-        for key, i in sig.inputs.items():
+        for key, i in ports.items():
             a = axes[key]
             port = f"arg_{i}" if len(axes) > 1 else "chunk"
             self.inputs[port] = i
@@ -251,7 +269,51 @@ class Plan:
             self.specs[key] = dict(port=port, axis=a, shape=d)
             self.log(key, a, d)
         require(first is not None, "Select a time input")
+        if self.count:
+            i = self.sig.inputs[self.count]
+            self.counted[i] = lambda n: np.full(self.original(i), n, NUMPY_TYPES[self.t[i].type])
         return first, axes[first], self.specs[first]["shape"]
+
+    def counting(self, op, kind):
+        """Keep how a value follows from the number of real frames. A mask over the samples is too long to store for each number."""
+        y, = op.outputs
+        ins = [i for i in items(op.inputs) if i >= 0]
+        require((kind in RESHAPE or kind in COUNTING) and not getattr(op.builtinOptions, "fusedActivationFunction", 0),
+                f"has no rule for the number of frames in {self.count}")
+        rule = (lambda x, *_: x.reshape(self.original(y))) if kind in RESHAPE else COUNTING[kind]
+        fixed_values = {i: self.array(i) for i in ins if i not in self.counted}
+
+        def value(n):
+            result = rule(*(fixed_values[i] if i in fixed_values else self.counted[i](n) for i in ins))
+            return np.asarray(result, NUMPY_TYPES[self.t[y].type])
+
+        self.counted[y] = cache(value) if prod(self.original(y)) == 1 else value
+        return "number of frames"
+
+    def real(self, op, kind):
+        """Replace a mask over the real frames by one of the stream's own, which its host fills in."""
+        ins, (y,) = list(map(int, op.inputs)), op.outputs
+        frames, counts = [i for i in ins if i in self.flows], [i for i in ins if i in self.counted]
+        require(len(frames) == len(counts) == 1, "mixes the number of frames with the frames")
+        (x,), (mask,) = frames, counts
+        if kind in ("SELECT", "SELECT_V2"):
+            require(ins[0] in self.counted and x in ins[1:], "chooses by something else than the real frames")
+            other, wanted = ins[3-ins.index(x)], ins.index(x) == 1
+        else:
+            require(kind == "MUL" and not op.builtinOptions.fusedActivationFunction, "mixes the number of frames with the frames")
+            other, wanted = None, True
+        f, d = self.flows[x], self.original(x)
+        require(not (f.left or f.right) and self.original(y) == d, "cannot mask pending temporal padding")
+        rest = np.unique(self.array(other)) if other is not None else np.zeros(1)
+        require(rest.size == 1 and np.isfinite(rest[0]), "fills the rest with more than one value")
+        line = np.arange(d[f.axis]).reshape(changed([1]*len(d), f.axis, d[f.axis]))
+        for n in range(1, self.window+1):
+            value = self.counted[mask](n)
+            require(np.all((value == wanted) == (line < advance(n, f.rates))),
+                    f"does not mask the frames after the first {self.count}")
+        self.set_flow(y, f)
+        self.boundary(x, replace(f, start=float(rest[0])), y)
+        return "real frames"
 
     def lag(self, x, f, amount):
         if not amount:
@@ -261,7 +323,7 @@ class Plan:
             self.lines[key] = self.take(self.history(x, f.axis, amount), f.axis, 0, f.n)
         return self.lines[key]
 
-    def boundary(self, x, f):
+    def boundary(self, x, f, out=None):
         # Mask after any bias/activation and before saving the next history.
         d = shape(self.t[x])
         dims = changed([1]*len(d), f.axis, f.n)
@@ -271,7 +333,7 @@ class Plan:
             self.inputs[port] = append_tensor(self.g, port, TYPE.BOOL, dims)
             self.masks[key] = dict(port=port, shape=dims, delay=f.delay, rates=f.rates)
         mask = self.inputs[self.masks[key]["port"]]
-        return self.emit(OP.SELECT_V2, [mask, x, self.const([f.start], TYPE.FLOAT32)], d)
+        return self.emit(OP.SELECT_V2, [mask, x, self.const([f.start], TYPE.FLOAT32)], d, out=out)
 
     def conv(self, op, kind, x, y, f):
         a, n = f.axis, f.n
@@ -567,7 +629,8 @@ class Plan:
         for label, i in sig.inputs.items():
             t = self.t[i]
             require(fixed(t), f"INPUT {label} has a dynamic shape")
-            require(t.type == TYPE.FLOAT32, f"INPUT {label} needs float32 frames instead of integer or quantised values")
+            require(t.type == TYPE.FLOAT32 or label == self.count,
+                    f"INPUT {label} needs float32 frames instead of integer or quantised values")
         require(sig.inputs and len(sig.outputs) == 1, "Select a decoder with inputs and one result")
         label, a, dims = self.setup()
         window = self.window
@@ -588,7 +651,12 @@ class Plan:
                 continue
             k = op_name(self.m, op)
             try:
-                rule = self.node(deepcopy(op), k)
+                if not self.counted.keys() & set(items(op.inputs)):
+                    rule = self.node(deepcopy(op), k)
+                elif self.flows.keys() & set(items(op.inputs)):
+                    rule = self.real(op, k)
+                else:
+                    rule = self.counting(op, k)
             except Error as e:
                 raise Error(f"{k} at operation {j} {e}") from e
             self.log(j, k, rule)
@@ -603,6 +671,8 @@ class Plan:
                     advance=f.n, states=self.states, delay=f.delay, rates=f.rates,
                     drain=max(0, length+f.delay-ceil(window*f.n/self.chunk)),
                     inputs=self.specs, masks=list(self.masks.values()), tables=self.tables)
+        if self.count:
+            info["count"] = self.count
         self.log(f"{f.n} samples per piece, {len(self.states)} tails")
         self.g.inputs, self.g.outputs = list(self.inputs.values()), list(self.outputs.values())
         m = self.m
@@ -672,11 +742,13 @@ def suggestion(source, sig):
     graph = source.model.subgraphs[sig.graph]
     y, = sig.outputs.values()
     wave = shape(graph.tensors[y])
-    if sum(n != 1 for n in wave) != 1 or any(graph.tensors[i].type != TYPE.FLOAT32 for i in sig.inputs.values()):
+    count = frame_count(graph, sig)
+    frames = [i for label, i in sig.inputs.items() if label != count]
+    if sum(n != 1 for n in wave) != 1 or any(graph.tensors[i].type != TYPE.FLOAT32 for i in frames):
         return None
 
     # Rule out impossible lengths before copying a graph. The plan decides the actual axis.
-    x = next(iter(sig.inputs.values()))
+    x = frames[0]
     windows = [n for n in shape(graph.tensors[x]) if 1 < n <= max(wave) // 8]
     if not windows:
         return None
@@ -738,6 +810,7 @@ class Stream:
         info, c = self.info, self.chunk
         specs = info["inputs"]
         values = frames if isinstance(frames, dict) else {info["input"]: frames}
+        require(info.get("count") not in values, f"Leave out {info.get('count')}. The stream counts the frames")
         require(values.keys() == specs.keys(), "Supply all original inputs by name")
         sizes, update = set(), {}
         for key, spec in specs.items():
@@ -767,7 +840,8 @@ class Stream:
         specs = info["inputs"]
         count = self.queue[info["input"]].shape[self.a]
         total = self.index*c+count
-        valid = info["window"] if window else total
+        # A graph that counts its real frames ends there itself.
+        valid = info["window"] if window and not info.get("count") else total
         require(valid >= total, "Real length exceeds the fixed window")
         n, delay = info["advance"], info["delay"]
         limit = delay+advance(total, info["rates"]) if total else 0
@@ -885,16 +959,32 @@ def verify(plan, data, paths=(), minimum=100.):
 
     require(stream.info == plan.expected_info, "Stream timing metadata differs from the plan")
     rng = np.random.default_rng(42)
-    random = {k: rng.standard_normal(plan.original(i), dtype=np.float32) for k, i in sig.inputs.items()}
+    count = plan.count
+
+    def counted(values, n):
+        if not count:
+            return values
+        i = sig.inputs[count]
+        return {**values, count: np.full(plan.original(i), n, NUMPY_TYPES[plan.t[i].type])}
+
+    def frames_of(values):
+        """What the stream gets from the inputs of the source: the real frames, without their number."""
+        n = int(values[count].item()) if count else plan.window
+        require(0 < n <= plan.window, f"Supply a number of frames in {count} that fits the window")
+        frames = {k: x if (a := plan.specs[k]["axis"]) is None else part(x, a, 0, n) for k, x in values.items() if k != count}
+        return frames, advance(n, plan.flows[plan.y].rates)
+
+    random = {k: rng.standard_normal(plan.original(i), dtype=np.float32) for k, i in sig.inputs.items() if k != count}
     worst, exact = float("inf"), True
     stress = {k: np.resize(np.array([8., -8., -8., 8.], np.float32), x.shape) for k, x in random.items()}
     probes = [("random", random), ("silence", {k: np.zeros_like(v) for k, v in random.items()}),
               ("stress", stress), ("negative stress", {k: -v for k, v in stress.items()})]
-    for tag, values in [*probes, *((c.path.name, v) for c, v in pairs)]:
-        pairs = answers(values, values)
+    for tag, values in [*((tag, counted(v, plan.window)) for tag, v in probes), *((c.path.name, v) for c, v in pairs)]:
+        frames, length = frames_of(values)
+        pairs = [(part(a, stream.b, 0, length), b) for a, b in answers(values, frames)]
         db, bits = judge(tag, pairs)
         # Each call returns the samples between two edges.
-        width, length = stream.info["advance"], pairs[0][0].shape[stream.b]
+        width = stream.info["advance"]
         edges = sorted({0, length, *range(-stream.info["delay"] % width, length, width)})
         local = min(judge(tag, pairs, i, j)[0] for i, j in zip(edges, edges[1:]))
         print(f"{tag} {db:.2f} dB bitwise {bits}, worst piece {local:.2f} dB")
@@ -907,13 +997,15 @@ def verify(plan, data, paths=(), minimum=100.):
             continue
         full, frames = {}, {}
         for k, i in plan.sig.inputs.items():
+            if k == count:
+                continue
             x = rng.standard_normal(plan.original(i), dtype=np.float32)
             axis = plan.specs[k]["axis"]
             if axis is not None:
                 part(x, axis, n).fill(0)
             full[k] = x
             frames[k] = x if axis is None else part(x, axis, 0, n)
-        pairs = answers(full, frames, window=True)
+        pairs = answers(counted(full, n), frames, window=True)
         length = advance(n, plan.flows[plan.y].rates)
         require(all(y.shape[stream.b] == length for _, y in pairs), "Wrong partial window length")
         if length:

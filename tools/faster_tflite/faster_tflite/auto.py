@@ -1,6 +1,6 @@
 """Try rewrites, checking every candidate against the original CPU answers."""
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import partial
 from hashlib import blake2b
 from importlib.metadata import version
@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import pickle
 import platform
+import re
 import shlex
 import shutil
 from statistics import median
@@ -91,20 +92,24 @@ class Form:
     joint: tuple = ()                 # sequences cut together
     masked: bool = False
     linked: tuple = ()                # rates of the same sequence
+    counts: dict = field(default_factory=dict)  # (case name, length) to its real entries, under None for `valid` alone
 
 
 def full_forms(source, cases, work):
     selected = matched(source, cases) if cases else {}
     forms = []
     for key, sig in source.signatures.items():
-        samples = []
+        samples, counts = [], {}
         if cases:
             samples = [(str(case.path), values, real_entries(sig, case)) for case, values in selected[key]]
+            for case, _ in selected[key]:
+                own = {int(k[6:]) for k in case.values if re.fullmatch(r"valid_[1-9]\d*", k) and k not in sig.inputs}
+                counts.update({(str(case.path), old): real_entries(sig, case, old) for old in (None, *own)})
         random = not samples
         if random:
             samples = [(f"random {seed + 1}", random_values(source, sig, seed=seed), None)
                        for seed in range(2)]
-        forms.append(Form(key, key, samples, random=random, work=work))
+        forms.append(Form(key, key, samples, random=random, work=work, counts=counts))
     return forms
 
 
@@ -349,6 +354,7 @@ class Run:
         self.held = []
         self.source = None
         self.rows, self.kept, self.cuts = [], [], []
+        self.first = {}  # by signature, the length that `valid` alone counts
         self.notes = []
         self.replay = self.out / "replay"
         if self.replay.exists() or self.replay.is_symlink():
@@ -621,6 +627,11 @@ class Run:
                 break
         return passed
 
+    def real(self, full, name, old):
+        """`valid` alone counts the first length that `look` names. Any other one needs a number of its own."""
+        alone = full.counts.get((name, None)) if self.first.get(full.key, old) == old else None
+        return full.counts.get((name, old), alone)
+
     def shorten(self, full, old, new, axes, longer, *, joint=None, masked=False):
         labels = [f"{a}={b}" for a, b in (joint or {old: new}).items()]
         label = " ".join(labels)
@@ -629,7 +640,8 @@ class Run:
         flags = [f"--signature={full.key}", "--min-db", self.exact]
         if axes:
             flags.extend(f"--axis={key}:{i}" for key, positions in axes.items() for i in positions)
-        cases = [] if full.random else [case for case in full.cases if case[2] is None or case[2] <= new]
+        counted = [(name, values, self.real(full, name, old)) for name, values, _ in full.cases]
+        cases = [] if full.random else [case for case in counted if case[2] is None or case[2] <= new]
         if masked:
             # A scalar valid can refer to a different stream. Check every
             # retained output, including padding, on all the supplied cases.
@@ -637,8 +649,10 @@ class Run:
         form = replace(full, old=old, new=new, limit=new, cases=cases, random=not cases,
                        joint=tuple(joint.items()) if joint else (), masked=masked)
         if cases:
-            paths = [self.save_case(f"{dst.stem}-{i}", full.key, values) if masked and valid is not None else name
-                     for i, (name, values, valid) in enumerate(full.cases if masked else cases)]
+            # `cut` must not take a number that belongs to another length.
+            told = {name for (name, _), count in full.counts.items() if count}
+            paths = [self.save_case(f"{dst.stem}-{i}", full.key, values) if valid is None and name in told else name
+                     for i, (name, values, valid) in enumerate(cases)]
             flags.extend(["--inputs", *paths])
         elif self.inputs:
             row["change"] += " (random)"
@@ -710,10 +724,24 @@ class Run:
             if joint and (empty or len(joint) > 1):
                 old, new = next(iter(joint.items()))
                 self.shorten(form, old, new, selected, self.best, joint=joint, masked=True)
+                graph = self.source.model.subgraphs[sig.graph]
+                every = {k: axes for k, i in sig.inputs.items()
+                         if (axes := [a for a, n in enumerate(shape(graph.tensors[i])) if n in joint])}
+                if self.rows[-1].get("db") is None and every != selected:
+                    # No file came out. An input without a mask can hold the same sequence. Drop this try and its cases.
+                    for path in (self.delivery / "cases").glob(f"cut-{len(self.rows)}-*.npz"):
+                        path.unlink()
+                    self.rows.pop()
+                    self.shorten(form, old, new, every, self.best, joint=joint, masked=True)
                 proposed.add(form.key)
         # Without a mask hint, try the first legal size of each independent
         # length together. Keep the individual searches and their thresholds.
         choices = list(self.choices())
+        for sig, old, *_ in choices:
+            first, counts = self.first.setdefault(sig.key, old), full[sig.key].counts
+            if first != old and any(counts.values()) and not any(length == old for _, length in counts):
+                self.notes.append(f"{sig.key} has several lengths, and valid counts the entries of {first}. "
+                                  f"Add valid_{old} to the inputs to compare forms shorter than {old} only up to their real entries.")
         for key, form in full.items():
             if key in proposed:
                 continue
@@ -956,11 +984,11 @@ class Run:
         for full in self.full:
             if full.random:
                 continue
-            for name, _, valid in full.cases:
+            for name, *_ in full.cases:
                 if name in self.held:
                     continue
                 eligible = [i for i, f in enumerate(forms) if f.key == full.key and not f.random
-                            and (not f.new or f.masked or valid is not None and valid <= f.limit
+                            and (not f.new or f.masked or (self.real(full, name, f.old) or math.inf) <= f.limit
                                  and any(case == name for case, _, _ in f.cases))]
                 i = min(eligible, key=lambda j: forms[j].limit or math.inf)
                 counts[i] += 1

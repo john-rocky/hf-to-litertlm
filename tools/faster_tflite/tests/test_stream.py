@@ -548,3 +548,89 @@ class Delayed(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Count(unittest.TestCase):
+    """The app also tells the old file how many frames are real."""
+
+    def graph(self, kind="select", fill=0., extra=0):
+        g = Graph()
+        self.n = append_tensor(g.g, "n", TYPE.INT32, (1,))
+        g.g.inputs.append(self.n)
+
+        def mask(count, scale):
+            x, dims, size = g.x, list(g.d), g.d[1]
+            line = g.c(np.arange(size).reshape(size, 1, 1))
+            if kind == "inverse":
+                late = g.op(OP.LESS_EQUAL, [count, line], [size, 1, 1], S.LessEqualOptionsT(), dtype=TYPE.BOOL).x
+                return g.op(OP.SELECT_V2, [late, g.f(fill), x], dims)
+            real = g.op(OP.LESS, [line, count], [size, 1, 1], S.LessOptionsT(), dtype=TYPE.BOOL).x
+            if kind == "product":
+                factor = g.op(OP.CAST, [real], [size, 1, 1], S.CastOptionsT(), dtype=TYPE.FLOAT32).x
+                return g.op(OP.MUL, [x, factor], dims, S.MulOptionsT())
+            return g.op(OP.SELECT_V2, [real, x, g.f(fill)], dims)
+
+        g.d = [1, 12, 1, 1]
+        mask(self.n, 1).conv(same=True)
+        mask(self.n, 1).up(same=True, k=4)
+        x, dims = g.x, g.d
+        twice = g.op(OP.MUL, [self.n, g.c([2])], [1], S.MulOptionsT(), dtype=TYPE.INT32).x
+        if extra:
+            twice = g.op(OP.ADD, [twice, g.c([extra])], [1], S.AddOptionsT(), dtype=TYPE.INT32).x
+        g.x, g.d = x, dims
+        mask(twice, 2).conv(k=5, same=True)
+        x, dims = g.x, g.d
+        twice = g.op(OP.RESHAPE, [twice, g.c([1, 1, 1])], [1, 1, 1], S.ReshapeOptionsT(newShape=[1, 1, 1]), dtype=TYPE.INT32).x
+        g.x, g.d = x, dims
+        return mask(twice, 2)
+
+    def test_same_sound_for_every_number_of_frames(self):
+        for kind in ("select", "inverse", "product"):
+            p = self.graph(kind).plan(4, lookahead=True)
+            data = st.pack(p.build())
+            with redirect_stdout(io.StringIO()):
+                self.assertGreater(st.verify(p, data)[0], 100)
+            run, whole = st.Stream(data), st.reference(p.src, p.sig)
+            self.assertEqual((run.info["count"], list(run.info["inputs"])), ("n", ["x"]))
+            for n in range(1, 13):
+                x = np.random.default_rng(n).standard_normal((1, 12, 1, 1), dtype="f")
+                old, = whole(x=x, n=np.array([n], np.int32)).values()
+                for window in (False, True):
+                    new = np.concatenate([run.push(x[:, i:i+1]) for i in range(n)]+[run.flush(window=window)], 1)
+                    self.assertEqual(new.shape[1], 2*n)
+                    np.testing.assert_allclose(new, old[:, :2*n], rtol=2e-5, atol=2e-6)
+                self.assertFalse(old[:, 2*n:].any())
+
+    def test_a_mask_that_ends_elsewhere(self):
+        with self.assertRaisesRegex(Error, "does not mask the frames after the first n"):
+            self.graph(extra=1).plan(4, lookahead=True).build()
+
+    def test_a_fill_that_is_not_one_value(self):
+        with self.assertRaisesRegex(Error, "more than one value"):
+            self.graph(fill=np.arange(12, dtype="f").reshape(1, 12, 1, 1)).plan(4, lookahead=True).build()
+
+    def test_the_stream_counts_by_itself(self):
+        run = st.Stream(st.pack(self.graph().plan(4, lookahead=True).build()))
+        with self.assertRaisesRegex(Error, "Leave out n"):
+            run.push(dict(x=np.zeros((1, 4, 1, 1), "f"), n=np.array([4])))
+
+    def test_captures_with_fewer_real_frames(self):
+        p = self.graph().plan(4, lookahead=True)
+        data = st.pack(p.build())
+        x = np.random.default_rng(5).standard_normal((1, 12, 1, 1), dtype="f")
+        for n, ok in [(7, True), (13, False)]:
+            pairs = {p.sig.key: [(Case(Path("speech.npz"), {}), dict(x=x, n=np.array([n], np.int32)))]}
+            with patch.object(st, "load_cases", lambda paths: [None]), patch.object(st, "matched", lambda *args: pairs):
+                out = io.StringIO()
+                with redirect_stdout(out), nullcontext() if ok else self.assertRaisesRegex(Error, "fits the window"):
+                    st.verify(p, data, ["speech.npz"])
+            self.assertEqual("speech.npz" in out.getvalue(), ok)
+
+    def test_a_choice_between_two_sounds(self):
+        g = self.graph()
+        x, dims = g.x, g.d
+        real = g.op(OP.LESS, [g.c(np.arange(24).reshape(24, 1, 1)), self.n], [24, 1, 1], S.LessOptionsT(), dtype=TYPE.BOOL).x
+        other = g.op(OP.NEG, [x], dims).x
+        g.op(OP.SELECT_V2, [real, x, other], dims)
+        with self.assertRaisesRegex(Error, "mixes the number of frames"):
+            g.plan(4, lookahead=True).build()
