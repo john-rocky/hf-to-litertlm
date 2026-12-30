@@ -330,3 +330,27 @@ def test_planner_errors_do_not_stop_look(step_hints, monkeypatch):
     monkeypatch.setattr(stream.Plan, "build", trial)
     (label, command), = step_hints(src)
     assert "good" in label and command[-2:] == ["--signature", "good"]
+
+
+@pytest.mark.parametrize(("pads", "near", "advice"), [(0, 8, "4 or 8 would fit"), (2, 6, "6 or 10 would fit")])
+def test_a_length_that_leaves_entries_over_names_the_nearest_ones(tmp_path, commands, capsys, pads, near, advice):
+    whole = 16 - pads
+    _, x, const, add, files = small_graph(tmp_path, (whole,))
+    padded = add(B.PAD, [x, const("pads", [[0, pads]])], (16,), S.PadOptionsT())
+    src, dst = files(add(B.RESHAPE, [padded, const("shape", [4, 4])], (4, 4), S.ReshapeOptionsT(newShape=[4, 4])))
+    line, = commands(src)
+    assert line.endswith(f"{whole}={near}")
+    dst = tmp_path / "other.tflite"
+    assert main(["cut", str(src), str(dst), f"{whole}=7"]) == 2 and not dst.exists()
+    assert capsys.readouterr().err.rstrip().rstrip(".").endswith(f"(({16},) to (4, 4)). {advice}")
+    assert main(["cut", str(src), str(dst), f"{whole}={near}"]) == 0
+
+
+def test_a_refusal_for_two_equal_axes_shows_the_ones_that_fit(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr("test_cut.WIDTH", 8)
+    src, dst = attention(tmp_path / "square.tflite"), tmp_path / "short.tflite"
+    assert main(["cut", str(src), str(dst), "16=8"]) == 2 and not dst.exists()
+    said = capsys.readouterr().err
+    assert "more than one axis has 16 entries. For example: --axis " in said
+    axes = said.split("--axis ")[-1].strip().rstrip(".").split()
+    assert main(["cut", str(src), str(dst), "16=8", "--axis", *axes]) == 0

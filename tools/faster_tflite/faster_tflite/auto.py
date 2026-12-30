@@ -1,6 +1,7 @@
 """Try rewrites, checking every candidate against the original CPU answers."""
 
 from dataclasses import dataclass, replace
+from functools import partial
 from hashlib import blake2b
 from importlib.metadata import version
 import json
@@ -20,7 +21,7 @@ import numpy as np
 
 from .accept import CutComparison, Gate, fast_failure, publish_all, require_copy, settled
 from .cut import (
-    compare_on_random_inputs, cut, masked_lengths, proven_length, real_entries, same_on_cpu, shortest_forms, suggestions,
+    compare_on_random_inputs, cut, finish_forms, fitting, masked_lengths, proven_length, real_entries, same_on_cpu, shortest_forms, suggestions,
 )
 from .deconv import deconv
 from .fuse import ATTENTION_BLOCKS, fuse
@@ -32,7 +33,7 @@ from .norm import normalize
 from .probe import random_values
 from .weights import execution_model, weight_session
 from .worker import isolated
-from .runtime import (Case, CompiledRunner, CpuRunner, compile_model, input_values, split_cases,
+from .runtime import (THREADS, Case, CompiledRunner, CpuRunner, compile_model, input_values, split_cases,
                       matched, worst_db)
 from .trim import SELECTORS, WORTH, trim
 from .transforms import constant, convert_weights, fully_connect, join, lift, mean, split
@@ -89,6 +90,7 @@ class Form:
     work: Path = None
     joint: tuple = ()                 # sequences cut together
     masked: bool = False
+    linked: tuple = ()                # rates of the same sequence
 
 
 def full_forms(source, cases, work):
@@ -106,11 +108,12 @@ def full_forms(source, cases, work):
     return forms
 
 
-def lengths(old, new, shortest, backend):
+def lengths(old, new, shortest, backend, fit=lambda n: n):
     floor = shortest or max(8, (old + 15) // 16)
     while new >= floor:
-        if not (backend.startswith("gpu") and 37 <= new <= 40):
-            yield new
+        length = fit(new)
+        if length >= floor and not (backend.startswith("gpu") and 37 <= length <= 40):
+            yield length
         new //= 2
 
 
@@ -160,7 +163,7 @@ def compare(original, candidate, forms, backend, minimum=60):
             raise Error("The input or output names changed")
         runner = (CompiledRunner(model, right, backend, compiled) if compiled else CpuRunner(model, right, reference=dual))
         fast = CpuRunner(model, right) if dual else None
-        comparison = CutComparison(base, left, model, right, form.old) if form.new else None
+        comparison = CutComparison(base, left, model, right, form.old, form.linked, form.random) if form.new else None
         first = {}
         for name, values, valid, truth in references(base, form, dual):
             actual = _inputs(model, right, values, form.new)
@@ -207,10 +210,10 @@ def compare(original, candidate, forms, backend, minimum=60):
 TURN_SECONDS = .3  # a dozen calls of a small model take less than a tenth, and one interruption moves their median
 
 
-def measure(path, forms, backend, rounds, original, seconds=0):
+def measure(path, forms, backend, rounds, original, seconds=0, *, threads=THREADS):
     """Run each form once per round, rotating cases. Only the time-based extension stops at 500 rounds."""
     model = Model(path)
-    compiled = compile_model(path, backend)
+    compiled = compile_model(path, backend, threads=threads)
     jobs = []
     for form in forms:
         sig = model.signatures[form.key if original else form.target]
@@ -242,13 +245,15 @@ def measure(path, forms, backend, rounds, original, seconds=0):
 
 def time_pair(row, old, new, forms, backend, rounds, *, original=False):
     """Time both files twice. If a file disagrees with itself, time again and keep the quieter attempt, whatever it says."""
+    threads = row.get("threads", THREADS)
+    worker = measure if threads == THREADS else partial(measure, threads=threads)
     unrest, seconds = math.inf, TURN_SECONDS
     for _ in range(2):
         turns = []
         for side in ("old", "new", "new", "old"):
             before = side == "old"
             # The first turn sets the number of rounds, so that every turn runs the same cases equally often.
-            result = isolated(measure, old if before else new, forms, backend, rounds, before and original, seconds)
+            result = isolated(worker, old if before else new, forms, backend, rounds, before and original, seconds)
             rounds, seconds = max(rounds, len(result["samples_ms"])), 0
             turns.append(dict(side=side, **result))
         a, b, c, d = (t["median_ms"] for t in turns)
@@ -401,6 +406,7 @@ class Run:
         return result["exercised"] and result["db"] >= (self.args.min_db if low else self.exact)
 
     def time(self, row, old, new, forms, *, original=False):
+        row["threads"] = self.args.threads
         time_pair(row, old, new, forms, self.args.backend, self.args.rounds, original=original)
 
     def uncalibrated(self):
@@ -553,12 +559,12 @@ class Run:
             self.remaining.pop(0)
         return False
 
-    def probe(self, row, dst, form, axes):
+    def probe(self, row, dst, form, plan):
         details = {}
         new = form.new
-        rows, limit = compare_on_random_inputs(self.best, dst, form.key, form.old, axes,
+        rows, limit = compare_on_random_inputs(self.best, dst, form.key, form.old, plan.axes,
                                                (new, max(1, new * 3 // 4)), self.exact, details=details,
-                                               lengths=dict(form.joint) or None)
+                                               lengths=plan.lengths, linked=form.linked)
         row["probes"] = [dict(case=name, output=label, db=m[0], reference_bad=m[2], candidate_bad=m[3])
                          for name, label, m in rows]
         for skipped in details.get("skipped", []):
@@ -587,13 +593,13 @@ class Run:
             np.savez(stream, **{f"{key}/{k}": value for k, value in values.items()})
         return path
 
-    def check_short(self, row, dst, form, axes):
+    def check_short(self, row, dst, form, plan):
         """Discard failures and longer cases, then recheck the retained cases on the app backend."""
         def agrees(*case):
             # Keep a probe local to this comparison, out of the report and timing set.
             return self.check({"step": row["step"], "change": ""}, dst, [replace(form, cases=[case])])
 
-        cpu = same_on_cpu(self.best, dst, self.source.signatures[form.key], self.exact, primary=form.old)
+        cpu = same_on_cpu(self.best, dst, self.source.signatures[form.key], self.exact, primary=form.old, linked=form.linked)
         passed = bool(form.cases) and self.check(row, dst, [form])
         while form.cases and not (form.random or form.masked or row.get("reason")):
             floor = self.exact if row.get("changed_on_cpu") else self.args.min_db
@@ -602,8 +608,8 @@ class Run:
             if not passed and all(agreed):
                 return False
             form.limit, form.cases = proven_length(
-                self.best, form.key, form.old, form.new, axes, form.cases, agreed, cpu, agrees,
-                lengths=dict(form.joint))
+                self.best, form.key, form.old, form.new, plan.axes, form.cases, agreed, cpu, agrees,
+                lengths=plan.lengths, linked=form.linked)
             if not form.cases:
                 return False
             if passed:
@@ -640,15 +646,17 @@ class Run:
         try:
             result = cut(self.best, dst, old, new, full.key, axes, lengths=joint)
             row["notes"] = result["notes"]
+            plan = result["plan"]
+            form.linked = plan.linked
             if form.random:
-                self.probe(row, dst, form, axes)
+                self.probe(row, dst, form, plan)
                 if form.cases:
                     row["limit"] = form.limit
                     row["change"] += f", up to {form.limit}"
                     if form.limit * 2 < new:
                         row["result"] = "below half"
                         return None
-            if not self.check_short(row, dst, form, axes):
+            if not self.check_short(row, dst, form, plan):
                 row["result"] = disagreement(row)
                 if row["result"] == "answers differ" and any(word in note for note in result["notes"]
                        for word in ("mean along", "sum along", "normalizes over")):
@@ -668,7 +676,9 @@ class Run:
             if row["result"] == "faster":
                 self.cuts.append((dst, form, row))
                 return dst
-            return longer  # Answers passed. A further halving may clear the time threshold.
+            if form.linked and row["after"] >= row["before"]:
+                return None
+            return longer  # A further halving may clear the time threshold.
         except STEP_ERRORS as exc:
             row["result"] = _reason(exc)
             return None
@@ -703,30 +713,36 @@ class Run:
                 proposed.add(form.key)
         # Without a mask hint, try the first legal size of each independent
         # length together. Keep the individual searches and their thresholds.
-        choices = list(suggestions(Model(self.best)))
+        choices = list(self.choices())
         for key, form in full.items():
             if key in proposed:
                 continue
             joint, selected = {}, {}
-            for sig, old, first, axes, explicit in choices:
-                if sig.key != key:
+            for sig, old, steps, axes, linked in choices:
+                if sig.key != key or linked:
                     continue
-                new = next(lengths(old, first, self.args.shortest, self.args.backend), None)
-                if new:
-                    joint[old] = new
-                    if explicit:
+                if steps:
+                    joint[old] = steps[0]
+                    if axes:
                         for label, positions in axes.items():
                             selected.setdefault(label, []).extend(positions)
             if len(joint) > 1:
                 old, new = next(iter(joint.items()))
                 self.shorten(form, old, new, selected or None, self.best, joint=joint)
-        for sig, old, first, axes, explicit in choices:
+        for sig, old, steps, axes, _ in choices:
             longer = self.best
-            for new in lengths(old, first, self.args.shortest, self.args.backend):
+            for new in steps:
                 self.remaining[0] = f"cut {sig.key} {old}={new} and further lengths"
-                longer = self.shorten(full[sig.key], old, new, axes if explicit else None, longer)
+                longer = self.shorten(full[sig.key], old, new, axes, longer)
                 if longer is None:
                     break
+
+    def choices(self):
+        """The lengths that can be cut, each with the sizes to try. Halving alone can leave part of a group."""
+        source = Model(self.best)
+        for sig, old, first, axes, linked in suggestions(source):
+            fit = partial(fitting, source, old, signature=sig.key, axes=axes)
+            yield sig, old, list(lengths(old, first, self.args.shortest, self.args.backend, fit)), axes, linked
 
     def assemble(self):
         self.cuts = shortest_forms(
@@ -751,8 +767,13 @@ class Run:
                 name += "-new"
             names.add(name)
             forms.append(replace(form, target=name))
-            suffix = f":{form.key}" if len(self.full) > 1 else ""
-            specs.append(f"{name}={path}{suffix}")
+            suffix, checked = f":{form.key}" if len(self.full) > 1 else "", path
+            if form.new and suffix:  # the printed `cut` renames a signature whose number is above its limit
+                staged, renamed = finish_forms(path, self.work / f"{path.stem}-named.tflite",
+                                               {form.key: (form.key, {form.old: form.new})}, {form.key: form.limit})
+                if staged:
+                    checked, suffix = staged.path, f":{renamed[form.key]}"
+            specs.append(f"{name}={checked}{suffix}")
             commands.append(f"{name}={self.path(path)}{suffix}")
         dst = self.work / "joined.tflite"
         if not self.join_command:
@@ -1044,7 +1065,7 @@ class Run:
         versions = dict(python=platform.python_version(), numpy=np.__version__, litert=version("ai-edge-litert"))
         report = dict(original=str(self.original), file=self.file, backend=self.args.backend,
                       machine={k: v for k, v in platform.uname()._asdict().items() if k != "node"}, versions=versions, rounds=self.args.rounds,
-                      minutes=self.args.minutes, shortest=self.args.shortest, min_db=self.args.min_db, inputs=self.inputs,
+                      threads=self.args.threads, minutes=self.args.minutes, shortest=self.args.shortest, min_db=self.args.min_db, inputs=self.inputs,
                       check_inputs=self.held, steps=self.rows, commands=commands, status=self.status, notes=warnings + self.notes)
         with staging(self.delivery / "report.json") as temp:
             temp.write_text(json.dumps(_json(report), allow_nan=False, indent=2) + "\n", encoding="utf-8")

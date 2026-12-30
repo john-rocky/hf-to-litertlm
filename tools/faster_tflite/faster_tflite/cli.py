@@ -19,8 +19,8 @@ from .accept import Gate, energy as output_energy, energy_db, fast_failure, rand
 from .auto import auto, tool_command
 from .worker import isolated
 from .cut import (
-    Cutter, mask_outputs,
-    compare_cut, compare_on_random_inputs, cut, finish_forms, form_cases, limit_on_cases, masked_lengths, suggestions, write_forms,
+    CutPlan, Cutter, axis_labels, compare_cut, compare_on_random_inputs, cut, cut_commands, finish_forms, form_cases,
+    limit_on_cases, mask_outputs, masked_lengths, write_forms,
 )
 from .deconv import ComparisonFailed, deconv, multiply_adds
 from .fuse import (
@@ -183,19 +183,21 @@ def _hint_signature(source, key):
 
 def _show_cuts(source):
     destinations = _hint_destinations("short", unchecked=True)
-    shown = False
-    for signature, old, new, axes, explicit in suggestions(source):
+    seen = False
+    for signature, lengths, axes, required in cut_commands(source):
+        seen = True
+        old, new = next(iter(lengths.items()))
         command = ["cut", _hint_source(source), next(destinations), f"{old}={new}"]
         command.extend(_hint_signature(source, signature.key))
-        labels = [f"{key}:{axis}" for key in axes for axis in axes[key]]
-        if explicit:
-            if any(label.startswith("-") for label in labels):
-                command.extend(f"--axis={label}" for label in labels)
+        if required:
+            flags = axis_labels(required)
+            if any(label.startswith("-") for label in flags):
+                command.extend(f"--axis={label}" for label in flags)
             else:
-                command.extend(["--axis", *labels])
+                command.extend(["--axis", *flags])
+        labels = axis_labels(axes)
         print(f"cut can shorten {old} ({', '.join(labels)}): {tool_command(*command)}")
-        shown = True
-    if shown:
+    if seen:
         print("  Change the second number to the length that you need. cut compares the answers of both forms.")
 
 
@@ -1182,7 +1184,7 @@ def _cut_command(args):
         candidate = Path(directory) / "short.tflite"
         if several:
             notes = set()
-            size = write_forms(args.src, candidate, specs, axes, cases=cases or (), undecided=undecided, notes=notes)
+            size, plans = write_forms(args.src, candidate, specs, axes, cases=cases or (), undecided=undecided, notes=notes)
             for note in sorted(notes):
                 print(f"  {note}")
             small = Model(candidate)
@@ -1190,10 +1192,12 @@ def _cut_command(args):
         for target, (key, lengths) in specs.items():
             old, new = next(iter(lengths.items()))
             if several:
+                plan = plans[target]
                 print(f"Added {target} from {key} with lengths {lengths}.")
             else:
-                result = cut(args.src, candidate, old, new, key, axes, cases=cases or (), undecided=undecided,
+                result = cut(source, candidate, old, new, key, axes, cases=cases or (), undecided=undecided,
                              lengths=lengths if len(lengths) > 1 else None)
+                plan = result.get("plan", CutPlan(lengths, axes))
                 size, key = result["bytes"], result["signature"]
                 small = Model(candidate)
                 change = ", ".join(f"from {a} to {b}" for a, b in lengths.items())
@@ -1212,16 +1216,16 @@ def _cut_command(args):
                 print(f"These outputs keep their full shape: {', '.join(whole)}. Cut them in your app if the next step expects the new length.")
             samples, _ = form_cases(source.signatures[key], selected, new, len(specs) > 1)
             if samples:
-                rows = compare_cut(source, small, samples, key, target=target, primary=old)
-                good = limit_on_cases(source, small, key, old, new, axes, samples, rows, args.min_db,
-                                      target=target, lengths=lengths)
+                rows = compare_cut(source, small, samples, key, target=target, primary=old, linked=plan.linked)
+                good = limit_on_cases(source, small, key, old, new, plan.axes, samples, rows, args.min_db,
+                                      target=target, lengths=plan.lengths, linked=plan.linked)
                 mismatch |= not good
             else:
                 if cases:
                     print(f"No supplied inputs fit {target}. Checking on random inputs.")
-                rows, good = compare_on_random_inputs(source, small, key, old, axes,
+                rows, good = compare_on_random_inputs(source, small, key, old, plan.axes,
                                                       (new, max(1, new * 3 // 4)), args.min_db,
-                                                      target=target, lengths=lengths)
+                                                      target=target, lengths=plan.lengths, linked=plan.linked)
             for case, label, metrics in rows:
                 db, difference, source_bad = metrics[:3]
                 if source_bad:
@@ -1233,6 +1237,8 @@ def _cut_command(args):
                       (f" — {failure}" if failure else ""))
             if good and good < new:
                 reason = "the answers differ or the model does not run" if samples else "the answers to the random inputs differ"
+                if samples and plan.linked:
+                    reason = "some answers differ or could not all be compared"
                 print(f"USE IT UP TO {good} REAL ENTRIES. At {good + 1}, {reason}.")
             limits[target or key] = good
         passed = all(limits.values()) and not undecided
@@ -1374,6 +1380,7 @@ def parser():
     sub.add_argument("--min-db", type=_finite_number, help="minimum output dB (default 30 for cpu16 and gpu16, "
                      "at least 60 for cpu and gpu32)")
     sub.add_argument("--rounds", type=_positive_number, default=12, help="timed calls per form in each run, at least (default 12)")
+    sub.add_argument("--threads", type=_positive_number, default=THREADS, help="CPU worker count for timing")
     sub.add_argument("--shortest", type=_positive_number, help="stop before trying a shorter length")
     sub.add_argument("--minutes", type=_finite_number, default=30,
                      help="search budget (default 30). Finish the current step and check answers before saving")

@@ -269,7 +269,7 @@ def bundle(src, dst, lengths, model_type, signature, axes, inputs):
         source.model.signatureDefs.sort(key=lambda s: name(s.signatureKey) != key)
         notes = set()
         added = {f"{prefix}{n}": (key, {old: n}) for n in lengths}
-        add_forms(source, added, axes=axes, notes=notes)
+        plans = add_forms(source, added, axes=axes, notes=notes)
         forms = list(source.signatures)
         # A cut only appends buffers. Relink untouched weights to their
         # original regions instead of copying and externalizing them again.
@@ -315,11 +315,13 @@ def bundle(src, dst, lengths, model_type, signature, axes, inputs):
         limits = {}
         for length in lengths:
             label = f"{prefix}{length}"
+            plan = plans[label]
             samples, sample = form_cases(base.signatures[key], selected, length, len(lengths) > 1)
             _verify(checked, checked.signatures[label], sample)
             if samples:
-                rows = compare_cut(base, checked, samples, key, target=label, primary=old)
-                limit = limit_on_cases(base, checked, key, old, length, axes, samples, rows, MIN_DB, target=label)
+                rows = compare_cut(base, checked, samples, key, target=label, primary=old, linked=plan.linked)
+                limit = limit_on_cases(base, checked, key, old, length, plan.axes, samples, rows, MIN_DB,
+                                       target=label, lengths=plan.lengths, linked=plan.linked)
                 if not limit:
                     _mismatch(length, rows)
                 limits[label] = limit
@@ -328,8 +330,9 @@ def bundle(src, dst, lengths, model_type, signature, axes, inputs):
             else:
                 if cases:
                     notes.add(f"No supplied inputs fit {label}. Checked on random inputs.")
-                rows, decided = compare_on_random_inputs(base, checked, key, old, axes,
-                                                         (length, length), MIN_DB, target=label)
+                rows, decided = compare_on_random_inputs(base, checked, key, old, plan.axes,
+                                                         (length, length), MIN_DB, target=label, lengths=plan.lengths,
+                                                         linked=plan.linked)
                 if rows and not passes(rows, MIN_DB):
                     _mismatch(length, rows)
                 if not rows or not decided:

@@ -5,7 +5,7 @@ import pytest
 from ai_edge_litert import schema_py_generated as S
 
 from faster_tflite.cli import main
-from faster_tflite.cut import regroup
+from faster_tflite.cut import Uneven, regroup
 from faster_tflite.model import Model, shape, write_verified
 
 from test_tool import Builder
@@ -121,12 +121,17 @@ def test_cut_arguments(tmp_path, capsys):
     ((1, 3, 512, 256), (1, 1, 1536, 256), (1, 3, 128, 256), (1, 1, 384, 256)),
     ((1, 4, 128, 256), (1, 2, 256, 256), (1, 4, 32, 256), (1, 2, 64, 256)),
     ((2048,), (8, 256), (1024,), (4, 256)),
-    ((1, 512, 256), (1, 2, 256, 256), (1, 128, 256), None),
     ((6, 4), (4, 6), (3, 4), None),
 ])
 def test_regroup(before, after, now, expected):
     found = regroup(before, after, now)
     assert (found and found[0]) == expected
+
+
+def test_regroup_names_the_entries_left_over():
+    with pytest.raises(Uneven) as caught:
+        regroup((1, 512, 256), (1, 2, 256, 256), (1, 128, 256))
+    assert (caught.value.left, caught.value.group) == (128, 256)
 
 
 def small_graph(tmp_path, dims=(8,), dtype=S.TensorType.FLOAT32):
@@ -166,6 +171,18 @@ def answer(path, values):
     signature = model.signatures["main"]
     outputs = CpuRunner(model, signature).call({"x": np.asarray(values)})
     return [outputs[label] for label in signature.outputs]
+
+
+def test_the_full_table_does_not_stay_in_the_file(tmp_path):
+    _, x, const, add, files = small_graph(tmp_path, (8, 8))
+    table = const("table", np.arange(64).reshape(8, 8), S.TensorType.FLOAT32)
+    src, dst = files(add(B.ADD, [x, table], (8, 8), S.AddOptionsT()))
+    assert try_cut(src, dst, "8=4", "--axis", "x:0", "x:1") == 0
+    model = Model(dst).model
+    graph = model.subgraphs[0]
+    read = {i for op in graph.operators for i in op.inputs}
+    stored = {i for i, t in enumerate(graph.tensors) if model.buffers[t.buffer].data is not None}
+    assert stored == read - set(graph.inputs)
 
 
 def test_cut_square_mask_both_axes_and_transposed_table(tmp_path, capsys):

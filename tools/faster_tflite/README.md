@@ -79,7 +79,7 @@ uv run faster.py cut matcha_textenc_fp16.tflite text.tflite 256=128,64
 uv run faster.py time text.tflite
 ```
 
-An entry is a symbol or token for text, a sample or frame for sound. If `cut` refuses a length, try another one near it, such as a multiple of 8. Each form is named after the length up to which it is right, here `256`, `128` and `64`. With one new length, as in `256=64`, the new file holds only the shorter form; `join NEW 256=OLD 64=SHORT` puts both into one. `256=64 32=16` shortens two lengths at once, and `--forms forms.json` takes other combinations, such as `{"short": {"256": 64, "32": 16}}`. If a model is published as one file for each length, `join` alone helps: the four `_fp16` files of [hs-embed-1](https://huggingface.co/litert-community/hs-embed-1) (64, 128, 256 and 512 tokens) take 899 MB, and the joined file takes 228 MB. On the CPU of the Mac above, its form for 64 tokens takes 2.8 ms and the one for 512 takes 17.8 ms.
+An entry is a symbol or token for text, a sample or frame for sound. Some models work on groups of entries, so only some lengths fit. If yours does not, `cut` names the nearest ones that do. Some models take the same sequence at several rates, such as 1,600 frames with masks for 796 and 398 steps. Give `cut` the length that `look` names: it shortens the others with it and prints them. Each form is named after the length up to which it is right, here `256`, `128` and `64`. With one new length, as in `256=64`, the new file holds only the shorter form; `join NEW 256=OLD 64=SHORT` puts both into one. `256=64 32=16` shortens two lengths at once, and `--forms forms.json` takes other combinations, such as `{"short": {"256": 64, "32": 16}}`. If a model is published as one file for each length, `join` alone helps: the four `_fp16` files of [hs-embed-1](https://huggingface.co/litert-community/hs-embed-1) (64, 128, 256 and 512 tokens) take 899 MB, and the joined file takes 228 MB. On the CPU of the Mac above, its form for 64 tokens takes 2.8 ms and the one for 512 takes 17.8 ms.
 
 **A text embedding model in a `.litertlm` file.** `bundle OLD NEW --lengths 16,32 --model-type text_encoder` adds the shorter forms inside the file and leaves the other parts as they are. LiteRT-LM 0.21.0 then uses the shortest form that fits, without a change in the app.
 
@@ -118,7 +118,7 @@ If `look` or the command itself asks for `--rows`, add it. With or without it, y
 ## Before you use the new file
 
 - `cut` compares the two forms on random inputs, once with the shorter form full and once with a quarter of it empty. The empty rest is filled with zeros, except in masks, and the answers for it do not count. If the random inputs show no length up to which both agree, the new file gets `.unchecked` into its name. Then run `cut` again with [inputs of your own](#inputs-of-your-own).
-- `cut` refuses many files and says why, for example when trained weights lie along the length. Of the 156 files from our own model pages that we tried at half their length, 68 got a shorter form that passed.
+- `cut` refuses many files and says why, for example when trained weights lie along the length. Of the 156 files from our own model pages that we tried at about half their length, 87 got a shorter form that passed.
 - A model that averages over the padding, as one part of Matcha-TTS does (see above), answers differently in a shorter form. `auto` then leaves that form out and prints the command that makes it. Compare both forms with the original model.
 - Some models look past the end of the input, for example with convolutions, so a short form can be right only until it is nearly full. `cut` looks for that limit by repeating the entries of your longest input that agrees, or with random inputs if you give none. For a form of 128 of the last part of Matcha-TTS it prints `USE IT UP TO 121 REAL ENTRIES`. Give the form that number as its name in `join`, so that `pick` uses it as the limit; its inputs still hold 128. `auto`, and `cut` with several lengths, give the name by themselves.
 - `check OLD NEW` compares two files with the same shapes: the new one on a CPU, or with `--backend gpu16` on your GPU, against the old one on the CPU. If the old file already computes with weights of 8 bits or less, it can give one answer on a CPU with XNNPACK and another one without it. On a CPU, `check`, `auto`, `cut` and most other commands then compare the old and the new file both ways. By default, an app uses XNNPACK, so it is enough if they agree within the usual limit there. If they do not, they must agree within that limit without XNNPACK, and with XNNPACK they may differ up to twice as much as the old file's own two answers do. The commands print the dB of the better comparison. `check` runs where the tool runs, so for a phone, test the new file in the app itself. Always try the whole app: a small difference can turn a close decision or grow in the next part.
@@ -167,7 +167,7 @@ for name, layers in layout("rows.tflite")["signatures"].items():
 
 ## Inputs of your own
 
-`fit16`, `norm` and the limits in `look` need real inputs, and `auto`, `cut` and `cpu16` are surer with them. Save each as an NPZ file, with the input names that `look` prints. For shorter forms in `auto` and `cut`, fill each input up to the old length as your app does, and add `valid`, the number of real entries, to compare only up to there. An output that grows in proportion to the input, such as the sound samples of a vocoder, is compared up to the same moment. With two lengths at once, `valid` counts the first one in the command.
+`fit16`, `norm` and the limits in `look` need real inputs, and `auto`, `cut` and `cpu16` are surer with them. Save each as an NPZ file, with the input names that `look` prints. For shorter forms in `auto` and `cut`, fill each input up to the old length as your app does, and add `valid`, the number of real entries, to compare only up to there. An output that grows in proportion to the input, such as the sound samples of a vocoder, is compared up to the same moment. With several lengths or rates, `valid` counts the entries of the first length in the command. For `auto`, that is the one that `look` names after `cut can shorten`. If `look` names several for one signature, make the shorter forms with `cut`, because `auto` takes the same `valid` for each of them.
 
 ```python
 import numpy as np
@@ -181,7 +181,7 @@ np.savez("case.npz", args_0=x, args_1=mask, valid=41)
 
 Then add `--inputs case.npz` to the command, or a folder of such files. For a file with several signatures, put the signature before the input name, as in `64/x`, or choose one with `--signature` in `cut` and as `FILE:NAME` in `check` and `time`.
 
-If an input has the old length on two axes, `cut` stops and tells you to use `--axis`. Name the axes of every input that holds the length, counted from 0: `--axis args_0:1 args_1:2`.
+If an input has the old length on two axes, `cut` stops and asks for `--axis`, with an example if it finds axes that fit. Name the axes of every input that holds the length, counted from 0: `--axis args_0:1 args_1:2`.
 
 ## Several files that feed each other
 
@@ -201,7 +201,7 @@ uv run faster.py fit16 A.tflite B.tflite --links links.json --inputs-dir cases/ 
 
 | | |
 |---|---|
-| `auto FILE --out DIR` | tries changes for your backend, checks and times each change, and writes the best file. `--backend`, `--inputs`, `--minutes`; `--check-inputs` for inputs that the repairs must not see; `--shortest 32` ends the shorter forms there |
+| `auto FILE --out DIR` | tries changes for your backend, checks and times each change, and writes the best file. `--backend`, `--threads`, `--inputs`, `--minutes`; `--check-inputs` for inputs that the repairs must not see; `--shortest 32` ends the shorter forms there |
 | `look FILE` | inputs, operators, weights, and what may help. With `--inputs`: which steps go over the limit of 16-bit floats. With `--operators`: every step |
 | `cut OLD NEW 256=128,64` | shorter forms in one file with the old one |
 | `join NEW NAME=FILE ...` | several forms in one file; equal weights are stored once |

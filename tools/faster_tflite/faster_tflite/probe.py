@@ -5,6 +5,7 @@ from pathlib import Path
 
 import numpy as np
 
+from .accept import rate_entries
 from .model import OP, TYPE, Error, code, items, name, shape
 from .runtime import NUMPY_TYPES, Case
 from .transforms import constant
@@ -117,16 +118,50 @@ def mask_inputs(graph, signature, moved, indices):
     return named or (bare if data - bare or moved.keys() & indices else set())
 
 
-def random_cases(source, signature, moved, fills, *, additive=False, seed=0, ranges=None, capacities=None):
+def mask_values(model, graph):
+    """Recognize (1 - mask) * penalty and 1 + mask * scale, including unnamed masks."""
+    origins = {i: i for i in graph.inputs}
+    inverse, scaled, binary, hidden = {}, {}, set(), {}
+    for op in graph.operators:
+        kind = code(model.operatorCodes[op.opcodeIndex])
+        if kind not in (OP.RESHAPE, OP.TRANSPOSE, OP.MUL, OP.SUB, OP.ADD):
+            continue
+        a, out = op.inputs[0], op.outputs[0]
+        if kind in (OP.RESHAPE, OP.TRANSPOSE):
+            if a in origins:
+                origins[out] = origins[a]
+            continue
+        b = op.inputs[1]
+        if kind == OP.SUB or constant(model, graph.tensors[a]):
+            a, b = b, a
+        t = graph.tensors[b]
+        if t.type != TYPE.FLOAT32 or prod(shape(t)) != 1 or not constant(model, t):
+            continue
+        value = float(np.frombuffer(model.buffers[t.buffer].data, "<f4")[0])
+        if kind == OP.SUB and value == 1 and a in origins:
+            inverse[out] = origins[a]
+        elif kind == OP.MUL and value <= -100 and a in inverse:
+            binary.add(inverse[a])
+        elif kind == OP.MUL and 0 < value <= .01 and a in origins:
+            scaled[out] = origins[a], value
+        elif kind == OP.ADD and value == 1 and a in scaled:
+            index, scale = scaled[a]
+            hidden[index] = -1 / scale
+    return binary, hidden
+
+
+def random_cases(source, signature, moved, fills, *, additive=False, seed=0, ranges=None, capacities=None, linked=()):
     """One case per number of real entries in `fills`, padded with zeros to the full length.
 
     `moved` = {input: axes that carry the length}. A mask is one on the real entries and zero on the padding, or with
-    `additive` zero on the real entries and a large negative number on the padding. `ranges` = what index_ranges finds.
+    `additive` zero on the real entries and a large negative number on the padding. Where the model shows which kind
+    it takes, the mask is of that kind. `ranges` = what index_ranges finds.
     """
     graph = source.model.subgraphs[signature.graph]
     (sizes, unknown), cases = ranges or index_ranges(source.model, graph), []
     masks = mask_inputs(graph, signature, moved, sizes.keys() | unknown)
-    binary = binary_inputs(source.model, graph, signature) - sizes.keys() - unknown
+    flags, hidden = mask_values(source.model, graph) if moved else (set(), {})
+    binary = (binary_inputs(source.model, graph, signature) | flags) - sizes.keys() - unknown
     prefix = f"{signature.key}/" if "valid" in signature.inputs else ""  # apart from the number of real entries
     for trial, valid in enumerate(fills):
         rng, values = np.random.default_rng(seed + trial), {"valid": np.array(valid)}
@@ -139,12 +174,15 @@ def random_cases(source, signature, moved, fills, *, additive=False, seed=0, ran
             # length controls valid and any search for a lookahead limit.
             primary = next(iter(capacities)) if capacities else None
             limits = {a: capacities[dims[a]] if capacities and dims[a] != primary else valid for a in axes}
+            for a in axes:
+                if dims[a] in linked:
+                    limits[a] = max(1, rate_entries(valid, primary, capacities[primary], dims[a], limits[a])[1])
             real = tuple(slice(limits.get(axis)) for axis in range(len(dims)))
             value = np.zeros(dims, dtype)
             size = value[real].shape
             if i in masks:
-                if additive and dtype.kind == "f":
-                    value.fill(HIDDEN)
+                if (i in hidden or additive and i not in flags) and dtype.kind == "f":
+                    value.fill(hidden.get(i, HIDDEN))
                     # A square additive attention mask hides keys, including
                     # for padded queries. Do not mask an entire softmax row.
                     value[tuple(slice(limits[max(axes)]) if a == max(axes) else slice(None)

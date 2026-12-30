@@ -8,18 +8,23 @@ from collections import Counter
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import copy, deepcopy
+from dataclasses import dataclass
+from functools import partial
 from math import prod
 from pathlib import Path
 
 import numpy as np
 from flatbuffers import flexbuffers
 
+from . import relative
 from .model import (
     OP, TYPE, Error, Model, append_buffer, append_tensor, fixed, items, name, op_name, operation, schema,
     shape, small_weights, staging, storage, write_verified,
 )
-from .accept import CutComparison, Gate, nonfinite, passes, probe_ranges, random_gate, settled, verify as verify_outputs, worst_db
-from .probe import mask_inputs, random_cases
+from .accept import (
+    CutComparison, Gate, nonfinite, passes, probe_ranges, random_gate, rate_entries, settled, verify as verify_outputs, worst_db,
+)
+from .probe import mask_inputs, mask_values, random_cases
 from .runtime import NUMPY_TYPES, Case, CpuRunner, input_values, load_cases, matched
 from .transforms import _check_sidecars, _retain_subgraphs, constant, isolate_signatures, subgraph_references, sum_means
 
@@ -58,6 +63,26 @@ def whole_numbers(value):
     return [value] if type(value) is int else []
 
 
+class Uneven(Error):
+    """The new length leaves `left` entries over where the model folds an axis into groups of `group`.
+
+    The axis has `before` entries in the full form and `now` in the shorter one. It can run at another rate than
+    the input.
+    """
+
+    def __init__(self, message, left, group, before, now):
+        super().__init__(message)
+        self.left, self.group, self.before, self.now = left, group, before, now
+
+    def distance(self, old, new, up):
+        """How far the input length must move from `new`, at least, until the axis can fill whole groups."""
+        entries = self.group - self.left if up else self.left
+        if (self.before, self.now) == (old, new):
+            return entries
+        # At an unknown rate, a step of d moves the axis by at most the ceiling of d * (before - now + 1) / (old - new).
+        return (entries - 1) * (old - new) // (self.before - self.now + 1) + 1
+
+
 def regroup(before, after, now):
     """Follow a reshape `before -> after` whose source is now `now`.
 
@@ -88,7 +113,7 @@ def regroup(before, after, now):
             own = [m for m in pieces if low <= m < low * before[k]]
             rest = prod(pieces[m][0] for m in own[:-1])
             if now[k] % rest:
-                return None
+                raise Uneven("Choose a length that fills whole groups", now[k] % rest, rest, before[k], now[k])
             pieces[own[-1]] = pieces[own[-1]][0], now[k] // rest  # the outermost piece of the axis shrinks
         for k in b:
             low = inside(after, b, k)
@@ -107,6 +132,14 @@ def has_gaps(pieces):
         if old != new and any(n > 1 for _, n in pieces[:at]):
             return True
     return False
+
+
+class InputLength(Error):
+    """A join needs an axis of an input that the command left alone."""
+
+    def __init__(self, message, index, axis, size):
+        super().__init__(message)
+        self.index, self.axis, self.size = index, axis, size
 
 
 class CallerTable(Exception):
@@ -132,6 +165,11 @@ class Cutter:
         self.new = list(self.old)
         self.made = {int(i): op for op in self.graph.operators for i in items(op.outputs)}
         self.tables, self.ops, self.copied, self.notes, self.operands = {}, [], set(), [], 0
+        self.reader = dict.fromkeys(self.graph.outputs)
+        for op in self.graph.operators:
+            for i in items(op.inputs):
+                self.reader[i] = None if i in self.reader else op
+        self.replaced = set()
         self.warnings = {}
         self.op = self.where = None
 
@@ -169,20 +207,26 @@ class Cutter:
         return index
 
     def keep_first(self, index, axis, size, pieces=None):
+        return self.keep(index, axis, size, pieces=pieces)
+
+    def keep(self, index, axis, size, *, pieces=None, window=None):
         """Copy the part of a table that this reader uses."""
         if self.new[index][axis] == size:
             return index
         dims = list(self.new[index])
         dims[axis] = size
-        key = (index, tuple(dims), pieces)
+        key = (index, tuple(dims), pieces, window)
         if key in self.tables:
             return self.tables[key]
         tensor = self.graph.tensors[index]
         tag = f"{name(tensor.name)}/first_{size}"
+        if window:
+            tag = f"{name(tensor.name)}/relative_{window.start}_{size}"
         if index in self.graph.inputs:
             if self.nested:
                 raise CallerTable(list(self.graph.inputs).index(index), axis, size)
-            raise Error(f"{self.where} needs another axis of input {name(tensor.name)!r} shortened with --axis")
+            raise InputLength(f"{self.where} needs another axis of input {name(tensor.name)!r} shortened with --axis",
+                              index, axis, size)
         q = tensor.quantization
         if q is not None and len(items(q.scale)) > 1 and q.quantizedDimension == axis:
             raise Error(f"{self.where} reads a table quantized along its length")
@@ -200,18 +244,23 @@ class Cutter:
                 if not np.all(blocks == first):
                     raise Error(f"{self.where} would cut the wrong entries of a folded table")
                 part = np.ascontiguousarray(blocks[(slice(None),) * (axis+1) + (slice(width[1]),)])
+            elif window:
+                part = window.crop(data, axis)
             else:
                 part = np.ascontiguousarray(data[(slice(None),) * axis + (slice(size),)])
             result = self.tensor(tag, tensor.type, dims, append_buffer(self.model, part))
-            self.notes.append(f"kept the first {size} of {self.new[index][axis]} entries of {name(tensor.name)[-60:]} {self.new[index]}")
+            kept = f"the first {size} of {self.new[index][axis]} entries"
+            if window:
+                kept = f"columns {window.start} to {window.start + window.size - 1} of {window.width}"
+            self.notes.append(f"kept {kept} of {name(tensor.name)[-60:]} {self.new[index]}")
         else:
-            result = self.copy_table(index, axis, size, dims, tag)
+            result = self.copy_table(index, axis, size, dims, tag, window)
         self.graph.tensors[result].quantization = q
         self.old[result] = self.old[index]
         self.tables[key] = result
         return result
 
-    def copy_table(self, index, axis, size, dims, tag):
+    def copy_table(self, index, axis, size, dims, tag, window):
         """Copy only through operators that keep the same entries when cropped."""
         first = f"{self.where} cannot trace the length through {name(self.graph.tensors[index].name)[-60:]} {self.old[index]}"
         op = self.made.get(index)
@@ -221,7 +270,7 @@ class Cutter:
         ins = list(map(int, op.inputs))
         version = self.model.operatorCodes[op.opcodeIndex].version
         if kind in UNARY:
-            ins[0] = self.keep_first(ins[0], axis, size)
+            ins[0] = self.keep(ins[0], axis, size, window=window)
         elif kind in BROADCAST - {"SELECT"} or kind == "BROADCAST_TO":
             if kind == "BROADCAST_TO":
                 self.replace(1, dims, ins)
@@ -230,12 +279,30 @@ class Cutter:
                 if own >= 0 and self.new[i][own] != 1:
                     ins[p] = self.keep_first(i, own, size)
         elif kind == "TRANSPOSE":
-            ins[0] = self.keep_first(ins[0], self.integers(ins[1])[axis], size)
+            ins[0] = self.keep(ins[0], self.integers(ins[1])[axis], size, window=window)
+        elif window and kind == "FULLY_CONNECTED" and axis == len(dims) - 1:
+            for p in range(1, len(ins)):
+                if ins[p] >= 0:
+                    ins[p] = self.keep(ins[p], 0, size, window=window)
+        elif window and kind in {"RESHAPE", "FULLY_CONNECTED"}:
+            before, after = self.new[ins[0]], self.new[index]
+            if kind == "FULLY_CONNECTED":
+                before, after = before[:-1], after[:-1]
+            found = window.through_view(before, after, axis)
+            if found is None:
+                raise Error(first)
+            own, count, view = found
+            ins[0] = self.keep(ins[0], own, count, window=view)
+            if kind == "RESHAPE":
+                ins, options, version = ins[:1], schema.ReshapeOptionsT(newShape=dims), 1
         elif kind in RESHAPE:
             if len(ins) > 1 and ins[1] >= 0:
                 self.integers(ins[1])
             before = self.new[ins[0]]
-            target = regroup(self.new[index], before, dims)
+            try:
+                target = regroup(self.new[index], before, dims)
+            except Uneven:
+                target = None
             if target is None or any(has_gaps(a) for a in target[1]):
                 raise Error(first)
             for a, (old, new) in enumerate(zip(before, target[0])):
@@ -262,6 +329,39 @@ class Cutter:
         self.made[result] = copy
         self.copied.add(id(op))
         return result
+
+    def fixed_table(self, index):
+        if index in self.graph.inputs:
+            return False
+        op = self.made.get(index)
+        if op is None:
+            return constant(self.model, self.graph.tensors[index])
+        return (op_name(self.model, op) in {"DEQUANTIZE", "FULLY_CONNECTED", "RESHAPE", "TRANSPOSE"}
+                and all(self.fixed_table(i) for i in op.inputs if i >= 0))
+
+    def relative_positions(self, result):
+        op = self.op
+        out, table = op.outputs[0], op.inputs[1]
+        length, width = self.old[out][-2:]
+        size = result[-2]
+        if size >= length:
+            return False
+        found = relative.block(self, out)
+        if not found:
+            return False
+        path, (center, sign) = found
+        if any(map(has_gaps, self.factors(op.inputs[0]))):
+            raise Error(f"{self.where} takes the distance between entries, and shortening removes some between them")
+        if result[:-2] != self.old[out][:-2] or not self.fixed_table(table):
+            raise Error(f"{self.where} needs a fixed relative position table and batch")
+        # For an even table keep the spare column on its original side.
+        span = 2 * size - width % 2
+        start = center - size + 1 - int(width % 2 == 0 and center >= length)
+        axis = len(self.old[table]) - (2 if op.builtinOptions.adjY else 1)
+        op.inputs[1] = self.keep(table, axis, span, window=relative.Window(width, start, span, sign < 0))
+        offset = center - start if sign > 0 else start + span - 1 - center
+        relative.rewrite(self, path, size, span, offset)
+        return True
 
     # shapes
     def merge(self, positions, skip=()):
@@ -317,9 +417,13 @@ class Cutter:
             return x[0]
         if kind in RESHAPE:
             pieces = [piece for axis in self.factors(op.inputs[0]) for piece in axis]
-            found = regroup([o for o, _ in pieces], out, [n for _, n in pieces])
+            message = f"{self.where} folds the length into another axis ({was[0]} to {out})"
+            try:
+                found = regroup([o for o, _ in pieces], out, [n for _, n in pieces])
+            except Uneven as error:
+                raise Uneven(message, error.left, error.group, error.before, error.now) from None
             if found is None:
-                raise Error(f"{self.where} folds the length into another axis ({was[0]} to {out})")
+                raise Error(message)
             result, self.parts[op.outputs[0]] = found
             if kind == "RESHAPE":
                 if len(op.inputs) > 1 and op.inputs[1] >= 0:
@@ -351,6 +455,10 @@ class Cutter:
             contract = -2 if flip[0] else -1, -1 if flip[1] else -2
             inner = tuple(d[a] for d, a in zip(x, contract))
             if inner[0] != inner[1]:
+                for p, axis in enumerate(contract):
+                    i = op.inputs[p]
+                    if i in self.graph.inputs and inner[p] == was[p][axis] > inner[1-p]:
+                        raise InputLength(str(self.trained_weights()), i, axis % len(x[p]), inner[1-p])
                 raise self.trained_weights()
             summed = [self.factors(i)[a] for i, a in zip(op.inputs, contract)]
             if summed[0] != summed[1] and any(map(has_gaps, summed)):
@@ -722,6 +830,8 @@ class Cutter:
         for index, dims in inputs.items():
             self.new[index] = dims
         for number, op in enumerate(self.graph.operators):
+            if id(op) in self.replaced:
+                continue
             self.op, kind = op, op_name(self.model, op)
             self.where = f"Operator {number} ({kind})"
             op.inputs = [int(i) for i in items(op.inputs)]
@@ -738,6 +848,8 @@ class Cutter:
             ):
                 self.warn("uses a folded axis where shortening removes entries between the ones it keeps")
             result = self.shape_after(kind)
+            if kind == "BATCH_MATMUL" and self.relative_positions(result):
+                continue
             for i, index in enumerate(op.outputs):
                 self.new[index] = tuple(int(d) for d in (result[i] if isinstance(result, list) else result))
             if kind in UNARY | BROADCAST | NORMALIZE | {"TRANSPOSE", "BATCH_MATMUL", "CUMSUM", "REVERSE_V2"}:
@@ -756,6 +868,10 @@ class Cutter:
                 kept.append(op)
                 needed.update(items(op.inputs))
         self.graph.operators = kept[::-1]
+        # A table that no operator reads any more would otherwise keep its buffer alive.
+        for index, tensor in enumerate(self.graph.tensors):
+            if index not in needed and constant(self.model, tensor):
+                tensor.buffer = 0
         for tensor, dims in zip(self.graph.tensors, self.new):
             if dims != shape(tensor):
                 if len(items(tensor.shapeSignature)):
@@ -805,13 +921,17 @@ def _changes(source, sig, lengths, axes):
     return {i: tuple(dims) for i, dims in changes.items()}, moved
 
 
+def _signature_key(source, signature):
+    if signature is None and len(source.signatures) == 1:
+        return next(iter(source.signatures))
+    if signature not in source.signatures:
+        raise Error(f"Choose one signature of {', '.join(source.signatures)}")
+    return signature
+
+
 def _shorten(source, old, new, signature, axes, *, preview=False, lengths=None):
     _check_sidecars(source.model)
-    if signature is None and len(source.signatures) > 1:
-        raise Error(f"Choose one signature of {', '.join(source.signatures)}")
-    if signature is not None and signature not in source.signatures:
-        raise Error(f"Choose one signature of {', '.join(source.signatures)}")
-    key = signature or next(iter(source.signatures))
+    key = _signature_key(source, signature)
     if not 0 < new < old:
         raise Error("Choose a new length between zero and the old one")
     if not preview:
@@ -819,11 +939,8 @@ def _shorten(source, old, new, signature, axes, *, preview=False, lengths=None):
         if subgraph_users(source.model, source.signatures[key].graph):
             raise Error("The selected graph is also used by another operator")
     chosen = source.signatures[key]
-    changes, moved = _changes(source, chosen, lengths or {old: new}, axes)
+    changes, _ = _changes(source, chosen, lengths or {old: new}, axes)
     work = Cutter(source.model, chosen.graph, preview=preview)
-    if not lengths and axes is None and len(moved) > 1:
-        selected = ", ".join(f"{label}:{axis}" for label, i in chosen.inputs.items() if i in moved for axis in sorted(moved[i]))
-        work.notes.append(f"Shortening {selected} because each axis has {old} entries.")
     work.run(changes)
     return chosen, work
 
@@ -844,6 +961,91 @@ def _lengths(old):
         p += 1
 
 
+def _linked(source, old, new, signature, axes):
+    """Retry from the original graph so a newly discovered input changes all its readers."""
+    lengths = {old: new}
+    selected = {label: list(positions) for label, positions in (axes or {}).items()}
+    while True:
+        try:
+            _shorten(source, old, new, signature, selected or None, preview=True, lengths=lengths)
+            return lengths, selected
+        except InputLength as need:
+            sig = source.signatures[signature or next(iter(source.signatures))]
+            graph = source.model.subgraphs[sig.graph]
+            label = next(k for k, i in sig.inputs.items() if i == need.index)
+            size = shape(graph.tensors[need.index])[need.axis]
+            if (size == old or lengths.get(size, need.size) != need.size
+                    or need.axis in selected.get(label, ()) or not 0 < need.size < size):
+                raise
+            lengths[size] = need.size
+            selected.setdefault(label, []).append(need.axis)
+
+
+def axis_labels(axes):
+    return [f"{key}:{axis}" for key, positions in axes.items() for axis in positions]
+
+
+@dataclass
+class CutPlan:
+    lengths: dict
+    axes: dict | None
+    linked: tuple = ()
+
+
+def _resolve(source, signature, lengths, axes, notes):
+    """Keep the request separate from the axes needed to carry it out."""
+    old, new = next(iter(lengths.items()))
+    sig = source.signatures[_signature_key(source, signature)]
+    if len(lengths) > 1:
+        _, moved = _changes(source, sig, lengths, axes)
+        return CutPlan(lengths, axes, _confirmed_links(source, sig, old, lengths, moved))
+    try:
+        sizes, selected = _linked(source, old, new, signature, axes)
+    except Error as error:
+        advice = _advice(source, old, new, signature, axes, error)
+        if advice:
+            raise Error(f"{error}. {advice}") from error
+        raise
+    graph = source.model.subgraphs[sig.graph]
+    if axes is None:
+        same = [f"{label}:{axis}" for label, i in sig.inputs.items()
+                for axis, size in enumerate(shape(graph.tensors[i])) if size == old]
+        if len(same) > 1:
+            notes.append(f"Shortening {', '.join(same)} because each axis has {old} entries.")
+    if len(sizes) == 1:
+        return CutPlan(lengths, axes)
+    partners = {a: [] for a in sizes if a != old}
+    for label, positions in selected.items():
+        dims = shape(graph.tensors[sig.inputs[label]])
+        for axis in positions:
+            if dims[axis] != old:
+                partners[dims[axis]].append(f"{label}:{axis}")
+    pairs = ", ".join(f"{a}={sizes[a]} ({', '.join(labels)})" for a, labels in partners.items())
+    notes.append(f"Also shortening {pairs} because the model joins them with the first length.")
+    return CutPlan(sizes, selected, tuple(partners))
+
+
+def _nearest(source, old, new, signature, axes, up=False, *, floor=0):
+    """The nearest length to `new` that fills the groups into which the model folds it, or None."""
+    for attempt in range(32):
+        if not 0 < new < old or (attempt and new <= floor):
+            return None
+        try:
+            return _linked(source, old, new, signature, axes)
+        except Uneven as error:
+            distance = error.distance(old, new, up)
+            new += distance if up else -distance
+        except Exception:
+            return None
+    return None
+
+
+def fitting(source, old, new, *, signature, axes):
+    """The longest length up to `new` that fits, or `new` itself if none above half of it does."""
+    found = _nearest(source, old, new, signature, axes, floor=new // 2)
+    return found[0][old] if found else new
+
+
 def _choices(axes, old):
     repeated = [k for k in axes if len(axes[k]) > 1]
     for new in _lengths(old):
@@ -857,14 +1059,21 @@ def _choices(axes, old):
 
 
 def suggestions(source):
+    """Only independent lengths can also be tried together."""
+    for signature, lengths, _, required in cut_commands(source):
+        old, new = next(iter(lengths.items()))
+        yield signature, old, new, required, len(lengths) > 1
+
+
+def cut_commands(source):
     """Preview signatures whose graphs are used only by the selected signature."""
     counts = Counter(signature.graph for signature in source.signatures.values())
     referenced = {number for graph in source.model.subgraphs for op in graph.operators
                   for number in subgraph_references(op)}
     for signature in source.signatures.values():
         if counts[signature.graph] == 1 and signature.graph not in referenced:
-            for old, new, axes, explicit in _suggestions_for_signature(source, signature):
-                yield signature, old, new, axes, explicit
+            for lengths, axes, required in _suggestions_for_signature(source, signature):
+                yield signature, lengths, axes, required
 
 
 def _suggestions_for_signature(source, signature):
@@ -893,20 +1102,51 @@ def _suggestions_for_signature(source, signature):
                 return
     for old, axes in sorted(sizes.items()):
         for new, choice, explicit in _choices(axes, old):
-            try:
-                _shorten(source, old, new, signature.key, choice if explicit else None, preview=True)
-            except Exception:
-                # A failed shape rule must not interrupt inspection of the rest of the model.
-                continue
-            yield old, new, choice, explicit
-            break
+            # A failed shape rule must not interrupt inspection of the rest of the model.
+            found = _nearest(source, old, new, signature.key, choice if explicit else None, floor=old // 8)
+            if found:
+                lengths, selected = found
+                if len(lengths) > 1:
+                    _, moved = _changes(source, signature, lengths, selected)
+                    labels = {k: sorted(moved[i]) for k, i in signature.inputs.items() if i in moved}
+                else:
+                    labels = choice
+                yield lengths, labels, choice if explicit else None
+                break
+
+
+def _advice(source, old, new, signature, axes, error):
+    """What to write instead of a refused cut, tried on the shapes of the model."""
+    key = signature or next(iter(source.signatures))
+    if key in source.signatures and subgraph_users(source.model, source.signatures[key].graph):
+        return None  # `cut` can refuse every length of such a graph
+    if isinstance(error, (InputLength, Uneven)):
+        near = set()
+        for up in (False, True):
+            found = _nearest(source, old, new, signature, axes, up)
+            if found:
+                near.add(found[0][old])
+        if near:
+            return f"{' or '.join(map(str, sorted(near)))} would fit"
+    if axes is None and key in source.signatures:
+        for lengths, _, required in _suggestions_for_signature(source, source.signatures[key]):
+            if old == next(iter(lengths)) and required:
+                return "For example: --axis " + " ".join(axis_labels(required))
+    return None
 
 
 def cut(src, dst, old, new, signature=None, axes=None, *, lengths=None, cases=(), undecided=None):
     """Write `src` with its length `old` cut to `new`. `axes` = {input: [axis, ...]} when `old` also names another size."""
-    source = Model(src)
+    source = _model(src)
     selected = matched(source, cases) if cases else {}
-    chosen, work = _shorten(source, old, new, signature, axes, lengths=lengths)
+    notes = []
+    plan = _resolve(source, signature, lengths or {old: new}, axes, notes)
+    if isinstance(src, Model):
+        # The caller still needs the original graph to compare the two forms.
+        src = src.path
+        source = Model(src)
+    chosen, work = _shorten(source, old, new, signature, plan.axes,
+                            lengths=plan.lengths if len(plan.lengths) > 1 else None)
     _, sample = form_cases(chosen, selected, new, False)
     graph = work.graph
     # Graphs that no signature reaches would still be compiled at load time, so they are left out.
@@ -923,7 +1163,8 @@ def cut(src, dst, old, new, signature=None, axes=None, *, lengths=None, cases=()
         size = len(result.data)
     return {"signature": chosen.key, "inputs": {k: shape(graph.tensors[i]) for k, i in chosen.inputs.items()},
             "outputs": {k: shape(graph.tensors[i]) for k, i in chosen.outputs.items()},
-            "operands": work.operands, "tables": len(work.tables), "notes": [*work.notes, *work.warnings.values()], "bytes": size}
+            "operands": work.operands, "tables": len(work.tables), "plan": plan,
+            "notes": [*notes, *work.notes, *work.warnings.values()], "bytes": size}
 
 
 def _verify(source, signature, sample=None):
@@ -972,8 +1213,9 @@ def _model(value):
     return value if isinstance(value, Model) else Model(value)
 
 
-def compare_cut(base, short, cases, signature=None, *, reference=False, answers=None, target=None, primary=None, random=False):
-    """Compare corresponding prefixes. Only proven primary axes may discard padding."""
+def compare_cut(base, short, cases, signature=None, *, reference=False, answers=None, target=None, primary=None,
+                random=False, linked=()):
+    """Compare corresponding prefixes. Independent streams retain their full extent."""
     full, small = _model(base), _model(short)
     key = signature or next(iter(small.signatures))
     left, right = full.signatures[key], small.signatures[target or key]
@@ -983,7 +1225,7 @@ def compare_cut(base, short, cases, signature=None, *, reference=False, answers=
     plain = dual or reference
     runners = CpuRunner(full, left, reference=plain), CpuRunner(small, right, reference=plain)
     fast = (CpuRunner(full, left), CpuRunner(small, right)) if dual else None
-    comparison = CutComparison(full, left, small, right, primary)
+    comparison = CutComparison(full, left, small, right, primary, linked, random)
     rows, gate = [], Gate(None)
 
     for case in (c for given in cases for c in ([given] if isinstance(given, Case) else load_cases([given]))):
@@ -1013,7 +1255,7 @@ def compare_cut(base, short, cases, signature=None, *, reference=False, answers=
     return rows
 
 
-def repeated(source, signature, moved, values, valid, count):
+def repeated(source, signature, moved, values, valid, count, rates=None):
     """The same inputs with `count` real entries: the first `valid` again and again, then the padding as it was.
 
     The kind of the mask, the range of the indices and the size of the numbers stay those of the app. Positions
@@ -1023,13 +1265,19 @@ def repeated(source, signature, moved, values, valid, count):
     for label, i in signature.inputs.items():
         value, axes = values[label], moved.get(i, ())
         for axis in axes:
-            entries = np.arange(value.shape[axis])
-            entries[valid:count] %= valid
+            size = value.shape[axis]
+            start, stop = valid, count
+            if rates and size in rates:
+                start, stop = (rate_entries(n, *rates[size])[0] for n in (valid, count))
+                if not start:
+                    raise ValueError("No real entries to repeat at this rate")
+            entries = np.arange(size)
+            entries[start:stop] %= start
             longer = value.take(entries, axis)
-            line = np.moveaxis(value, axis, 0)[:valid]
-            if len(axes) == 1 < valid and value.dtype.kind in "iu" and np.all(line[1:] == line[:-1] + 1):
-                more = np.arange(valid, count, dtype=value.dtype).reshape(-1, *[1] * (value.ndim - 1))
-                np.moveaxis(longer, axis, 0)[valid:count] = line[:1] + more
+            line = np.moveaxis(value, axis, 0)[:start]
+            if len(axes) == 1 < start and value.dtype.kind in "iu" and np.all(line[1:] == line[:-1] + 1):
+                more = np.arange(start, stop, dtype=value.dtype).reshape(-1, *[1] * (value.ndim - 1))
+                np.moveaxis(longer, axis, 0)[start:stop] = line[:1] + more
             value = longer
         if i not in moved and value.dtype.kind in "iuf" and value.size and np.all(value == valid):
             value = np.full_like(value, count)
@@ -1037,7 +1285,15 @@ def repeated(source, signature, moved, values, valid, count):
     return result
 
 
-def proven_length(base, key, old, new, axes, cases, agreed, *questions, lengths=None):
+def _covered(count, rates):
+    """Up to which length the entries at the other rates were all compared, when a case with `count` real ones agreed."""
+    compared = {size: rate_entries(count, *rate)[0] for size, rate in rates.items()}
+    while count and any(rate_entries(count, *rates[size])[1] > n for size, n in compared.items()):
+        count -= 1
+    return count
+
+
+def proven_length(base, key, old, new, axes, cases, agreed, *questions, lengths=None, linked=()):
     """Up to how many real entries a shorter form is right, and the cases = (name, inputs, real entries) up to there.
 
     `agreed` says for each case whether the answers were the same. A model can look past the end of the input, so a
@@ -1053,36 +1309,38 @@ def proven_length(base, key, old, new, axes, cases, agreed, *questions, lengths=
     if not cases:
         return 0, []
     longest = max(cases, key=entries)
+    # Independent streams have no known real-entry count.
+    rates = {a: (old, new, a, lengths[a]) for a in linked}
     if entries(longest) == beyond - 1:
-        return entries(longest), cases
+        return _covered(entries(longest), rates), cases
     source = _model(base)
     signature = source.signatures[key]
     _, moved = _changes(source, signature, lengths or {old: new}, axes)
-    # Only the first length has a real-entry count. Preserve the other
-    # streams, even if their values happen to equal that count.
+    repeat = partial(repeated, rates=rates) if rates else repeated
     graph = source.model.subgraphs[signature.graph]
     for i, positions in moved.items():
-        moved[i] = {a for a in positions if shape(graph.tensors[i])[a] == old}
+        dims = shape(graph.tensors[i])
+        moved[i] = {a for a in positions if dims[a] == old or dims[a] in rates}
     for agrees in questions:
         most, count = entries(longest), beyond - 1
         while beyond - most > 1:
             try:
                 same = agrees(f"{longest[0]}, repeated to {count} entries",
-                              repeated(source, signature, moved, longest[1], longest[2], count), count)
+                              repeat(source, signature, moved, longest[1], longest[2], count), count)
             except (ValueError, RuntimeError, OverflowError):  # the model does not take this input
                 same = False
             most, beyond = (count, beyond) if same else (most, count)
             count = (most + beyond) // 2
-    return most, cases
+    return _covered(most, rates), cases
 
 
-def same_on_cpu(base, short, signature, min_db, *, target=None, primary=None):
+def same_on_cpu(base, short, signature, min_db, *, target=None, primary=None, linked=()):
     """The question for proven_length whether both forms give the same answers on this CPU."""
     prefix = f"{signature.key}/" if "valid" in signature.inputs else ""
 
     def agrees(name, values, count):
         case = Case(Path(name), {"valid": np.array(count), **{prefix + k: v for k, v in values.items()}})
-        rows = compare_cut(base, short, [case], signature.key, target=target, primary=primary)
+        rows = compare_cut(base, short, [case], signature.key, target=target, primary=primary, linked=linked)
         return passes(rows, min_db)
 
     return agrees
@@ -1093,21 +1351,38 @@ def _agreements(rows, signature, min_db):
     return [passes(rows[i:i + size], min_db) for i in range(0, len(rows), size)]
 
 
-def limit_on_cases(base, short, key, old, new, axes, cases, rows, min_db, *, target=None, lengths=None):
+def limit_on_cases(base, short, key, old, new, axes, cases, rows, min_db, *, target=None, lengths=None, linked=()):
     """Up to how many real entries the shorter form is right, from the rows that compare_cut gave for the cases."""
     source = _model(base)
     signature = source.signatures[key]
     known = [(case.path.name, input_values(source, signature, case.values), real_entries(signature, case)) for case in cases]
-    question = same_on_cpu(source, short, signature, min_db, target=target, primary=old)
+    question = same_on_cpu(source, short, signature, min_db, target=target, primary=old, linked=linked)
     return proven_length(source, key, old, new, axes, known, _agreements(rows, signature, min_db),
-                         question, lengths=lengths)[0]
+                         question, lengths=lengths, linked=linked)[0]
 
 
-def compare_on_random_inputs(base, short, key, old, axes, fills, min_db, *, details=None, target=None, lengths=None):
+def _confirmed_links(source, signature, old, lengths, moved):
+    """Explicit pairs share a rate only if the graph requires precisely those axes."""
+    graph = source.model.subgraphs[signature.graph]
+    primary = {}
+    for label, i in signature.inputs.items():
+        for axis in moved.get(i, ()):
+            if shape(graph.tensors[i])[axis] == old:
+                primary.setdefault(label, []).append(axis)
+    try:
+        inferred, axes = _linked(source, old, lengths[old], signature.key, primary)
+        if inferred == lengths and _changes(source, signature, inferred, axes)[1] == moved:
+            return tuple(a for a in lengths if a != old)
+    except Error:
+        pass
+    return ()
+
+
+def compare_on_random_inputs(base, short, key, old, axes, fills, min_db, *, details=None, target=None, lengths=None, linked=None):
     """Compare both forms on random inputs with `fills` real entries, the most first.
 
     Returns the rows and the most real entries up to which the answers agree, or 0 if random inputs do not show any.
-    A file does not say whether its mask multiplies or adds, so both kinds are tried. Agreement counts only when
+    Unless the graph shows whether its mask multiplies or adds, both kinds are tried. Agreement counts only when
     every output that the model computes has changed with the input, in the entries that are compared.
     For auto, put fresh cases at the chosen limit and any probe diagnostics in details.
     """
@@ -1116,16 +1391,21 @@ def compare_on_random_inputs(base, short, key, old, axes, fills, min_db, *, deta
     signature, target = source.signatures[key], small.signatures[target or key]
     graph = source.model.subgraphs[signature.graph]
     _, moved = _changes(source, signature, lengths or {old: fills[0]}, axes)
+    flags, hidden = mask_values(source.model, graph) if moved else (set(), {})
     computed = {label for label, i in signature.outputs.items() if i in graph.inputs or not constant(source.model, graph.tensors[i])}
 
     sizes = probe_ranges(source, signature, small, target)
 
+    if linked is None:
+        linked = _confirmed_links(source, signature, old, lengths, moved) if lengths and len(lengths) > 1 else ()
+
     def samples(fills, additive):
         return random_cases(source, signature, moved, fills, additive=additive, ranges=(sizes, set()),
-                            capacities=lengths)
+                            capacities=lengths, linked=linked)
 
     def run(cases, answers=None):
-        rows = compare_cut(source, small, cases, key, answers=answers, target=target.key, primary=old, random=True)
+        rows = compare_cut(source, small, cases, key, answers=answers, target=target.key, primary=old,
+                           random=True, linked=linked)
         return rows, _agreements(rows, signature, min_db)
 
     def changed(one, other):
@@ -1175,7 +1455,8 @@ def compare_on_random_inputs(base, short, key, old, axes, fills, min_db, *, deta
         if details is not None:
             details.setdefault("skipped", []).append(reason)
         return result([], 0, False, reason)
-    floats = any(graph.tensors[i].type in (TYPE.FLOAT16, TYPE.FLOAT32) for i in mask_inputs(graph, signature, moved, sizes.keys()))
+    floats = any(graph.tensors[i].type in (TYPE.FLOAT16, TYPE.FLOAT32)
+                 for i in mask_inputs(graph, signature, moved, sizes.keys()) - flags - hidden.keys())
     for additive in (False, True) if floats else (False,):
         rows, good, reason = probe(fills, additive)
         if not reason:
@@ -1221,11 +1502,14 @@ def add_forms(source, forms, *, axes=None, notes=None):
     _check_sidecars(model)
     if not model.signatureDefs:
         raise Error("Use a model with named signatures")
+    plans = {}
     for label, (key, lengths) in forms.items():
         if not label or label in source.signatures or key not in source.signatures:
             raise Error("Choose an existing source and a unique new signature")
         sig = source.signatures[key]
-        changes, _ = _changes(source, sig, lengths, axes)
+        inferred = []
+        plan = plans[label] = _resolve(source, key, lengths, axes, inferred)
+        changes, _ = _changes(source, sig, plan.lengths, plan.axes)
         number = len(model.subgraphs)
         # Each cut needs private copies of the callees it may reshape.
         pending, copies = [sig.graph], {sig.graph: number}
@@ -1250,10 +1534,12 @@ def add_forms(source, forms, *, axes=None, notes=None):
         work = Cutter(model, number)
         work.run(changes)
         if notes is not None:
+            notes.update(inferred)
             notes.update(work.notes)
             notes.update(work.warnings.values())
         model.signatureDefs.append(_signature_entry(sig, label, number - sig.graph))
         source.signatures = signatures(model)
+    return plans
 
 
 def shortest_forms(entries):
@@ -1315,7 +1601,7 @@ def finish_forms(src, dst, forms, limits, prefix=None, renamed=None):
 def write_forms(src, dst, forms, axes=None, *, cases=(), undecided=None, notes=None):
     """Append, serialize once, and verify shapes on every added signature."""
     source = Model(src)
-    add_forms(source, forms, axes=axes, notes=notes)
+    plans = add_forms(source, forms, axes=axes, notes=notes)
     with staging(dst, [src]) as temporary:
         output = write_verified(temporary, source.model, source.archive())
         base = Model(src)
@@ -1324,7 +1610,7 @@ def write_forms(src, dst, forms, axes=None, *, cases=(), undecided=None, notes=N
         for label, (key, lengths) in forms.items():
             _, sample = form_cases(base.signatures[key], selected, next(iter(lengths.values())), len(forms) > 1)
             _verify(output, output.signatures[label], sample)
-        return len(output.data)
+        return len(output.data), plans
 
 
 def masked_lengths(source, signature, samples):

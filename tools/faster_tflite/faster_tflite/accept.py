@@ -545,19 +545,37 @@ def _joint_extent(model, sig, axes, valid):
     return {k: live.get(i, dims[i]) for k, i in sig.outputs.items()}
 
 
+def rate_entries(valid, before, after, old, new):
+    """The fewest and the most of `new` entries that can be real when `valid` of `after` are.
+
+    The full form has `old` and `before`.
+    """
+    if new * before == old * after:
+        entries = -(-valid * new // after)  # a partial group is live
+        return entries, entries
+    # The rate has an offset too, as in (frames - 8) / 2. Two lengths do not settle where a group ends, so these
+    # are the bounds over every floor((frames + offset) / step) that gives both of them.
+    change, gap, missing = old - new, before - after, after - valid
+    return (max(0, new + -missing * (change + 1) // gap),
+            max(0, new - missing * (change - 1) // gap))
+
+
 class CutComparison:
-    def __init__(self, full, left, small, right, primary):
+    def __init__(self, full, left, small, right, primary, linked=(), random=False):
         graph, short = full.model.subgraphs[left.graph], small.model.subgraphs[right.graph]
         self.inputs = {k: shape(short.tensors[right.inputs[k]]) for k in left.inputs}
         pairs = {k: list(zip(shape(graph.tensors[i]), self.inputs[k], strict=True)) for k, i in left.inputs.items()}
         self.crop = {k: tuple(slice(b if a != b else None) for a, b in dims) for k, dims in pairs.items()}
         # Several inputs (including masks) can share one length change.
         changes = {(a, b) for dims in pairs.values() for a, b in dims if a != b}
-        leading = {(a, b) for a, b in changes if primary in (None, a)}
+        self.linked = {(a, b) for a, b in changes if a in linked}
+        independent = changes - self.linked
+        leading = {(a, b) for a, b in independent if primary in (None, a)}
         self.fit = min((b for _, b in leading), default=None)
-        self.single = next(iter(leading), None) if len(changes) == 1 else None
+        self.random = random
+        self.single = next(iter(leading), None) if len(independent) == 1 else None
         self.joint = ()
-        if len(changes) > 1 and len(leading) == 1:
+        if not self.single and len(leading) == 1:
             # A secondary axis can shrink in exactly the same proportion as the first.
             axes = {k: {i for i, pair in enumerate(dims) if pair in leading} for k, dims in pairs.items()}
             self.joint = (full.model, left, axes), (small.model, right, axes)
@@ -574,9 +592,10 @@ class CutComparison:
             if valid is not None and new < old:
                 if self.single:
                     before, after = self.single
-                    if new * before == old * after:
-                        # The app keeps a partially filled output entry, e.g. after pooling.
-                        n = min(new, (valid * old + before - 1) // before)
+                    if (old, new) in self.linked or new * before == old * after:
+                        fewest, most = rate_entries(valid, before, after, old, new)
+                        # Generated masks hold the most. In a real case, an entry past the fewest can be padding.
+                        n = max(1, most) if self.random else fewest
                 elif self.joint:
                     n = min(new, max(v[label][axis] for v in self.cache[valid]))
             slices.append(slice(n))
