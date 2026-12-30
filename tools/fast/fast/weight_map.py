@@ -13,7 +13,7 @@ import re
 import numpy as np
 
 from .old_graph import BITS, OUTSIDE, Model
-from .stored import BLOCKWISE, StoredRow
+from .stored import BLOCKWISE, JoinedRows, StoredRow
 
 LARGE = 1024  # bytes; smaller constants are sizes, places and single numbers
 FRONT = 64  # so many bytes find the place of a constant; then all of it is compared
@@ -33,6 +33,9 @@ def ranges(m, at, size):
 
 def stored(m):
     """{"numbers" or "scales": ranges} of one weight."""
+    if isinstance(m, JoinedRows):
+        items = [stored(x) for x in m.pieces]
+        return {key: [place for item in items for place in item[key]] for key in items[0]}
     if isinstance(m, StoredRow):
         return {"numbers": ranges(m, m.at, 4)}
     found = {"numbers": ranges(m, m.at, m.shape[1] * m.bits // 8)}

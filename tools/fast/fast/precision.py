@@ -11,11 +11,13 @@ from litert_lm_builder import tflite_schema_py_generated as tfl
 
 from .errors import Refused, Unusable
 from .forms import VERSION, version
+from .skim import MOE
 
 FORM = "activations.fp16"
 ACCUM = "activations.fp16_fp32_accum"
 NOTE, FULL, HALF = "prefer_activation_type", ("fp32", "float32"), "fp16"
 NOTES = {FORM: HALF, ACCUM: "fp16_fp32_accum"}
+LONG = 4096  # tokens of prompt and answer; with room for more, `model` asks for ACCUM
 WHAT = "The file asks a GPU for 16-bit floats in place of 32-bit ones."
 WARNING = (
     "Whether the answers of this model stay as good in 16 bits has not been tested, and neither the file nor a CPU can show it: "
@@ -25,6 +27,11 @@ FACT = "This file asks the GPU to compute in 32-bit numbers."
 
 ROTATIONS = {"odml.rope": 1, "odml.qkv_norm_rope": 1}  # a GPU computes these angles in 32 bits always; the input with the positions
 LARGEST = 65504.0  # of the 16-bit floats
+
+
+def gpu_only(backends):
+    backends = str(backends).lower()
+    return "gpu" in backends and "cpu" not in backends
 
 
 def requested(switches, runtime=None):
@@ -43,6 +50,20 @@ def requested(switches, runtime=None):
 
 def oldest_runtime(form):
     return "0.21.0" if form == ACCUM else ""
+
+
+def for_room(tokens, path=None, runtime=None):
+    """The form for a new decoder without 32-bit floats and with room for this many tokens, or None.
+
+    With sums in 16 bits, MiniCPM5-2B repeated one of nine numbers that stood in texts of 11,000 words; with sums in 32 bits it repeated all nine
+    (LiteRT-LM 0.21.0, NVIDIA RTX PRO 6000). A CPU does not read the note."""
+    if tokens <= LONG or path == "cpu":
+        return None
+    first = oldest_runtime(ACCUM)
+    if runtime and version(runtime) < version(first):
+        raise Unusable(f"With room for more than {LONG:,} tokens, the file asks a GPU for sums in 32 bits, and only LiteRT-LM {first} or later takes such a file. "
+                       f"Give --context {LONG}, or --path cpu for a file that is meant for a CPU.")
+    return ACCUM
 
 
 def changed_form(before, after):
@@ -73,8 +94,8 @@ def plain_half(section):
     return section.items.get(NOTE) == NOTES[FORM]
 
 
-def notes_for(section, skim, form):
-    if reason := why_not(section, skim, form):
+def notes_for(section, skim, form, *, rewrite=False):
+    if reason := why_not(section, skim, form, rewrite=rewrite):
         raise Refused(reason)
     return {NOTE: NOTES[form]}
 
@@ -96,7 +117,16 @@ def _note_refusal(note, form):
     return f"The file asks for `{note}`, a mixture of 16 and 32 bits, and this tool leaves that as it is."
 
 
-def why_not(section, skim, form=FORM):
+def why_not(section, skim, form=FORM, *, rewrite=False):
+    if section.items.get("products") == "fp16":
+        return "products.fp16 needs 32-bit activations. Omit the activation form."
+    if any(_normalized_router(call.graph) for call in skim.signatures.values()):
+        advice = "Keep 32-bit activations."
+        if rewrite and fact(section) and all(call.graph.kind(i) == tfl.TensorType.FLOAT16
+                                              for call in skim.signatures.values() for op in call.graph.operators
+                                              if op.name == MOE for i in op.inputs[4:9:2]):
+            advice = "Use --form products.fp16 instead."
+        return "The expert router needs 32 bits to normalize its sigmoid scores. In 16 bits their sum can become zero. " + advice
     if "nemotron_h" in section.items:
         return "Nemotron-H needs 32-bit activations for every layer schedule."
     if reason := _note_refusal(section.items.get(NOTE), form):
@@ -106,6 +136,28 @@ def why_not(section, skim, form=FORM):
         if reason := _spoiled(skim, call.graph, f"the graph {name}", seen):
             return reason
     return None
+
+
+def _normalized_router(graph):
+    mixtures = [op for op in graph.operators if op.name == MOE]
+    if not mixtures:
+        return False
+    made = {i: op for op in graph.operators for i in op.outputs}
+    for op in mixtures:
+        # Trace only the routed shares. A separate sigmoid can gate the shared part.
+        pending, seen, kinds = [op.inputs[1]], {op.inputs[0]}, set()
+        while pending:
+            i = pending.pop()
+            if i in seen or i not in made:
+                continue
+            seen.add(i)
+            step = made[i]
+            kinds.add(step.name)
+            if step.name != "FULLY_CONNECTED":
+                pending.extend(step.inputs[:1] if step.name == "CONCATENATION" else step.inputs)
+        if "LOGISTIC" in kinds and ({"DIV", "SUM"} <= kinds or {"SOFTMAX", "LOG"} <= kinds):
+            return True
+    return False
 
 
 def _spoiled(skim, graph, where, seen, inner=False):

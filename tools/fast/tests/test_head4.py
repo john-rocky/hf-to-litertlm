@@ -145,10 +145,10 @@ class Head(unittest.TestCase):
         old = self.folder / "gpu.litertlm"
         weights_inside(self.old, old, notes={"backend_constraint": "gpu"})
         command("file", *self.options, old, self.new, "--threads", "2", "--no-test")
-        result = json.loads(command("test", *self.options, old, self.new, "--threads", "2", "--json", code=1, stdout=True))
+        result = json.loads(command("test", *self.options, old, self.new, "--threads", "2", "--json", stdout=True))
         self.assertIsNone(result["checks"][-1]["passed"])
-        self.assertFalse(result["passed"] or result["finished"])
-        self.assertIn("only a GPU", result["verdict"])
+        self.assertTrue(result["passed"] and result["gpu_skipped"])
+        self.assertIn("No GPU has run", result["verdict"])
 
     def test_retry_with_spaces_uses_the_written_file_name(self):
         old = self.folder / "old file's.litertlm"
@@ -162,7 +162,7 @@ class Head(unittest.TestCase):
                 line = Line(passed, "CPU result", {"finished": passed is not None})
                 report, output = {}, {}
                 waiting.touch()
-                with (mock.patch("fast.check_file.File", return_value=SimpleNamespace(only_on_a_gpu=False, activation_note=None)),
+                with (mock.patch("fast.check_file.File", return_value=SimpleNamespace(only_on_a_gpu=False, passes=None, activation_note=None, mamba_fault=lambda: None)),
                       mock.patch.object(head4, "checks_for", return_value=(lambda *_, **__: [("answers", line)], True)),
                       mock.patch("builtins.print") as printed, named_by_result(new, output)):
                     output["passed"] = test_written(old, waiting, new, False, 1, report, change)

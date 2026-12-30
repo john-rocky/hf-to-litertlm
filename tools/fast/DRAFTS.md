@@ -51,7 +51,7 @@ engine = litert_lm.Engine(
 )
 ```
 
-The model's page also has a newer file without a draft model, `Qwen3.5-4B_mixed_int4_fp16_gpu_composite_v0200.litertlm`. It wrote 165 tokens a second in the same test. Beside it, the file with a draft model was 1.2 times as fast in the 14 tasks and 0.8 times in the short answers. `draft` cannot take that file yet.
+The model's page also has a newer file without a draft model, `Qwen3.5-4B_mixed_int4_fp16_gpu_composite_v0200.litertlm`. It wrote 165 tokens a second in the same test. Beside it, the file with a draft model was 1.2 times as fast in the 14 tasks and 0.8 times in the short answers. `draft` takes that file too, without `file` before it. We have not timed the result yet.
 
 ## Which draft models it takes
 
@@ -76,7 +76,7 @@ Name both models and both licences beside the file: the terms of the draft model
 
 ## If something goes wrong
 
-- **`draft` refuses the old file:** it takes files that this tool wrote. Run `file` first, and give `draft` the new file. If the refusal names a variable context, as with the MiniCPM5-2B file of the README, let `model` write the file from the original weights.
+- **`draft` refuses the old file:** it takes files that this tool wrote, and some that others wrote. Run `file` first, and give `draft` the new file. If the refusal names a variable context, as with the MiniCPM5-2B file of the README, let `model` write the file from the original weights.
 - **The new name ends with `.unchecked.litertlm`, or the last line says that no GPU has opened the file:** on the machine with the GPU, run the `test` command with `--gpu` that the tool printed. If it printed none, repeat your command with `--gpu` and a new output name.
-- **A file whose name ends with `.litertlm.part`** is what an interrupted `file` or `draft` left. Delete it, or choose another output name.
+- **A file whose name ends with `.litertlm.part`** is what an interrupted `file` or `draft` left, if no other run is writing it. Delete it, or choose another output name.
 - **Replies got slower:** keep the file without a draft model, or try fewer drafts, for example `--drafts 2`. Stories and short answers in other languages than English gained nothing in our test.

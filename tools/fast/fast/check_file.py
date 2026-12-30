@@ -49,9 +49,11 @@ class File:
         try:
             header = container.LiteRTLMMetaDataT.InitFromPackedBuf(self.map, 32)
             sections = header.sectionMetadata.objects
-            entries = header.systemMetadata.entries if header.systemMetadata else None
-            maker = next((item.value.value for item in entries or [] if item.key == b"made_by"), None)
+            entries = (header.systemMetadata.entries if header.systemMetadata else None) or ()
+            maker = next((item.value.value for item in entries if item.key == b"made_by"), None)
             self.made_here = isinstance(maker, bytes) and bool(re.fullmatch(rb"hf-to-litertlm/tools/fast [^, ]+, sha256 [0-9a-f]{12}", maker))
+            self.tuned = any(item.key in (b"model_tuned", b"made_with") and isinstance(item.value.value, bytes)
+                             and item.value.value.startswith(b"tune ") for item in entries)
         except Exception as error:
             raise Unusable(f"{path}: the list of its sections can not be read.") from error
         end = max(s.endOffset for s in sections)
@@ -68,14 +70,66 @@ class File:
         note = next((item.value.value for item in section.items or [] if item.key == precision.NOTE.encode()), None)
         self.activation_note = note.decode("utf-8", "replace") if isinstance(note, bytes) else note
         self.blocks = _item(section, b"nemotron_h")
+        self.half_products = _item(section, b"products") == "fp16"
         if self.blocks and self.activation_note not in precision.FULL:
             raise Refused("Nemotron-H needs 32-bit activations. Rebuild the file with the original settings.")
         self.rounding = _item(section, b"model_rounding") or "plain"
+        # Each pass ends with one projection of the state, even in a layer without a cache.
+        self.passes = sum((t.name or b"").endswith(b".update") for t in self.decoder.subgraph("decode").tensors) or None
+        if _item(section, b"model_passes") != str(self.passes or ""):
+            raise Refused("The number of passes in the header disagrees with the decoder.")
         self.spread = _item(section, b"model_spread")
         if self.spread not in ("", spread.KIND):
             raise Refused(f"The hidden state of {path} was spread in a way that this tool does not know ({self.spread}).")
-        self.only_on_a_gpu = "gpu" in backends and "cpu" not in backends
+        self.only_on_a_gpu = precision.gpu_only(backends)
         self.helpers = [g for g in graphs if g is not self.decoder]
+
+    def mamba_fault(self):
+        """Check both ends of each state before scheduling the graph by depth."""
+        graph = self.decoder
+        if self.passes:
+            # pass_checks compares each visit with the checkpoint, including the layers without states.
+            return
+        layers = [i for i, block in enumerate(self.blocks) if block == "M"]
+        if not self.blocks:
+            layers = sorted(int(n[12:]) for n in graph.ports("decode")[0] if n.startswith("kv_cache_mr_") and n[12:].isdigit())
+        wanted = {f"kv_cache_m{k}_{i}" for i in layers for k in "cr"}
+        for name in graph.signatures:
+            sub = graph.subgraph(name)
+            inputs, outputs = graph.ports(name)
+            for ports, indices in ((inputs, sub.inputs), (outputs, sub.outputs)):
+                states = {n for n in ports if n.startswith(("kv_cache_mc_", "kv_cache_mr_"))}
+                if states != wanted or any(indices is None or ports[n] not in indices for n in states):
+                    return f"The Mamba states of {name} are missing or do not match the layers."
+            if not layers:
+                continue
+            conv = [o for o in sub.operators if graph.name(o) == "odml.short_conv_step"]
+            updates = [o for o in sub.operators if graph.model.operatorCodes[o.opcodeIndex].customCode == b"gated_delta_update"]
+            if not self.blocks and not (conv or updates):
+                read = {i for op in sub.operators if op.inputs is not None for i in op.inputs}
+                if any(inputs[n] not in read for n in wanted):
+                    return f"A Mamba state of {name} is not read."
+                continue
+            if len(conv) != len(layers) or len(updates) != len(layers):
+                return f"Each Mamba layer of {name} needs one convolution and one state update."
+            for i, step, update in zip(layers, conv, updates):
+                for kind, op, index in (("c", step, 1), ("r", update, 5)):
+                    port = f"kv_cache_m{kind}_{i}"
+                    if (op.inputs is None or op.outputs is None or len(op.inputs) <= index or op.inputs[index] != inputs[port]
+                            or len(op.outputs) < 2 or op.outputs[1] != outputs[port]):
+                        return f"Mamba layer {i} of {name} does not read and write its own state {port}."
+
+    def release(self, *arrays):
+        """Let the OS reclaim whole pages of a finished bank while the file stays mapped."""
+        if not hasattr(self.map, "madvise"):
+            return
+        for data in arrays:
+            if data.nbytes >= 1 << 20:
+                offset = data.ctypes.data - self.bytes.ctypes.data
+                start = -(-offset // mmap.PAGESIZE) * mmap.PAGESIZE
+                end = (offset + data.nbytes) // mmap.PAGESIZE * mmap.PAGESIZE
+                if 0 <= start < end <= len(self.bytes):
+                    self.map.madvise(mmap.MADV_DONTNEED, start, end - start)
 
     def others(self):
         """The sections that hold no graph and no weights, by kind: the tokenizer and the settings."""
@@ -181,6 +235,9 @@ class Graph:
         sub = self.subgraph(signature)
         if not any(self.name(op) == "FULLY_CONNECTED" and getattr(op.builtinOptions, "fusedActivationFunction", 0) for op in sub.operators):
             return set()
+        if self.file.passes:
+            from .pass_checks import relus
+            return relus(self, sub)
         source = Container(self.file.path)
         model = Model(source.source, self.begin, lambda group: source.weights_of(group.partition(":")[2].lower() or self.model_type))
         call = model.signature(signature)
@@ -420,9 +477,11 @@ def source_of_angles(graph):
 
 def layers(graph):
     """How many layers the cache of a graph has, counting each pair of linear states once."""
+    if graph.file.passes:
+        raise Refused("Use test CHECKPOINT FILE for a looped decoder because its feed-forward layers have no cache to count.")
     names = {n for n in graph.ports("decode")[0] if n.startswith("kv_cache")}
     if blocks := getattr(graph.file, "blocks", ""):
-        pairs = {"M": ("mc", "mr"), "*": ("k", "v"), "-": ()}
+        pairs = {"M": ("mc", "mr"), "*": ("k", "v"), "-": (), "E": ()}
         if not names or set(blocks) - pairs.keys() or names != {f"kv_cache_{part}_{i}" for i, block in enumerate(blocks) for part in pairs[block]}:
             raise Refused("Check the states and block numbers in the Nemotron-H schedule.")
         return len(blocks)

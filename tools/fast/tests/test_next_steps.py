@@ -70,6 +70,19 @@ class Commands(unittest.TestCase):
         self.assertEqual(said[0], f"its name    {self.new} is another file already; give this one a name of its own, so that neither is lost")
         self.assertEqual((any("mv" in line.split() for line in said), f"run {failed} --prompt" in said[1]), (False, True), said)
 
+    def test_a_file_beside_its_original(self):
+        """Behind the test of a folder and a file: the file gets its name, one with products in 16 bits only when a GPU has answered."""
+        folder, waiting = self.old.parent, self.new.with_name("new.unchecked.litertlm")
+        for notes, on_a_gpu, first in ((None, False, "rename it"), ({"products": "fp16"}, False, "unchecked"), ({"products": "fp16"}, True, "rename it")):
+            with self.subTest(notes=notes, on_a_gpu=on_a_gpu):
+                self.copy(notes)
+                shutil.move(self.old, waiting)
+                said = list(next_steps.after_a_test(folder, waiting, on_a_gpu))
+                self.assertTrue(said[0].startswith(first), said)
+                self.assertEqual(f"rename it   mv -n {waiting} {self.new}" in said, first == "rename it", said)
+                self.assertEqual("--gpu" in said[0] and len(said) == 1, first == "unchecked", said)
+                self.assertFalse(any("time both" in line for line in said), said)
+
     def test_a_file_that_followed_a_text_should_be_read(self):
         said = "\n".join(next_steps.read_it("a file.litertlm", ["en", "novel"]))
         for words in ("fast.py pieces pieces.json --kinds en,", "fast.py read 'a file.litertlm' pieces.json new.json", "fast.py read GOOD.litertlm pieces.json good.json", "fast.py compare good.json new.json"):

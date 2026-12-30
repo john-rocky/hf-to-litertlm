@@ -7,11 +7,14 @@ from .check_stopped import NotFinished
 from .errors import Refused
 
 
-def places(blocks, back):
+def places(blocks, back, packed=()):
     layer = depth = 0
     for i, block in enumerate(blocks):
-        if block == "-":
-            yield i, ("up",), (layer, depth + 1)
+        if i in packed:
+            depth += 1
+            yield i, ("expert_router",), (layer, depth)
+        elif block in "-E":
+            yield i, (("up", "expert_router") if block == "E" else ("up",)), (layer, depth + 1)
             depth += 2
             yield i, ("down",), (layer, depth)
         else:
@@ -25,12 +28,14 @@ def places(blocks, back):
 
 
 def original(folder, settings, blocks):
-    from .check_rounding import Tensor, _tensors
+    from .check_rounding import NUMBERS, Tensor, _tensors
+    from .check_expert_weights import Sources
     from .nemotron import schedule
+    from .mixtures import read
 
     if schedule(settings) != tuple(blocks):
         raise Refused("The block schedule differs from the original. Check config.json.")
-    source, found = _tensors(folder), {}
+    source, found, mapped = _tensors(folder), {}, {}
 
     def take(name):
         if name.startswith("backbone."):
@@ -41,7 +46,11 @@ def original(folder, settings, blocks):
                 name = other
         if name not in source:
             raise Refused(f"The checkpoint lacks {name}. Check the original model.")
-        return Tensor(*source.pop(name), 1.)
+        path, offset, kind, shape = source.pop(name)
+        if path not in mapped:
+            mapped[path] = np.memmap(path, "u1", "r")
+        stop = offset + int(np.prod(shape)) * np.dtype(NUMBERS[kind]).itemsize
+        return Tensor(mapped[path][offset:stop], kind, shape, 1.)
 
     tied = settings.get("tie_word_embeddings", False)
     found[None, "table"] = take("backbone.embeddings.weight")
@@ -53,6 +62,23 @@ def original(folder, settings, blocks):
         layer = f"backbone.layers.{i}."
         found[i, "first norm"] = take(layer + "norm.weight")
         mixer = layer + "mixer."
+        if kind == "E":
+            found[i, "expert_router"] = take(mixer + "gate.weight")
+            found[i, "expert_bias"] = take(mixer + "gate.e_score_correction_bias")
+            for part in ("up", "down"):
+                found[i, part] = take(mixer + f"shared_experts.{part}_proj.weight")
+            mixture = read({"mlp_hidden_act": "relu2"} | settings)
+            bank = Sources(dict(settings, num_experts=mixture.experts), gate=False)
+            bank.total = float(np.float32(mixture.total))
+            for e in range(bank.n):
+                for part in bank.parts:
+                    suffix = f"{e}.{part}_proj.weight"
+                    name = mixer + "experts." + suffix
+                    if name in source:
+                        bank.add(name, suffix, source.pop(name))
+            bank.complete(i, found[i, "expert_bias"])
+            found[i, "expert weights"] = bank
+            continue
         if kind != "M":
             for key in ("up", "down") if kind == "-" else "qkvo":
                 found[i, key] = take(mixer + key + "_proj.weight")
@@ -80,6 +106,8 @@ def gains(original, blocks):
     found = {"norm": original[None, "last norm"]}
     for i, block in enumerate(blocks):
         found[f"{i}.in_norm"] = original[i, "first norm"]
+        if block == "E":
+            found[f"{i}.expert_bias"] = original[i, "expert_bias"]
         if block == "M":
             for key in ("filter", "conv_bias", "out_norm", "dt_bias", "skip", "rate"):
                 found[f"{i}.{key}"] = original[i, key]

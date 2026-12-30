@@ -72,8 +72,8 @@ class Rewind(unittest.TestCase):
             with self.subTest(name):
                 chat = chat_template.Chat(author, {})
                 begun, whole = render(chat, [USER], True, **OFF), render(chat, [USER, SAID], False, **OFF)
-                self.assertEqual(whole, begun + SAID["content"] + "<|end|>\n")
-                self.assertTrue(render(chat, [USER, SAID, AGAIN], True, **OFF).startswith(whole))
+                self.assertEqual(whole, begun + SAID["content"] + "<|end|>")
+                self.assertTrue(render(chat, [USER, SAID, AGAIN], True, **OFF).startswith(whole + "\n"))
 
     def test_a_model_that_answers_at_once_when_nobody_asks_for_thoughts(self):
         """Then the prompt ends with an empty thought also where nothing is said about thinking, and where the template has no switch at all."""
@@ -87,7 +87,7 @@ class Rewind(unittest.TestCase):
                 self.assertIn("when the answer is read again", before.stops_where(before.at_once))
                 self.assertIsNone(after.stops)
                 begun = render(after, [USER], True)
-                self.assertEqual(render(after, [USER, SAID], False), begun + SAID["content"] + "<|end|>\n")
+                self.assertEqual(render(after, [USER, SAID], False), begun + SAID["content"] + "<|end|>")
 
     def test_a_loop_of_calls_from_its_first_question_to_the_next_one(self):
         """Each text of the talk begins with the text before it, with thinking on and off, whichever of the answers carry a thought."""
@@ -220,7 +220,7 @@ class Histories(unittest.TestCase):
                 whole = write(talk, TOOLS, "{% set add_generation_prompt = false %}" + chat.template)
                 later = write(talk + [RESULT, RESULT], TOOLS, chat.template)
                 self.assertTrue(later.startswith(whole), (whole, later))
-                self.assertEqual(whole, chat.prompt(talk, add_generation_prompt=False, **TOOLS))
+                self.assertEqual(whole + chat.behind_mark, chat.prompt(talk, add_generation_prompt=False, **TOOLS))
 
     def test_refused_probes_leave_a_usable_template(self):
         for guard in ("thinking is defined", "messages[-1].role == 'user' and not add_generation_prompt"):
@@ -349,7 +349,7 @@ class Histories(unittest.TestCase):
         chat = chat_template.Chat(body, {})
         self.assertEqual(sum("preserve_thinking=false" in n for n in metadata_notes(chat)), 1)
         given = dict(enable_thinking=False, preserve_thinking=False)
-        self.assertEqual(render(chat, [USER, SAID], False, **given), chat.prompt([USER, SAID], add_generation_prompt=False, **given))
+        self.assertEqual(render(chat, [USER, SAID], False, **given) + "\n", chat.prompt([USER, SAID], add_generation_prompt=False, **given))
 
     def test_supplied_reasoning_survives(self):
         body = ("{% for m in messages %}{% if m.role == 'assistant' %}"
@@ -434,7 +434,7 @@ class Histories(unittest.TestCase):
         chat = chat_template.Chat(TRIMMED, {})
         answer = SAID | dict(content="  indented ")
         wanted = chat.prompt([USER, answer | chat_template.NO_THOUGHT], add_generation_prompt=False, **OFF)
-        self.assertEqual(render(chat, [USER, answer], False, **OFF), wanted)
+        self.assertEqual(render(chat, [USER, answer], False, **OFF) + "\n", wanted)
 
     def test_a_working_turn_with_thought_is_unchanged(self):
         # This author can keep thoughts with tools. Only the bare prompt needs repair.

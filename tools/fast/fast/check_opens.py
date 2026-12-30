@@ -43,9 +43,14 @@ def _line(probe, begin, passed=None, sentence=None):
     })
 
 
+def ran_on_gpu(checks):
+    """The short open check also asks for an answer. A software driver does not count."""
+    return any(c.get("gpu") is True or (c.get("opened") and c.get("software") is False) for c in checks)
+
+
 def reason_not_to_ask(arguments):
     """The command that writes knows for which way of computing it does so. The released runtime uses WebGPU on this kind of machine."""
-    if arguments.path in PATH_NAMES:
+    if not arguments.no_gpu and arguments.path in PATH_NAMES:
         return f"the file is for {PATH_NAMES[arguments.path]}, and the runtime of this machine would use WebGPU."
     return arguments.no_gpu
 
@@ -79,7 +84,10 @@ def check_opens(old, new, gpu=False, no_gpu=False, *, threads=None, asked=False)
         return _line(probe, begin, False)
     if probe.opened is False and old is None:
         reasons = "\n".join(f"          {reason}" for reason in probe.reasons)
-        return _line(probe, begin, sentence=f"the GPU path of this machine refuses operators of this file, so use it on a CPU here.\n{reasons}")
+        from .check_file import File
+
+        advice = "" if File(new).only_on_a_gpu else ", so use it on a CPU here"
+        return _line(probe, begin, sentence=f"the GPU path of this machine refuses operators of this file{advice}.\n{reasons}")
     if probe.opened is False:
         if threads is None:
             progress.step("the check opens: the released runtime tries the old file on its GPU path")

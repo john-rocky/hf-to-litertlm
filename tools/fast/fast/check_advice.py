@@ -13,19 +13,21 @@ FOR_A_MODEL = {
     "weights": f"do not use the file, and {MODEL_ISSUE}",
     "prompts": f"do not use the file for conversations, and {MODEL_ISSUE}",
     "answers": f"update litert-lm and run this again; if that does not help, {MODEL_ISSUE}",
-    "agreement": f"do not use the file; try --bits 8, and {MODEL_ISSUE}",
+    "agreement": f"do not use the file. You can try --bits 8 and {MODEL_ISSUE}",
 }
 
 
-def advised(name, line, model=False):
+def advised(name, line, model=False, *, gpu_only=False):
     """The line with the advice. A check that knows better than these lists puts its own under "now" into the details."""
-    if line.passed or not line.details.get("finished", True):
+    if line.passed or line.details.get("status") == "not run" or not line.details.get("finished", True):
         return line
     now = line.details.get("now") or (_other_form(line, model) if name == "limits" and line.details.get("faults") else None)
     if not now and model:
         now = FOR_A_MODEL.get(name, FOR_A_MODEL["weights"])
     elif not now:
         now = FOR_TWO_FILES.get("answers on a GPU" if name == "answers" and line.details.get("backend") == "gpu" else name, KEEP)
+    if gpu_only:
+        now = now.replace("test OLD NEW --json", "test OLD NEW --gpu --json")
     return line._replace(sentence=f"{line.sentence.rstrip('.')}. Now: {now}", details=line.details | {"now": now})
 
 

@@ -14,7 +14,7 @@ HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE.parent), str(HERE)]
 from test_original import write_original  # noqa: E402
 
-from fast import check_products, check_rounding, check_texts, model, text_inputs  # noqa: E402
+from fast import check_products, check_rounding, check_texts, model, model_rounding, text_inputs  # noqa: E402
 from fast.chat_template import Chat, TemplateError  # noqa: E402
 from fast.errors import Refused, Unusable  # noqa: E402
 from fast.read_hf import read_model  # noqa: E402
@@ -160,9 +160,9 @@ class Products(unittest.TestCase):
         original[0, 0] = 1e25
         x = np.zeros_like(stored)
         x[0, 0] = 1e-7
-        self.assertLess(check_rounding.text_ratios(0, original, stored)[0], check_rounding.WHOLE)
+        self.assertLess(check_rounding.text_ratios(0, original, stored, experts=False)[0], check_rounding.WHOLE)
         check = check_products.Products.__new__(check_products.Products)
-        check.stacks = {"head": ([SimpleNamespace(rows=1, block=0, floats=lambda a, b: stored[a:b])], 0)}
+        check.stacks = {"head": ([SimpleNamespace(rows=1, bits=4, block=0, floats=lambda a, b: stored[a:b])], 0)}
         check.sums = {"head": np.zeros((2, 1))}
         check.add("head", 0, original, x, x @ original.T)
         line = check.line()
@@ -221,14 +221,14 @@ class Room(unittest.TestCase):
             weights["head"] = SimpleNamespace(shape=(2048, weights["head"].shape[1]))
             down = SimpleNamespace(shape=(weights["0.down"].shape[0], 2 * text_inputs.RUN))
             weights = {name: down if w is weights["0.down"] else w for name, w in weights.items()}
-            original = SimpleNamespace(weights=weights)
+            original = SimpleNamespace(weights=weights, config=original.config)
             a = SimpleNamespace(new=Path(folder) / "out.litertlm", no_test=False, scales="32", table=8, output_bits=4, threads=2)
             first = [name for name in weights if name.split(".")[-1] in ("q", "o", "gate", "down")]
             first = first[:len(first) // 2]
             sums = 4 * (sum(weights[name].shape[1] ** 2 for name in first) - text_inputs.RUN ** 2)
-            root = model.AT_ONCE * 4 * max(w.shape[1] for w in weights.values()) ** 2
+            root = model_rounding.AT_ONCE * 4 * max(w.shape[1] for w in weights.values()) ** 2
             kept = sum(w.shape[0] * w.shape[1] // 2 for w in {id(w): w for name, w in weights.items() if name != "embed"}.values())
-            with mock.patch.object(model.pack, "need_room") as room, mock.patch.object(model, "rounded_by_inputs"):
+            with mock.patch.object(model.pack, "need_room") as room, mock.patch.object(model_rounding, "rounded_by_inputs"):
                 model.Rounding(a, [[1, 2, 3, 4]]).matrices(original, None)
             size = kept + weights["embed"].shape[0] * weights["embed"].shape[1] // 2
             (_, while_rounding), written = (call.args for call in room.call_args_list)

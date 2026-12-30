@@ -15,7 +15,9 @@ from contextlib import nullcontext
 from .check_stopped import guarded, was_stopped
 from .check_text import TEXT
 from .errors import Refused
+from .passes import needs_ynnpack
 from .prompt_graphs import AFTER, Pace, called, left_out, room_for, sizes_of, text_of, tokens_with
+from .reply_channels import begins_a_header
 
 SENTENCES = (
     ("The capital of France is", "Paris"),
@@ -35,6 +37,7 @@ GRAPHS = "the prompt graphs"  # beside the answers, on a CPU: those that got a p
 THROUGH = "a number of 24 digits through "
 NUMBERS = "number prompts"
 COUNTS = "prompt token counts"
+UNFINISHED = "(no answer yet when the context was full)"  # of a model that thinks although it is asked not to
 SCORE_NUMBERS, COPY_NUMBERS = "score numbers", "copy numbers"
 SPARE = 16  # places of the context that stay free behind the text of chances
 
@@ -50,12 +53,12 @@ def main(path, context, backend, threads, tasks, graphs="[]"):
     greedy = lm.SamplerConfig(top_k=1, top_p=1.0, temperature=0.0, seed=1)
     where, more = lm.Backend.GPU(), {}
     if backend == "cpu":
-        # One library for both files: the runtime would choose it by the operators of the graph, and they round differently.
-        where, more = lm.Backend.CPU(thread_count=int(threads)), {"enable_ynnpack": False, "enable_benchmark": True}
+        # One library for both files: the runtime would choose it by the operators of the graph, and they round differently. A looped file needs YNNPACK.
+        where, more = lm.Backend.CPU(thread_count=int(threads)), {"enable_ynnpack": needs_ynnpack(path)}
 
     cache_dir = os.environ.get("FAST_TEST_CACHE")
     with (nullcontext(cache_dir) if cache_dir else tempfile.TemporaryDirectory(prefix="fast-test-")) as cache, lm.Engine(
-        path, backend=where, max_num_tokens=room, cache_dir=cache, **more
+        path, backend=where, max_num_tokens=room, cache_dir=cache, enable_benchmark=True, **more
     ) as engine:
 
         pace, slow = Pace(sizes, room), []
@@ -104,7 +107,7 @@ def main(path, context, backend, threads, tasks, graphs="[]"):
         class PromptError(Exception):
             pass
 
-        def in_a_chat(question):
+        def in_a_chat(question, limit=48):
             with engine.create_conversation(sampler_config=greedy, extra_context={"enable_thinking": False}) as chat:
                 message = {"role": "user", "content": [{"type": "text", "text": question}]}
                 try:
@@ -113,11 +116,17 @@ def main(path, context, backend, threads, tasks, graphs="[]"):
                     if was_stopped(1, str(error)):
                         raise
                     raise PromptError(str(error)) from error
-                if not fits(prompt, 48):
+                if not fits(prompt, limit):
                     return None
-                reply = chat.send_message(message, max_output_tokens=48)
+                reply = chat.send_message(message, max_output_tokens=limit)
                 note(chat)
-            return str(getattr(reply, "contents", reply))
+                count = chat.get_benchmark_info().last_decode_token_count
+            text = str(getattr(reply, "contents", reply))
+            if count < limit or text.strip() and not begins_a_header(path, text):
+                return text
+            # A thought has filled the reply, or the reply ended inside the header of the answer. Ask again with all the room that there is.
+            most = room - len(engine.tokenize(prompt)) - 1
+            return UNFINISHED if limit >= most else in_a_chat(question, most)
 
         for n in map(int, tasks):
             more = {}

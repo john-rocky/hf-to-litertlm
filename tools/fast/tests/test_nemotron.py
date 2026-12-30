@@ -157,7 +157,7 @@ class Models(unittest.TestCase):
                 to_config(base | change, 256)
         with self.assertRaisesRegex(Refused, "state to carry"):
             to_config(settings("-"), 256)
-        with self.assertRaisesRegex(Refused, "^Nemotron-H experts are not supported yet[.]$"):
+        with self.assertRaisesRegex(Refused, "^Give one consistent number of experts in config[.]json[.]$"):
             to_config(base | dict(layer_types=["moe", "mlp"]), 256)
 
     def test_repeated_settings(self):

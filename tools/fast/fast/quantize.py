@@ -12,9 +12,12 @@ import numpy as np
 
 from .errors import Refused, Unusable
 from .record import Matrix
+from .squared_relu import SQUARE
 
 LEAST = np.float32(1e-9)  # in place of zero where something is divided by it
 LEAST_BLOCK_SCALE = np.float32(2.0**-14)  # of a row too: the smallest 16 bit number with full precision. A GPU raises a smaller one, and zero is an error in a runtime
+LEAST_COMMON_SCALE = SQUARE.minimum
+LARGEST_COMMON_SCALE = SQUARE.maximum
 LARGEST_BLOCK_SCALE = 65280.0  # a matrix that needs a larger one is refused
 RUN = 1 << 19  # weights that one thread takes at a time: few enough to stay in the cache of a processor
 
@@ -105,11 +108,18 @@ def row_scales(w, least=0.0):
     return np.maximum(np.abs(w).max(1, keepdims=True) / np.float32(127), np.float32(least or LEAST / 127))
 
 
-def block_scales(w, block, search, least=0.0):
+def signed_codes(w, scale, bits, block):
+    x = (w.reshape(len(w), -1, block) / scale[:, :, None]).reshape(w.shape) if block else w / scale
+    low, high = (-8, 7) if bits == 4 else (-127, 127)
+    x = np.clip(np.rint(x, out=x), low, high, out=x).astype("i1")
+    return (x[:, 0::2] & 15) | (x[:, 1::2] << 4) if bits == 4 else x
+
+
+def block_scales(w, block, search, least=0.0, half=False):
     """Use "error" for the lowest squared error among tried scales, and "bounded" to keep that choice only if it passes the half-step test.
     Use "clip" for the runtime's clipping search. With None, floor the largest absolute block value, divide by seven, and convert to the stored scale."""
     x = w.reshape(-1, block or w.shape[1])
-    stored = lambda scale: np.maximum(as_stored(scale) if block else scale, np.float32(least))
+    stored = lambda scale: np.maximum(as_stored(scale) if block or half else scale, np.float32(least))
     largest = np.maximum(np.abs(x).max(1, keepdims=True), LEAST)
     if search == "clip":
         largest = np.minimum(largest, search_clip(x))
@@ -135,11 +145,11 @@ def weights_per_scale(scales, name):
     return 0 if scales == "row" else int(scales)
 
 
-def check_width(columns, block):
+def check_width(columns, block, advice="Use --rounding text without --scales to fit each width, or use --bits 8."):
     if block and columns % block:
-        raise Refused(f"A matrix has {columns} columns, and {block} weights cannot share a scale there. Use --rounding text without --scales: it takes a number that fits each width.")
+        raise Refused(f"A matrix has {columns} columns, and {block} weights cannot share a scale there. {advice}")
     if columns % 2:
-        raise Refused(f"A matrix has {columns} columns; 4 bits need an even width. Use --bits 8.")
+        raise Refused(f"A matrix has {columns} columns. 4 bits need an even width. Use --bits 8.")
 
 
 def floor_count(w, scales, bits, least):
@@ -199,12 +209,7 @@ class Rounded(Matrix):
     def round_run(self, run):
         start, count = run
         w, scale = self.weights.rows(start, count), self.found[start : start + count].astype("<f4")
-        x = (w.reshape(count, -1, self.block) / scale[:, :, None]).reshape(w.shape) if self.block else w / scale
-        low, high = (-8, 7) if self.bits == 4 else (-127, 127)
-        x = np.clip(np.rint(x, out=x), low, high, out=x).astype("i1")
-        if self.bits == 4:
-            x = (x[:, 0::2] & 15) | (x[:, 1::2] << 4)
-        return x.tobytes()
+        return signed_codes(w, scale, self.bits, self.block).tobytes()
 
     def codes(self, start, count):
         self.scales(0, 0)
@@ -230,12 +235,14 @@ class Kept(Matrix):
         return b""
 
 
-KEPT = "a", "b"  # the roles of such matrices
-FINE = "head_gate",  # one row for each head too: 8 bits, whatever the others have, make no file noticeably larger
+KEPT = "a", "b", "shared_gate", "expert_bias"
+FINE = "head_gate", "expert_router"
 
 
-def rounded(weights, bits, pool, search="error", scales="32", table=8, output=4):
+
+def rounded(weights, bits, pool, search="error", scales="32", table=8, output=4, eight=frozenset()):
     """{name: Matrix} for {name: weights}, using the requested size of scale, and the bits of the token table and of the output matrix.
+    The names in `eight` keep 8 bits.
 
     Two names for the same weights get the same Matrix as long as they have the same bits: a tied table is stored once.
     """
@@ -244,7 +251,7 @@ def rounded(weights, bits, pool, search="error", scales="32", table=8, output=4)
         if name.rpartition(".")[2] in KEPT:
             yield name, Kept(w)
             continue
-        small = bits == 4 and name != "back" and name.rpartition(".")[2] not in FINE and (name != "embed" or table == 4) and (name != "head" or output == 4)
+        small = bits == 4 and name != "back" and name.rpartition(".")[2] not in FINE and name not in eight and (name != "embed" or table == 4) and (name != "head" or output == 4)
         key = id(w), small
         made[key] = made.get(key) or Rounded(w, 4 if small else 8, pool, weights_per_scale(scales, name) if small else 0, search if small else None, LEAST_BLOCK_SCALE)
         yield name, made[key]

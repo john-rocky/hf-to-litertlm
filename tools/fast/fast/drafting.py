@@ -22,11 +22,13 @@ from pathlib import Path
 import numpy as np
 from google.protobuf.message import DecodeError
 
-from . import draft_range, draft_settings, interrupted, look_ahead_weights, metadata, origin, precision, progress, prove_hand_out, small_table, spread
+from . import draft_range, draft_settings, empty_places, interrupted, look_ahead_weights, metadata, origin, precision, progress, prove_hand_out, small_table, spread
 from .arguments import above_zero, add_forms, add_threads, form_name
+from .check_draft_source import repacked
 from .container import KIND_NAMES, Container
 from .contract import ATTENTION, PRODUCT
 from .dflash2_settings import with_kernels
+from .draft_caches import with_caches
 from .drafted import MOST, write_drafted
 from .drafter import Checkpoint, configured, head_factor, own_table, same_sizes
 from .drafter_weights import Numbers, matrices
@@ -53,7 +55,6 @@ DRAFTS = 4  # for a pass, where the user names no number: later ones are seldom 
 RUNTIME = "0.21.0"  # the first release of LiteRT-LM that has run such files
 ROWS = "decode:attention.rows"  # the fastest single token of that release on WebGPU
 NEAR = 0.25  # how far a row may lie from the one that it stands for, as a part of its length: a table of 4 bits is up to 0.15 away
-CACHES = (("k", "TYPE_GLOBAL_KEY_CACHE", 2), ("v", "TYPE_GLOBAL_VALUE_CACHE", 3))
 
 
 def draft_form(name):
@@ -115,6 +116,11 @@ def run(a):
 
 def draft(a, report):
     """The work of the command; what it learns goes into the report at once. Returns the exit code."""
+    sections = Container(a.old).sections
+    if any("model_passes" in section.items for section in sections):
+        raise Refused("The draft command cannot add a draft model to a dory2 file.")
+    if any("E" in section.items.get("nemotron_h", "") for section in sections):
+        raise Refused("This tool cannot add a draft model to Nemotron-H with experts.")
     progress.step("finding the draft model")
     source = find_model(a.drafter, small=["config.json", INDEX, "tokenizer*.json", "special_tokens_map.json", "chat_template.jinja"])
     print(f"drafter   {source.in_words()}", flush=True)
@@ -236,7 +242,7 @@ class Both:
             raise Refused("Calibration needs a Jinja chat template in OLD.")
         self.turned = old.section.items.get("model_spread") == spread.KIND
         self.asked = None  # the original of the language model, where something is taken from it
-        self.gpu_only = bool(c.linear_heads)
+        self.gpu_only = bool(c.linear_heads) or plan.gpu_only
         progress.step("reading the draft checkpoint")
         settings = draft_settings.load(source.folder)
         kind = settings.get("model_type")
@@ -277,7 +283,7 @@ class Both:
     # The language model
 
     def _plan(self):
-        """The old file, read and proved. It has to be in the form of this tool already, so that all that is new in the new file is the draft model."""
+        """Prove the base before adding draft state and fixing the verifier length."""
         a, container = self.a, Container(self.a.old)
         for s in container.sections:
             if s.model_type == DRAFTER:
@@ -292,6 +298,14 @@ class Both:
                     raise Refused("The verifier needs causal attention. Choose a language model that uses causal attention.")
         plan = Language(a.old, a.form or (), a.path, a.runtime, anyway=True)
         old, c = plan.old, plan.old.config
+        regroup = not old.experts and repacked(old)
+        self.original_cache = c.cache
+        if regroup and opened(c.cache) != c.cache and not c.tables and max(plan.lengths) <= opened(c.cache):
+            # The verifier stores a row of slot numbers. Freeze the runtime default before making that row.
+            old.config = c = replace(c, cache=opened(c.cache))
+            print(f"cache     The draft graph fixes the context at {c.cache:,} tokens.", flush=True)
+        if text := c.linear_heads and empty_places.unnamed(container, old.model.signature("decode")):
+            print(f"look at   {text}", flush=True)
         for ok, what in (
             (not old.front, "operators stand in front of the layers of this model, as for pictures"),
             (not old.experts, "it has layers with experts"),
@@ -305,7 +319,7 @@ class Both:
                 raise Refused(f"This tool has no form for the file with a draft model: {what}.")
         if plan.notes:
             raise Unusable("Choose the numbers that a GPU computes in with the command `file` first, and take the file that it writes.")
-        if not plan.is_fast:
+        if not plan.is_fast and not regroup:
             raise Refused("The file is not in the form in which this tool writes one. Run `python fast.py file OLD FAST.litertlm` first and take FAST.litertlm here, or name the --form words with "
                           "which it was written.")
         if not a.form and not plan.recovered and a.path in (None, "webgpu") and c.heads > c.kv_heads > 1:
@@ -486,7 +500,7 @@ class Both:
             if notes.get("model_type") == EMBEDDER:  # the graphs look their tokens up themselves, and the runtime takes one section of this name
                 continue
             if KIND_NAMES.get(kind, kind) == "ExecutorMetadataProto":
-                pieces = with_caches(b"".join(pieces()), plan.old.config, self.drafter.config.layers)
+                pieces = with_caches(b"".join(pieces()), plan.old.config, self.drafter.config.layers, self.original_cache)
             elif KIND_NAMES.get(kind, kind) == "HF_Tokenizer_Zlib":
                 pieces = lambda d=metadata.with_line_ends(b"".join(pieces())): (d,)
             elif kind == "TFLiteModel":  # the graph that was written here; the sections of the old file have numbers for their kinds
@@ -569,27 +583,3 @@ def ours(name, begins):
     """The name that a weight has in a model which is nothing but a decoder."""
     begin = next((x for x in begins if name.startswith(x)), None)
     return name if begin is None else begins[begin] + name[len(begin):]
-
-
-def with_caches(data, config, layers):
-    """The notes about the caches, with those of the draft model behind them."""
-    from litert_lm_builder.runtime.proto.executor_metadata_pb2 import ExecutorMetadata, StateBuffer
-
-    meta = ExecutorMetadata.FromString(data)
-    for i in range(config.layers, config.layers + layers):
-        for name, kind, axis in CACHES:
-            port = f"kv_cache_{name}_{i}"
-            meta.llm_executor_metadata.state_buffers.add(
-                prefill_input_name=port, prefill_output_name=port, decode_input_name=port, decode_output_name=port,
-                type=getattr(StateBuffer, kind), sequence_axis=axis, maximum_sequence_length=config.cache,
-            )  # fmt: skip
-    if config.linear_heads:
-        from .late import queues
-
-        for port in queues(config, layers):
-            meta.llm_executor_metadata.state_buffers.add(
-                prefill_input_name=port, prefill_output_name=port, decode_input_name=port, decode_output_name=port,
-                type=StateBuffer.TYPE_LINEAR_ATTENTION,
-            )
-    data = meta.SerializeToString(deterministic=True)
-    return lambda: (data,)

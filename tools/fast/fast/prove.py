@@ -214,6 +214,7 @@ def prove(signature, config, weights, stand_in, start, kernels=None, limit=LIMIT
     first slots by itself is noticed so, and a window that is a slot longer or shorter. Where layers have a window, every second token sees only
     the first slot of it, whose score is so low, and all slots in front of it: the window has to hide these, whatever the scores are.
     `front`: for a model whose layers get more than the vector of a token and its position, what they get (front.py).
+    `references` keeps the plain decoder's results for equal trials. The graph always runs, including every cache comparison.
     Raises Refused with the first place where the two differ.
     """
     c, t = config, signature.inputs["input_pos"].shape[0]

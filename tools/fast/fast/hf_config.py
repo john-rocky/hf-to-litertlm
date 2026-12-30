@@ -5,16 +5,16 @@ express, and a key that this module does not know all end the work with one sent
 remarks when their key is not known, and the user is told; what changes a model comes with a number, a list or a switch that is on.
 """
 import json
-import math
 from dataclasses import dataclass, field, replace
 
+from . import mixtures, passes as looped
 from .errors import Refused, Unusable
 from .graph import frequencies
-from .hf_layers import active_window, check_schedule, qwen_experts, scheduled, unturned_layers
-from .hf_rotation import olmo_rotations, read_rotation
-from .lengths import other_sizes
-from .record import Config, LinearConfig, MixedConfig
-from .wholes import WHOLES
+from .hf_layers import active_window, check_schedule, scheduled, unturned_layers
+from .hf_rotation import olmo_rotations, read_rotation, relic_rotations
+from .lengths import without_doubles
+from .record import Config, ExpertLinearConfig, LinearConfig, MixedConfig, Mixture
+from .wholes import OWN_CODE, WHOLES
 
 CONTEXT = 4096  # room for the prompt and the answer, when nobody asks for more
 
@@ -218,30 +218,26 @@ TYPES = {
         near=True,
         tied=True,
     ),
+    "dory2": Type("Dory2ForCausalLM", looped.KEYS),
 }
-# Code that the author ships beside the model. Phi's class is in the transformers library too. K2 Horizon and Nanbeige have nothing but this code,
-# and it was read for the table above.
-OWN_CODE = {
-    "relic": {"AutoModelForCausalLM": "modeling_relic.RelicForCausalLM"},
-    "phi3": {"AutoConfig": "configuration_phi3.Phi3Config", "AutoModelForCausalLM": "modeling_phi3.Phi3ForCausalLM"},
-    "k2_horizon": {
-        "AutoConfig": "configuration_k2_horizon.K2HorizonConfig",
-        "AutoModel": "modeling_k2_horizon.K2HorizonModel",
-        "AutoModelForCausalLM": "modeling_k2_horizon.K2HorizonForCausalLM",
+TYPES["qwen3_5_moe_text"] = replace(  # the same layers; behind each stand routed experts and, beside them, a dense part with a gate
+    TYPES["qwen3_5_text"],
+    name="Qwen3_5MoeForCausalLM", sizes={"ffn": "shared_expert_intermediate_size"},
+    keys=TYPES["qwen3_5_text"].keys + " moe_intermediate_size num_experts num_experts_per_tok output_router_logits router_aux_loss_coef",
+    tensors={
+        "gate": "mlp.shared_expert.gate_proj.weight", "up": "mlp.shared_expert.up_proj.weight", "down": "mlp.shared_expert.down_proj.weight",
+        "shared_gate": "mlp.shared_expert_gate.weight", "expert_router": "mlp.gate.weight",
     },
-    "nanbeige": {
-        "AutoConfig": "configuration_nanbeige.NanbeigeConfig",
-        "AutoModel": "modeling_nanbeige.NanbeigeModel",
-        "AutoModelForCausalLM": "modeling_nanbeige.NanbeigeForCausalLM",
-    },
-    "lfm3": {"AutoConfig": "configuration_lfm3.Lfm3Config", "AutoModel": "modeling_lfm3.Lfm3Model", "AutoModelForCausalLM": "modeling_lfm3.Lfm3ForCausalLM"},
-    "lfm3_vl": {
-        "AutoConfig": "configuration_lfm3_vl.Lfm3VlConfig",
-        "AutoModel": "modeling_lfm3_vl.Lfm3VlModel",
-        "AutoModelForImageTextToText": "modeling_lfm3_vl.Lfm3VlForConditionalGeneration",
-    },
-}
-
+)
+TYPES["minicpm5_moe"] = Type(
+    "MiniCPM5MoeForCausalLM",
+    "n_routed_experts n_shared_experts num_experts_per_tok moe_intermediate_size first_k_dense_replace mlp_layer_types "
+    "n_group topk_group norm_topk_prob routed_scaling_factor use_gated_attention",
+    tensors={"expert_router": "mlp.gate.weight", "expert_bias": "mlp.gate.e_score_correction_bias"},
+    config={"channel_gates": True}, by_head=("q", "channel_gate"), ways=("default",), head_dim=128, base=5_000_000.,
+    only={"sliding_window": (None,), "use_sliding_window": (False, None), "max_window_layers": (None,),
+          "output_router_logits": (False,), "mlp_hidden_act": ("silu",), "scoring_func": ("sigmoid",)},
+)
 
 # Paired decoders and models with a schedule of single blocks.
 DECODERS = TYPES | {"nemotron_h": Type("NemotronHForCausalLM", begin={"model.": "backbone."}, tensors={"embed": "backbone.embeddings.weight"})}
@@ -261,6 +257,11 @@ def language_part(c):
     if whole is None:
         return settled(c), None
     check_class(c, whole.name)
+    if whole.flat:
+        kind, others = needed(c, "text_model_type"), {*whole.keys.split(), *own_code(c)}
+        if kind not in TYPES:
+            raise Refused(unknown_type(kind))
+        return {k: v for k, v in c.items() if k not in others} | {"model_type": kind, "architectures": [TYPES[kind].name]}, whole
     inner = settled(dict(needed(c, "text_config")))
     tie = "tie_word_embeddings"
     if len(said := {x[tie] for x in (c, inner) if x.get(tie) is not None}) > 1:
@@ -306,6 +307,8 @@ def unknown_type(kind):
 
 
 def check_class(c, name):
+    if name == "MiniCPM5MoeForCausalLM" and c.get("architectures") == ["MiniCPM5MoEForCausalLM"]:
+        return
     if c.get("architectures") != [name]:
         raise Refused(f"config.json names the class {c.get('architectures')}; for the type {c['model_type']} this tool knows {name} only.")
 
@@ -332,7 +335,7 @@ def refuse_unknown(found):
 
 def known_keys(c):
     t = TYPES[c["model_type"]]
-    return SILENT | HANDLED | set(t.keys.split()) | set(t.must) | set(t.sizes.values()) | {"lm_head_bias"} | own_code(c)
+    return SILENT | HANDLED | set(t.keys.split()) | set(t.must) | set(t.only) | set(t.sizes.values()) | {"lm_head_bias"} | own_code(c)
 
 
 def notes(c, whole):
@@ -417,7 +420,7 @@ def turned_share(c):
     if key not in TYPES[c["model_type"]].rope:
         return c.get(key) or 1.0
     said = {x for x in (c.get(key), rope_settings(c).get(key)) if x is not None}
-    if not said and c["model_type"] == "qwen3_5_text":
+    if not said and c["model_type"] in ("qwen3_5_text", "qwen3_5_moe_text"):
         return 0.25
     if len(said) != 1:
         raise Refused(f"config.json gives no single {key}, and this tool does not guess it.")
@@ -433,6 +436,8 @@ def kinds_of_layers(c):
 
 def mixed_layers(c):
     """The class of record that knows the layers of this type of model, and its fields about those without an ordinary attention."""
+    if c["model_type"] == "minicpm5_moe":
+        return mixtures.minicpm(c)
     mixed = TYPES[c["model_type"]].mixed
     if not mixed:
         return Config, {}
@@ -440,7 +445,12 @@ def mixed_layers(c):
     if mixed == SHORT:
         return MixedConfig, fields | {"conv_length": needed(c, "conv_L_cache")}
     sizes = {"linear_heads": "linear_num_value_heads", "linear_keys": "linear_num_key_heads", "linear_value": "linear_value_head_dim"}
-    return LinearConfig, fields | {ours: needed(c, theirs) for ours, theirs in sizes.items()}
+    fields |= {ours: needed(c, theirs) for ours, theirs in sizes.items()}
+    if "num_experts" not in TYPES[c["model_type"]].keys.split():
+        return LinearConfig, fields
+    every = tuple(range(c["num_hidden_layers"]))  # the layers with experts, with a dense part beside them, and with a gate for that part
+    mixture = Mixture(*(needed(c, key) for key in ("num_experts", "num_experts_per_tok", "moe_intermediate_size")))
+    return ExpertLinearConfig, fields | dict(expert_layers=every, shared_layers=every, gated_shared=every, shared_width=needed(c, "shared_expert_intermediate_size"), mixture=mixture)
 
 
 def window(c):
@@ -488,13 +498,7 @@ def rotation_fields(c, head_dim):
     if c["model_type"] == "lfm3":
         return two_rotations(c, head_dim)
     if c["model_type"] == "relic":
-        far, layers = one_rotation(c, rope_settings(c), head_dim), tuple(i for i, kind in enumerate(kinds_of_layers(c)) if kind in WHOLE_TEXT)
-        if not layers:
-            raise Refused("Relic needs at least one full_attention layer in layer_types.")
-        base = needed(c, "rope_local_base_freq")
-        if type(base) not in (int, float) or not 0 < base < math.inf:
-            raise Refused("Relic needs a positive finite number for rope_local_base_freq.")
-        return {"theta": float(base), "frequencies": tuple(frequencies(far.base, head_dim).tolist()), "frequency_layers": layers}, far.longest
+        return relic_rotations(c, tuple(i for i, kind in enumerate(kinds_of_layers(c)) if kind in WHOLE_TEXT), head_dim)
     turned = in_groups(int(head_dim * turned_share(c)), head_dim)
     if c["model_type"] == "olmo3":
         layers = tuple(i for i, kind in enumerate(kinds_of_layers(c)) if kind in WHOLE_TEXT)
@@ -532,22 +536,18 @@ def choose_context(asked, found):
     return asked
 
 
-def without_doubles(config):
-    """A cache whose length is no other size of the model. Many are 4,096 wide, and then the proof of the graph can not tell the two apart and has
-    to run at full length, which takes ten times as long."""
-    group = config.heads // config.kv_heads
-    sizes = other_sizes(config, proof=False) | {group * tokens for tokens in (64, 256, 1024)}
-    return replace(config, cache=next((n for n in range(config.cache, 63, -64) if n not in sizes), config.cache))
-
-
-def to_config(c, context=None):
+def to_config(c, context=None, count=None):
     """The Config for the graph writer. `context` is the number of tokens that the file shall have room for."""
+    if c.get("model_type") == "dory2":
+        return looped.settings(c, context, count)
+    if count is not None:
+        raise Unusable("--passes is only for models of type dory2.")
     if c.get("model_type") == "nemotron_h":
         from .nemotron import config as nemotron_config
 
         return nemotron_config(c, context)
-    if c.get("model_type") == "qwen3_5_moe_text":
-        return qwen_experts(c, context)
+    if c.get("model_type") == "minicpm5_moe":
+        c = mixtures.minicpm_settings(c)
     c = scheduled(c)
     check(c)
     t = TYPES[c["model_type"]]
@@ -567,8 +567,8 @@ def to_config(c, context=None):
         raise Refused("This tool cannot write zero attention scaling. Use a checkpoint with a nonzero attention_multiplier.")
     own, sizes["layers"] = sizes["layers"], sizes["layers"] * passes(c)
     between = tuple(range(own - 1, sizes["layers"] - 1, own))
-    kind, more = mixed_layers(c)
     try:
+        kind, more = mixed_layers(c)
         config = kind(**sizes, head_dim=head_dim, cache=cache, q_scale=scale, unrotated=unturned_layers(c), norms_between=between, **rotation, **more, **near_layers(c, cache), **t.config)
         if context is None:
             config = without_doubles(config)

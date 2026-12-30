@@ -8,6 +8,7 @@ states    every cache and state behind each prompt graph, to the last bit, where
 answers   the released runtime gives the same words and the same scores for both files, to the last bit
 gpu       with --gpu: the GPU of this machine gets right with the new file what it gets right with the old one
 """
+
 from .check_file import Line
 from .check_stopped import NotFinished, not_finished
 from .errors import Refused
@@ -45,6 +46,14 @@ def _lines(plan, proof, old, new, gpu, threads, no_gpu):
 
     yield "numbers", proof._replace(details={"edits": plan.edits})
     yield "opens", check_opens(old, new, gpu, no_gpu)
+    if plan.section.items.get("products") == "fp16":  # a CPU has no kernels for these products
+        yield "answers", Line(None, "only a GPU may run this file", {"backend": "cpu"})
+        if gpu:
+            from .check_answers import compare_answers
+            from .check_file import File
+
+            yield "gpu", compare_answers(old, new, File(new).decoder.slots(), "gpu", threads)
+        return
     try:
         result = plan.run(new, threads)
     except NotFinished as why:

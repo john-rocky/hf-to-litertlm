@@ -173,6 +173,44 @@ def write(path, **options):
 
 
 class Experts(unittest.TestCase):
+    def test_broadcast_correction(self):
+        with tempfile.TemporaryDirectory() as folder:
+            old, new = (Path(folder) / f"{name}.litertlm" for name in ("old", "new"))
+            write(old, first=True, offset=True)
+            branch = read(old).experts.parts["decode"][1]
+            self.assertEqual(branch.weights["bias"].shape, (1, 6))
+            self.assertTrue(compare_weights(File(old), File(old), 1).passed)
+            prompt = File(old)
+            graph = prompt.decoder
+            sub = graph.subgraph("prefill_8")
+            top = next(o for o in sub.operators if graph.name(o) == "TOPK_V2")
+            rank = next(o for o in sub.operators if top.inputs[0] in o.outputs)
+            bias = sub.tensors[rank.inputs[1]]
+            bias.shape = [1, 1, 6]
+            rank.inputs = rank.inputs[::-1]
+            self.assertTrue(compare_weights(File(old), prompt, 1).passed)
+            buffer = copy.copy(graph.model.buffers[bias.buffer])
+            buffer.data = np.zeros_like(buffer.data)
+            bias.buffer = len(graph.model.buffers)
+            graph.model.buffers.append(buffer)
+            self.assertIn("prefill_8 differ from decode", compare_weights(File(old), prompt, 1).sentence)
+            at, size, _ = branch.weights["bias"].place
+            data = bytearray(old.read_bytes())
+            data[at:at + size] = bytes(size)
+            new.write_bytes(data)
+            self.assertFalse(compare_weights(File(old), File(new), 1).passed)
+
+    def test_wide_expert_scales_in_half_products(self):
+        from test_precision import changed
+
+        with tempfile.TemporaryDirectory() as folder:
+            source, old, new = (Path(folder) / f"{name}.litertlm" for name in ("raw", "old", "new"))
+            write(source, first=True, offset=True)
+            changed(source, old, lambda *_: False, note=True)
+            Whole(old, ["products.fp16"]).write(new)
+            line = compare_weights(File(old), File(new), 1)
+            self.assertTrue(line.passed, line)
+
     def test_copy(self):
         for first, tie in [(False, False), (True, False), (True, True)]:
             with self.subTest(first=first, tie=tie), tempfile.TemporaryDirectory() as folder:

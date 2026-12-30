@@ -19,7 +19,8 @@ class Step:
 
 
 class Flow:
-    def __init__(self, signature):
+    def __init__(self, signature, products=False):
+        self.products = products
         self.steps, self.tensors = [], []
         self.readers, self.maker, self.fixed = defaultdict(list), {}, set()
         graph = signature.graph
@@ -45,6 +46,10 @@ class Flow:
 
         for o in graph.operators:
             inputs = [known(t) for t in o.inputs]
+            # For role discovery, the router and the experts read the same norm.
+            if self.products and o.kind == "CAST" and {o.inputs[0].type, o.outputs[0].type} == {"FLOAT16", "FLOAT32"}:
+                scope[id(o.outputs[0])] = inputs[0]
+                continue
             if o.body is None:
                 step = Step(len(self.steps), o, inputs, [known(t) for t in o.outputs])
                 self.steps.append(step)

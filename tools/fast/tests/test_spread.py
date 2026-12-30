@@ -18,7 +18,8 @@ from test_original import run_model, tensors, write_original  # noqa: E402
 from fast import check_original, spread, text_inputs  # noqa: E402
 from fast.check_file import File  # noqa: E402
 from fast.check_products import Products  # noqa: E402
-from fast.check_rounding import compare_with_original, stored_by_place  # noqa: E402
+from fast.check_rounding import compare_with_original  # noqa: E402
+from fast.product_places import stored_by_place  # noqa: E402
 from fast.check_spread import rotation, same_model, same_scores, wrong_matrices  # noqa: E402
 from fast.check_weights import compare_weights  # noqa: E402
 from fast.errors import Refused, Unusable  # noqa: E402
@@ -27,7 +28,8 @@ from fast.quantize import LEAST_BLOCK_SCALE  # noqa: E402
 from fast.read_hf import read_model  # noqa: E402
 from fast.read_lm import read  # noqa: E402
 
-NOT = {"olmo2": "a norm behind", "olmo3": "a norm behind", "lfm3": "a norm behind"}
+NOT = {"dory2": "pass",
+       "minicpm5_moe": "reads or writes the hidden state", "olmo2": "a norm behind", "olmo3": "a norm behind", "lfm3": "a norm behind", "qwen3_5_moe_text": "reads or writes the hidden state"}
 
 
 def gain_of_a_prompt_graph(file, one_number, skip=0, ones=False):
@@ -112,7 +114,7 @@ class Model(unittest.TestCase):
 
     def test_the_scores_stay(self):
         for kind in TYPES:
-            for tied in (False, True):
+            for tied in ((False,) if kind == "dory2" else (False, True)):
                 with self.subTest(kind=kind, tied=tied):
                     author = read_model(self.original(kind, tied), 256)
                     if kind in NOT:

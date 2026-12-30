@@ -11,7 +11,7 @@ uv run fast.py read smaller.litertlm set1.json new1.json
 uv run fast.py compare trusted1.json new1.json
 ```
 
-`pieces` fetches 20 pieces of text of each kind, always the same ones: news and stories in 55 languages and dialects from [google/wmt24pp](https://huggingface.co/datasets/google/wmt24pp), English novels, and source code. Name those that you need; a wrong name prints the list. `read` writes down how likely the file finds each token (piece of a word) after the first quarter. With this 2B model, that took about four minutes a file on an M4 Max.
+`pieces` fetches 20 pieces of text of each kind, always the same ones: news and stories in English and 55 other languages and dialects from [google/wmt24pp](https://huggingface.co/datasets/google/wmt24pp), English novels, and source code. Name those that you need; a wrong name prints the list. `read` writes down how likely the file finds each token (piece of a word) after the first quarter. With this 2B model, that took about four minutes a file on an M4 Max.
 
 `compare` then printed (shortened at `...`):
 
@@ -37,12 +37,12 @@ OPEN      ko, ar looked lower in the last set: read set 2 with both files.
 | `CLEAR` | 0 | No loss was found in these texts. Still ask both files your own questions |
 | `OPEN` | 3 | No verdict yet, mostly because a kind looked lower. Let both files read the next set, with the kinds that the last line names (`pieces set2.json --set 2 --kinds ko,ar`), and give `compare` all readings: `trusted1.json new1.json trusted2.json new2.json` |
 | `BELOW` | 1 | A kind was lower in two sets: for such text, do not let the new file replace the old one |
-| `LOST` | 1 | In one piece the new file finds the text far less likely: do not let it replace the old one |
+| `LOST` | 1 | In one piece the new file finds the text, or all that follows from some place on, far less likely: do not let it replace the old one |
 | `VOID` | 2 | The readings can not be compared; the reason follows, such as another GPU or version of LiteRT-LM |
 
 Here the second set gave `BELOW`: for Korean and Arabic, `smaller.litertlm` must not replace `faster.litertlm`. A file made with Korean and Arabic pairs in the sample text gave `CLEAR`: [SMALLER.md](SMALLER.md) has the command.
 
-For a model that knows only its own chats, add `--front TEXT` to both `read` commands, with the beginning of a chat as `TEXT`. Without a GPU, add `--cpu` to both; that is much slower: reading 120 pieces with MNN-Pocket-0.3B took over half an hour a file on a busy Linux server.
+For a model that knows only its own chats, add `--front TEXT` to both `read` commands, with the beginning of a chat as `TEXT`, without the model's start token. Without a GPU, add `--cpu` to both; that is much slower: reading 120 pieces with MNN-Pocket-0.3B took over half an hour a file on a busy Linux server.
 
 `read --plain` and `read --original MODEL` compute on a CPU in 32-bit floats, with the numbers in the file or the author's weights. `compare --stronger` is for this pair, original first: it shows what the rounding cost, not what a GPU does. It judges single pieces only, so read the differences yourself, also after `CLEAR`. Beside a GPU reading, both give `VOID`.
 

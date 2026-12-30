@@ -106,6 +106,9 @@ def rewind_failure(cases, marks, write, error_type):
             completed = write(history, False, context)
             if begun is None or not completed.startswith(begun) or shown not in completed[len(begun):]:
                 return f"{what}, when the answer is read again"
+            # A named final channel must refill just its header and the original answer.
+            if "channels" in answer and "tool_calls" not in answer and completed != begun + shown:
+                return f"{what}, when the answer is read again"
             if not write([*history, follow], True, context).startswith(completed):
                 return f"{what}, when the talk goes on"
         except error_type:

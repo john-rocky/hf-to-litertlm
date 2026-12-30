@@ -14,6 +14,7 @@ sys.path[:0] = [str(HERE.parent), str(HERE)]
 import tiny_file
 from test_file import fast
 from test_inplace import OddDecoder, no_angles, weights_inside
+from test_original import write_original
 
 from fast import check, lift, precision
 from fast.check_file import File, TYPE
@@ -241,6 +242,33 @@ class Precision(unittest.TestCase):
                 report = json.loads(done.stdout)
                 self.assertEqual(report["checks"][0]["name"], "weights")
                 self.assertEqual(report | check.GPU_PENDING, report)
+
+    def test_model_with_a_long_context(self):
+        """Behind more than 4,096 tokens a GPU adds up in 32 bits, and only there: the note costs older versions of the runtime."""
+        original = self.new.with_name("original")
+        original.mkdir()
+        write_original(original, "llama")
+        report = self.new.with_suffix(".json")
+        note = "fp16_fp32_accum"
+        for context, more, wanted, runtime in ((4096, (), None, "0.20.0"), (4100, (), note, "0.21.0"), (8192, (), note, "0.21.0"), (8192, ("--path", "cpu"), None, "0.20.0")):
+            with self.subTest(context=context, more=more):
+                code, words = fast("model", original, self.new, "--bits", 4, "--context", context, "--no-test", "--json", report, *more)
+                self.assertEqual(code, 0, words)
+                box = Container(self.new)
+                self.assertEqual(find_decoder(box).items.get(precision.NOTE), wanted)
+                self.assertEqual(oldest_runtime(box), runtime)
+                self.assertEqual(json.loads(report.read_text())["meant_for"]["oldest_runtime"], runtime)
+                self.assertEqual("asks a GPU for sums in 32 bits" in words, bool(wanted), words)
+                self.assertEqual(read(self.new).config.cache, context)
+                self.new.unlink()
+                report.unlink()
+        code, words = fast("model", original, self.new, "--bits", 4, "--context", 8192, "--runtime", "0.20.1", "--no-test")
+        self.assertEqual(code, 2, words)
+        self.assertIn("--context 4096, or --path cpu", words)
+        code, words = fast("model", original, self.new, "--bits", 4, "--context", 8192, "--form", precision.ACCUM, "--no-test")
+        self.assertEqual(code, 2, words)
+        self.assertIn("model asks for them itself", words)
+        self.assertEqual(list(self.new.parent.glob("*.litertlm")), [])
 
     def test_accumulation_with_cpu_checks(self):
         small(self.source, 4, vectors=True)

@@ -9,8 +9,8 @@ from contextlib import contextmanager, suppress
 from pathlib import Path
 from time import monotonic
 
-from . import chat_template, metadata, progress, read_hf
-from .ask_prompt import BAD_TEMPLATE, dated, override_for, plan_of, planned, record
+from . import chat_template, metadata, progress, read_hf, reply_channels
+from .ask_prompt import BAD_CHAT, BAD_TEMPLATE, dated, finish, follow_up, messages, override_for, plan_of, planned, record
 from .check import _own_process
 from .check_template import small_model
 from .errors import Refused, Unusable
@@ -28,6 +28,8 @@ class Plain:
         try:
             source = find_model(name)
             config = read_hf.read_settings(source.folder)[2]
+            if config.parts:
+                raise Refused("For dory2, ask needs the file written by the model command.")
             if config.mamba_heads:
                 raise Unusable("Ask cannot use original weights with Mamba layers. Give ask a .litertlm file instead.")
             self.prepared = prepare_prompt(source.folder, config, template, think) if source.revision is not None else None
@@ -95,7 +97,9 @@ def prepare_prompt(folder, config, override, think):
         try:
             return chat_template.Chat(template, tokenizer.special)
         except chat_template.TemplateError:
-            return chat_template.Chat(template, tokenizer.special | {"enable_thinking": think})
+            chat = chat_template.Chat(template, tokenizer.special | {"enable_thinking": bool(think)})
+            chat.can_think = True  # it cannot be asked without the setting
+            return chat
 
     try:
         chat = probe(chat_template.read(folder) if override is None else override)
@@ -130,7 +134,14 @@ def prompt_reader(folder, config, settings, prepared=None):
         with _own_process(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                           text=True, encoding="utf-8", cwd=Path(__file__).resolve().parents[1]) as process:
             try:
-                yield Tokenizer(process), chat, start, stops
+                engine = Tokenizer(process)
+                if chat.thought:
+                    chat.reply_marks = reply_channels.decoded_marks(chat, lambda rows: [
+                        engine.detokenize(engine.tokenize(row)) for row in rows
+                    ])
+                    if chat.mark_warning:
+                        progress.say("look at   " + chat.mark_warning)
+                yield engine, chat, start, stops
             finally:
                 with suppress(BrokenPipeError):
                     process.stdin.close()
@@ -138,22 +149,31 @@ def prompt_reader(folder, config, settings, prepared=None):
 
 def channels(text, prompt, marks):
     """Take the marked thoughts out of what was written, including an unfinished thought."""
+    return split_reply(text, prompt, marks)[:2]
+
+
+def split_reply(text, prompt, marks, content=None, prompt_marks=None):
     if not marks:
-        return text, ""
+        return text, "", False
     start, end = marks
     visible, thought = [], []
-    inside = prompt.rfind(start) > prompt.rfind(end)
+    opened, closed = prompt_marks or marks
+    inside = prompt.rfind(opened) > prompt.rfind(closed)
     while text:
         piece, mark, text = text.partition(end if inside else start)
         (thought if inside else visible).append(piece)
         if not mark:
             break
         inside = not inside
-    return "".join(visible), "\n".join(thought)
+    text = "".join(visible)
+    if content:
+        return reply_channels.unwrap(text, content), "".join(thought), inside
+    return text, "\n".join(thought), False
 
 
 class Replies:
     gpu = suppressed = None
+    rows = ()
 
     def __init__(self, original, engine, chat, start, stops, settings, suppressed=None):
         self.original, self.engine, self.chat, self.stops = original, engine, chat, stops
@@ -165,31 +185,72 @@ class Replies:
         self.prompts, self.limits, self.texts = [], [], []
         plan = []
         has_date = False
-        think = settings["think"]
+        think = reply_channels.ask_mode(settings["think"], bool(chat.text_content), chat.can_think)
         template = chat.template if override is None else override_for(override, think)
+        self.rows, self.start, self.cap = rows, start, settings["tokens"]
+        self.render = chat.expected if override is None else chat.prompt
+        self.options = {} if think is None else {"enable_thinking": think}
         for row in rows:
             message = {"role": "user", "content": row["question"]}
-            try:
-                render = chat.expected if override is None else chat.prompt
-                text = render([message], enable_thinking=think)
-                actual = engine.call("check", [template, think, row["question"]])
-                if actual != text:
-                    raise Unusable(f"The runtime and the original template render different prompts for {row['id']}.")
-                tokens = engine.tokenize(text)
-            except (chat_template.TemplateError, RuntimeError, ValueError):
-                raise Unusable(BAD_TEMPLATE) from None
-            if not tokens:
-                raise Unusable(BAD_TEMPLATE)
-            if start is not None and tokens[:1] != [start]:
-                tokens.insert(0, start)
+            text, tokens = self.prompt([message])
+            if engine.call("check", [template, think, row["question"]]) != text:
+                raise Unusable(f"The runtime and the original template render different prompts for {row['id']}.")
             has_date |= dated(settings["day"], text, row["question"])
             plan.append(planned(row, text, record(text, len(tokens)), room, settings["tokens"]))
             self.prompts.append(tokens)
             self.texts.append(text)
             self.limits.append(plan[-1]["limit"])
         self.ready = {"ready": plan, "dated": has_date, **digests(rows)}
+        if chat.text_content:
+            self.ready.update(named_channels=True, thinking_switch=chat.can_think)
         if override is None:
             self.ready["embedded_template"] = hashlib.sha256(template.encode()).hexdigest()
+
+    def prompt(self, talk):
+        try:
+            text = self.render(talk, **self.options)
+            tokens = self.engine.tokenize(text)
+        except (chat_template.TemplateError, RuntimeError, ValueError):
+            raise Unusable(BAD_CHAT if len(talk) > 1 else BAD_TEMPLATE) from None
+        if not tokens:
+            raise Unusable(BAD_TEMPLATE)
+        if self.start is not None and tokens[:1] != [self.start]:
+            tokens.insert(0, self.start)
+        return text, tokens
+
+    def next_prompt(self, i, talk, saved):
+        last, row = saved[-1], self.rows[i]
+        answer = {"role": "assistant", "content": last["text"]}
+        if last["thought"]:
+            answer.update(reasoning_content=last["thought"], channels={"thought": last["thought"]})
+        talk.extend([answer, {"role": "user", "content": row["messages"][len(saved)]}])
+        text, tokens = self.prompt(talk)
+        if any(m["content"].strip() not in text for m in talk[:-1]):
+            raise Unusable(BAD_CHAT)
+        self.texts[i], self.prompts[i] = text, tokens
+        self.limits[i] = follow_up(row, len(saved), text, len(tokens), self.original.config.cache, self.cap)
+
+    def continue_group(self, decoder, first, replies):
+        """Regroup after each turn as some chats finish and the others grow."""
+        talks, saved = {}, {}
+        for j, reply in enumerate(replies):
+            i = first + j
+            if len(messages(self.rows[i])) > 1:
+                talks[i] = [{"role": "user", "content": self.rows[i]["question"]}]
+                saved[i] = [reply | {"limit": self.limits[i]}]
+        active = list(talks)
+        while active:
+            for i in active:
+                self.next_prompt(i, talks[i], saved[i])
+            lengths = [len(self.prompts[i]) + self.limits[i] for i in active]
+            for a, b in groups(self.original.config, lengths):
+                indices = active[a:b]
+                found = decoder.replies([self.prompts[i] for i in indices], [self.limits[i] for i in indices], self.stops)
+                for i, reply in zip(indices, found, strict=True):
+                    saved[i].append(self.reply(i, *reply) | {"limit": self.limits[i]})
+            active = [i for i in active if len(saved[i]) < len(self.rows[i]["messages"])]
+        for i, turns in saved.items():
+            replies[i - first] = finish(turns)
 
     def groups(self, start):
         lengths = [len(text) + limit for text, limit in zip(self.prompts[start:], self.limits[start:], strict=True)]
@@ -203,7 +264,10 @@ class Replies:
                 first, last = first + start, last + start
                 progress.part(f"questions {first + 1} to {last} of {len(self.prompts)}")
                 found = decoder.replies(self.prompts[first:last], self.limits[first:last], self.stops)
-                yield [self.reply(i, *reply) for i, reply in enumerate(found, first)]
+                replies = [self.reply(i, *reply) for i, reply in enumerate(found, first)]
+                if self.rows:
+                    self.continue_group(decoder, first, replies)
+                yield replies
                 if number == 1 and len(ranges) > 1:
                     left = (monotonic() - begin) * (len(ranges) - 1)
                     progress.say(f"working   about {progress.in_words(left)} for the remaining {len(self.prompts) - last} questions at this speed")
@@ -211,5 +275,7 @@ class Replies:
     def reply(self, index, reply, cut):
         words = reply[:-1] if reply[-1] in self.stops else reply
         text = self.engine.detokenize(words) if words else ""
-        visible, thought = channels(text, self.texts[index], self.chat.thought)
-        return {"text": visible, "thought": thought, "tokens": len(reply), "cut": cut}
+        prompt_marks = self.chat.thought
+        marks, content = (self.chat.reply_marks or self.chat.prompt_marks) if prompt_marks else (None, None)
+        visible, thought, unfinished = split_reply(text, self.texts[index], marks, content, prompt_marks)
+        return {"text": visible, "thought": thought, "tokens": len(reply), "cut": cut or unfinished}

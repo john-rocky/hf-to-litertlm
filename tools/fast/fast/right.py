@@ -1,16 +1,19 @@
-"""Read the number in a reply and compare pairs of reply files."""
+"""Grade visible replies and compare pairs of reply files."""
 import json
 import re
 from collections import Counter, defaultdict
 from fractions import Fraction
 from pathlib import Path
 
-from .ask_engine import REPLY_COUNTS, RUN_FLAGS, mode_notes
+from .ask_engine import RUN_FLAGS, mode_notes
 from .errors import Unusable
 from .questions import ARITHMETIC, DEFAULTS, EXTRA, KINDS, SETS, SIZES, answers, kind_of
+from .recall import CHATS, NAMES, chat_of
+from .reply_fields import check_draft_fields, failed, positive, reply_line
 from .reply_numbers import begins_with_a_number, copied, copy_numbers, extract, norm, right, serial, visible
 
-FORMAT = "replies 2"
+FORMAT = "replies 3"
+PREVIOUS = "replies 2"
 AUTHOR = "the author's weights in 32-bit floats"
 ABOUT = ("format", "file", "bytes", "sha256", "bits", "runtime", "backend", "floats", "gpu", "sets", "first", "think", "tokens",
          "questions_sha256", "machine", "system", "threads", "template", "day", "dated")
@@ -39,14 +42,15 @@ def broken(text):
 BROKEN_WORDS = "A broken reply means a runtime error, an empty reply or an 80-character tail repeating every 1 to 16 characters."
 
 
-def failed(row):
-    return "error" in row or row.get("tokens", 0) is None
-
-
 def grade(row):
     text = row["text"]
     if failed(row):
         good, said = False, None
+    elif row["set"] in CHATS:
+        from .facts_rule import is_right
+
+        good = not row["cut"] and is_right(chat_of(row), visible(text))
+        said = row["answer"] if good else None
     elif row["set"] == "copies":
         said = serial(text)
         good = said == row["answer"]
@@ -66,39 +70,6 @@ def regrade(rows):
     return changed
 
 
-def positive(value):
-    return type(value) is int and value > 0
-
-
-def check_draft_fields(row, path):
-    if not isinstance(row, dict):
-        return
-    for key in REPLY_COUNTS:
-        if key in row and (type(row[key]) is not int or row[key] < 0):
-            raise Unusable(f"The field {key} in {path} must be a nonnegative integer.")
-    if row.get("drafts") is not None and type(row["drafts"]) is not bool:
-        raise Unusable(f"The field drafts in {path} must be a boolean or null.")
-
-
-def reply_line(line):
-    """Check field types before grading the text again."""
-    return isinstance(line, dict) and (
-        all(isinstance(line.get(k), str) for k in ("id", "set", "answer", "text", "thought", "prompt_sha256"))
-        and re.fullmatch(r"[0-9a-f]{64}", line["prompt_sha256"]) is not None
-        and type(line.get("prompt_tokens")) is int and line["prompt_tokens"] >= 0
-        and all(type(line.get(k)) is bool for k in ("right", "cut", "broken"))
-        and "said" in line and (line["said"] is None or isinstance(line["said"], str))
-        and "tokens" in line and (line["tokens"] is None or type(line["tokens"]) is int and line["tokens"] >= 0)
-        and all(k not in line or type(line[k]) is int and line[k] >= 0 for k in REPLY_COUNTS)
-        and ("limit" not in line or positive(line["limit"]))
-        and ("starts" not in line or positive(line["starts"]))
-        and ("end_day" not in line or isinstance(line["end_day"], str))
-        and ("kind" not in line or line["kind"] in KINDS)
-        and ("calls" not in line or isinstance(line["calls"], list) and all(isinstance(name, str) for name in line["calls"]))
-        and ("error" not in line or isinstance(line["error"], str) and len(line["error"]) <= 200)
-    )
-
-
 def load(path):
     """Check the run against the question sets and grade its replies again."""
     try:
@@ -110,7 +81,7 @@ def load(path):
     check_draft_fields(about, path)
     for row in rows:
         check_draft_fields(row, path)
-    if (not isinstance(about, dict) or about.get("format") != FORMAT or not all(k in about for k in ABOUT)
+    if (not isinstance(about, dict) or about.get("format") not in (FORMAT, PREVIOUS) or not all(k in about for k in ABOUT)
             or any(about[key] is not None and not positive(about[key]) for key in ("first", "tokens"))
             or any(about.get(k) is not None and type(about[k]) is not bool for k in RUN_FLAGS)
             or type(about["dated"]) is not bool or not isinstance(about["day"], str)):
@@ -118,6 +89,8 @@ def load(path):
     names = about["sets"]
     if not isinstance(names, list) or not names or any(name not in SETS for name in names) or len(set(names)) != len(names):
         raise Unusable(f"Run ask again to record which sets were asked in {path}.")
+    if about["format"] == PREVIOUS and set(names).intersection(CHATS):
+        raise Unusable(f"Run ask again because {path} claims conversations in an older format.")
     if "set_sha256" in about:
         digests = about["set_sha256"]
         if (not isinstance(digests, dict) or set(digests) != set(names)
@@ -191,11 +164,17 @@ def run_notes(heads, prompts):
             yield f"{role} ran from {head['day']} to {last} ({how})."
 
 
+def turns(row):
+    for turn in row.get("history", []):
+        yield turn | {"id": row["id"], "set": row["set"]}
+    yield row | {"limit": row["last_limit"]} if "last_limit" in row else row
+
+
 def limits(pairs, heads, fields, notes):
     from .ask_prompt import allowance
 
     unknown, different = False, []
-    for a, b in pairs:
+    for a, b in (turn for x, y in pairs for turn in zip(turns(x), turns(y))):
         known = "limit" in a and "limit" in b
         if not known:
             unknown = True
@@ -205,7 +184,7 @@ def limits(pairs, heads, fields, notes):
             if any((row["tokens"] or 0) >= smaller or row["cut"] and row.get("limit") == smaller for row in (a, b)):
                 fields.append(f"reply limits at {a['id']} (reached {smaller})")
                 break
-            if known:
+            if known and (not different or different[-1] != a["id"]):
                 different.append(a["id"])
     if unknown:
         notes.append("Some reply limits were not saved. Used the requested caps for those replies.")
@@ -308,6 +287,33 @@ def _complete(row):
     return bool(visible(row["text"]).strip())
 
 
+def holm(scores):
+    """Holm adjusts the two-sided tests together, including gains and ties."""
+    adjusted = 0
+    for i, score in enumerate(sorted(scores, key=lambda s: s["p"])):
+        adjusted = max(adjusted, min(1., (len(scores) - i) * score["p"]))
+        score.update(holm_p=adjusted, below=adjusted < CHANCE and score["new_right"] < score["reference_right"])
+
+
+def frames(matches):
+    groups = defaultdict(list)
+    for a, b in matches:
+        groups[chat_of(a)["frame"]].append((a, b))
+    scores = {name: tally(*zip(*pairs)) for name, pairs in groups.items()}
+    holm(scores.values())
+    for name, pairs in groups.items():
+        score = scores[name]
+        gap = score["new_right"] - score["reference_right"]
+        if gap:
+            a, b = next((a, b) for a, b in pairs if (b["right"] - a["right"]) * gap > 0)
+            score["example"] = example(a, b) | {"messages": chat_of(a)["messages"]}
+    return scores
+
+
+def margin(name, most_lost):
+    return SUM_LOSS if most_lost is None or name in NAMES else most_lost
+
+
 def _score(name, matches, most_lost, notes):
     from .beside import by_signs
     from .paired import interval
@@ -320,10 +326,14 @@ def _score(name, matches, most_lost, notes):
     lost, won = found["only_reference_right"], found["only_new_right"]
     found.update(points=100 * (won - lost) / n, interval95=interval(n, won, lost))
     found["rules"] = list(rules(found, bound, enough, most_lost))
-    if name in ARITHMETIC:
-        # The accuracy test alone judges calculations. Still report extra cuts and failures.
+    if name in ARITHMETIC or name in CHATS:
         notes.extend(f"{name}, {rule}" for rule in found["rules"] if not rule.startswith("right "))
         found["rules"] = [rule for rule in found["rules"] if rule.startswith("right ")]
+    if name in NAMES:
+        found["frames"] = frames(matches)
+        for frame, score in found["frames"].items():
+            if score["below"]:
+                found["rules"].append(f"{frame} (Holm p {score['holm_p']:.6g} < {CHANCE})")
     errors = found["errors"] = {role: sum(map(failed, rows)) for role, rows in (("REFERENCE", old), ("NEW", now))}
     for role, count in errors.items():
         if 100 * count > n:
@@ -341,11 +351,14 @@ def _score(name, matches, most_lost, notes):
         found["why"] = "No complete visible answers from " + " and ".join(missing) + ". Check the replies and ask again with enough tokens."
     elif found["rules"]:
         word = "BELOW"
+    elif name == "facts":
+        word = "CLEAR"
     elif any(count < SIZES[source] for source, count in counts.items()):
         word = "OPEN"
-    elif name in ARITHMETIC:
-        margin = SUM_LOSS if most_lost is None else float(most_lost)
-        word = "CLEAR" if found["interval95"][0] > -margin else "OPEN"
+    elif name == "names2":
+        word = "OPEN"
+    elif name in ARITHMETIC or name in NAMES:
+        word = "CLEAR" if found["interval95"][0] > -float(margin(name, most_lost)) else "OPEN"
     else:
         word = "CLEAR" if n >= enough else "OPEN"
     found["word"] = word
@@ -369,6 +382,35 @@ def _score(name, matches, most_lost, notes):
 
 NO_COPIES = ("The other sets show no loss. For a verdict, give the new file the --context of the reference and ask it again, "
              "or ask both models without the copies (--sets sums,only,problems).")
+
+
+def _next(names, calculations, sets, partial):
+    """Finish any prefixes before asking for a second batch."""
+    needed = set(partial) - {"facts"}
+    if "names2" in names and "names" not in names:
+        needed.add("names")
+    if calculations and (not {"sums", "only"} <= calculations or needed.intersection(("sums", "only"))):
+        needed.update(("sums", "only"))
+    if calculations.intersection(EXTRA) and (not set(EXTRA) <= calculations or needed.intersection(EXTRA)):
+        needed.update(EXTRA)
+    if needed == {"sums", "only"}:
+        return "Ask both models with --sets sums,only without --first. Compare matching full pairs from the first thousand."
+    if needed:
+        missing = ",".join(name for name in SETS if name in needed)
+        return f"Ask both models with --sets {missing} without --first. Compare the new full runs."
+    if not any(s["word"] == "OPEN" for s in sets.values()):
+        return NO_COPIES
+
+    extra = []
+    if any(sets.get(key, {}).get("word") == "OPEN" for key in ("sums", "only")):
+        if set(EXTRA) <= calculations:
+            return "After 2,000 calculations OPEN is final. Keep the reference."
+        extra.extend(EXTRA)
+    if sets.get("names", {}).get("word") == "OPEN":
+        if "names2" in names:
+            return "After both batches of names OPEN is final. Keep the reference."
+        extra.append("names2")
+    return f"Ask both models with --sets {','.join(extra)}. Then run compare REFERENCE NEW REFERENCE2 NEW2."
 
 
 def verdict(reference, new, most_lost=None, *, more=()):
@@ -415,22 +457,7 @@ def verdict(reference, new, most_lost=None, *, more=()):
     if (calculations and not complete or left_out) and details["word"] == "CLEAR":
         details["word"] = "OPEN"
     if details["word"] == "OPEN":
-        needed = set(details["asked_first"])
-        if calculations and (not {"sums", "only"} <= calculations or needed.intersection(("sums", "only"))):
-            needed.update(("sums", "only"))
-        if calculations.intersection(EXTRA) and (not set(EXTRA) <= calculations or needed.intersection(EXTRA)):
-            needed.update(EXTRA)
-        if needed == {"sums", "only"}:
-            details["next"] = "Ask both models with --sets sums,only without --first. Compare matching full pairs from the first thousand."
-        elif needed:
-            names = ",".join(name for name in SETS if name in needed)
-            details["next"] = f"Ask both models with --sets {names} without --first. Compare the new full runs."
-        elif "OPEN" not in judged:
-            details["next"] = NO_COPIES
-        elif calculations == set(ARITHMETIC):
-            details["next"] = "After 2,000 calculations OPEN is final. Keep the reference."
-        elif complete:
-            details["next"] = "Ask both models the next 1,000 with --sets sums2,only2. Then run compare REFERENCE NEW REFERENCE2 NEW2."
+        details["next"] = _next(names, calculations, sets, details["asked_first"])
     return details
 
 
@@ -441,15 +468,27 @@ def _pair_words(name, found):
             f"only reference {found['only_reference_right']}, only new {found['only_new_right']}, p {found['p']:.6g}")
 
 
-def _show(old, new, name, limit):
-    def beginning(row):
-        return row["text"][:80].replace("\r\n", r"\n").replace("\n", r"\n").replace("\r", r"\n") + ("…" if len(row["text"]) > 80 else "")
+def example(a, b):
+    return {"id": a["id"], "answer": a["answer"], "reference": a["text"], "new": b["text"],
+            "only": "reference" if a["right"] else "new"}
 
-    for label, good, wrong in (("reference", True, False), ("new", False, True)):
+
+def show_example(row):
+    def beginning(text):
+        return text[:80].replace("\r\n", r"\n").replace("\n", r"\n").replace("\r", r"\n") + ("…" if len(text) > 80 else "")
+
+    for message in row.get("messages", []):
+        print(f"          user      {message}")
+    print(f"          only {row['only']}, {row['id']}, expected {row['answer']}, "
+          f"reference: {beginning(row['reference'])}, new: {beginning(row['new'])}")
+
+
+def _show(old, new, name, limit):
+    for good, wrong in ((True, False), (False, True)):
         shown = 0
         for a in old:
             if a["set"] in (name, name + "2") and a["right"] == good and (b := new[a["id"]])["right"] == wrong:
-                print(f"          only {label}, {a['id']}, expected {a['answer']}, reference: {beginning(a)}, new: {beginning(b)}")
+                show_example(example(a, b))
                 shown += 1
                 if shown == limit:
                     break
@@ -471,8 +510,10 @@ def compare(paths, out=None, show=None, most_lost=None):
     if out:
         bounds = {"loss": LOSS, "copy_loss": COPY_LOSS, "cut": CUT, "broken": BROKEN,
                   "by_chance": CHANCE, "enough": ENOUGH, "copy_enough": COPY_ENOUGH,
-                  "sums_rule": "BELOW for a loss with two-sided sign p < by_chance. CLEAR requires full sets, both initial wordings and each paired 95% lower end above -sums_points.",
-                  "sums_points": SUM_LOSS if most_lost is None else float(most_lost),
+                  "sums_rule": ("BELOW for a loss with two-sided sign p < by_chance. CLEAR requires full sets, "
+                                "both initial wordings and each paired 95% lower end above -sums_points."),
+                  "names_points": SUM_LOSS, "names_frames": "Holm over all asked frames, two-sided, losses only",
+                  "sums_points": float(margin("sums", most_lost)),
                   "most_lost": float(most_lost) if most_lost is not None else None}
         with whole_or_none(out) as stream:
             json.dump({"exit": code, **found, "reference": reference[0], "new": new[0], "bounds": bounds}, stream, indent=1)
@@ -493,7 +534,13 @@ def compare(paths, out=None, show=None, most_lost=None):
         print(f"VOID      {found['why']}.")
         return code
     print(BROKEN_WORDS)
-    print("p tests paired signs, two-sided. Both wordings together use one sign per calculation. Cut and broken have separate tests. The kinds are descriptive.")
+    if any(name in ARITHMETIC for name in found["sets"]):
+        print("p tests paired signs, two-sided. Both wordings together use one sign per calculation. "
+              "Cut and broken have separate tests. The kinds are descriptive.")
+    else:
+        print("p tests paired signs, two-sided.")
+    if any(name in NAMES for name in found["sets"]):
+        print("Names tests each frame with Holm's correction. One significant loss gives BELOW.")
     if show:
         old_rows = [r for old, new in pairs for r in old[1]]
         by_id = {r["id"]: r for old, new in pairs for r in new[1]}
@@ -509,8 +556,10 @@ def compare(paths, out=None, show=None, most_lost=None):
         if s["word"] == "VOID":
             print(f"          {s['why']}")
         elif s["word"] == "OPEN":
-            if name in ARITHMETIC:
-                cap = SUM_LOSS if most_lost is None else most_lost
+            if name == "names2":
+                print("          Ask names first.")
+            elif name in ARITHMETIC or name in NAMES:
+                cap = margin(name, most_lost)
                 print(f"          The lower end must be above {-cap} points for CLEAR.")
             else:
                 print("          Too few questions for CLEAR. Ask the full set.")
@@ -522,7 +571,11 @@ def compare(paths, out=None, show=None, most_lost=None):
                               for kind, row in s["kinds"].items())
             print(f"          {kinds}")
             print("          began with a number {reference} and {new}, of these right {reference_right} and {new_right}".format(**s["number_first"]))
-        if show:
+        for frame, score in s.get("frames", {}).items():
+            if "example" in score:
+                print(f"          {_pair_words(frame, score)}, Holm p {score['holm_p']:.6g}")
+                show_example(score["example"])
+        if show and name not in NAMES:
             _show(old_rows, by_id, name, show)
     if "both" in found:
         both = found["both"]
@@ -536,12 +589,3 @@ def compare(paths, out=None, show=None, most_lost=None):
         print(found["next"])
     print(found["word"])
     return code
-
-
-def is_replies(path):
-    """Whether the first line names the replies format. Readings can be spread across lines."""
-    try:
-        with Path(path).open(encoding="utf-8") as stream:
-            return str(json.loads(stream.readline()).get("format")).startswith("replies ")
-    except (ValueError, AttributeError, OSError):
-        return False

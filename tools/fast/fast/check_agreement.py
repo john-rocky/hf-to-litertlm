@@ -21,6 +21,7 @@ from pathlib import Path
 
 import numpy as np
 
+from .passes import needs_ynnpack
 from .check_file import File, Line
 from .check_stopped import NotFinished, not_finished, run_checked
 from .check_text import TEXT, Vocabulary
@@ -107,11 +108,23 @@ class Matrix:
 
 def next_scores(original, tokens, threads, products=None):
     """The scores of the next token behind each token, [tokens, vocabulary]."""
-    c, n = original.config, len(tokens)
+    from .check_products import expert_answer
+
+    c, n = products.config if products else original.config, len(tokens)
     empty = np.zeros((c.kv_heads, n, c.head_dim), "f4")
     with ThreadPoolExecutor(threads) as pool:
 
+        def mixture(layer, x):
+            p = layer + ".expert_"
+            x = x.astype("f4")
+            scores = weight(p + "router").times(x)
+            if products:
+                return products.experts(int(layer), x, scores, pool)
+            return expert_answer(original, int(layer), x, scores, pool)[0]
+
         def weight(name):
+            if name.endswith(".moe"):
+                return lambda x: mixture(name.removesuffix(".moe"), x)
             if name in original.vectors:
                 return np.frombuffer(original.vectors[name].codes(0, 1), "<f4")
             return Matrix(name, original.weights[name], pool, products)
@@ -150,7 +163,8 @@ def main(path, threads, length, which=None):
 
     greedy = lm.SamplerConfig(top_k=1, top_p=1.0, temperature=0.0, seed=1)
     with tempfile.TemporaryDirectory(prefix="fast-test-") as cache, lm.Engine(
-        path, backend=lm.Backend.CPU(thread_count=int(threads)), max_num_tokens=512, cache_dir=cache, enable_ynnpack=False
+        path, backend=lm.Backend.CPU(thread_count=int(threads)), max_num_tokens=512,
+        cache_dir=cache, enable_ynnpack=needs_ynnpack(path)
     ) as engine:
         tokens = engine.tokenize(TEXT)[: int(length)]
         places, picks, cuts = [], [], pieces(engine.tokenize, engine.detokenize, tokens)

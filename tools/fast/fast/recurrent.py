@@ -241,23 +241,30 @@ def shapes(roles, sizes, hidden):
     return {f"{i}.{key}": value for i in roles.conv for key, value in layer.items()}
 
 
+def padding_id(signature, makers, flag):
+    cast = makers.get(flag)
+    if cast and cast.kind == "RESHAPE" and cast.inputs[0].shape == flag.shape:
+        cast = makers.get(cast.inputs[0])
+    if not cast or cast.kind != "CAST" or flag.type != "FLOAT32":
+        return None
+    test = makers.get(cast.inputs[0])
+    if not test or test.kind != "NOT_EQUAL" or test.inputs[0] is not signature.inputs.get("tokens"):
+        return None
+    pad = test.inputs[1]
+    if pad.type == "INT32" and pad.place and pad.values().size == 1:
+        return pad.values().item()
+
+
 def token_flag(signature, step, block):
     """A one-token graph can mask both the projection and the update by the same token comparison."""
     makers = {t: o for o in signature.graph.operators for t in o.outputs}
-    cast = makers.get(block.inputs[6])
-    if not cast or cast.kind != "CAST":
-        return False
-    test = makers.get(cast.inputs[0])
-    if not test or test.kind != "NOT_EQUAL" or test.inputs[0] is not signature.inputs.get("tokens"):
-        return False
-    pad = test.inputs[1]
-    if pad.type != "INT32" or not pad.place or pad.values().size != 1:
+    if padding_id(signature, makers, block.inputs[6]) is None:
         return False
     row = makers.get(step.inputs[0])
     if not row or row.kind != "MUL" or row.option(0, "b"):
         return False
     mask = makers.get(row.inputs[1])
-    return mask and mask.kind == "RESHAPE" and mask.inputs[0] is cast.outputs[0] and mask.outputs[0].shape == (1, 1, 1)
+    return mask and mask.kind == "RESHAPE" and mask.inputs[0] is block.inputs[6] and mask.outputs[0].shape == (1, 1, 1)
 
 
 def ports(signature, c):
@@ -297,7 +304,7 @@ def ports(signature, c):
             order.append(update.at)
             continue
         masked = block and t == 1 and len(block.inputs) == 7 and block.inputs[6].place and block.inputs[6].values().tolist() == [[1.0]]
-        if step and block and t == 1 and len(block.inputs) == 7 and c.expert_layers and not masked:
+        if step and block and t == 1 and len(block.inputs) == 7 and not masked:
             masked = token_flag(signature, step, block)
         if not step or not block or len(block.inputs) != 6 + (t > 1) and not masked:
             raise Refused(f"The two states of layer {layer} in {signature.name} need a convolution and a gated delta block.")
@@ -453,3 +460,62 @@ def constants(model, c):
         if order != sorted(set(order)):
             raise Refused(f"The convolution states of {name} do not follow the order of its layers.")
     return places
+
+
+def token_blocks(signature):
+    """Does the single-token graph mask its linear blocks by token id?"""
+    blocks = [o for o in signature.graph.operators if o.kind == gated_delta.NAME and len(o.inputs) == 7]
+    if not blocks:
+        return False
+    makers = {t: o for o in signature.graph.operators for t in o.outputs}
+    return any(padding_id(signature, makers, o.inputs[6]) is not None for o in blocks)
+
+
+def last_token(signature, padding):
+    """Recognize the last real position inside a masked delta block.
+
+    Real tokens form a prefix. Number them from one so an empty prefix gives zero.
+    Only the update may read the integer result.
+    """
+    from .old_graph import constant
+
+    allowed = set()
+    outer = {t: o for o in signature.graph.operators for t in o.outputs}
+    for block in signature.graph.operators:
+        if block.kind != gated_delta.NAME or len(block.inputs) != 7:
+            continue
+        token = padding_id(signature, outer, block.inputs[6])
+        if token is None:
+            continue
+        if padding is not None:
+            padding.add(token)
+            if len(padding) != 1:
+                raise Refused("Use the same padding token in every linear block and signature.")
+        body = signature.graph.model.graph(block.body)
+        if len(body.inputs) != 7:
+            raise Refused("The block needs a mask for its token count.")
+        makers = {t: o for o in body.operators for t in o.outputs}
+        mask = body.inputs[6]
+        for update in body.operators:
+            if update.kind != gated_delta.UPDATE or len(update.inputs) != 7:
+                continue
+            count = update.inputs[6]
+            cast = makers.get(count)
+            maximum = cast and cast.kind == "CAST" and makers.get(cast.inputs[0])
+            if not maximum or maximum.kind != "REDUCE_MAX":
+                continue
+            row, axis = maximum.inputs
+            mul = makers.get(row)
+            if not mul or mul.kind != "MUL" or mask not in mul.inputs:
+                continue
+            ramp = mul.inputs[1 - mul.inputs.index(mask)]
+            if (len(mask.shape) != 2 or mask.shape[0] != 1 or ramp.shape != mask.shape or mul.option(0, "b")
+                    or count.type != "INT32" or count.shape != (1,) or cast.inputs[0].type != "FLOAT32"
+                    or not constant(body, ramp) or ramp.type != "FLOAT32"
+                    or not np.array_equal(ramp.values()[0], np.arange(1, mask.shape[1] + 1))
+                    or not constant(body, axis) or axis.values().tolist() != [1] or maximum.option(0, "?")
+                    or any(o is not cast and cast.inputs[0] in o.inputs for o in body.operators)
+                    or any(o is not update and count in o.inputs for o in body.operators)):
+                raise Refused("The linear update must count real tokens from one to the last unmasked position.")
+            allowed.update((maximum, cast))
+    return allowed

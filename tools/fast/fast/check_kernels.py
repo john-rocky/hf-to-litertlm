@@ -58,7 +58,8 @@ def _key(program, op):
     for i in op.inputs:
         data = program.constant(program.sub, i)
         inputs.append((tuple(program.sub.tensors[i].shape), None if data is None or name == "odml.rms_norm" else data.tobytes()))
-    return name, str(attributes(op)), tuple(inputs), _content(program.graph, op.builtinOptions2)
+    body = op.builtinOptions2.decompositionSubgraphIndex if name == "gated_delta_update" else _content(program.graph, op.builtinOptions2)
+    return name, str(attributes(op)), tuple(inputs), body
 
 
 def _content(graph, options):
@@ -86,6 +87,12 @@ def _difference(program, made, op, random, threads):
     size = told["epsilon"] ** 0.5 if 0 < told.get("epsilon", 0) < 1 else 4  # numbers so small that the epsilon of a norm counts
     values = {i: _value(program, i, random, size) for i in inputs}
     ways = [{}]
+    if name == "gated_delta_update":
+        for i in inputs[:2]:
+            values[i] /= np.sqrt((values[i] ** 2).sum(-1, keepdims=True) + 1e-6)
+        values[inputs[3]] = 1 / (1 + np.exp(-values[inputs[3]]))
+        values[inputs[4]] = -np.abs(values[inputs[4]])
+        values[inputs[4]][..., 1::3] = values[inputs[4]][..., 2::3] = 0
     if name == "odml.gated_delta_block":
         if (any(values[i].dtype != np.float32 for i in inputs)
                 or [program.constant(program.sub, i) is not None for i in inputs] != [j in (2, 3, 4) for j in range(len(inputs))]):
@@ -103,6 +110,8 @@ def _difference(program, made, op, random, threads):
     if name == WRITE:
         start = int(random.integers(0, program.slots - program.count + 1))
         values |= dict(zip((inputs[n] for n in TOLD[WRITE]), _expected(program, start)))
+        if inputs[5] == inputs[6]:
+            values[inputs[5]] = np.arange(start, start + program.count, dtype="i4")
     gaps = []
     for way in ways:
         expected = compute(told | place, *((values | way)[i] for i in inputs))
@@ -149,6 +158,10 @@ def _compare_slots(program, made, threads):
             slots = given[TOLD[name].index({WRITE: 2, PRODUCT: 2, ATTENTION: 4}[name])].reshape(-1)
             if list(slots[:3]) != list(live.flat[:3]) or slots[3] not in (0, real) or slots[4:].any():
                 raise Disagree(f"{name} is told that the slots {slots[:4].tolist()} are in use, and they are {live.flat[:3].tolist()}")
+            if name == WRITE and op.inputs[5] == op.inputs[6] == program.inputs["input_pos"]:
+                if not np.array_equal(given[1][:real], np.arange(start, start + real)):
+                    raise Disagree("the cache does not receive the token positions")
+                continue
             if name == WRITE and any(x.tolist() != y.tolist() for x, y in zip(given[1:], places)):
                 raise Disagree(f"{name} is told to write to {given[1].tolist()} and {given[2].tolist()}, and the tokens begin at {start}")
             if name == ATTENTION and attributes(op).get("is_causal"):
@@ -182,6 +195,12 @@ def _compare_counts(program, made, threads):
                 count = source(history, "odml.short_conv_step", 4)
                 flags = source(source(count, "CAST"), "SUM")
                 for i in (3, 4):
+                    if program.graph.name(made[result]) == "gated_delta_update":
+                        gate = source(result, "gated_delta_update", i)
+                        dt = source(source(source(gate, "RESHAPE"), "TRANSPOSE"), "RESHAPE")
+                        if source(source(dt, "MUL", 1), "RESHAPE") != flags:
+                            raise Disagree("the three updates and convolution use different mask rows")
+                        continue
                     gate = source(result, "CUSTOM", i)
                     dt = source(source(gate, "TRANSPOSE"), "MUL")
                     if source(dt, "MUL", 1) != flags:
@@ -206,6 +225,9 @@ def _computed(program, made, wanted, start, threads, real=None, filled=None):
     while todo:
         i = todo.pop()
         if i in ports:
+            if ports[i] == "tokens" and real is not None and program.empty_token() == 0:
+                values[i] = (np.arange(program.count) < real).astype("i4")[None]
+                continue
             if ports[i] not in ("mask", "input_pos", "param_tensor"):
                 raise Disagree(f"which slots are in use depends on {ports[i]}")
             values[i] = text.port(question, ports[i])

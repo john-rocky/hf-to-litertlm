@@ -1,10 +1,5 @@
-"""Writes the graph of a decoder-only language model: RMS norms, rotary positions, grouped key heads, a gated feed-forward part.
-
-    write_graph(config, form, lengths) -> bytes
-
-The result is one TFLite model without weights. It has a signature `prefill_<T>` for every T in `lengths`, which reads T tokens
-of the prompt into the cache, and a signature `decode`, which reads one token and returns the scores of the next one. Every
-matrix and every gain of a norm is a tensor named "weight:<name>"; the names are listed in record.py.
+"""write_graph(config, form, lengths) builds a TFLite decoder without weights. Each prefill_<T> reads T prompt tokens into the cache.
+decode reads one token and returns the next scores. Matrices and gains are named "weight:<name>" as in record.py.
 
 Some lines only keep a new graph in step with the published ones: `live_range`, and all that read a field from the last part of record.Config. Who
 wants to see how a graph is built can pass over them.
@@ -13,13 +8,12 @@ from dataclasses import replace
 
 import numpy as np
 
-from . import basis, convolutions, delta_block, mamba_step
+from . import basis, convolutions, delta_block, half_products, mamba_step, moe_layer
 from .graph import BOOL, FLOAT32, INT32, OP, Model, frequencies
 from .operators import HIDDEN_16, activated, cache_update, cut, heads_first, heads_last, layer_norm, live_range, mask_heads, mask_rows, own_frequencies
 from .operators import qkv_norm_rope, rms_norm, rope, runtime_bmm, sdpa, swiglu, turned_width
 from .parts import forms_of
 from .rotation import partial
-
 
 STILL = [1.0, 0.0, 0.0, 0.0]  # a number that does not turn: once itself, and nothing of its partner. A GPU keeps its numbers in groups of four
 
@@ -28,12 +22,24 @@ def write_graph(config, form="published", lengths=(1024, 256, 64, 16, 4, 1), fro
     """`form` says how the parts of the graph are written: a name, or a dictionary as in parts.py. `front` holds the operators of an old graph that
     stand in front of its layers (front.py), for a Config that speaks of them."""
     prompt, decode = forms_of(form)
+    if config.blocks and decode.experts == "with_dense":
+        from .forms import pack_dense
+        config = pack_dense(config, copying=experts is not None)
     known(config, lengths, decode, front)
+    if config.parts:
+        from .pass_graph import write
+        return write(config, lengths)
+    if config.mixture and not config.mixture.gate and config.activation != "relu2":
+        raise ValueError("experts without a gate need relu2")
+    if config.expert_layers and config.mixture is None and experts is None:
+        raise ValueError("expert layers need a mixture or expert graphs to copy")
     model = Model()
     calls = [Call(model.graph(f"prefill_{t}"), config, prompt, t, front) for t in lengths] + [Call(model.graph("decode"), config, decode, front=front)]
     for call in calls:  # all signatures are declared by now, so the bodies of their operators come behind them
         call.experts = experts
         call.build()
+        if decode.products == "fp16":
+            half_products.insert_casts(call.g, config)
         model.signature(call.g, call.inputs, call.outputs)
     return model.serialize()
 
@@ -44,6 +50,8 @@ def known(config, lengths, decode, front=None):
         raise ValueError(f"lengths must hold every prompt length once, and none below 1, but it is {list(lengths)}")
     if max(lengths) > config.cache:
         raise ValueError(f"a prompt of {max(lengths)} tokens does not fit into a cache of {config.cache}")
+    if config.parts:
+        return
     if config.norms_behind and config.norm_groups > 1:
         raise ValueError("no model with norms behind its layers and norms over groups of channels is known, so it is not known how they work together")
     if config.centered_norms and (config.norm_groups > 1 or config.mean_by_sum):
@@ -60,7 +68,8 @@ def known(config, lengths, decode, front=None):
         raise ValueError("the layers of this model take what operators in front of them make, and those have to come from an old graph")
     turn = {turned_width(config), turned_width(config, stretched=True)}
     if any(n % 8 for n in (config.head_dim, *turn)):
-        raise ValueError(f"a GPU turns the numbers of a head in groups of eight, and a head of this model has {config.head_dim}, of which {' or '.join(map(str, sorted(turn)))} turn")
+        raise ValueError(f"a GPU turns the numbers of a head in groups of eight, and a head of this model has {config.head_dim}, "
+                         f"of which {' or '.join(map(str, sorted(turn)))} turn")
 
 
 def stretched_layers(c):
@@ -82,6 +91,7 @@ class Call:
 
     def __init__(self, graph, config, form, tokens=None, front=None):
         self.g, self.c, self.form, self.decode, self.t, self.front = graph, config, form, tokens is None, tokens or 1, front
+        self.short = bool(config.blocks and self.decode and form.steps == "short")
         self.inputs, self.outputs, self.allowed, self.transformed = {}, {}, {}, {}
         self.stretched_layers = stretched_layers(config)
         self.partial = partial(config.frequencies) if config.frequency_layers and config.rope_gain == 1 and form.rotation != "written" else None
@@ -112,10 +122,17 @@ class Call:
             self.stretched = self.rotated and layer in self.stretched_layers
             last = layer == end - 1 and not self.decode and self.form.end == "cache"
             x = self.norm_in_front(h, name + "in_norm")
-            if c.blocks and c.blocks[layer] == "-":
-                up = self.linear(x, name + "up", c.ffn)
-                g.sub.operators[-1].builtinOptions.fusedActivationFunction = 1  # RELU
-                h = g.add(h, self.linear(g.each(OP.SQUARE, up), name + "down", c.hidden))
+            if c.blocks and c.blocks[layer] in "-E":
+                shared = layer in c.expert_layers
+                if shared and c.mixture.inside:
+                    y = self.routed(layer, x, name)
+                else:
+                    up = self.linear(x, name + "up", c.shared_width if shared else c.ffn)
+                    g.sub.operators[-1].builtinOptions.fusedActivationFunction = 1  # RELU
+                    y = self.linear(g.each(OP.SQUARE, up), name + "down", c.hidden)
+                    if shared:
+                        y = g.add(y, self.routed(layer, x, name))
+                h = g.add(h, y)
                 self.passed(layer, h)
                 continue
             parallel = c.parallel_attention
@@ -141,14 +158,14 @@ class Call:
                 continue
             x = x if c.side_by_side else self.norm_in_front(h, name + "post_norm")
             if layer in c.expert_layers:
-                branch = self.experts.parts[g.sub.name][layer]
-                if layer in c.shared_layers:
+                separate = layer in c.shared_layers and not (c.mixture and c.mixture.inside)
+                if separate:
                     dense = self.feed_forward(x, name, c.shared_width)
                     if layer in c.gated_shared:
                         gate = g.each(OP.LOGISTIC, self.linear(x, name + "shared_gate", 1))
                         dense = g.multiply(dense, gate)
-                y = branch.copy(self.experts.tables, g, x, name)
-                if layer in c.shared_layers:
+                y = self.routed(layer, x, name)
+                if separate:
                     y = g.add(dense, y)
             else:
                 y = self.feed_forward(x, name)
@@ -161,6 +178,14 @@ class Call:
                 h = g.add(h, self.copied.between(layer))
             self.passed(layer, h)
         return h
+
+    def routed(self, layer, x, name):
+        if self.experts is None:
+            return moe_layer.write(self, layer, x)
+        branch = self.experts.parts[self.g.sub.name][layer]
+        if self.short:
+            return branch.short(self.experts.tables, self, layer, x)
+        return branch.copy(self.experts.tables, self.g, x, name)
 
     def state_layer(self, layer, x):
         return delta_block.layer(self, layer, x)
@@ -177,8 +202,6 @@ class Call:
         if c.back_at_head:
             h = g.add(h, self.linear(h, "back", c.hidden))
         return self.scaled(self.linear(h, "head", c.vocab), c.logit_scale)
-
-    # Ports, matrices, factors
 
     def port(self, name, shape, type=FLOAT32):
         self.inputs[name] = self.g.tensor(shape, type, name)
@@ -213,7 +236,8 @@ class Call:
         self.mask = self.port("mask", [1, 1, t, c.cache], BOOL if self.form.mask == "bool" else FLOAT32)
         if self.form.cache == "operator":
             self.live = self.port("param_tensor", [1, 1, 1, 7], INT32)
-            if self.form.attention != "two_products" and (not c.blocks or "*" in c.blocks):
+            # The fourth field is only used for ring caches.
+            if not self.short and self.form.attention != "two_products" and (not c.blocks or "*" in c.blocks):
                 self.live = live_range(g, self.live)
         if self.form.rotation != "written" and (not c.blocks or "*" in c.blocks):
             self.positions = g.reshape(self.input_pos, [1, t])
@@ -553,6 +577,8 @@ class Call:
         if near:
             mask = g.op(OP.LOGICAL_AND, [mask, self.in_window()], g.shapes[mask], BOOL)
         if self.form.attention == "two_products":
+            if self.short:
+                return mask  # SELECT_V2 broadcasts the one query row across all heads.
             return mask_rows(g, mask, c.heads // c.kv_heads)
         return mask_heads(g, mask, c.kv_heads) if self.form.attention == "rows" else mask
 

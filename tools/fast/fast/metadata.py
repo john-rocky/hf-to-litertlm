@@ -5,14 +5,16 @@
 `sections` go into the file as they are: [(kind, items, bytes)]. `notes` are sentences for the user: what could not be taken over from
 the original, and what a person should look at. Some compatibility issues produce notes.
 """
+import importlib.util
 import json
 import zlib
 
 from litert_lm_builder.runtime.proto.executor_metadata_pb2 import ExecutorMetadata, StateBuffer
 from litert_lm_builder.runtime.proto.llm_metadata_pb2 import LlmMetadata
 
-from . import chat_template, line_ends
+from . import chat_template, line_ends, reply_channels
 from .errors import Refused, Unusable
+from .forms import version
 from .read_hf import read_json
 from .tool_calls import MINICPM5
 
@@ -161,12 +163,13 @@ def in_the_table(ids, rows, what, notes):
 
 
 def stop_tokens(folder, generation, tokenizer, chat, notes, own=None):
-    ids = []
-    config = optional(folder, "config.json")
-    for source in (generation, config, config.get("text_config") or {}):
+    def tokens(source):
         found = source.get("eos_token_id")
-        ids += found if isinstance(found, list) else [] if found is None else [found]
-    ids = in_the_table(dict.fromkeys(ids), tokenizer.rows, "a stop token", notes)
+        return found if isinstance(found, list) else [] if found is None else [found]
+
+    config = optional(folder, "config.json")
+    given, inner = tokens(generation) + tokens(config), tokens(config.get("text_config") or {})
+    ids = in_the_table(dict.fromkeys(given + inner), tokenizer.rows, "a stop token", notes)
     for template in (own, chat) if own else (chat,):
         end = tokenizer.first_special(template.answer_end)
         if not end and template.answer_end.strip() in tokenizer.added:
@@ -175,6 +178,18 @@ def stop_tokens(folder, generation, tokenizer, chat, notes, own=None):
             ids.append(tokenizer.added[end])
         elif template.answer_end.strip():
             notes.append(f"The chat template ends an answer with the plain text {template.answer_end!r}. The model stops only at its own end token.")
+    for token in dict.fromkeys(inner):
+        if token in ids and token not in given and not (end and tokenizer.added[end] == token):
+            word = next((word for word, i in tokenizer.ids.items() if i == token), None)
+            text = repr(word) if word is not None else "(no text in tokenizer.json)"
+            notes.append(f"Only text_config.eos_token_id in config.json names token {token} {text} as a stop token. It ends a reply.")
+    if chat.text_content:
+        # The thought and earlier answers share a delimiter. A generated answer has its own stop.
+        delimiter = chat.text_content[1]
+        token = tokenizer.ids.get(delimiter)
+        if token in ids and token != tokenizer.ids.get(end):
+            ids = [i for i in ids if i != token]
+            notes.append(f"The file leaves out stop token {token} ({delimiter!r}) because it ends the thought before the answer.")
     if not ids:
         raise Refused("Neither the configuration nor the chat template says at which token an answer ends.")
     return list(dict.fromkeys(ids))
@@ -198,18 +213,47 @@ def set_sampling(meta, generation, notes, rows):
         notes.append(f"The author sets no limit on top_k. To limit GPU memory use, the file samples from the {s.k:,} most likely tokens.")
 
 
-def set_thinking(meta, chat, notes):
+def set_thinking(meta, chat, notes, vocab, tokenizer):
     if chat.thought:
-        meta.channels.add(channel_name="thought", start=chat.thought[0], end=chat.thought[1], is_reasoning_channel=True)
+        from .check_template import reply_texts
+
+        if chat.text_content and meta.llm_model_type.WhichOneof("model_type") != "generic_model":
+            raise Refused("Reply channels need the generic model type. Leave --type out.")
+        if importlib.util.find_spec("litert_lm") is not None:
+            chat.reply_marks = reply_channels.decoded_marks(chat, lambda rows: reply_texts(vocab, tokenizer, rows))
+        elif chat.text_content:
+            notes.append("The file omits reply marks because litert-lm is not installed to check them.")
+            return
+        (start, end), content = chat.reply_marks or chat.prompt_marks
+        meta.channels.add(channel_name="thought", start=start, end=end, is_reasoning_channel=True)
         meta.supports_thinking = True
-        for effort, marker in chat.other_thoughts().items():
-            notes.append(f"With reasoning_effort={effort}, reasoning may appear in the visible answer before its closing marker {marker!r}.")
+        if content:
+            meta.text_content_config.start, meta.text_content_config.end = content
+            meta.min_runtime_version = "0.21.0"
+            notes.extend(chat.named.notes)
+            notes.append("Use LiteRT-LM 0.21.0 or later to hide the reply headers.")
+            if any("reasoning_effort" in x for x in chat.contexts) and not chat.can_think:
+                notes.append("The template uses reasoning_effort in extra context. It has no enable_thinking switch.")
+        else:
+            for effort, marker in chat.other_thoughts().items():
+                notes.append(f"With reasoning_effort={effort}, reasoning may appear in the visible answer before its closing marker {marker!r}.")
     elif chat.can_think:
         notes.append("The chat template can turn thinking on, but has no <think> mark: the thoughts will stand in the answer.")
+    if not chat.text_content and (header := chat.stable_header(lambda date: reply_channels.unknown_header(chat, chat_template.USER, date))):
+        notes.append(f"The template writes {header!r} in front of an answer. The file does not separate that, so it can stand in the reply.")
     if chat.wants_thoughts:
         notes.append("The chat template wants the thoughts of earlier answers. Where an application hands over a talk without them, the file writes empty ones.")
     if chat.left_open:
         notes.append("The chat template does not say whether the model thinks first when nobody asks for it. The file requests thinking off by default, though the model may still think.")
+
+
+def runtime_for(sections, runtime):
+    """The first version of LiteRT-LM that hides the reply headers of this model, "0" where it writes none. `runtime` is the version that a user has."""
+    data = next((data for kind, _, data in sections if kind == "LlmMetadataProto"), b"")
+    needed = LlmMetadata.FromString(data).min_runtime_version or "0"
+    if runtime and version(runtime) < version(needed):
+        raise Unusable(f"This model writes headers into its replies. LiteRT-LM {needed} or later hides them, and {runtime} does not. Use a later version.")
+    return needed
 
 
 def describe_chat(chat, tokenizer, meta, notes):
@@ -293,9 +337,11 @@ def caches(config):
     """The keys and values that the runtime carries from one call to the next, and along which axis they grow. The states of a layer with linear
     attention or a convolution do not grow, and an earlier one can not be had again: so the notes say that there is no history."""
     meta = ExecutorMetadata()
-    meta.llm_executor_metadata.max_history_size = 0 if config.conv_layers else config.cache
+    meta.llm_executor_metadata.max_history_size = 0 if config.conv_layers and not config.parts else config.cache
     for i in range(config.layers):
-        if config.blocks and config.blocks[i] == "-":
+        if config.parts and config.parts[config.order[i]] == "mlp":
+            continue
+        if config.blocks and config.blocks[i] in "-E":
             continue
         if i in config.conv_layers:
             for port in config.states(i) if config.linear_heads or config.mamba_heads else (f"kv_cache_c_{i}",):
@@ -328,11 +374,12 @@ def describe(folder, config, template=None, kind=TYPES[0]):
         raise Refused(f"The chat template can not write a simple question ({e}). Give another one with --template FILE.") from None
     for i in stop_tokens(folder, generation, tokenizer, chat, notes):
         meta.stop_tokens.add().token_ids.ids.append(i)
-    set_thinking(meta, chat, notes)
+    data = tokenizer.section()
+    set_thinking(meta, chat, notes, config.vocab, data)
     set_sampling(meta, generation, notes, config.vocab)
     sections = [
         ("LlmMetadataProto", {}, meta.SerializeToString(deterministic=True)),
         ("ExecutorMetadataProto", {}, caches(config).SerializeToString(deterministic=True)),
-        ("HF_Tokenizer_Zlib", {}, tokenizer.section()),
+        ("HF_Tokenizer_Zlib", {}, data),
     ]
     return sections, notes, chat

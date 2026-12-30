@@ -2,7 +2,7 @@
 from collections import Counter
 from functools import cached_property
 
-from . import contract, embedder, forms, lift, linear, linear_counts, parallel, precision, progress, prompt_lengths, recurrent
+from . import contract, embedder, empty_places, forms, half_products, lift, linear, linear_counts, mamba, parallel, precision, progress, prompt_lengths, recurrent
 from .container import Container, Source
 from .decoder import stretched_layers, write_graph
 from .embedder import equal, for_a_graph, same_numbers, table_of
@@ -51,10 +51,12 @@ def inside(sentence):
 def check_linear(decode, switches):
     """Whether to let the ledger choose the block. Where the operator is already in decode, most of the gain is there too.
     The type of the numbers alone asks for no other graph."""
-    switches = [name for name in switches if name.rpartition(":")[2] not in precision.NOTES]
+    switches = [name for name in switches if name.rpartition(":")[2] not in (*precision.NOTES, "products.fp16")]
     if not any(map(RUNNING.match, decode.inputs)) or any(name.rpartition(":")[2] == BLOCK for name in switches):
         return False
     if not switches and any(o.kind == "custom operator moe" for o in decode.graph.operators):
+        return True
+    if recurrent.token_blocks(decode):
         return True
     if any(o.kind == linear.NAME for o in decode.graph.operators):
         raise recurrent.ByName(HAS_BLOCK)
@@ -116,11 +118,14 @@ class Rewrite:
             raise Refused("The decoder already has its small scales raised.")
         if self.preview and old.config.mamba_heads and not switches:
             switches = ["mamba.step"]
+        self.kept = forms.kept_forms(old)
+        switches = [*self.kept, *switches]
+        self.gpu_only = "products.fp16" in switches or precision.gpu_only(old.section.items.get("backend_constraint"))
         self.half = bool(self.activation_form) or not precision.fact(old.section)
-        self.bits = old.matrices["0.o" if "0.o" in old.matrices else "0.down"].bits
+        self.bits = next(old.matrices[k].bits for k in ("0.o", "0.down", "0.expert_down_codes") if k in old.matrices)
         if contract.opened(old.config.cache) % 4:
             raise Refused(f"The cache has {old.config.cache} slots, and a GPU runs the attention as one operator only for a multiple of 4.")
-        self.limit = PASSING if old.passes else LIMIT
+        self.limit = half_products.LIMIT if "products.fp16" in switches else PASSING if old.passes else LIMIT
         self.proved_old = old.proved
         self.form, self.reasons, self.automatic_table = self._form(switches, path, runtime)
         needs_block = self.automatic_block or (old.config.linear_heads and not kinds(old.model)[linear.NAME])
@@ -159,12 +164,12 @@ class Rewrite:
                 f"convolution over {old.config.conv_length} tokens as one operator."
             )
         self.oldest_runtime = max(self.oldest_runtime, precision.oldest_runtime(self.activation_form), key=forms.version)
-        self.notes = precision.notes_for(old.section, Skim(self.new), self.activation_form) if self.activation_form else {}
+        self.notes = precision.notes_for(old.section, Skim(self.new), self.activation_form, rewrite=path != "cpu") if self.activation_form else {}
         weights, _ = old.stand_ins()
         try:
             self.proved_new = prove_graph(self.graph, old.config, weights, self.limit, old.front, rounded=bool(self.notes) or not precision.fact(old.section))
             if old.experts:
-                old.experts.compare(self.new, Tables(Source(self.graph), 0, len(self.graph)), named=True)
+                self.routers = old.experts.compare(self.new, Tables(Source(self.graph), 0, len(self.graph)), named=True, short=self.form["decode"].get("steps") == "short")
             self.copied = old.front.compare(self.new, Tables(Source(self.graph), 0, len(self.graph))) if old.front else {}
         except (Refused, Unusable) as e:  # a fault of the writer, and none of the file
             refusal = recurrent.ProofError if old.config.linear_heads else Refused
@@ -181,8 +186,7 @@ class Rewrite:
             self._table_fits_16_bits()
 
     def _form(self, switches, path, runtime):
-        from .mamba import switches_for
-        switches = switches_for(self.old.config, switches)
+        switches = mamba.switches_for(self.old.config, switches)
         stays = path == "cpu" and all(contract.WHOLE_ATTENTION & set(kinds(self.old.model, name)) for name in self.old.model.signature_names)
         if stays:  # and with it the CPU library that the runtime takes for the old file
             switches = [ONE_OPERATOR, *switches]
@@ -191,12 +195,13 @@ class Rewrite:
         table, input_reason = None, None
         try:
             ledger = forms.load()
-            if not any(name.rpartition(":")[2] == embedder.FORM for name in switches) and any(
-                e["id"] == embedder.FORM and e["status"] == "default" for e in ledger["forms"]
-            ):
+            default = any(e["id"] == embedder.FORM and e["status"] == "default" for e in ledger["forms"])
+            if default and not any(name.rpartition(":")[2] == embedder.FORM for name in switches):
                 inside, table, input_reason = self._default_input
                 if not inside:
                     without.append(embedder.FORM)
+            if self.old.experts and any(name.rpartition(":")[2] == "experts.with_dense" for name in switches):
+                forms.pack_dense(self.old.config, copying=True)
             form, reasons = forms.choose(self.old.config, "", self.bits, path, runtime, switches, ledger=ledger, without=without)
         except forms.LedgerError as e:
             refusal = recurrent.ProofError if self.automatic_block and isinstance(e, forms.Unavailable) else Unusable
@@ -212,8 +217,7 @@ class Rewrite:
         if input_reason:
             reasons.append(input_reason)
         if self.old.config.mamba_heads:
-            from .mamba import check_form
-            check_form(form, reasons, self.old.config.blocks)
+            mamba.check_form(form, reasons, self.old.config.blocks)
         return form, reasons, table
 
     @cached_property
@@ -254,7 +258,6 @@ class Rewrite:
 
     @property
     def form_before(self):
-        """The parts of the old graph by the names of the ledger; None for a part that it writes in no form of the ledger."""
         rows, out = self.old.roles.rows, {}
         for place, name in (("decode", "decode"), ("prompt", f"prefill_{min(self.old.lengths)}")):
             has, signature = kinds(self.old.model, name), self.old.model.signature(name)
@@ -266,6 +269,7 @@ class Rewrite:
                 "cache": choice(operator=has["odml.cache_update"]),
                 "attention": choice(one_operator=has["odml.sdpa_transposed"], two_products=has["odml.runtime_bmm"]),
             }
+            out[place].update(n.split(".") for n in self.kept if place == "decode" or n != "steps.short")
             if place == "prompt":
                 out[place]["end"] = choice(cache="logits" not in signature.outputs)
                 if "prompt" in self.form[place]:
@@ -273,17 +277,16 @@ class Rewrite:
         return out
 
     def _graph_form(self):
-        """The parts of the form that the graph has; the precision stands in the header."""
         return without_precision(self.form)
 
     @property
     def needs_gpu(self):
-        """Whether a CPU can not show what changes: the new file is not checked before a GPU has answered with it."""
         return bool(self.notes)
 
     def facts(self):
-        """What is worth knowing about the old file, or about both, in whole sentences."""
-        found = [other_senses(self.old.container), precision.fact(self.old.section), self._on_a_cpu()]
+        mixed = self.old.section.items.get("products") == "fp16"
+        note = "products.fp16 runs the large layer products in 16 bits on a GPU and keeps 32-bit activations." if mixed else precision.fact(self.old.section)
+        found = [other_senses(self.old.container), note, None if self.gpu_only else self._on_a_cpu(), empty_places.unnamed(self.old.container, self.old.decode)]
         try:
             found.append(unread_scores(Skim(self.old.model)))
         except Refused:  # its prompt graphs end in another way than the edits in place know, and that is no fault here
@@ -296,11 +299,11 @@ class Rewrite:
             found.append(self.old.front.in_words())
         if self.old.experts:
             count = len(self.old.config.expert_layers)
-            found.append(f"The router and moe are copied in {count} layers, with the expert weights inside the graph.")
+            found.append(f"The graph keeps the expert weights of {count} layers." if self.routers else
+                         f"The router and moe are copied in {count} layers, with the expert weights inside the graph.")
         return [text for text in found if text]
 
     def _on_a_cpu(self):
-        """A sentence when the runtime runs the new file with another library on a CPU than the old one, else None."""
         chooses = forms.version(self.runtime or contract.TWO_LIBRARIES) >= forms.version(contract.TWO_LIBRARIES)
         if not chooses or self.path not in (None, "cpu") or "gemma" in (model_type(self.old.container) or ""):
             return None
@@ -351,8 +354,9 @@ class Rewrite:
     def _same_scales(self):
         """The new file holds every matrix once, as decode reads it, so the old prompt graphs must read the same numbers in the same way."""
         decode = self.old.model.signature("decode").graph
-        stored = {m.at: type(m)(decode, m.tensor) for m in self.old.matrices.values() if m.scale_bits and m.tensor.model is decode.model}
-        names = {m.at: n for n, m in self.old.matrices.items()}
+        pieces = [(n, x) for n, m in self.old.matrices.items() for x in getattr(m, "pieces", (m,))]
+        stored = {m.at: type(m)(decode, m.tensor) for _, m in pieces if m.scale_bits and m.tensor.model is decode.model}
+        names = {m.at: n for n, m in pieces}
         for name in self.old.model.signature_names:
             graph = self.old.model.signature(name).graph
             for tensor in graph.tensors:
@@ -375,8 +379,7 @@ class Rewrite:
         )
 
     def _graph_with(self, switches):
-        """The graph in the form with these switches, or None when it is not for this model, this path or this runtime. Nothing is proved, so this takes
-        seconds and not minutes."""
+        """Build the graph with these switches without running the proof."""
         try:
             form, _, _ = self._form(switches, self.path, self.runtime)
             return Model(Source(write_graph(self.old.config, without_precision(form), self.old.lengths, self.old.front, self.old.experts)))
@@ -435,6 +438,8 @@ class Rewrite:
         part, name = reason.split(":", 1)[0].split(".")
         return [place for place, parts in self.form.items() if parts.get(part) == name]
 
+    # The new file
+
     def _kept(self):
         """The sections other than the old graph and its weights."""
         own = self.old.section
@@ -492,7 +497,8 @@ class Rewrite:
             self.graph,
             matrices,
             sections,
-            items={k: v for k, v in own.items.items() if k != "sha256"} | self.notes | ({precision.NOTE: "fp32"} if old.config.mamba_heads else {}) or None,
+            items={k: v for k, v in own.items.items() if k != "sha256"} | self.notes | ({precision.NOTE: "fp32"} if old.config.mamba_heads else {})
+            | (dict(products="fp16", backend_constraint="gpu") if self.form["decode"].get("products") == "fp16" else {}) or None,
             at=sum(s.begin < own.begin for s in kept),
             elsewhere=elsewhere,
             describe=self.graph_notes,
@@ -520,7 +526,6 @@ class Rewrite:
                     parts[i] = kind, notes, plan.write
 
     def compare(self, path):
-        """Reads the new file as if it were an old one, and compares every stored number with the old file."""
         if self.lifts or self.activation_form == precision.ACCUM:
             from .inplace import find_decoder
 
@@ -538,11 +543,12 @@ class Rewrite:
             proof = compare_graphs(self.plain, Restored(graph).tables(), {})
             return {"same": True, "lifted": True, "lists_in_a_place_of_their_own": count} | proof
         new = read(path)
+        new.model.check_constants(self.new)
         count = each_once(new.model.table)
         if self.old.front:
             self.old.front.compare(new.model, open_graph(new.container, new.section))
         if self.old.experts:
-            self.old.experts.compare(new.model, new.experts.tables)
+            self.old.experts.compare(new.model, new.experts.tables, proven=self.routers)
         before, after = weights_hash(self.old.matrices), weights_hash(new.matrices)
         return {"before": before, "after": after, "same": before == after, "lists_in_a_place_of_their_own": count}
 

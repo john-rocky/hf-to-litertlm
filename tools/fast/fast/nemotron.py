@@ -2,8 +2,15 @@
 import math
 
 from .errors import Refused
+from . import mixtures
 from .record import NemotronConfig
 
+# These repositories declare expert blocks. Reject --spread before fetching their metadata.
+EXPERT_MODELS = {
+    "nvidia/Nemotron-Labs-Cascade-3-30B-A3B",
+    "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16",
+    "third-intelligence/edama-petit-0.1-31b-a3b",
+}
 NAMES = {"mamba": "M", "linear_attention": "M", "attention": "*", "full_attention": "*", "mlp": "-", "moe": "E"}
 CODE = {"AutoConfig": "configuration_nemotron_h.NemotronHConfig", "AutoModelForCausalLM": "modeling_nemotron_h.NemotronHForCausalLM"}
 FIXED = dict(attention_bias=False, mlp_bias=False, use_bias=False, mamba_proj_bias=False, use_conv_bias=True,
@@ -25,7 +32,7 @@ OTHER = set("""
     mamba_dt_min mamba_dt_max mamba_dt_init_floor hidden_dropout rescale_prenorm_residual residual_in_fp32
     use_mamba_kernels num_logits_to_keep rope_theta partial_rotary_factor mtp_layers_block_type output_router_logits
     moe_intermediate_size moe_latent_size moe_shared_expert_intermediate_size moe_shared_expert_overlap n_group
-    n_routed_experts num_local_experts n_shared_experts norm_topk_prob num_experts_per_tok routed_scaling_factor topk_group
+    num_experts n_routed_experts num_local_experts n_shared_experts norm_topk_prob num_experts_per_tok routed_scaling_factor topk_group
     hybrid_override_pattern layers_block_type layer_types num_hidden_layers hidden_size intermediate_size max_position_embeddings
     num_attention_heads mamba_head_dim mamba_num_heads vocab_size tie_word_embeddings auto_map
 """.split())
@@ -78,14 +85,18 @@ def config(c, context):
         del c["num_nextn_predict_layers"]
     if extra := c.keys() - SILENT - OTHER - FIXED.keys() - ALIASES.keys() - REPEATED.keys():
         raise Refused(f"Unknown Nemotron-H setting {min(extra)}. Check the original config.json.")
+    blocks = schedule(c)
     for key, value in FIXED.items():
+        if key == "num_nextn_predict_layers" and "E" in blocks and c.get("mtp_layers_block_type") == ["attention", "moe"]:
+            # Some decoder configs also describe a prediction head. Extra weights are refused.
+            if type(c.get(key)) is int and c[key] == 1:
+                continue
         if key in c and (type(c[key]) is not type(value) or c[key] != value):
             raise Refused(f"Use a Nemotron-H checkpoint with {key} set to {value}.")
     if c.get("time_step_limit") not in (None, [0, math.inf], [0, {"__float__": "Infinity"}]):
         raise Refused("Use a Nemotron-H checkpoint with time_step_limit from zero to infinity.")
     if type(c.get("tie_word_embeddings", False)) is not bool:
         raise Refused("Set tie_word_embeddings to true or false in config.json.")
-    blocks = schedule(c)
 
     def size(name, default=None):
         value = c.get(name, default)
@@ -106,17 +117,21 @@ def config(c, context):
             head_dim=size("head_dim", 128), theta=10000., cache=cache, norm_eps=eps,
             mamba_heads=size("mamba_num_heads", 128) if "M" in blocks else 0, mamba_width=size("mamba_head_dim", 64),
             groups=size("n_groups", 8), state_size=size("ssm_state_size", 128),
+            **(with_experts(blocks, c) if "E" in blocks else {}),
         )
     except ValueError as e:
         raise Refused(f"Check the Nemotron-H sizes in config.json. {e}.") from None
-    if "E" in blocks:
-        result = with_experts(result, c)
     return result if context else without_doubles(result)
 
 
-def with_experts(config, settings):
-    """Add the router and expert sizes to the scheduled decoder before reading weights."""
-    raise Refused("Nemotron-H experts are not supported yet.")
+def with_experts(blocks, settings):
+    if settings.get("norm_topk_prob") is False:
+        raise Refused("norm_topk_prob is false in config.json. Nemotron-H needs normalized scores for the chosen experts.")
+    mixture = mixtures.read({"mlp_hidden_act": "relu2"} | settings)
+    if type(settings.get("n_shared_experts", 1)) is not int or settings.get("n_shared_experts", 1) != 1:
+        raise Refused("Use one shared expert in each Nemotron-H expert block.")
+    return dict(activation="relu2", mixture=mixture, expert_layers=tuple(i for i, b in enumerate(blocks) if b == "E"),
+                shared_width=settings.get("moe_shared_expert_intermediate_size"))
 
 
 def shapes(c):
@@ -129,10 +144,13 @@ def shapes(c):
         "*": dict(q=(q, n), k=(k, n), v=(k, n), o=(n, q)),
         "-": dict(up=(c.ffn, n), down=(n, c.ffn)),
     }
+    if m := c.mixture:
+        parts["E"] = dict(up=(c.shared_width, n), down=(n, c.shared_width), expert_router=(m.experts, n),
+                          expert_bias=(m.experts,), expert_up=(m.experts, m.width, n), expert_down=(m.experts, n, m.width))
     return {f"{i}.{key}": shape for i, block in enumerate(c.blocks) for key, shape in dict(in_norm=(n,), **parts[block]).items()}
 
 
-def place(name, sizes):
+def place(name, sizes, expert=0):
     """Checkpoint tensor, first row, whole shape and interleaving."""
     layer, _, role = name.rpartition(".")
     shape = sizes[name]
@@ -143,6 +161,16 @@ def place(name, sizes):
     if role == "in_norm":
         return prefix + "norm.weight", 0, shape, 0
     mixer = prefix + "mixer."
+    if f"{layer}.expert_router" in sizes:
+        if role == "expert_router":
+            return mixer + "gate.weight", 0, shape, 0
+        if role == "expert_bias":
+            return mixer + "gate.e_score_correction_bias", 0, shape, 0
+        if role.startswith("expert_"):
+            mixer += f"experts.{expert}."
+            role, shape = role.removeprefix("expert_"), shape[1:]
+        else:
+            mixer += "shared_experts."
     parts = "z", "channels", "dt"
     if role in parts:
         rows = [sizes[f"{layer}.{part}"][0] for part in parts]

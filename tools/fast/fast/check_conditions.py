@@ -14,6 +14,10 @@ LOWEST = -65504.0  # of 16 bits. A lower number is minus infinity there
 
 def compare_conditions(old, new):
     """A failure or a note about the rotation, or None. `old` is None when there is no older file."""
+    from .check_half import fault
+
+    if problem := fault(getattr(new, "original_file", new)):
+        return problem
     if spoiled := shared_lists(new):
         length, shape, other = spoiled[0]
         more = f" ({len(spoiled) - 1:,} more of this kind)" if len(spoiled) > 1 else ""

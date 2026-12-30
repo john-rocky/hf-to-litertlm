@@ -6,23 +6,23 @@ This makes a smaller 4-bit file from the original model; a `.litertlm` file alon
 uv run fast.py model openbmb/MiniCPM5-2B smaller.litertlm --bits 4 --rounding text --scales fit
 ```
 
-The new file has 1.35 GB, the README's `faster.litertlm` 1.54 GB: the same model in 4 bits. On the GPU of an Apple M5 Max, the new file replied at 244 tokens a second, `faster.litertlm` at 235, and one without `--scales fit` at 212. All three read the prompt equally fast. These are medians of six launches each, in turn, with LiteRT-LM 0.21.0, 1,024 prompt and 256 reply tokens. [One scale for a whole row](#one-scale-for-a-whole-row) can reply faster still on a Mac; its answers need more care.
+The new file has 1.35 GB, the README's `faster.litertlm`, also in 4 bits, 1.54 GB. On the GPU of an Apple M5 Max, the new file replied at 244 tokens a second, `faster.litertlm` at 235, and one without `--scales fit` at 212. All three read the prompt equally fast. These are medians of six launches each, in turn, with LiteRT-LM 0.21.0, 1,024 prompt and 256 reply tokens. [One scale for a whole row](#one-scale-for-a-whole-row) can reply faster still on a Mac; its answers need more care.
 
-The original model, 5 GB, is first downloaded into the Hugging Face cache, so have 10 GB of disk free. On an 8-core Linux PC that was busy with other work, the rest took 34 minutes and 10 GB of memory with `--no-gpu`.
+The original model, 5 GB, is first downloaded into the Hugging Face cache, so have 10 GB of disk free. On a busy 8-core Linux PC, the rest took 34 minutes and 10 GB of memory with `--no-gpu`. A GPU can do [the rounding](TUNE.md) too.
 
-For each matrix, the tool looks for 4-bit weights with a small error on a sample text. For about two thirds of the weights, 128 share one scale (step size), not 32; the token table has 4 bits, not 8. In models of the Qwen 3.5 family, the token table and the output matrix keep 8 bits; `--output-bits 8` does the same for any other model.
+For each matrix, the tool looks for 4-bit weights with a small error on a sample text. For about two thirds of the weights, 128 share one scale (step size), not 32; the token table has 4 bits, not 8. In models of the Qwen 3.5 family, the token table and the output matrix keep 8 bits; `--output-bits 8` does the same for any other model. In models with Mamba-2 layers, [a few other matrices](EXPERTS.md#matrices-that-keep-8-bits) can keep 8 bits too.
 
 `--scales fit` is for the GPU of a large Mac, such as the M5 Max: in some matrices of this model, 128 weights a scale leave part of it idle. `--scales fit` was not timed on a phone or a smaller GPU: there, leave it out (1.33 GB) or time both.
 
-**This example costs right answers.** Asked for nothing but the number, `faster.litertlm` had 994 of 1,000 short calculations right and `smaller.litertlm` 975. Asked for a brief answer, they had 970 and 976 ([the whole count](#before-the-new-file-replaces-another)). Where short exact answers matter, keep `faster.litertlm`. The checks that `model` itself runs are too small to show such a loss.
+**This example costs right answers.** Asked for nothing but the number, `faster.litertlm` had 994 of 1,000 short calculations right and `smaller.litertlm` 975. Asked for a brief answer, they had 970 and 976 ([the whole count](#before-the-new-file-replaces-another)). Where short exact answers matter, keep `faster.litertlm`. `model` gives the original and the new file 120 short calculations and refuses a file that clearly loses some; that is too few to show a small loss. [`tune`](TUNE.md) can win back a part.
 
 The sample text, 162 question-answer pairs of OpenAssistant oasst2 (Apache 2.0, `fast/sample_text_source.json`), holds no Korean or Arabic. Next to `faster.litertlm`, a token (piece of a word) became 6 to 9% less likely in Korean and 3 to 4% in Arabic.
 
-If you need Korean or Arabic, add `--text fast/sample_text_ko_ar.json` to the command. It adds 30 Korean and 12 Arabic pairs from oasst2 and Cohere's [aya_dataset](https://huggingface.co/datasets/CohereLabs/aya_dataset) (Apache 2.0, `fast/sample_text_ko_ar_source.json`). The run takes longer, but the file is no larger.
+If you need Korean or Arabic, add `--text fast/sample_text_ko_ar.json` to the command. It adds 30 Korean and 12 Arabic pairs from oasst2 and Cohere's [aya_dataset](https://huggingface.co/datasets/CohereLabs/aya_dataset) (Apache 2.0, `fast/sample_text_ko_ar_source.json`). The file is no larger.
 
-With these pairs, a token became 3.6% more likely in Korean and 1.2% in Arabic next to `faster.litertlm` on an Apple M4 Max, in 80 pieces of text each. [The comparison](LANGUAGES.md) found no loss there, nor in English, German, French, Spanish, Japanese, Russian, English novels, Python, C or Chinese, the lowest at 2% less likely in 20 pieces. That says nothing about right answers: count them [as below](#before-the-new-file-replaces-another).
+With these pairs, a token became 3.6% more likely in Korean and 1.2% in Arabic next to `faster.litertlm` on an Apple M4 Max, in 80 pieces of text each. [The comparison](LANGUAGES.md) found no loss there, nor in English, German, French, Spanish, Japanese, Russian, English novels, Python, C or Chinese, the lowest at 2% less likely in 20 pieces.
 
-`--text FILE` takes your own pairs instead, in your languages and kinds of text: JSON like `[["Question", "Answer"]]`, at least 12,300 tokens (24,600 for this model); at most 98,304 are used. Compare the files on other text than this. What your own pairs gain is not measured.
+`--text FILE` takes your own pairs instead, in your languages and kinds of text: JSON like `[["Question", "Answer"]]`, at least 12,300 tokens (24,600 for this model); at most 98,304 are used. Compare the files on other text than this.
 
 ## Before the new file replaces another
 
@@ -34,13 +34,13 @@ uv run fast.py ask smaller.litertlm new.replies
 uv run fast.py compare trusted.replies new.replies
 ```
 
-`ask` puts 2,357 questions to a file on your GPU, each in a chat of its own: 1,000 short calculations in two wordings, 57 long numbers to copy, and 300 word problems from [GSM8K](https://github.com/openai/grade-school-math) (MIT), which it downloads. That took 11 minutes a file on an Apple M4 Max. After a stop, the same command goes on where it was. If the model's chat template writes the date into the prompt, that works on the same day only. Without a GPU, add `--cpu` to both `ask` commands; that is much slower.
+`ask` puts 2,357 questions to a file on your GPU, each in its own chat: 1,000 short calculations in two wordings, 57 long numbers to copy, and 300 word problems from [GSM8K](https://github.com/openai/grade-school-math) (MIT), which it downloads. That took 11 minutes a file on an Apple M4 Max. After a stop, the same command goes on where it was; if the chat template writes the date, only on the same day. Without a GPU, add `--cpu` to both `ask` commands (much slower).
 
 `compare` goes by the questions that only one of the two files got right, and ends with one word:
 
 | Word | Exit code | What to do |
 |---|---|---|
-| `CLEAR` | 0 | No clear loss, and a loss of 2 in 100 calculations is unlikely. Go on with the steps below |
+| `CLEAR` | 0 | No clear loss. Where calculations were asked, a loss of 2 in 100 is unlikely. Go on with the steps below |
 | `BELOW` | 1 | The new file lost right answers, or more of its replies broke off: keep the other |
 | `OPEN` | 3 | Too close to tell, or only a part of the questions could be compared. Above the word, `compare` says what to ask next, mostly 1,000 more calculations (`--sets sums2,only2`). Then give `compare` all replies: `trusted.replies new.replies trusted2.replies new2.replies`. If it says `OPEN` again, keep the other file |
 | `VOID` | 2 | The replies cannot be compared; the reason follows |
@@ -54,7 +54,7 @@ On an Apple M4 Max with LiteRT-LM 0.21.0, these two files gave `BELOW`:
 | 57 long numbers | 57 | 57 |
 | 300 word problems | 265 | 260 |
 
-Do not try more than three new files of one model this way: the best of many looks better than it is. To compare a file with the original model, give `ask` the model's name instead of a file; that runs on the CPU, and much slower.
+Do not try more than three new files of one model this way: the best of many looks better than it is. To compare a file with the original model, give `ask` the model's name; that runs on the CPU, much slower, and not with Mamba layers.
 
 After `CLEAR`:
 
@@ -80,7 +80,7 @@ We timed files made this way on Macs only. On a phone, time the new file and you
 
 **Count right answers before you use such a file**, with [`ask` and `compare`](#before-the-new-file-replaces-another). That it finds your texts as likely as before does not show that it still solves problems. Unless `compare` says `CLEAR`, keep your present file, or leave `--scales row` out and ask again: the two matrices that write into the hidden state then keep finer scales.
 
-If you let the model think before it answers, ask that way too: add `--think --tokens 3000` to both `ask` commands. The new file can think much longer, and a reply that meets its limit counts as wrong: `compare` shows how many were `cut` for each file.
+If you let the model think before it answers, ask that way too: add `--think --tokens 3000` to both `ask` commands. The new file can think much longer, and a calculation that meets its limit counts as wrong: `compare` shows how many were `cut` for each file.
 
 `--spread` does not take models with a norm behind the attention or the feed-forward part (Olmo 2 and 3, LFM3).
 
@@ -92,8 +92,10 @@ With `--rounding text`, the layers take most of the time. When you change only t
 uv run fast.py model openbmb/MiniCPM5-2B longer.litertlm --bits 4 --rounding text --scales fit --context 32768 --layers-from smaller.litertlm
 ```
 
-The tool then copies the rounded layers from `smaller.litertlm`. On a Linux PC with 8 cores, their rounding had taken 24 minutes, and the new file was written in half a minute. The usual checks follow, and a longer context makes them longer: 35 minutes and 26 GB of memory here, on a busy PC.
+The tool then copies the rounded layers from `smaller.litertlm`. On a Linux PC with 8 cores, their rounding had taken 24 minutes, and the new file was written in half a minute. With the longer context, the checks took 35 minutes and 26 GB of memory.
 
-Give all other options as before: the tool refuses a file that was rounded in another way. Use the file as `model` wrote it, and not one that `file` has changed since.
+With a context above 4,096 tokens, the file asks a GPU for sums in 32 bits and needs LiteRT-LM 0.21.0. In 16 bits, this model repeated 1 of 9 numbers from texts of 11,000 words on an NVIDIA RTX PRO 6000, and all 9 with such sums. An Apple M5 Max repeated all 9 either way, and read 1,024 prompt tokens 11% slower with them. An older file from `model` gets them with `file OLD NEW --form activations.fp16_fp32_accum --gpu`.
 
-Another chat template works too (`--template FILE`), as long as the sample text reads the same with it. A file that an earlier version of this tool made from a folder is refused, because it does not say which weights it came from.
+Give all other options as before: the tool refuses a file rounded in another way. Use the file as `model` wrote it, not one that `file` has changed since.
+
+Another chat template works too (`--template FILE`), as long as the sample text reads the same with it.

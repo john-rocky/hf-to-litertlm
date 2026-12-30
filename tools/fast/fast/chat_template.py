@@ -10,75 +10,16 @@ from itertools import product
 
 import jinja2.meta
 
+from . import reply_channels
 from .errors import Refused
-from .template_render import TemplateError, compiled, in_words_of_the_runtime, none_is_no_list, render, with_first_space, without_marks
+from .reply_channels import SWITCHES, marks_of_thought
+from .template_render import TemplateError, compiled, in_words_of_the_runtime, none_is_no_list, parts, render, with_first_space, without_marks
+from .template_wrappers import (
+    ANSWER_AT_ONCE, ANSWERED, BEHIND_ANSWER, BEHIND_CALL, BEHIND_MARK, CALL_NAME, CUT_START, FORGET, FRONT, LAST_ANSWER, NEXT, NOTHING, NO_START, NO_THOUGHTS, OPEN_END, PARTS,
+)
 from .thought_history import loses_thought, retention
 from .thought_rewind import prefix, empty_thought, rewind_failure, without_thoughts
 from .tool_calls import FIRST, NAME, RESULT, TOOL, call, find_form
-
-FRONT = """\
-{#- The runtime hands the content of a message over as a list of parts; the template below expects text. -#}
-{%- set plain = namespace(messages=[]) -%}
-{%- for message in messages -%}
-    {%- set words = namespace(text='', emitted=false) -%}
-    {%- if message.content is string -%}
-        {%- set words.text = message.content -%}
-    {%- elif message.content -%}
-        {%- for part in message.content -%}
-            {%- if part is string -%}
-                {%- set words.text = words.text + part -%}
-            {%- elif part.type == 'text' -%}
-                {%- set words.text = words.text + part.text -%}
-            {%- elif part.type == 'tool_response' -%}
-                {%- set words.emitted = true -%}
-                {%- set answer = part.response if part.response is string else part.response | tojson -%}
-                {%- set plain.messages = plain.messages + [dict(role='tool', name=part.name, content=answer)] -%}
-            {%- endif -%}
-        {%- endfor -%}
-    {%- endif -%}
-    {%- if message.role != 'tool' or words.text or not words.emitted -%}
-        {%- set plain.messages = plain.messages + [dict(message, content=words.text)] -%}
-    {%- endif -%}
-{%- endfor -%}
-{%- set messages = plain.messages -%}
-"""
-# The same loop for a template that takes the parts as they are.
-PARTS = """\
-{%- set plain = namespace(messages=[]) -%}
-{%- for message in messages -%}
-    {%- set words = message.content -%}
-    {%- set plain.messages = plain.messages + [message] -%}
-{%- endfor -%}
-{%- set messages = plain.messages -%}
-"""
-# Llama 2 writes the start token in front of every question. There only the first one is taken away.
-CUT_START = """\
-{%%- set written -%%}%s{%% endset -%%}
-{{- written[%d:] -}}"""
-NO_START = "{%- set bos_token = '' -%}\n"  # the runtime puts the start token in front by itself
-NOTHING = "{%%- set %s = %s | default(none) -%%}\n"  # see Chat.for_the_runtime
-NO_THOUGHTS = """\
-{%- if message.role == 'assistant' and message.reasoning_content is undefined -%}
-    {%- set message = dict(message, reasoning_content='') -%}
-{%- endif -%}
-"""
-# Some templates retain thoughts only until the next question.
-FORGET = """\
-{%- set thoughts = dict(reasoning_content='') if message.role == 'assistant' and message.reasoning_content else dict() -%}
-{%- set message = dict(message, **thoughts) -%}
-"""
-ANSWER_AT_ONCE = "{%- set enable_thinking = enable_thinking | default(false) -%}\n"
-# The runtime writes a talk twice, up to the last answer and with the next message behind it, and hands on what is new. Some templates
-# write the last answer in another way than an earlier one. So the first text is written with a message behind it too, and cut off there.
-NEXT = "(the next message)"
-OPEN_END = """\
-{%%- set cut_at = '' -%%}
-{%%- if (messages | last).role == 'assistant' and not add_generation_prompt -%%}%s{%%- endif -%%}
-{%%- set talk -%%}%s{%% endset -%%}
-{{- (talk.split(cut_at))[:-1] | join(cut_at) if cut_at and cut_at in talk else talk -}}"""
-BEHIND_ANSWER = "{%%- set cut_at = %s -%%}{%%- set messages = messages + [dict(role='user', content=%s)] -%%}"
-CALL_NAME = "((messages | last).tool_calls[0].function | default((messages | last).tool_calls[0])).name"
-BEHIND_CALL = "{%%- set cut_at = %s -%%}{%%- set messages = messages + [dict(role='tool', name=" + CALL_NAME + ", content=%s)] -%%}"
 
 QUESTION, ANSWER = "What is the capital of France?", "The capital of France is Paris."
 USER, ASSISTANT = {"role": "user", "content": QUESTION}, {"role": "assistant", "content": ANSWER}
@@ -94,7 +35,6 @@ TALKS = {
 WITH_A_TOOL = {"a question with a tool": [USER]}
 WITH_A_CALL = {"the answer of a tool": [USER, call(FIRST), RESULT], "a question behind the answer of a tool": [USER, call(FIRST), RESULT, ASSISTANT, AGAIN]}
 CALLED, SAID = call(FIRST) | A_THOUGHT, ASSISTANT | A_THOUGHT
-SWITCHES = {}, {"enable_thinking": True}, {"enable_thinking": False}
 OFF = SWITCHES[2]
 
 
@@ -109,32 +49,6 @@ def read(folder):
     if not found:
         raise Refused("The model has no chat template, so nothing says how a question has to be written. Give one with --template FILE.")
     return found
-
-
-def parts(messages):
-    """The messages as the runtime hands them over."""
-    def content(message):
-        text = message.get("content", "")
-        if isinstance(text, list):
-            return text
-        if message["role"] != "tool":
-            return [{"type": "text", "text": text}]
-        try:
-            response = json.loads(text)
-        except (TypeError, ValueError):
-            response = "" if text is None else text
-        return [{"type": "tool_response", "name": message["name"], "response": response}]
-
-    return [m | {"content": content(m)} for m in messages]
-
-
-def marks_of_thought(template, prompt):
-    """(what stands in front of the thoughts, what ends them), or None. `prompt` asks for an answer with thoughts; most templates open them there."""
-    if opened := re.search(r"<([^<>/\s]*think[^<>/\s]*)>\n?$", prompt):
-        return opened[0], f"</{opened[1]}>"
-    if "[THINK]" in prompt:  # Ministral Reasoning: the system message tells the model to use these
-        return "[THINK]", "[/THINK]"
-    return ("<think>", "</think>") if "<think>" in template else None
 
 
 def needs_parts(template, special):
@@ -154,6 +68,11 @@ def needs_parts(template, special):
         return True
 
     return not keeps_questions(False) and keeps_questions(True)
+
+
+def complete_turns(template, special):
+    """Disable what the file does behind the last answer, to see that turn as its author writes it."""
+    return Chat(template.replace(ANSWERED, "false").replace(LAST_ANSWER, "false"), special)
 
 
 class Chat:
@@ -180,13 +99,25 @@ class Chat:
             thinking = direct = plain
         self.can_think, self.thinks_unasked = thinking != direct, plain == thinking
         self.left_open = self.can_think and plain not in (thinking, direct)
+        self.contexts, self.text_content = SWITCHES, None
         # A start token in metadata precedes every prompt, even one with a system message.
         self.begins = False
         if self.start and plain.startswith(self.start) and not self.prompt([USER], bos_token="").startswith(self.start):
             starts = TALKS | {"an assistant first": [ASSISTANT, USER], "an assistant alone": [ASSISTANT]}
             self.begins = all(text.startswith(self.start) for *_, text in self.cases(starts, every=True))
         starts_again = self.begins and self.start_comes_again()
-        self.thought = marks_of_thought(template, thinking)
+        self.named = reply_channels.find(self, USER, names)
+        if self.named:
+            self.thought, self.text_content = self.named.default
+            self.contexts = self.named.contexts
+            if not self.can_think and self.named.switch:
+                self.thinks_unasked = self.named.thinks_unasked
+            self.can_think = self.named.switch
+            self.left_open = False
+        else:
+            self.thought = marks_of_thought(template, thinking)
+        self.prompt_marks = self.thought, self.text_content
+        self.reply_marks = self.mark_warning = None
         named = "".join(f"{{%- set {k} = {json.dumps(v, ensure_ascii=False)} -%}}\n" for k, v in special.items() if k in template and (k != "bos_token" or starts_again or not self.begins))
         front = named + (NO_START if self.begins and not starts_again else "") + (ANSWER_AT_ONCE if self.left_open else "")
         body = re.sub(r"tojson\(\s*ensure_ascii\s*=\s*[Ff]alse\s*\)", "tojson", in_words_of_the_runtime(with_first_space(without_marks(template))))
@@ -219,12 +150,26 @@ class Chat:
         self.thinking_off_stops = self.direct_stop()
         if not self.other_switch and any(self.direct) and (self.thinking_on_stops or self.thinking_off_stops):
             self.take_thoughts_out()
-        self.stops = self.stops_where(SWITCHES)
+        self.stops = self.stops_where(self.contexts)
         if self.stops or self.second_question_fails():
             # A failed repair must not leave half a rewrite or a synthetic question behind.
             self.template = original_template
             self.thinking_off_stops = self.direct_stop()
-        self.forgets = loses_thought(self, SWITCHES, parts, A_THOUGHT["reasoning_content"])
+        self.end_at_the_mark()
+        self.forgets = loses_thought(self, self.contexts, parts, A_THOUGHT["reasoning_content"])
+
+    def end_at_the_mark(self):
+        """A finished talk ends at the mark of its last answer. What the author writes behind the mark stands in front of the next message."""
+        mark = re.match(r"\s*(?:<[^<>]*>|\[[^\[\]]*\])", self.answer_end)
+        self.behind_mark = self.answer_end[mark.end() :] if mark else ""
+        if not self.behind_mark:
+            return
+        plain, fails = self.template, self.second_question_fails()
+        cases = self.cases(every=True) + self.tool_cases(every=True) + self.thought_cases(every=True)
+        before = self.written(cases)
+        self.template = BEHIND_MARK % (plain.removesuffix("\n"), len(self.behind_mark), json.dumps(self.answer_end, ensure_ascii=False))
+        if self.written(cases) != before or self.direct_stop() != self.thinking_off_stops or self.stops_where(self.contexts) != self.stops or self.second_question_fails() != fails:
+            self.template, self.behind_mark = plain, ""
 
     def switches(self, name):
         """Does this name, set to true or to false, change the prompt for a first question? A template that wants a word there, such as "on", refuses both."""
@@ -349,8 +294,12 @@ class Chat:
         turned both ways, also where a question alone does not show it."""
         found = []
         for what, messages in (TALKS if talks is None else talks).items():
-            for context in SWITCHES if every or self.can_think else ({},):
-                name = what if not context else f"{what}, thinking {'on' if context['enable_thinking'] else 'off'}"
+            for context in self.contexts if every or self.can_think or self.text_content else ({},):
+                name = what
+                if "reasoning_effort" in context:
+                    name += ", reasoning effort " + context["reasoning_effort"]
+                if "enable_thinking" in context:
+                    name = f"{name}, thinking {'on' if context['enable_thinking'] else 'off'}"
                 try:
                     found.append((name, messages, context | given, self.expected(messages, **context, **given)))
                 except TemplateError:
@@ -481,12 +430,15 @@ class Chat:
             talks += [("a call of a tool", [USER], CALLED, RESULT, tools, NAME),
                       ("the answer of a tool", [USER, call(FIRST), RESULT], SAID, AGAIN, tools, ANSWER),
                       ("the answer of a tool after a thought", [USER, CALLED, RESULT], SAID, AGAIN, tools, ANSWER)]
+        if self.text_content:
+            return [(what, talk, answer | {"channels": {"thought": answer["reasoning_content"]}}, follow, given,
+                     shown if "tool_calls" in answer else self.named.answer_header(given) + shown) for what, talk, answer, follow, given, shown in talks]
         return talks
 
     def cases_read_again(self, context):
         found = []
         for what, messages, answer, follow, given, shown in self.histories(context):
-            plain = [{key: value for key, value in message.items() if key != "reasoning_content"} for message in [*messages, answer, follow]]
+            plain = [{key: value for key, value in message.items() if key not in ("reasoning_content", "channels")} for message in [*messages, answer, follow]]
             try:
                 self.prompt(plain[:-2], **given)
                 self.prompt(plain, **given)
@@ -509,10 +461,10 @@ class Chat:
 
     def read_again(self):
         """Selected histories that passed the Python checks."""
-        return [case for x in SWITCHES for case in self.cases_read_again(x) if not self.first_stop([case])]
+        return [case for x in self.contexts for case in self.cases_read_again(x) if not self.first_stop([case])]
 
     def excluded(self, selected):
-        return [case[0] for x in SWITCHES for case in self.histories(x) if case not in selected]
+        return [case[0] for x in self.contexts for case in self.histories(x) if case not in selected]
 
     def written(self, cases):
         """The texts for these talks, with and without the beginning of an answer at the end."""

@@ -67,6 +67,10 @@ def check_ports(signature):
     """Raises Refused where a graph has other inputs or results than a plain decoder."""
     for ports, known, word in ((signature.inputs, PLAIN, "takes the input"), (signature.outputs, RESULTS, "gives the result")):
         strange = [name for name in ports if not known.match(name)]
+        if "kv_cache_r_seen" in strange:
+            raise Refused("The decoder carries a position counter (kv_cache_r_seen) between calls. Keep the original file or use a decoder that takes positions as input.")
+        if "hidden" in strange and ports is signature.outputs:
+            raise Refused("The decoder hands out its last hidden state (hidden) for another graph. Keep the original file or use a text decoder with logits and caches alone.")
         for pattern, text in OTHERS:  # the first kind that fits any of them says the most
             if found := [name for name in strange if re.match(pattern, name)]:
                 raise Refused(f"The decoder {text.format(sorted(found)[0])}; this tool writes only plain decoders.")
@@ -75,3 +79,30 @@ def check_ports(signature):
     inputs = set(signature.inputs)
     if ("tokens" in inputs) == ("embeddings" in inputs) or not {"input_pos", "mask"} <= inputs:
         raise Refused("The decoder does not take tokens or their vectors, positions and a mask.")
+
+
+def decoder_ports(model, container):
+    """The runtime binds every declared result but takes only logits and named states from a plain decoder."""
+    if len([s for s in container.sections if s.kind == "TFLiteModel"]) == 1:
+        model.router_scores = not any(b"unnamed_output_" in bytes(container.data(s))
+                                      for s in container.sections if s.kind == "ExecutorMetadataProto")
+    return model.signature("decode")
+
+
+def omit_scores(call):
+    """Drop only unused TOPK values. The chosen indices and the entire router stay in the proof."""
+    graph = call.graph
+    extra = {n: t for n, t in call.outputs.items() if re.fullmatch(r"unnamed_output_[0-9]+", n)}
+    if not extra or not any(o.kind == "custom operator moe" for o in graph.operators):
+        return
+    used = {x for o in graph.operators for x in o.inputs} | set(graph.inputs)
+    scores = {o.outputs[0] for o in graph.operators if o.kind == "TOPK_V2" and len(o.outputs) == 2
+              and o.outputs[1] in used and o.outputs[0] not in used and o.outputs[0].type == "FLOAT32"}
+    # A model can open the same signature again during the proof.
+    if not hasattr(graph, "score_results"):
+        graph.score_results = {t for t in scores if graph.outputs.count(t) == 1 and not t.place}
+    for name, result in extra.items():
+        if result in graph.score_results and list(call.outputs.values()).count(result) == 1:
+            del call.outputs[name]
+            if result in graph.outputs:
+                graph.outputs.remove(result)

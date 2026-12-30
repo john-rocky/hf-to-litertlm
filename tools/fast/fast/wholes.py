@@ -12,6 +12,7 @@ class Whole:
     begin: dict            # {how the names of the decoder's weights begin: how they begin in a model that is nothing but a decoder}
     others: tuple          # what the names of the other parts begin with
     note: str
+    flat: bool = False     # its config.json has the decoder's settings beside the others, not in text_config, and names its type in text_model_type
 
 
 TEXT_ONLY = "The model also looks at pictures. The file holds its language part only."
@@ -34,6 +35,7 @@ WHOLES = {
         ("model.visual.", "mtp."),
         TEXT_ONLY,
     ),
+    "qwen3_5_moe": Whole("Qwen3_5MoeForConditionalGeneration", VISION, INSIDE, ("model.visual.", "mtp."), TEXT_ONLY),
     "qwen3_vl": Whole("Qwen3VLForConditionalGeneration", VISION, INSIDE, ("model.visual.",), TEXT_ONLY),
     "minicpmv4_7": Whole(
         "MiniCPMV4_7ForConditionalGeneration",
@@ -43,6 +45,15 @@ WHOLES = {
         TEXT_ONLY,
     ),
     "minicpm_ocr": Whole("MiniCPMOcrForConditionalGeneration", SLICES, INSIDE, ("model.vision_tower.", "model.merger.", "mtp."), TEXT_ONLY),
+    "minicpmo": Whole(
+        "MiniCPMO",
+        "audio_chunk_length audio_config audio_pool_step batch_vision_input downsample_mode drop_vision_last_layer duplex_slot_protocol image_size init_audio init_tts init_vision "
+        "insert_layer_id listen_speak_type mrope_mode query_num slice_config slice_mode stream_input text_model_type tts_config use_image_id version vision_batch_size vision_config",
+        {"llm.": ""},
+        ("apm.", "audio_projection_layer.", "resampler.", "tts.", "vpm."),
+        "The model also sees, hears and speaks. The file holds its language part only.",
+        flat=True,
+    ),
     "lfm2_vl": Whole(
         "Lfm2VlForConditionalGeneration",
         PROJECTOR + " do_image_splitting do_resize encoder_patch_size freeze_language_model freeze_multi_modal_projector freeze_vision_tower keep_trainable_parameters_fp32 "
@@ -64,4 +75,32 @@ WHOLES = {
         ("model.vision_tower.", "model.multi_modal_projector."),
         TEXT_ONLY,
     ),
+}
+
+# The auto_map entries that name known model classes.
+OWN_CODE = {
+    "relic": {"AutoModelForCausalLM": "modeling_relic.RelicForCausalLM"},
+    "phi3": {"AutoConfig": "configuration_phi3.Phi3Config", "AutoModelForCausalLM": "modeling_phi3.Phi3ForCausalLM"},
+    "k2_horizon": {
+        "AutoConfig": "configuration_k2_horizon.K2HorizonConfig",
+        "AutoModel": "modeling_k2_horizon.K2HorizonModel",
+        "AutoModelForCausalLM": "modeling_k2_horizon.K2HorizonForCausalLM",
+    },
+    "nanbeige": {
+        "AutoConfig": "configuration_nanbeige.NanbeigeConfig",
+        "AutoModel": "modeling_nanbeige.NanbeigeModel",
+        "AutoModelForCausalLM": "modeling_nanbeige.NanbeigeForCausalLM",
+    },
+    "lfm3": {"AutoConfig": "configuration_lfm3.Lfm3Config", "AutoModel": "modeling_lfm3.Lfm3Model", "AutoModelForCausalLM": "modeling_lfm3.Lfm3ForCausalLM"},
+    "minicpmo": {
+        "AutoConfig": "configuration_minicpmo.MiniCPMOConfig",
+        "AutoModel": "modeling_minicpmo.MiniCPMO",
+        "AutoModelForCausalLM": "modeling_minicpmo.MiniCPMO",
+        "AutoModelForMultimodalLM": "modeling_minicpmo.MiniCPMO",
+    },
+    "lfm3_vl": {
+        "AutoConfig": "configuration_lfm3_vl.Lfm3VlConfig",
+        "AutoModel": "modeling_lfm3_vl.Lfm3VlModel",
+        "AutoModelForImageTextToText": "modeling_lfm3_vl.Lfm3VlForConditionalGeneration",
+    },
 }

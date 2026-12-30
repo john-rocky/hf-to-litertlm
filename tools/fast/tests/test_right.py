@@ -10,7 +10,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
-from fast import asking, questions, beside, right  # noqa: E402
+from fast import asking, questions, beside, recall, right  # noqa: E402
 from fast.errors import Unusable  # noqa: E402
 
 
@@ -197,6 +197,10 @@ def sample(name, count):
     rows = [{"id": f"{name}-{i}", "set": name, "answer": answer, "right": True, "cut": False, "broken": False,
              "said": answer, "tokens": 1, "limit": 1024, "text": answer, "thought": "", "prompt_sha256": "a" * 64, "prompt_tokens": 20}
             for i, answer in enumerate(questions.answers(name, count), 1)]
+    if name in recall.CHATS:
+        for row in rows:
+            row.update(limit=80, last_limit=80)
+            row["history"] = [dict(text="earlier", thought="", tokens=2, limit=80, cut=False) for _ in recall.chat_of(row)["messages"][:-1]]
     return head, rows
 
 
@@ -259,7 +263,7 @@ class Counting(unittest.TestCase):
         self.assertEqual(right.verdict(old, new)["word"], "BELOW")
 
     def test_no_complete_answer_on_either_side(self):
-        for name in questions.DEFAULTS:
+        for name in (*questions.DEFAULTS, "facts", "names"):
             n = questions.SIZES[name]
             old, new = sample(name, n), sample(name, n)
             for text, cut in (("1", True), ("  ", False), ("<think>42", False)):

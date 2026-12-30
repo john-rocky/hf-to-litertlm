@@ -8,12 +8,13 @@ import json
 import sys
 import tempfile
 from contextlib import contextmanager
+from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
 
 from . import forms, metadata, pack, read_hf
-from .chat_template import parts
+from .chat_template import ASSISTANT, USER, parts, render
 from .check_original import in_own_process, lacks_room
 from .decoder import write_graph
 from .errors import Refused, Unusable
@@ -60,6 +61,21 @@ def small_model(folder, config, template, kind="generic_model", sections=None):
         yield path
 
 
+@lru_cache(maxsize=1)
+def reply_texts(vocab, tokenizer, replies):
+    """Run the file's own tokenizer without loading the author's weights."""
+    config = Config(**SMALL, vocab=vocab, cache=512, theta=10000., norm_eps=1e-6)
+    meta = metadata.LlmMetadata(max_num_tokens=config.cache)
+    meta.llm_model_type.generic_model.SetInParent()
+    meta.stop_tokens.add().token_ids.ids.append(0)
+    sections = [("LlmMetadataProto", {}, meta.SerializeToString()), ("HF_Tokenizer_Zlib", {}, tokenizer)]
+    with small_model(None, config, None, sections=sections) as path:
+        texts, error = in_own_process(__name__, path, "replies", data=json.dumps(replies))
+    if error:
+        raise Refused(f"LiteRT-LM could not read the reply marks with this tokenizer. {error}")
+    return texts
+
+
 def tokens_of(folder, config, template, texts):
     """The tokens of each text, as the runtime reads it with the tokenizer of the model."""
     if importlib.util.find_spec("litert_lm") is None:
@@ -87,11 +103,15 @@ def check_template(folder, config, template, chat, kind="generic_model"):
         data = {"prompts": [(messages, context) for _, messages, context, _ in cases + with_tools + thoughts]}
         if again := chat.read_again():
             data.update(again=again, marks=chat.thought, template=chat.template)
+        if chat.behind_mark:
+            data.update(finished=[USER, ASSISTANT], template=chat.template)
         result, error = in_own_process(__name__, path, data=json.dumps(data))
     if error:
         error = error.partition("Failed to apply template: ")[2] or error
         raise Refused(f"The released runtime can not use the chat template: {error}. Give another one with --template FILE.")
     written, stop, *skips = result
+    if chat.behind_mark and len(skips) > 1 and skips[1] != (wanted := render(chat.template, parts([USER, ASSISTANT]), add_generation_prompt=False)):
+        raise Refused(f"The released runtime ends a finished talk with {skips[1][-60:]!r}, and the local check expected {wanted[-60:]!r}. Give another chat template with --template FILE.")
     for (what, messages, _, wanted), got in zip(cases, written):
         if got != wanted:
             if isinstance(messages[-1]["content"], list):
@@ -110,7 +130,8 @@ def check_template(folder, config, template, chat, kind="generic_model"):
         raise Refused(f"{rewind} Give another one with --template FILE.")
     tools = f", and {len(with_tools)} more with a tool" if with_tools and same else ""
     rewind = ". " + rewind if rewind else ""
-    return f"the released runtime writes all {len(cases)} normalized test prompts as expected{tools} on a one-layer model{rewind}", same, other
+    warning = "\nlook at   " + chat.mark_warning if chat.mark_warning else ""
+    return f"the released runtime writes all {len(cases)} normalized test prompts as expected{tools} on a one-layer model{rewind}{warning}", same, other
 
 
 def as_handed_over(message):
@@ -135,7 +156,9 @@ def prompt_writer(engine, lm):
     def write(messages, context, template=None):
         thinking = lm.ThinkingConfig(context["enable_thinking"]) if "enable_thinking" in context else None
         tools, messages = [Given(x) for x in context.get("tools", [])], [as_handed_over(m) for m in messages]
-        with engine.create_conversation(messages=messages[:-1], thinking_config=thinking, tools=tools or None, chat_template=template) as talk:
+        extra = {k: v for k, v in context.items() if k not in ("tools", "enable_thinking")}
+        with engine.create_conversation(messages=messages[:-1], thinking_config=thinking, extra_context=extra or None,
+                                        tools=tools or None, chat_template=template) as talk:
             return talk.render_message_to_string(messages[-1])
 
     return write
@@ -163,13 +186,14 @@ def runtime_stop(engine, lm, cases, marks, template):
 
 def tokenizer_pipe(engine, lm):
     """Keep the tokenizer open for the changing prompts and replies of ask."""
+    from .reply_channels import thinking_options
+
     for line in sys.stdin:
         action, value = json.loads(line)
         try:
             if action == "check":
                 template, think, question = value
-                with engine.create_conversation(chat_template=template, extra_context={"enable_thinking": think},
-                                                thinking_config=lm.ThinkingConfig(enable_thinking=think)) as talk:
+                with engine.create_conversation(chat_template=template, **thinking_options(lm, think)) as talk:
                     result = talk.render_message_to_string(parts([{"role": "user", "content": question}])[0])
             else:
                 result = getattr(engine, action)(value)
@@ -182,10 +206,13 @@ def tokenizer_pipe(engine, lm):
 def main(path, what="prompts"):
     import litert_lm as lm
 
-    if what in ("tokens", "detokenize"):
-        with tempfile.TemporaryDirectory(prefix="fast-template-") as cache, lm.Engine(path, backend=lm.Backend.CPU(), max_num_tokens=512, cache_dir=cache) as engine:
+    if what in ("tokens", "detokenize", "replies"):
+        with tempfile.TemporaryDirectory(prefix="fast-template-") as cache, lm.Engine(path, backend=lm.Backend.CPU(thread_count=1), max_num_tokens=512, cache_dir=cache) as engine:
             read = engine.tokenize if what == "tokens" else engine.detokenize
-            print(json.dumps([read(row) for row in json.load(sys.stdin)]))
+            rows = json.load(sys.stdin)
+            if what == "replies":
+                rows = [engine.tokenize(row) for row in rows]
+            print(json.dumps([read(row) for row in rows]))
         return
     if what == "tokenizer":
         with lm.Engine(path, backend=lm.Backend.CPU(thread_count=1), max_num_tokens=512, cache_dir=str(Path(path).parent)) as engine:
@@ -194,7 +221,7 @@ def main(path, what="prompts"):
 
     data = json.load(sys.stdin)
     prompts = []
-    with tempfile.TemporaryDirectory(prefix="fast-template-") as cache, lm.Engine(path, backend=lm.Backend.CPU(), max_num_tokens=512, cache_dir=cache) as engine:
+    with tempfile.TemporaryDirectory(prefix="fast-template-") as cache, lm.Engine(path, backend=lm.Backend.CPU(thread_count=1), max_num_tokens=512, cache_dir=cache) as engine:
         write = prompt_writer(engine, lm)
         for messages, context in data["prompts"]:
             try:
@@ -207,7 +234,8 @@ def main(path, what="prompts"):
                 else:
                     raise
         stop, short = runtime_stop(engine, lm, data["again"], data["marks"], data["template"]) if data.get("again") else (None, [])
-    print(json.dumps([prompts, stop, short]))
+        ended = [write(data["finished"], {}, "{% set add_generation_prompt = false %}" + data["template"])] if data.get("finished") else []
+    print(json.dumps([prompts, stop, short, *ended]))
 
 
 if __name__ == "__main__":

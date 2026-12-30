@@ -181,6 +181,9 @@ class Model:
     context that it is asked for. One that is Unsure is not replaced here: simulate.py settles its places as it runs the graph.
     """
 
+    copy_casts = False
+    router_scores = False
+
     def __init__(self, source, base=0, sections=None, sizes=None):
         self.source, self.base, self.sections = source, base, sections or (lambda group: None)
         self.unsure = {n: short for n, short in (sizes or {}).items() if isinstance(short, Unsure)}
@@ -200,6 +203,10 @@ class Model:
 
     def signature(self, name):
         call = Signature(self, self.table.tables(7)[self.signature_names.index(name)])
+        if self.router_scores and any(key.startswith("unnamed_output_") for key in call.outputs):
+            from .kinds import omit_scores
+
+            omit_scores(call)
         if name in getattr(self, "counted", {}) and not hasattr(call.graph, "counted"):
             from .linear_counts import share_products
 
@@ -213,6 +220,20 @@ class Model:
                 raise Unusable("the graph is damaged: it names a part that it does not have")
             self._graphs[index] = Graph(self, self._subgraphs[index])
         return self._graphs[index]
+
+    def check_constants(self, proved):
+        """Packing binds weights and appends scales. Constants keep their tensor numbers, even in composite bodies."""
+        if len(self._subgraphs) != len(proved._subgraphs):
+            raise Refused("The file has a different number of graphs than the proof.")
+        for i in range(len(self._subgraphs)):
+            written = self.graph(i).tensors
+            for t in proved.graph(i).tensors:
+                if not t.place:
+                    continue
+                other = written[t.index] if t.index < len(written) else None
+                if (other is None or not other.place or other.type != t.type or other.shape != t.shape
+                        or self.source.read(*other.place[:2]) != proved.source.read(*t.place[:2])):
+                    raise Refused(f"Constant {t.index} in graph {i} differs from the one proved.")
 
     def buffer(self, index):
         if not index:

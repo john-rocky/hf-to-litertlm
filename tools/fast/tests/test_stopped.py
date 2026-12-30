@@ -68,7 +68,7 @@ class Stopped(unittest.TestCase):
             with (mock.patch.object(check_template.importlib.util, "find_spec", return_value=True),
                   mock.patch.object(check_template, "small_model") as small):
                 small.return_value.__enter__.return_value = "small"
-                chat = mock.Mock(offers_tools=False)
+                chat = mock.Mock(offers_tools=False, behind_mark="")
                 chat.cases.return_value = chat.read_again.return_value = []
                 with self.assertRaisesRegex(NotFinished, "system ended"):
                     check_template.check_template(None, None, None, chat)
@@ -231,7 +231,7 @@ class Stopped(unittest.TestCase):
             with (mock.patch.object(check_original, "File", return_value=mock.Mock(mamba_fault=lambda: "")),
                   mock.patch.object(check_original, "compare_with_original", side_effect=error)):
                 original = mock.MagicMock()
-                _, line = next(model.ends_told(check_original.checks("file", None, original, 1)))
+                _, line = next(check_original.ends_told(check_original.checks("file", None, original, 1)))
             self.assertFalse(line.details["finished"])
             self.assertIn(words, line.sentence)
 
@@ -414,7 +414,7 @@ class Stopped(unittest.TestCase):
             yield "weights", "a line"
             raise NotFinished("why")
 
-        first, second = model.ends_told(lines())
+        first, second = check_original.ends_told(lines())
         self.assertEqual(first, ("weights", "a line"))
         self.assertEqual((second[1].passed, second[1].sentence, second[1].details), (False, "why", {"finished": False}))
 

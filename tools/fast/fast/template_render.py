@@ -8,9 +8,7 @@ import jinja2
 import jinja2.ext
 import jinja2.sandbox
 
-
-class TemplateError(Exception):
-    """The author's template refuses this conversation or has a syntax error."""
+from .errors import TemplateError, Unusable
 
 
 @lru_cache(maxsize=32)
@@ -84,3 +82,33 @@ def none_is_no_list(template, name):
     """In the template engine of the runtime `none is iterable` is true, and in the library it is false."""
     template = re.sub(rf"\b{name} is iterable\b", f"({name} is iterable and {name} is not none)", template)
     return re.sub(rf"\b{name} is not iterable\b", f"({name} is not iterable or {name} is none)", template)
+
+
+
+def read_template(path):
+    try:
+        text = path and path.read_text(encoding="utf-8")
+        if path and not text.strip():
+            raise Unusable(f"{path} is empty, so it can not be a template")
+        return text
+    except OSError as e:
+        raise Unusable(f"{path} can not be read: {e.strerror}") from None
+    except UnicodeDecodeError:
+        raise Unusable(f"{path} is no text, so it can not be a template") from None
+
+
+def parts(messages):
+    """The messages as the runtime hands them over."""
+    def content(message):
+        text = message.get("content", "")
+        if isinstance(text, list):
+            return text
+        if message["role"] != "tool":
+            return [{"type": "text", "text": text}]
+        try:
+            response = json.loads(text)
+        except (TypeError, ValueError):
+            response = "" if text is None else text
+        return [{"type": "tool_response", "name": message["name"], "response": response}]
+
+    return [m | {"content": content(m)} for m in messages]

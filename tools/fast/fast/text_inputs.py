@@ -13,21 +13,23 @@ With one scale a row the file can lose more in languages that the text does not 
 scale for 128 weights can be the better choice there."""
 import json
 import time
+from dataclasses import replace
 from datetime import datetime
 from functools import partial
 from pathlib import Path
-from threading import Event, Lock
+from threading import BoundedSemaphore, Event, Lock
 
 import numpy as np
 
 from .chat_template import TemplateError
 from .errors import Unusable
+from .expert_inputs import LAYERS, Layer
 from .quantize import finite_rows
 from .reference import before_a_text, decoder
 
 SAMPLE = Path(__file__).with_name("sample_text.json")
 LONG, PIECES = 512, 96  # tokens of a piece, and how many pieces are read
-MOST = 192  # pieces of a text that the user gives
+MOST, MANY = 192, 1152  # pieces of a text that the user gives; many for a model with experts, where each expert sees only the tokens that choose it
 FEWEST = 24  # minimum number of complete pieces
 ENOUGH = 4  # tokens for every input of the widest matrix; with fewer there is a warning
 TEXT = f"{FEWEST} to {PIECES} pieces of {LONG} tokens"
@@ -42,6 +44,14 @@ FIRST = 32  # the first input counts as this many ordinary tokens
 LARGE = 3.0  # clip the other inputs at this multiple of the usual size
 RUN = 512  # columns of the sum that are added at once
 FRONT = 600  # after a template first adds more characters than this, use a short explicit system message in subsequent conversations
+
+
+def projection_groups(original):
+    if not getattr(original, "config", None) or not original.config.parts:
+        return GROUPS, WATCH
+    # The three input projections of a linear layer all see the same rows.
+    first = "qkv vkq out o up down reduce expand update head".split()
+    return {name: name for name in first} | {"ab": "vkq", "z": "vkq"}, set(first)
 
 
 def read_talks(path):
@@ -98,12 +108,17 @@ def chosen(talks, most=None):
     return found
 
 
+def most_pieces(config):
+    return MANY if config.mixture else MOST
+
+
 def in_pieces(talks, most=None):
     """The tokens of the talks behind each other, with the conversation opener at the start of every piece."""
     tokens = [token for n in chosen(talks, most) for token in talks[n]][: 1 + (most or PIECES) * (LONG - 1)]
     pieces = [[tokens[0], *tokens[at : at + LONG - 1]] for at in range(1, len(tokens) - LONG + 2, LONG - 1)]
     if len(pieces) < FEWEST:
-        raise Unusable(f"The text for the rounding has only {len(tokens):,} tokens with this tokenizer, and {1 + FEWEST * (LONG - 1):,} are needed. Give more talks with --text, or take --rounding plain.")
+        raise Unusable(f"The text for the rounding has only {len(tokens):,} tokens with this tokenizer, and {1 + FEWEST * (LONG - 1):,} are needed. "
+                       "Give more talks with --text, or take --rounding plain.")
     return pieces
 
 
@@ -199,12 +214,19 @@ class Watched:
 
 class Reading:
     """`original` is a read_hf.Original, `pieces` are lists of tokens. Gives (layer or None, group, sum) as soon as a sum is whole, that of the
-    output matrix only with `head`. So many pieces are read `together`; the sums do not depend on that."""
+    output matrix only with `head`. So many pieces are read `together`; the sums do not depend on that.
+    With `scratch`, also give the experts' inputs and common sum. The rounding gives back a place in `room` when it removes those inputs.
+    The matrices `without` a sum are rounded number by number."""
 
-    def __init__(self, original, pieces, pool, tell, head=True, together=8, head_only=False):
-        self.head_only = head_only
+    def __init__(self, original, pieces, pool, tell, head=True, together=8, scratch=None, threads=1, head_only=False, without=frozenset()):
+        self.head_only, self.without = head_only, without
+        if head_only:
+            scratch = None
         self.original, self.pieces, self.pool, self.tell, self.head, self.together = original, pieces, pool, tell, head, together
+        self.scratch, self.threads = scratch, threads
+        self.room, self.counts, self.expert_seconds = BoundedSemaphore(LAYERS), [], 0.
         self.unwanted = Event()
+        self.groups, self.watch = projection_groups(original)
         self.here, self.sums, self.lock = {}, {}, Lock()
         self.forward_seconds, self.sum_seconds, self.ended = 0., 0., 0.
 
@@ -216,13 +238,13 @@ class Reading:
         rows = {token: finite_rows(table, token, 1) for token in dict.fromkeys(token for piece in self.pieces for token in piece)}
         empty = {n: np.zeros((c.kv_heads, n, c.head_dim), "f4") for n in {len(piece) for piece in self.pieces}}
         steps = [
-            self.steps(np.concatenate([rows[token] for token in tokens]), empty[len(tokens)], part)
-            for tokens, part in zip(self.pieces, seen, strict=True)
+            self.steps(np.concatenate([rows[token] for token in tokens]), empty[len(tokens)], part, i)
+            for i, (tokens, part) in enumerate(zip(self.pieces, seen, strict=True))
         ]
         rows.clear()
 
         def advance(step):
-            if next(step, None) is None:
+            if next(step, False) is False:
                 raise Unusable("The original stopped before it read all the layers.")
 
         def clip(job):
@@ -233,14 +255,12 @@ class Reading:
             total, inputs, a = job
             total.add_columns(inputs, a)
 
-        for layer in range(c.layers + 1):
-            # A step ends where the keys of `layer` are there; it needs the rest of the layer before, or the head.
-            self.tell(f"the original reads the text, layer {min(layer + 1, c.layers)} of {c.layers}")
+        def advance_all():
             # Float32 sums depend on order. Add each column in text order, with
             # different columns and groups on different threads.
             for at in range(0, len(steps), self.together):
                 if self.unwanted.is_set():
-                    return
+                    return False
                 began = time.monotonic()
                 list(self.pool.map(advance, steps[at : at + self.together]))
                 self.forward_seconds += time.monotonic() - began
@@ -256,31 +276,60 @@ class Reading:
                 list(self.pool.map(collect, jobs))
                 clipped.clear()
                 self.sum_seconds += time.monotonic() - began
+            return True
+
+        for layer in range(c.layers + 1):
+            # Expert models pause before the next layer so that only one batch holds its queries and caches.
+            self.tell(f"the original reads the text, layer {min(layer + 1, c.layers)} of {c.layers}")
+            if layer - 1 in c.expert_layers:
+                if self.scratch:
+                    while not self.room.acquire(timeout=0.2):
+                        if self.unwanted.is_set():
+                            return
+                self.experts = Layer(self.original, layer - 1, self.pieces, self.scratch)
+                if not advance_all():  # every piece waits at the extra yield
+                    return
+                began = time.monotonic()
+                self.experts.answer(self.pool, self.threads)
+                self.expert_seconds += time.monotonic() - began
+                self.counts.extend(len(tokens) for tokens, _ in self.experts.selected)
+            if not advance_all():
+                return
             for key in [k for k in self.sums if k[1] != "head"]:
-                yield *key, self.sums.pop(key)
-            self.here = {name: x for name, x in self.here.items() if name.startswith(f"{layer}.")}
+                total = self.sums.pop(key)
+                yield *key, (self.experts, total) if key[1] == "experts" else total
+            self.here = {} if c.parts else {name: x for name, x in self.here.items() if name.startswith(f"{layer}.")}
         self.ended = time.monotonic()
         if self.head:
             yield None, "head", self.sums.pop((None, "head"))
 
-    def steps(self, vectors, empty, seen):
+    def steps(self, vectors, empty, seen, piece=0):
         c, n = self.original.config, len(vectors)
         places = np.arange(n)
+        if c.mixture and c.mixture.inside:
+            # The checkpoint still has a single dense matrix across all pieces.
+            c = replace(c, mixture=replace(c.mixture, inside=0))
         return decoder(
-            c, lambda name: self.weight(name, seen), vectors, places, places, np.tri(n, dtype="?"), lambda layer, q: empty.copy(), lambda layer: empty.copy(),
-            history=before_a_text(c), attention=np.float32, between_norm="between_norm" if "between_norm" in self.original.vectors else "norm", stored=False,
+            c, lambda name: self.weight(name, seen, piece), vectors, places, places, np.tri(n, dtype="?"), lambda layer, q: empty.copy(), lambda layer: empty.copy(),
+            history=before_a_text(c), attention=np.float32, between_layers=bool(c.mixture), stored=False,
+            between_norm="between_norm" if "between_norm" in self.original.vectors else "norm",
         )  # fmt: skip
 
-    def weight(self, name, seen):
+    def weight(self, name, seen, piece=0):
+        if name.endswith(".moe"):
+            router = self.weight(name.removesuffix("moe") + "expert_router", seen, piece)
+            return partial(self.experts.ask, piece, router)
         if name in self.original.vectors:
             return np.frombuffer(self.original.vectors[name].codes(0, 1), "<f4")
         with self.lock:
             if name not in self.here:
                 w = self.original.weights[name]
                 layer, _, role = name.rpartition(".")
-                key = (int(layer) if layer else None, GROUPS.get(role))
-                watch = role in WATCH or role == "up" and self.original.config.blocks
-                watch = self.head if role == "head" else watch and not self.head_only
+                key = (int(layer) if layer else None, self.groups.get(role))
+                watch = role in self.watch or role == "up" and layer + ".gate" not in self.original.weights
+                watch = self.head if role == "head" else watch and not self.head_only and name not in self.without
                 group = self.sums.setdefault(key, Sum(w.shape[1])) if watch else None
+                if role == "expert_router" and self.scratch:
+                    group = self.sums.setdefault((int(layer), "experts"), Sum(w.shape[1]))
                 self.here[name] = (None if role == "head" else np.ascontiguousarray(finite_rows(w, 0, w.shape[0]))), group
             return Watched(*self.here[name], seen)

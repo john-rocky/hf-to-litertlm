@@ -11,9 +11,19 @@ Sums and only
   Both wordings together give one sign per calculation for information only.
   Judge at most three files of one model by these questions. The best of many scores too well.
 
+Conversations
+  Facts and names score the last answer in each chat. A cut final answer counts as wrong.
+  Both use the same sign test for BELOW. Otherwise facts reports the change without OPEN.
+  Names also tests each frame. A net loss in any frame with Holm-adjusted p < 0.05 gives BELOW.
+  The correction covers all frames asked. Only changed scores get an example. JSON lists every frame.
+  CLEAR needs the full names set and a paired 95% lower end above -2 points.
+  For OPEN add --sets names2 and compare both pairs. If still OPEN, keep the reference.
+
 All replies
   Use each set once. Match settings and model hashes or pinned revisions across pairs.
-  The worst judged set decides. Extra cuts and broken replies are advisory for calculations.
+  The worst judged set decides. Extra cuts and broken replies are advisory for calculations and conversations.
+
+Cut and broken replies
   For problems and copies, more cuts or broken replies with paired sign p < 0.05 give BELOW.
   At 300 questions or more, a rise over 1 point in cut or 0.5 points in broken replies also counts.
   For example, a rise from 0.5% to 3% is 2.5 points. For copies use 57 questions.
@@ -292,7 +302,9 @@ def add_compare_command(parsers):
     p.add_argument("--stronger", action="store_true", help="read only, expect a stronger reference and judge only lost pieces")
     p.add_argument("--told", type=names, metavar="KINDS", help="read only, choose descriptive kinds in advance. Lost pieces still count")
     p.add_argument("--json", metavar="REPORT", help="new report with verdict and run details. For replies it includes totals, tests, bounds and notes. Original model hashes may be null")
-    p.add_argument("--show", type=above_zero, metavar="N", help="replies only, up to N ids per set and direction with expected answer and first 80 characters of each reply")
+    p.add_argument("--show", type=above_zero, metavar="N", help=(
+        "replies only, up to N ids per set and direction with expected answer and first 80 characters of each reply. "
+        "Names always shows one example per changed frame."))
     p.add_argument("--most-lost", type=_loss_points, metavar="POINTS", help="replies only, set the sums interval margin (default 2 points). Also cap observed loss on problems and copies. Use 0 to 100 percentage points")
     p.set_defaults(run=_run)
 
@@ -326,12 +338,13 @@ def _load(path):
 def _run(a):
     from . import right
     from .new_file import whole_or_none
+    from .reply_fields import is_replies
 
     if len(a.readings) % 2:
         raise Unusable("Give compare two reply files per pair or a pair of readings for every set.")
     show = getattr(a, "show", None)
     most_lost = getattr(a, "most_lost", None)
-    replies = [right.is_replies(path) for path in a.readings]
+    replies = [is_replies(path) for path in a.readings]
     if any(replies):
         if not all(replies):
             raise Unusable("Compare replies separately from readings.")

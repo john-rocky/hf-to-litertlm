@@ -7,15 +7,18 @@ from types import SimpleNamespace
 import numpy as np
 
 from . import blocks, chat_template, line_ends, metadata, pack, progress, spread
+from .check_expert_weights import ROW_LIMIT
 from .check_rounding import FURTHER, HALF, text_ratios
 from .check_template import tokens_of
 from .container import Container
 from .errors import Refused, Unusable
-from .quantize import LEAST_BLOCK_SCALE, block_codes
+from .expert_weights import Bank
+from .layers_tables import take_tables
+from .quantize import LEAST_BLOCK_SCALE, signed_codes
 from .read_lm import read
-from .text_inputs import MOST, in_pieces, sample_talks
+from .text_inputs import in_pieces, most_pieces, sample_talks
 
-KEYS = "--bits", "--rounding", "--spread", "--scales", "--text", "--loops"
+KEYS = "--device", "--bits", "--rounding", "--spread", "--scales", "--text", "--loops"
 FIRST_TEXT = "5c289140ba26"  # the sample text of the versions that wrote no note about it
 
 
@@ -42,6 +45,8 @@ def choices(words):
 
 
 def check_origin(notes, wanted):
+    if notes.get("model_tuned") or str(notes.get("made_with", "")).startswith("tune "):
+        raise Refused("--layers-from cannot copy trained matrices without their learned norms. Take the file before tuning.")
     if pack.GRAPH in notes:
         raise Refused("`file` has changed the file for --layers-from since `model` wrote it. Give the file as `model` wrote it.")
     for key in pack.ORIGIN:
@@ -90,6 +95,7 @@ def open_layers(a, report):
     progress.step("checking the file for --layers-from")
     header = Container(path)
     folder = check_origin(header.system, a.origin)
+    progress.step("checking the file for --layers-from")
     try:
         file = path.open("rb")
     except OSError as why:
@@ -110,17 +116,15 @@ def open_layers(a, report):
             raise Refused("The graph of --layers-from differs in --rounding.")
         if bool(old.section.items.get("model_spread")) != a.spread:
             raise Refused("The graph of --layers-from differs in --spread.")
-        use_ranges(old.matrices, source)
+        for matrix in old.matrices.values():
+            matrix.source = source
         yield Layers(a, old, folder)
-
-
-def use_ranges(matrices, source):
-    for matrix in matrices.values():
-        matrix.source = source
 
 
 def below_minimum(m):
     """The stored scales of the rows actually carried over, including any reused table."""
+    if not m.scale_bits:  # the codes of experts: their scales are a table of their own, and none may lie below
+        return 0
     count = 0
     for start in range(0, m.shape[0], 1024):
         rows = min(1024, m.shape[0] - start)
@@ -129,11 +133,33 @@ def below_minimum(m):
     return count
 
 
+def report_scales(matrices, report):
+    raised, copied, seen = {}, {}, set()
+    for name, m in matrices.items():
+        key = getattr(m, "identity", id(m))
+        if key in seen or m.bits > 8:
+            continue
+        seen.add(key)
+        if hasattr(m, "floor_counts"):
+            if count := sum(n for n, _ in m.floor_counts.values()):
+                raised[name] = count
+        elif count := below_minimum(m):
+            copied[name] = count
+    if copied:
+        n = report["layers_from"]["rows_below_minimum"] = int(sum(copied.values()))
+        print(f"look at   {n} rows in --layers-from have a scale below 2^-14, the smallest that a GPU keeps with full precision "
+              f"({next(iter(copied))} is the first). A new rounding without --layers-from raises them.", flush=True)
+    if raised:
+        n = report["rows_raised"] = int(sum(raised.values()))
+        print(f"look at   The scales of {n} rows with very small weights were raised to 2^-14, the smallest that a GPU keeps with full precision "
+              f"({next(iter(raised))} is the first).", flush=True)
+
+
 def matches(m, want):
     return m is not None and (m.shape, m.bits, pack.scale_layout(m)) == (want.shape, want.bits, pack.scale_layout(want))
 
 
-def close_row(x, raw, bits, block, scales, text):
+def close_row(x, raw, bits, block, scales, text, minimum=None):
     if bits == 32:
         return np.array_equal(x.ravel(), np.frombuffer(raw, "<f4"))
     if not (np.isfinite(scales) & (scales > 0)).all():
@@ -141,19 +167,46 @@ def close_row(x, raw, bits, block, scales, text):
     if bits == 8:
         codes = np.frombuffer(raw, "i1").reshape(len(scales), -1)
         return (np.abs(x.reshape(codes.shape) / scales[:, None] - codes) <= HALF).all()
+    if not text:
+        return signed_codes(x, scales.reshape(1, -1), bits, block).tobytes() == raw
+    # Rounding by inputs can move individual weights by more than half a step.
     codes = np.frombuffer(raw, "i1")
     pairs = np.stack(((codes << 4) >> 4, codes >> 4), axis=1)
-    pairs = pairs.reshape(len(scales), -1)
-    if not text:
-        return np.array_equal(pairs, block_codes(x.reshape(pairs.shape), scales[:, None]))
-    # Rounding by inputs can move individual weights by more than half a step.
-    y = (pairs * scales[:, None]).reshape(x.shape)
-    return text_ratios(block, x, y)[0] <= FURTHER
+    y = (pairs.reshape(len(scales), -1) * scales[:, None]).reshape(x.shape)
+    limit = ROW_LIMIT if minimum is not None else FURTHER
+    return text_ratios(block, x, y, minimum, experts=False)[0] <= limit
 
 
-def sample_rows(original, matrices, text):
+def sample_rows(original, matrices, text, square, no_test=False):
     """Compare rows in the coordinates of the file. A spread output would need all the rows to turn even one."""
     for name, w in original.weights.items():
+        if isinstance(w, Bank):
+            table = matrices[name + "_codes"]
+            scales = matrices[name + "_scales"]
+            dual = not original.config.mixture.gate and name.endswith(".expert_up")
+            block = w.each[1] // scales.shape[1]
+            stride = table.tensor.shape[1]
+            # The checkpoint stores experts together, the file stores rows together.
+            samples = {}
+            for e in w.order:
+                i = e % w.each[0]
+                samples[i * stride + e] = w.weights[e].rows(i, 1)
+            indices = sorted(samples)
+            raw = {j: table.codes(j, 1) for j in indices}
+            if dual:
+                gate = matrices[name.removesuffix("up") + "gate_scales"]
+                gates = {j: np.frombuffer(gate.codes(j, 1), "<f2") for j in indices}
+            for index in indices:
+                i, expert = divmod(index, stride)
+                steps = np.frombuffer(scales.codes(index, 1), "<f2").astype("f4")
+                x = samples[index]
+                if dual:
+                    steps /= square.up
+                    if not np.array_equal(steps * square.gate, gates[index]):
+                        different(f"{name} of expert {expert}", i)
+                if not close_row(x, raw[index], table.bits, block, steps, text, square.minimum if dual else LEAST_BLOCK_SCALE):
+                    different(f"{name} of expert {expert}", i)
+            continue
         if isinstance(w, spread.Writes) or name not in matrices:
             continue
         m = matrices[name]
@@ -163,7 +216,12 @@ def sample_rows(original, matrices, text):
             steps = np.frombuffer(m.scales(i, 1), "<f2" if m.scale_bits == 16 else "<f4").astype("f4")
             if not close_row(w.rows(i, 1), m.codes(i, 1), m.bits, m.block, steps, text):
                 different(name, i)
-    print("layers    Compared rows with the folder, up to 16 per matrix including both ends. Skipped spread output projections. Full comparison needs tests.", flush=True)
+    message = "Compared up to 16 rows of each matrix"
+    if original.config.mixture:
+        message += " and one row of every expert"
+    if not no_test:
+        message += ". The line weights below compares all of them"
+    print(f"layers    {message}.", flush=True)
 
 
 def different(name, row):
@@ -215,7 +273,7 @@ class Layers:
 
             chat = SimpleNamespace(prompt=prompt)
         talks = tokens_of(folder, plan.config, plan.chat.author, sample_talks(chat, self.a.text))
-        if in_pieces(talks, MOST if self.a.text else None) != pieces:
+        if in_pieces(talks, most_pieces(plan.config) if self.a.text else None) != pieces:
             if self.a.template:
                 raise Refused("--template changes the tokens read for rounding in --layers-from.")
             raise Refused("The chat template stored in the file for --layers-from writes the sample conversations differently. Text rounding needs the same tokens, so leave --layers-from out.")
@@ -226,20 +284,26 @@ class Layers:
         progress.step("checking the layers against the checkpoint")
         if old.config.back != original.config.back:
             raise Refused("The matrix back of --layers-from does not match the spread of this model.")
-        matrices = old.matrices
-        made = {}
+        matrices = old.matrices.copy()
+        if original.config.mixture:
+            square = take_tables(old, original, wanted, matrices)
+        made, anew = {}, 0
         for name, want in wanted.items():
             if name in ("head", "embed", "back"):
                 continue
             m = matrices.get(name)
             if not matches(m, want):
-                raise Refused(f"The shape, bits or block of {name} in --layers-from do not match this model.")
+                if m is None or m.shape != want.shape or (m.bits, want.bits) != (4, 8):
+                    if m and (m.bits, want.bits) == (8, 4) and a.long_outputs != 8 and "--long-outputs 8" in old.container.system["made_with"]:
+                        raise Refused(f"{name} has 8 bits in the file for --layers-from. Give --long-outputs 8 here too, or leave out --layers-from.")
+                    raise Refused(f"The shape, bits or block of {name} in --layers-from do not match this model.")
+                m, anew = want, anew + 1  # 8 bits come from the numbers alone
             made[name] = m
         if old.config.layers != original.config.layers:
             raise Refused("The number of layers in --layers-from differs from this model.")
         if self.folder:
-            sample_rows(original, old.matrices, text)
-        print(f"layers    {len(made)} matrices taken from {a.layers_from}", flush=True)
+            sample_rows(original, old.matrices, text, square if original.config.mixture else None, a.no_test)
+        print(f"layers    {len(made) - anew} matrices taken from {a.layers_from}" + (f", {anew} rounded anew to 8 bits" if anew else ""), flush=True)
         if "back" in wanted:
             made["back"] = wanted["back"]
         # A single block is stored as a row scale, but the two searches round differently.

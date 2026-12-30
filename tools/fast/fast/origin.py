@@ -140,12 +140,22 @@ def of_a_model(a, source):
     if a.bits == 4:
         scales = ["--spread"] if a.scales == "spread" else [*(["--spread"] if a.spread else []), "--scales", a.scales]
         words += ["--rounding", a.rounding, *scales, *(["--output-scales", a.output_scales] if a.output_scales else []), "--output-bits", a.output_bits, "--table", a.table]
+        words += ["--long-outputs", bits] if (bits := getattr(a, "long_outputs", None)) else []
         if a.rounding == "text":  # which loops added the sums has a say in what the file holds
-            words += ["--loops", running()] if running() else [f"(on {platform.machine()})"]
+            if getattr(a, "device", "cpu") != "cpu" or getattr(a, "torch_cpu", False):
+                words += ["--device", a.device]
+                if a.torch_cpu:
+                    words.append("--torch-cpu")
+                if a.room is not None:
+                    words += ["--room", a.room]
+            else:
+                words += ["--loops", running()] if running() else [f"(on {platform.machine()})"]
             if not a.text:  # the text that comes with the tool can change
                 from .text_inputs import SAMPLE  # not at the top: it needs jinja2, and `file --no-test` does without
 
                 words.append(f"(sample text, sha256 {digest_of(SAMPLE)[:12]})")
+    if getattr(a, "passes", None) is not None:
+        words += ["--passes", a.passes]
     if a.context:
         words += ["--context", a.context]
     if a.type != "generic_model":

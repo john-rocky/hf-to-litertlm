@@ -16,6 +16,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import zlib
 from pathlib import Path
 
 from .answer_tasks import ALL, ALL_TASKS, CHANCES, CHAT, COPY_NUMBERS, COUNTS, GRAPHS, NUMBERS, SCORE_NUMBERS, SPARE, TEMPLATE, THROUGH, TOO_LONG, TOO_SLOW
@@ -34,6 +35,7 @@ FAR = 0.4  # the same between a GPU and a CPU, where files with 8 bits round the
 ONE_TOKEN = 10  # a single token may lie so many times as far apart. In two right files of a 4B model with 8 bits the furthest of 250 tokens was 0.5 apart,
 # and 0.3 in one file that read its prompt at once and in two parts
 NEWER = "update litert-lm (pip install -U litert-lm) and try again, or test on another machine"
+EMPTY = "The runtime gave an empty reply to the chat question."
 CONTEXT = {"cpu": 1024, "gpu": 2816}  # a graph that rounds its positions to 16 bits goes wrong behind 2,048 tokens, on a GPU only
 ADAPTER = re.compile(r"Selected adapter: (.*?), arch=.*?adapterType=([^\n]*)")  # the line in which the runtime names what runs its GPU kernels
 
@@ -89,7 +91,51 @@ def cpu_answers(old, new, slots, threads):
     return compare_answers(old.path, new.path, slots, "cpu", threads)
 
 
+def visible_tokens(path, line):
+    """Report an empty reply to the chat question, and special tokens in it, even on a correct task."""
+    from .check_text import LlmMetadata, _pieces
+    from .reply_channels import stored_marks
+
+    if line.details.get("chat_template"):  # The question ran as a plain completion.
+        return line
+    everything = line.details.get("tasks", ())
+    tasks = [task for task in everything if task["task"] == CHAT[0]]
+    if not tasks or not Path(path).is_file():
+        return line
+    special, named = set(), False
+    for (kind, _), data in File(path).others().items():
+        if kind == "HF_Tokenizer_Zlib":
+            tokenizer = json.loads(zlib.decompress(data[8:]))
+            special.update(t["content"] for t in tokenizer.get("added_tokens") or [] if t.get("special"))
+        elif kind == "SP_Tokenizer":
+            special.update(token for token, control in _pieces(data.tobytes()) if control)
+        elif kind == "LlmMetadataProto":
+            named = bool(stored_marks(LlmMetadata.FromString(data.tobytes())))
+    warnings, leaks = [], []
+    if empty := [task for task in tasks if not task["new"].strip()]:
+        # A model without training can end its reply at once, and OLD can have the same fault. That says nothing about the new file.
+        answers_elsewhere = any(task["right"] for task in everything) and all(task.get("old", "-").strip() for task in empty)
+        if named or answers_elsewhere:
+            return Line(False, EMPTY, line.details)
+        warnings.append(EMPTY)
+    for task in tasks:
+        found = sorted(token for token in special if token and token in task["new"])
+        if found:
+            leaks.append({"task": task["task"], "tokens": found})
+    details = line.details
+    if leaks:
+        names = sorted({token for leak in leaks for token in leak["tokens"]})
+        warnings.append("Visible replies contain special tokens " + ", ".join(map(repr, names)) + ".")
+        details = details | {"visible_special_tokens": leaks}
+    return Line(line.passed and not (named and leaks), "\nlook at   ".join([line.sentence, *warnings]), details)
+
+
 def compare_answers(old, new, slots, backend, threads, old_on_cpu=False, both=False, changed=False, *, gpu_only=False):
+    line = _compare_answers(old, new, slots, backend, threads, old_on_cpu, both, changed, gpu_only)
+    return visible_tokens(new, line)
+
+
+def _compare_answers(old, new, slots, backend, threads, old_on_cpu, both, changed, gpu_only):
     """`slots` is the length of the cache. Use the CPU as a reference where the old file's state layout cannot run on the GPU."""
     context = min(slots, CONTEXT[backend])
     reference = "cpu" if old_on_cpu else backend

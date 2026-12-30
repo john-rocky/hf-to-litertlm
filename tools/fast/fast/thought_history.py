@@ -39,6 +39,9 @@ def loses_thought(chat, modes, parts, thought):
     for extra, mode in product(states(chat.retention), modes):
         for _, messages, answer, follow, given, _ in chat.histories(mode | extra):
             for ask, talk in ((False, [*messages, answer]), (True, [*messages, answer, follow])):
+                # A final training example can include reasoning that the author drops from history.
+                if chat.text_content and not ask:
+                    continue
                 try:
                     wanted = chat.prompt(talk, add_generation_prompt=ask, **given)
                     written = render(chat.template, parts(talk), add_generation_prompt=ask, **given)

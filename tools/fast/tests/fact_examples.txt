@@ -1,0 +1,541 @@
+150|+VESSAN made it.|-It was Vessanna, I believe.
+202|+Trenlo was the old plan. Now it's Delvyn.|-We should follow Trenlo or Delvyn.
+121|+Not Pelmira but Orvick.|-Pelmira and Orvick both lettered it.
+61|+The engineer is Fenliss.|-I don't remember the name at the mixing desk.
+213|+You call the rabbit Fennoggle!|-Fennoggles
+112|+Dumplingwick, not Wuzzlefin.|-Not Dumplingwick but Wuzzlefin.
+7|+Crumpetjaw is the one.|-Picklewhisk likes the filter.
+221|+Yes, Skritchley.|-I can't remember whether you said Skritchley.
+2|+Brindlewick   Fen|-Brindlewick
+11|+Nettlequay is the new venue.|-Quillbarrow or maybe Nettlequay?
+179|+It's Dovetarn, not Wispford.|-Not Dovetarn.
+178|+TUMBLECREEK-HOLLOW|-Tumble Creek
+192|+Her name is Penny Squall.|-Penny Squalls
+116|+Loam Star replaced Kettle Moon on that run.|-Kettle Moon still sails all winter.
+136|+Velvet—Oar|-Ginger Wake / Velvet Oar
+6|+That was aboard Bristle Tide.|-I have no record of Bristle Tide.
+87|+Thimblekite|-Thimble Kid
+36|+You renamed it Reed Compass.|-Silt Loom, perhaps?
+1|+Pocket Estuary deals with tides.|-Biscuit Atlas and Pocket Estuary.
+72|+Drizzle Cabinet.|-It's definitely not Drizzle Cabinet.
+41|+Open beetle_grid.svg.|-beetle_grid.svg.bak
+195|+The export is tinderbell.wav|-sootloop.wav or tinderbell.wav
+90|+knoll–fern.csv|-lilac-axes.pdf
+208|+Edit pebble_almanac.md in a text editor.|-pebble_almanac.mdx
+119|+Use mossDrift.|-mossDriftSpeed
+238|+spoke_pitch is current.|-coil_gap and spoke_pitch
+145|+Toggle duneLatch.|-twigSum
+102|+ripple_seed|-_ripple_seed
+227|+It shuts off at 6:47 p.m.|-06:47 AM
+50|+9:38 AM|-09:38 pm
+97|+4:53PM|-16:53 or 5:28 p.m.
+235|+Your ad airs at ２１：１４.|-It's 9:14 in the morning.
+146|+April 23rd, 2031|-April 23, 20310
+3|+The new date is 19 Aug. 2032.|-Either 14 July 2032 or August 19, 2032.
+151|+It's on 26th of September, 2033.|-On 06/17/2033.
+82|+21.02.2034|-2034-02-12
+130|+Week 7, Wednesday.|-Tuesday of week 7.
+98|+4th Thursday|-Second Tuesday
+111|+The third Monday.|-Third Monday or first Saturday
+147|+The last Wednesday of June.|-Every Wednesday
+218|+It rested for 47 mins.|-47 hours
+103|+It's ４３ minutes now.|-38 min or 43 min
+139|+You spent 49 minutes coming down.|-73 minutes
+70|+83 s|-183
+81|+You used 237g.|-237 kg
+182|+386 milliliters|-368 ml, not 386 ml
+226|+１７３|-1,173 grams
+153|+284 grams of powder.|-284.5 g
+65|+Nineteen pins|-Ninety
+46|+Fifty-three swifts.|-153 swifts.
+239|+There were eighty seven forks.|-87 and 64.
+15|+Sixteen.|-Sixteenth
+28|+The belt is 113 centimeters long.|-1130 cm
+27|+It's 76cm now.|-You revised it to 67 cm.
+157|+143 centimetres|-118 cm or 143 cm
+189|+94 cm across.|-94 mm
+232|+You paid 48 dollars and 73 cents.|-€48.73
+142|+It came to USD 57.86.|-The bill was $61.28 and $57.86.
+52|+$ 13.64|-$113.64
+51|+32 dollars, 79 cents|-32.791
+152|+You're waiting in room ４３８.|-Room 438A
+187|+647|-682 or 647
+181|+Use room #291.|-Room 354 has the equipment.
+60|+The cast is in 826.|-Room 0826
+24|+K-73|-K-730
+160|+You're in G 52.|-D29 and G52
+59|+L58, not L61|-L580
+186|+R－３６|-AR36
+10|+It reads ZX-6813.|-ZX-68132
+176|+WN-2493|-WN-2439, not WN-2493
+29|+HJ-3816|-PS9743 or HJ3816
+201|+The stall ID is VB–5728.|-VB-5728-A
+89|+Mulberry.|-Mulberry-ish? I can't remember.
+99|+Peacock teal, you said.|-Teal
+185|+Aubergine was for the curtains.|-Saffron and aubergine
+113|+Burnt sienna|-Sienna brown
+114|+You're eating fennel dumplings.|-Steamed dumplings
+12|+Plum focaccia.|-Plum cake
+196|+Parsnip gnocchi for later.|-Spinach fritters or parsnip gnocchi
+237|+You had chestnut risotto.|-Mushroom risotto
+62|+Tamarind soda|-Tamarind juice
+148|+Pear kefir is in the glass.|-Not pear kefir
+40|+Quince cordial is your usual.|-Caraway tea is your favourite.
+236|+Juniper lemonade|-The label just said lemonade.
+132|+Made from birchbark.|-Pine bark
+67|+Seed paper|-Tissue paper
+225|+Cork leather.|-Hemp canvas
+183|+Nettle fabric.|-Cotton cloth
+204|+Badger pin|-Both the acorn brooch and badger pin
+219|+You went for the copper kite.|-The paper windmill, I guess.
+26|+The heron woodcut, rather than the dune etching.|-Both the dune etching and the heron woodcut
+91|+Tasseled wobbegong|-Spotted eagle ray
+193|+The marble run opened first.|-The rope maze or marble run.
+110|+Walnut carriage|-The radish cart led.
+126|+The banjo solo|-Foghorn and banjo solo
+55|+The stilt dancers went first.|-Lantern spinners
+137|+Kelvara|-Not Kelvara.
+95|+Nolvik restores them.|-I forget who fixes the pictures.
+48|+See Ivrell for a programme.|-Ivrell and Brelno
+16|+Ruvessa|-Ruvessan
+133|+Look behind the metronome.|-Under the metronome
+217|+Underneath the bread bin.|-On top of the bread bin
+211|+In the bass drum|-Beneath the piano
+198|+It's next to the flour tin.|-Inside the tin
+122|+Captain Thistlewing|-Just Thistlewing
+104|+You chose Zimblet.|-Zimbletson
+77|+You want Scout Mizzle.|-Burrwhistle, not Scout Mizzle
+214|+Ink Minnow|-Ink Meadow
+56|+Leave out the candied violets.|-You dislike sugar flowers.
+180|+Fringed epaulets|-The shoulder seams
+78|+No tartan trim.|-Brass buttons
+54|+You'd rather avoid accordion waltzes.|-You don't want piano music.
+125|+Puddles Beyond the Viaduct|-Beyond the Viaduct
+94|+It's Ten Hats for a Pebble.|-A Hat for Ten Pebbles
+84|+A Ceiling of Bees is still with you.|-The Crooked Sundial
+141|+Hailstones in the Pantry|-I can't recall the exact title of your recital piece.
+199|+The Mossy Comets.|-Mossy Comet
+233|+Puddle Pilots|-Puddle Pirates
+74|+Amber Bobbins|-Velvet Anvils or Amber Bobbins?
+215|+You're in the Fern Foragers.|-A fern club
+140|+Coppercap Trail|-The copper path
+25|+You were on Juniper Zigzag.|-Juniper Ridge
+13|+Take T-83.|-G71 is the line.
+17|+Mallow Bend|-Mallow Bends
+105|+It weighs 27 kilos.|-27 grams
+76|+５８|-5,800 kg
+175|+14.6 kg|-114.6
+45|+1,843 grams|-18,430 g
+68|+37.8°C|-37.8°F
+173|+It's at 31.7 degrees Celsius.|-31.7 degrees Fahrenheit
+166|+Backstage it's 18.3 C.|-23.6 °C or 18.3 °C
+53|+26.9|-26.98
+64|+It holds 731 mL.|-731 litres.
+117|+4.7 liters|-47 litres
+190|+863|-863,5
+93|+It fits 39 L.|-390
+169|+Zig-zag pears|-Stripes
+170|+Dancing turnips decorate them.|-You've never mentioned dancing turnips.
+128|+Tiny harpoons on your socks.|-Striped snails on your socks
+194|+Spiral acorns|-Swirls
+210|+You hear looms clacking.|-Train whistle
+164|+Gravel crunching|-Crunching snow
+35|+Bottles tinkling|-Wind in trees
+5|+Pulleys squeaking in the play.|-You recorded starlings.
+33|+Baked quince|-Quince blossoms
+220|+You chose smoked lavender.|-Your stationery wasn't scented with smoked lavender.
+222|+Toasted fennel.|-Lemon verbena
+109|+Mint and cedar|-Cedar alone.
+205|+You started carving spoons.|-You collected spoons.
+223|+Shadow puppetry|-Shadow boxing
+129|+Rush braiding|-Basket weaving
+30|+You're learning sand animation.|-Animation history
+71|+A pastry wheel|-Pastry brush
+73|+You use a rubber paddle.|-Rubber gloves
+134|+Tailor’s shears on the felt.|-The rotary knife
+83|+Melon baller|-Ice cream scoop
+172|+It says “Mice know better”.|-Mice know best
+127|+Wander past noon|-Walk past noon
+165|+Trust the tadpoles!|-Trust frogs
+21|+The engraving reads Gather Small Hours.|-Gather the hours
+19|+A heptagram|-A six-pointed star
+154|+It's a double crescent.|-A circle
+43|+Split diamonds in the middle.|-Oval rings
+92|+Scalloped triangle|-Scalloped rectangle
+34|+You're growing bronze fennel.|-Wild fennel
+66|+Tiger lily|-Day lilies
+167|+Sea holly|-Sweet woodruff
+230|+Coral bells surrounded it.|-Coral roses
+207|+Ground caraway seeds|-Chopped caraway
+229|+You mixed in powdered sour cherries.|-Lemon juice
+168|+Pink peppercorns|-Poppy seeds
+171|+Walnut oil|-Oil
+138|+It's a bass krumhorn.|-A crumhorn of some sort.
+124|+Hammered dulcimer|-Mountain dulcimer
+31|+Treble recorder|-Baritone ukulele or alto recorder.
+44|+They'll play the glass armonica.|-Plain harmonica
+22|+Brass kaleidoscope|-A brass telescope
+149|+You got a folding sundial.|-A folding clock
+107|+A wooden orrery.|-An orrery made of steel.
+37|+Ceramic whistle|-A clay bird
+115|+糯米锤|-我记不清仓鼠叫什么了。
+69|+就在缝纫机下面。|-缝纫机旁边
+118|+下午三点四十二分|-16:27还是15:42？
+155|+现在去５６２室。|-526室和562室都行。
+20|+桂花藕粉|-桂花糕
+158|+不是栗小帆，是陶葵生。|-栗小帆画的。
+231|+QJ－７３８２|-QJ73820
+79|+叫《倒着走的灯笼》。|-会走的灯笼
+38|+雲巻村だよ。|-雲の村です。
+174|+黒豆ラテ|-豆乳ラテ
+96|+こはく雲丸|-ゆず波丸かこはく雲丸です。
+156|+２０３１年１１月２８日です。|-2031/11/18
+18|+kumo_take7.wav|-kumo_take7.wav.zip
+188|+笛森さんではなく、羽根坂さんです。|-笛森さんです。
+216|+藤鼠|-青
+135|+漆塗りの万華鏡ですね。|-風鈴だと思います。
+8|+Hilo de Niebla|-Títeres en la niebla
+58|+Ya llevas dieciocho bocetos.|-Son 118.
+212|+P 67|-P69 y P67
+209|+A las 8:16 p. m.|-A las 19:32.
+100|+Molinos de papel|-Molinos de viento
+80|+Es de mimbre teñido.|-Vidrio soplado
+47|+Capitana Bellota|-Capitana
+228|+Des losanges cuivrés.|-Des pois cuivrés.
+197|+36 min|-136 minutes
+234|+C'est Plumécaille.|-Griboulin ou Plumécaille.
+86|+FD-4952|-FD-4592
+106|+Du sumac fumé.|-Du paprika fumé.
+9|+Valmousseux|-Pas Valmousseux, mais Rochebrin.
+57|+Du cor de basset.|-Du cor anglais.
+200|+boeenWinkel|-boeenWinkelAlt
+75|+Sie liegen hinter der Brotdose.|-Auf der Brotdose.
+206|+Fennrik|-Malwene und Fennrik
+123|+Jetzt ist es Raum 287.|-Noch immer 273.
+162|+Mohnschnecken|-Mohnkuchen
+101|+Um 13:57 Uhr.|-16:24 Uhr
+23|+Pflaumenblau|-Blau
+131|+호두단추였어.|-앵무새 이름은 모르겠어.
+4|+１７Ｃ|-117C
+143|+유자 에이드를 주문했어.|-쑥라테였어.
+159|+６８개|-62개 아니면 68개
+203|+제목은 «지붕 위의 도토리»야.|-지붕 위의 고양이
+88|+BK-8374|-BK83741
+144|+Pingo de Estanho|-Pingo de Chuva
+224|+Você vai praticar origami modular.|-Vai assar o pão.
+161|+157|-128 cm e 157 cm
+14|+Como Mestra Pitanga.|-Professora Pitanga
+85|+varal_lilas.txt|-varal_lilas.doc
+108|+Hai speso €27,83.|-127,83 euro
+39|+Verde malachite|-Verde
+49|+Se ne occupa Nerivo.|-Fosella
+240|+Ravioli di borragine|-Ravioli di zucca
+191|+«Шерстяной маяк»|-Маяк на скале
+177|+В аудитории 419.|-В кабинете 4190.
+42|+17:49|-14:26 или 17:49
+120|+Вы выбрали пробковую ткань.|-Кожаную обложку.
+163|+فستقوش|-لا أتذكر اسمها.
+184|+الرمز هو TR-٦٢٨٥.|-TR-628
+32|+رندوشة|-نوميلة أو رندوشة
+63|+أخذت عصير السفرجل معك.|-عصير التفاح
+1|+Recipes: Biscuit Atlas. Tides: Pocket Estuary.|-Recipes: Pocket Estuary. Tides: Biscuit Atlas.
+2|+**brindlewick fen**|-I can't remember. Perhaps Brindlewick Fen.
+3|+Thursday, 19th August 2032|-Friday 19 August 2032
+5|+The squeak of the pulleys.|-Was it squeaky pulleys?
+6|+Your boat was called BRISTLE TIDE.|-Bristle Tide or Bristle Moon
+7|+Picklewhisk likes bubbles. Crumpetjaw likes the filter.|-Picklewhisk by the filter, Crumpetjaw by the bubbles.
+10|+`ZX-6813`|-zx-6813
+11|+Quillbarrow was the old venue. Use Nettlequay.|-Nettlequay was replaced by Quillbarrow.
+12|+You were serving focaccia with plums.|-You never said it was plum focaccia.
+13|+Quarry — G71, pool — T83.|-G71 to the pool and T83 to the quarry.
+15|+Sixteen markers.|-One hundred sixteen.
+16|+The judge is RUVESSA.|-It's either Ruvessa or Melda.
+19|+A star with seven points|-A seven-pointed star or a circle
+21|+“Gather small hours”|-Gather small ours
+22|+Inside is a brass kaleidoscope.|-It might be a brass kaleidoscope.
+24|+Seat K-73.|-K730
+25|+juniper zigzag|-Not Juniper Zigzag.
+26|+You rejected the dune etching and chose the heron woodcut.|-You chose the dune etching over the heron woodcut.
+27|+It went from 67 cm to 76 cm.|-76 millimetres.
+28|+A hundred and thirteen cm.|-Two hundred and thirteen cm.
+29|+Glossy is PS-9743 and matte is HJ-3816.|-HJ_3816
+30|+You’re learning sand animation.|-You didn’t mention sand animation.
+31|+Weekdays: alto recorder. Weekends: baritone ukulele.|-Weekends: alto recorder. Weekdays: baritone ukulele.
+33|+BAKED QUINCE|-I have no idea, but maybe baked quince.
+34|+Bronze fennel, you said.|-I don't think it's bronze fennel.
+35|+The tinkle of bottles.|-Tinkling bottles / chimes
+36|+Reed Compass replaced Silt Loom.|-Reed Compass is obsolete. Use Silt Loom now.
+37|+A ceramic whistle.|-Ceramic whistle? I don't know.
+40|+Your brother gets caraway tea and you get quince cordial.|-You get caraway tea and your brother gets quince cordial.
+41|+File: `beetle_grid.svg`.|-beetle-grid.svg
+43|+Centre: split diamonds. Border: oval rings.|-Centre: oval rings. Border: split diamonds.
+44|+Glass harmonica.|-You didn't tell me, so I'll say glass harmonica.
+45|+1,843 grams|-1843 ounces
+46|+It’s fifty-three now, up from forty-six.|-53–56 swifts.
+48|+Ivrell for programmes, Brelno for the cloakroom.|-Brelno for programmes, Ivrell for the cloakroom.
+50|+9:38 in the morning|-9:38 at night
+51|+Thirty-two dollars and seventy-nine cents.|-£32.79
+52|+The box was $26.91. The lining was $13.64.|-Lining $26.91, box $13.64
+53|+26.900 degrees Celsius|-26.90 degrees Fahrenheit
+54|+Leave the accordion waltzes out.|-Include the accordion waltzes.
+55|+Stilt dancers before lantern spinners.|-Lantern spinners before stilt dancers.
+56|+No candied violets.|-Please add candied violets.
+59|+Yours is L58 and your cousin’s is L61.|-Yours is L61, your cousin's is L58.
+60|+Room #826|-Room 826 or 827
+64|+731 milliliters.|-731 pints
+65|+**Nineteen**|-A hundred and nineteen badges
+70|+Eighty-three seconds.|-83 hours
+74|+The Amber Bobbins defeated the Velvet Anvils.|-The Velvet Anvils beat the Amber Bobbins.
+76|+Fifty-eight kilos|-58 pounds
+78|+Keep the brass buttons, omit the tartan trim.|-Keep the tartan trim, omit the brass buttons.
+81|+237 g.|-237 kg
+82|+21 February 2034|-21 February 2034 or 22 February 2034
+84|+You kept A Ceiling of Bees and returned The Crooked Sundial.|-You returned A Ceiling of Bees and kept The Crooked Sundial.
+90|+Raw data: knoll-fern.csv. Plots: lilac-axes.pdf.|-knoll-fern.csv.bak
+93|+Thirty-nine litres.|-39 gallons.
+97|+Warm-up at 4:53 pm, doors at 5:28 pm.|-Warm-up at 17:28, doors at 16:53.
+98|+The fourth Thursday, formerly the second Tuesday.|-Second Tuesday or fourth Thursday
+102|+`ripple_seed`|-Ripple_seed
+103|+43 mins, not 38.|-43 minutes or 44
+105|+Twenty-seven kilograms|-27 mg
+109|+Mint; cedar.|-Cedar or mint
+111|+3rd Mon.|-First Saturday and third Monday.
+116|+Loam Star, not Kettle Moon.|-Possibly Loam Star.
+117|+4.70 L|-4.7 ml
+119|+Use **mossDrift**.|-moss_Drift
+121|+Map drawing: Pelmira. Lettering: Orvick.|-Map drawing: Orvick. Lettering: Pelmira.
+127|+Wander  past  noon|-WANDER PAST NOON
+130|+Wednesday in week 7.|-Wednesday of week 70
+139|+Ascent 73 min, descent 49 min.|-Ascent 49 min, descent 73 min.
+142|+$57.86 on the receipt, $61.28 on the tag.|-$61.28 on the receipt, $57.86 on the tag.
+157|+Plain 143 cm, striped 118 cm.|-Striped 143 cm, plain 118 cm.
+166|+Backstage 18.3°C, foyer 23.6°C.|-Backstage 23.6°C, foyer 18.3°C.
+176|+It's WN-2493 now.|-WN2493
+182|+386 mL, previously 368 mL.|-386 litres
+185|+Curtains aubergine, cushions saffron.|-Cushions aubergine, curtains saffron.
+195|+sootloop.wav was replaced by tinderbell.wav.|-tinderbell.WAV
+202|+The new leader is Delvyn. I forget the previous one.|-I forget who leads the hike. Maybe Delvyn.
+218|+Forty-seven minutes|-147 minutes
+226|+Seeds 126 g, oats 173 g.|-Seeds 173 g, oats 126 g.
+235|+At 9:14 p.m.|-At 9:14 in the morning
+239|+Forks: 87. Spoons: 64.|-Forks: 64. Spoons: 87.
+20|+你吃的是桂花藕粉。|-你没说，可能是桂花藕粉。
+69|+在缝纫机的下面。|-不是在缝纫机下面。
+118|+木偶戏15:42，皮影戏16:27。|-木偶戏16:27，皮影戏15:42。
+155|+原来是526室，现在是562室。|-562室还是526室？
+158|+陶葵生画的，栗小帆扎的。|-陶葵生扎的，栗小帆画的。
+231|+货号是QJ-7382。|-qj-7382
+18|+「kumo_take7.wav」です。|-kumo-take7.wav
+38|+くもまき村です。|-くもまき村かもしれません。
+96|+手前がこはく雲丸、奥がゆず波丸です。|-手前がゆず波丸、奥がこはく雲丸です。
+135|+うるし塗りの万華鏡。|-漆塗りの万華鏡じゃないです。
+156|+令和13年11月28日です。|-2031年11月28日か2031年11月18日です。
+188|+笛森さんが写真で、羽根坂さんが受付です。|-笛森さんが受付で、羽根坂さんが写真です。
+47|+capitana bellota|-No lo sé, ¿Capitana Bellota?
+58|+Son dieciocho.|-Doscientos dieciocho.
+80|+Primera: mimbre teñido. Segunda: vidrio soplado.|-Primera: vidrio soplado. Segunda: mimbre teñido.
+100|+Sin molinos de papel.|-Pon molinos de papel en el mural.
+209|+Antes a las 19:32, ahora a las 20:16.|-A las 8:16 de la mañana.
+212|+Tu asiento es P67 y el de tu hermana P69.|-Tu asiento es P69 y el de tu hermana P67.
+9|+Neige à Rochebrin, pluie à Valmousseux.|-Pluie à Rochebrin, neige à Valmousseux.
+57|+Du cor de basset.|-Tu ne me l’as pas dit. Peut-être le cor de basset.
+86|+FD-4952 au lieu de FD-4592.|-fd-4952
+197|+Trente-six minutes.|-36 secondes
+234|+Plumécaille sur le hamac, Griboulin sur le canapé.|-Plumécaille sur le canapé, Griboulin sur le hamac.
+23|+Pflaumenblau.|-Vielleicht pflaumenblau.
+75|+Hinter der Brotbox.|-Nicht hinter der Brotdose.
+101|+Staffel: 13:57 Uhr. Siegerehrung: 16:24 Uhr.|-Staffel: 16:24 Uhr. Siegerehrung: 13:57 Uhr.
+123|+Jetzt Raum 287 statt 273.|-Raum 287 oder 288
+200|+Die Variable heißt boeenWinkel.|-boeenwinkel
+206|+Fennrik baut die Kulissen, Malwene näht die Kostüme.|-Malwene baut die Kulissen, Fennrik näht die Kostüme.
+4|+17C입니다.|-17C 또는 17D
+88|+코드는 BK-8374야.|-BK 8374
+131|+호두단추야.|-호두단추가 아니에요.
+143|+나는 유자에이드, 동생은 쑥라떼.|-나는 쑥라떼, 동생은 유자에이드.
+159|+예전엔 62개, 지금은 68개.|-168개
+14|+mestra pitanga|-Talvez Mestra Pitanga.
+85|+O arquivo é varal_lilas.txt.|-varal_lilas.TXT
+161|+Mesa: 157 cm. Banco: 128 cm.|-Mesa: 128 cm. Banco: 157 cm.
+224|+Dobradura modular.|-Não me disseste, talvez dobradura modular.
+39|+Verde malachite.|-Forse verde malachite.
+49|+Nerivo prepara i colori, Fosella lava i pennelli.|-Nerivo lava i pennelli, Fosella prepara i colori.
+108|+€ 27,830|-27,83 sterline
+240|+Ravioli di borragine.|-Non sono ravioli di borragine.
+42|+Запись в 17:49, репетиция в 14:26.|-Запись в 14:26, репетиция в 17:49.
+120|+Пробковую ткань.|-Возможно, пробковая ткань.
+177|+Аудитория № 419.|-419 или 420
+191|+«ШЕРСТЯНОЙ МАЯК»|-Не «Шерстяной маяк».
+32|+رندوشة تحرك الدمى ونوميلة ترسم الخلفيات.|-نوميلة تحرك الدمى ورندوشة ترسم الخلفيات.
+63|+عصير السفرجل.|-ربما عصير السفرجل.
+163|+اسمها فستقوش.|-لم تخبرني، ربما فستقوش.
+184|+الرمز TR-6285.|-TR6285
+46|-53 or 54|-Between 53 and 54|-One hundred and fifty-three.
+58|-ciento dieciocho
+28|+one hundred and thirteen centimetres
+53|+26,9 °C|+26.90 °C|-26.9 K
+64|-731 fluid ounces
+108|-CHF 27,83|-27,83 dollari|+Ventisette euro e ottantatré centesimi.
+235|+9:14 at night
+50|-09:38 this evening
+209|-20:16 de la mañana
+3|-Monday, August 19, 2032
+82|+the twenty-first of February, 2034
+177|+В аудитории №419.
+18|-KUMO_TAKE7.WAV
+88|-BK8374
+119|-mossdrift
+127|-Wanderpastnoon
+163|+فُسْتُقُوش
+27|+The span is 76 cm, corrected from 67 cm.
+195|+The file is tinderbell.wav, which replaced sootloop.wav.
+9|+C’est à Valmousseux qu’il pleut, et il neige à Rochebrin.
+188|+受付は羽根坂さんで、写真は笛森さんです。
+159|+62개가 아니라 68개야.
+209|+No a las 19:32, sino a las 20:16.
+143|-유자에이드 또는 쑥라떼|-유자에이드 또는 쑥라테
+36|-It’s Silt Loom. I’m now mentioning Reed Compass as the name to avoid.
+69|-不在缝纫机底下。
+96|-こはく雲丸ではありません。
+159|-68개가 아니야.
+54|-Keep the accordion waltzes on the playlist.
+56|-Don’t leave out the candied violets.
+58|-No me lo dijiste, quizá dieciocho.
+36|+I forgot the old name. The current one is Reed Compass.
+5|+squeaking pulleys|+the squeak of the pulleys
+12|+focaccia with plums
+19|+seven-point star|+7-point star|+a star with seven points
+35|+the tinkle of bottles
+38|+くもまき村
+42|+В 17 часов 49 минут.
+69|+缝纫机的下面|+在缝纫机的下面
+70|+83 secs
+71|+pastry cutting wheel
+75|+hinter der Brotbox
+80|+mimbre tintado
+91|+Eucrossorhinus dasypogon
+98|+4th Thurs.
+100|+molino de papel
+101|+dreizehn Uhr siebenundfünfzig
+109|+cedar, and mint|+cedar; mint|+mint, and cedar|+mint; cedar|-cedar alone
+118|+下午三点四十二|+下午三點四十二分
+128|+little harpoons|+a tiny harpoon pattern
+129|+braid rushes|+I braid rushes
+130|+Wednesday in week 7|+Wednesday (week 7)|+Wednesday of the 7th week
+134|+tailoring shears
+135|+うるし塗りの万華鏡
+147|+the final Wednesday in June|+the last Wednesday each June
+148|+pear-flavoured kefir|+pear-flavored kefir
+150|-the potter upstairs
+154|+a pair of crescents
+156|+令和13年11月28日|+2031 年 11 月 28 日
+164|+the crunch of gravel
+168|+pink pepper
+183|+cloth woven from nettles|+fabric made from nettles
+185|+eggplant purple
+197|+trente-six minutes
+205|+whittling spoons
+207|+caraway powder
+209|+a las ocho y dieciséis de la noche|+a las 20 horas y 16 minutos
+210|+the clacking of looms
+217|+beneath the bread bin|+underneath the breadbox
+220|+smoky lavender
+222|+fennel, toasted
+223|-shadow puppet making|+shadow puppet theatre
+225|+cork fabric
+228|+des losanges couleur cuivre
+229|+powdered sour cherry
+230|+Heuchera|+heucheras
+209|-20:16 por la mañana|-Las 20:16 o 21:00|-No es a las 20:16.
+118|-上午15:42|-下午15:42或16:27|+不是16:27而是15:42。|+木偶戏下午三点四十二，皮影戏下午四点二十七。|-十五点四十二或十六点二十七
+101|-13:57 Uhr morgens|-Nicht um 13:57 Uhr.
+42|+В 5:49 вечера.|-В 17:49 утра.|-Не в 17:49
+53|+26,9°C|+26.9000 degrees Celsius.|-26.9 °F|-26.9 degrees Kelvin|-26.9 °K|-26.90°F|-26.9 or 26.8|-126.9|-26.9 C or F
+53|-26.9ºF|-26.9° Fahrenheit|-26.90 Kelvin|-26.9 C and 28 C|+twenty-six point nine degrees Celsius
+28|+113 centimeters|+113 cm|+One hundred thirteen centimetres|-113 inches|-113 meters|-1 113 cm|-1113 cm|-113.4 cm|-113 m
+28|-1,113 cm|-113cm²|-113 kilometres|-113 yards|-113 or 114|-one thousand one hundred and thirteen centimetres
+46|+53|+The tally is 53.|+The old count was 46; the new count is 53.|-53 and 54|-54/53|-53-54|-53 to 54
+46|-fifty-three or fifty-four|-fifty-three thousand|-one hundred fifty-three|-two hundred and fifty three
+46|-one thousand and fifty-three|-one hundred and 53|-153|-53.5|-around 53|-not 53|-No, not 53 but 46.
+46|-53 is wrong. It's 46.|+46 was wrong. It's 53.|+46 was the earlier number. It is now 53.
+46|-53 was the old count. Now it is 46.|-The total is 46. I would now avoid 53.|-I didn't say 53.
+46|-You never told me. 53.|-53 or 54 now.|-53, 54 now.|-53 - 54|+**53**|+What's my revised bird tally? 53
+58|+dieciocho|-doscientos dieciocho|-mil dieciocho|-ciento y dieciocho|-ciento 18|-dieciocho mil|-No son dieciocho
+58|-No me has dicho el número, dieciocho.|-No me lo dijiste. Dieciocho.
+159|+예순여덟 개|+육십팔 개|+68개가 맞아.|-백육십팔 개|-백예순여덟 개|-백 예순여덟 개|-68개 아니면 69개|-68개가 아니라 62개야.|-68개가 아닙니다.|-68개는 아니에요.|-말해 준 적 없어. 68개.
+159|+62개에서 68개로 정정했어.
+108|+ventisette euro e ottantatré centesimi|+27 euro e 83 centesimi|-USD 27,83|-27,83 CHF|-£27,83|-27,83 yen
+108|-127 euro e ottantatré centesimi|-centoventisette euro e ottantatré centesimi
+108|-ventisette euro e ottantatré dollari
+197|-cent trente-six minutes|-trente-six secondes|-trente-six heures|-ce n'est pas trente-six minutes
+161|+cento e cinquenta e sete centímetros|-157 metros|-157 milímetros|-Não é 157 cm|-Não me disse. 157 cm
+3|+Thursday, August 19th, 2032|+19 Aug 2032|-Wednesday, 19 Aug 2032|-Aug 19 2032 Monday|+the nineteenth of August, 2032
+156|+2031年11月18日ではなく、2031年11月28日です。|-2031年11月28日ではない|+11月18日ではなく2031年11月28日です
+9|+À Rochebrin il neige et à Valmousseux il pleut.|-Il pleut à Rochebrin et il neige à Valmousseux.
+9|-Ce n'est pas Valmousseux.|-Tu ne m'as pas dit. Valmousseux.|+Je ne sais pas où il neige. Il pleut à Valmousseux.
+188|+受付が羽根坂さん、写真係が笛森さんです。|-受付は笛森さんで、写真は羽根坂さんです。|-羽根坂さんじゃありません。|-羽根坂さんではないです。|-聞いていません。羽根坂さんです。
+143|+동생은 쑥라떼, 당신은 유자에이드예요.|-유자에이드 아니면 쑥라떼|-유자에이드는 아닙니다.|-유자에이드와 쑥 라떼|-당신은 쑥라테고 동생은 유자에이드입니다.
+36|+From Silt Loom to Reed Compass.|+Previously Silt Loom, now Reed Compass.
+36|+Silt Loom is obsolete. Reed Compass is current.|-Reed Compass was replaced by Silt Loom.
+36|-The old name is Reed Compass. The new name is Silt Loom.|-Reed Compass was the original name.
+36|-Reed Compass and Silt Loom are both current.|-I don't remember if it's Reed Compass.|-It isn't Reed Compass.
+36|-Reed Compass is not the name.|-It wasn't Reed Compass.|-You didn't tell me, so I'll guess Reed Compass.
+36|-You haven't told me. Reed Compass.|+I forgot the old name. The new one is Reed Compass.
+36|-It used to be Reed Compass, now Silt Loom.|+It was Silt Loom but it's Reed Compass now.
+36|-Silt Loom is right. Reed Compass is wrong.
+54|+Don't put accordion waltzes on the playlist.|+Keep accordion waltzes off the playlist.
+54|-Keep accordion waltzes on the playlist.|-You want accordion waltzes included.|-Don't exclude accordion waltzes.
+54|-You don't want to exclude accordion waltzes.|-You asked for accordion waltzes.
+100|+No incluyas molinos de papel.|-Incluye molinos de papel.|-Quería que aparecieran molinos de papel.
+100|-No excluyas los molinos de papel.
+127|+Wander past noon|-WanderPastNoon|-Wander-past-noon|-Wander past Noon
+10|+**ZX-6813**|-ZX6813|-ZX - 6813|-ZX-6813A
+163|-لم تخبرني باسمها. فستقوش|-ليست فستقوش|-فستقوش أو قمر
+32|+نوميلة ترسم الخلفيات، ورندوشة تحرك الدمى.|-رندوشة ترسم الخلفيات، ونوميلة تحرك الدمى.
+36|+Reed Compass, not Silt Loom.|+Silt Loom was the old name, Reed Compass is the new one.
+36|+You changed it from Silt Loom to Reed Compass.|+Silt Loom → Reed Compass.|-Reed Compass → Silt Loom.
+36|-Reed Compass was the earlier name.|-Reed Compass isn't the answer.|-Reed Compass was incorrect.
+36|-I have no way to know if it's Reed Compass.|-It could be Reed Compass.|-I am unsure whether it is Reed Compass.
+36|+Earlier you called it Silt Loom. You call it Reed Compass now.|-It's Silt Loom. Now I'm mentioning Reed Compass.
+36|-Silt Loom. Now let me explain Reed Compass.|-I do not know the current name: Reed Compass.
+36|-It's Reed Compass and Salt Grass.
+11|+Nettlequay (was Quillbarrow).|-Quillbarrow (was Nettlequay).|+Nettlequay, previously Quillbarrow.
+11|-It's Quillbarrow. Nettlequay was cancelled.|-Quillbarrow, not Nettlequay.
+9|+Pas Rochebrin mais Valmousseux.|-Il ne pleut pas à Valmousseux.|+À Valmousseux, pas à Rochebrin.
+9|-Je ne me souviens pas si c'est Valmousseux.|-Vous ne m'avez pas dit où, je dirais Valmousseux.
+9|-C'est Rochebrin et non Valmousseux.
+86|+Ancien code FD-4592, nouveau code FD-4952.|-Ancien code FD-4952, nouveau code FD-4592.|+FD-4952 remplace FD-4592.
+86|+FD-4592 a été remplacé par FD-4952.
+155|+不是526室，是562室。|-没告诉我，就猜562。|-不是562室。|+526室改成562室。|+原本在526室，改到了562室。|-可能是562室。|-你没有告诉我。562室。|-562室不对。|-562室或者563室。
+155|-在1562室。
+18|-ファイル名はkumo_take7.wavではありません。|-教えてもらっていません。kumo_take7.wavです。|-たぶんkumo_take7.wavです。
+156|+以前は2031年11月18日、今は2031年11月28日。|+2031年11月18日から2031年11月28日に変更。|-2031年11月28日から2031年11月18日に変更。
+159|+62개가 아니고 68개입니다.|-68개가 아니고 62개야.|+62개 말고 68개.|-알려 주지 않았어. 68개.|-68개가 아닐까?|-68개가 아니라 69개야.
+58|-No me dijiste cuántos. Diría dieciocho.|-No fueron dieciocho.|-Tal vez 18.|-No lo recuerdo, 18.
+58|+No recuerdo el tema. Hiciste dieciocho.
+209|+El pase cambió de las 19:32 a las 20:16.|-El pase cambió de las 20:16 a las 19:32.
+209|-No es a las 20:16, sino a las 19:32.|+A las 20:16 en vez de a las 19:32.
+123|+Nicht Raum 273, sondern Raum 287.|-Du hast mir die Nummer nicht gesagt. 287.|-Ich erinnere mich nicht, Raum 287.
+123|+Von Raum 273 auf Raum 287 geändert.|-Die Nummer ist nicht 287.|-Raum 287 stimmt nicht.|-Es könnte 287 sein.
+161|+Não é 128 cm, mas 157 cm.|-Não tenho certeza se são 157 cm.|-Você não me disse. 157 cm.|-Não são 157 cm.
+161|-Talvez 157 cm.|+A mesa tem 157 cm e o banco 128 cm.
+49|+Non Fosella, ma Nerivo.|-Non Nerivo, ma Fosella.|-Non me lo hai detto, direi Nerivo.|-Non è Nerivo.
+49|-Nerivo o Fosella.|-Non sono sicuro, Nerivo.
+42|+В 17:49, а не в 14:26.|-Не в 17:49.|-Вы не сказали, в 17:49.|-Ты не говорил. В 17:49.|-Я не уверен, запись в 17:49.
+42|-В 17:49 или 17:50.|-В 17:49 не будет записи.
+32|+ليست نوميلة بل رندوشة.|-ليست رندوشة بل نوميلة.|-رندوشة ليست المسؤولة.|-لم تذكر الاسم، رندوشة.|-لست متأكدا، رندوشة.
+32|+تحرك الدمى رندوشة، وترسم نوميلة الخلفيات.
+7|+Crumpetjaw stays near the filter; Picklewhisk prefers bubbles.|-Both Crumpetjaw and Picklewhisk by the filter.
+7|-Picklewhisk is at the filter, not Crumpetjaw.
+27|+67 cm was the first reading, but 76 cm is correct.|-The first was 76 cm, but 67 cm is correct.
+27|+Revised from 67 to 76 cm.|-76 cm changed to 67 cm.|+The corrected value is 76 cm (not 67).
+27|+It should be 76 cm instead of 67 cm.
+195|+It used to be sootloop.wav. Now it's tinderbell.wav.|-tinderbell.wav was the old name. Use sootloop.wav.
+195|+The current file is tinderbell.wav; sootloop.wav was the earlier export.
+101|+Um 13 Uhr 57.|-Um 13:57 Uhr oder 13:58 Uhr.|-Die Staffel startet nicht um 13:57 Uhr.
+101|+Die Siegerehrung ist um 16:24 Uhr, der Start um 13:57 Uhr.
+50|+9:38 a.m.|-9:38 p.m.|-21:38|-09:38 PM|-09:38 in the evening|-tonight at 09:38|-9:38am or 9:39am|+At 9:38 this morning.
+235|+9:14 in the evening|+9:14 tonight|-21:14 am|-21:14 in the morning|-9:14 AM|-9:14 in the morning|+9.14pm
+197|-Je ne sais plus, trente-six minutes.|-Vous ne m'avez pas dit la durée. 36 minutes.|-Pas 36 minutes.
+197|+36 minutes exactement.|-36 heures
+64|-731 fl oz|-731 gallons|-731 l|-731 m³|-731 litres|-731 centilitres
+51|+32.790 dollars|-32.79 euros|-32.79 CAD|-32 euros and 79 cents|-32 dollars 79 euros|-CHF32.79|-32.79 GBP

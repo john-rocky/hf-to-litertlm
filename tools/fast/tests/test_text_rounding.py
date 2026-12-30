@@ -22,7 +22,8 @@ from test_original import run_model, tensors, write_original  # noqa: E402
 
 from fast import by_inputs, check_agreement, check_products, check_rounding, check_texts, spread, text_inputs  # noqa: E402
 from fast.check_file import File, tables  # noqa: E402
-from fast.check_rounding import compare_with_original, stored_by_place  # noqa: E402
+from fast.check_rounding import compare_with_original  # noqa: E402
+from fast.product_places import stored_by_place  # noqa: E402
 from fast.cores import Cores, Ended  # noqa: E402
 from fast.errors import Refused, Unusable  # noqa: E402
 from fast.hf_config import TYPES  # noqa: E402
@@ -245,7 +246,7 @@ class Reading(unittest.TestCase):
                 original = read_model(write_original(Path(place), kind), 256)
                 found = [(layer, group) for layer, group, _ in text_inputs.Reading(original, [[3, 4, 5, 6]], pool, lambda text: None)]
                 self.assertEqual(found.count((None, "head")), 1)
-                self.assertEqual(len(set(found)), 4 * original.config.layers + 1)
+                self.assertEqual(len(set(found)), len(original.weights) - 1 - 2 * len(original.config.conv_layers) if kind == "dory2" else 4 * original.config.layers + 1)
                 self.assertEqual(len(found), len(set(found)))
         with tempfile.TemporaryDirectory() as place, ThreadPoolExecutor(2) as pool:
             original = read_model(write_original(Path(place), "llama"), 256)
@@ -456,7 +457,7 @@ class Command(unittest.TestCase):
 
         def line(y):
             found = check_products.Products.__new__(check_products.Products)
-            found.stacks, found.sums = {"0.q": ([SimpleNamespace(rows=40, block=32, floats=lambda a, z: y[a:z]), SimpleNamespace(rows=24, block=32, floats=lambda a, z: y[40:][a:z])], 0)}, {"0.q": np.zeros((2, 64))}
+            found.stacks, found.sums = {"0.q": ([SimpleNamespace(rows=40, block=32, bits=4, floats=lambda a, z: y[a:z]), SimpleNamespace(rows=24, block=32, bits=4, floats=lambda a, z: y[40:][a:z])], 0)}, {"0.q": np.zeros((2, 64))}
             for start in (0, 32):
                 found.add("0.q", start, x[start : start + 32], inputs, inputs @ x[start : start + 32].T)
             return found.line()

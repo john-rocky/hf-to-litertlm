@@ -10,6 +10,8 @@ from .container import Container
 from .errors import Refused, Unusable
 from .forms import version
 from .roles import own_axes
+from .recurrent import token_blocks
+from .given import opened
 
 # The order of rows in a joined projection. A bias has one number per row.
 PARTS = dict(qkv=("q", "k", "v"), gu=("gate", "up"), qkv_bias=("q_bias", "k_bias", "v_bias"),
@@ -21,10 +23,10 @@ def require(ok, reason):
         raise Refused(reason)
 
 
-def layout(g, sub, t):
+def layout(g, sub, t, *, channel_filter=False):
     """Validate each use, even if its data buffer was compared earlier."""
-    name, q = t.name.decode(), t.quantization
-    axis = 3 if name.endswith(".filter") and t.type == TYPE.INT8 else 0
+    name, q = g.label(t), t.quantization
+    axis = 3 if (channel_filter or name.endswith(".filter")) and t.type == TYPE.INT8 else 0
     if q is None:
         require(t.type in (TYPE.FLOAT32, TYPE.FLOAT16), f"{name} has no scales")
         return 0, None, None
@@ -140,12 +142,85 @@ def weights(file, sizes):
     return found
 
 
+def repacked(language):
+    """The source proof identifies rows that need a different packing for verify."""
+    decode, roles = getattr(language, "decode", None), getattr(language, "roles", None)
+    return bool(decode and token_blocks(decode) or getattr(roles, "masked_values", False) or getattr(roles, "split", None))
+
+
+def by_role(file, language):
+    """Read anonymous source tensors again with the independent schema reader.
+
+    A single buffer can hold several projections. Use the proved row ranges,
+    then check the corresponding scales in every signature sharing the buffer.
+    """
+    from .stored import StoredFilter, StoredRow
+
+    g, found, places = file.decoder, {}, {}
+    decode = g.subgraph("decode")
+    for name, weight in language.matrices.items():
+        pieces = getattr(weight, "pieces", (weight,))
+        for i, matrix in enumerate(pieces):
+            t = decode.tensors[matrix.tensor.index]
+            require(tuple(t.shape) == matrix.tensor.shape, f"wrong source shape for {name}")
+            key = name if len(pieces) == 1 else (name, i)
+            places.setdefault(g.place(t), []).append((key, matrix))
+    for signature in g.signatures:
+        sub = g.subgraph(signature)
+        for t in sub.tensors:
+            if not (roles := places.get(g.place(t))):
+                continue
+            channel_filter = all(isinstance(m, StoredFilter) for _, m in roles)
+            block, scales, zeros = layout(g, sub, t, channel_filter=channel_filter)
+            bits, codes = BITS[t.type], g.stored(t)
+            if block and block == t.shape[1]:
+                block, scales = 0, scales.astype("<f4").ravel()
+                if bits != 2:
+                    zeros = np.zeros(t.shape[0], "<i8")
+            for name, matrix in roles:
+                require(tuple(t.shape) == matrix.tensor.shape and bits == matrix.bits, f"inconsistent source for {name}")
+                width = 1 if isinstance(matrix, StoredRow) else matrix.shape[1]
+
+                def take(data, size):
+                    if data is None:
+                        return None
+                    pieces = [data[i * size:(i + n) * size] for i, n in matrix.runs]
+                    return pieces[0] if len(pieces) == 1 else np.concatenate(pieces)
+
+                if channel_filter:
+                    row = filter_rows(t, codes, scales)
+                else:
+                    row = Rows(bits, block, take(codes, width * bits // 8), take(scales, width // block if block else 1), take(zeros, 1))
+                if name in found:
+                    found[name].compare(row, name)
+                else:
+                    found[name] = row
+    return found
+
+
+def compare_pieces(before, after, name, pieces):
+    """Walk the joined output without copying its entire source matrix."""
+    offset = 0
+    for i, part in enumerate(pieces):
+        require((name, i) in before, f"missing group of rows for {name}")
+        length, width = part.shape
+
+        def take(data, size):
+            return None if data is None else data[offset * size:(offset + length) * size]
+
+        row = Rows(after.bits, after.block, take(after.codes, width * after.bits // 8),
+                   take(after.scales, width // after.block if after.block else 1), take(after.zeros, 1))
+        before[name, i].compare(row, name)
+        offset += length
+
+
 def compare_weights(old, new, language):
     sizes = {k: v.shape for k, v in language.matrices.items()}
     for i in language.config.conv_layers:
         for role in ("a_log", "rate"):
             sizes[f"{i}.{role}"] = (1, language.config.linear_heads)
-    before, after = weights(old, sizes), weights(new, sizes)
+    before = by_role(old, language) if repacked(language) else weights(old, sizes)
+    after = weights(new, sizes)
     for i in language.config.conv_layers:
         log, rate = f"{i}.a_log", f"{i}.rate"
         if language.config.log_rate:
@@ -155,8 +230,12 @@ def compare_weights(old, new, language):
             expected = floats(np.log(-before[rate].codes.view('<f4').astype('f8')))
             before.setdefault(log, expected).compare(expected, log)
     for name in sizes:
-        require(name in before and name in after, f"missing language weight {name}")
-        before[name].compare(after[name], name)
+        require(name in after, f"missing language weight {name}")
+        if pieces := getattr(language.matrices.get(name), "pieces", None):
+            compare_pieces(before, after[name], name, pieces)
+        else:
+            require(name in before, f"missing language weight {name}")
+            before[name].compare(after[name], name)
     return len(sizes)
 
 
@@ -175,11 +254,16 @@ def added_buffer(buf, shape, slots, reference):
     require(fits and shape == reference and buf == expected, f"ExecutorMetadata describes {name} differently from the graph. Keep OLD and report this mismatch.")
 
 
-def executor(before, after, graph):
+def executor(before, after, graph, original=None):
     a, b = (metadata.ExecutorMetadata.FromString(x).llm_executor_metadata for x in (own_axes(before), after))
     n, slots = len(a.state_buffers), graph.slots()
     require(a.max_history_size == b.max_history_size, "ExecutorMetadata changed max_history_size")
     require(a.attention_mask_settings == b.attention_mask_settings, "ExecutorMetadata changed the attention settings")
+    if original is not None and opened(original) != original:
+        require(slots == opened(original), "verify did not use the runtime context length")
+        for state in a.state_buffers:
+            if state.maximum_sequence_length == original and state.type in (metadata.StateBuffer.TYPE_GLOBAL_KEY_CACHE, metadata.StateBuffer.TYPE_GLOBAL_VALUE_CACHE):
+                state.maximum_sequence_length = slots
     require(list(a.state_buffers) == b.state_buffers[:n], "ExecutorMetadata changed OLD's state buffers or their order")
     shapes = {}
     for signature in graph.signatures:
@@ -218,7 +302,7 @@ def compare_notes(old, new, path):
     return w - 1, int(sub.tensors[g.ports("verify")[1]["logits"]].shape[-1])
 
 
-def compare_sections(old, new):
+def compare_sections(old, new, original=None):
     before, after = old.others(), new.others()
     require(before.keys() == after.keys(), "the tokenizer or metadata sections changed")
     for key, value in before.items():
@@ -231,7 +315,7 @@ def compare_sections(old, new):
             require(x.min_runtime_version == y.min_runtime_version, "wrong min_runtime_version for verify")
             require(x == y, "LlmMetadata differs from OLD")
         elif kind == "ExecutorMetadataProto":
-            executor(a, b, new.decoder)
+            executor(a, b, new.decoder, original)
         elif "Tokenizer" in kind:
             require(a == b or kind == "HF_Tokenizer_Zlib" and metadata.with_line_ends(a) == b, "the tokenizer differs from OLD")
 
@@ -242,7 +326,7 @@ def compare(path, new, backend, prepared):
     try:
         old, language = File(path), read_lm.read(path)
         count = compare_weights(old, new, language)
-        compare_sections(old, new)
+        compare_sections(old, new, old.decoder.slots() if repacked(language) else None)
         drafts, vocab = compare_notes(old, new, backend)
         packed(new, vocab, drafts)
     except (Refused, Unusable, DecodeError, KeyError, IndexError, ValueError) as why:

@@ -295,13 +295,16 @@ class TextOriginal(CopySections):
 
     def report(self):
         changed = bool(self.changes)
+        needs = {"output_bytes": self.output_bytes() if changed else 0}
+        if changed and any(s.items.get("products") == "fp16" for s in self.container.sections):
+            needs["with_test"] = {"temporary_disk_bytes": self.container.source.size + needs["output_bytes"]}
         return {
             "tool": tool(), "versions": versions(), "taken": False, "asked_for": [TEXT],
             "changed": changed, "rewrite": "text" if changed else "none", "why_not": None if changed else SAME,
             "original": self.source.as_dict(), "model_type": self.kind, "max_num_tokens": self.config.cache,
             "meant_for": {"oldest_runtime": self.runtime}, "warnings": [WARNING], "look_at": self.notes,
             "text": {"changes": self.changes, "template": self.sentence, "weights_compared": False},
-            "needs": {"output_bytes": self.output_bytes() if changed else 0},
+            "needs": needs,
         }
 
     def words(self, report, why=False):

@@ -127,6 +127,23 @@ class StoredFilter(StoredMatrix):
         return (np.frombuffer(self.codes(0, 1), "i1").reshape(4, -1) * channels).ravel()
 
 
+class StoredFade(Stored):
+    """What each head keeps, written before each of its three writes. Only the first one fades."""
+
+    bits, block, scale_bits = 32, 0, 0
+
+    def __init__(self, graph, tensor):
+        self.tensor, (self.at, size, self.section) = tensor, tensor.place
+        steps = tensor.values().reshape(-1, 3)
+        if steps[:, 1:].any():
+            raise Refused("A head must fade only on the first of its three writes.")
+        self.numbers = steps[:, 0].copy()
+        self.runs, self.shape = ((0, size // 4),), (1, len(steps))
+
+    def floats(self):
+        return self.numbers
+
+
 class StoredRow(Stored):
     """A row of 32-bit numbers: the gain of a norm or a bias. `runs` counts its numbers, as if each were a row."""
 
@@ -149,3 +166,62 @@ class StoredRow(Stored):
 
     def scales(self, start, count):
         return b""
+
+
+def row_parts(flow, steps):
+    """Recognize parallel products joined on their last axis. Keep the order of the join."""
+    if len(steps) < 2 or len({s.inputs[0] for s in steps}) != 1:
+        return
+    by_output = {s.outputs[0]: s for s in steps}
+    if any(s.kind != "FULLY_CONNECTED" or s.inputs[1] not in flow.fixed or any(x is not None for x in s.inputs[2:])
+           or s.operator.option(0, "b") or len(flow.readers[s.outputs[0]]) != 1 for s in steps):
+        return
+    join = flow.readers[steps[0].outputs[0]][0]
+    if join.kind != "CONCATENATION" or set(join.inputs) != set(by_output) or len(join.inputs) != len(steps):
+        return
+    if join.operator.option(0) not in (-1, len(flow.tensors[join.outputs[0]].shape) - 1) or join.operator.option(1, "b"):
+        return
+    return tuple(by_output[x] for x in join.inputs)
+
+
+class JoinedRows(Matrix):
+    """A down projection stored as consecutive groups of output rows."""
+
+    def __init__(self, graph, tensors):
+        self.pieces = tuple(StoredMatrix(graph, t) for t in tensors)
+        first = self.pieces[0]
+        self.bits, self.block, self.scale_bits = first.bits, first.block, first.scale_bits
+        layout = {(x.shape[1], x.bits, x.block, x.scale_bits) for x in self.pieces}
+        self.at = tuple(x.at for x in self.pieces)
+        if len(layout) != 1 or len(set(self.at)) != len(self.at) or any(x.section != first.section for x in self.pieces):
+            raise Refused("The parts of a down projection need distinct rows in one format inside the decoder.")
+        self.source, self.section = first.source, first.section
+        self.shape = sum(x.shape[0] for x in self.pieces), first.shape[1]
+        self.runs = ((0, self.shape[0]),)
+        self.identity = tuple(x.identity for x in self.pieces)
+
+    def _read(self, method, start, count):
+        if start < 0 or count < 0 or start + count > self.shape[0]:
+            raise IndexError("rows outside the joined matrix")
+        result = []
+        for x in self.pieces:
+            take = min(count, x.shape[0] - start)
+            if take > 0:
+                result.append(getattr(x, method)(start, take))
+                count -= take
+            start = max(0, start - x.shape[0])
+        return b"".join(result)
+
+    def codes(self, start, count):
+        return self._read("codes", start, count)
+
+    def scales(self, start, count):
+        return self._read("scales", start, count)
+
+    def stand_ins(self, parts, name):
+        at = 0
+        for x in self.pieces:
+            if x.at in parts:
+                raise Refused("Two projections use the same group of output rows.")
+            parts[x.at] = [(0, name, at, x.shape[0])]
+            at += x.shape[0]

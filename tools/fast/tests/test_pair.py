@@ -111,7 +111,7 @@ class Pairs(unittest.TestCase):
 
     def test_what_only_a_gpu_shows(self):
         """16 bits instead of 32: a CPU passes both, so the test is not finished without a GPU."""
-        with mock.patch.object(precision, "why_not", lambda *_: None):
+        with mock.patch.object(precision, "why_not", lambda *_, **__: None):
             old = self.at / "wide.litertlm"
             sections = [(s.number, {k: v for k, v in s.items.items() if k != "sha256"} | ({precision.NOTE: "fp32"} if s.kind == "TFLiteModel" else {}), Container(self.old).data(s)) for s in Container(self.old).sections]
             write_sections(old, sections, Container(self.old).system)

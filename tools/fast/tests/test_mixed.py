@@ -16,7 +16,8 @@ sys.path[:0] = [str(Path(__file__).resolve().parent.parent), str(Path(__file__).
 from fast import blocks, forms, padded, simulate, spread, text_inputs  # noqa: E402
 from fast.check_agreement import Matrix, next_scores  # noqa: E402
 from fast.check_file import File, tables  # noqa: E402
-from fast.check_rounding import compare_with_original, stored_by_place  # noqa: E402
+from fast.check_rounding import compare_with_original  # noqa: E402
+from fast.product_places import stored_by_place  # noqa: E402
 from fast.container import Container  # noqa: E402
 from fast.decoder import Call, write_graph  # noqa: E402
 from fast.errors import Refused, Unusable  # noqa: E402
@@ -236,6 +237,10 @@ class AuthorSettings(Folder):
 
 class MixedSettings(Folder):
     WRONG = (
+        ("qwen3_5_moe_text", dict(num_experts=None), "num_experts"),
+        ("qwen3_5_moe_text", dict(num_experts_per_tok=9), "chosen must be at most"),
+        ("qwen3_5_moe_text", dict(mlp_only_layers=[1]), "mlp_only_layers"),
+        ("qwen3_5_moe_text", dict(norm_topk_prob=True), "norm_topk_prob"),
         ("qwen3_5_text", dict(attn_output_gate=False), "attn_output_gate"),
         ("qwen3_5_text", dict(layer_types=["full_attention"]), "every layer"),
         ("qwen3_5_text", dict(layer_types=["linear_attention"] * 2 + ["mamba", "full_attention"]), "mamba"),
@@ -335,11 +340,13 @@ class Parts(Folder):
         weights = {named(name): x for name, x in tensors(kind).items()} | {name + "x.weight": np.zeros((2, 2), "<f4") for name in (*WHOLES[whole].others, *more)}
         write_original(self.folder, kind, weights)
         path = self.folder / "config.json"
-        path.write_text(json.dumps({"model_type": whole, "architectures": [WHOLES[whole].name], "vision_config": {"depth": 2}, "text_config": json.loads(path.read_text())} | outside))
+        inner = json.loads(path.read_text())
+        inner = {**inner, "text_model_type": inner["model_type"]} if WHOLES[whole].flat else {"text_config": inner}
+        path.write_text(json.dumps(inner | {"model_type": whole, "architectures": [WHOLES[whole].name], "vision_config": {"depth": 2}} | outside))
         return self.folder
 
     def test_the_language_part_of_every_whole(self):
-        inside = {"qwen3_5": "qwen3_5_text", "qwen3_vl": "qwen3_vl_text", "minicpmv4_7": "qwen3_5_text", "minicpm_ocr": "qwen3_5_text", "lfm2_vl": "lfm2", "lfm3_vl": "lfm3", "mistral3": "ministral3"}
+        inside = {"qwen3_5": "qwen3_5_text", "qwen3_5_moe": "qwen3_5_moe_text", "qwen3_vl": "qwen3_vl_text", "minicpmv4_7": "qwen3_5_text", "minicpm_ocr": "qwen3_5_text", "minicpmo": "qwen3_5_moe_text", "lfm2_vl": "lfm2", "lfm3_vl": "lfm3", "mistral3": "ministral3"}
         self.assertEqual(set(inside), set(WHOLES))
         for whole, kind in inside.items():
             with self.subTest(whole=whole):
@@ -399,7 +406,7 @@ class Scales(Folder):
 
     def test_which_models_can_be_spread(self):
         found = {kind for kind in TYPES if not spread.fits(read_settings(write_original(self.folder, kind))[2])}
-        self.assertEqual(set(TYPES) - found, {"olmo2", "olmo3", "lfm3"})
+        self.assertEqual(set(TYPES) - found, {"dory2", "olmo2", "olmo3", "lfm3", "qwen3_5_moe_text", "minicpm5_moe"})
 
 
 class TheOutputMatrix(Folder):
@@ -438,6 +445,10 @@ class TheOutputMatrix(Folder):
         for kind in ("lfm2", "qwen3"):
             self.assertEqual(self.scheme(kind, "--rounding", "text", "--spread"), (4, 4))
             self.assertEqual(self.scheme(kind, "--output-bits", "8", tied=True), (8, 8))
+        row = "--rounding", "text", "--output-scales", "row"
+        self.assertEqual(self.scheme("qwen3", *row), (4, 8))
+        self.assertEqual(self.scheme("qwen3", *row, "--spread"), (4, 4))
+        self.assertEqual(self.scheme("qwen3", *row, tied=True), (4, 4))
         self.assertEqual(self.scheme("lfm2", tie_word_embeddings=None, tie_embedding=False), (4, 8))
 
 

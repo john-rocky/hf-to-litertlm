@@ -15,9 +15,23 @@
     "SmolLM3-3B": {"heads_per_key_head": 4},
     "Ministral 3 3B": {"heads_per_key_head": 4},
     "Nanbeige 4.3 3B": {"heads_per_key_head": 6},
-    "North-Micro": {"heads_per_key_head": 2}
+    "North-Micro": {"heads_per_key_head": 2},
+    "Qwen3.5-122B-A10B": {"heads_per_key_head": 16},
+    "Nemotron-Labs-Cascade-3-30B-A3B": {"heads_per_key_head": 16}
   },
   "forms": [
+    {
+      "id": "products.fp16", "where": "both", "status": "switch",
+      "does": "Run the large layer matrices and routed experts in 16 bits. Keep the router, states and output head in 32 bits.",
+      "applies": {"paths": ["webgpu", "metal", "opencl"]},
+      "why": "Decoders with experts or a Nemotron-H schedule can use faster GPU products while keeping the requested 32-bit activations.",
+      "evidence": [
+        {"changes": ["products.fp16"], "timed": "prompt", "model": "Nemotron-Labs-Cascade-3-30B-A3B", "bits": 4, "device": "Mac M5 Max", "path": "webgpu", "runtime": "0.21.0", "before": 1361, "after": 1853, "unit": "tok/s", "mark": "measured", "recounted": true, "source_kind": "own_timing", "source": "a file of the command model (--bits 4, plain rounding) against the same file after file OLD NEW --form products.fp16, so that nothing but this form differs; 1,024 prompt tokens; behind 64 prompt tokens 649 to 772; two launches each, at most 0.3 % apart, three runs a launch", "date": "2026-12-29"},
+        {"changes": ["products.fp16"], "timed": "decode", "model": "Nemotron-Labs-Cascade-3-30B-A3B", "bits": 4, "device": "Mac M5 Max", "path": "webgpu", "runtime": "0.21.0", "before": 115.2, "after": 119.8, "unit": "tok/s", "mark": "measured", "recounted": true, "source_kind": "own_timing", "source": "the same two files and launches; 128 reply tokens behind 1,024 prompt tokens; behind 64 prompt tokens 117.0 to 121.7", "date": "2026-12-29"}
+      ],
+      "pitfalls": ["Only a GPU runs this file. The range check covers the sampled tokens alone. Check the answers on the target GPU."],
+      "proofs": ["weights", "kernels", "logits", "control", "limits", "range", "answers"]
+    },
     {
       "id": "mamba.step", "where": "both",
       "does": "Write a four-tap convolution and a gated update of the recurrent state for each Mamba-2 layer.",
@@ -63,8 +77,7 @@
     {
       "id": "rotation.fused", "where": "both",
       "does": "`odml.qkv_norm_rope` cuts the joined row, turns q and k by the position and scales q, in one operator.",
-      "status": "default",
-      "applies": {},
+      "status": "default", "applies": {},
       "why": "The cut, the turn and the scale are one GPU kernel in place of a chain of small ones.",
       "evidence": [
         {"changes": ["projection.joined", "rotation.fused", "feed_forward.joined"], "timed": "decode", "model": "MiniCPM5-2B", "bits": 4, "device": "Mac M4 Max", "path": "webgpu", "runtime": "0.21.0", "before": 132.3, "after": 163.8, "unit": "tok/s", "mark": "measured", "recounted": true, "source_kind": "own_timing", "source": "the same weights in the converter's graph with its GPU switches, against the published fast file; decode, median of the launches; the Mac was not idle during these launches; cache 2,048 places", "date": "2026-12-23"},
@@ -87,8 +100,7 @@
     {
       "id": "rotation.computed", "where": "both",
       "does": "As rotation.fused, but a layer whose angles are not the position times the frequencies of one theta gets cosine and sine from COS and SIN in the graph and not from a table.",
-      "status": "switch",
-      "applies": {},
+      "status": "switch", "applies": {},
       "why": "The old graph computes them so, and with the same operators in the same library a CPU gives the same scores as before; a GPU that computes in 16 bits then turns the heads as coarsely as with the old file.",
       "evidence": [],
       "pitfalls": [
@@ -100,8 +112,7 @@
     {
       "id": "rotation.operator", "where": "both",
       "does": "`odml.rope` turns q and k, each in one operator.",
-      "status": "switch",
-      "applies": {},
+      "status": "switch", "applies": {},
       "why": "One kernel a turn in place of a chain of small operators, for layers whose q, k and v are not one row or need steps between the cut and the turn.",
       "evidence": [
         {"changes": ["projection.joined", "feed_forward.joined", "cache.operator", "attention.one_operator", "rotation.operator", "input.tokens"], "timed": "decode", "model": "Olmo 3 7B", "bits": 4, "device": "Mac M4 Max", "path": "webgpu", "runtime": "0.21.0", "before": 34.1, "after": 79.9, "unit": "tok/s", "mark": "measured", "recounted": true, "source_kind": "own_timing", "source": "the published file Olmo-3-7B-Think_int4.litertlm against the published file Olmo-3-7B-Think_int4_gpu_composite_v0200.litertlm: the same weights in the joined form, and in decode the token table inside the graph; decode; cache 4,096 places (the first file ran with the cache it was exported with)", "date": "2026-12-23"}
@@ -126,11 +137,24 @@
       ],
       "proofs": ["weights", "logits", "control", "gpu_answers_equal", "long_prompt_copy", "answers"]
     },
+    {"id": "steps.short", "where": "decode", "status": "switch", "applies": {},
+     "does": "Pad the list of chosen experts to a multiple of four and transpose the Mamba step so a GPU can copy whole rows.",
+     "why": "This form needs fewer copies. With Nemotron-Labs-Cascade-3-30B-A3B on an Apple M5 Max, a reply token took one to two percent less time.", "pitfalls": ["Padding must not change which experts contribute to a token."],
+     "proofs": ["weights", "kernels", "logits", "answers"], "evidence": [
+       {"changes": ["steps.short"], "timed": "decode", "model": "Nemotron-Labs-Cascade-3-30B-A3B", "bits": 4, "device": "Mac M5 Max", "path": "webgpu", "runtime": "0.21.0", "before": 115.2, "after": 116.8, "unit": "tok/s", "mark": "measured", "recounted": true, "source_kind": "own_timing", "source": "a file of the command model (--bits 4, plain rounding) against the same file after file OLD NEW --form steps.short, so that nothing but this form differs; 128 reply tokens behind 1,024 prompt tokens; behind 64 prompt tokens 117.0 to 118.6; with products.fp16 in both files 119.8 to 122.0; two launches each, at most 1.0 % apart, three runs a launch", "date": "2026-12-29"}]},
+    {"id": "mamba_input.joined", "where": "both", "status": "switch", "applies": {},
+     "does": "The gate, the input of the convolution and the time steps of a Nemotron-H layer come from one matrix product in place of three, and three slices cut its row.",
+     "why": "One matrix product takes the place of three, and with products.fp16 one change of the number type that of three. The two files that were timed both had products.fp16 and steps.short.", "pitfalls": ["A prompt that ends at the cache of a Mamba layer computes the gate of that layer too, though nothing reads it."],
+     "proofs": ["weights", "kernels", "logits", "control", "answers"], "evidence": [
+      {"changes": ["mamba_input.joined"], "timed": "decode", "model": "Nemotron-Labs-Cascade-3-30B-A3B", "bits": 4, "device": "Mac M5 Max", "path": "webgpu", "runtime": "0.21.0", "before": 130.6, "after": 138.0, "unit": "tok/s", "mark": "measured", "recounted": true, "source_kind": "own_timing", "source": "a file of the command model (--bits 4 --rounding text --output-bits 4 --table 4 --form products.fp16 --form steps.short) against one with the same matrices and this form too, so that nothing but this form differs; 128 reply tokens behind 1,024 prompt tokens; behind 64 prompt tokens 132.9 to 140.6; two launches each, at most 0.3 % apart, three runs a launch", "date": "2026-12-30"},
+      {"changes": ["mamba_input.joined"], "timed": "prompt", "model": "Nemotron-Labs-Cascade-3-30B-A3B", "bits": 4, "device": "Mac M5 Max", "path": "webgpu", "runtime": "0.21.0", "before": 1920, "after": 1912, "unit": "tok/s", "mark": "measured", "recounted": true, "source_kind": "own_timing", "source": "the same two files in the same launches: 1,024 prompt tokens", "date": "2026-12-30"}]},
+    {"id": "experts.with_dense", "where": "both", "status": "switch", "applies": {"dense_pieces": [1, 4]}, "does": "Put the dense part last in the expert tables.",
+     "why": "One operator runs every dense piece alongside the chosen experts. The router makes the same choices.", "proofs": ["weights", "kernels", "logits", "answers"],
+     "evidence": [], "pitfalls": ["Prompts can get slower. Time a prompt as well as a reply before you keep this form."]},
     {
       "id": "feed_forward.joined", "where": "both",
       "does": "gate and up come from one matrix product, and `odml.swiglu` does the split, the activation and the product behind it.",
-      "status": "default",
-      "applies": {},
+      "status": "default", "applies": {},
       "why": "One wide product in place of two, and one kernel in place of the small operators behind them.",
       "evidence": [
         {"changes": ["projection.joined", "feed_forward.joined", "cache.operator", "attention.one_operator", "rotation.operator", "input.tokens"], "timed": "prompt", "model": "Olmo 3 7B", "bits": 4, "device": "Mac M4 Max", "path": "webgpu", "runtime": "0.21.0", "before": 860, "after": 1024, "unit": "tok/s", "mark": "measured", "recounted": true, "source_kind": "own_timing", "source": "the published file Olmo-3-7B-Think_int4.litertlm against the published file Olmo-3-7B-Think_int4_gpu_composite_v0200.litertlm: the same weights in the joined form, and in decode the token table inside the graph; prompt speed; cache 4,096 places (the first file ran with the cache it was exported with)", "date": "2026-12-23"},
@@ -147,8 +171,7 @@
     {
       "id": "cache.operator", "where": "both",
       "does": "`odml.cache_update` writes the new key and value into the cache in place.",
-      "status": "default",
-      "applies": {},
+      "status": "default", "applies": {},
       "why": "The plain form copies the whole cache for every token; in place only the new slot is written, and attention reads the used slots only.",
       "evidence": [
         {"changes": ["projection.joined", "feed_forward.joined", "cache.operator", "attention.one_operator", "rotation.operator", "input.tokens"], "timed": "prompt", "model": "Olmo 3 7B", "bits": 4, "device": "Mac M4 Max", "path": "webgpu", "runtime": "0.21.0", "before": 860, "after": 1024, "unit": "tok/s", "mark": "measured", "recounted": true, "source_kind": "own_timing", "source": "the published file Olmo-3-7B-Think_int4.litertlm against the published file Olmo-3-7B-Think_int4_gpu_composite_v0200.litertlm: the same weights in the joined form, and in decode the token table inside the graph; prompt speed; cache 4,096 places (the first file ran with the cache it was exported with)", "date": "2026-12-23"},
@@ -164,8 +187,7 @@
     {
       "id": "attention.one_operator", "where": "prompt",
       "does": "`odml.sdpa_transposed` computes the scores, the mask, the softmax and the weighted sum in one operator.",
-      "status": "default",
-      "applies": {},
+      "status": "default", "applies": {},
       "why": "One kernel over the whole prompt in place of a chain of operators over the whole cache.",
       "evidence": [
         {"changes": ["projection.joined", "feed_forward.joined", "cache.operator", "attention.one_operator", "rotation.operator", "input.tokens"], "timed": "prompt", "model": "Olmo 3 7B", "bits": 4, "device": "Mac M4 Max", "path": "webgpu", "runtime": "0.21.0", "before": 860, "after": 1024, "unit": "tok/s", "mark": "measured", "recounted": true, "source_kind": "own_timing", "source": "the published file Olmo-3-7B-Think_int4.litertlm against the published file Olmo-3-7B-Think_int4_gpu_composite_v0200.litertlm: the same weights in the joined form, and in decode the token table inside the graph; prompt speed; cache 4,096 places (the first file ran with the cache it was exported with)", "date": "2026-12-23"},
@@ -305,7 +327,7 @@
     },
     {
       "id": "input.tokens", "where": "decode",
-      "does": "`decode` takes the token id, and the token table (EMBEDDING_LOOKUP) stands inside the graph.",
+      "does": "Decode looks up a token id with EMBEDDING_LOOKUP. The model command already writes this lookup.",
       "status": "switch",
       "applies": {},
       "why": "With the table inside, the runtime can build the next step from a token that is still on the GPU; with the table outside, every token goes through the CPU first. It is not chosen by itself, because the checks of this tool do not show whether the answers stay as good (see the first pitfall). On a phone it also costs opening time and memory where the table is a matrix of its own.",

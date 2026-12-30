@@ -33,7 +33,9 @@ uv run tools/fast/fast.py look model.litertlm                    # what would ch
 uv run tools/fast/fast.py file model.litertlm faster.litertlm
 ```
 
-This writes a second `.litertlm` file with the same weights and a new graph, checks it against the old one, and leaves yours as it is. How much a file gains depends on the model and on the file it starts from: a 4-bit G9v3-3B replies 1.25 times as fast on the GPU of an M5 Max, and some files gain little. See [what it changes and how to time both files](tools/fast/README.md). The same tool can put [a draft model](tools/fast/DRAFTS.md) into the file, which makes many replies faster still, or write [a smaller 4-bit file](tools/fast/SMALLER.md) from the original model; answers can change then. It can also check whether a new file has lost [right answers](tools/fast/SMALLER.md#before-the-new-file-replaces-another) or [a language](tools/fast/LANGUAGES.md).
+This writes a second `.litertlm` file with the same weights and a new graph, checks it against the old one, and leaves yours as it is. How much a file gains depends on the model and on the file it starts from: a 4-bit G9v3-3B replies 1.25 times as fast on the GPU of an M5 Max, and some files gain little. See [what it changes and how to time both files](tools/fast/README.md).
+
+The same tool can put [a draft model](tools/fast/DRAFTS.md) into the file, which makes many replies faster still. It can write [a smaller 4-bit file](tools/fast/SMALLER.md) from the original model, also of [a mixture of experts](tools/fast/EXPERTS.md), and let it [learn from the original](tools/fast/TUNE.md). Answers can change then: the tool also checks whether a new file has lost [right answers](tools/fast/SMALLER.md#before-the-new-file-replaces-another) or [a language](tools/fast/LANGUAGES.md).
 
 The large Nemotron 3 and 3.5 models have a script of their own, [`nemotron_h_fast.py`](tools/nemotron_h_fast/README.md): on the GPU of an M5 Max, Nemotron 3.5 Lightning 30B-A3B then replies 1.29 times as fast.
 

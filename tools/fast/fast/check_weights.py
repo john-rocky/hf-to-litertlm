@@ -27,6 +27,14 @@ def compare_weights(old, new, threads, *, checked_embedder=False, related=True):
     have other names, their settings may differ, and one may keep rows in floats that the other holds rounded. The line tells the last two. Such a file has
     prompt graphs of its own: each has to hold the matrices of its decode, all of them up to the last cache."""
     from .check_lift import for_weights, without_lift
+    from .check_half import fault, for_cpu
+
+    if related and getattr(new, "tuned", False) and not getattr(old, "tuned", False):
+        return Line(False, "tuning changed the weights. Use test MODEL NEW with the original checkpoint folder")
+    for file in (old, new):
+        if problem := fault(file):
+            return problem
+    old, new = for_cpu(old), for_cpu(new)
 
     named = lambda found: found if related else {name.rpartition("_")[2]: data for name, data in found.items()}
 

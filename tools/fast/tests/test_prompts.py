@@ -13,6 +13,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from fast import chat_template, check_agreement, check_original, metadata  # noqa: E402
+from fast.check_file import Line  # noqa: E402
 from fast.check_original import compare_prompts, error_line, judge_answers, no_room  # noqa: E402
 from fast.check_template import check_template  # noqa: E402
 from fast.errors import Refused  # noqa: E402
@@ -22,6 +23,8 @@ from test_original import TEMPLATE, Folder, write_original  # noqa: E402
 PARTS = ("{{bos_token}}{% for m in messages %}{{m.role}}:"
          "{% for p in m.content %}{{p.text if p.type=='text' else '<'+p.type+'>'}}{% endfor %}"
          "<|end|>{% endfor %}{% if add_generation_prompt %}assistant:{% endif %}")
+LINES = ("{% for m in messages %}<|start|>{{ m.role }}\n{{ m.content }}<|end|>\n{% endfor %}"
+         "{% if add_generation_prompt %}<|start|>assistant\n{% endif %}")
 
 
 def enable_media(meta):
@@ -90,6 +93,17 @@ class Runtime(Folder):
                 else:
                     self.assertIn("writes all", check_template(self.folder, config, more + TEMPLATE, chat)[0])
 
+    def test_the_runtime_ends_a_finished_talk_at_the_mark(self):
+        write_original(self.folder, "llama")
+        config = read_settings(self.folder)[2]
+        for author in (LINES, TEMPLATE):  # the second one writes the last answer in another way, so the file puts a message behind it
+            with self.subTest(author=author):
+                chat = chat_template.Chat(author, {})
+                self.assertEqual(chat.behind_mark, "\n")
+                self.assertIn("writes all", check_template(self.folder, config, author, chat)[0])
+        with mock.patch("fast.check_template.render", return_value="another end"):  # as if the two engines cut in another way
+            self.assertRaisesRegex(Refused, "ends a finished talk with", check_template, self.folder, config, author, chat)
+
     def test_syntax_error_exit_codes(self):
         write_original(self.folder, "llama")
         (self.folder / "chat_template.jinja").write_text("{% if %}")
@@ -103,7 +117,7 @@ import runpy
 from unittest.mock import patch, Mock
 from fast import check_original as check
 data = check.metadata.LlmMetadata(jinja_prompt_template="{% if %}").SerializeToString()
-file = Mock(only_on_a_gpu=False, spread=False, sections=[(check.KIND.LlmMetadataProto, {}, 0, len(data))], bytes=data)
+file = Mock(only_on_a_gpu=False, passes=None, spread=False, mamba_fault=lambda: None, sections=[(check.KIND.LlmMetadataProto, {}, 0, len(data))], bytes=data)
 with patch("fast.check_file.File", return_value=file), patch.object(check.read_hf, "read_model") as read:
     read.return_value.config.vocab = 256
     with patch.object(check.metadata, "Tokenizer", return_value=Mock(special={})):
@@ -122,7 +136,7 @@ with patch("fast.check_file.File", return_value=file), patch.object(check.read_h
         chat = chat_template.Chat(BROKEN, {})
         original = check_original.read_hf.read_model(self.folder)
         with (small_model(self.folder, config, BROKEN) as path,
-              mock.patch.object(check_original, "compare_with_original"),
+              mock.patch.object(check_original, "compare_with_original", return_value=Line(True, "")),
               mock.patch.object(check_original, "run_lines", return_value=[])):
             lines = check_original._lines(path, chat, original, 1, False)
             next(lines)
@@ -249,6 +263,24 @@ class Media(unittest.TestCase):
 
 
 class Template(unittest.TestCase):
+    def test_what_stands_behind_the_mark_goes_in_front_of_the_next_message(self):
+        """Later questions have the author's form too."""
+        chat = chat_template.Chat(LINES, {})
+        self.assertEqual(chat.behind_mark, "\n")
+        write = lambda talk, ask: chat_template.render(chat.template, chat_template.parts(talk), add_generation_prompt=ask)  # noqa: E731
+        talk = [chat_template.USER, chat_template.ASSISTANT]
+        whole, known = write([*talk, chat_template.AGAIN], True), write(talk, False)
+        self.assertEqual(whole, chat.prompt([*talk, chat_template.AGAIN]))
+        self.assertTrue(known.endswith("Paris.<|end|>"))
+        self.assertEqual(whole[len(known) :], "\n<|start|>user\nAnd of Italy?<|end|>\n<|start|>assistant\n")
+        for unfinished in ([chat_template.SYSTEM], [chat_template.USER], [chat_template.SYSTEM, chat_template.USER]):  # no answer of the model stands at the end
+            self.assertEqual(write(unfinished, False), chat.prompt(unfinished, add_generation_prompt=False))
+        self.assertEqual(write([], False), "")
+        self.assertEqual(chat_template.complete_turns(chat.template, {}).answer_end, "<|end|>\n")
+        for end in ("<|end|>", "", "\n"):  # nothing behind the mark, or no mark
+            chat = chat_template.Chat(LINES.replace("<|end|>\n", end), {})
+            self.assertEqual((chat.behind_mark, "talk_so_far" in chat.template), ("", False))
+
     def test_checks_use_the_checkpoint_folder_above_the_shard(self):
         import tempfile
         from test_original import tensors
@@ -262,6 +294,8 @@ class Template(unittest.TestCase):
         original = check_original.read_hf.read_model(folder)
         with (mock.patch.object(check_original, "File") as file, mock.patch.object(check_original, "compare_with_original") as compare,
               mock.patch.object(check_original, "run_lines", return_value=[("graph", None)]) as run):
+            file.return_value.mamba_fault.return_value = None
+            compare.return_value.details = {}
             lines = check_original._lines("file", None, original, 1, False)
             self.assertEqual(next(lines)[0], "weights")
             self.assertEqual(next(lines)[0], "graph")

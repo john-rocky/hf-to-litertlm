@@ -145,13 +145,13 @@ class Renew(DraftCase):
         parts = [(s.number, s.items | ({"backend_constraint": "gpu"} if s.kind == "TFLiteModel" else {}), lambda s=s: [box.data(s)]) for s in box.sections]
         pack.write_sections(old, parts)
         done = run("file", old, self.new, *self.options, "--no-gpu", "--json", self.report)
-        self.ended(done, 1)
-        message = "No GPU has answered yet. Run the same command with --gpu and a new output name."
-        self.assertIn(message, done.stdout)
-        self.assertEqual(json.loads(self.report.read_text())["why_not"], message)
+        self.ended(done, 0)
+        self.assertTrue(self.new.exists())
+        self.assertIn("No GPU has run this file. Run the same command with --gpu and a new output name, on a GPU that can open the file.", done.stdout)
+        self.assertIn("No GPU has run this file.", json.loads(self.report.read_text())["test"]["verdict"])
         test = json.loads(self.report.read_text())["test"]
-        self.assertEqual((test.get("needs_gpu"), test["passed"], test["finished"], test["exit"]), (True, False, False, 1))
-        self.assertTrue(self.new.with_suffix(".unchecked.litertlm").exists())
+        self.assertEqual((test["passed"], test["finished"], test["exit"]), (True, True, 0))
+        self.assertNotIn("needs_gpu", test)
 
     def test_gpu_answer_and_no_test_do_not_need_a_gpu(self):
         for option in ("--gpu", "--no-test"):

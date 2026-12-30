@@ -18,6 +18,7 @@
     python fast.py file  --form head.int4 --original PATH OLD NEW   round the original output weights to four bits
     python fast.py file  OLD NEW --form text.original --original MODEL   update the chat settings and tokenizer
     python fast.py model MODEL NEW --bits 8 a file from the original model
+    python fast.py tune  OLD NEW --original MODEL   learn whole numbers, scales and norms of a 4-bit file
     python fast.py test  OLD NEW            same weights? same answers?
     python fast.py replace OLD NEW OUT      NEW in a form that may take OLD's name: a broken-off download of OLD ends as a whole file (`replace --help` names one exception)
     python fast.py pieces, read, compare    has a file lost a language, or the thread in a text?
@@ -52,6 +53,7 @@ BEFORE = "reading   the old file. A comparison of the whole graph with a plain d
 CAN_NOT = "This tool can not make this file faster; it stays as it is. "
 OTHERS = {
     "model": ("fast.model", "add_model_command", "write a file from the original model"),
+    "tune": ("fast.tune", "add_tune_command", "learn whole numbers, scales and norms of a 4-bit file"),
     "test": ("fast.check", "add_test_command", "compare a new file with the old file or the original model"),
     "replace": ("fast.replace", "add_replace_command", "lay out a new file so that it may take the name of an old one"),
     "pieces": ("fast.pieces", "add_pieces_command", "fetch text for the command read"),
@@ -96,11 +98,26 @@ def reading(a):
     return "reading   the tokenizer" if FORM in a.form else BEFORE
 
 
+def check_decoder(path):
+    from fast.passes import is_looped
+
+    if not path.startswith("https://") and is_looped(path):
+        why = Refused("This tool can reconstruct a dory2 decoder only from its original checkpoint.")
+        why.front = ""
+        raise why
+
+
 def look(a):
     if not a.json:
         print(reading(a), flush=True)
     plan = plan_of(a, a.file, preview=True)
     report = a.change.describe(plan.report()) if a.change else plan.report()
+    system = (plan.old.container if hasattr(plan, "old") else plan.container).system
+    note = system.get("model_tuned", system.get("made_with", ""))
+    if isinstance(note, str) and note.startswith("tune "):
+        report["made_with"] = note
+        if not a.json:
+            print(f"made with {note}")
     if a.json:
         print(json.dumps(report, indent=1))
         return DONE
@@ -165,7 +182,7 @@ def no_change(why, code):
 def rewrite(a, report):
     """The work of `file`; what it learns goes into the report at once."""
     from fast import progress
-    from fast.names import test_command
+    from fast.names import gpu_result, test_command
     from fast.new_file import need_runtime
     from fast.next_steps import try_it
     from fast.pack import digest_of
@@ -174,6 +191,7 @@ def rewrite(a, report):
 
     print(reading(a), flush=True)
     plan = plan_of(a, a.old)
+    a.gpu_only = plan.gpu_only
     report |= a.change.describe(plan.report()) if a.change else plan.report()
     if notice := report.get("tokenizer_notice"):
         print(f"tokenizer {notice}", flush=True)
@@ -212,7 +230,13 @@ def rewrite(a, report):
         elif not passed:
             report["why_not"] = report.get("why_not") or why_failed(report)
         return DONE if passed else FAILED
-    if a.no_test and passed is not None:
+    if plan.gpu_only and passed is not False:
+        if a.no_test or a.no_gpu or passed is None:
+            code = gpu_result(report, a.old, passed, a.original)
+            if a.no_test:
+                report["test"] = "not run"
+            return code
+    if a.no_test and passed:
         print(f"answers   Answer checks did not run. Run {test_command(a.old, path, a.original, gpu=a.gpu)}")
     if passed is None:
         from fast.check import UNSUPPORTED
@@ -259,6 +283,7 @@ def why_failed(report):
 
 def write_and_test(a, plan, report):
     """True when all checks have passed, False when one failed, None when nothing is wrong so far: only a GPU can tell the rest, or the test was stopped."""
+    from fast import progress
     from fast.new_file import named_by_result, waiting_name
     from fast.origin import of_a_file
     from fast.pack import need_room
@@ -266,6 +291,7 @@ def write_and_test(a, plan, report):
     size, waiting = plan.output_bytes(), waiting_name(a.new)
     temporary = report["needs"].get("with_test", {}).get("temporary_disk_bytes", max(size, report["input"]["bytes"]))
     need_room(a.new, size, 0 if a.no_test else temporary)
+    progress.step("writing the new file")
     source = plan.source if report["rewrite"] == "text" else None
     report["output"] = plan.write(waiting, of_a_file(a, report["input"]["sha256"], source))
     report["input"]["sections_checked_by_sha256"] = a.change.hashes if a.change else plan.hashes_checked
@@ -344,7 +370,7 @@ def is_right(a, plan, path, report):
                 passed = plan.test(a.old, path, a.new, a.gpu, a.threads, report, no_gpu=reason_not_to_ask(a))
         if not passed:
             return passed
-        return True if answered_on_gpu(report) or not plan.needs_gpu else None
+        return True if plan.gpu_only or answered_on_gpu(report) or not plan.needs_gpu else None
     except (NotFinished, OSError) as e:
         why = str(e) if isinstance(e, NotFinished) else resource_issue(e)
         if not why:
@@ -439,12 +465,22 @@ def _main():
         choose(sys.argv[2:])
     from fast import interrupted
 
-    a = arguments().parse_args()
+    words = sys.argv[1:]
+    if words[:1] == ["ask"]:
+        # A bare --think before MODEL must leave both positional arguments in place.
+        for i, word in enumerate(words[:-1]):
+            if word == "--":
+                break
+            if word == "--think" and words[i + 1] not in ("on", "off"):
+                words[i] = "--think=on"
+    a = arguments().parse_args(words)
     interrupted.listen()
     try:
         from fast.progress import told
 
         with told():
+            if a.command in ("look", "file") and a.form not in ([TEXT], [FORM]):
+                check_decoder(a.file if a.command == "look" else a.old)
             if TEXT in getattr(a, "form", ()):
                 return a.run(a)
             if a.command in ("look", "file") and a.template:
@@ -476,7 +512,7 @@ def _main():
             print(json.dumps({"taken": False} | no_change(str(e), exit_code(e)), indent=1))
         else:
             front, asked = "", " and ".join(getattr(a, "form", None) or ())
-            if isinstance(e, Refused) and a.command in ("look", "file") and not a.original:
+            if isinstance(e, Refused) and a.command in ("look", "file") and not a.original and getattr(e, "front", True):
                 front = CAN_NOT.replace("This tool", f"With {asked} this tool") if asked else getattr(e, "front", CAN_NOT)
             print(f"{front}{e}", file=sys.stderr)
         return exit_code(e)

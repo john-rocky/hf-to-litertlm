@@ -107,7 +107,8 @@ def alike(a, b):
 
 class Fields(unittest.TestCase):
     def test_every_field_is_listed_here(self):
-        self.assertEqual({f.name for f in fields(Config)}, {*MODEL, *WRITING})
+        # activation_note tells a GPU how to compute. Without experts no operator depends on it.
+        self.assertEqual({f.name for f in fields(Config)}, {*MODEL, *WRITING, "activation_note"})
 
     def test_the_graph_changes(self):
         for name, (config, value) in (MODEL | WRITING).items():

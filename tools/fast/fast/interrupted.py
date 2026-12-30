@@ -71,10 +71,13 @@ def sentence(a):
         return "Stopped."
     waiting = waiting_name(a.new)
     if not os.path.exists(waiting):
+        if a.command == "model" and os.path.isfile(f"{a.new}.layers/state"):
+            extra = " Give --json a new name." if getattr(a, "json", None) else ""
+            return f"Stopped. Repeat the command to resume from {a.new}.layers.{extra}"
         return "Stopped; nothing was written."
     if a.command == "file":
         if TEXT in getattr(a, "form", ()):
             return f"{waiting} remains unchecked. Repeat the file command with a new output name."
-        retry = test_command(a.old, waiting, a.original, gpu=a.gpu)
+        retry = test_command(a.old, waiting, a.original, gpu=a.gpu or getattr(a, "gpu_only", False))
         return f"{waiting} remains unchecked. Run {retry}"
     return f"Stopped; {waiting} is written, but it is not through its test. Remove it before you start again."

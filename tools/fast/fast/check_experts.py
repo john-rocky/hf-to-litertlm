@@ -1,5 +1,6 @@
 """Compare the stored inputs of routers and experts in order and run the products of the experts in floating point."""
 import hashlib
+import mmap
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
@@ -9,6 +10,7 @@ from litert_lm_builder import tflite_schema_py_generated as tfl
 from .check_file import TYPE, Refused
 from .moe import options, unpack
 from .reference import ACTIVATIONS
+from .squared_relu import recover, routed
 
 
 def is_moe(graph, op):
@@ -22,6 +24,10 @@ def router(graph, sub, op, made):
     weights and indices back to the router's own product."""
     source, weights, indices = op.inputs[:3]
     todo, seen, products = [weights, indices], {source}, []
+    joined = made.get(indices)
+    if joined and graph.name(joined) == "CONCATENATION":
+        # Only the router supplies TOPK. The dense gate is another projection of the same input.
+        todo = [joined.inputs[0]]
     while todo:
         i = todo.pop()
         if i in seen or i not in made:
@@ -66,7 +72,8 @@ def constants(graph, sub, op):
         else:
             height, width = (f, h) if j < 4 else (h, f)
             valid = len(shape) == 4 and shape[:3] == (height, n, 1)
-            valid &= shape[-1] in ({1, width // 32, width // 128} if j % 2 else {width})
+            valid &= (shape[-1] > 0 and width % shape[-1] == 0 and width // shape[-1] in (32, 64, 128, width)
+                      if j % 2 else shape[-1] == width)
         if not valid:
             raise Refused("The stored expert weights have the wrong sizes.")
         if t.type == TYPE.INT4:
@@ -76,11 +83,72 @@ def constants(graph, sub, op):
     return a, values
 
 
+def router_source(graph, sub, i, made):
+    """Look through the router's changes of shape without crossing a change of precision."""
+    seen = set()
+    while i not in seen and (op := made.get(i)) and graph.name(op) in ("RESHAPE", "SQUEEZE", "EXPAND_DIMS", "CAST"):
+        seen.add(i)
+        x = op.inputs[0]
+        if sub.tensors[x].type != sub.tensors[i].type:
+            break
+        i = x
+    return i
+
+
+def operands(graph, sub, op, made):
+    x, y = (router_source(graph, sub, i, made) for i in op.inputs)
+    return (x, y) if x in made else (y, x)
+
+
+def router_bias(graph, sub, top, made, count):
+    """Only the scores feeding TOPK carry the correction."""
+    rank = made.get(router_source(graph, sub, top.inputs[0], made)) if top and graph.name(top) == "TOPK_V2" else None
+    if not rank or graph.name(rank) != "ADD":
+        if getattr(graph.file, "blocks", ""):
+            raise Refused("Add the expert correction before the choice.")
+        return None
+    _, i = operands(graph, sub, rank, made)
+    bias = sub.tensors[i]
+    if i in made or graph.stored(bias) is None or bias.type != TYPE.FLOAT32 or np.prod(bias.shape) != count:
+        raise Refused("Give each expert a constant 32-bit correction.")
+    return graph.constant(bias)
+
+
+def prompt_weight(graph):
+    for name in graph.signatures:
+        if name != "decode":
+            sub = graph.subgraph(name)
+            for op in sub.operators:
+                if is_moe(graph, op):
+                    return float(constants(graph, sub, op)[1][-1].flat[0])
+    return None
+
+
+def scheduled_factor(graph, sub, op, made, arrays, inside):
+    """Separate the routing total from the squared ReLU multiplier."""
+    shares = made[op.inputs[1]].inputs[0] if inside else op.inputs[1]
+    share = made.get(router_source(graph, sub, shares, made))
+    total = None
+    if share and graph.name(share) == "MUL":
+        x, i = operands(graph, sub, share, made)
+        scalar = sub.tensors[i]
+        share = made.get(x)
+        if i in made or scalar.type != TYPE.FLOAT32 or np.prod(scalar.shape) != 1 or graph.stored(scalar) is None:
+            raise Refused("Multiply the normalized shares by one constant.")
+        total = float(graph.constant(scalar).item())
+    if not share or graph.name(share) != "DIV":
+        raise Refused("Apply the routing factor once and only to routed experts.")
+    total, weight = routed(arrays[-1], inside, total, lambda: prompt_weight(graph), sub.tensors[op.inputs[-1]].name.decode())
+    return total, recover(arrays[1], arrays[3], weight)
+
+
 def fingerprints(graph, checked):
     """Cache hashes for shared expert buffers. Hash each signature's router codes, scales and bias separately.
 
     The rows of a router have to keep their order in every graph: a text can
     miss two experts that changed places, because it needs neither of them."""
+    from .check_expert_weights import routing
+
     known, result = {}, {}
     for name in graph.signatures:
         sub = graph.subgraph(name)
@@ -96,10 +164,18 @@ def fingerprints(graph, checked):
                 if key not in known:
                     known[key] = hashlib.sha256(data).digest()
                 fields.append((data.shape, data.dtype, known[key]))
-            fields += [scaling(graph, sub, *op.inputs[i:i + 2]) for i in (3, 5, 7)]
+            fields += [scaling(graph, sub, op.inputs[i], op.inputs[4] if i == 5 and op.inputs[3] == op.inputs[5] else op.inputs[i + 1])
+                       for i in (3, 5, 7)]
             if (product := router(graph, sub, op, made)) is not None:
                 m = graph.matrix(sub, product)
                 fields += [None if x is None else hashlib.sha256(np.ascontiguousarray(x)).digest() for x in (m.codes, m.scales, m.bias)]
+            top, inside, gated = routing(graph, sub, op, made, attrs)
+            bias = router_bias(graph, sub, top, made, attrs["num_experts"] - inside)
+            fields.append(None if bias is None else hashlib.sha256(bias).digest())
+            if getattr(graph.file, "blocks", ""):
+                total, square = scheduled_factor(graph, sub, op, made, tensors, inside)
+                fields[6] = inside, gated, total, square
+                graph.file.release(*tensors)
             layers.append((attrs, fields))
             checked.update((id(op), pos) for pos in (3, 5, 7))
         result[name] = layers
@@ -118,26 +194,106 @@ def project(x, matrix):
     return (matrix @ x[..., None])[..., 0]
 
 
-def compute(program, op, have, threads):
+def _product(x, matrix, exact):
+    if not exact:
+        return x @ matrix.T
+    # Copied branches compare every bit, even between a prompt and decode.
+    # Keep the same BLAS tile, with no special case for a single row.
+    pad = -len(x) % 16
+    rows = np.pad(x, ((0, pad), (0, 0))) if pad else x
+    blocks = rows.reshape(-1, 16, x.shape[1])
+    return (matrix @ blocks.swapaxes(1, 2)).swapaxes(1, 2).reshape(len(rows), -1)[:len(x)]
+
+
+def release(rows):
+    if rows.nbytes > 64 << 20 and hasattr(rows._mmap, "madvise"):
+        rows._mmap.madvise(mmap.MADV_DONTNEED)
+
+
+def compute(program, op, have, threads, output=None):
     """Like the other quantized products of check_run, multiply in 32 bits.
     Group equal indices so all tokens using one expert share its unpacking."""
-    attrs, (gate, gs, up, us, down, ds, factors) = constants(program.graph, program.sub, op)
+    attrs, tables = constants(program.graph, program.sub, op)
+    gate, gs, up, us, down, ds, factors = tables
+    file = program.graph.file
+    if getattr(file, "blocks", ""):
+        # Several prompts use one layer together. Drop its pages when the next layer starts.
+        previous = getattr(file, "last_experts", None)
+        if previous and previous[0].ctypes.data != gate.ctypes.data:
+            file.release(*previous)
+        file.last_experts = tables
     x, weights, ids = (have[i] for i in op.inputs[:3])
-    h, _, k, n = options(attrs)
+    h, f, k, n = options(attrs)
     if (weights.shape != ids.shape or ids.shape != (*x.shape[:-1], k) or x.shape[-1] != h
             or ids.dtype != np.int32 or ids.min() < 0 or ids.max() >= n):
         raise Refused("The router has to give each token valid expert indices and weights.")
+    check = getattr(program, "check_range", None)
+    if check:
+        check("the expert input", x)
     act = ACTIVATIONS[attrs["activation"]]
-    result = np.zeros_like(x[0])
+    exact = output is None and not getattr(program, "reference", False)
+    result = np.zeros_like(x[0]) if output is None else output
+    limit = 4096
 
-    def selected(e):
-        tokens, places = np.nonzero(ids[0] == e)
+    def selected(job):
+        e, indices, matrices = job
+        tokens, places = divmod(indices, k)
         inputs = x[0, tokens]
-        y = act(project(inputs, unpack(gate, gs, e, inputs))).astype("f4") * project(inputs, unpack(up, us, e, inputs))
-        return tokens, project(y, unpack(down, ds, e, y)) * (weights[0, tokens, places] * factors.flat[e])[:, None]
+        a, b, c = matrices or (None, None, None)
+        g = _product(inputs, unpack(gate, gs, e, inputs) if a is None else a, exact)
+        hidden = act(g).astype("f4")
+        if check:
+            check(f"the gate of expert {e}", g, hidden)
+        del g
+        u = _product(inputs, unpack(up, us, e, inputs) if b is None else b, exact)
+        hidden *= u
+        if check:
+            check(f"the product in expert {e}", u, hidden)
+        del u
+        values = _product(hidden, unpack(down, ds, e, hidden) if c is None else c, exact)
+        if check:
+            check(f"the down projection in expert {e}", values)
+        coefficient = weights[0, tokens, places] * factors.flat[e]
+        values *= coefficient[:, None]
+        return tokens, values
 
-    # Add in expert order, independent of how many threads ran the products.
+    def batches(choices):
+        counts = np.bincount(choices.ravel(), minlength=n)
+        order = np.argsort(choices, axis=None, kind="stable")
+        groups = np.split(order, counts.cumsum()[:-1])
+        # Parallelize over experts, or over tokens of a very busy expert.
+        # Only the latter needs to keep its matrices across batches.
+        jobs = []
+        for e in np.flatnonzero(counts):
+            if counts[e] <= limit:
+                jobs.append((e, groups[e], None))
+                if len(jobs) == threads:
+                    yield jobs
+                    jobs = []
+                continue
+            if jobs:
+                yield jobs
+                jobs = []
+            width = np.empty((0, h), "f4")
+            matrices = unpack(gate, gs, e, width), unpack(up, us, e, width), unpack(down, ds, e, np.empty((0, f), "f4"))
+            for start in range(0, counts[e], limit * threads):
+                yield [(e, groups[e][i:i + limit], matrices) for i in range(start, min(start + limit * threads, counts[e]), limit)]
+            del matrices
+        if jobs:
+            yield jobs
+
     with ThreadPoolExecutor(threads) as pool:
-        for tokens, values in pool.map(selected, np.unique(ids)):
-            np.add.at(result, tokens, values)  # the same expert can stand twice in the list of one token
-    return result[None]
+        # Keep the comparison in expert order, independent of the number of threads.
+        for jobs in batches(ids[0]):
+            for tokens, values in pool.map(selected, jobs):
+                if (np.diff(tokens) == 0).any():
+                    np.add.at(result, tokens, values)
+                else:
+                    result[tokens] += values
+            del jobs
+            if output is not None:
+                release(x)
+                release(output)
+    if check:
+        check("the sum of the experts", result)
+    return result[None] if output is None else result

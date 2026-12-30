@@ -6,15 +6,17 @@ from itertools import islice
 
 from .errors import Unusable
 from .pieces import fetch
+from .recall import BATCH, CHATS, NAMES, PER_FRAME, chats
 
 DEFAULTS = "sums", "only", "copies", "problems"
 EXTRA = "sums2", "only2"
-SETS = *DEFAULTS, *EXTRA
+SETS = *DEFAULTS, *EXTRA, *CHATS
 ARITHMETIC = "sums", "only", *EXTRA
 KINDS = "two digits", "three digits", "differences", "products"
 FIRST_PER_KIND, NEXT_PER_KIND = 100, 150
 FIRST_BATCH = FIRST_PER_KIND * len(KINDS)
 SIZES = dict.fromkeys(ARITHMETIC, (FIRST_PER_KIND + NEXT_PER_KIND) * len(KINDS)) | {"copies": 57, "problems": 300}
+SIZES.update(dict.fromkeys(NAMES, BATCH * PER_FRAME), facts=240)
 SOURCE = (
     "openai/grade-school-math", "3101c7d5072418e28b9008a6636bde82a006892c", "grade_school_math/data/test.jsonl",
     "3730d312f6e3440559ace48831e51066acaca737f6eabec99bccb9e4b3c39d14",
@@ -31,7 +33,10 @@ def question(name, n, text, answer):
 
 
 def kind_of(row):
-    """The arithmetic kind from the row or its position in the two batches."""
+    """Recover a kind from the fixed chats or arithmetic batches."""
+    if row["set"] in CHATS:
+        chat = chats(row["set"]).get(row["id"])
+        return chat and chat["kind"]
     if row["set"] not in ARITHMETIC:
         return None
     if "kind" in row:
@@ -108,7 +113,10 @@ def questions(names, first=None, *, copies=None):
         if name in ("sums", "sums2"):
             found = (question(name, i, f"What is {text}? Answer briefly.", answer) for i, (text, answer) in enumerate(_calculations(name), 1))
         elif name in ("only", "only2"):
-            found = (question(name, i, f"My cat is called Biscuit. What is {text}? Reply with the number only.", answer) for i, (text, answer) in enumerate(_calculations(name), 1))
+            found = (question(name, i, f"My cat is called Biscuit. What is {text}? Reply with the number only.", answer)
+                     for i, (text, answer) in enumerate(_calculations(name), 1))
+        elif name in CHATS:
+            found = (chat | {"set": name, "question": chat["messages"][0], "answer": chat["answers"][0]} for chat in chats(name).values())
         elif name == "problems":
             found = _problems(first)
         elif name == "copies" and copies is not None:
@@ -196,6 +204,8 @@ PROBLEM_ANSWERS = """
 
 def answers(name, first):
     count = min(first or SIZES[name], SIZES[name])
+    if name in CHATS:
+        return [chat["answers"][0] for chat in islice(chats(name).values(), count)]
     if name == "problems":
         return PROBLEM_ANSWERS[:count]
     if name == "copies":

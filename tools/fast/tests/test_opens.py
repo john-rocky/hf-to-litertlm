@@ -203,7 +203,7 @@ class Opens(unittest.TestCase):
         broken = child(stdout='OPEN "an answer"\n', stderr=log)
         with self.children(broken, broken):
             self.assertIsNone(check_opens.check_opens(self.old, self.new).passed)
-        from fast.model import opens_alone
+        from fast.check_original import opens_alone
 
         with self.children(broken):
             self.assertIs(opens_alone(self.new, False).passed, False)
@@ -274,7 +274,7 @@ class Opens(unittest.TestCase):
 
     def test_without_an_old_file(self):
         """The command that writes from the original model has nothing to compare with: a refusal is told, and is no fault of the file."""
-        from fast.model import opens_alone
+        from fast.check_original import opens_alone
 
         with self.children(child(1, stderr=REFUSAL)) as run:
             line = opens_alone(self.new, False)

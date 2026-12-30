@@ -76,6 +76,7 @@ class Plain(Folder):
         override = chat_template.read(folder).replace("<|end|>", "<|start|>")
         settings = dict(chat_template=override, think=False)
         with (mock.patch.object(plain_replies, "small_model"), mock.patch.object(plain_replies, "_own_process"),
+              mock.patch.object(plain_replies.reply_channels, "decoded_marks", return_value=None),
               plain_replies.prompt_reader(folder, config, settings) as (_, _, _, stops)):
             self.assertEqual(stops, {1, 2, 4})
 
@@ -85,12 +86,29 @@ class Plain(Folder):
         body = ("{% if enable_thinking is undefined %}{{ raise_exception('choose a mode') }}{% endif %}"
                 "{% for m in messages %}{{ m.content }}{% endfor %}{{ 'think' if enable_thinking else 'direct' }}")
         (folder / "chat_template.jinja").write_text(body)
-        for think in (True, False):
+        for think in (True, False, None):
             settings = dict(chat_template=None, think=think)
             with (self.subTest(think=think), mock.patch.object(plain_replies, "small_model"), mock.patch.object(plain_replies, "_own_process"),
                   plain_replies.prompt_reader(folder, config, settings) as (_, chat, _, _)):
-                text = chat_template.render(chat.template, chat_template.parts([chat_template.USER]), add_generation_prompt=True, enable_thinking=think)
+                asked = plain_replies.reply_channels.ask_mode(think, bool(chat.text_content), chat.can_think)
+                text = chat_template.render(chat.template, chat_template.parts([chat_template.USER]), add_generation_prompt=True, enable_thinking=asked)
                 self.assertEqual(text, chat_template.QUESTION + ("think" if think else "direct"))
+
+    def test_thinking_switch_required_with_named_channels(self):
+        from test_reply_channels import NAMED, WITH, tokenizer
+
+        folder = write_original(self.folder, "llama")
+        tokenizer(folder, WITH)
+        config = read_model(folder).config
+        guard = "{% if enable_thinking is undefined %}{{ raise_exception('choose a mode') }}{% endif %}"
+        for think in (True, False, None):
+            with self.subTest(think=think):
+                _, chat, _, _ = plain_replies.prepare_prompt(folder, config, guard + NAMED, think)
+                self.assertTrue(chat.text_content)
+                asked = plain_replies.reply_channels.ask_mode(think, True, chat.can_think)
+                self.assertIs(asked, bool(think))
+                text = chat_template.render(chat.template, chat_template.parts([chat_template.USER]), add_generation_prompt=True, enable_thinking=asked)
+                self.assertIn(chat_template.QUESTION, text)
 
     def test_mamba_refused_before_getting_weights(self):
         from test_nemotron import settings

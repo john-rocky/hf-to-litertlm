@@ -11,8 +11,10 @@ def options(a):
     fields = {"activation", "hidden_dim", "model_dim", "num_active_experts", "num_experts", "renormalized_top_weights", "weight_type"}
     if not isinstance(a, dict) or set(a) != fields:
         raise Refused("The moe operator has missing or unknown options.")
-    if a["activation"] not in ACTIVATIONS or a["weight_type"] not in ("int4", "int8") or type(a["renormalized_top_weights"]) is not bool:
-        raise Refused("The mixture-of-experts operator requires SiLU or exact GELU, INT4 or INT8 weights, and a Boolean renormalized_top_weights option.")
+    if a["activation"] not in ("silu", "gelu", "gelu_tanh") or a["weight_type"] not in ("int4", "int8"):
+        raise Refused("The mixture-of-experts operator requires SiLU, GELU or tanh GELU, and INT4 or INT8 weights.")
+    if a["renormalized_top_weights"] is not True:
+        raise Refused("Use a moe operator with renormalized_top_weights set to true.")
     h, f, k, n = (a[key] for key in ("model_dim", "hidden_dim", "num_active_experts", "num_experts"))
     if any(type(i) is not int or i < 1 for i in (h, f, k, n)) or k > n:
         raise Refused("The sizes of the moe operator do not fit its experts.")
@@ -28,7 +30,8 @@ def top(o, x, k):
     order = np.argsort(-x, axis=-1, stable=True)
     values = np.take_along_axis(x, order, -1)
     close = np.diff(values, axis=-1) >= -1e-12 * np.maximum(1., np.abs(values[..., :-1]))
-    if close.any():
+    # A tie entirely below the cut cannot change any returned index.
+    if close[..., :count].any():
         groups = np.cumsum(~close, axis=-1)
         groups = np.concatenate([np.zeros_like(order[..., :1]), groups], axis=-1)
         order = np.take_along_axis(order, np.lexsort((order, groups), axis=-1), -1)
@@ -65,11 +68,15 @@ class Projection:
     def apply(self, x, ids, scales):
         # Each block has its own scale, shared here by the rows.
         size = x.shape[-1] // scales.shape[-1]
-        y = x.reshape(len(x), -1, size) * scales[ids, :, None]
+
+        def cast(a):
+            return a.astype("f2", copy=False) if x.dtype == np.float16 else a
+
+        y = x.reshape(len(x), -1, size) * cast(scales[ids, :, None])
         y = y.reshape(x.shape)
-        out = ((y @ self.base.columns) * self.coefficients[ids]) @ self.base.rows.T
+        out = ((y @ cast(self.base.columns)) * cast(self.coefficients[ids])) @ cast(self.base.rows).T
         if self.average is not None:
-            out += 2 * y[:, :self.shared].mean(axis=1, keepdims=True) * self.average
+            out += 2 * y[:, :self.shared].mean(axis=1, keepdims=True) * cast(self.average)
         elif self.shared:
             out[:, :self.shared] = y[:, :self.shared]
         return out
@@ -90,7 +97,11 @@ def unpack(codes, scales, expert, x):
     w = codes[:, expert, 0]
     if w.shape[-1] * 2 == x.shape[-1]:
         w = w.view("i1")
-        w = np.stack([(w << 4) >> 4, w >> 4], -1).reshape(len(w), -1)
+        wide = np.empty((len(w), x.shape[-1]), "i1")
+        np.left_shift(w, 4, out=wide[:, ::2])
+        wide[:, 1::2] = w
+        wide >>= 4
+        w = wide
     scale = scales[:, expert, 0].astype(x.dtype)
     return (w.reshape(*scale.shape, -1) * scale[..., None]).reshape(w.shape)
 
@@ -105,8 +116,16 @@ def mixture(o, x, weights, numbers, gate, gs, up, us, down, ds, factors):
     ids = numbers.reshape(-1)
     tokens = np.repeat(x.reshape(-1, h), k, axis=0)
     act = ACTIVATIONS[a["activation"]]
-    hidden = act(product(gate, gs, tokens, ids)) * product(up, us, tokens, ids)
+    first = product(gate, gs, tokens, ids)
+    if x.dtype == np.float16:
+        # Tanh has saturated before the cubic term could overflow.
+        first = act(first.astype("f4")).astype("f2")
+    else:
+        first = act(first)
+    hidden = first * product(up, us, tokens, ids)
     y = product(down, ds, hidden, ids)
     coefficient = weights.reshape(-1) * factors.reshape(n)[ids]
+    if x.dtype == np.float16:
+        coefficient = coefficient.astype("f2")
     return (coefficient[:, None] * y).reshape(*x.shape[:-1], k, h).sum(-2)
 

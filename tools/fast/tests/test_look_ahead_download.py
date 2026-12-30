@@ -290,7 +290,7 @@ class Downloads(unittest.TestCase):
             if mode == "whole":
                 self.download("org/model", "abc", self.data)
             path, report = self.root / (mode + ".litertlm"), self.root / (mode + ".json")
-            args = arguments(old, "org/model", path, "--json", str(report), "--no-gpu")
+            args = arguments(old, "org/model", path, "--no-gpu", "--json", str(report))
             with patch("fast.find_model.ask_server", return_value=self.source()), redirect_stdout(StringIO()):
                 self.assertEqual(args.run(args), 0)
             files.append(path.read_bytes())

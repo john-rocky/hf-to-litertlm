@@ -14,11 +14,13 @@ from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
 from . import progress
-from .ask_prompt import allowance, for_replies, template_of
+from .ask_prompt import CHAT_TOKENS, COPY_TOKENS, allowance, for_replies, template_of
 from .errors import Unusable
 from .questions import DEFAULTS, SETS, SIZES, digest, effective_first, questions
+from .recall import CHATS
 from .reading import InvalidRun, RuntimeLog, model_digest, model_stamp, unchanged
-from .right import ABOUT, BROKEN_WORDS, FORMAT, check_draft_fields, grade, regrade, reply_line
+from .reply_fields import check_draft_fields, reply_line
+from .right import ABOUT, BROKEN_WORDS, FORMAT, PREVIOUS, grade, regrade
 
 BREAKS = 3
 
@@ -234,7 +236,7 @@ def _read(stream, part):
             raise _take_away(part, "it has a line that can not be read") from None
         if not isinstance(row, dict):
             raise _take_away(part, "it has a line that is not a record")
-        if not rows and (row.get("format") != FORMAT or not all(k in row for k in ABOUT)):
+        if not rows and (row.get("format") not in (FORMAT, PREVIOUS) or not all(k in row for k in ABOUT)):
             raise _take_away(part, "the first line needs an ask header")
         if starts:
             raise _take_away(part, "it has records after a pending start")
@@ -345,7 +347,7 @@ def _worker_rows(stream, path, stamp, pending):
         raise
 
 
-def ask(path, out, sets=DEFAULTS, first=None, cpu=False, threads=8, think=False, tokens=None, template=None, drafts=False):
+def ask(path, out, sets=DEFAULTS, first=None, cpu=False, threads=8, think=None, tokens=None, template=None, drafts=False):
     """Ask the selected questions and give the file its name when all replies are in it."""
     if os.path.basename(out) == "":
         raise Unusable("Give ask a file name for the replies. Leave off the final slash.")
@@ -382,17 +384,25 @@ def ask(path, out, sets=DEFAULTS, first=None, cpu=False, threads=8, think=False,
         if settings.get("drafts") is None:
             settings.pop("drafts", None)
         settings |= {"day": date.today().isoformat(), "template": template_hash, "machine": platform.machine(), "system": platform.system(),
-                     "sets": sets, "first": first, "think": think, "tokens": tokens, "threads": threads}
+                     "sets": sets, "first": first, "think": bool(think), "tokens": tokens, "threads": threads}
         if lines:
+            if lines[0]["format"] == PREVIOUS:
+                settings["format"] = PREVIOUS
             if not isinstance(lines[0].get("day"), str):
                 raise _take_away(part, "it has no day for this run of ask")
+            if think is None and lines[0].get("think") is None:
+                settings["think"] = None
             _same(lines[0], settings, part)
         fixed = {name: questions([name], first) for name in sets if name != "copies"}
         crashes, errors = [], []
         while True:
             unchanged(path, stamp)
-            with ExitStack() as attempt, open_worker(settings | {"fixed": fixed, "chat_template": template_text}) as worker:
+            with ExitStack() as attempt, open_worker(settings | {"fixed": fixed, "chat_template": template_text, "think": think}) as worker:
                 unchanged(path, stamp)
+                if worker.ready.get("named_channels") and not worker.ready.get("thinking_switch"):
+                    from .reply_channels import DEFAULT
+                    progress.say(DEFAULT)
+                    settings["think"] = None
                 plan = worker.ready["ready"]
                 header = settings | {key: worker.ready[key] for key in ("dated", "questions_sha256")} | {"gpu": worker.gpu}
                 if "set_sha256" in worker.ready:
@@ -448,10 +458,13 @@ def ask(path, out, sets=DEFAULTS, first=None, cpu=False, threads=8, think=False,
                 for group in worker.groups(len(rows)):
                     for reply in group:
                         question = plan[len(rows)]
+                        if reply is None and question["set"] in CHATS:
+                            break
                         row = _judged(question, reply)
                         if "drafts" not in header:
-                            row.pop("passes")
-                            row.pop("kept")
+                            for turn in [row, *row.get("history", [])]:
+                                turn.pop("passes", None)
+                                turn.pop("kept", None)
                         row["starts"] = starts
                         if len(rows) + 1 == len(plan):
                             row["end_day"] = date.today().isoformat()
@@ -473,7 +486,8 @@ def ask(path, out, sets=DEFAULTS, first=None, cpu=False, threads=8, think=False,
                         crashes.append(question["id"])
                         progress.say(f"broken    the runtime stopped while answering {question['id']}")
                         break
-                end = stream.tell()
+                if not pending:
+                    end = stream.tell()
             if len(crashes) == BREAKS:
                 raise Unusable(f"Run ask again to go on after the runtime stopped on {', '.join(crashes)}.")
             if len(rows) == len(plan):
@@ -486,23 +500,28 @@ def add_ask_command(parsers):
     from .arguments import above_zero, add_threads
 
     p = parsers.add_parser("ask", help="ask a model questions and count right answers", description=(
-        "Save completed replies in REPLIES.part, in batches for original weights. Restart with unchanged inputs and arguments. "
-        "Saved errors are skipped. Dated prompts may need a fresh run. A cut reply reached the cap, even on a stop token. "
-        "Numeric replies need digits and must finish before the cap. The grader can miss a correct number or accept a wrong reply. "
-        "Review disagreements. A cut copy can pass with one complete 48-digit ASCII serial. Some separators are allowed. "
-        "Withdraw conflicting serials explicitly. " + BROKEN_WORDS))
+        "Restart with unchanged inputs and arguments. REPLIES.part saves whole chats and skips saved errors. "
+        "Original weights answer in groups. Dated prompts may need a fresh run. Each reply stays in the chat. "
+        "Only the last visible reply is graded. A cut reply reached its limit or ended in reasoning. "
+        "Calculations and word problems need digits. A cut copy can pass with one complete 48-digit ASCII serial. "
+        "Review disagreements. " + BROKEN_WORDS))
     p.add_argument("file", metavar="MODEL", help="a .litertlm file, a model folder, or a name on Hugging Face")
     p.add_argument("replies", metavar="REPLIES", help="a new output name")
     p.add_argument("--sets", default=",".join(DEFAULTS), help=(
-        "Default sets are sums,only,copies,problems. Sums and only repeat 1,000 calculations (250 per kind). "
-        "Use --sets sums2,only2 for the next 1,000. Copies uses 57 prompts at 19 lengths. Problems downloads GSM8K for 300 questions."))
+        f"Default sets are {','.join(DEFAULTS)}. Sums and only repeat 1,000 calculations (250 per kind). "
+        "Use --sets sums2,only2 for the next 1,000. Copies uses 57 prompts at 19 lengths. Problems downloads GSM8K for 300 questions. "
+        "Use --sets facts,names for short chats that ask for something told before: 240 in 11 languages, and 40 in each of 12 English sentence frames. "
+        "Names2 has 12 more frames."))
     p.add_argument("--first", type=above_zero, metavar="N", help="ask only the first N questions of each set")
     p.add_argument("--cpu", action="store_true", help="use CPU for packaged files (default GPU). Original weights always use CPU")
-    p.add_argument("--drafts", action="store_true", help="enable the draft model in a packaged file. A model with state beyond its key and value caches needs a GPU")
-    p.add_argument("--template", metavar="FILE", help="check and use this Jinja template")
+    p.add_argument("--drafts", action="store_true",
+                   help="enable the draft model in a packaged file. A model with state beyond its key and value caches needs a GPU")
+    p.add_argument("--template", metavar="FILE", help="use this Jinja template. For chats it must accept alternating user and assistant messages")
     add_threads(p, "asking on a CPU")
-    p.add_argument("--think", action="store_true", help="request enable_thinking (default off). Templates can ignore it")
-    p.add_argument("--tokens", type=above_zero, metavar="N", help="cap per reply (1024, copies 160). Context can reduce it. Need 64 free slots or N if smaller")
+    p.add_argument("--think", nargs="?", const="on", choices=("on", "off"),
+                   help="request enable_thinking (default off). Omit for named channels without a switch to use the template default for reasoning_effort")
+    p.add_argument("--tokens", type=above_zero, metavar="N", help=(
+        f"cap per reply (1024, copies {COPY_TOKENS}, conversations {CHAT_TOKENS}). Context can reduce it. Need 64 free slots or N if smaller"))
     p.set_defaults(run=_run)
 
 
@@ -513,9 +532,14 @@ def _run(a):
     sizes = {name: min(SIZES[name], a.first or SIZES[name]) for name in sets}
     counts = ", ".join(f"{name} {count}" for name, count in sizes.items())
     low, *rest = sorted({allowance({"set": name}, a.tokens) for name in sets})
-    limits = f"{low} for copies and {rest[-1]} otherwise" if rest else str(low)
+    labels = {CHAT_TOKENS: "chats", COPY_TOKENS: "copies"}
+    caps = [f"{cap} for {labels[cap]}" for cap in [low, *rest] if cap in labels]
+    if rest and rest[-1] not in labels:
+        caps.append(f"{rest[-1]} otherwise")
+    limits = ", ".join(caps[:-1]) + " and " + caps[-1] if rest else str(low)
     print(f"questions {sum(sizes.values())} ({counts}), requested token cap {limits}", flush=True)
-    rows = ask(a.file, a.replies, sets, a.first, a.cpu, a.threads, a.think, a.tokens, a.template, a.drafts)
+    think = {"on": True, "off": False}.get(a.think, a.think)
+    rows = ask(a.file, a.replies, sets, a.first, a.cpu, a.threads, think, a.tokens, a.template, a.drafts)
     print(BROKEN_WORDS)
     for name in sets:
         found = [row for row in rows if row["set"] == name]
@@ -528,7 +552,7 @@ def _run(a):
             rate = (f". The runtime counted {kept} tokens across {passes} speculative {unit}, {kept / passes:.2f} tokens per pass. "
                     f"{replies} {saved} tokens.")
         print(f"{name:<9} {sum(row['right'] for row in found)} of {len(found)} right, "
-              f"{sum(row['cut'] for row in found)} reached the limit, {sum(row['broken'] for row in found)} broken{rate}")
+              f"{sum(row['cut'] for row in found)} cut, {sum(row['broken'] for row in found)} broken{rate}")
     print(f"written   {a.replies}")
     print(f"compare   python fast.py compare REFERENCE {quoted(a.replies)}")
     return 0

@@ -24,14 +24,33 @@ bring less there, or nothing; that was not timed, and phones were not. The numbe
 WebGPU, which is what it uses on a Mac (ML Drift, ml_drift/common/kernels/fully_connected.cc, GetWorkGroupSize and the loop over src_groups)."""
 import math
 
-from .errors import Refused
-from .quantize import FINE, KEPT, weights_per_scale
+from .errors import Refused, Unusable
+from .quantize import FINE, KEPT, check_width, weights_per_scale
 
 SIZES = 128, 64, 32
 CORES = 40  # of the largest GPU of a Mac laptop
 BUSY = 18.5  # so many groups of 32 threads have to be at work in each core, or the memory of that Mac waits
 CHEAPER = 0.95  # what a smaller block has to come to, beside the larger one: a near tie would hang on the last digit of BUSY
 FINEST = 32  # the output matrix and the token table
+
+
+def expert_block(c, bits, scales, text=False, *, by_role=False):
+    if bits == 8:
+        return 0
+    # A role override can leave the shared branch with a different block from the experts.
+    if by_role or text or scales == "fit" or getattr(c, "blocks", ()) or c.mixture.gate and c.mixture.bias:
+        block = (scales if isinstance(scales, dict) else by_matrix(scales, None, c, plain=not text))["expert_gate"]
+        for columns in (c.hidden, c.mixture.width):
+            check_width(columns, block)
+        return block
+    if isinstance(scales, dict):
+        scales = scales["expert_gate"]
+    if str(scales) not in ("32", "64", "128"):
+        raise Refused("With 4-bit experts, use --scales 32, 64 or 128.")
+    block = int(scales)
+    for columns in (c.hidden, c.mixture.width, c.shared_width):
+        check_width(columns, block, "Use a smaller --scales value that divides the width, or use --bits 8.")
+    return block
 
 
 def threads_a_row(rows, columns, cores=CORES):
@@ -75,14 +94,38 @@ def weights_a_scale(rows, columns):
     return best
 
 
-def by_matrix(scales, output, c):
+def scale_options(value):
+    word, *parts = value.split(",")
+    if word not in ("128", "64", "32", "fit", "row", "mixed"):
+        raise Unusable(f"The first word of --scales must be 128, 64, 32, fit, row or mixed (got {word!r}).")
+    overrides = {}
+    for part in parts:
+        role, colon, size = part.partition(":")
+        if not role or not colon:
+            raise Unusable(f"Give each --scales exception as ROLE:N (got {part!r}).")
+        if role in ("head", "embed"):
+            raise Unusable(f"Use --output-scales to set scales for {role}.")
+        if role in overrides:
+            raise Unusable(f"Give the role {role!r} only once in --scales.")
+        if size not in ("128", "64", "32", "row"):
+            raise Unusable(f"Use 128, 64, 32 or row for a --scales exception (got {part!r}).")
+        overrides[role] = weights_per_scale(size, role)
+    return word, overrides
+
+
+def by_matrix(scales, output, c, *, plain=False, overrides=None):
     """{role: weights a scale} for a decoder whose q, k and v lie in one matrix and gate and up in another, as this tool writes them.
     `scales` is the word behind --scales: fit, row, mixed, or a number that each layer takes as far as its widths allow; or spread, for --spread alone.
     `output` is the word for the output matrix and the token table: a number, or row."""
     linear = c.linear_heads * c.linear_value if c.linear_heads else 0  # the width of what a linear attention gives to `o`
     whole = {"q k v channel_gate": ((c.heads + 2 * c.kv_heads) * c.head_dim, c.hidden), "gate up": (2 * c.ffn, c.hidden), "o": (c.hidden, math.gcd(c.heads * c.head_dim, linear)), "down": (c.hidden, c.ffn)}
+    if getattr(c, "shared_layers", ()) and not c.blocks:
+        whole["down"] = c.hidden, math.gcd(c.ffn, c.shared_width)
     if getattr(c, "blocks", ()):
-        whole = {"up": (c.ffn, c.hidden), "down": (c.hidden, c.ffn)}
+        width = c.shared_width if "E" in c.blocks else c.ffn
+        if "-" in c.blocks:
+            width = math.gcd(width, c.ffn)
+        whole = {"up": (width, c.hidden), "down": (c.hidden, width)}
         widths = []
         if "*" in c.blocks:
             whole["q k v"] = c.joined, c.hidden
@@ -96,11 +139,54 @@ def by_matrix(scales, output, c):
         whole["channels z"] = c.channels, c.hidden
     elif c.conv_layers:
         whole["abc"] = 3 * c.hidden, c.hidden
+    if getattr(c, "parts", ()):
+        from .condition import matrix_sizes
+        whole = matrix_sizes(c)
+    experts = "expert_gate expert_up expert_down"
+    groups = (*whole, experts) if getattr(c, "mixture", None) else tuple(whole)
+    selected = checked_overrides(overrides, groups, c) if overrides else {}
     number = lambda role, shape: weights_a_scale(*shape) if scales in ("fit", "spread") else largest(shape[1], int(scales)) if scales not in ("row", "mixed") else weights_per_scale(scales, role)
     made = {role: number(role, shape) for names, shape in whole.items() for role in names.split() if role != "channel_gate" or c.channel_gates}
+    if getattr(c, "mixture", None):
+        width = math.gcd(c.hidden, c.mixture.width)
+        if scales == "fit" and plain:
+            for columns in (c.hidden, c.mixture.width):
+                check_width(columns, FINEST)
+            block = largest(width)
+        else:
+            block = 0 if scales in ("fit", "row", "mixed", "spread") else largest(width, int(scales))
+        made |= dict.fromkeys(experts.split(), block)
     if scales == "spread":  # a spread hidden state needs one scale a row alone in what reads it, see spread.py
         made |= {role: 0 for role in made if role not in ("o", "down")}
+    made.update((role, block) for role, block in selected.items() if role in made)
     return made | dict.fromkeys(("head", "embed"), 0 if output == "row" else largest(c.hidden, int(output or FINEST)))
+
+
+def checked_overrides(overrides, groups, c):
+    from .read_hf import shapes
+
+    # Joined roles can be absent, and one role can have different widths across layers.
+    grouped = {role: group for group in map(str.split, groups) for role in group}
+    widths = {}
+    for name, shape in shapes(c).items():
+        role = name.rpartition(".")[2]
+        if role in grouped:
+            widths.setdefault(role, set()).add(shape[-1])
+    selected = {}
+    for role, block in overrides.items():
+        if role not in widths:
+            names = ", ".join(sorted(widths))
+            raise Unusable(f"The --scales role {role!r} is unknown for this model, which has {names}.")
+        group = grouped[role]
+        if role in selected and block != selected[role]:
+            joined = ", ".join(part for part in group if part in widths)
+            raise Unusable(f"The --scales roles {joined} share one matrix and need the same scale size.")
+        selected.update(dict.fromkeys(group, block))
+    for role, block in overrides.items():
+        for width in sorted({width for part in grouped[role] for width in widths.get(part, ())}):
+            if block and width % block:
+                raise Unusable(f"The --scales exception {role}:{block} does not divide the matrix width of {width}.")
+    return selected
 
 
 def scale_bytes(shapes, scales):
@@ -139,11 +225,15 @@ def check_size(c, shapes, passes, tied, a):
     raise Refused(f"{reason} Even one scale per row is too many. Choose a smaller model.")
 
 
-def in_words(scales, table=4, output=4):
+def in_words(scales, table=4, output=4, overrides=()):
     """The number that most matrices take, and those that take another. A token table or an output matrix of 8 bits has a scale a row."""
-    roles = [role for role in scales if {"embed": table, "head": output}.get(role, 4) == 4]
+    roles = [role for role in scales if not role.startswith("expert_") and {"embed": table, "head": output}.get(role, 4) == 4]
     names = {"head": "output matrix", "embed": "token table"}
     most = max(roles, key=lambda role: ([scales[r] for r in roles].count(scales[role]), scales[role]))
     name = lambda n: f"one 16-bit scale for {n} weights" if n else "one 32-bit scale a row"
-    others = "; ".join(f"{', '.join(names.get(r, r) for r in roles if scales[r] == n)}: {n or 'one 32-bit scale a row'}" for n in SIZES + (0,) if n != scales[most] and n in map(scales.get, roles))
-    return name(scales[most]).removeprefix("one ") + (f" ({others})" if others else "")
+    shown = {scales[role] for role in roles if role in overrides or scales[role] != scales[most]}
+    others = [f"{', '.join(names.get(r, r) for r in roles if scales[r] == n)}: {n or 'one 32-bit scale a row'}" for n in SIZES + (0,) if n in shown]
+    if any(role.startswith("expert_") for role in overrides):
+        experts = [role for role in scales if role.startswith("expert_")]
+        others.append(f"{', '.join(experts)}: {scales[experts[0]] or 'one 16-bit scale a row'}")
+    return name(scales[most]).removeprefix("one ") + (f" ({', '.join(others)})" if others else "")

@@ -298,8 +298,16 @@ class Check(unittest.TestCase):
             source = Path(folder) / "source.litertlm"
             write_tiny_file(source)
             weights_inside(source, old, notes={"backend_constraint": "gpu"})
-        done = subprocess.run([sys.executable, "-B", HERE.parent / "fast.py", "file", old, new, "--threads", "2", "--no-gpu"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        args = [sys.executable, "-B", HERE.parent / "fast.py", "file", old, new, "--threads", "2"]
+        done = subprocess.run([*args, "--path", "metal"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         self.assertEqual((done.returncode, new.exists(), new.with_name("gpu_only_fast.unchecked.litertlm").exists()), (1, False, True), done.stdout)
+        self.assertIn("gpu_only_fast.unchecked.litertlm --gpu", done.stdout)
+        for option in ("--no-gpu", "--no-test"):
+            target = self.new(option)
+            skipped = subprocess.run([*args[:5], target, *args[6:], option], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            self.assertEqual((skipped.returncode, target.exists()), (0, True), skipped.stdout)
+            self.assertIn("No GPU has run", skipped.stdout.splitlines()[-1])
+            self.assertTrue(skipped.stdout.strip().endswith(f"{target} --gpu"))
         self.assertIn("answers   not run", done.stdout)
         self.assertIn("only a GPU may run this file", done.stdout)
         self.assertNotIn("FAILED", done.stdout)

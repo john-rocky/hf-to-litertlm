@@ -5,12 +5,14 @@ replaced by a random one of low rank that is known by its name. Arithmetic defau
 a runtime without a kernel for it does; `kernels` may hold functions that stand for such kernels.
 """
 import zlib
+from copy import copy
 
 import numpy as np
 
 from . import progress
 from .errors import Refused
 from .graph import erf
+from .half_products import mixed
 from .moe import MOE, mixture, one_hot, top
 from .lengths import settled
 from .old_graph import constant
@@ -34,6 +36,11 @@ class StandIn:
     def times(self, x):
         return projection(x @ self.columns, self.rows)
 
+    def astype(self, dtype):
+        result = copy(self)
+        result.columns, result.rows = self.columns.astype(dtype), self.rows.astype(dtype)
+        return result
+
     def take(self, rows):
         return self.rows[rows] @ self.columns.T
 
@@ -52,6 +59,9 @@ class Stacked:
             projection(x @ m.columns, m.rows[at : at + n], result[..., first:first+n])
             first += n
         return result
+
+    def astype(self, dtype):
+        return Stacked([(m.astype(dtype), at, n) for m, at, n in self.parts])
 
 
 def gain(name, count):
@@ -97,6 +107,9 @@ def run(graph, inputs, weights, kernels=None, watch=None, keep=True, body=False,
     `copied`: id() of the operators that the new graph has as they are. An activation may be built into them. Elsewhere only a matrix product may include ReLU.
     Check other activations explicitly. A comparison at small inputs could miss a cut at a large value.
     """
+    products = not body and mixed(graph) and not graph.model.copy_casts
+    narrow = {o.inputs[1] for o in graph.operators if o.kind == "FULLY_CONNECTED" and o.inputs[0].type == "FLOAT16"} if products else set()
+    single = single or products
     values = {id(t): v for t, v in zip(graph.inputs, inputs, strict=True)}
     rounded = set()
     # The triangular selector for a history row is relu(1 - abs(index - position)).
@@ -119,6 +132,8 @@ def run(graph, inputs, weights, kernels=None, watch=None, keep=True, body=False,
         if id(tensor) in values:
             if callable(values[id(tensor)]):
                 values[id(tensor)] = values[id(tensor)]()
+            if products and tensor.type == "FLOAT32" and isinstance(values[id(tensor)], np.ndarray):
+                values[id(tensor)] = values[id(tensor)].astype("f4", copy=False)
             return values[id(tensor)]
         x = weights(tensor)
         if x is None:
@@ -127,6 +142,10 @@ def run(graph, inputs, weights, kernels=None, watch=None, keep=True, body=False,
             if int(np.prod(tensor.shape)) > (1 << 24 if id(tensor) in tables else 1 << 20):
                 raise Refused(f"The graph holds a matrix, {tensor.name}, whose part in the model this tool does not know.")
             x = tensor.values().astype(np.float32 if single and number_type(tensor) == np.float64 else number_type(tensor))
+        if products and isinstance(x, (StandIn, Stacked)):
+            x = x.astype("f2" if tensor in narrow else "f4")
+        if products and isinstance(x, np.ndarray) and x.dtype.kind == "f":
+            x = x.astype("f2" if tensor in narrow or tensor.type == "FLOAT16" else "f4", copy=False)
         if count and isinstance(x, np.ndarray):
             count(x)
         values[id(tensor)] = x
@@ -151,7 +170,9 @@ def run(graph, inputs, weights, kernels=None, watch=None, keep=True, body=False,
         for t, v in zip(o.outputs, out if isinstance(out, (list, tuple)) else [out], strict=True):
             if not fits(t, v.shape, body):
                 raise Refused(f"The graph contradicts itself: {o.kind} makes {list(v.shape)} where {list(t.shape)} is written.")
-            if single and v.dtype == np.float64:
+            if products and t.type == "FLOAT16":
+                v = v.astype("f2", copy=False)
+            elif single and v.dtype == np.float64:
                 v = v.astype("f4")
             # Merely moving a rounded result cannot change any of its bits.
             if half_width and not (o.kind in ("RESHAPE", "TRANSPOSE", "SLICE", "SQUEEZE", "EXPAND_DIMS")

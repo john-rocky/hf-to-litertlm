@@ -470,20 +470,22 @@ class EditInPlace(unittest.TestCase):
             return {"task": (True, "yes"), "chances": (True, [score])}, None, {"name": "GPU", "software": software}
 
         self.enterContext(mock.patch.object(check_answers, "_ask", ask))
-        for i, (gpu, software, value, code, suffix) in enumerate((
-            (False, False, -1., 1, ".unchecked"), (True, True, -1., 1, ".unchecked"),
-            (True, False, -1., 0, ""), (True, False, -2., 1, ".failed"),
+        self.enterContext(mock.patch("fast.check_opens.check_opens", return_value=Line(None, "no GPU here", {})))
+        for i, (option, software, value, code, suffix) in enumerate((
+            ([], False, -1., 1, ".unchecked"), (["--no-gpu"], False, -1., 0, ""), (["--gpu"], True, -1., 1, ".unchecked"),
+            (["--gpu"], False, -1., 0, ""), (["--gpu"], False, -2., 1, ".failed"),
         )):
+            gpu, skipped = option == ["--gpu"], option == ["--no-gpu"]
             new = self.at / f"on_gpu{i}.litertlm"
             report = new.with_suffix(".json")
-            a = parser.parse_args(["file", str(old), str(new), "--in-place", "--gpu" if gpu else "--no-gpu", "--json", str(report)])
-            with self.subTest(gpu=gpu, software=software, value=value):
+            a = parser.parse_args(["file", str(old), str(new), "--in-place", *option, "--json", str(report)])
+            with self.subTest(option=option, software=software, value=value):
                 states.reset_mock()
                 self.assertEqual(a.run(a), code)
                 states.assert_called_once()
                 path = new.with_suffix(suffix + ".litertlm")
                 self.assertTrue(path.exists())
-                result = check.test_report(old, path, gpu=gpu, no_gpu=not gpu, tell=lambda _: None)
+                result = check.test_report(old, path, gpu=gpu, no_gpu=skipped, tell=lambda _: None)
                 self.assertEqual(states.call_count, 2)
                 self.assertEqual((result["exit"], result["finished"]), (code, suffix != ".unchecked"))
                 if suffix == ".unchecked":

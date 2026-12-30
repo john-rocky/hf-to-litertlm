@@ -22,7 +22,8 @@ from fast import by_inputs, metadata, pack, quantize, spread, text_inputs
 from fast.check_agreement import next_scores
 from fast.check_file import File
 from fast.check_products import Products
-from fast.check_rounding import compare_with_original, stored_by_place
+from fast.check_rounding import compare_with_original
+from fast.product_places import stored_by_place
 from fast.check_spread import wrong_matrices
 from fast.decoder import write_graph
 from fast.errors import Differs, Refused

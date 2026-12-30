@@ -7,6 +7,19 @@ from . import precision
 from .container import Container
 from .names import FAILED, WAITING
 
+# What begins behind a line of the test and can take minutes. Nothing is printed while it runs, so it is said before.
+NEXT = {
+    "scores": "spread: the original reads some tokens in both coordinates",
+    "spread": "weights: every number of the file is compared with the original's",
+    "numbers": "weights: every number of the file is compared with the original's",
+    "kernels": "logits: the new graph is compared with a plain decoder, layer by layer",
+    "control": "limits: the scores of every attention are looked at",
+    "prompts": "agreement: the original itself reads a short text, in numbers of 32 bits",
+    "agreement": "answers: the released runtime does some small tasks on this CPU",
+    "products": "texts: the original and the numbers of the file read short texts in 20 kinds",
+    "texts": "answers: the released runtime does some small tasks on this CPU",
+}
+
 
 def runtime():
     """The command of the runtime, in the version that the test has used."""
@@ -23,7 +36,9 @@ def quoted(path):
 
 def try_it(new, old=None):
     """How to talk to the file, and how to time it, beside the old one if there is one."""
-    yield f'talk to it  {runtime()} run {quoted(new)} --prompt "Hello"'
+    gpu = Path(new).is_file() and any(precision.gpu_only(s.items.get("backend_constraint")) for s in Container(new).sections)
+    backend = " --backend gpu" if gpu else ""
+    yield f'talk to it  {runtime()} run {quoted(new)}{backend} --prompt "Hello"'
     if old is None:
         yield f"time it     {runtime()} benchmark {quoted(new)} --backend gpu"
     else:
@@ -52,19 +67,36 @@ def own_name(path):
 
 
 def after_a_test(old, new, on_a_gpu):
-    """The lines behind a test that has passed. A file that asks a GPU for other numbers than the old one keeps its name until a GPU has answered."""
-    name = own_name(new)
-    if name and not on_a_gpu and _asks(old) != _asks(new):
-        yield "unchecked   a CPU can not show what this file changes; add --gpu on a machine with the GPU that it is for"
+    """The lines behind a test that has passed. A file that asks a GPU for other numbers than the old one keeps its name until a GPU has answered.
+    `old` can be the folder of the original model. Then only products in 16 bits wait for a GPU, because a CPU computes them in 32."""
+    name, folder = own_name(new), Path(old).is_dir()
+    if name and not on_a_gpu and (_half_products(new) if folder else _asks(old) != _asks(new)):
+        what = "computes this file's large products in 32 bits" if folder else "can not show what this file changes"
+        yield f"unchecked   a CPU {what}; add --gpu on a machine with the GPU that it is for"
         return
     if name and name.exists():
         yield f"its name    {quoted(name)} is another file already; give this one a name of its own, so that neither is lost"
         name = None
     elif name:
         yield f"rename it   mv -n {quoted(new)} {quoted(name)}"
-    yield from try_it(name or new, old)
+    yield from try_it(name or new, None if folder else old)
 
 
 def _asks(path):
     """The numbers that a file asks a GPU to compute in."""
     return [s.items.get(precision.NOTE) for s in Container(path).sections if s.kind == "TFLiteModel"]
+
+
+def _half_products(path):
+    return any(s.items.get("products") == "fp16" for s in Container(path).sections)
+
+
+def say_what_is_usual(found):
+    """The floor is a choice, set well below what right files of small models reach."""
+    if found.get("places"):
+        print(f"{'':18}that is {found['same'] / found['places']:.0%}. Small models usually have about 70 % with --bits 4 and 90 % with --bits 8, "
+              f"which makes a larger file; below {found['floor']:.0%} the file fails")
+
+
+def say_next(what):
+    print(f"next      {what}; with a large model this takes minutes", flush=True)

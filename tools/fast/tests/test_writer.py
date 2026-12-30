@@ -318,7 +318,8 @@ def found(fault):
 class Writer(unittest.TestCase):
     def test_every_setting_is_in_the_search(self):
         listed = {name for values in MODELS.values() for settings in values for name in settings}
-        self.assertEqual({f.name for f in fields(Config)}, {*SIZES, *listed, "max_timescale"})
+        # activation_note tells a GPU how to compute. Without experts no operator depends on it.
+        self.assertEqual({f.name for f in fields(Config)}, {*SIZES, *listed, "max_timescale", "activation_note"})
         self.assertEqual({f.name for f in fields(Form)}, set(CHOICES))
 
     def test_what_prompt_and_decode_share(self):
@@ -337,7 +338,9 @@ class Writer(unittest.TestCase):
         self.assertEqual(settings, set(VALUES), "settings that no case has")
         ways = {(side, part, getattr(form, part)) for case in cases for side, form in enumerate(forms_of(case.form)) for part in CHOICES}
         every = {(side, part, way) for side in (0, 1) for part, known in CHOICES.items() for way in known}
-        self.assertEqual(ways, every - {(0, "attention", "rows")}, "ways that no case has")
+        # A prompt has no single row, and products in 16 bits are for block schedules (test_half_products.py).
+        never = {(0, "attention", "rows"), (0, "products", "fp16"), (1, "products", "fp16")}
+        self.assertEqual(ways, every - never, "ways that no case has")
 
     def test_faults(self):
         with ProcessPoolExecutor(JOBS) as pool:

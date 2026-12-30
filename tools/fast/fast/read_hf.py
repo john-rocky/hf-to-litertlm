@@ -1,6 +1,6 @@
 """Reads an original model as Hugging Face keeps it: config.json and safetensors files. Needs no torch.
 
-    original = read_model(folder, context)      original.config, original.weights {name: Weight}, original.vectors {name: Vector}
+    original = read_model(folder, context)      original.config, original.weights {name: Weight or Bank}, original.vectors {name: Vector}
 
 What config.json means is settled in hf_config.py. Here the checkpoint has to hold exactly the weights of the decoder that it describes: a
 tensor that is missing, one of another shape and one that nobody asked for all end the work with one sentence.
@@ -13,6 +13,7 @@ from pathlib import Path
 import numpy as np
 
 from .errors import Refused, Unusable
+from .expert_weights import Bank
 from .hf_config import DECODERS, ENDS, LAYER, factors, language_part, notes, passes, to_config
 from .pack import JOINED
 from .record import Config, Matrix
@@ -23,6 +24,7 @@ ELEMENT_BYTES = {"BOOL": 1, "F8_E4M3": 1, "F8_E5M2": 1, "BF16": 2, "F16": 2, "F3
 ELEMENT_BYTES.update({f"{kind}{bits}": bits // 8 for kind in ("I", "U") for bits in (8, 16, 32, 64)})
 ONE, INDEX = "model.safetensors", "model.safetensors.index.json"
 ADAPTER = "adapter_config.json", "adapter_model.safetensors"
+BANKS = "expert_gate", "expert_up", "expert_down"
 
 
 @dataclass(frozen=True)
@@ -60,9 +62,10 @@ SMALLEST = np.finfo("f4").tiny
 def without_dust(x):
     """Numbers below the smallest normal 32 bit float become 0, as they do on a GPU. Whole channels of LFM2.5-2.6B are such numbers, and with
     them a CPU needs fifty times as long for a product."""
-    dust = np.abs(x) < SMALLEST
+    dust = (x > -SMALLEST) & (x < SMALLEST)
     dust &= x != 0
-    return np.where(dust, np.float32(0), x) if dust.any() else x
+    x[dust] = 0
+    return x
 
 
 class Weight:
@@ -92,7 +95,12 @@ class Weight:
     def read(self, start, count):
         columns = self.shape[-1]
         x = np.fromfile(self.path, self.kind, count * columns, offset=self.offset + start * columns * np.dtype(self.kind).itemsize)
-        x = (x.astype("<u4") << 16).view("<f4") if self.brain else x.astype("<f4")
+        if self.brain:
+            x = x.astype("<u4")
+            x <<= 16
+            x = x.view("<f4")
+        else:
+            x = x.astype("<f4", copy=False)
         x = without_dust(x)
         return (x if self.factor == 1 else x * self.factor).reshape(count, columns)
 
@@ -121,6 +129,7 @@ class Rate(Vector):
     """The negative rate, computed once from the author's logarithm."""
 
     def codes(self, start, count):
+        # In 64 bits, then rounded: the 32-bit exponential of numpy ends differently on other processors.
         with np.errstate(over="ignore"):
             values = np.frombuffer(super().codes(start, count), "<f4")
             rate = (-np.exp(values.astype("f8"))).astype("<f4")
@@ -216,7 +225,7 @@ def check_index(file, header, listed):
         raise Refused(f"{wrong} lies in {file}, and the index or another file says otherwise. Download the model again.")
 
 
-def read_tensors(folder, files=None, listed=None):
+def read_tensors(folder, files=None, listed=None, *, keep_rotary=False):
     """{tensor: (path, type, shape, place)} over all files of the checkpoint."""
     files, tensors = files or weight_files(folder), {}
     if listed is None and files != [ONE]:
@@ -228,6 +237,8 @@ def read_tensors(folder, files=None, listed=None):
             if k in tensors:
                 raise Refused(f"{k} lies in {name}, and the index or another file says otherwise. Download the model again.")
             tensors[k] = (folder / name, *x)
+    if keep_rotary:
+        return tensors
     return {k: x for k, x in tensors.items() if not k.endswith("rotary_emb.inv_freq")}  # old files keep these numbers, and nobody reads them
 
 
@@ -255,7 +266,26 @@ def shapes(c):
         return ends | nemotron.shapes(c)
     shared = norms | {role: layer[role] for role in ("gate", "up", "down")}  # the norms and the feed-forward part are the same in all layers
     other = shared | (linear_shapes(c) if c.linear_heads else {"abc": (3 * c.hidden, c.hidden), "filter": (c.hidden, c.conv_length), "o": (c.hidden, c.hidden)})
-    return ends | {f"{i}.{role}": shape for i in range(c.layers) for role, shape in (other if i in c.conv_layers else layer).items()}
+    all_sizes = ends | {f"{i}.{role}": shape for i in range(c.layers) for role, shape in (other if i in c.conv_layers else layer).items()}
+    if c.mixture:
+        n, h, f = c.mixture.experts, c.hidden, c.mixture.width
+        own = dict(expert_router=(n, h), expert_gate=(n, f, h), expert_up=(n, f, h), expert_down=(n, h, f))
+        if not c.mixture.gate:
+            del own["expert_gate"]
+        if c.mixture.bias:
+            own["expert_bias"] = (n,)
+        for i in c.expert_layers:
+            all_sizes.update({f"{i}.{role}": shape for role, shape in own.items()})
+            width = c.shared_width or c.ffn
+            for role in ("gate", "up", "down"):
+                name = f"{i}.{role}"
+                if i not in c.shared_layers or role == "gate" and not c.mixture.gate:
+                    del all_sizes[name]
+                else:
+                    all_sizes[name] = (h, width) if role == "down" else (width, h)
+        for i in c.gated_shared:
+            all_sizes[f"{i}.shared_gate"] = (1, h)
+    return all_sizes
 
 
 def linear_shapes(c):
@@ -265,21 +295,36 @@ def linear_shapes(c):
     return own | dict(filter=(c.channels, 4), a_bias=(heads,), a_log=(heads,), out_norm=(c.linear_value,))
 
 
-def place(name, sizes, kind):
+def place(name, sizes, kind, expert=0, fused=None, head_dim=None):
     """(tensor, its first row that belongs to the weight, the shape that the whole tensor has to have, how many rows stand together: see Weight)"""
     if kind is DECODERS["nemotron_h"]:
         from . import nemotron
 
-        return nemotron.place(name, sizes)
+        return nemotron.place(name, sizes, expert)
     i, _, role = name.rpartition(".")
     if not i:
         return {**ENDS, **kind.tensors}[name], 0, sizes[name], 0
+    if role in BANKS:
+        n, rows, width = sizes[name]
+        part = role.removeprefix("expert_")
+        base = f"model.layers.{i}.mlp.experts."
+        if fused is None:
+            fused = kind is not DECODERS["minicpm5_moe"]
+        if isinstance(fused, set):
+            fused = i in fused
+        if not fused:
+            return f"{base}{expert}.{part}_proj.weight", 0, (rows, width), 0
+        if part == "down" or f"{i}.expert_gate" not in sizes:
+            return base + part + "_proj", expert * rows, (n, rows, width), 0
+        return base + "gate_up_proj", (2 * expert + (part == "up")) * rows, (n, 2 * rows, width), 0
     if f"{i}.filter" in sizes:  # a layer without an ordinary attention
         rows, *more = sizes[name]
         return f"model.layers.{i}.{ {**LAYER, **kind.tensors, **kind.other}[role] }", 0, (rows, 1, *more) if role == "filter" else sizes[name], 0
     if role in kind.by_head:
-        run = sizes[f"{i}.qn"][0]
+        run = head_dim or sizes.get(f"{i}.qn", (kind.head_dim,))[0]
         return f"model.layers.{i}.{ {**LAYER, **kind.tensors}[kind.by_head[0]] }", run * kind.by_head.index(role), (2 * sizes[name][0], *sizes[name][1:]), run
+    if kind is DECODERS["minicpm5_moe"] and f"{i}.expert_router" in sizes and role in ("gate", "up", "down"):
+        return f"model.layers.{i}.mlp.shared_experts.{role}_proj.weight", 0, sizes[name], 0
     for one, tensor in kind.joined.items():
         if role in JOINED[one]:
             rows = [sizes[f"{i}.{part}"][0] for part in JOINED[one]]
@@ -300,9 +345,9 @@ class Checkpoint:
         self.tensors, self.names, self.used = {}, {}, set()
         for name, entry in (read_tensors(folder) if tensors is None else tensors).items():
             begin = next((x for x in self.begin if name.startswith(x)), None)
-            if begin is None and name.startswith(others):
-                continue
             tensor = name if begin is None else self.begin[begin] + name[len(begin) :]
+            if tensor.startswith(others) or tensor.removeprefix("model.").startswith(others):
+                continue
             if kind is DECODERS["lfm3"]:
                 tensor = tensor.replace(".self_attn.g_proj.", ".self_attn.gate_proj.")
             if tensor in self.tensors:
@@ -331,21 +376,35 @@ class Checkpoint:
         if left := sorted(set(self.tensors) - self.used):
             raise Refused(f"The checkpoint holds {len(left)} tensors that such a decoder does not have, such as {self.name(left[0])}.")
 
+    def fused_experts(self):
+        fused, separate = set(), set()
+        for name in self.tensors:
+            layer, _, part = name.removeprefix("model.layers.").partition(".mlp.experts.")
+            if part in ("gate_up_proj", "up_proj", "down_proj"):
+                fused.add(layer)
+            elif part.partition(".")[0].isdecimal():
+                separate.add(layer)
+        if both := fused & separate:
+            raise Refused(f"Layer {min(both)} mixes fused tensors with individual experts, so use one layout within that layer.")
+        return fused
 
-def read_settings(folder, context=None):
+
+def read_settings(folder, context=None, count=None):
     """(config.json of the decoder, the model that it is a part of or None, its Config). Needs no weights."""
     c, whole = language_part(read_json(Path(folder), "config.json"))
-    config = to_config(c, context)
-    if c["model_type"] == "qwen3_5_moe_text":
-        raise Refused("This tool cannot write Qwen 3.5 expert weights. Use a dense checkpoint.")
-    return c, whole, config
+    return c, whole, to_config(c, context, count)
 
 
-def read_model(folder, context=None):
-    c, whole, config = read_settings(folder, context)
+def read_model(folder, context=None, count=None):
+    c, whole, config = read_settings(folder, context, count)
     kind = DECODERS[c["model_type"]]
-    factor, checkpoint = factors(c), Checkpoint(Path(folder), kind, whole)
+    tensors = read_tensors(Path(folder), keep_rotary=True) if config.blocks and config.mixture else None
+    factor, checkpoint = factors(c), Checkpoint(Path(folder), kind, whole, tensors)
+    if config.parts:
+        from .condition import prepare
+        return prepare(config, checkpoint, Path(folder))
     sizes, tied, found = shapes(config), c.get("tie_word_embeddings", kind.tied), {}
+    fused = checkpoint.fused_experts() if config.mixture else False
     if tied:
         checkpoint.tie(sizes["embed"], kind.tensors.get("embed", ENDS["embed"]))
     own = config.layers // passes(c)  # the layers that the checkpoint holds; the weights of a further pass are the same ones
@@ -354,8 +413,13 @@ def read_model(folder, context=None):
         if layer and int(layer) >= own:
             found[name] = found[f"{int(layer) % own}.{role}"]
             continue
+        if role in BANKS:
+            found[name] = Bank(checkpoint.weight(*place(name, sizes, kind, e, fused), shape[1:]) for e in range(shape[0]))
+            continue
         where = "embed" if name == "head" and tied else name
-        found[name] = checkpoint.weight(*place(where, sizes, kind), shape, factor.get(role, 1.0))
+        found[name] = checkpoint.weight(*place(where, sizes, kind, head_dim=config.head_dim), shape, factor.get(role, 1.0))
+        if role == "expert_bias" and found[name].kind != NUMBERS["F32"]:
+            raise Refused(f"Store {found[name].name} in F32.")
     checkpoint.check_all_used()
     if tied and found["head"].factor == found["embed"].factor:
         found["head"] = found["embed"]
@@ -386,7 +450,8 @@ def read_head(source, shape):
     kind = DECODERS.get(c.get("model_type"))
     ties = {v for d in (outer, c) if (v := d.get("tie_word_embeddings")) is not None}
     if len(ties) > 1:
-        raise Refused("The outer and text model settings disagree on whether the output weights share the token table. Use a checkpoint with consistent tie_word_embeddings settings.")
+        raise Refused("The outer and text model settings disagree on whether the output weights share the token table. "
+                      "Use a checkpoint with consistent tie_word_embeddings settings.")
     listed = read_index(folder) if (folder / INDEX).is_file() and source.read != [ONE] else None
     names = listed
     if listed is None:
@@ -413,6 +478,7 @@ def read_head(source, shape):
             raise Refused(f"{file} is missing {name}, which {INDEX} lists there. Use the index and shards from the same checkpoint revision.")
     size = (c.get("vocab_size", shape[0]), c.get("hidden_size", shape[1]))
     if size != shape or tuple(names[name][1]) != shape:
-        raise Refused(f"OLD expects output weights of shape {shape}, the checkpoint declares {size}, and {name} has shape {tuple(names[name][1])}. Use --original with the checkpoint that produced OLD.")
+        raise Refused(f"OLD expects output weights of shape {shape}, the checkpoint declares {size}, and {name} has shape {tuple(names[name][1])}. "
+                      "Use --original with the checkpoint that produced OLD.")
     factor = factors(c).get("head", 1.0) if kind else 1.0
     return weight_at(name, (folder / file, *names[name]), 0, shape, shape, factor)

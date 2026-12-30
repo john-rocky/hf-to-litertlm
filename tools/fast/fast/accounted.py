@@ -90,17 +90,72 @@ def check_rounding(flow, graph, step):
     if flow.tensors[step.inputs[0]].type == "FLOAT32" and flow.tensors[step.outputs[0]].type == "FLOAT16":
         if flow.outputs.keys().isdisjoint(flow.forward(step.outputs)[2]):
             return
+        products = "FULLY_CONNECTED", "custom operator moe"  # products.fp16 rounds what goes into them; check_half.py looks at each of these places
+        if all(s.kind in products and flow.tensors[s.outputs[0]].type == "FLOAT16" for s in flow.readers[step.outputs[0]]):
+            return
         raise Refused(f"The graph {graph} rounds intermediate values to 16 bits with CAST. The new graph would skip that rounding. Keep the original file.")
 
 
-def check(model, front=None):
+def check(model, front=None, container=None):
     """Raises Refused for a model with an operator on the hidden state, on q, k and v, on a cache or on the scores that belongs to no part."""
-    for name in model.signature_names:
-        from .experts import branches
+    from .experts import branches
+    from .recurrent import last_token, token_blocks
 
-        call = model.signature(name)
-        copied = {o for part in branches(call) for o in part.operators}
-        _check(name, Flow(call), copied, front and front.operators(call))
+    decode = model.signature("decode")
+    padding = set() if token_blocks(decode) else None
+    if padding is not None and container and not any(op.kind == "custom operator moe" for op in decode.graph.operators):
+        from .empty_places import written_there
+
+        token, named = written_there(container)
+        if named and token is not None:
+            padding.add(token)
+    calls = {name: model.signature(name) for name in model.signature_names}
+    copied = {name: last_token(call, padding) | {o for part in branches(call) for o in part.operators} for name, call in calls.items()}
+    for name, call in calls.items():
+        flow = Flow(call)
+        if padding is not None:
+            _token_numbers(name, flow, call, *padding)
+        _check(name, flow, copied[name], front and front.operators(call))
+
+
+def _token_numbers(graph, flow, call, padding):
+    """A graph may leave the padding token out of its linear blocks by its number. The new graph treats tokens by their number nowhere else,
+    and the proof, which draws its tokens, would hardly meet the one that an old graph treats in another way."""
+    from . import gated_delta, short_conv
+
+    operators = call.graph.operators
+    makers = {t: o for o in operators for t in o.outputs}
+    flags = {o.inputs[6] for o in operators if o.kind == gated_delta.NAME and len(o.inputs) == 7}
+    linear = set()  # the operators inside the blocks, and the products that put a block's own flag in front of its convolution
+    for o in operators:
+        if o.kind in (gated_delta.NAME, short_conv.NAME):
+            linear.update(map(id, call.graph.model.graph(o.body).operators))
+        row = makers.get(o.inputs[0]) if o.kind == short_conv.NAME else None
+        mask = makers.get(row.inputs[1]) if row and row.kind == "MUL" else None
+        if mask and mask.kind == "RESHAPE" and mask.inputs[0] in flags:
+            linear.add(id(row))
+    hidden = hidden_values(flow)[0] | flow.forward([x for name, x in flow.inputs.items() if name.startswith("kv_cache_")])[2]
+    tokens, known, tables = {flow.inputs["tokens"]}, set(), set()  # the numbers themselves, all that tells something about them, and what they are looked up in
+    for s in flow.steps:
+        if tokens.intersection(s.inputs):
+            table, kind = s.inputs[LOOKUPS[s.kind]] if s.kind in LOOKUPS else None, flow.tensors[s.outputs[0]].type
+            whole = kind.startswith("INT")
+            if table not in tokens | {None} and not whole and len(flow.tensors[table].shape) == 2 and tables <= {table}:
+                tables.add(table)  # the token table. A second list with something for each token would tell tokens apart
+                continue
+            # A list of other token numbers has to be one that token_indices reads: a constant with one axis.
+            listed = table in tokens or table in flow.fixed and len(flow.tensors[table].shape) == 1
+            if whole and (listed or s.kind in ("RESHAPE", "SQUEEZE", "EXPAND_DIMS") or s.kind == "CAST" and kind in ("INT32", "INT64")):
+                tokens.update(s.outputs)
+                continue
+            others = set(s.inputs) - tokens
+            if s.kind not in ("EQUAL", "NOT_EQUAL") or not others <= flow.fixed or any(np.any(flow.values(x) != padding) for x in others):
+                raise Refused(f"The graph {graph} tells other tokens apart than its padding token ({padding}) by their number ({s.kind}). The new graph would not. Keep the original file.")
+            known.update(s.outputs)
+        elif known.intersection(s.inputs) and id(s.operator) not in linear:
+            if hidden.intersection(s.inputs) - known:
+                raise Refused(f"The graph {graph} changes what it computes for the padding token ({padding}) outside its linear attention ({s.kind}). The new graph would not. Keep the original file.")
+            known.update(s.outputs)
 
 
 def _check(graph, flow, copied=(), front=None):

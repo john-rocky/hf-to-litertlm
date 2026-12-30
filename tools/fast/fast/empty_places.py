@@ -29,6 +29,29 @@ def fact(container, skim):
     )
 
 
+def unnamed(container, decode):
+    """The sentence for a new graph, which knows the empty places by the mask, where the old single-token graph leaves out a token that the file does not name."""
+    from . import gated_delta, short_conv
+
+    operators = decode.graph.operators
+    makers = {t: o for o in operators for t in o.outputs}
+
+    def left_out(flag):
+        while (o := makers.get(flag)) and o.kind in ("RESHAPE", "CAST"):
+            flag = o.inputs[0]
+        if o and o.kind == "NOT_EQUAL" and o.inputs[0] is decode.inputs.get("tokens") and constant(decode.graph, o.inputs[1]) and (numbers := o.inputs[1].values()).size == 1:
+            return int(numbers.reshape(-1)[0])
+
+    # A flag enters the block of linear attention, or multiplies what enters its convolution.
+    flags = [o.inputs[6] for o in operators if o.kind == gated_delta.NAME and len(o.inputs) == 7]
+    flags += [x for o in operators if o.kind == short_conv.NAME and (row := makers.get(o.inputs[0])) and row.kind == "MUL" for x in row.inputs]
+    tokens = set(map(left_out, flags)) - {None}
+    if not tokens or written_there(container)[1]:
+        return None
+    return (f"The linear attention of this file leaves out the token {min(tokens)}, and the file names no padding token (pad_token). "
+            "The new graph takes this token like any other, so the replies to a text that holds it can differ.")
+
+
 def known_by(skim):
     """The token by which a prompt graph knows an empty place, or None if it does not compare its tokens with one."""
     for name, call in skim.signatures.items():

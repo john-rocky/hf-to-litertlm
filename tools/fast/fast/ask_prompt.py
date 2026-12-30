@@ -4,8 +4,10 @@ import re
 from pathlib import Path
 
 from .errors import Unusable
+from .recall import CHATS
 
-TOKENS, COPY_TOKENS = 1024, 160
+TOKENS, COPY_TOKENS, CHAT_TOKENS = 1024, 160, 80
+BAD_CHAT = "Use a template that accepts alternating user and assistant messages and keeps the earlier turns."
 AT_LEAST = 64
 BAD_TEMPLATE = "Give --template a readable Jinja file that writes a question for this model."
 MONTHS = "January February March April May June July August September October November December".split()
@@ -54,6 +56,8 @@ def limit_of(count, room, limit, name):
 
 
 def allowance(row, tokens):
+    if row["set"] in CHATS:
+        return tokens or CHAT_TOKENS
     return tokens or (COPY_TOKENS if row["set"] == "copies" else TOKENS)
 
 
@@ -83,6 +87,24 @@ def override_for(template, think):
         return template if needs_parts(template, {"enable_thinking": think}) else FRONT + with_first_space(template)
     except TemplateError:
         raise Unusable(BAD_TEMPLATE) from None
+
+
+def messages(row):
+    return row.get("messages") or [row["question"]]
+
+
+def follow_up(row, turn, text, count, room, tokens):
+    if row["messages"][turn] not in text:
+        raise Unusable(f"The template dropped message {turn + 1} of {row['id']}. {BAD_CHAT}")
+    return limit_of(count, room, allowance(row, tokens), f"{row['id']} message {turn + 1}")
+
+
+def finish(replies):
+    """Keep the plan for the first prompt and grade only the final answer."""
+    last = replies[-1]
+    if len(replies) == 1:
+        return last
+    return last | {"history": replies[:-1], "last_limit": last["limit"], "limit": replies[0]["limit"]}
 
 
 def planned(row, text, prompt, room, tokens):

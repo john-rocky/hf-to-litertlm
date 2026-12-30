@@ -1,6 +1,5 @@
 """Layer schedules and windows supplied by the authors' configuration classes."""
 from .errors import Refused
-from .record import ExpertLinearConfig
 
 
 def interval(c, key):
@@ -74,17 +73,3 @@ def unturned_layers(c):
     if len(turns) != c["num_hidden_layers"]:
         raise Refused("no_rope_layers in config.json does not have one value for every layer.")
     return tuple(i for i, turn in enumerate(turns) if not turn)
-
-
-def qwen_experts(c, context):
-    """The attention settings are the same as for dense Qwen 3.5. Every layer also has a gated shared expert."""
-    from .hf_config import TYPES, check_class, needed, to_config
-
-    check_class(c, "Qwen3_5MoeForCausalLM")
-    dense = dict(c, model_type="qwen3_5_text", architectures=[TYPES["qwen3_5_text"].name], intermediate_size=needed(c, "moe_intermediate_size"))
-    for key in ("moe_intermediate_size", "shared_expert_intermediate_size", "num_experts", "num_experts_per_tok", "output_router_logits", "router_aux_loss_coef"):
-        dense.pop(key, None)
-    config = to_config(dense, context)
-    layers = tuple(range(config.layers))
-    return ExpertLinearConfig(**config.as_dict(), expert_layers=layers, shared_layers=layers, gated_shared=layers,
-                              shared_width=needed(c, "shared_expert_intermediate_size"))

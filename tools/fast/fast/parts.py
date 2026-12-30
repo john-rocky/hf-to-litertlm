@@ -6,23 +6,30 @@ from one version of the runtime to the next, so a caller chooses.
 from dataclasses import dataclass, fields, replace
 
 CHOICES = {
+    "steps": ("usual", "short"),
+    "mamba_input": ("apart", "joined"),
     "input": ("as_is", "tokens", "embeddings"),
     "projection": ("joined", "apart"),
     "rotation": ("fused", "computed", "operator", "written"),
     "cache": ("operator", "written"),
     "attention": ("one_operator", "two_products", "rows", "written"),
     "feed_forward": ("joined", "apart"),
+    "products": ("fp32", "fp16"),
+    "experts": ("apart", "with_dense"),
     "end": ("cache", "logits"),
     "mask": ("bool", "float"),
 }
 # Prompt and decode use the same matrices and the same mask. They also use the same cache, which a GPU keeps in another order where its operator writes it.
-SHARED = "projection", "feed_forward", "mask", "cache"
+SHARED = "projection", "feed_forward", "mask", "cache", "experts", "products", "mamba_input"
 
 
 @dataclass(frozen=True)
 class Form:
     """How the parts of a graph are written. A prompt can not have the form `rows`, which is made for a single token.
 
+    steps         short       align the router and transpose Mamba steps in scheduled decode
+    mamba_input   apart       the gate, the input of the convolution and the time steps of a Nemotron-H layer from three matrices
+                  joined      from one, whose row three slices cut
     input         as_is       what the old file takes, as the Config says
                   tokens      the numbers of the tokens; the graph looks their vectors up in the matrix "embed"
                   embeddings  the vectors, which another model of the file looks up
@@ -44,6 +51,8 @@ class Form:
                   written       ordinary operators over the whole cache
     feed_forward  joined    gate and up from one matrix, then `odml.swiglu`; that operator knows SiLU, so another activation is written `apart`
                   apart     from two, then ordinary operators
+    experts       apart       a separate dense branch
+                  with_dense  the dense part in the last places of the expert tables
     end           cache     a prompt ends where the last layer has written the cache
                   logits    it returns the scores of its last token as well
     mask          bool      true where a slot may be read
@@ -58,6 +67,10 @@ class Form:
     feed_forward: str = "joined"
     end: str = "cache"
     mask: str = "bool"
+    experts: str = "apart"
+    products: str = "fp32"
+    steps: str = "usual"
+    mamba_input: str = "apart"
 
     def __post_init__(self):
         for part, known in CHOICES.items():

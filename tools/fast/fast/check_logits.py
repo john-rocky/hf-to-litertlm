@@ -11,11 +11,14 @@ from contextlib import nullcontext
 
 import numpy as np
 
-from .check_file import TYPE, Line, Refused, layers, matrices, tables
+from .check_file import TYPE, Line, Refused, tables
+from .check_half import check_product, range_check
 from .check_limits import NEAR, Limits, prompt_kernels
 from .check_run import HISTORY, RUNNING, Program, look_up, multiply
 from .check_text import ordinary_tokens
 from .check_ties import Branches, Difference
+from .given import opened
+from .product_places import matrix_in_the_middle
 
 LIMIT = 1e-4  # a larger difference is a fault, measured against the largest number in the same scores or the same cache
 ROUNDING = 1e-6  # so far apart can two right graphs be in 32 bits, because they add the same numbers in another order
@@ -39,8 +42,7 @@ class Question:
     def __init__(self, program, start, count=1, writes=False, wrong=False, filled=None, text=None, keep_answers=True):
         self.program, self.start, self.count, self.writes, self.wrong = program, start, count, writes, wrong
         self.filled = count if filled is None else filled
-        self.values, self.answers, self.rows, self.gaps = {}, {}, {}, {}
-        self.router_gaps = {}
+        self.values, self.answers, self.rows, self.gaps, self.router_gaps = {}, {}, {}, {}, {}
         self.text, self.keep_answers = text, keep_answers
 
     def __str__(self):
@@ -187,6 +189,7 @@ def _run(question, d, text, threads, on_cache, on_attention, branches):
     values.update({i: text.port(question, names[i]) for i in wanted if i in names and i not in values})
     before = {name: values[program.inputs[name]] for name in program.outputs if program.cache_writes.get(name) == d}
     try:
+        program.check_range = None if question.wrong else range_check(program)
         made = text.run(program, d, values, threads)
         if branches:
             for i in program.mixtures.keys() & made.keys():
@@ -231,8 +234,7 @@ def _multiply(jobs, pool, wrong_matrix, branches):
     shared = {}
     for question, product in jobs:
         shared.setdefault((product.table, product.key, product.router), []).append((question, product))
-    # Take the other products' inputs first. A parallel attention or a
-    # shared dense branch must still see its own graph's norm.
+    # Other products must see their own norm before the router replaces it.
     for (table, key, layer), group in sorted(shared.items(), key=lambda item: item[0][2] is not None):
         if layer is not None and branches:
             for q, p in group:
@@ -243,6 +245,7 @@ def _multiply(jobs, pool, wrong_matrix, branches):
         result = look_up(matrix, rows) if table else multiply(matrix, rows, pool, router=layer is not None)
         results = np.split(result, np.cumsum([len(x) for x in inputs])[:-1])
         for (question, product), result in zip(group, results):
+            check_product(question, product, result)
             if not question.keep_answers and product.target not in question.program.last_use:
                 continue
             result = result.copy()
@@ -355,7 +358,7 @@ class Comparison:
         A length that is a prime number, such as 32,771, only holds the place of the length that the runtime puts there when it
         opens the file. The checks do the same with a short one, which saves most of the time. A length that is not prime is fixed: the
         runtime never changes it, and other numbers of the graph may be made of it."""
-        short = _place_holder(slots) and self.size + 64 < slots
+        short = slots > 1000 and opened(slots) != slots and self.size + 64 < slots
         room = min(prompts.values()) if any(n.startswith(RUNNING) for n in file.decoder.ports("decode")[0]) else 0
         length = min(self.size + max(64, room), slots) if short else slots
         sub = file.decoder.subgraph("decode")
@@ -493,7 +496,7 @@ class Comparison:
         self.questions += [Question(programs["decode"], at) for at in sorted({0, self.size // 2, self.size - 1})]
         self.questions.append(Question(programs["last"], self.last))
         self.wrong = Question(programs["decode"], self.size - 1, wrong=True)
-        self.layer, matrix = _matrix_in_the_middle(self.new)
+        self.layer, matrix = matrix_in_the_middle(self.new)
         ask([*self.questions, self.wrong], self.text, self.threads, self._measure, matrix, self.limits[self.new].look, self.branches)
         for question in [*self.questions, self.wrong]:
             if "logits" in question.answers:
@@ -559,18 +562,6 @@ def _prompt_graphs(file):
     return {name: Program(file.decoder, name).count for name in names}
 
 
-def _place_holder(n):
-    return n > 1000 and all(n % d for d in range(2, int(n**0.5) + 1))
-
-
-def _matrix_in_the_middle(file):
-    """(layer, key) of the matrix behind the attention of a layer in the middle: it stands alone in every form of the graph."""
-    middle = max(1, layers(file.decoder) // 2)
-    if file.blocks:
-        middle = min((i + 1 for i, kind in enumerate(file.blocks) if kind != "-"), key=lambda n: abs(n - middle))
-    return middle - 1, next(m.identity for place, m in matrices(file.decoder, "decode") if place == (middle, 1))
-
-
 def _gap(a, b, size=None):
     if not np.isfinite(a).all() or not np.isfinite(b).all() or size is not None and not np.isfinite(size):
         return np.inf
@@ -597,4 +588,6 @@ def _first_fault(questions, limit):
     layer, token, name, question = min(faults)
     if name.startswith("router_"):
         return f"{question}: the router input differs in layer {layer} at token {token}"
+    if name.startswith("mixture_"):
+        return f"{question}: the expert result differs in layer {layer}"
     return f"{question}: " + ("the scores differ" if name == "scores" else f"the cache differs from layer {layer} on")

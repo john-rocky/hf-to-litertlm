@@ -141,6 +141,7 @@ def test_written(old, new, name, gpu, threads, report, change=None, *, no_gpu=Fa
 class CopySections:
     """Replace selected sections and check the rest against the old file."""
 
+    gpu_only = False  # what changes needs no GPU for its checks
     keep_notes = False
     own_notes = (NAME,)
 
@@ -220,6 +221,7 @@ class InPlace:
         self.plan = plan_edits(self.container, forms, head=head, path=path)
         self.lines = self.plan.lines
         self.needs_gpu = self.plan.needs_gpu
+        self.gpu_only = self.plan.only_on_a_gpu
         first = contract.oldest_runtime(Model(self.container.source, self.plan.section.begin), runtime=runtime)
         self.oldest_runtime = oldest_runtime(self.container, max(first, self.plan.activation_runtime, key=version))
         self.hashes_checked = 0
@@ -306,6 +308,8 @@ class InPlace:
 
     def test(self, old, new, name, gpu, threads, report, *, no_gpu=False):
         """Check the GPU open and compare the states and answers of both files."""
+        if self.gpu_only:
+            return test_written(old, new, name, gpu, threads, report, no_gpu=no_gpu)
         from .check_opens import NOW, OPENED, check_opens
 
         test = report["test"] = {"old": str(old), "new": str(name), "gpu": gpu, "checks": [], "passed": False}
@@ -326,16 +330,10 @@ class InPlace:
             test |= {"finished": False, "verdict": str(why), "exit": 1}
             test["checks"].append({"name": name, "passed": False, "sentence": str(why), "finished": False, "again": why.again})
             return None
-        if self.plan.only_on_a_gpu and not answered_on_gpu(report):
-            from .check import GPU_PENDING
-            from .names import test_command
 
-            test.update(GPU_PENDING, verdict=f"Not finished. Only a GPU may run this file. Run {test_command(old, new, gpu=True)}")
-            return None
         if result["answers"].get("int2_copies") and not answered_on_gpu(report):
             test["verdict"] = "Passed with temporary INT4 copies for CPU checks. " + (f"{OPENED}." if opened.passed else "Native INT2 execution was not tested.")
-        elif self.plan.only_on_a_gpu:
-            test["verdict"] = f"Passed on the GPU of this machine. {name} can take the place of {old}."
+
         elif answered_on_gpu(report):
             test["verdict"] = f"Passed on a CPU and on the GPU of this machine: {name} can take the place of {old}."
         else:

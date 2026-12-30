@@ -1,17 +1,13 @@
 """Reads a finished .litertlm file: the Config of its decoder, and a Matrix for every weight.
 
-    old = read(path)            or an https address; only the graph is read
-    old.prove()                 raises Refused where the Config does not describe what the graph computes
-
-Sizes come from the shapes, scales and frequencies from the constants on the way of the numbers, and all layers must agree. Nothing
-is guessed: what is found is compared with a plain decoder, number by number (prove.py), before anything is written.
+    read(path).prove() compares the graph with a plain decoder before anything is written.
 """
 import math
 from dataclasses import replace
 
 import numpy as np
 
-from . import accounted, convolutions, linear_counts, mamba, parallel, recurrent, spread
+from . import accounted, convolutions, half_products, linear_counts, mamba, parallel, recurrent, spread
 from .attributes import compare
 from .container import Container
 from .errors import Refused
@@ -19,17 +15,18 @@ from .experts import Experts, branches
 from .fields import open_graph
 from .flow import Flow
 from .front import Front, vectors_between
-from .kinds import check_notes, check_ports, check_signatures, compiled, no_decoder, section_names
+from .kinds import check_notes, check_ports, check_signatures, compiled, decoder_ports, no_decoder, section_names
 from .layers import SLOT_COMPARISONS, Layer, alike
-from .lengths import SHORT, NotAlike, Unsure, free, holds_numbers, rename, short_cache, short_sizes
+from .lengths import SHORT, NotAlike, ProofLengths, Unsure, free, holds_numbers, len_of, rename, short_cache, short_sizes
 from .old_graph import OUTSIDE, Model
 from .padded import prove_padded
+from .plain_experts import stand_ins as expert_stand_ins
 from .prove import LIMIT, PASSING, References, Weights, prove
 from .record import Config, ExpertConfig, ExpertLinearConfig, LinearConfig, MambaConfig, MixedConfig, expected
 from .roles import Roles, hidden_values
-from .rotation import in_config, in_pieces
+from .rotation import in_config, in_pieces, partial
 from .simulate import Stacked
-from .stored import StoredFilter, StoredMatrix, StoredRow
+from .stored import JoinedRows, StoredFade, StoredFilter, StoredMatrix, StoredRow
 from .tables import loses_length, table_of, with_tables  # noqa: F401
 
 ROWS = ("norm", "qn", "kn", "_bias", ".rate", ".a_log", ".filter", ".z_gain", ".skip")  # weights that are one row of 32-bit numbers
@@ -39,10 +36,17 @@ FAR = (1 << 17) - 1  # a position near the end of the longest contexts
 class OldFile:
     """What a finished file holds. `config` and `matrices` are in the terms of record.py."""
 
-    def __init__(self, where, before_layers=None):
+    def __init__(self, where, before_layers=None, original=None):
         self.container = Container(where)
         self.section, self.model = self._decoder()
-        self.decode = self.model.signature("decode")
+        if "model_passes" in self.section.items:
+            if original is None:
+                raise recurrent.SizeError("This tool can reconstruct a looped decoder only from its original checkpoint.")
+            self.decode, self.config = self.model.signature("decode"), original.config
+            self.matrices = {t.name: (StoredFade if t.name.endswith(".fade") else StoredRow if t.name in original.vectors else StoredMatrix)(self.decode.graph, t)
+                             for t in self.decode.graph.tensors if t.name in original.vectors or t.name in original.weights}
+            return
+        self.decode = decoder_ports(self.model, self.container)
         check_ports(self.decode)
         if before_layers:
             before_layers(self.decode)
@@ -62,7 +66,7 @@ class OldFile:
             load(self)
             return
         branches(self.decode)
-        self.roles = Roles(Flow(self.decode))
+        self.roles = Roles(Flow(self.decode, products=self.section.items.get("products") == "fp16"))
         self.matrices = self._matrices()
         if self.roles.conv and not self.roles.linear and not self.roles.mamba:
             self.length, filters = convolutions.weights(self.model, self.roles, self.matrices["head"].shape[1])
@@ -105,6 +109,8 @@ class OldFile:
     def _stored(self, name, value, runs=None):
         kind = StoredRow if name.endswith(ROWS) or name.startswith("signs_") else StoredMatrix
         tensor = self.roles.flow.tensors[value]
+        if name.endswith(".down") and value in self.roles.split:
+            return JoinedRows(self.decode.graph, [self.roles.flow.tensors[s.inputs[1]] for s in self.roles.split[value]])
         if name.endswith(".filter") and tensor.type == "INT8":
             return StoredFilter(self.decode.graph, tensor)
         if name.endswith(".filter") and tensor.shape[1:3] == (5, 1):
@@ -157,7 +163,8 @@ class OldFile:
             specific = recurrent.shapes(roles, shared, hidden)
         ffn = next((v.shape[1] for n, v in m.items() if n.endswith(".down")), None)
         if roles.experts:
-            shared.update(expert_layers=tuple(roles.experts), shared_layers=tuple(roles.shared), channel_gates=roles.first + "channel_gate" in m)
+            shared.update(activation_note=self.section.items.get("prefer_activation_type"), expert_layers=tuple(roles.experts),
+                          shared_layers=tuple(roles.shared), channel_gates=roles.first + "channel_gate" in m)
             if roles.shared:
                 shared["gated_shared"] = tuple(i for i, gate in roles.shared.items() if gate)
                 shared["shared_width"] = m[f"{min(roles.shared)}.down"].shape[1]
@@ -182,6 +189,9 @@ class OldFile:
         tables = bool(rotated) and not shared.get("given_rotation") and self._rotation_tables(rotated)
         if roles.linear:
             shared["conv_layers"] = roles.conv
+            if (not tables and not roles.experts and recurrent.token_blocks(self.decode)
+                    and not shared.get("frequency_layers") and partial(shared.get("frequencies", ()))):
+                shared["frequency_layers"] = tuple(x.layer for x in rotated)
         elif roles.conv and not roles.mamba:
             shared |= dict(conv_layers=roles.conv, conv_length=self.length, extra_norms=roles.extra_norms)
             shared["position_window"] = any(x.window and roles.flow.inputs["mask"] not in roles.flow.backward(x.mask)[2] for x in layers)
@@ -265,8 +275,6 @@ class OldFile:
             out["rope_order"] = "late" if sum(s.index in ahead for s in early) > (2 if out["split"] == "heads" else 1) else "early"
         return out
 
-    # The proof
-
     def stand_ins(self):
         """(stand-ins by name, stand-ins by the tensor of an old graph)"""
         by_place, same = {}, {}
@@ -277,7 +285,9 @@ class OldFile:
         for name in {"cos", "sin"} & set(self.matrices):  # the tables of the rotation stand for themselves
             x = self.matrices[name]
             weights.made[name] = np.frombuffer(x.codes(0, x.shape[0]), "<f4").reshape(x.shape).astype(np.float64)
-        if self.experts:
+        if self.config.mixture:
+            expert_stand_ins(self.config, weights)
+        elif self.experts:
             self.experts.stand_ins(weights)
         parts = {}  # by the place of a tensor: (its first row, the name of the weight, the first row there, the number of rows)
         for name, x in self.matrices.items():
@@ -295,6 +305,8 @@ class OldFile:
             elif name.endswith(".a_bias"):
                 # Exercise a modest fade even with long prompts. The original copies are compared byte for byte.
                 weights.made[name] = weights(name) - 6
+            elif isinstance(x, JoinedRows):
+                x.stand_ins(parts, name)
             elif same[name] == name:
                 at = 0
                 for first, count in x.runs:
@@ -338,7 +350,7 @@ class OldFile:
                 return whole if whole.ndim == 2 else np.concatenate([x[at : at + n] for x, at, n in pieces]).reshape(tensor.shape)
             return whole if len(pieces) == 1 and count == whole.shape[0] else Stacked(pieces)
 
-        if self.experts:
+        if self.experts and not self.config.mixture:
             for i, part in self.experts.parts["decode"].items():
                 weights.made[f"{i}.moe"] = lambda x, part=part: part.plain(stand_in, x)
         return weights, stand_in
@@ -349,10 +361,10 @@ class OldFile:
         Some exporters give a slot that may not be read the score -10,000, which a real score can fall below. If a graph does just that, it
         is taken, and `hides` keeps the number: the new graph, which hides for any score, is the more exact one of the two. Decode and the
         prompt graphs may hide in different ways, so each is measured with its own number."""
-        accounted.check(self.model, self.front)
+        accounted.check(self.model, self.front, self.container)
         if self.front:
             self.front.prove()
-        limit, refusals = PASSING if self.passes else LIMIT, []
+        limit, refusals = (half_products.LIMIT if self.section.items.get("products") == "fp16" else PASSING if self.passes else LIMIT), []
         stand_ins = self.stand_ins()
         references = References(stand_ins[0])
         for hidden in self._ways_to_hide(limit, stand_ins, references):
@@ -414,7 +426,7 @@ class OldFile:
 
     def _short_model(self, sizes):
         model = Model(self.model.source, self.model.base, self.model.sections, sizes)
-        model.counted = self.counted
+        model.counted, model.router_scores = self.counted, self.model.router_scores
         return model
 
 
@@ -448,11 +460,6 @@ def chooses_slots(signature):
     return any(s.kind != "MUL" for s in flow.forward([x for s in flow.steps if s.kind in SLOT_COMPARISONS for x in s.outputs if x not in mask], meets)[1])
 
 
-def len_of(signature):
-    """How many tokens a graph reads."""
-    return signature.inputs["input_pos"].shape[0]
-
-
 def with_own_sizes(attempt, sizes):
     """Runs attempt(sizes). A refusal only counts, and its words are only true of the file, when the graph had its own sizes."""
     try:
@@ -465,15 +472,14 @@ def with_own_sizes(attempt, sizes):
 
 def prove_model(open_model, config, weights, stand_in, kernels=None, limit=LIMIT, hidden=-np.inf, old=False, front=None, rounded=True, references=None):
     """Shows that every graph of a model computes the decoder of `config`. open_model(sizes) gives the model with other sizes in its shapes.
-
-    Long prompts and long caches are made short (lengths.py). The positions stay those of the long cache, so a table that ends before
-    the context does is noticed; only where layers have a window, which goes from the position back over the slots, both are short, and one
-    token is run at the end of the long cache. What can not be run with short sizes is run with its own.
-    The shortest prompt graph also gets a prompt that does not fill it (padded.py, also for `rounded`). A file that is `old` is taken as it
-    is there, and the table of its rotation may end a little early, see check_rows. `hidden` is the score of a hidden slot, or {graph: its own score}.
-    `front` says what the layers get from operators in front of them, for a model that has such (front.py).
+    ProofLengths checks window constants before shortening them. Decode also runs at the end of the real cache.
+    Failed trials retry at the original sizes. The shortest prompt also runs with empty rows (padded.py).
+    `hidden` is the score of a hidden slot or a mapping from signature names to scores.
     """
     model = open_model({})
+    if not model.copy_casts and half_products.mixed(model.signature("decode").graph, config):
+        prove_model(half_products.copies(open_model), config, weights, stand_in, kernels, LIMIT, hidden, old, front, rounded)
+        limit = half_products.LIMIT
     hides = hidden if isinstance(hidden, dict) else dict.fromkeys(model.signature_names, hidden)
     for name in model.signature_names:
         compare(model.signature(name), config)
@@ -483,11 +489,10 @@ def prove_model(open_model, config, weights, stand_in, kernels=None, limit=LIMIT
     if references is None or references.weights is not weights:
         references = References(weights)
     prompts = sorted(int(n.split("_")[1]) for n in model.signature_names if n != "decode")
+    lengths, short_prompt = ProofLengths(model, c, old), free(c, 11)
 
-    def run(signature, start, sizes):
-        few = replace(c, cache=sizes.get(c.cache, c.cache))
-        one = lambda at, used: prove(signature, few, weights, stand_in, at, kernels, limit, hides[signature.name], used,
-                                     front=front, references=references)
+    def run(signature, start, few):
+        one = lambda at, used: prove(signature, few, weights, stand_in, at, kernels, limit, hides[signature.name], used, front=front, references=references)
         try:
             return one(start, False)
         except Refused as refusal:
@@ -500,30 +505,29 @@ def prove_model(open_model, config, weights, stand_in, kernels=None, limit=LIMIT
             except Refused:
                 raise refusal from None
 
-    def run_at_the_end(signature, sizes):
-        """The last tokens of a full context. Each of them sees every slot up to its own, also slot 0, which a window that is only one slot
-        shorter than the cache would hide. A long prompt graph that can not be made short takes minutes: it only runs so if it may have a window."""
+    def run_at_the_end(signature, few):
+        """A window one slot shorter than the cache hides slot zero only from the very last token."""
         if len_of(signature) > SHORT and not chooses_slots(signature):
             return 0.0
-        few = replace(c, cache=sizes.get(c.cache, c.cache))
-        return prove(signature, few, weights, stand_in, end(sizes) - len_of(signature), kernels, limit, hides[signature.name],
-                     full=True, front=front, references=references)
+        return prove(signature, few, weights, stand_in, end(few) - len_of(signature), kernels, limit, hides[signature.name], full=True, front=front, references=references)
 
     def run_prompt(tokens, part):
         """The ways to run a prompt graph, the fastest first. A refusal counts when it comes from the graph as it is."""
-        name, few, trial = f"prefill_{tokens}", free(c, 11), 0
+        name, trial = f"prefill_{tokens}", 0
+        shortest = tokens == min((n for n in prompts if n > 1), default=0)
+        padded = (c.conv_layers and tokens > 1 or not old and (shortest or tokens == 1)) and part in (None, "short")
 
         def run_it(signature, sizes):
             nonlocal trial
             trial += 1
-            worst = run(signature, 3, sizes) if part in (None, "start") else 0.0
+            shorter = {c.cache: sizes[c.cache]} if c.cache in sizes else {}
+            decode = open_model(shorter).signature("decode") if padded else None
+            one = lengths.apply(signature, sizes, decode)
+            worst = run(signature, 3, one) if part in (None, "start") else 0.0
             if part in (None, "end"):
-                worst = max(worst, run_at_the_end(signature, sizes))
-            shortest = tokens == min((n for n in prompts if n > 1), default=0)
-            if (c.conv_layers and tokens > 1 or not old and (shortest or tokens == 1)) and part in (None, "short"):
-                shorter = {c.cache: sizes[c.cache]} if c.cache in sizes else {}
-                one = replace(c, cache=sizes.get(c.cache, c.cache))
-                prove_padded(signature, open_model(shorter).signature("decode"), one, weights, stand_in, kernels, limit, hides[signature.name], front, old, single=shortest and bool(c.conv_layers), rounded=rounded)
+                worst = max(worst, run_at_the_end(signature, one))
+            if padded:
+                prove_padded(signature, decode, one, weights, stand_in, kernels, limit, hides[name], front, old, single=shortest and bool(c.conv_layers), rounded=rounded)
             return (trial, worst) if part else worst
 
         if c.linear_heads:
@@ -533,56 +537,56 @@ def prove_model(open_model, config, weights, stand_in, kernels=None, limit=LIMIT
         if old and c.mamba_heads and tokens > 1:
             from .mamba_lengths import shorten
 
-            sizes = short_cache(c, max(32, few))
+            sizes = short_cache(c, max(32, short_prompt))
             signature = open_model(sizes).signature(name)
             if any(o.kind == "CUMSUM" for o in signature.graph.operators):
                 shorten(signature, c)
                 return run_it(signature, sizes)
-        for others in [n for n in prompts if 1 < n != tokens][-2:] if tokens > SHORT else ():
-            sizes = short_cache(c, few)
-            if sizes and c.heads // c.kv_heads * tokens == c.cache:  # that number stands in the graph as well, and the two graphs tell where
+        peers = [n for n in prompts if 1 < n != tokens][-2:] if tokens > SHORT else ()
+        if peers:
+            sizes = short_cache(lengths.short, short_prompt)
+            if sizes and c.cache in (tokens, c.heads // c.kv_heads * tokens):
                 sizes = {c.cache: Unsure(sizes[c.cache])}
+        for others in peers:
             signature = open_model(sizes).signature(name)
             try:
-                rename(signature.graph, open_model(sizes).signature(f"prefill_{others}").graph, tokens, others, few, max(c.conv_length - 1, 0))
+                rename(signature.graph, open_model(sizes).signature(f"prefill_{others}").graph, tokens, others, short_prompt, max(c.conv_length - 1, 0))
                 return run_it(signature, sizes)
             except (NotAlike, Refused):
                 continue
-        sizes = short_sizes(c, tokens)
+        sizes = short_sizes(lengths.short, tokens)
         if tokens in sizes:
             try:
                 return run_it(open_model(sizes).signature(name), sizes)
             except Refused:
-                sizes = short_cache(c, tokens)
+                sizes = short_cache(lengths.short, tokens)
         return with_own_sizes(lambda sizes: run_it(open_model(sizes).signature(name), sizes), sizes)
 
-    def end(sizes):
-        """The number of positions that are run: those of the long cache, or, with a window, those that the slots have."""
-        return min(sizes.get(c.cache, c.cache) if c.window else c.cache, rows or c.cache)
+    def end(few):
+        return min(few.cache if c.window else c.cache, rows or c.cache)
 
     def run_decode(sizes):
-        decode, starts = open_model(sizes).signature("decode"), [1, end(sizes) - 1, *beyond]
-        found = [run_at_the_end(decode, sizes), *(run(decode, start, sizes) for start in starts)]
-        if 0 < c.window < end(sizes):  # the first token that no longer sees slot 0
-            few = replace(c, cache=sizes.get(c.cache, c.cache))
-            found.append(prove(decode, few, weights, stand_in, c.window, kernels, limit, hides["decode"], full=True, front=front, references=references))
+        decode = open_model(sizes).signature("decode")
+        few = lengths.apply(decode, sizes)
+        found = [run_at_the_end(decode, few), *(run(decode, at, few) for at in (1, end(few) - 1, *beyond))]
+        if 0 < few.window < end(few):  # the first token that no longer sees slot 0
+            found.append(prove(decode, few, weights, stand_in, few.window, kernels, limit, hides["decode"], full=True, front=front, references=references))
         if sizes and (c.window or chooses_slots(decode)):
-            found.append(run_at_the_end(open_model({}).signature("decode"), {}))
+            found.append(run_at_the_end(model.signature("decode"), c))
         return max(found)
 
     beyond = []
-    # An odd cache length such as 4,099 is a placeholder: the runtime puts the length that it is asked for in its place. It takes a length up
-    # to the placeholder and no longer one, so the last position is cache - 1 (LiteRT-LM 0.21.0, GetTargetNumber in
-    # runtime/executor/magic_number_configs_helper.cc). One switch of its C++ program, --allow_context_length_expansion, goes beyond. A graph
-    # that computes its angles is right there too, which is proved here; one with a table ends with its table, see loses_length. With a window
-    # it can not be run here: the cache would have to be as long.
+    # An odd cache length is a placeholder. Only --allow_context_length_expansion goes beyond it (LiteRT-LM 0.21.0,
+    # GetTargetNumber in runtime/executor/magic_number_configs_helper.cc). A table ends at its last row, see loses_length.
+    # With a window the cache would have to extend to the position too.
     if c.cache % 2 and rows is None and not c.window:
         beyond.append(FAR)
-    token = with_own_sizes(run_decode, short_cache(c, 1))
+    token = with_own_sizes(run_decode, short_cache(lengths.short, 1))
     count = 1 if front or kernels or model.source.address else parallel.workers(c, max(prompts, default=0))
     return max([token] + parallel.prompts(prompts, run_prompt, count))
 
 
-def read(where, before_layers=None):
-    return OldFile(where, before_layers)
+def read(where, before_layers=None, original=None):
+    """`original` is needed for a looped decoder alone."""
+    return OldFile(where, before_layers, original)
 

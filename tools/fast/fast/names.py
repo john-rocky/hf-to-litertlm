@@ -17,6 +17,27 @@ def test_command(old, new, original=None, *, gpu=False):
     return " ".join(words)
 
 
+def gpu_notice(old, new, original=None, *, mixed=False, tested=True):
+    check = "Not checked in 16 bits. " if mixed else ""
+    if mixed and tested:
+        check += "The CPU checked a copy with 32-bit products. "
+    retry = test_command(old, new, original, gpu=True)
+    return f"{check}No GPU has run this file. On the target GPU, run {retry}"
+
+
+def gpu_result(report, old, passed, original=None):
+    """Give the retry command with the name the writer actually left on disk."""
+    mixed = report.get("form", {}).get("decode", {}).get("products") == "fp16"
+    checks = report.get("test", {}).get("checks", [])
+    tested = any(c["name"] == "answers" and c["passed"] for c in checks)
+    why = gpu_notice(old, report["output"]["path"], original, mixed=mixed, tested=tested)
+    report["gpu_skipped"] = True
+    if passed is None:
+        report["why_not"] = why
+    print(f"gpu       {why}")
+    return 0 if passed else 1
+
+
 def waiting_name(new):
     """While nobody knows yet whether the file is right."""
     return _marked(new, WAITING)

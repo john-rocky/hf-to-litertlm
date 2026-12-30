@@ -19,10 +19,12 @@ An entry of the ledger, under "forms":
     where      "decode", "prompt" or "both"
     does       what it changes in the graph, one sentence
     status     "default", "switch" (used only when it is asked for by name) or "rejected" (kept with the reason, never written)
-               "model" records a part a model may have, or a way of writing it that the command model has an option for. It requires proofs, takes no limits, needs no timing and cannot be selected.
+               "model" records a part a model may have, or a way of writing it that the command model has an option for.
+               It requires proofs, takes no limits, needs no timing and cannot be selected.
     applies    where it is the default, or where a switch may be used; a key that is missing sets no limit:
                    heads_per_key_head   [lowest, highest]
                    cache_places         [lowest, highest], how many tokens the cache of the file has room for; a timing says nothing about it
+                   dense_pieces         [lowest, highest], how many expert widths make up the dense part
                    bits                 [4, 8]
                    paths                "webgpu", "metal", "opencl", "cpu"
                    runtime              [first version, first version that no longer holds, or null]
@@ -41,7 +43,7 @@ from pathlib import Path
 LEDGER = Path(__file__).with_name("forms.json")
 KEYS = ("id", "where", "does", "status", "applies", "why", "evidence", "pitfalls", "proofs")
 LINE = ("changes", "timed", "model", "bits", "device", "path", "runtime", "before", "after", "unit", "mark", "recounted", "source_kind", "source", "date")
-RANGES = ("heads_per_key_head", "cache_places")
+RANGES = ("heads_per_key_head", "cache_places", "dense_pieces")
 LIMITS = (*RANGES, "bits", "paths", "runtime")
 PLACES = {"decode": ("decode",), "prompt": ("prompt",), "both": ("decode", "prompt")}
 WRITABLE = ("default", "switch")
@@ -50,6 +52,7 @@ ON_A_CPU = "attention.two_products"  # in every graph, see choose
 NORM = "norm.one_operator"  # an edit of an existing graph
 NOISE = 0.03  # two timings of one file can lie this far apart; a gain or a loss counts only beyond it
 OLDEST_RUNTIME = "0.20.0"  # 0.19 opens a new file as well when the embedding comes from outside, but not one whose graph takes the token itself
+EXPERT_RUNTIME = "0.21.0"  # Earlier GPU kernels can fuse the sum into moe incorrectly.
 VERSION = re.compile(r"\d+\.\d+(\.\d+)?((\.dev|\.post|rc)\d+)?")
 
 
@@ -220,8 +223,52 @@ def in_place_without(path):
     return {e["id"] for e in load()["forms"] if e["id"] == NORM and path not in e["applies"].get("paths", PATHS)}
 
 
+def kept_forms(old):
+    """Recover the forms before choosing the new graph, also when other forms were requested."""
+    from . import precision
+    from .errors import Unusable
+
+    forms = []
+    if old.section.items.get("products") == "fp16":
+        if not precision.gpu_only(old.section.items.get("backend_constraint")):
+            raise Unusable("products.fp16 needs a GPU-only decoder.")
+        forms.append("products.fp16")
+    if old.config.blocks:
+        from .nemotron_file import joined_input, short_steps
+
+        if short_steps(old):
+            forms.append("steps.short")
+        if joined_input(old):
+            forms.append("mamba_input.joined")
+    if old.config.mixture and old.config.mixture.inside:
+        forms.append("experts.with_dense")
+    return forms
+
+
+def dense_pieces(config):
+    m = getattr(config, "mixture", None)
+    if not m or not config.expert_layers or not set(config.expert_layers) <= set(config.shared_layers):
+        return 0
+    count, left = divmod(config.shared_width or config.ffn, m.width)
+    return 0 if left else count
+
+
+def pack_dense(config, copying=False):
+    """A rewrite can reuse packed tables. Splitting a dense matrix needs the original rows."""
+    from dataclasses import replace
+
+    count = dense_pieces(config)
+    if copying and config.expert_layers and (not count or count != config.mixture.inside):
+        raise LedgerError("experts.with_dense needs the original weights. Run python fast.py model MODEL NEW --form experts.with_dense.")
+    if not 1 <= count <= 4:
+        raise LedgerError("Build the expert tables from the checkpoint with one to four shared pieces.")
+    return replace(config, mixture=replace(config.mixture, inside=count))
+
+
 def fits(entry, config, bits, paths, runtime):
     a = entry["applies"]
+    if "dense_pieces" in a and not inside(a, "dense_pieces", dense_pieces(config)):
+        return False
     return within(a, config.heads // config.kv_heads, bits, runtime) and inside(a, "cache_places", config.cache) and set(paths) <= set(a.get("paths", PATHS))
 
 
@@ -278,6 +325,26 @@ def asked_for(name, entries, config, bits, paths, runtime):
     found = sorted((e for e in found if place in ("", *PLACES[e["where"]])), key=lambda e: fits(e, config, bits, paths, runtime))
     if not found:
         raise LedgerError(f"{bare} is not a form of the {place}")
+    if bare == "products.fp16":
+        if "cpu" in paths:
+            raise LedgerError("products.fp16 needs a GPU, so omit --path cpu.")
+        from .half_products import refusal
+
+        if reason := refusal(config):
+            raise LedgerError(reason)
+        if place:
+            raise LedgerError("Use products.fp16 for prompt and decode together.")
+    if bare == "steps.short" and not getattr(config, "blocks", ()):
+        raise LedgerError("steps.short is for Nemotron-H only.")
+    if bare == "mamba_input.joined":
+        if "M" not in getattr(config, "blocks", ()):
+            raise LedgerError("mamba_input.joined needs a Nemotron-H model with a Mamba layer.")
+        if place:
+            raise LedgerError("Use mamba_input.joined for prompt and decode together. They share the matrix.")
+    if bare == "experts.with_dense" and not any(fits(e, config, bits, paths, runtime) for e in found):
+        if not getattr(config, "expert_layers", ()):
+            raise LedgerError("This model has no experts.")
+        raise LedgerError("Use experts.with_dense only when every expert layer has a dense part as wide as one to four whole experts.")
     usable = [e for e in found if e["status"] == "default" or (e["status"] == "switch" and fits(e, config, bits, paths, runtime))]
     if not usable and all(e["status"] == "rejected" for e in found):
         raise LedgerError(f"{bare} is not written any more: {found[0]['why']}")
@@ -330,7 +397,8 @@ def choose(config, kind, bits, path=None, runtime=None, switches=(), ledger=None
 
     A switch is an id; it replaces the default of its part, with "prompt:" or "decode:" in front of it in one place only. Without a path and
     a runtime the form is chosen for those in the head of the ledger. For a CPU the attention is two products in every graph: one joined attention
-    operator anywhere in a file moves the whole decoder to another CPU library of the runtime, and this tool holds no timing of it. The name of the model type, `kind`, plays no part: only what the model
+    operator anywhere in a file moves the whole decoder to another CPU library of the runtime, and this tool holds no timing of it.
+    The name of the model type, `kind`, plays no part: only what the model
     looks like does. `without` holds the ids of forms that this file can not have.
     """
     ledger = load() if ledger is None else ledger
@@ -352,6 +420,8 @@ def choose(config, kind, bits, path=None, runtime=None, switches=(), ledger=None
         raise Unavailable(
             f"no form of {part} is the default for the {place} on {', '.join(paths)} with {runtime}: name one of {', '.join(names)}"
         )
+    if ("decode", "products") in taken and any(part == "activations" for _, part in taken):
+        raise LedgerError("products.fp16 needs 32-bit activations. Omit the activation form.")
     apart = config.activation != "silu"
     width = next((n for n in (config.ffn, getattr(config, "shared_width", 0)) if n % 4), None)
     if width and any(name.rpartition(":")[2] == "feed_forward.joined" for name in switches):

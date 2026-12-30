@@ -5,6 +5,7 @@ are rounded to 32 bits, so two things are shown about it apart: that it holds th
 32 bits can (`agrees`), and, in the proof, that the graph is right to the last digit with exactly these numbers.
 """
 import math
+from functools import lru_cache
 from typing import NamedTuple
 
 import numpy as np
@@ -62,6 +63,12 @@ def candidates(row, width):
 
 def partial(row):
     """Where the last frequencies are zero, the head still pairs across its full width. Return the base and the fraction that turns."""
+    return _partial(tuple(row))
+
+
+@lru_cache(maxsize=64)
+def _partial(row):
+    # Every layer and prompt can carry a separate copy of the same frequencies.
     n = int(np.count_nonzero(row))
     if 1 < n < len(row) and n % 4 == 0 and not any(row[n:]) and min(row[:n]) > 0:
         for base in candidates(row[:n], 2 * len(row)):

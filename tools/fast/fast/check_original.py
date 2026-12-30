@@ -7,9 +7,11 @@ logits    with every prompt graph and in every part of the cache the file comput
 control   a copy of the graph with one wrong scale is refused by the line above
 limits    no score of an attention is so low that a GPU would take it for a hidden one; a CPU has no such limit, so no other line can see it
 prompts   compare selected normalized prompts and try a second question with default settings
+range     largest inputs, intermediate values and outputs of products.fp16 on the original text
 agreement how often the released runtime agrees on stripped next-token text; only a gross fault shows here
-products  only for weights that were rounded with a text: see check_products.py
+products  squared ReLU approximation and the effect of text rounding
 texts     only for weights that were rounded with a text: see check_texts.py
+sums      for 4-bit weights: does the file still get the short sums right that the original can do? See check_sums.py
 answers   the runtime gets through the file and it says something. What it gets wrong is told and is no fault by itself, because a
           small model, or one that knows no English, gets such things wrong in its original too; with --gpu the GPU is asked as well
 replies   only on a GPU, for weights that were rounded with a text: see check_replies.py
@@ -29,47 +31,91 @@ from .check import run_lines
 from .check_advice import advised
 from .check_agreement import compare_agreement
 from .check_file import KIND, File, Line, Refused
+from .check_opens import check_opens
 from .check_products import Products
 from .check_replies import compare_replies
 from .check_rounding import compare_with_original
 from .check_spread import same_model
-from .check_stopped import CONTEXT, NotFinished, not_finished, resource_issue, run_checked
-from .check_texts import compare_texts
+from .check_stopped import CONTEXT, Limit, NotFinished, not_finished, resource_issue, run_checked
+from .check_sums import four_bits
+from .check_texts import reading_work, readings
 from .container import Container
 from .errors import Unusable
 from .thought_rewind import outcome
 
 
-def checks(path, chat, original, threads, by_text=False, author=None):
+def checks(path, chat, original, threads, by_text=False, author=None, *, no_sums=False, tuned=False):
     """Yields (name, Line). `original` is the read_hf.Original that the file was made from. `by_text`: see check_rounding.py. `author`: the author's own
     model, where `original` has its hidden state spread."""
     with spread.Writes.in_use():
         if author:
             yield "spread", same_model(author, original, threads)
-        for name, line in _lines(path, chat, original, threads, by_text):
+        for name, line in _lines(path, chat, original, threads, by_text, no_sums, tuned):
             yield name, advised(name, line, model=True)
 
 
-def checkpoint_lines(folder, file, gpu, threads, *, no_gpu=False):
+def stored_chat(content, special, round_trip=None):
+    """Probe complete turns without the history wrapper. Keep the wrapper for prompt checks."""
+    from .reply_channels import decoded_marks
+
+    template = content.jinja_prompt_template
+    chat = chat_template.complete_turns(template, special)
+    if not chat.text_content:
+        if content.HasField("text_content_config"):
+            raise Refused("The stored template does not identify its named reply headers.")
+        return chat_template.Chat(template, special) if chat.author != template else chat
+    chat.template = template
+    if round_trip is not None:
+        chat.reply_marks = decoded_marks(chat, round_trip)
+        (start, end), (final, close) = chat.reply_marks
+        channel = next((c for c in content.channels if c.channel_name == "thought"), None)
+        if channel is None and content.channels:
+            raise Refused(f"The stored channel is {content.channels[0].channel_name!r}. The template needs 'thought'.")
+        text = content.text_content_config
+        for name, actual, expected in (
+            ("thought start", channel.start if channel else "", start),
+            ("thought end", channel.end if channel else "", end),
+            ("answer start", text.start, final),
+            ("answer end", text.end, close),
+        ):
+            if actual != expected:
+                raise Refused(f"The stored {name} is {actual!r}. The template and tokenizer give {expected!r}. "
+                              "To write the marks anew, run python fast.py file FILE NEW --form text.original --original MODEL")
+    return chat
+
+
+def file_chat(file, special, vocab):
+    from .check_template import reply_texts
+
+    def section(kind):
+        for number, _, begin, end in file.sections:
+            if number == kind:
+                return bytes(file.bytes[begin:end])
+        return None
+
+    def round_trip(rows):
+        tokenizer = section(KIND.HF_Tokenizer_Zlib)
+        if tokenizer is None:
+            raise Refused("The file has no tokenizer for checking its reply headers.")
+        return reply_texts(vocab, tokenizer, rows)
+
+    data = section(KIND.LlmMetadataProto)
+    if data is None:
+        raise Refused("The file has no metadata with its chat template.")
+    return stored_chat(metadata.LlmMetadata.FromString(data), special, round_trip)
+
+
+def checkpoint_lines(folder, file, gpu, threads, *, no_gpu=False, no_sums=False, tuned=False):
     """Run the same checks as the model command, using an original checkpoint on disk."""
 
-    from .model import ends_told, opens_alone
-
-    if file.only_on_a_gpu:
-        raise Refused("Only a GPU may run this file, and the comparison with a checkpoint also asks a CPU.")
-    original, author = read_hf.read_model(folder, file.decoder.slots()), None
+    tuned = tuned or file.tuned
+    original, author = read_hf.read_model(folder, file.decoder.slots(), file.passes), None
     if file.spread:
         original, author = spread.turned(original)[0], original
     # Use the template in the file, which may have been supplied with --template.
-    section = next((s for s in file.sections if s[0] == KIND.LlmMetadataProto), None)
-    if section is None:
-        raise Refused("The file has no metadata with its chat template.")
-    _, _, begin, end = section
-    content = metadata.LlmMetadata.FromString(bytes(file.bytes[begin:end]))
     tokenizer = metadata.Tokenizer(folder, original.config.vocab)
-    chat = chat_template.Chat(content.jinja_prompt_template, tokenizer.special)
-    chat.template = content.jinja_prompt_template
-    yield from ends_told(checks(file.path, chat, original, threads, file.rounding == "text", author))
+    chat = file_chat(file, tokenizer.special, original.config.vocab)
+    yield from ends_told(checks(file.path, chat, original, threads, file.rounding == "text", author, no_sums=no_sums, tuned=tuned))
     line = opens_alone(file.path, no_gpu, asked=gpu)
     yield "opens", line
     if not gpu or not line.passed:
@@ -79,36 +125,105 @@ def checkpoint_lines(folder, file, gpu, threads, *, no_gpu=False):
     yield "answers", judge_answers(file.path, threads, "gpu")
 
 
-def _lines(path, chat, original, threads, by_text):
+def _lines(path, chat, original, threads, by_text, no_sums=True, tuned=False):
+    from .check_half import cpu_path
+
     folder = original.folder
     try:
         progress.step("the check weights")
-        yield "weights", compare_with_original(File(path), folder, threads, by_text)
-        yield from run_lines("fast.check_model", Path(path).absolute(), folder.resolve(), original.config.cache, threads)
+        file = File(path)
+        if fault := file.mamba_fault():
+            yield "graph", Line(False, fault)
+            return
+        weights = compare_with_original(file, folder, threads, by_text)
+        yield "weights", weights
+        if warning := weights.details.get("floor_warning"):
+            yield "look at", Line(True, warning)
+        # Short texts and vocabulary entries can still overflow after logits.
+        remaining, words = [], ["tuned"] if tuned else []
+        for name, line in run_lines("fast.check_model", Path(path).absolute(), folder.resolve(), original.config.cache, threads, *words):
+            if file.half_products and name in ("control", "limits") and line.details.get("finished", True):
+                remaining.append((name, line))
+                continue
+            yield name, line
+            if line.passed is False:
+                return
+        if file.only_on_a_gpu and not file.half_products:
+            yield "answers", Line(None, "only a GPU may run this file", {"backend": "cpu"})
+            return
+        sums = not no_sums and four_bits(file)
+        with cpu_path(file) as cpu:
+            for name, line in _read(cpu, chat, original, threads, by_text, file.half_products, sums, tuned):
+                yield name, line
+                if file.half_products and line.passed is False:
+                    return
+            # An overflowing layer can hide the deliberate error in the control trial.
+            yield from remaining
+            progress.step("the check answers: the released runtime answers on this CPU", progress.BY_SIZE)
+            yield "answers", judge_answers(cpu, threads)
     except OSError as error:
         if not (issue := resource_issue(error)):
             raise
         raise NotFinished(issue) from error
     except Refused as error:
         yield "graph", Line(False, f"these checks do not understand the file: {error}")
-        return
+
+
+def _read(path, chat, original, threads, by_text, mixed, sums, tuned=False):
+    from .check_product_range import Ranges
+
     progress.step("the check prompts")
+    if chat.text_content and chat.template != chat.author:
+        file_chat(File(path), chat.special, original.config.vocab)
     again = chat.read_again()
     yield "prompts", compare_prompts(path, chat.cases(), again, chat.thought, chat.excluded(again))
     progress.step("the check agreement: the original model reads a text on this CPU", progress.BY_SIZE)
-    products = Products(File(path), original) if by_text else None
-    yield "agreement", compare_agreement(path, original, threads, products)
-    if products:
+    m = original.config.mixture
+    square = m and not m.gate
+    products = Products(File(path), original, activation_only=not by_text) if by_text or square else None
+    ranges = None
+    if mixed:
+        from .check_expert_weights import placement, tables_by_layer
+
+        config = products.config if products else placement(original.config, tables_by_layer(File(path).decoder, "decode"))
+        ranges = Ranges(original, products, config)
+    agreement = compare_agreement(path, original, threads, ranges or products)
+    if ranges:
+        ranges.read(File(path), threads)
+        line = ranges.line()
+        if not by_text or not agreement.passed or not line.passed:
+            yield from range_lines(line)
+            if not line.passed:
+                return
+    if products and not ranges:
         progress.step("checking the matrix products")
         products.read(threads)
-        yield "products", products.line()
-        progress.step("the check texts: the original and the numbers of the file read short texts", progress.BY_SIZE)
+    result = products.line() if products else None
+    if not agreement.passed and result and not result.passed and "activation_error" in result.details:
+        yield "products", result
+    yield "agreement", agreement
+    if result and agreement.passed:
+        if by_text and ranges and not result.passed:
+            yield from range_lines(line)
+        yield "products", result
+    if by_text or sums:
+        what = "texts and sums" if by_text and sums else "texts" if by_text else "sums"
+        progress.step(f"the check {what}: one pass per reader for {reading_work(by_text, sums)}", progress.BY_SIZE)
+        if not by_text:  # what the lines above needed can hold less than all matrices
+            products, ranges = Products(File(path), original), None
         try:
-            yield "texts", compare_texts(path, original, products, threads)
+            for name, line in readings(path, original, products, threads, by_text, sums, ranges=ranges, tuned=tuned):
+                if ranges and name == "texts":
+                    yield from range_lines(ranges.line())
+                yield name, line
         except MemoryError:
-            raise NotFinished("this computer has too little free memory for the check texts; fewer --threads need less") from None
-    progress.step("the check answers: the released runtime answers on this CPU", progress.BY_SIZE)
-    yield "answers", judge_answers(path, threads)
+            raise NotFinished(f"this computer has too little free memory for the check {what}; fewer --threads need less") from None
+
+
+def range_lines(line):
+    yield "range", line
+    for warning in line.details.get("small_products", ()):
+        yield "look at", Line(True, warning)
 
 
 def compare_prompts(path, cases, again=(), marks=None, excluded=()):
@@ -136,7 +251,7 @@ def compare_prompts(path, cases, again=(), marks=None, excluded=()):
 
 
 def judge_answers(path, threads, backend="cpu"):
-    from .check_answers import _place, answers
+    from .check_answers import _place, answers, visible_tokens
     from .prompt_graphs import not_reached, too_slow
 
     try:
@@ -157,7 +272,8 @@ def judge_answers(path, threads, backend="cpu"):
     wrong = [f"{task!r} gives {text[:60]!r}" for task, text, right in found if not right]
     if not any(text.strip() for _, text, _ in found):
         return Line(False, "the runtime gets through the file, but it says nothing at all", details)
-    return Line(True, line + (f"; no fault by itself, look whether the original does better: {'; '.join(wrong)}" if wrong else ""), details)
+    result = Line(True, line + (f"; no fault by itself, look whether the original does better: {'; '.join(wrong)}" if wrong else ""), details)
+    return visible_tokens(path, result)
 
 
 def written_prompts(path, cases, again=(), marks=None):
@@ -192,16 +308,15 @@ def error_line(text):
 def main(path):
     import litert_lm as lm
 
-    from .check_template import runtime_stop
+    from .check_template import prompt_writer, runtime_stop
 
     data = json.load(sys.stdin)
     prompts, second_question = [], True
     with tempfile.TemporaryDirectory(prefix="fast-test-") as cache, lm.Engine(path, backend=lm.Backend.CPU(), cache_dir=cache) as engine:  # with all the room that the file has: some models write a long system text by themselves
+        write = prompt_writer(engine, lm)
         for messages, context in data["prompts"]:
-            thinking = lm.ThinkingConfig(context["enable_thinking"]) if context else None
             try:
-                with engine.create_conversation(messages=messages[:-1], thinking_config=thinking) as talk:
-                    prompts.append(talk.render_message_to_string(messages[-1]))
+                prompts.append(write(messages, context))
             except RuntimeError as error:
                 prompts.append(no_room(error))
         try:
@@ -231,3 +346,23 @@ def no_room(error):
 
 if __name__ == "__main__":
     main(*sys.argv[1:])
+
+
+def opens_alone(path, no_gpu, asked=False):
+    """Without an old file nobody can say whether the graph or this machine is the reason for a refusal: the line tells it and passes. Only a kernel that does
+    not compile is the fault of the file."""
+    line = check_opens(None, path, no_gpu=no_gpu, asked=asked)
+    if line.passed is not None:
+        return line
+    if asked:
+        stopped = not_finished(line.sentence, again=not isinstance(line.sentence, Limit))
+        return stopped._replace(details=line.details | stopped.details)
+    return line._replace(passed=True, details=line.details | {"shown": False})
+
+
+def ends_told(lines):
+    """The lines of the test. Where a process ended without one, a line that says why."""
+    try:
+        yield from lines
+    except NotFinished as why:
+        yield "test", not_finished(str(why), why.again)

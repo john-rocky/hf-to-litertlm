@@ -322,6 +322,17 @@ class Command(unittest.TestCase):
         self.assertEqual(files[0].read_bytes(), files[1].read_bytes())
         self.check_ports(files[0])
 
+    def test_no_adapter(self):
+        checkpoint(self.folder)
+        old = old_file(self.folder)
+        new = self.folder / "new.litertlm"
+        args = arguments(old, self.folder, new)
+        with mock.patch("fast.check_opens.check_opens", return_value=Line(None, "no adapter")), redirect_stdout(StringIO()) as words:
+            self.assertEqual(args.run(args), 1)
+        self.assertFalse(new.exists())
+        self.assertTrue(new.with_suffix(".unchecked.litertlm").exists())
+        self.assertIn("Run draft with --gpu", words.getvalue())
+
     def test_explicit_skips(self):
         for option in ("--no-gpu", "--no-test"):
             args = arguments("old", "source", "new", option)

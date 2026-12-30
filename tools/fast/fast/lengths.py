@@ -6,6 +6,7 @@ model, two prompt graphs of the same file tell the two apart: what differs betwe
 No file has a second graph with another cache. Where the length of the cache equals another size, say that of a row of all heads, the shapes stay
 as they are written, and what a number means is settled where the value is made (`Unsure`, `settled`).
 """
+from dataclasses import replace
 from math import prod
 
 import numpy as np
@@ -62,6 +63,13 @@ def other_sizes(c, *, proof=True):
         wide.update((c.mamba_heads, c.mamba_width, c.mamba_heads * c.mamba_width, c.state_size, c.mamba_width * c.state_size, c.channels))
     if c.blocks:
         wide.update((c.groups, c.groups * c.state_size, c.mamba_heads * c.mamba_width // c.groups))
+        if proof and c.mamba_heads:  # where the time steps begin in the joined input, and its width
+            steps = c.mamba_heads * c.mamba_width + c.channels
+            wide.update((steps, steps + c.mamba_heads))
+    if c.blocks and c.mixture:
+        m = c.mixture
+        wide.update((c.shared_width, m.width, m.experts, m.chosen, m.chosen + m.inside, m.chosen + (-m.chosen % 4)))
+        wide.update(range(m.experts, m.experts + m.inside + 1))
     if c.linear_heads:
         wide.update((c.linear_heads, c.linear_keys, c.linear_value, c.channels, 128 * c.linear_keys, 256 * c.linear_keys))
         wide.update(c.linear_heads * (c.linear_value + extra) for extra in range(3 if proof else 1))
@@ -71,7 +79,8 @@ def other_sizes(c, *, proof=True):
 def free(c, start, taken=frozenset()):
     """The first number from `start` on that is no size of the model, neither itself nor times the query heads of a key head."""
     group = c.heads // c.kv_heads
-    return next(n for n in range(start, 1 << 20) if not {n, n - 1, group * n} & (other_sizes(c) | taken))
+    used = other_sizes(c) | taken
+    return next(n for n in range(start, 1 << 20) if not {n, n - 1, group * n} & used)
 
 
 def prompt_sizes(c, tokens):
@@ -116,6 +125,79 @@ def holds_numbers(tensor):
     return tensor.place is not None and tensor.place[1] > 0
 
 
+def window_constants(signature, c):
+    """Find the window in Call.in_window: slots > reshape(input_pos) - window.
+
+    Check the original operands before rename or a shorter cache can hide a wrong length or a wrong slot in the discarded tail.
+    In particular a prompt length in place of the window would change along with the prompt. The window can also equal a head
+    width or a row count. Only the scalar used by this subtraction may change. All layers that use a window share the mask.
+    A prompt ending at the last cache omits that layer's attention.
+    """
+    name, ports = signature.name, signature.inputs
+    t = 1 if name == "decode" else int(name.split("_")[1])
+    if ports["input_pos"].shape != (t,) or ports["mask"].shape != (1, 1, t, c.cache):
+        raise Refused(f"The positions or mask of {name} do not fit {t} tokens and {c.cache} slots.")
+    for side in (ports, signature.outputs):
+        for key, tensor in side.items():
+            if key.startswith(("kv_cache_k_", "kv_cache_v_")):
+                axis = 2 if key.startswith("kv_cache_k_") else 3
+                if len(tensor.shape) != 4 or tensor.shape[axis] != c.cache:
+                    raise Refused(f"The cache {key} of {name} needs {c.cache} slots.")
+    ops = signature.graph.operators
+    made = {x: o for o in ops for x in o.outputs}
+    widths = set()
+    for op in ops:
+        if op.kind != "GREATER" or op.inputs[0].type != "INT32":
+            continue
+        slots, before = op.inputs
+        sub = made.get(before)
+        if not sub or sub.kind != "SUB":
+            continue
+        at, width = sub.inputs
+        position = made.get(at)
+        if not position or position.kind != "RESHAPE" or position.inputs[0] is not ports["input_pos"]:
+            continue
+        shape = position.inputs[1]
+        if at.shape != (1, 1, t, 1) or not holds_numbers(shape) or not np.array_equal(shape.values(), at.shape):
+            raise Refused(f"The window of {name} needs {t} positions.")
+        if slots.shape != (1, 1, 1, c.cache) or not holds_numbers(slots) or not np.array_equal(slots.values().ravel(), np.arange(c.cache)):
+            raise Refused(f"The window of {name} needs the slots from 0 to {c.cache - 1}.")
+        if width.shape != (1, 1, 1, 1) or width.type != "INT32" or not holds_numbers(width) or width.values().item() != c.window:
+            raise Refused(f"The window of {name} must be {c.window} slots long.")
+        widths.add(width)
+    if not widths and ("logits" in signature.outputs or min(c.window_layers) < c.layers - 1):
+        raise Refused(f"The graph {name} lacks the window of {c.window} slots.")
+    return [width.index for width in widths]
+
+
+class ProofLengths:
+    """A new decoder can use a window large enough for the short prompt and its three preceding slots.
+    Keep the original sizes for the last decode, for retries at full length and for other spellings of a window in old files."""
+
+    def __init__(self, model, c, old):
+        self.original = self.short = c
+        self.windows = {}
+        if old or not c.window:
+            return
+        width = free(c, SHORT + 4)
+        if width < c.window < c.cache:
+            self.short = replace(c, window=width)
+        elif not short_cache(c, 1) and all(name == "decode" or int(name.split("_")[1]) <= SHORT for name in model.signature_names):
+            return  # All trials use the original lengths.
+        self.windows = {name: window_constants(model.signature(name), c) for name in model.signature_names}
+
+    def apply(self, signature, sizes, decode=None):
+        """Set the window after comparing prompt graphs. A padded prompt and its following decode share the same sizes."""
+        if not sizes:
+            return self.original
+        c = self.short
+        if c is not self.original:
+            for call in (signature, decode) if decode else (signature,):
+                for index in self.windows[call.name]:
+                    call.graph.tensors[index].values = lambda: np.full((1, 1, 1, 1), c.window, np.int32)
+        return replace(c, cache=sizes.get(c.cache, c.cache))
+
+
 def rename(graph, other, tokens, others, few, kept=0):
     """Gives a prompt graph for `tokens` tokens the length `few`. `other` is the graph of the same file for `others` tokens.
 
@@ -144,7 +226,19 @@ def rename(graph, other, tokens, others, few, kept=0):
         seen[id(x)] = x
         if x.type != y.type or len(x.shape) != len(y.shape) or holds_numbers(x) != holds_numbers(y):
             raise NotAlike
-        if holds_numbers(x) and x.type in ("INT32", "INT64"):
+        if (holds_numbers(x) and x.type in ("INT32", "FLOAT32") and len(x.shape) == 3 and x.shape[:2] == (1, tokens)
+                and y.shape == (1, others, x.shape[-1]) and (x.shape[-1] <= 4 or kept and x.type == "FLOAT32")):
+            # Expert choices and the fixed tails of rotary tables repeat a row.
+            a, b = x.values(), y.values()
+            if not np.all(a == a[:, :1]) or not np.all(b == a[:, :1]):
+                raise NotAlike
+            x.values = lambda: a[:, :few]
+        elif (kept and holds_numbers(x) and x.type == "FLOAT32" and x.shape == (1, tokens)
+              and y.shape == (1, others) and np.array_equal(x.values()[0], np.arange(1, tokens + 1))
+              and np.array_equal(y.values()[0], np.arange(1, others + 1))):
+            row = x.values()[:, :few]
+            x.values = lambda: row
+        elif holds_numbers(x) and x.type in ("INT32", "INT64"):
             a, b = x.values(), y.values()
             if kept and a.shape == (tokens + kept, 1) and b.shape == (others + kept, 1):
                 if not all(np.array_equal(z[:, 0], np.arange(len(z))) for z in (a, b)):
@@ -179,3 +273,16 @@ def rename(graph, other, tokens, others, few, kept=0):
 
     seen = {}
     walk(graph, other)
+
+
+def without_doubles(config):
+    """A cache whose length is no other size of the model. Many are 4,096 wide, and then the proof of the graph can not tell the two apart and has
+    to run at full length, which takes ten times as long."""
+    group = config.heads // config.kv_heads
+    sizes = other_sizes(config, proof=False) | {group * tokens for tokens in (64, 256, 1024)}
+    return replace(config, cache=next((n for n in range(config.cache, 63, -64) if n not in sizes), config.cache))
+
+
+def len_of(signature):
+    """The number of tokens that a graph takes at once."""
+    return signature.inputs["input_pos"].shape[0]

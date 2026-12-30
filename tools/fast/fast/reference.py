@@ -10,7 +10,25 @@ from .errors import Refused
 from .graph import erf, frequencies
 from .proof_math import sigmoid
 
-ACTIVATIONS = {"silu": lambda x: x / (1 + np.exp(-x)), "gelu": lambda x: 0.5 * x * (1 + erf(x / 2**0.5))}
+def arrays(x):
+    """Select operations locally so a proof in another thread still runs on numpy."""
+    if isinstance(x, (np.ndarray, np.generic)):
+        return np
+    from . import tensor_ops
+    return tensor_ops
+
+
+def silu(x):
+    """Use a stable derivative even where exp(-x) overflows in the plain formula."""
+    return x / (1 + np.exp(-x)) if arrays(x) is np else arrays(x).silu(x)
+
+
+ACTIVATIONS = {
+    "silu": silu,
+    "gelu": lambda x: 0.5 * x * (1 + (erf if isinstance(x, np.ndarray) else arrays(x).erf)(x / 2**0.5)),
+    "gelu_tanh": lambda x: 0.5 * x * (1 + arrays(x).tanh((2 / np.pi)**.5 * (x + .044715 * x**3))),
+    "relu2": lambda x: arrays(x).maximum(x, 0.) ** 2,
+}
 
 
 def norm(x, gain, epsilon, groups=1, by_sum=False, centered=False):
@@ -20,18 +38,19 @@ def norm(x, gain, epsilon, groups=1, by_sum=False, centered=False):
         parts = parts - parts.mean(-1, keepdims=True)
     squares = parts * parts
     mean = squares.sum(-1, keepdims=True) * float(np.float32(1 / parts.shape[-1])) if by_sum else squares.mean(-1, keepdims=True)
-    return (parts / np.sqrt(mean + epsilon)).reshape(x.shape) * gain
+    return (parts / arrays(x).sqrt(mean + epsilon)).reshape(x.shape) * gain
 
 
 def turn(x, cosine, sine):
     """Rotary positions on [heads, tokens, width]. With cosine and sine of n pairs, number i of a head is paired with number i + n, and
     the numbers from 2 n on stay as they are."""
+    xp = arrays(x)
     if cosine.shape[-1] == x.shape[-1]:  # one number for each of both halves
-        a, b = np.split(x, 2, axis=-1)
-        return x * cosine + np.concatenate([-b, a], axis=-1) * sine
+        a, b = xp.split(x, 2, axis=-1)
+        return x * cosine + xp.concatenate([-b, a], axis=-1) * sine
     n = cosine.shape[-1]
     a, b, rest = x[..., :n], x[..., n : 2 * n], x[..., 2 * n :]
-    return np.concatenate([a * cosine - b * sine, b * cosine + a * sine, rest], axis=-1)
+    return xp.concatenate([a * cosine - b * sine, b * cosine + a * sine, rest], axis=-1)
 
 
 def rotations(c, weight, positions, in_32_bits=False, stored=True):
@@ -65,39 +84,41 @@ def before_a_text(c):
         return lambda layer: (np.zeros((3, c.channels), "f4"), np.zeros((c.mamba_heads, c.state_size, c.mamba_width), "f4"))
     if not c.linear_heads:
         return lambda layer: np.zeros((c.conv_length - 1, c.hidden), "f4")
-    return lambda layer: (np.zeros((c.conv_length - 1, c.channels), "f4"), np.zeros((c.linear_heads, KEY_WIDTH, c.linear_value), "f4"))
+    state = c.linear_heads, getattr(c, "linear_width", KEY_WIDTH), c.linear_value
+    return lambda layer: (np.zeros((c.conv_length - 1, c.channels), "f4"), np.zeros(state, "f4"))
 
 
 def linear_parts(c, weight, x, p, previous, epsilon):
     """The inputs to the recurrence, with or without a question axis before the tokens."""
     from .gated_delta import KEY_WIDTH
 
+    xp = arrays(x)
     projected = changed(weight, x, c.basis)
-    rows = np.concatenate([previous, weight(p + "channels").times(projected)], axis=-2)
+    rows = xp.concatenate([previous, weight(p + "channels").times(projected)], axis=-2)
     w = weight(p + "filter").reshape(4, c.channels)
     first, tokens = previous.shape[-2] - 3, x.shape[-2]
     mixed = sum(rows[..., first + i : first + i + tokens, :] * part for i, part in enumerate(w))
     k_width = c.linear_keys * KEY_WIDTH
-    q, k, v = np.split(ACTIVATIONS["silu"](mixed), [k_width, 2 * k_width], axis=-1)
+    q, k, v = xp.split(ACTIVATIONS["silu"](mixed), [k_width, 2 * k_width], axis=-1)
 
     def heads(y, query):
         y = y.reshape(*x.shape[:-1], c.linear_keys, KEY_WIDTH)
         scale = float(np.float32(KEY_WIDTH ** -0.5))
         if c.linear_mean:
-            y = y / np.sqrt((y * y).mean(-1, keepdims=True) + epsilon / KEY_WIDTH)
-            y *= 1 / KEY_WIDTH if query else scale
+            y = y / xp.sqrt((y * y).mean(-1, keepdims=True) + epsilon / KEY_WIDTH)
+            y = y * (1 / KEY_WIDTH if query else scale)
         else:
-            y = y / np.sqrt((y * y).sum(-1, keepdims=True) + epsilon)
+            y = y / xp.sqrt((y * y).sum(-1, keepdims=True) + epsilon)
             if query:
-                y *= scale
-        return np.repeat(y, c.linear_heads // c.linear_keys, axis=-2)
+                y = y * scale
+        return xp.repeat(y, c.linear_heads // c.linear_keys, axis=-2)
 
     q, k = heads(q, True), heads(k, False)
     v = v.reshape(*x.shape[:-1], c.linear_heads, c.linear_value)
-    b = 1 / (1 + np.exp(-weight(p + "b").times(x)))
+    b = 1 / (1 + xp.exp(-weight(p + "b").times(x)))
     a = weight(p + "a").times(x) + weight(p + "a_bias")
-    rate = -np.exp(weight(p + "a_log")) if c.log_rate else weight(p + "rate")
-    keep = np.exp(rate * np.logaddexp(0, a))
+    rate = -xp.exp(weight(p + "a_log")) if c.log_rate else weight(p + "rate")
+    keep = xp.exp(rate * xp.logaddexp(0, a))
     return rows, projected, (q, k, v, b, keep)
 
 
@@ -116,6 +137,13 @@ def linear(c, weight, x, p, initial, epsilon, ends=None, proof=False):
 
     previous, state = initial
     rows, projected, inputs = linear_parts(c, weight, x, p, previous, epsilon)
+    if arrays(x) is not np:
+        q, k, v, take, keep = inputs
+        t = x.shape[-2]
+        bounds = {t - 1, t} if ends is None else ends
+        y, states = arrays(x).scan(k.unsqueeze(-2), q, v.unsqueeze(-2), take.unsqueeze(-1), keep, state, bounds)
+        found = (rows, states[t - 1], states[t]) if ends is None else (rows, states)
+        return found, linear_out(c, weight, p, y, projected, epsilon)
     # Keep both ends for the proof of a short prompt followed by one token.
     at, results, states = 0, [], {0: state}
     for end in sorted({len(x) - 1, len(x), *(ends or ())} - {0}):
@@ -126,14 +154,26 @@ def linear(c, weight, x, p, initial, epsilon, ends=None, proof=False):
     return found, linear_out(c, weight, p, np.concatenate(results), projected, epsilon)
 
 
-def decoder(config, weight, h, positions, slots, allowed, keys, values, hidden=-np.inf, outside=None, given=None, between=None, in_32_bits=False, history=None, last_only=False,
-            attention=np.float64, ends=None, stand=None, batch=None, behind=None, by_layer=False, between_norm="norm", stored=True, proof=False):
+def shared_product(x, cache, keys=False):
+    """One matrix product per query head. Broadcast each contiguous cache matrix over the heads that share it.
+    Keep the token axis separate so each product has the same shape and summation order as with repeated rows."""
+    if arrays(x) is not np:
+        return arrays(x).attention(x, cache, keys)
+    rows = np.ascontiguousarray(cache)
+    grouped = x.reshape(len(cache), -1, *x.shape[1:])
+    product = grouped @ (rows.swapaxes(1, 2) if keys else rows)[:, None]
+    return product.reshape(len(x), *product.shape[2:])
+
+
+def decoder(config, weight, h, positions, slots, allowed, keys, values, hidden=-np.inf, outside=None, given=None, between=None, in_32_bits=False, history=None,
+            last_only=False, attention=np.float64, ends=None, stand=None, batch=None, behind=None, by_layer=False, between_norm="norm", between_layers=False,
+            stored=True, proof=False, layers=None, carry=None):
     """Yield each layer's cache updates, including attention keys and values, convolution history, and recurrent state where applicable.
     With a batch, update caches in place and yield logits only for batch.read, possibly zero rows.
     Otherwise yield logits for all input tokens, or just the final ones: last_only=True for one, a number for so many.
 
     weight(name)  the stand-in of a matrix, or the numbers of a gain
-    h             [tokens, hidden]
+    h             [tokens, hidden], or [pieces, tokens, hidden] for a tensor reading with keys and values both None
     slots         where in the cache the tokens go
     allowed       [tokens, cache], true where a slot may be read
     keys, values  keys(layer, q) and values(layer) give [key heads, cache, width], what the cache holds before. q [heads, tokens, width] is what the
@@ -146,31 +186,60 @@ def decoder(config, weight, h, positions, slots, allowed, keys, values, hidden=-
     between_norm  the original gain while reading text when the head has absorbed the final gain
     in_32_bits, stored   see rotations
     attention     the kind of number that it is computed in; 32 bits are enough, and twice as fast, where nothing is compared
-    proof         allow blocked recurrence, tiled SiLU and shared large caches for the stand-in comparisons
+    proof         allow blocked recurrence and tiled SiLU for the stand-in comparisons
     ends          see linear()
     stand         the positions of the tokens that the slots hold, where a slot has not the number of its token's position
     batch         a group of independent texts, with their own caches and positions, for ask
-    behind        by_layer      yield the hidden state after each layer too, so several texts can share one layer in memory
+    by_layer      yield the hidden state after each layer too, so several texts can share one layer in memory
+    layers        a range of visits for independent full texts. Yield the hidden state instead of logits. carry holds loop state across visits.
+    between_layers  pause before each layer instead of yielding caches that the text reader discards
     behind(layer, h) is called with the hidden state that a layer hands on: a draft model reads some of them
     """
+    if config.parts:
+        from .pass_reference import decoder as looped
+        yield from looped(config, weight, h, slots, allowed, keys, values, hidden, history, last_only, ends, in_32_bits, behind, by_layer, layers, carry)
+        return
     c, t = config, len(positions)
     epsilon = float(np.float32(c.norm_eps))
     unit = lambda x, name: norm(x, weight(name), epsilon, by_sum=c.mean_by_sum)
     stream = lambda x, name: norm(x, weight(name), epsilon, c.norm_groups, c.mean_by_sum, c.centered_norms)  # on the hidden state
-    by_theta, by_own = ([x.astype(attention) for x in pair] for pair in rotations(c, weight, positions, in_32_bits, stored))
-    heads = lambda x, n: x.reshape(t, n, c.head_dim).swapaxes(0, 1)
-    h = h * c.embed_scale
+    xp = arrays(h)
+    waves = rotations(c, weight, positions, in_32_bits, stored)
+    if xp is np:
+        by_theta, by_own = ([x.astype(attention) for x in pair] for pair in waves)
+    else:
+        by_theta, by_own = ([h.new_tensor(x.astype("f4")) for x in pair] for pair in waves)
+    heads = lambda x, n: x.reshape(*h.shape[:-1], n, c.head_dim).swapaxes(-3, -2)
+    if layers is None or layers.start == 0:
+        h = h * c.embed_scale
     if batch is None:
         stand = np.arange(allowed.shape[1]) if stand is None else stand
-        near = stand > positions[:, None] - c.window  # with the slots behind a token, which `allowed` leaves out
-    for layer in range(c.layers):
+        near = stand > positions[:, None] - c.window
+        if xp is not np:
+            allowed, near = (xp.torch.as_tensor(a, device=h.device) for a in (allowed, near))
+    for layer in range(c.layers) if layers is None else layers:
+        if between_layers:
+            yield
         p = f"{layer}."
         x = h if c.norms_behind else stream(h, p + "in_norm")
-        if c.blocks and c.blocks[layer] == "-":
-            yield ()
-            up = weight(p + "up").times(x)
-            h = h + weight(p + "down").times(np.maximum(up, 0) ** 2)
-            del up
+        if c.blocks and c.blocks[layer] in "-E":
+            if not between_layers:
+                yield ()
+            a = None
+            if layer not in c.expert_layers or not c.mixture.inside:
+                up = weight(p + "up").times(x)
+                a = weight(p + "down").times(xp.maximum(up, 0) ** 2)
+                del up
+            if layer in c.expert_layers:
+                chosen = weight(p + "moe")(x)
+                x = None
+                if callable(chosen):
+                    yield
+                    chosen = chosen()
+                a = chosen if a is None else a + chosen
+                del chosen
+            h = h + a
+            x = a = None
             if behind:
                 behind(layer, h)
             continue
@@ -181,19 +250,25 @@ def decoder(config, weight, h, positions, slots, allowed, keys, values, hidden=-
             if c.parallel_attention:
                 other = weight(p + "mo").times(y)
             else:
-                yield states
+                if not between_layers:
+                    yield states
                 a = weight(p + "o").times(y)
         if c.linear_heads and layer in c.conv_layers:
             states, y = linear(c, weight, x, p, history(layer), epsilon, ends, proof) if batch is None else batch.linear(layer, x, p, epsilon)
-            yield states
+            if not between_layers:
+                yield states
             a = weight(p + "o").times(changed(weight, y, c.basis))
         elif layer in c.conv_layers and not c.mamba_heads:
-            left, gate, right = np.split(weight(p + "abc").times(x), 3, axis=-1)
+            left, gate, right = xp.split(weight(p + "abc").times(x), 3, axis=-1)
             w = weight(p + "filter").reshape(c.conv_length, c.hidden)
             if batch is None:
-                rows = np.concatenate([history(layer), left * right])
-                yield rows
-                y = np.stack([(w * rows[i : i + c.conv_length]).sum(0) for i in range(t)])
+                rows = xp.concatenate([history(layer), left * right], axis=-2)
+                if not between_layers:
+                    yield rows
+                if xp is np:
+                    y = np.stack([(w * rows[i : i + c.conv_length]).sum(0) for i in range(t)])
+                else:
+                    y = (rows.unfold(-2, c.conv_length, 1) * w.T).sum(-1)
             else:
                 y = batch.convolve(layer, left * right, w)
             a = weight(p + "o").times(gate * y)
@@ -202,7 +277,7 @@ def decoder(config, weight, h, positions, slots, allowed, keys, values, hidden=-
             row = lambda n: weight(p + n).times(x) + (weight(p + n + "_bias") if c.qkv_bias else 0.0)
             q, k, v = heads(row("q"), c.heads), heads(row("k"), c.kv_heads), heads(row("v"), c.kv_heads)
             if c.qk_norm == "whole":  # over all heads at once
-                q, k = (heads(unit(x.swapaxes(0, 1).reshape(t, -1), p + n), len(x)) for x, n in ((q, "qn"), (k, "kn")))
+                q, k = (heads(unit(x.swapaxes(-3, -2).reshape(*h.shape[:-1], -1), p + n), x.shape[-3]) for x, n in ((q, "qn"), (k, "kn")))
             if c.qk_norm == "before":
                 q, k = unit(q, p + "qn"), unit(k, p + "kn")
             if layer not in c.unrotated:
@@ -214,63 +289,69 @@ def decoder(config, weight, h, positions, slots, allowed, keys, values, hidden=-
             if batch is not None:
                 a = batch.attend(layer, q * scale, k, v)
             else:
-                yield (*states, (k, v)) if c.parallel_attention else (k, v)
-                all_k, all_v = keys(layer, q * scale), values(layer)
-                all_k[:, slots], all_v[:, slots] = k, v
-                share = c.heads // c.kv_heads
-                # At the real cache boundary a single repeated array can take
-                # a gigabyte. Broadcast each key head over its group of queries.
-                # The reductions still cover the full head width and every slot.
-                grouped = proof and share > 1 and all_k.nbytes >= 16 << 20
-                if grouped:
-                    q = q.reshape(c.kv_heads, share, t, c.head_dim)
-                    scores = q * scale @ all_k[:, None].swapaxes(-1, -2)
+                if not between_layers:
+                    yield (*states, (k, v)) if c.parallel_attention else (k, v)
+                if keys is None:
+                    all_k, all_v = k, v
                 else:
-                    scores = q * scale @ np.repeat(all_k, share, axis=0).swapaxes(1, 2)
+                    all_k, all_v = keys(layer, q * scale), values(layer)
+                    all_k[..., slots, :], all_v[..., slots, :] = k, v
+                scores = shared_product(q * scale, all_k, keys=True)
                 if layer not in c.window_layers:
-                    scores = np.where(allowed, scores, hidden)
+                    scores = xp.where(allowed, scores, hidden)
                 elif c.position_window:
-                    scores = np.where(near & (stand <= positions[:, None]), scores, hidden)
+                    scores = xp.where(near & ((stand <= positions[:, None]) if xp is np else allowed), scores, hidden)
                 elif outside is None:
-                    scores = np.where(allowed & near, scores, hidden)
+                    scores = xp.where(allowed & near, scores, hidden)
                 else:
-                    scores = np.where(allowed, scores, hidden) + np.where(near, 0.0, outside)
-                scores = np.exp(scores - scores.max(-1, keepdims=True))
-                a = scores / scores.sum(-1, keepdims=True) @ (all_v[:, None] if grouped else np.repeat(all_v, share, axis=0))
-                if grouped:
-                    a = a.reshape(c.heads, t, c.head_dim)
+                    scores = xp.where(allowed, scores, hidden) + xp.where(near, 0.0, outside)
+                scores = xp.exp(scores - xp.amax(scores, -1, keepdims=True))
+                a = shared_product(scores / scores.sum(-1, keepdims=True), all_v)
             if c.head_gates:
-                a = a / (1 + np.exp(-weight(p + "head_gate").times(x))).T[:, :, None]
-            a = a.swapaxes(0, 1).reshape(t, -1)
+                a = a / (1 + xp.exp(-weight(p + "head_gate").times(x))).swapaxes(-2, -1)[..., None]
+            a = a.swapaxes(-3, -2).reshape(*h.shape[:-1], -1)
             if c.channel_gates:
-                a = a / (1 + np.exp(-weight(p + "channel_gate").times(x)))
+                a = a / (1 + xp.exp(-weight(p + "channel_gate").times(x)))
             a = weight(p + "o").times(changed(weight, a, c.basis))
             if c.parallel_attention:
                 a = a + other
         h = h + (stream(a, p + "attn_post_norm") if c.norms_behind or c.extra_norms else a)
+        # Many pieces can wait together for experts. Release the attention and recurrent arrays first.
+        states = other = rows = left = right = gate = y = scores = all_k = all_v = q = k = v = a = None
         if c.blocks:
+            x = None
             if behind:
                 behind(layer, h)
             continue
         if not c.side_by_side:
             x = h if c.norms_behind else stream(h, p + "post_norm")
         x = changed(weight, x, c.basis)
-        if layer not in c.expert_layers or layer in c.shared_layers:
-            gate = weight(p + "gate").times(x)
-            scaled = gate * c.gate_scale if c.mamba_heads else gate
-            active = sigmoid(scaled, silu=True) if proof and c.activation == "silu" else ACTIVATIONS[c.activation](scaled)
-            y = active * weight(p + "up").times(x)
-            del scaled, active
+        separate = layer in c.shared_layers and not (c.mixture and c.mixture.inside)
+        if layer not in c.expert_layers or separate:
+            if separate and c.mixture and not c.mixture.gate:
+                y = ACTIVATIONS[c.activation](weight(p + "up").times(x))
+            else:
+                gate = weight(p + "gate").times(x)
+                scaled = gate * c.gate_scale if c.mamba_heads else gate
+                active = sigmoid(scaled, silu=True) if proof and c.activation == "silu" else ACTIVATIONS[c.activation](scaled)
+                y = active * weight(p + "up").times(x)
+                scaled = active = None
             a = weight(p + "down").times(changed(weight, y, c.basis))
+            gate = y = None
         if layer in c.expert_layers:
             chosen = weight(p + "moe")(x)
-            if layer in c.shared_layers:
-                if layer in c.gated_shared:
-                    a = a / (1 + np.exp(-weight(p + "shared_gate").times(x)))
-                chosen += a
+            if separate and layer in c.gated_shared:
+                a = a / (1 + xp.exp(-weight(p + "shared_gate").times(x)))
+            x = None
+            if callable(chosen):  # the answer comes when every piece of a text has asked, see text_inputs.py
+                yield
+                chosen = chosen()
+            if separate:
+                chosen = chosen + a
             a = chosen
+            chosen = None
         if c.mamba_heads:
-            a *= c.down_scale
+            a = a * c.down_scale
         h = h + (stream(a, p + "ffn_post_norm") if c.norms_behind or c.extra_norms else a)
         if layer in c.norms_between:
             h = stream(h, between_norm)
@@ -282,15 +363,17 @@ def decoder(config, weight, h, positions, slots, allowed, keys, values, hidden=-
             yield h
         if behind:
             behind(layer, h)
-        # Many of these steps may wait side by side at the keys of the next layer. What only this layer needed must not wait with them.
-        gate = y = scores = all_k = all_v = q = k = v = x = a = None
+        x = a = None
+    if layers is not None and layers.start < c.layers:
+        yield h
+        return
     # A proof compares the last row. The others can take gigabytes for a long prompt.
     if batch is not None:
         h = h[batch.read]
         if not len(h):
             yield np.empty((0, c.vocab), "f4")
             return
-    h = stream(h[-int(last_only):] if last_only else h, "norm")
+    h = stream(h[..., -int(last_only):, :] if last_only else h, "norm")
     if c.back_at_head:
         h = h + weight("back").times(h)
     yield weight("head").times(changed(weight, h, c.basis)) * c.logit_scale

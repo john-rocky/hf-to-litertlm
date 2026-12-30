@@ -31,6 +31,14 @@ def scales(g):
     return g.number(2.**60), g.number(2.**-60)
 
 
+def joined_input(call, x, name, last):
+    """The gate, the input of the convolution and the time steps from one product. A prompt that ends at the cache of this layer reads no gate."""
+    g, c = call.g, call.c
+    widths = c.mamba_heads * c.mamba_width, c.channels, c.mamba_heads
+    row = call.linear(x, name + "in_proj", sum(widths))
+    return [None if last and i == 0 else g.slice(row, [0, 0, sum(widths[:i])], [1, call.t, n]) for i, n in enumerate(widths)]
+
+
 def layer(call, index, x, last):
     g, c, t = call.g, call.c, call.t
     name, h, d, s = f"{index}.", c.mamba_heads, c.mamba_width, c.state_size
@@ -40,7 +48,9 @@ def layer(call, index, x, last):
         call.real = convolutions.real_tokens(g, call.mask, t) if t > 1 else (None, None)
     up, down = call.scales
     mask, count = call.real
-    if c.blocks:
+    if c.blocks and call.form.mamba_input == "joined":
+        z, channels, time = joined_input(call, x, name, last)
+    elif c.blocks:
         z = None if last else call.linear(x, name + "z", h * d)
         channels = call.linear(x, name + "channels", c.channels)
         time = call.linear(x, name + "dt", h)
@@ -70,21 +80,36 @@ def layer(call, index, x, last):
         dt = g.select(large, time, dt)
     if mask is not None:
         dt = g.multiply(dt, mask)
-    if c.blocks and t == 1:
+    short = call.short
+    if short:
+        # Scale before the copy so the producer has just one reader.
+        # The smallest positive log(1 + exp(x)) here exceeds 2^-24 in float32.
+        take = g.transpose(g.multiply(dt, down), [0, 2, 1])
+        fade = g.multiply(g.multiply(take, up), g.weight(name + "rate", [1, h, 1]))
+    elif c.blocks and t == 1:
         step = heads(dt, [h])
         fade = g.multiply(step, g.weight(name + "rate", [1, h, 1]))
         take = g.multiply(step, down)
     else:
         fade = heads(g.multiply(dt, g.weight(name + "rate", [h])), [h])
         take = heads(g.multiply(dt, down), [h])
+    same = short and d == s
     if shared:
-        u = g.slice(mixed, [0, 0, 0], [1, 1, h * d])
+        if not same:
+            u = g.slice(mixed, [0, 0, 0], [1, 1, h * d])
         rows = g.reshape(mixed, [1, c.channels // s, 1, s])
+        if same:
+            u = g.slice(rows, [0, 0, 0, 0], [1, h, 1, d])
         k, q = (g.slice(rows, [0, offset, 0, 0], [1, c.groups, 1, s]) for offset in (h * d // s, h * d // s + c.groups))
     else:
         q, k = (heads(a, [c.groups, s]) for a in (q, k))
-    values = heads(u, [h, d])
-    v = g.multiply(values, up)
+    if short and not same:
+        # The update already needs scaled values. Undo that power of two only for the skip.
+        v = heads(g.multiply(u, up), [h, d])
+        values = g.multiply(v, down)
+    else:
+        values = heads(u, [h, d])
+        v = g.multiply(values, up)
     previous = call.port(state, [1, h, s, d])
     y = g.op(OP.CUSTOM, [q, k, v, take, fade, previous], g.shapes[v])
     op = g.sub.operators[-1]
@@ -98,7 +123,7 @@ def layer(call, index, x, last):
     y = g.add(y, g.multiply(values, g.weight(name + "skip", [1, h, 1, 1])))
     if t > 1:
         y = g.transpose(y, [0, 2, 1, 3])
-    y = g.reshape(y, g.shapes[u])
+    y = g.reshape(y, g.shapes[z])
     y = g.multiply(y, activated(g, z, "silu"))
     if c.blocks and c.groups > 1:
         width = h * d // c.groups
@@ -129,7 +154,9 @@ def rounded_step(x):
 
 
 def plain(c, weight, x, name, initial, epsilon, ends=None, in_32_bits=False):
-    from .reference import ACTIVATIONS, norm
+    from .reference import ACTIVATIONS, arrays, norm
+
+    xp, shape = arrays(x), x.shape[:-1]
 
     w = lambda key: weight(name + key)
     previous, matrix = initial
@@ -137,27 +164,32 @@ def plain(c, weight, x, name, initial, epsilon, ends=None, in_32_bits=False):
     if c.blocks:
         z, channels, time = (w(key).times(x) for key in ("z", "channels", "dt"))
     else:
-        z, channels, time = np.split(w("mamba").times(x), [h*d, h*d + c.channels], axis=1)
-    rows = np.concatenate((previous, channels))
+        z, channels, time = xp.split(w("mamba").times(x), [h*d, h*d + c.channels], axis=-1)
+    rows = xp.concatenate((previous, channels), axis=-2)
     taps = w("filter").reshape(4, -1)
-    start = len(previous) - 3
-    mixed = sum(rows[start+j:start+j+len(x)] * tap for j, tap in enumerate(taps))
+    start = previous.shape[-2] - 3
+    mixed = sum(rows[..., start+j:start+j+shape[-1], :] * tap for j, tap in enumerate(taps))
     silu = ACTIVATIONS["silu"]
-    u, b, query = np.split(silu(mixed + w("conv_bias")), [h*d, h*d + c.groups*s], axis=1)
-    b, query = (np.repeat(a.reshape(len(x), c.groups, s), h // c.groups, axis=1) for a in (b, query))
-    u = u.reshape(len(x), h, d)
+    u, b, query = xp.split(silu(mixed + w("conv_bias")), [h*d, h*d + c.groups*s], axis=-1)
+    b, query = (xp.repeat(a.reshape(*shape, c.groups, s), h // c.groups, axis=-2) for a in (b, query))
+    u = u.reshape(*shape, h, d)
     time = time + w("dt_bias")
-    dt = rounded_step(time) if in_32_bits and c.blocks else np.logaddexp(0, time)
+    dt = rounded_step(time) if in_32_bits and c.blocks else xp.logaddexp(0, time)
     y = u * w("skip").reshape(h, 1)
     rate = w("rate")
-    states = {0: matrix}
-    for j, step in enumerate(dt):
-        before = matrix
-        keep = np.exp(step * rate)
-        matrix = keep[:, None, None] * before + b[j, :, :, None] * (step[:, None] * u[j])[:, None, :]
-        if ends is not None and j + 1 in ends:
-            states[j + 1] = matrix
-        y[j] += np.einsum("hsd,hs->hd", matrix, query[j])
+    if xp is not np:
+        t = shape[-1]
+        read, states = xp.selective(dt, rate, u, b, query, matrix, {t - 1, t} if ends is None else ends)
+        y, before, matrix = y + read, states.get(t - 1), states.get(t)
+    else:
+        states = {0: matrix}
+        for j in range(shape[-1]):
+            step = dt[j]
+            before = matrix
+            matrix = np.exp(step * rate)[..., None, None] * before + b[j, :, :, None] * (step[..., None] * u[j])[..., None, :]
+            if ends is not None and j + 1 in ends:
+                states[j + 1] = matrix
+            y[j] += np.einsum("hsd,hs->hd", matrix, query[j])
     y = y.reshape(z.shape) * silu(z)
     history = (rows, before, matrix) if ends is None else (rows, states)
     return history, norm(y, w("out_norm"), epsilon, c.groups if c.blocks else 1) if c.mamba_norm else y

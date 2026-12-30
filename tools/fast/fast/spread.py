@@ -148,6 +148,8 @@ class Back(Part):
 
 def fits(config):
     """A sentence that says why this form is not for a model, or None."""
+    if config.parts:
+        return "each pass has its own gains, so one turn of the hidden state cannot fit them all"
     if config.norms_behind or config.extra_norms:
         return "it has a norm behind its attention and its feed-forward part, whose gain has no matrix behind it that could take it up"
     if config.centered_norms:

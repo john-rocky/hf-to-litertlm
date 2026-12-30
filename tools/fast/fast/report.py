@@ -3,15 +3,34 @@ import hashlib
 import importlib.metadata
 import platform
 import sys
+import time
+from copy import copy
 from pathlib import Path
+from types import SimpleNamespace
 
 from . import __version__, embedder, forms, precision, prompt_lengths
-from .pack import RUN, notes_about_model, oldest_runtime, packed_scales, scale_layout
+from .pack import RUN, as_packed, notes_about_model, oldest_runtime, scale_layout
+from .prove import LIMIT as COPY_LIMIT
 from .read_lm import loses_length
 
 ROLES = "0.q", "0.head_gate", "0.o", "0.gate", "0.down", "back", "head", "embed"
 FAST_ALREADY = "This file is in the fast form already."
 FOR_TEST = 1_500_000_000  # what the runtime takes beside the two files, a little more than was seen; its copy of the weights lies on the disk
+
+
+class Clock:
+    """Seconds by part of the work, and the most memory held up to the end of the part. A file that is read again counts as memory there."""
+
+    def __init__(self):
+        self.begin = self.last = time.monotonic()
+        self.parts, self.memory = {}, {}
+
+    def stop(self, part):
+        now = time.monotonic()
+        self.parts[part], self.memory[part], self.last = round(self.parts.get(part, 0) + now - self.last, 1), peak_memory(), now
+
+    def total(self):
+        return round(time.monotonic() - self.begin, 1)
 
 
 def tool():
@@ -40,6 +59,25 @@ def model_type(container):
     return notes.llm_model_type.WhichOneof("model_type") if notes is not None else None
 
 
+def kind_of(name):
+    return {"embed": "table"}.get(name, name.split(".")[-1])
+
+
+def with_others(names, matrices):
+    """The matrices of one layer, and those of other layers that have other bits than these.
+    A kind that this layer lacks appears only where its matrices differ. Then the first one with the fewest bits stands for it."""
+    shown, others, kinds = [n for n in names if n in matrices], [], {}
+    for n in matrices:
+        kinds.setdefault(kind_of(n), []).append(n)
+    for kind, same in kinds.items():
+        usual = next((n for n in shown if kind_of(n) == kind), None)
+        first = usual or min(same, key=lambda n: matrices[n].bits)
+        if apart := [n for n in same if n not in names and matrices[n].bits != matrices[first].bits]:
+            shown += [first] * (not usual)
+            others += apart
+    return shown + others
+
+
 def describe(plan):
     """All that is known before a file is written, as numbers and names."""
     c, m = plan.old.config, plan.old.matrices
@@ -52,7 +90,7 @@ def describe(plan):
             names = first + "q", conv + ("channels" if c.blocks else "mamba"), conv + "filter", *ROLES[2:]
         elif c.linear_heads:
             names = first + "q", first + "channel_gate", conv + "channels", conv + "filter", conv + "z", conv + "b", conv + "a", *ROLES[2:]
-    return {
+    r = {
         "tool": tool(),
         "versions": versions(),
         "taken": True,
@@ -69,8 +107,8 @@ def describe(plan):
         "config": c.as_dict(),
         "prompt_lengths": plan.old.lengths,
         "new_prompt_lengths": plan.lengths,
-        "weights": {n: scheme(m[n]) for n in names if n in m},
-        "slow": plan.slow_parts(),
+        "weights": {n: scheme(m[n]) for n in with_others(names, m)},
+        "slow": [] if plan.stays else plan.slow_parts(),
         "operators": {"before": sum(plan.before.values()), "after": sum(plan.after.values())},
         "matrix_products": {"before": plan.before["FULLY_CONNECTED"], "after": plan.after["FULLY_CONNECTED"]},
         "form_before": plan.form_before,
@@ -79,7 +117,7 @@ def describe(plan):
         "asked_for_outside_its_limits": forms.outside_limits(plan.asked_for, c, plan.bits, plan.path, plan.runtime),
         "proven_on": forms.proven_on(plan.form, c, plan.bits),
         "reasons": plan.reasons,
-        "meant_for": {"path": plan.path or "any", "runtime": plan.runtime or "any", "oldest_runtime": oldest_runtime(plan.old.container, plan.oldest_runtime)},
+        "meant_for": {"path": plan.path or ("gpu" if plan.gpu_only else "any"), "runtime": plan.runtime or "any", "oldest_runtime": oldest_runtime(plan.old.container, plan.oldest_runtime)},
         "needs": needs(plan),
         "graph_checks": {
             "what": "decode at both ends of the context and every prompt graph, with random weights, against a plain decoder in 64 bits",
@@ -92,14 +130,40 @@ def describe(plan):
         "facts": plan.facts(),
         "not_known": "the speed: time both files on your GPU",
     }
+    if plan.form["decode"].get("products") == "fp16":
+        r["graph_checks"]["copy_limit"] = COPY_LIMIT
+    if plan.old.experts:
+        part = next(iter(plan.old.experts.parts["decode"].values()))
+        a = part.moe.attributes
+        pairs = [(part.weights.get(name + "_codes", part.weights["up_codes"]), part.weights[name + "_scales"]) for name in ("gate", "up", "down")]
+        table, scales = pairs[0]
+        block = next((w.shape[-1] // s.shape[-1] for w, s in pairs if s.shape[-1] > 1), 0)
+        r["experts"] = {"experts": a["num_experts"] - part.inside, "chosen": a["num_active_experts"] - part.inside, "bits": 4 if table.type == "INT4" else 8,
+                        "block": block, "scale_bits": 16 if scales.type == "FLOAT16" else 32}
+        if c.blocks:
+            r["experts"]["shared_width"] = c.shared_width
+        if part.inside:
+            r["experts"]["inside"] = part.inside
+    return r
+
+
+def experts_in_words(m):
+    scale = f"for {m['block']} weights" if m["block"] else "a row"
+    shared = f", shared width {m['shared_width']}" if "shared_width" in m else ""
+    count = m.get("inside", 0)
+    extra = f", plus the dense part in {count} table slot{'s' if count > 1 else ''}" if count else ""
+    return f"{m['experts']} experts, {m['chosen']} per token, {m['bits']} bits with one {m['scale_bits']}-bit scale {scale}{shared}{extra}"
 
 
 def needs(plan):
-    """What `file` will take, first without the test and then with it, as upper bounds. The files are mapped: their pages count as memory of the process, but the system can take them back."""
+    """What `file` will take, first without the test and then with it, as upper bounds.
+    The files are mapped: their pages count as memory of the process, but the system can take them back."""
     own, output, old = plan.own_memory(), plan.output_bytes(), plan.old.container.source.size
     from .int2 import room
 
-    temporary = room(old, output) if any(m.bits == 2 for m in plan.old.matrices.values()) else max(old, output)
+    temporary = old + output if plan.old.section.items.get("products") == "fp16" else max(old, output)
+    if any(m.bits == 2 for m in plan.old.matrices.values()):
+        temporary = room(old, output)
     return {
         "output_bytes": output,
         "own_memory_bytes": own,
@@ -164,15 +228,23 @@ def in_words(r, why=False):
         heads = "no attention"
     yield f"what      a decoder of {c['layers']} layers, {c['hidden']} wide, {heads}, {c['vocab']} tokens, a cache of {c['cache']}"
     yield from (f"part      {text}" for text in parts_in_words(c))
-    groups = {}
+    if m := r.get("experts"):
+        yield "experts   " + experts_in_words(m)
+    groups, kinds = {}, set()
     for name, text in r["weights"].items():
-        groups.setdefault(text, []).append({"embed": "table"}.get(name, name.split(".")[-1]))
-    yield "weights   " + "; ".join(f"{text} ({', '.join(names)})" if len(groups) > 1 else text for text, names in groups.items())
+        groups.setdefault(text, []).append(name if kind_of(name) in kinds else kind_of(name))
+        kinds.add(kind_of(name))
+    few = lambda names: ", ".join(names[:12]) + (f" and {len(names) - 12} more" if len(names) > 12 else "")
+    yield "weights   " + "; ".join(f"{text} ({few(names)})" if len(groups) > 1 else text for text, names in groups.items())
     if any(text.startswith("2 bits,") for text in groups):
         disk = r["needs"]["with_test"]["temporary_disk_bytes"]
         yield f"disk      allow {disk:,} bytes for the test including two temporary INT4 copies if the CPU cannot run INT2"
-    otherwise = "the graph has another form than the one that this tool writes" if r["changed"] else "nothing that this tool can change"
-    yield "slow      " + ("; ".join(r["slow"]) or otherwise)
+    if r["changed"] and r["slow"]:
+        yield "slow      " + ". ".join(r["slow"])
+    if not r["changed"]:
+        kept = [f"{part}.{form}" for part, form in r["form_before"]["decode"].items() if part in ("steps", "products", "experts", "mamba_input")]
+        if kept:
+            yield "form      " + ", ".join(kept)
     before, after = ((r["operators"][k], r["matrix_products"][k]) for k in ("before", "after"))
     line = f"operators {before[0]} for one token, {before[1]} of them with a matrix"
     yield f"{line}; in the new file {after[0]} and {after[1]}" if r["changed"] else f"{line}; {FAST_ALREADY[0].lower()}{FAST_ALREADY[1:-1]}"
@@ -187,7 +259,8 @@ def in_words(r, why=False):
         which, then = ("the old file", "; the new one is right up to its whole cache") if r["changed"] else ("this file", "")
         yield f"length    {which} is wrong behind position {end:,} when it is asked for more{then}"
     if r["old_graph_rounds_positions"]:
-        yield "exact     on a GPU that computes in 16 bits the old graph rounds the angles by which it turns the heads: above 128 by up to 0.06, above 1,024 by up to 0.5, and behind position 2,048 by more; the new one does not"
+        yield ("exact     on a GPU that computes in 16 bits the old graph rounds the angles by which it turns the heads: above 128 by up to 0.06, "
+               "above 1,024 by up to 0.5, and behind position 2,048 by more; the new one does not")
     if hides := r["old_graph_hides_with"]:
         which, then = ("the old graph", "; the new one hides it whatever the scores are, and is the more exact one there") if r["changed"] else ("this graph", "")
         if r["changed"] and r["form"]["prompt"]["attention"] == "one_operator":  # its kernels for a prompt have a number as well, see check_limits.py
@@ -210,19 +283,71 @@ def form_in_words(form, reasons, why):
     yield f"form      {', '.join(decode)}{'; for a prompt ' + ', '.join(other) if other else ''} (--why gives the reasons)"
 
 
-def weights_hash(matrices):
-    """(number of matrices and rows of numbers, one sha256 over all of them): name, size, codes and scales, in the order of the names."""
+class Hashed:
+    """Hash each part before the packer joins it. Several signatures can ask for the same scales."""
+
+    def __init__(self, matrix):
+        self.matrix = matrix
+        self.codes_hash, self.scales_hash = hashlib.sha256(), hashlib.sha256()
+
+    def __getattr__(self, name):
+        return getattr(self.matrix, name)
+
+    def codes(self, start, count):
+        data = self.matrix.codes(start, count)
+        if not start:
+            self.codes_hash = hashlib.sha256()
+        self.codes_hash.update(data)
+        return data
+
+    def scales(self, start, count):
+        data = self.matrix.scales(start, count)
+        if not start:
+            self.scales_hash = hashlib.sha256()
+        self.scales_hash.update(as_packed(self.matrix, data))
+        return data
+
+
+def hashing(matrices):
+    # Match pack.Weight. Reused layers can have distinct views of the same rows.
+    unique, written = {}, {}
+    for name, matrix in matrices.items():
+        key = getattr(matrix, "identity", id(matrix))
+        if key not in unique:
+            unique[key] = Hashed(matrix)
+        written[name] = unique[key]
+    return written
+
+
+def collected(matrices):
     digest = hashlib.sha256()
-    for name in sorted(matrices):
-        m = matrices[name]
+    for name, m in sorted(matrices.items()):
         block, bits = scale_layout(m)
         digest.update(f"{name} {m.shape} {m.bits} {block} {bits}\n".encode())
+        digest.update(m.codes_hash.digest())
+        digest.update(m.scales_hash.digest())
+    return {"matrices": len(matrices), "sha256": digest.hexdigest()}
+
+
+def weights_hash(matrices, file=None):
+    """Hash matrices independently of the order in which they were written."""
+    def read(at, count):
+        file.seek(at)
+        return file.read(count)
+
+    source = SimpleNamespace(read=read) if file is not None else None
+    found = {}
+    for name, m in matrices.items():
+        if source is not None:
+            m = copy(m)
+            m.source = source
+        found[name] = part = Hashed(m)
         rows = max(1, RUN * 8 // (m.shape[1] * m.bits))
         for start in range(0, m.shape[0], rows):
             count = min(rows, m.shape[0] - start)
-            digest.update(m.codes(start, count))
-            digest.update(packed_scales(m, start, count))
-    return {"matrices": len(matrices), "sha256": digest.hexdigest()}
+            part.codes(start, count)
+            part.scales(start, count)
+    return collected(found)
 
 
 def peak_memory():

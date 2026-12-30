@@ -1,0 +1,121 @@
+"""Exercise the prompt signatures, including a partial prompt followed by one reply token."""
+from dataclasses import replace
+
+import numpy as np
+
+from . import progress
+from .container import Source
+from .errors import Differs, Refused
+from .graph import WEIGHT
+from .old_graph import Model
+from .pass_graph import fades
+from .pass_reference import decoder
+from .passes import FULL
+from .prove import difference
+from .simulate import StandIn, random, run
+
+
+def prove(graph, c, weights):
+    model = Model(Source(graph))
+    c = replace(c, norm_eps=float(np.float32(c.norm_eps)), q_scale=float(np.float32(c.q_scale)))
+    worst = 0.
+    made = {}
+
+    def weight(name):
+        if name not in made:
+            rows, cols = weights.shapes[name]
+            role = name.rpartition(".")[2]
+            if rows > 1 or role == "reduce":
+                size = .05 if role in ("down", "out", "o") else .3
+                made[name] = StandIn(name, (rows, cols), size)
+            else:
+                center = float(role.endswith("norm") or role in ("fade", "gate_gain", "control"))
+                made[name] = center + .2 * random(name, cols)
+        return made[name]
+
+    def stand(tensor):
+        if tensor.name.startswith(WEIGHT):
+            name = tensor.name[len(WEIGHT):]
+            x = weight(name)
+            if name.endswith(".fade"):
+                return fades(x, tensor.shape)
+            return x.reshape(tensor.shape) if isinstance(x, np.ndarray) else x
+
+    def trial(name, start, n, previous):
+        nonlocal worst
+        progress.part(name)
+        call = model.signature(name)
+        t = call.inputs["input_pos"].shape[0]
+        ids = np.random.default_rng(start).integers(1, c.vocab, n)
+        slots = np.arange(start, start + n)
+        mask = np.arange(c.cache) <= slots[:, None]
+        given = dict(tokens=np.pad(ids, (0, t-n)), mask=np.pad(mask, ((0, t-n), (0, 0))), input_pos=start + np.arange(t),
+                     param_tensor=np.array([start, start+n, start+n, 0, 0, 0, 0]))
+        arrays = {}
+        for key, port in call.inputs.items():
+            arrays[port] = given[key].reshape(port.shape) if key in given else previous.get(key, lambda s=port.shape: np.zeros(s))
+
+        def cached(key):
+            return previous[key][0].copy() if key in previous else np.zeros(call.inputs[key].shape[1:])
+
+        def keys(j, q=None):
+            return cached(f"kv_cache_k_{j}")
+
+        def values(j):
+            return cached(f"kv_cache_v_{j}").swapaxes(1, 2)
+
+        def history(j):
+            return tuple(cached(k) for k in c.states(j))
+
+        expected = {}
+        steps = decoder(c, weight, weight("embed").take(ids), slots, mask, keys, values, -np.inf, history, True, None, True)
+        for j, i in enumerate(c.order):
+            state = next(steps)
+            if c.parts[i] == FULL:
+                for kind, x in zip("kv", state):
+                    expected[f"kv_cache_{kind}_{j}"] = x.copy()
+            elif state:
+                cn, sn = c.states(j)
+                expected[cn], expected[sn] = state[0][-3:].copy(), state[2]
+        if t == 1:
+            expected["logits"] = next(steps)
+        ports = {v: k for k, v in call.outputs.items()}
+        after = {}
+
+        def check(port, data):
+            nonlocal worst
+            if port not in ports:
+                return
+            key, x = ports[port], data[0]
+            if key.startswith(("kv_cache_k_", "kv_cache_v_")):
+                values_first = key.startswith("kv_cache_v_")
+                if values_first:
+                    x = x.swapaxes(1, 2)
+                if start:
+                    prior = previous[key][0]
+                    if values_first:
+                        prior = prior.swapaxes(1, 2)
+                if np.any(x[:, start+n:]) or start and not np.array_equal(x[:, :start], prior[:, :start]):
+                    raise Refused(f"{name} changes a slot outside the prompt in {key}.")
+                x = x[:, slots]
+            gap = difference(x, expected.pop(key))
+            if not gap <= 3e-6:
+                raise Differs(f"{name} and the reference differ in {key} by {gap:.2g}.", gap)
+            worst = max(worst, gap)
+            if n < t:
+                after[key] = data
+
+        run(call.graph, [arrays[p] for p in call.graph.inputs], stand, watch=check, keep=False)
+        if expected:
+            raise Refused(f"{name} did not write {next(iter(expected))}.")
+        return after
+
+    lengths = [n for n in model.signature_names if n != "decode"]
+    for name in lengths:
+        trial(name, 0, model.signature(name).inputs["input_pos"].shape[0], {})
+    short = min(lengths, key=lambda n: model.signature(n).inputs["input_pos"].shape[0])
+    count = min(2, model.signature(short).inputs["input_pos"].shape[0] - 1)
+    # A short continuation must keep the tail of this visit's previous convolution.
+    previous = trial(short, 0, 1, {})
+    trial("decode", count + 1, 1, trial(short, 1, count, previous))
+    return worst

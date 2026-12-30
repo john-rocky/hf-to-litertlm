@@ -103,7 +103,8 @@ class Program:
                 body = self.graph.model.subgraphs[op.builtinOptions2.decompositionSubgraphIndex]
                 if any(self.graph.name(step) == "CUSTOM" for step in body.operators):
                     self.bodies[id(op)] = body
-        self.custom = {d for d, group in operators.items() if any(id(op) in self.bodies or self.graph.name(op) == "CUSTOM" for op in group)}
+        self.custom = {d for d, group in operators.items()
+                       if any(id(op) in self.bodies or self.graph.name(op) in ("CUSTOM", "gated_delta_update") for op in group)}
         self.sums = {}
         if any(n.startswith("kv_cache_mr_") for n in self.inputs):
             for d, group in operators.items():
@@ -217,6 +218,7 @@ class Program:
         from .check_kernels import _run
 
         cuts = {"CUSTOM"} if packed is None else {"CUSTOM", "DEPTHWISE_CONV_2D", "odml.short_conv_step"}
+        cuts.add("gated_delta_update")
         while ops:
             at = next((i for i, op in enumerate(ops) if id(op) in self.bodies or id(op) in self.sums or self.graph.name(op) in cuts), len(ops))
             part, ops = ops[:at], ops[at:]
@@ -242,7 +244,9 @@ class Program:
                     have[op.outputs[0]] = check_experts.compute(self, op, have, threads)
                     continue
                 options = flexbuffers.Loads(op.customOptions.tobytes()) if op.customOptions is not None and len(op.customOptions) else {}
-                if self.graph.model.operatorCodes[op.opcodeIndex].customCode != b"gated_delta_update" or not options.items() <= gated_delta.PLAIN.items():
+                custom = self.graph.model.operatorCodes[op.opcodeIndex].customCode
+                plain = custom == b"gated_delta_update" and options.items() <= gated_delta.PLAIN.items()
+                if self.graph.name(op) != "gated_delta_update" and not plain:
                     raise Refused("These checks need the ordinary token-by-token gated delta update.")
                 update = gated_delta.custom_update if packed is None else packed.update
                 out = update(op, *(have[i] if i in have else self.graph.constant(self.sub.tensors[i]) for i in op.inputs))

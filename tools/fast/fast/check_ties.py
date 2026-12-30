@@ -7,19 +7,28 @@ from .check_experts import is_moe, router
 from .check_file import Refused, layers
 
 
-def boundaries(program):
+def boundaries(program, required=False):
     """Map router products and mixture results to layer numbers, without relying on tensor names.
 
     The first cache that can see a mixture is the next layer's, even when attention
     and experts work side by side. Work backwards from there and from the logits.
     """
     sub, graph = program.sub, program.graph
-    if not any(is_moe(graph, op) for op in sub.operators):
+    count = sum(is_moe(graph, op) for op in sub.operators)
+    if not count and not getattr(graph.file, "blocks", ""):
         return {}, {}
     end = layers(graph)
     first = {i: int(n.rsplit("_", 1)[1]) for n, i in program.outputs.items() if n.startswith("kv_cache_")}
     made = {i: op for op in sub.operators for i in op.outputs}
     routers, results = {}, {}
+    if getattr(graph.file, "blocks", ""):
+        from .record import scheduled_layers
+
+        scheduled = scheduled_layers(graph.file.blocks, "logits" in program.outputs)
+        if len(scheduled) != count:
+            raise Refused("Use one expert operator per scheduled E block.")
+    else:
+        scheduled = None
     for op in reversed(sub.operators):
         following = min((first.get(i, end) for i in op.outputs), default=end)
         for i in op.inputs:
@@ -28,8 +37,10 @@ def boundaries(program):
             continue
         product = router(graph, sub, op, made)
         if product is None:
-            return {}, {}  # a router of another kind: such a model is only edited in place, and there nothing in front of a router changes
-        routers[int(product.outputs[0])] = results[int(op.outputs[0])] = following - 1
+            if required:
+                raise Refused(f"Use a single projection of the expert input for each router in {program.signature}.")
+            return {}, {}  # an edit in place leaves everything in front of the router alone
+        routers[int(product.outputs[0])] = results[int(op.outputs[0])] = following - 1 if scheduled is None else scheduled.pop()
     return routers, results
 
 
@@ -83,7 +94,8 @@ class Branches:
                 return value
         elif not known.all():
             raise Refused(f"{question}: no old expert {side} in layer {layer} at token {start + int(known.argmin())}.")
-        return np.frombuffer(self.file.read(rows.nbytes), "f4").reshape(value.shape)
+        stored = np.frombuffer(self.file.read(rows.nbytes), "f4").reshape(rows.shape)[None]
+        return stored if len(rows) == value.shape[1] else np.concatenate((stored, value[:, len(rows):]), axis=1)
 
     def input(self, question, layer, value):
         old = self.rows(question, layer, "input", value)
@@ -91,7 +103,7 @@ class Branches:
             # The control can lower the limit and low attention scores can
             # raise it. Keep a maximum per token until both runs have ended.
             size = np.abs(old).max()
-            difference = old - value
+            difference = (old - value)[:, :question.filled]
             gaps = np.abs(difference, out=difference).max(axis=-1).ravel()
             if size:
                 gaps /= size
@@ -106,7 +118,7 @@ class Branches:
     def output(self, question, layer, value):
         old = self.rows(question, layer, "output", value)
         if not self.writing:
-            different = (old.view("u4") != value.view("u4")).any(axis=-1)
+            different = (old.view("u4") != value.view("u4"))[:, :question.filled].any(axis=-1)
             if different.any():
                 token = question.start + int(different.argmax())
                 raise Difference(f"{question}: the expert result differs in layer {layer} at token {token}")

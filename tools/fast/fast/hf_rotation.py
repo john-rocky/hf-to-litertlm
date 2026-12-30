@@ -155,3 +155,15 @@ WAYS = {
     "longrope": (longrope, ("short_factor", "long_factor", LENGTHS), ("factor", "attention_factor")),
     "dynamic": (by_alpha, ("alpha",), ("factor", "beta_fast", "beta_slow", "mscale", "mscale_all_dim")),
 }
+
+
+def relic_rotations(c, layers, head_dim):
+    """Relic turns the heads of its full-attention layers by the usual settings, and those of all others from another base."""
+    from .hf_config import needed, one_rotation, rope_settings
+
+    if not layers:
+        raise Refused("Relic needs at least one full_attention layer in layer_types.")
+    far, base = one_rotation(c, rope_settings(c), head_dim), needed(c, "rope_local_base_freq")
+    if type(base) not in (int, float) or not 0 < base < math.inf:
+        raise Refused("Relic needs a positive finite number for rope_local_base_freq.")
+    return {"theta": float(base), "frequencies": tuple(frequencies(far.base, head_dim).tolist()), "frequency_layers": layers}, far.longest

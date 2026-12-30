@@ -361,6 +361,10 @@ class Net(Given):
             elif o.kind in ARITHMETIC_NAMES and any(not t.shape for t in runtime):
                 scalars[o.kind].append(o)
             elif o.kind in ONCE and len({id(t) for t in runtime}) < len(runtime):
+                # A channels-last decoder can give both cache positions directly as input_pos.
+                if (o.kind == WRITE and len(inputs) == 7 and inputs[5] is inputs[6] is self.inputs.get("input_pos")
+                        and len(set(runtime)) == len(runtime) - 1):
+                    continue
                 twice[o.kind].append(o)
             elif o.kind in IN_PAIRS and any(id(t) not in made and t.type in LISTS and t.shape and t.shape[0] != 1 and len(t.shape) < len(o.outputs[0].shape) for t in inputs):
                 lists[o.kind].append(o)

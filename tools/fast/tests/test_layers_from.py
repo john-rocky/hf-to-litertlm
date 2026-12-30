@@ -5,11 +5,12 @@ import re
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from tests.test_expert_weights import checkpoint
 from tests.test_file import fast
-from tests.test_nemotron import checkpoint
+from tests.test_nemotron_experts import make
 from tests.test_original import Folder, TEMPLATE, run_model, tensors, write_original
 
-from fast import by_inputs, layers_from, model, origin, progress, text_inputs
+from fast import by_inputs, check_written, layers_from, model, model_rounding, origin, progress, text_inputs
 from fast.check_stopped import NotFinished
 from fast.errors import Refused, Unusable
 from fast.container import Container
@@ -17,6 +18,7 @@ from fast.read_lm import read
 
 TEXT = "--bits", 4, "--rounding", "text"
 SPREAD = *TEXT, "--spread", "--scales", "row"
+DENSE = "--form", "experts.with_dense"
 
 
 def small(folder, kind="llama", tied=False, weights=None):
@@ -43,7 +45,7 @@ class Layers(Folder):
         def tokens(folder, config, template, talks):
             return [[ord(ch) % 128 for ch in talk] for talk in talks]
 
-        for module in (model, layers_from):
+        for module in (model_rounding, layers_from):
             self.enterContext(patch.object(module, "tokens_of", tokens))
         self.old = self.folder / "old.litertlm"
         self.new = self.folder / "new.litertlm"
@@ -61,7 +63,7 @@ class Layers(Folder):
             said = self.write(self.new, *args, "--layers-from", self.old, "--json", self.report)
         self.assertEqual(sums.call_count, int(head), said)
         self.assertTrue(self.new.read_bytes() == self.alone.read_bytes(), said)
-        self.assertIn("Compared rows", said)
+        self.assertIn("Compared up to 16 rows of each matrix", said)
         self.assertNotIn("--layers-from", Container(self.new).system["made_with"])
         result = json.loads(self.report.read_text())
         self.assertEqual(result["layers_from"], dict(path=str(self.old), sha256=hashlib.sha256(self.old.read_bytes()).hexdigest(), compared=False))
@@ -84,10 +86,10 @@ class Layers(Folder):
             self.enterContext(patch.object(module, name, watched))
 
         watch(model.read_hf, "read_model")
-        watch(model.Rounded, "scales")
+        watch(model_rounding.Rounded, "scales")
         watch(model.pack, "write_file")
         watch(model.pack, "digest_of")
-        watch(model, "compare")
+        watch(check_written, "compare")
         with patch.object(progress, "step", wraps=progress.step) as steps:
             self.write(self.new, "--bits", 8)
         self.assertEqual(list(seen.items()), [
@@ -162,8 +164,8 @@ class Layers(Folder):
         self.write(self.alone, "--bits", 8)
         path.write_text(json.dumps(doc | {"normalizer": {"type": "NFC"}}))
         said = self.write(self.folder / "plain.litertlm", "--bits", 8, "--layers-from", self.alone)
-        self.assertIn("16 per matrix", said)
-        self.assertIn("Full comparison needs tests", said)
+        self.assertIn("16 rows of each matrix", said)
+        self.assertIn("The layers of --layers-from were copied and not compared with the original", said)
 
     def test_form_of_another_version(self):
         """Another version can store another form of the template. The rounding read the author's template all the same."""
@@ -358,8 +360,6 @@ class Layers(Folder):
     def test_twice(self):
         small(self.folder, "nanbeige")
         self.write(self.old, *SPREAD)
-        matrices = read(self.old).matrices
-        self.assertEqual(model.codes_in_bytes([matrices["0.q"], matrices["1.q"]]), model.codes_in_bytes([matrices["0.q"]]))
         self.same(*SPREAD, "--form", "attention.rows")
 
     def test_convolution(self):
@@ -367,11 +367,31 @@ class Layers(Folder):
         self.write(self.old, "--bits", 8)
         self.same("--bits", 8, "--context", 256)
 
-    def test_mamba(self):
-        checkpoint(self.folder)
+    def test_mamba_experts(self):
+        make(self.folder, "ME*")
         words = *TEXT, "--scales", 32, "--output-bits", 8
         self.write(self.old, *words)
         self.same(*words, "--output-bits", 4, head=True)
+        self.same(*words, *DENSE)
+
+    def test_gated_experts(self):
+        checkpoint(self.folder, f=32, s=64)
+        self.write(self.old, "--bits", 4)
+        self.same("--bits", 4, *DENSE)
+
+    def test_move_out(self):
+        make(self.folder, "ME*")
+        words = "--bits", 4, "--scales", 32
+        self.write(self.old, *words, *DENSE)
+        self.same(*words)
+        self.same(*words, *DENSE, "--context", 256)
+
+    def test_block_changes(self):
+        make(self.folder, "ME*")
+        words = *TEXT, "--scales", "fit"
+        self.write(self.old, *words)
+        with self.assertRaisesRegex(Refused, r"1\.up"):
+            self.write(self.new, *words, *DENSE, "--layers-from", self.old)
 
     def test_wrong_model_and_damaged_codes(self):
         small(self.folder)

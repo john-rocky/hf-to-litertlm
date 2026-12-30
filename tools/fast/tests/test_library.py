@@ -20,7 +20,8 @@ from test_original import VOCAB, WIDTH, Folder, shapes, write_original  # noqa: 
 
 TOKENS = [(7 * i * i + 3 * i + 5) % VOCAB for i in range(24)]  # more than the window of LFM 3 here, and than any convolution
 KNOWN = json.loads((Path(__file__).resolve().parent / "library.json").read_text())
-ELSEWHERE = {"k2_horizon", "nanbeige", "relic"}  # the library has no class for these; they were compared with their authors' code
+# The first three have their own code. MiniCPM5 has an independent NumPy comparison in test_minicpm5_moe.
+ELSEWHERE = {"dory2", "k2_horizon", "nanbeige", "relic", "minicpm5_moe"}
 
 
 def weights(kind):

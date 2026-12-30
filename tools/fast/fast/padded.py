@@ -12,13 +12,13 @@ files spell out linear attention lose a tenth in a deep model.
 import numpy as np
 
 from . import convolutions, progress
+from .half_products import LIMIT as HALF, mixed
 from .errors import Refused
 from .lengths import settled
 from .prove import HIDDEN, LIMIT, SMALL, Slots, cache, difference, keeping_history, matrix_order, prompt_tokens
 from .reference import decoder
 from .simulate import half, random, run
 
-HALF = 0.1  # largest difference in 16 bits; Qwen2.5-1.5B with its 28 layers has 0.001, and a wrong graph gives no number at all
 FAR = 0.5  # as far may a single number of a cache be off in 16 bits; a slot with something else in it gives about 1
 HIDDEN_HALF = -45824.0  # what the runtime puts into a mask of numbers when it computes in 16 bits
 
@@ -35,7 +35,9 @@ def prove_padded(prompt, decode, config, weights, stand_in, kernels=None, limit=
         _follow(prompt, decode, config, weights, stand_in, kernels, hidden, limit, False, front, old, split=True)
     # Both runs compare with the same unrounded decoder on the same tokens.
     reference = []
-    ways = [(limit, False)] if old or config.blocks and config.mamba_heads else [(limit, False), (max(HALF, limit) if rounded else np.inf, True)]
+    ways = [(limit, False)]
+    if not (old or config.blocks and config.mamba_heads or mixed(prompt.graph)):
+        ways.append((max(HALF, limit) if rounded else np.inf, True))
     if prompt.inputs["input_pos"].shape[0] == 2 and not config.conv_layers and config.cache >= 3:
         # Keep the full two-token trial as well as trying one blank row.
         for way in ways:
@@ -141,12 +143,14 @@ def _follow(prompt, decode, c, weights, stand_in, kernels, hidden, limit, in_hal
         # A cache update may also write the unused slots behind the live range.
         # Compare every live slot, both before and after the token that follows.
         for i in range(c.layers):
-            if c.blocks and c.blocks[i] == "-" or i in c.conv_layers and not c.parallel_attention:
+            if c.blocks and c.blocks[i] in "-E" or i in c.conv_layers and not c.parallel_attention:
                 continue
             for kind, expected in zip("kv", layers[i][3] if c.parallel_attention else layers[i], strict=True):
                 name = f"kv_cache_{kind}_{i}"
                 first = (keys(i, None) if kind == "k" else values(i))[:, :start]
                 first = half(first) if in_half else first
+                if mixed(prompt.graph) and not prompt.graph.model.copy_casts:
+                    first = first.astype("f4")
                 for outputs, at in ((held, real), (found, count)):
                     state = outputs[name][0]
                     if kind == "v":

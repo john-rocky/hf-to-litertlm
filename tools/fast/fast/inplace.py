@@ -66,7 +66,7 @@ def prompt_ends(skim):
             continue
         if not scores:
             if others := no_states(call):
-                raise Refused(f"The graph {name} gives {others[0]} beside its caches, and this tool can not tell whether anybody reads that.")
+                raise Refused(f"The in-place edit cannot remove the extra result {others[0]} of {name}.")
             continue
         outputs = [t for _, t in call.outputs]
         if called.count(call.graph.index) > 1 or len(scores) > 1 or outputs.count(scores[0]) > 1:

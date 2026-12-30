@@ -14,10 +14,18 @@ Names of the weights:
     N.head_gate                                                           where a gate stands behind the attention: a row for each query head
     back                                                                  a correction after the last norm, including between passes, see spread.py
 The graph writer may ask for two joined matrices: N.qkv holds the rows of q, then k, then v; N.gu the rows of gate, then up.
-In the same order N.qkv_bias holds the three biases.
+In the same order N.qkv_bias holds the three biases. N.in_proj holds the rows of z, channels and dt of a Nemotron-H layer.
 """
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, field, fields
 from typing import Literal
+
+from .squared_relu import Factors, SQUARE
+
+
+def scheduled_layers(blocks, logits):
+    """A cache-only prompt stops at the last stateful block."""
+    end = len(blocks) if logits else max((i for i, block in enumerate(blocks) if block in "M*"), default=0)
+    return [i for i, block in enumerate(blocks[:end]) if block == "E"]
 
 
 def back_mode(between, head):
@@ -25,6 +33,42 @@ def back_mode(between, head):
     if between:
         return "both" if head else "between"
     return bool(head)
+
+
+@dataclass(frozen=True)
+class Mixture:
+    """The routed experts of a layer and the format of their weights."""
+
+    experts: int                     # how many a layer has
+    chosen: int                      # how many of them a token goes through
+    width: int                       # numbers inside an expert
+    shares: str = "chosen"           # the weight of a chosen expert: its part of the softmax over the chosen scores | all: over all scores | sigmoid: of its own score
+    bits: int = 8                    # of the experts' weights, 4 or 8
+    block: int = 0                   # weights that share one scale, 0 = a whole row
+    gate: bool = True                # False for squared ReLU on up alone
+    bias: bool = False               # a correction of the scores that only the choice sees
+    total: float = 0.                # what the shares of the chosen experts add up to, where they are sigmoids and made whole; 0 = as they are
+    inside: int = 0                  # pieces of the dense part after the routed experts in each table
+    square: Factors = field(default=SQUARE, compare=False)  # how a stored squared ReLU expert splits its scales; files with other splits stay readable
+
+    def __post_init__(self):
+        if any(type(n) is not int for n in (self.experts, self.chosen, self.width, self.bits, self.block, self.inside)):
+            raise ValueError("expert sizes and weight formats must be integers")
+        for ok, what in (
+            (type(self.gate) is bool and type(self.bias) is bool, "gate and bias must be Boolean"),
+            (type(self.total) in (float, int) and 0 <= self.total <= 3.4028234663852886e38, "total must be a nonnegative finite FLOAT32 number"),
+            (self.shares == "sigmoid" or not (self.bias or self.total), "a router correction or total needs sigmoid shares"),
+            (min(self.experts, self.chosen, self.width) > 0, "experts, chosen and width must be 1 or more"),
+            (self.chosen <= self.experts, "chosen must be at most the number of experts"),
+            (self.inside >= 0, "the number of dense pieces must be zero or more"),
+            (self.experts % 4 == 0, "the GPU reads expert scores in groups of four"),
+            (self.shares in ("chosen", "all", "sigmoid"), f"shares: {self.shares!r} is not one of chosen, all, sigmoid"),
+            (self.bits in (4, 8), "expert weights must have 4 or 8 bits"),
+            (self.block in (0, 32, 64, 128), "the expert block must be 0, 32, 64 or 128"),
+            (not self.block or self.width % self.block == 0, "the expert block must divide the expert width"),
+        ):
+            if not ok:
+                raise ValueError(what)
 
 
 @dataclass(frozen=True)
@@ -52,7 +96,7 @@ class Config:
     head_gates: bool = False         # what each query head finds is multiplied by the sigmoid of a row of its own times the input of the layer
     window: int = 0                  # how many tokens, its own one included, a token sees in the layers `window_layers`
     window_layers: tuple = ()        # (Olmo 3: 4,096 tokens in three layers of every four); in the others a token sees all tokens up to its own
-    activation: str = "silu"         # what the gate of the feed-forward part goes through: silu | gelu, the exact one with the error function
+    activation: str = "silu"         # silu | gelu for a gate, relu2 for a one-part layer without a gate
     norms_behind: bool = False       # norms behind attention and feed-forward, none in front (Olmo 2 and 3)
     side_by_side: bool = False       # the feed-forward part reads the norm that the attention reads, so a layer has one norm (Cohere's Compass)
     centered_norms: bool = False     # a norm of the hidden state takes the mean away first, as LayerNorm does; it has a gain and no bias (Cohere's Compass)
@@ -79,10 +123,13 @@ class Config:
     mean_by_sum: bool = False        # a norm takes sum(x^2) times 1 / n, not the mean
     passing_norm: bool = False       # the body of the old file's odml.qkv_norm_rope computes the constant norm as well
 
+    parts = ()
     conv_layers, conv_length, extra_norms, position_window = (), 0, False, False
     linear_heads, channel_gates, basis = 0, False, 0
     mamba_heads, parallel_attention = 0, False
     expert_layers, shared_layers, blocks = (), (), ()
+    mixture = None
+    activation_note: str | None = field(default=None, kw_only=True)
 
     def __post_init__(self):
         if min(self.heads, self.kv_heads, self.head_dim) < 1 or not self.theta > 0:
@@ -91,11 +138,13 @@ class Config:
             object.__setattr__(self, "q_scale", self.head_dim ** -0.5)
         if not self.max_timescale:
             object.__setattr__(self, "max_timescale", self.theta)
+        square = self.parts or self.blocks and self.expert_layers
         pairs = (self.turned or self.head_dim) // 2
         numbered = *self.frequency_layers, *self.unrotated, *self.norms_between, *self.vectors_between, *self.window_layers
         own = range(self.head_dim // 2 + 1) if self.frequency_layers else (0, pairs)  # these layers may turn another part of a head than the others
         for ok, what in (
             (min(self.layers, self.hidden, self.ffn, self.vocab, self.cache) > 0, "layers, hidden, ffn, vocab and cache must be 1 or more"),
+            (not self.mixture or not self.mixture.block or self.hidden % self.mixture.block == 0, "the expert block must divide hidden"),
             (self.heads % self.kv_heads == 0, "heads must be a multiple of kv_heads"),
             (self.hidden % self.norm_groups == 0, "norm_groups must divide hidden"),
             (self.qk_norm in ("none", "before", "after", "whole"), f"qk_norm: {self.qk_norm!r} is not one of none, before, after, whole"),
@@ -110,7 +159,7 @@ class Config:
             (not self.given_rotation or not (self.tables or self.frequencies or self.turned), "a rotation that is given has no table, no frequencies and turns whole heads"),
             (self.window >= 0 and (self.window > 0) == (len(self.window_layers) > 0), "window and window_layers need each other"),
             (self.back in (True, False) or self.back_between and bool(self.norms_between), "back needs a known placement and a norm there"),
-            (self.activation in ("silu", "gelu"), f"activation: {self.activation!r} is not one of silu, gelu"),
+            (self.activation in ("silu", "gelu") or square and self.activation == "relu2", f"activation: {self.activation!r} is not one of silu, gelu"),
         ):
             if not ok:
                 raise ValueError(what)
@@ -129,10 +178,20 @@ class Config:
         return (self.heads + 2 * self.kv_heads) * self.head_dim
 
     def as_dict(self):
-        return asdict(self)
+        d = asdict(self)
+        if self.activation_note is None or self.blocks:
+            del d["activation_note"]
+        if self.mixture is None:
+            d.pop("mixture", None)
+        else:
+            d["mixture"] = {k: v for k, v in d["mixture"].items() if k not in ("inside", "square")}  # placement and scale split are choices of the graph
+        return d
 
     @classmethod
     def from_dict(cls, d):
+        if cls is Config and "parts" in d:
+            from .passes import Looped
+            return Looped.from_dict(d)
         if cls is Config and "blocks" in d:
             return NemotronConfig.from_dict(d)
         if cls is Config and "expert_layers" in d:
@@ -146,7 +205,10 @@ class Config:
         known = {f.name for f in fields(cls)}
         if unknown := set(d) - known:
             raise ValueError(f"unknown fields: {sorted(unknown)}")
-        return cls(**{k: tuple(v) if isinstance(v, list) else v for k, v in d.items()})
+        values = {k: tuple(v) if isinstance(v, list) else v for k, v in d.items()}
+        if values.get("mixture") is not None:
+            values["mixture"] = Mixture(**values["mixture"])
+        return cls(**values)
 
 
 class Matrix:
@@ -252,6 +314,7 @@ class ExpertConfig(Config):
     gated_shared: tuple = ()
     shared_width: int = 0
     channel_gates: bool = False
+    mixture: Mixture | None = None
 
 
 @dataclass(frozen=True)
@@ -260,6 +323,7 @@ class ExpertLinearConfig(LinearConfig):
     shared_layers: tuple = ()
     gated_shared: tuple = ()
     shared_width: int = 0
+    mixture: Mixture | None = None
 
 
 @dataclass(frozen=True)
@@ -302,11 +366,34 @@ class NemotronConfig(MambaConfig):
     """One block per residual addition. A dense block has no cache."""
 
     blocks: tuple = ()
+    mixture: Mixture | None = None
+    expert_layers: tuple = ()
+    shared_width: int = 0
+    gated_shared = ()
+    activation_note: str = field(default="fp32", kw_only=True)
+
+    @property
+    def shared_layers(self):
+        return self.expert_layers
+
+    def as_dict(self):
+        values = super().as_dict()
+        if not self.expert_layers:
+            del values["expert_layers"], values["shared_width"]
+        return values
 
     def __post_init__(self):
         if len(self.blocks) != self.layers or set(self.blocks) - set("M*-E"):
             raise ValueError("give one Nemotron-H block for each layer")
-        if not set(self.blocks) - {"-"}:
+        experts = tuple(i for i, b in enumerate(self.blocks) if b == "E")
+        if experts != self.expert_layers or bool(experts) != bool(self.mixture):
+            raise ValueError("give one router for every E block")
+        if experts:
+            if self.mixture.gate or not self.mixture.bias or not self.mixture.total or self.activation != "relu2":
+                raise ValueError("use corrected, normalized sigmoid routing and squared ReLU")
+            if type(self.shared_width) is not int or self.shared_width < 1:
+                raise ValueError("give a positive moe_shared_expert_intermediate_size")
+        if not set(self.blocks) & {"M", "*"}:
             raise ValueError("use a schedule with a Mamba or attention block so the runtime has state to carry")
         for field, kind in (("conv_layers", "M"), ("unrotated", "*")):
             indices = tuple(i for i, block in enumerate(self.blocks) if block == kind)

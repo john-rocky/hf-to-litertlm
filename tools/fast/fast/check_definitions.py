@@ -128,6 +128,14 @@ def gated_delta_block(a, *inputs):
     return gated_delta.kernel(a, *(x.astype("f8") for x in inputs))
 
 
+def delta_steps(a, *inputs):
+    from .gated_delta import custom_update
+
+    if a.get("mode") != 0 or a.get("state_dtype") != "float32":
+        raise Disagree("the three updates need mode zero and a float32 state")
+    return custom_update(None, *(x.astype("f8") for x in inputs))
+
+
 def _unit(x, epsilon):
     return x / np.sqrt(np.mean(np.square(x, dtype="f8"), -1, keepdims=True) + epsilon)
 
@@ -135,6 +143,7 @@ def _unit(x, epsilon):
 # {name: (definition, number of inputs, the attributes that it takes in)}. All others are refused.
 TURN = ("min_timescale", "max_timescale", "proportion")
 DEFINITIONS = {
+    "gated_delta_update": (delta_steps, 6, ("mode", "state_dtype")),
     "odml.short_conv_step": (short_conv_step, (3, 4, 5), ("conv_L_cache", "is_gated", "use_silu", "channels_last")),
     "odml.gated_delta_block": (gated_delta_block, (6, 7), ("eps", "norm_eps", "mode")),
     "odml.rms_norm": (rms_norm, 2, ("epsilon",)),

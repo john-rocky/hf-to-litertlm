@@ -10,13 +10,18 @@ line "logits" a file reads
   key, and then no other token helps, wherever it stands. Qwen2.5 1.5B does that to the marks of every conversation.
 
 Many such texts go through a prompt graph at once: the mask keeps them apart."""
+from concurrent.futures import ThreadPoolExecutor
+from tempfile import TemporaryFile
+
 import numpy as np
 from litert_lm_builder.runtime.proto.llm_metadata_pb2 import LlmMetadata
 
 from .chat_template import TemplateError, parts, render
+from .check_experts import compute, is_moe, release
+from .check_half import range_check
 from .check_file import Line, Refused
 from .check_limits import NEAR, Limits, compare_limits, prompt_kernels
-from .check_logits import DECODE_READ, Broken, Question, Text, _keep_rows, ask, read_decode
+from .check_logits import DECODE_READ, Broken, Question, Text, _finish, _keep_rows, _multiply, _run, _vectors, ask, read_decode
 from .check_run import Program, attributes
 from .check_text import Vocabulary
 from .gated_delta import KEY_WIDTH
@@ -87,6 +92,11 @@ class Packed(Text):
     def update(self, op, q, k, v, take, decay, state, count=None):
         from .gated_delta import custom_update
 
+        if v.shape[2] == 3 * len(self.position):
+            # Each token has three writes. Reset only at the start of a new text.
+            decay = decay.copy()
+            decay[:, :, 3 * np.flatnonzero(self.position == 0)] = -np.inf
+            return custom_update(op, q, k, v, take, decay, state)
         if not self.position.any() and not state.any():
             # Each token sees only its own outer product.
             inner = np.repeat((q * k).sum(-1), v.shape[1] // k.shape[1], axis=1)
@@ -349,13 +359,103 @@ def own_scores(program, tokens, threads):
     # at position zero.
     batched = program.count == 1 or program.independent and "tokens" in program.inputs
     together = max(1, 2048 // program.count) if batched else 1
+    mixtures = any(is_moe(program.graph, op) for ops in program.operators.values() for op in ops)
+    batches = []
     for first in range(0, len(tokens), together * program.count):
         questions = []
         for at in range(first, min(len(tokens), first + together * program.count), program.count):
             text = Packed(np.take(tokens, np.arange(at, at + program.count), mode="wrap")[:, None], program.count)
             questions.append(Question(program, 0, program.count, text=text))
-        ask(questions, None, threads, on_attention=look)
+        if mixtures and len(tokens) > program.count:
+            batches.append(questions)
+        else:
+            ask(questions, None, threads, on_attention=look)
+    if batches:
+        _together(program, batches, threads, look)
     return np.concatenate(lowest)[: len(tokens)]
+
+
+def _advance(program, questions, threads, pool, look):
+    """Like ask, but pause a batch at each mixture until all batches have reached it."""
+    if "embeddings" in program.inputs:
+        for q in questions:
+            q.values[program.inputs["embeddings"]] = _vectors(q, q.text, threads)
+    for d in range(program.depths):
+        ops = program.operators[d]
+        start = 0
+        for at, op in enumerate(ops):
+            if not is_moe(program.graph, op):
+                continue
+            keep = set(program.gives(d)) | {p.source for p in program.products[d]} | {i for o in ops[at + 1:] for i in o.inputs}
+            ends = keep | set(op.inputs[:3])
+            targets = [i for o in ops[start:at] for i in o.outputs if i in ends]
+            program.ready = d, {}
+            for q in questions:
+                if not start:
+                    q.values.update({i: q.text.port(q, program.input_names[i]) for i in program.needs(d) if i in program.input_names and i not in q.values})
+                q.values.update(program._parts(ops[start:at], targets, q.values.copy(), threads, q.text))
+            yield op, d, keep
+            start = at + 1
+        if start:
+            program.ready = d, {}
+        for q in questions:
+            if start:
+                q.values.update(program._parts(ops[start:], program.gives(d), q.values.copy(), threads, q.text))
+                q.text.separate(program, d, q.values)
+            else:
+                _run(q, d, q.text, threads, None, lambda *args: look(*args, pool), None)
+            _finish(q, d, {p.source for p in program.products[d]})
+        _multiply([(q, p) for q in questions for p in program.products[d]], pool, None, None)
+        for q in questions:
+            _finish(q, d)
+
+
+def _together(program, batches, threads, look):
+    """The input and output of a mixture can each exceed 3 GB. Map them
+    only while needed, and spool the rest of the live values in batch order."""
+    program.check_range = range_check(program)
+    count = program.count
+    size = sum(map(len, batches)) * count
+    with ThreadPoolExecutor(threads) as pool, TemporaryFile() as saved, TemporaryFile() as new:
+        steps = [_advance(program, group, threads, pool, look) for group in batches]
+        previous = None
+        while True:
+            saved.seek(0)
+            new.seek(0)
+            at = pos = 0
+            with TemporaryFile() as inputs, TemporaryFile() as outputs:
+                for group, step in zip(batches, steps):
+                    if previous is not None:
+                        for q in group:
+                            q.values = {i: np.fromfile(saved, dtype, length).reshape(shape) for i, (dtype, length, shape) in q.values.items()}
+                            q.values[previous] = result[at:at + count][None].copy()
+                            at += count
+                        release(result)
+                    op, depth, keep = next(step, (None, None, None))
+                    if op is None:
+                        continue
+                    if not pos:
+                        x, w, ids = (group[0].values[i] for i in op.inputs[:3])
+                        shape = (size, x.shape[-1])
+                        rows = np.memmap(inputs, "f4", "w+", shape=shape)
+                        shares = np.empty((size, w.shape[-1]), w.dtype)
+                        numbers = np.empty(shares.shape, ids.dtype)
+                    for q in group:
+                        for target, i in zip((rows, shares, numbers), op.inputs):
+                            target[pos:pos + count] = q.values[i][0]
+                        pos += count
+                        _finish(q, depth, keep)
+                        for i, v in q.values.items():
+                            v.tofile(new)
+                            q.values[i] = v.dtype, v.size, v.shape
+                    release(rows)
+                if op is None:
+                    break
+                saved, new = new, saved
+                previous = op.outputs[0]
+                result = np.memmap(outputs, "f4", "w+", shape=shape)
+                have = dict(zip(op.inputs, (rows[None], shares[None], numbers[None])))
+                compute(program, op, have, threads, output=result)
 
 
 def _read_vocabulary(program, rows, limits, threads, prompt=None):

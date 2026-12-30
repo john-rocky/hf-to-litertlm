@@ -4,12 +4,13 @@ from dataclasses import replace
 
 import numpy as np
 
-from . import accounted, progress
+from . import accounted, half_products, progress
 from .container import Source
 from .graph import WEIGHT
 from .old_graph import Model
 from .operators import PASS
 from .pack import JOINED
+from .plain_experts import prove_choices, stand_ins
 from .prove import LIMIT
 from .read_lm import prove_model
 from .simulate import Stacked
@@ -49,6 +50,10 @@ def as_the_graph_holds_it(config):
 
 def prove_graph(graph, config, weights, limit=LIMIT, front=None, rounded=True):
     """Shows that every signature of the graph `graph` (bytes) computes the decoder of `config`."""
+    if config.parts:
+        from .pass_proof import prove
+        progress.step("comparing the new graph with a plain decoder")
+        return prove(graph, config, weights)
     source, config = Source(graph), as_the_graph_holds_it(config)
     accounted.check(Model(source), front)
     progress.step("comparing the new graph with a plain decoder")
@@ -61,4 +66,9 @@ def prove_graph(graph, config, weights, limit=LIMIT, front=None, rounded=True):
                 stand_in(weights, name)
     if config.conv_layers and not config.mamba_heads:
         weights = weights.quiet(config)
+    stand_ins(config, weights)
+    mixed = half_products.mixed(Model(source).signature("decode").graph, config)
+    prove_choices(Model(source), config, weights, stand_in_by_name(weights), LIMIT if mixed else limit)
+    if mixed:
+        limit = half_products.LIMIT
     return prove_model(lambda sizes: Model(source, sizes=sizes), config, weights, stand_in_by_name(weights), limit=limit, front=front, rounded=rounded)

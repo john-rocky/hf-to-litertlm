@@ -27,6 +27,7 @@ from pathlib import Path
 
 import numpy as np
 
+from .passes import is_looped, needs_ynnpack
 from . import __version__, progress
 from .errors import Refused, Unusable
 
@@ -218,10 +219,10 @@ def of_the_file(path):
     return SimpleNamespace(config=c, vectors=vectors), lambda name: numbers_of(old.matrices[name], 0, old.matrices[name].shape[0]), lambda tokens: look_up(table, np.array(tokens))
 
 
-def of_the_original(folder, slots):
+def of_the_original(folder, slots, passes=None):
     from .read_hf import read_model
 
-    original = read_model(folder, slots)
+    original = read_model(folder, slots, passes)
     whole = lambda name: original.weights[name].rows(0, original.weights[name].shape[0])
     return original, whole, lambda tokens: np.concatenate([original.weights["embed"].rows(t, 1) for t in tokens])
 
@@ -244,12 +245,15 @@ def read_plainly(path, pieces, model=None, threads=8, front=""):
     from .find_model import find_model
     from .pieces import digest
 
+    if not model and is_looped(path):
+        raise Refused("To read dory2 with the plain decoder, use --original MODEL instead of --plain.")
     stamp = model_stamp(path)
     cut, error = in_own_process(__name__, path, data=json.dumps([[front + p["given"], p["rest"]] for p in pieces]))
     unchanged(path, stamp)
     if error:
         raise Unusable(f"the released runtime does not cut the pieces into tokens: {error}")
-    room = min(TOKENS, File(path).decoder.slots())
+    file = File(path)
+    room = min(TOKENS, file.decoder.slots())
     for p, (own_start, before, rest) in zip(pieces, cut, strict=True):
         if own_start:
             raise Unusable(f"the piece {p['id']} {OWN_START}")
@@ -259,7 +263,7 @@ def read_plainly(path, pieces, model=None, threads=8, front=""):
         source = find_model(model)
         source.get_weights(lambda text: progress.step(f"downloading {text}"))
         about = {"file": source.in_words(), "bytes": None, "sha256": identity(source), "bits": None}
-        decoder, rows, vectors = of_the_original(source.folder, room)
+        decoder, rows, vectors = of_the_original(source.folder, room, file.passes)
     else:
         about = {"file": Path(path).name, "bytes": stamp[0], "sha256": model_digest(path, stamp), "bits": bits_of(path)}
         decoder, rows, vectors = of_the_file(path)
@@ -324,7 +328,8 @@ def _main(path, pieces, backend, floats32, threads, folder):
     pieces, more = json.loads(Path(pieces).read_text(encoding="utf-8")), {"cache_dir": ":nocache"}
     where = lm.Backend.GPU()
     if backend == "cpu":
-        where, more = lm.Backend.CPU(thread_count=int(threads)), {"cache_dir": folder, "enable_ynnpack": False}
+        where = lm.Backend.CPU(thread_count=int(threads))
+        more = {"cache_dir": folder, "enable_ynnpack": needs_ynnpack(path)}
     if int(floats32):
         more["activation_data_type"] = lm.ActivationDataType.FLOAT32
 

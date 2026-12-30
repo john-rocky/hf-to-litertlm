@@ -1,10 +1,11 @@
-"""One engine for a run of ask. Channel filtering is off for these single turns."""
+"""One engine for a run of ask. Each question starts a fresh conversation."""
 import hashlib
 import json
 import sys
 
-from .ask_prompt import BAD_TEMPLATE, dated, override_for, plan_of, planned, record
+from .ask_prompt import BAD_CHAT, BAD_TEMPLATE, dated, finish, follow_up, messages, override_for, plan_of, planned, record
 from .errors import Refused, Unusable
+from .passes import needs_ynnpack
 from .questions import digests
 
 
@@ -25,25 +26,34 @@ def mode_notes(heads, same_prompts):
             yield "The same model file was asked both ways with otherwise matching settings. This pair shows what drafts change."
 
 
-def room_of(path, details=None):
+def room_of(path, details=None, template=None):
     from google.protobuf.message import DecodeError
     from litert_lm_builder.runtime.proto.llm_metadata_pb2 import LlmMetadata
 
     from .check_file import File
+    from .reply_channels import stored_marks
 
     try:
         file = File(path)
         data = next((data for (kind, _), data in file.others().items() if kind == "LlmMetadataProto"), None)
         meta = LlmMetadata.FromString(data.tobytes()) if data is not None else LlmMetadata()
-        if details is not None and meta.jinja_prompt_template:
-            details["embedded_template"] = hashlib.sha256(meta.jinja_prompt_template.encode()).hexdigest()
         room = meta.max_num_tokens
         room = room if room > 0 else file.decoder.slots()
-        if room > 0:
-            return room
     except (Refused, Unusable, OSError, AttributeError, KeyError, ValueError, DecodeError):
-        pass
-    raise Unusable("Use a model file that says how many tokens its context holds.")
+        room = 0
+    if room <= 0:
+        raise Unusable("Use a model file that says how many tokens its context holds.")
+    if details is not None and stored_marks(meta):
+        from .chat_template import TemplateError, complete_turns
+
+        details["named_channels"] = True
+        try:
+            details["thinking_switch"] = complete_turns(template or meta.jinja_prompt_template, {}).can_think
+        except TemplateError:
+            raise Unusable(BAD_TEMPLATE) from None
+    if details is not None and meta.jinja_prompt_template:
+        details["embedded_template"] = hashlib.sha256(meta.jinja_prompt_template.encode()).hexdigest()
+    return room
 
 
 def message(text):
@@ -62,27 +72,62 @@ def draft_metrics(reply):
     return {"passes": int(stats.get("mtp_rounds", 0)), "kept": int(stats.get("mtp_emitted_tokens", 0))}
 
 
-def answer(engine, conversation, row, room, tokens, expected=None):
+def chat_error(error, row, turn):
+    from .check_original import lacks_room
+
+    where = f"{row['id']} message {turn + 1}"
+    if lacks_room(error):
+        raise Unusable(f"Use a larger context for {where}.") from None
+    raise Unusable(f"Cannot write {where}. {BAD_CHAT}") from None
+
+
+def answer(engine, conversation, row, room, tokens, expected=None, named=False):
     from litert_lm import LiteRtLmError
 
-    user = message(row["question"])
+    replies, used = [], 0
     with conversation() as chat:
-        text, prompt = fit(engine, chat, user)
-        actual = planned(row, text, prompt, room, tokens)
-        if expected is not None and actual != expected:
-            raise Unusable(f"The prompt or budget changed for {row['id']} after planning.")
-        limit = prompt["limit"] = actual["limit"]
-        try:
-            reply = chat.send_message(user, max_output_tokens=limit)
-        except LiteRtLmError as error:
-            return prompt | {"id": row["id"], "error": str(error)[:200], "text": "", "thought": "", "tokens": None, "cut": False}
-        count = chat.get_benchmark_info().last_decode_token_count
+        for turn, question in enumerate(messages(row)):
+            user = message(question)
+            try:
+                if turn:
+                    # On a live conversation the runtime renders just the new input.
+                    text = chat.render_message_to_string(user)
+                    limit = follow_up(row, turn, text, used + len(engine.tokenize(text)), room, tokens)
+                else:
+                    text, prompt = fit(engine, chat, user)
+                    plan = planned(row, text, prompt, room, tokens)
+                    if expected is not None and plan != expected:
+                        raise Unusable(f"The prompt or budget changed for {row['id']} after planning.")
+                    limit = plan["limit"]
+            except (RuntimeError, ValueError, LiteRtLmError) as error:
+                chat_error(error, row, turn)
+            try:
+                reply = chat.send_message(user, max_output_tokens=limit)
+            except (RuntimeError, ValueError, LiteRtLmError) as error:
+                if "messages" in row:
+                    from .check_original import lacks_room
+
+                    hints = ("template", "role", "alternat", "jinja", "prefix", "previous", "must start", "second message")
+                    if lacks_room(error) or any(word in str(error).lower() for word in hints):
+                        chat_error(error, row, turn)
+                replies.append({"limit": limit, "error": str(error)[:200], "text": "", "thought": "", "tokens": None, "cut": False})
+                break
+            info = chat.get_benchmark_info()
+            if "messages" in row:
+                used += info.last_prefill_token_count + info.last_decode_token_count
+            replies.append(decoded(reply, info.last_decode_token_count, limit, named))
+    return plan | finish(replies)
+
+
+def decoded(reply, count, limit, named):
     thought = "\n".join(reply.channels.values())
     text = str(reply.contents)
     calls = [call.name for call in reply.tool_calls]
     # LiteRT-LM 0.21 counts the stop token and says "stop" for both ways to reach the output limit.
-    cut = reply.finish_reason == "max_tokens" or count >= limit
-    found = prompt | {"id": row["id"], "text": text, "thought": thought, "tokens": count, "cut": cut} | draft_metrics(reply)
+    # Analysis alone leaves one empty text part. An empty final wrapper leaves no parts.
+    unfinished = named and reply.channels and reply.contents and not text and not calls
+    cut = reply.finish_reason == "max_tokens" or count >= limit or bool(unfinished)
+    found = {"limit": limit, "text": text, "thought": thought, "tokens": count, "cut": cut} | draft_metrics(reply)
     if calls:
         found["calls"] = calls
     return found
@@ -94,27 +139,30 @@ def say(row):
 
 def main(path, cache):
     import litert_lm as lm
+    from .reply_channels import ask_mode, thinking_options
 
     settings = json.loads(sys.stdin.readline())
     where, more = lm.Backend.GPU(), {"cache_dir": ":nocache"}
     if settings["backend"] == "cpu":
-        where, more = lm.Backend.CPU(thread_count=settings["threads"]), {"cache_dir": cache, "enable_ynnpack": False}
+        where = lm.Backend.CPU(thread_count=settings["threads"])
+        more = {"cache_dir": cache, "enable_ynnpack": needs_ynnpack(path)}
     if settings.get("drafts") is not None:
         mode = lm.SpeculativeDecodingMode.ON if settings["drafts"] else lm.SpeculativeDecodingMode.OFF
         more["speculative_decoding_config"] = lm.SpeculativeDecodingConfig(mode=mode)
     try:
         details = {}
-        room = room_of(path, details)
+        room = room_of(path, details, settings["chat_template"])
+        named = details.get("named_channels", False)
+        think = ask_mode(settings["think"], named, details.get("thinking_switch"))
         with lm.Engine(path, backend=where, max_num_tokens=room, enable_benchmark=True, **more) as engine:
             override = settings["chat_template"]
             if override is not None:
-                override = override_for(override, settings["think"])
+                override = override_for(override, think)
 
             def conversation():
                 return engine.create_conversation(
                     sampler_config=lm.SamplerConfig(top_k=1, top_p=1.0, temperature=0.0, seed=1),
-                    extra_context={"enable_thinking": settings["think"]},
-                    thinking_config=lm.ThinkingConfig(enable_thinking=settings["think"]),
+                    **thinking_options(lm, think),
                     chat_template=override,
                     # A thought that comes although thinking is off ends the message with an error when the runtime takes it out of its cache.
                     filter_channel_content_from_kv_cache=False,
@@ -134,7 +182,7 @@ def main(path, cache):
                 raise Unusable(advice) from None
             say({**details, "ready": plan, "dated": has_date, **digests(rows)})
             for index in sys.stdin:
-                say(answer(engine, conversation, rows[int(index)], room, settings["tokens"], plan[int(index)]))
+                say(answer(engine, conversation, rows[int(index)], room, settings["tokens"], plan[int(index)], named))
     except (Refused, Unusable) as why:
         say({"unusable": str(why)})
 
