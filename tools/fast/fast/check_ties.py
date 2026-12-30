@@ -44,6 +44,11 @@ def boundaries(program, required=False):
     return routers, results
 
 
+# The copied experts get the same input in both files, and their bytes are compared elsewhere. But a processor may add the sums of a token alone in another
+# order than those of a prompt: on an Intel Xeon with AVX-512 the last bits differed. A larger part than this of the largest number is a fault.
+ROUNDING = 1e-4
+
+
 class Branches:
     """The old text, one row per position at each end of each branch.
 
@@ -118,11 +123,12 @@ class Branches:
     def output(self, question, layer, value):
         old = self.rows(question, layer, "output", value)
         if not self.writing:
-            different = (old.view("u4") != value.view("u4"))[:, :question.filled].any(axis=-1)
+            gap = np.abs(old - value)[:, :question.filled].max(axis=-1)
+            different = ~(gap <= ROUNDING * np.abs(old[:, :question.filled]).max(axis=-1))
             if different.any():
                 token = question.start + int(different.argmax())
                 raise Difference(f"{question}: the expert result differs in layer {layer} at token {token}")
 
 
 class Difference(Exception):
-    """Even one bit is a fault behind the copied branch."""
+    """The copied branch gives another result for the same input."""

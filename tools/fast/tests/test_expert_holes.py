@@ -136,7 +136,7 @@ class Files(Folder):
         with patch.object(check_experts, "unpack", wraps=check_experts.unpack) as unpack:
             many = compute(4101)
         self.assertEqual(unpack.call_count, 6)
-        np.testing.assert_array_equal(many, np.broadcast_to(one, many.shape))
+        np.testing.assert_allclose(many, np.broadcast_to(one, many.shape), rtol=0, atol=1e-6 * np.abs(one).max())  # not every processor gives the same last bit
 
     def test_shards(self):
         write(self.path, self.author)

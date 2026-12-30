@@ -197,8 +197,8 @@ def project(x, matrix):
 def _product(x, matrix, exact):
     if not exact:
         return x @ matrix.T
-    # Copied branches compare every bit, even between a prompt and decode.
-    # Keep the same BLAS tile, with no special case for a single row.
+    # Copied branches are compared between a prompt and decode.
+    # Keep the same BLAS tile, with no special case for a single row: with loops for AVX2 every bit is then the same.
     pad = -len(x) % 16
     rows = np.pad(x, ((0, pad), (0, 0))) if pad else x
     blocks = rows.reshape(-1, 16, x.shape[1])

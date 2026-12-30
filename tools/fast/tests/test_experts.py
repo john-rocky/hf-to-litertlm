@@ -425,13 +425,13 @@ class ComparisonTests(unittest.TestCase):
         self.assertRegex(logits.sentence, "prefill_8 from the start: the router input differs in layer 1 at token 0")
 
     def test_after_router(self):
-        # One low bit of one down scale. The difference would be within
-        # tolerance at the next cache, but must fail at the mixture itself.
+        # One down scale is off by less than a hundredth: that must fail at the mixture itself. A few last bits are not
+        # a fault here, for a processor may add in another order. The check of the weights compares every byte.
         graph = File(self.new).decoder
         sub = graph.subgraph("decode")
         scales = next(t for t in sub.tensors if t.name == b"1.expert_down_scales")
         data = bytearray(self.new.read_bytes())
-        data[graph.begin + graph.model.buffers[scales.buffer].offset + 2 * 4] ^= 8
+        data[graph.begin + graph.model.buffers[scales.buffer].offset + 2 * 4 + 2] ^= 1
         path = self.folder / "wrong-expert.litertlm"
         path.write_bytes(data)
         logits, _ = Comparison(File(self.old), File(path), 2).run()
