@@ -348,7 +348,8 @@ class Inputs(unittest.TestCase):
             expected = answer()
             weights["0.expert_down"].order.reverse()
             with patch.object(expert_inputs, "RUN", 32):
-                np.testing.assert_array_equal(answer(), expected)
+                # a run of another length may be added in another order: the last bits may differ
+                np.testing.assert_allclose(answer(), expected, rtol=0, atol=1e-6 * np.abs(expected).max())
 
 
 class CorrectedRouting(unittest.TestCase):
