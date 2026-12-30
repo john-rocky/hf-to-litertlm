@@ -22,7 +22,7 @@ from litert_lm_builder import tflite_schema_py_generated as tfl
 
 from . import progress
 from .check_inplace import SCORES
-from .check_stopped import NotFinished, was_stopped, why_stopped
+from .check_stopped import NotFinished, run_checked
 from .container import Container
 from .errors import Refused, Unusable
 from .fields import open_graph
@@ -123,17 +123,15 @@ LOG = re.compile(r"\s*(INFO|WARNING|[IW]\d{4} )")  # what the runtime tells besi
 
 def lines_of(command, path, threads, turned=()):
     call = [sys.executable, "-m", __name__, command, str(Path(path).absolute()), str(threads), *turned]
-    done = subprocess.run(call, capture_output=True, text=True, cwd=Path(__file__).resolve().parents[1])
-    lines = [json.loads(x) for x in done.stdout.splitlines() if x.startswith("{")]
+    done = run_checked(subprocess.run, call, capture_output=True, cwd=Path(__file__).resolve().parents[1])
+    lines = [x for x in done.stdout.splitlines() if x.startswith("{")]
     if done.returncode or not lines:
         if missing := re.search(r"unresolved custom op: (\w+(?:\.\w+)*)", done.stderr):
             raise NoSuchOperator(f"The caches were not compared: ai-edge-litert does not have the operator {missing[1]} of this model.")
         errors = [x for x in done.stderr.splitlines() if x.strip() and not LOG.match(x)] or ["no message"]
         reason = f"{path} does not run on this CPU: {errors[-1][:300]} (exit {done.returncode}, after {len(lines)} graphs)"
-        if was_stopped(done.returncode, done.stderr):
-            raise NotFinished(why_stopped(done.stderr, reason))
         raise Unusable(reason)
-    return lines
+    return [json.loads(line) for line in lines]
 
 
 def same_states(old, new, threads=4, turned=()):
@@ -164,7 +162,7 @@ def same_lines(command, old, new, threads, difference, turned=()):
         a = lines_of(command, old, used)
         try:
             b = lines_of(command, new, used, turned)
-        except NoSuchOperator:
+        except (NoSuchOperator, NotFinished):
             raise
         except Unusable as why:
             raise Refused(f"The old file runs here, but {why}") from why
@@ -254,17 +252,18 @@ def _another_answer(a, b):
             return f"The new file gives another answer to {x['question']!r}: {y['answer'][:80]!r}, and the old one {x['answer'][:80]!r}."
 
 
-def run_both(old, new, threads=4, turned=()):
+def run_both(old, new, threads=4, turned=(), gpu_only=False):
     """Both CPU checks must see the same verified copies for an INT2 model."""
     from .int2 import NOTE, copies, in_container
 
     if not in_container(Container(old)):
-        return _run_both(old, new, threads, turned)
+        return _run_both(old, new, threads, turned, gpu_only)
+    progress.step("making and checking the INT4 copies")
     with copies(old, new) as paths:
         try:
-            result = _run_both(*paths, threads, turned)
+            result = _run_both(*paths, threads, turned, gpu_only)
         except NotFinished as why:
-            raise NotFinished(f"{NOTE}. {why}", why.again) from why
+            raise NotFinished(f"{NOTE}. {why}", why.again, why.check) from why
         except (Refused, Unusable) as why:
             raise Refused(f"{NOTE}. {why}") from why
     for name in ("states", "answers"):
@@ -275,13 +274,19 @@ def run_both(old, new, threads=4, turned=()):
     return result
 
 
-def _run_both(old, new, threads, turned):
+def _run_both(old, new, threads, turned, gpu_only=False):
     """The library may lack an operator that the runtime brings along itself; then the scores must do for the caches."""
     try:
         progress.step("the check states: every graph of both files runs on this CPU", progress.BY_SIZE)
         states = same_states(old, new, threads, turned)
+    except NotFinished as why:
+        why.check = "states"
+        raise
     except NoSuchOperator as why:
         states = {"what": str(why), "passed": None}
+    if gpu_only:
+        answers = {"what": "Only a GPU may run this file. The CPU answer check was skipped.", "passed": None}
+        return {"states": states, "answers": answers, "passed": True}
     progress.step("the check answers: the released runtime answers with both files on this CPU", progress.BY_SIZE)
     sizes, slots = sizes_of(new)
     answers = same_answers(old, new, threads)
@@ -291,12 +296,16 @@ def _run_both(old, new, threads, turned):
     return {"states": states, "answers": answers | {"graphs_not_called": missing}, "passed": True}
 
 
-def run_on_gpu(old, new, slots, threads=4, old_on_cpu=False):
+def run_on_gpu(old, new, slots, threads=4, old_on_cpu=False, gpu_only=False):
     """Small tasks and the chances of an ordinary text on the GPU of this machine. 16 and 32 bits never give the same bits, so the new file
     has to get right what the old one gets right. "gpu" is False where a software driver took the place of a GPU."""
     from .check_answers import compare_answers
 
-    line = compare_answers(old, new, slots, "gpu", threads, old_on_cpu)
+    progress.step("checking answers on the GPU")
+    if gpu_only:
+        line = compare_answers(old, new, slots, "gpu", threads, gpu_only=True)
+    else:
+        line = compare_answers(old, new, slots, "gpu", threads, old_on_cpu)
     if not line.details.get("finished", True):
         raise NotFinished(line.sentence, line.details.get("again", True))
     if not line.passed:

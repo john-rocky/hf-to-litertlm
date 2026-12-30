@@ -15,6 +15,97 @@ from fast.errors import Unusable  # noqa: E402
 
 
 class Replies(unittest.TestCase):
+    def test_numeric_notation_and_stated_results(self):
+        for text, number in (
+            ("I get 0, not **42**.", "0"), ("**42** because 17 + 25.", "42"),
+            ("#### 42. Explanation:\n17 + 25", "42"), ("#### 42. I used 17 and 25.\nDone.", "42"),
+            ("#### 42. I checked twice.\n#### 43", "43"), (r"#### 42^\circ", "42"),
+            ("#### 42\n#### +43", "43"), ("#### 43\n#### +42", "42"), ("42\nAnswer: 42", "42"), ("41\nAnswer: 42", "42"),
+            ("Answer: 41\nAnswer: 42", "42"), ("- Answer: 41\n- Answer: 42", None), ("* Answer: +41\n* Answer: +42", None),
+            ("42 is the sum of 17 and 25.", "42"), ("31 is the difference of 60 and 30.", "31"), ("42 is the product of 7 and 6.", "42"),
+            ("42 is the quotient of 84 and 2.", "42"), ("Step 1. The total is the sum of the prices. I get 42.", "42"),
+            ("#### 1. Find the price\nThe answer is 42.", "42"), ("#### 1. Find the price\nI used 25.", "1"),
+            ("#### 1. Find the price\n\\boxed{42}", "42"), ("#### 42: Explanation\n#### 43", "43"),
+            ("#### 1. Cost of the pens\n5 x 3 = 15\n#### 2. Cost of the ink\n9 x 3 = 27\n\nThe answer is 42.", "42"),
+            ("#### 1. **Pens**\n5 x 3 = 15\n#### 2. **All of it**\n15 + 27 = 42", "42"), ("#### 2. Pens\n#### 42", "42"),
+            ("The answer is 42%.\n\n#### 42", "42"), ("#### 42\n\nSo the answer is 420.", "42"), ("I used 25.\n#### <number> 42", "42"), ("The answer is 7.\n#### <42>", "42"),
+            (r"The answer is 42\frac{1}{2}", None), ("The answer is **42**/**43**", None),
+            ("The answer is 42**2", None), (r"\boxed{\boxed{42} + 1 = 43}", "43"),
+            ("The answer is 42%. I used 25.", None), ("The answer is 42^2", None),
+            ("The answer is **42**/43", None), ("The answer is 42 1/2. I used 25.", None),
+            (r"\boxed{\dfrac{1}{42}}", None), (r"\boxed{41\text{ to }42}", None),
+            ("The answer is 42. The answer is: 43.", "43"), ('The answer to "What is 17 + 25?" is 42.', "42"),
+            ("#### 1. Add the numbers\n#### 42", "42"), ("The answer is 42. I used 1/2.", "42"),
+            ("42 m/s^2", "42"), ("−\xa042", "-42"),
+            (".42", "0.42"), ("− $42", "-42"), ("− .42", "-0.42"), ("Result\n− 42", "-42"),
+            ("1/42 is the answer to 17+25.", None), ("The answer is 43. I added 17 and 42.", "43"),
+            ("The answer is 42. I added 17 and 25.", "42"), ("٤٢٫٠٠", "42"), ("42,00", "42"), ("42 m^2", "42"),
+            ("The answer to 17 + 25 is **42**. I used 25.", "42"), ("١٬٢٣٤٫٥", "1234.5"),
+            ("#### 42. I added 17 and 25.", "42"), (r"\boxed{42 cm^{2}}. I used 25.", "42"),
+            ("42 is the answer to 17+25. The answer is 43.", "43"),
+            ("The answer is 42. #### 42.00", "42"), ("The answer is 43. The answer is 42.", "42"),
+            (r"The answer is 43. \boxed{42}", "42"), ("41–42", None), ("between 41 and 42", None),
+            ("The answer is 41 to 42.", None), ("#### 41-42", None), (r"\boxed{1/42}", None),
+            ("The answer is 1/42. I used 42.", None), (r"\frac{1}{42} is the answer to 17+25.", None),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(right.right(text, "42", False, False), (number == "42", number))
+                if number is not None:
+                    self.assertTrue(right.right(text, number, False, False)[0])
+
+    def test_both_wordings_and_directions(self):
+        from test_compare_replies import both_wordings
+
+        old, new = both_wordings(1000)
+        for form, correct in ((".{}", False), ("− ${}", False), ("1/{} is the answer to 17+25.", False),
+                              ("The answer is {}%. I used 25.", False), ("The answer is {}^2", False),
+                              ("The answer is **{}**/43", False), ("The answer is {} 1/2. I used 25.", False),
+                              (r"\boxed{{\dfrac{{1}}{{{}}}}}", False), (r"\boxed{{41\text{{ to }}{}}}", False),
+                              ("The answer is {}. The answer is: 0.", False), ('The answer to "What is 17 + 25?" is {}.', True),
+                              ("#### 1. Add the numbers\n#### {}", True), ("The answer is {}. I used 1/2.", True),
+                              ("{} m/s^2", True), ("−\xa0{}", False),
+                              ("The answer is 0. I used {}.", False), ("The answer is {}. I used 0.", True),
+                              ("{}٫٠٠", True), ("{},00", True), ("{} m^2", True)):
+            rows = new[1][:30] + new[1][1000:1030]
+            for row in rows:
+                row["text"] = form.format(row["answer"])
+            right.regrade(rows)
+            with self.subTest(form=form):
+                result = right.verdict(old, new)
+                self.assertEqual(result["word"], "CLEAR" if correct else "BELOW")
+                self.assertEqual([s["new_right"] for s in result["sets"].values()], [1000 if correct else 970] * 2)
+                self.assertEqual(right.verdict(new, old)["word"], "CLEAR")
+
+    def test_common_answer_forms(self):
+        for n in (17, 42, 1234):
+            for text in (f"#### {n}", rf"\boxed{{{n}}}", f"**{n}**", f"The answer is {n}.", f"{n} units",
+                         f"1. Add.\n2. Check.\n#### {n}", f"#### 1. Add\n#### {n}", f"{n-1} + 1 = {n}",
+                         f"{n} ({n-1} + 1)", f"{n:,}"):
+                self.assertTrue(right.right(text, str(n), False, False)[0], text)
+            self.assertTrue(right.right(f"-{n}", str(-n), False, False)[0])
+            self.assertTrue(right.right(f"The answer is {n}%.", str(n), False, True)[0])
+
+    def test_visible_outside_thoughts(self):
+        for text in ("42<think>check</think>", "4<think>one</think>2<think>two</think>",
+                     "hidden</think>42<think>unfinished", "4<think>outer<think>inner</think></think>2"):
+            self.assertEqual(right.visible(text), "42")
+        old, new = sample("sums", 10), sample("sums", 10)
+        for row in new[1]:
+            row["text"] += "<think>check</think>"
+        self.assertEqual(right.regrade(new[1]), 0)
+        self.assertEqual(right.verdict(old, new)["word"], "OPEN")
+
+    def test_long_replies(self):
+        from time import process_time
+
+        for text, good in ((" " * 20000, False), ("4" * 20000, False), ("a1" * 10000, False),
+                           ("4 (1+" + "1" * 19995, False),
+                           (r"\boxed{" * 2857 + "4", True), ("4" + " " * 19999, True)):
+            start = process_time()
+            result = right.right(text, "4", False, False)
+            self.assertLess(process_time() - start, .05)
+            self.assertEqual(result[0], good)
+
     def test_checks_and_retracted_answers(self):
         for text in ("42 (not 43)", "It is 42, because 17 + 25.", "Answer: 42. Check: 17 + 25.",
                      "The sum is 42 since 17+25.", "42 = 17 + 25", "17 + 25 = 42 = 40 + 2",
@@ -51,8 +142,8 @@ class Replies(unittest.TestCase):
             ("about -2.50 dollars", "-2.5"), ("#### 3\nThe other numbers are 5 and 7", "3"),
             ("#### 9\n#### 21", "21"), ("#### $3,000\nMy reference is 92", "3000"),
             ("#### 6,000 - 3,000 = 3,000", "3000"), ("#### 18 x 4 = 72", "72"),
-            (r"#### 3 \times 4 = \$12", "12"), ("#### 3. Then we add 23", "23"),
-            ("#### 3) Check the 10", "10"), ("#### 6: The answer is 7 and 52", "52"),
+            (r"#### 3 \times 4 = \$12", "12"), ("#### 3. Then we add 23", "3"),
+            ("#### 3) Check the 10", "10"), ("#### 6: The answer is 7 and 52", "6"),
             ("#### Step 2\nI get 32", "32"), ("#### 2 = 4", "2"),
             (r"\boxed{9} instead of 4", "9"), (r"\boxed{7} and then \boxed{8}. See 9.", "8"),
             (r"\boxed{a = 12} instead of 44", "12"), (r"\boxed{\text{12}} instead of 44", "12"),
@@ -115,6 +206,85 @@ def save(path, replies):
 
 
 class Counting(unittest.TestCase):
+    def test_partial_rounds_and_full_limits(self):
+        from test_compare_replies import both_wordings
+
+        for n in (188, 189, 300, 500, 1000, 1001):
+            with self.subTest(n=n):
+                first, second = both_wordings(n), both_wordings(n, "2")
+                if n >= 1000:
+                    for header, rows in second:
+                        header["first"] = None
+                one = right.verdict(*first)
+                both = right.verdict(*first, more=[second])
+                if n < 1000:
+                    self.assertEqual((one["word"], both["word"]), ("OPEN", "OPEN"))
+                    self.assertIn("--sets sums,only without --first", one["next"])
+                    self.assertIn("--sets sums,only,sums2,only2 without --first", both["next"])
+                else:
+                    self.assertEqual((one["word"], both["word"]), ("CLEAR", "CLEAR"))
+                    for i, (head, _) in enumerate(first + second):
+                        head.update(backend="gpu", gpu={"name": "same GPU"}, threads=4 if i < 2 else 8)
+                    self.assertEqual(right.verdict(*first, more=[second])["word"], "CLEAR")
+        for name in ("problems", "copies"):
+            half = sample(name, 20)
+            self.assertIn(f"--sets {name} without --first", right.verdict(half, half)["next"])
+
+    def test_one_limit_must_explain_all_prefixes(self):
+        from test_compare_replies import both_wordings
+
+        first = both_wordings(300)
+        def other(name, limit):
+            return [(head | {"sets": [name], "first": limit, "set_sha256": {name: "c" * 64}}, sample(name, limit)[1])
+                    for head, _ in first]
+
+        for name in ("copies", "problems"):
+            for limit in (300, None):
+                short = other(name, limit)
+                self.assertEqual(right.verdict(*first, more=[short])["word"], "OPEN")
+                self.assertEqual(right.verdict(*short, more=[first])["word"], "OPEN")
+        for limit in (299, 301, 1000):
+            second = both_wordings(limit, "2")
+            for pairs in ([first, second], [other("copies", 300), first, second]):
+                found = right.verdict(*pairs[0], more=pairs[1:])
+                self.assertEqual(found["word"], "VOID")
+                self.assertIn("first", found["why"])
+
+    def test_complete_wrong_cut_serial_is_an_answer(self):
+        old, new = sample("copies", 57), sample("copies", 57)
+        for row in new[1]:
+            row.update(cut=True, text="0" * 48)
+        right.regrade(new[1])
+        self.assertFalse(any(row["right"] for row in new[1]))
+        self.assertEqual(right.verdict(old, new)["word"], "BELOW")
+
+    def test_no_complete_answer_on_either_side(self):
+        for name in questions.DEFAULTS:
+            n = questions.SIZES[name]
+            old, new = sample(name, n), sample(name, n)
+            for text, cut in (("1", True), ("  ", False), ("<think>42", False)):
+                for row in new[1]:
+                    row.update(text=text, cut=cut, thought="42")
+                right.regrade(new[1])
+                for sides in ((old, new), (new, old)):
+                    with self.subTest(name=name, text=text):
+                        self.assertEqual(right.verdict(*sides)["word"], "VOID")
+            new[1][0].update(text="wrong")
+            self.assertEqual(right.verdict(old, new)["word"], "BELOW")
+        old, new = sample("copies", 57), sample("copies", 57)
+        for row in old[1] + new[1]:
+            row["cut"] = True
+        self.assertEqual(right.verdict(old, new)["word"], "CLEAR")
+
+    def test_empty_second_round_is_void(self):
+        from test_compare_replies import both_wordings
+
+        first, second = both_wordings(30), both_wordings(30, "2")
+        for row in second[1][1][:30]:
+            row.update(text="", thought="42")
+        right.regrade(second[1][1])
+        self.assertEqual(right.verdict(*first, more=[second])["word"], "VOID")
+
     def test_two_wrong_wordings_contribute_one_loss(self):
         def replies():
             sums, only = sample("sums", 8), sample("only", 8)

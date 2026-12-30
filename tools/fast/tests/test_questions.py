@@ -35,6 +35,9 @@ class Questions(unittest.TestCase):
             for kind in q.KINDS:
                 self.assertEqual(sum(row["kind"] == kind for row in rows), 250)
 
+    def test_first_larger_than_the_machine_limit(self):
+        self.assertEqual(q.questions("sums", sys.maxsize + 1), q.questions("sums"))
+
     def test_first_400_digests(self):
         for name, digest in PREFIX_DIGESTS.items():
             rows = q.questions(name)
@@ -99,18 +102,28 @@ class Questions(unittest.TestCase):
             self.assertRegex(number, r"^[0-9]{48}$")
             self.assertIn(f"\n\nSerial number: {number}\n\n", text)
             self.assertTrue(text.endswith(q.COPY_END))
-            length = 200 + (4096 - 400) * (i // 3) // 18
+            length = 200 + (q.COPY_ROOM - 400) * (i // 3) // 18
             self.assertLessEqual(count(text), length)
             self.assertGreaterEqual(count(text), length - 9)
         self.assertEqual(q.questions(["copies"], 6, copies=q.copies(count, 4096)), rows[:6])
 
-    def test_copy_targets_stop_growing_at_4096(self):
+    def test_copy_targets_stop_growing(self):
         count = lambda text: len(text.split())
         rows = list(q.copies(count, 4096))
-        self.assertEqual(list(q.copies(count, 32768)), rows)
+        for room in (4032, 32768):
+            self.assertEqual(list(q.copies(count, room)), rows)
         self.assertNotEqual(list(q.copies(count, 2048)), rows)
         self.assertEqual(q.digests(rows + q.questions("only"))["set_sha256"],
                          {"copies": q.digest(rows), "only": q.digest(q.questions("only"))})
+
+    def test_incomplete_download(self):
+        import http.client
+
+        with (mock.patch("fast.pieces.urllib.request.urlopen") as download, mock.patch("fast.pieces.time.sleep"),
+              self.assertRaisesRegex(Unusable, "could not be fetched")):
+            download.return_value.read.side_effect = http.client.IncompleteRead(b"part")
+            q.questions("problems", 1)
+        self.assertEqual(download.call_count, 3)
 
     def test_the_source_file_is_checked(self):
         data = "\n".join(json.dumps({"question": f"Problem {i}?", "answer": "Work here.\n#### 1,000"}) for i in range(310)).encode()

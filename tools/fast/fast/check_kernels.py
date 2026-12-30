@@ -14,7 +14,7 @@ from ai_edge_litert.interpreter import Interpreter
 
 from .check_definitions import Disagree, definition
 from .check_file import TYPE, Line
-from .check_logits import Question, Text
+from .check_logits import Question, Text, _gap
 from .check_run import _Copy, attributes
 
 LIMIT = 1e-3  # LiteRT allows its own kernels as much in 32 bits
@@ -107,8 +107,8 @@ def _difference(program, made, op, random, threads):
     for way in ways:
         expected = compute(told | place, *((values | way)[i] for i in inputs))
         out = _run(program, [op], [int(i) for i in op.outputs], values | way, threads)
-        gaps += [float(np.abs(x - y).max() / np.abs(y).max()) if x.shape == y.shape else np.inf for x, y in zip(out, expected)]
-    return max(gap if np.isfinite(gap) else np.inf for gap in gaps)
+        gaps += [_gap(y, x) if x.shape == y.shape else np.inf for x, y in zip(out, expected)]
+    return max(gaps)
 
 
 def _value(program, i, random, size=4):

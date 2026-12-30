@@ -22,8 +22,10 @@ import numpy as np
 
 from .chat_template import TemplateError
 from .errors import Unusable
+from .quantize import finite_rows
 from .reference import before_a_text, decoder
 
+SAMPLE = Path(__file__).with_name("sample_text.json")
 LONG, PIECES = 512, 96  # tokens of a piece, and how many pieces are read
 MOST = 192  # pieces of a text that the user gives
 FEWEST = 24  # minimum number of complete pieces
@@ -33,7 +35,7 @@ DAY = datetime(2026, 12, 26)  # some chat templates write today's date; the text
 
 GROUPS = {  # which matrices get the same input; a layer has those that its kind needs
     "q": "qkv", "k": "qkv", "v": "qkv", "channel_gate": "qkv", "abc": "abc", "channels": "channels", "z": "channels", "o": "o", "gate": "gate up", "up": "gate up", "down": "down",
-    "head": "head",
+    "dt": "channels", "head": "head",
 }  # fmt: skip
 WATCH = {"q", "abc", "channels", "o", "gate", "down", "head"}  # of each group, the one that is asked first
 FIRST = 32  # the first input counts as this many ordinary tokens
@@ -45,7 +47,7 @@ FRONT = 600  # after a template first adds more characters than this, use a shor
 def read_talks(path):
     """[[question, answer]] of a file that the user gives, or of the one that lies here."""
     try:
-        talks = json.loads(Path(path or Path(__file__).with_name("sample_text.json")).read_text(encoding="utf-8"))
+        talks = json.loads(Path(path or SAMPLE).read_text(encoding="utf-8"))
     except (OSError, ValueError) as why:
         raise Unusable(f"{path} cannot be read as JSON ({why}).") from None
     if not isinstance(talks, list) or not talks or not all(isinstance(t, list) and len(t) == 2 and all(isinstance(x, str) for x in t) for t in talks):
@@ -55,11 +57,11 @@ def read_talks(path):
     return talks
 
 
-def sample_talks(chat, path=None):
-    """The talks of the text, as `chat` writes them."""
-    found, front, written = [], [], 0
+def sample_talks(chat, path=None, places=None):
+    """The talks of the text, as `chat` writes them: all, or those at these places."""
+    found, front, written, talks = [], [], 0, read_talks(path)
     prompt = partial(chat.prompt, add_generation_prompt=False, strftime_now=DAY.strftime)
-    for question, answer in read_talks(path):
+    for question, answer in talks if places is None else [talks[place] for place in places]:
         talk = [{"role": "user", "content": question}, {"role": "assistant", "content": answer}]
         if front:
             try:
@@ -199,7 +201,8 @@ class Reading:
     """`original` is a read_hf.Original, `pieces` are lists of tokens. Gives (layer or None, group, sum) as soon as a sum is whole, that of the
     output matrix only with `head`. So many pieces are read `together`; the sums do not depend on that."""
 
-    def __init__(self, original, pieces, pool, tell, head=True, together=8):
+    def __init__(self, original, pieces, pool, tell, head=True, together=8, head_only=False):
+        self.head_only = head_only
         self.original, self.pieces, self.pool, self.tell, self.head, self.together = original, pieces, pool, tell, head, together
         self.unwanted = Event()
         self.here, self.sums, self.lock = {}, {}, Lock()
@@ -210,7 +213,7 @@ class Reading:
         seen = [[] for _ in self.pieces]
         table = self.original.weights["embed"]
         table.pass_over()
-        rows = {token: table.rows(token, 1) for token in dict.fromkeys(token for piece in self.pieces for token in piece)}
+        rows = {token: finite_rows(table, token, 1) for token in dict.fromkeys(token for piece in self.pieces for token in piece)}
         empty = {n: np.zeros((c.kv_heads, n, c.head_dim), "f4") for n in {len(piece) for piece in self.pieces}}
         steps = [
             self.steps(np.concatenate([rows[token] for token in tokens]), empty[len(tokens)], part)
@@ -265,7 +268,7 @@ class Reading:
         places = np.arange(n)
         return decoder(
             c, lambda name: self.weight(name, seen), vectors, places, places, np.tri(n, dtype="?"), lambda layer, q: empty.copy(), lambda layer: empty.copy(),
-            history=before_a_text(c), attention=np.float32,
+            history=before_a_text(c), attention=np.float32, between_norm="between_norm" if "between_norm" in self.original.vectors else "norm", stored=False,
         )  # fmt: skip
 
     def weight(self, name, seen):
@@ -276,6 +279,8 @@ class Reading:
                 w = self.original.weights[name]
                 layer, _, role = name.rpartition(".")
                 key = (int(layer) if layer else None, GROUPS.get(role))
-                group = self.sums.setdefault(key, Sum(w.shape[1])) if role in WATCH and (self.head or role != "head") else None
-                self.here[name] = (None if role == "head" else np.ascontiguousarray(w.rows(0, w.shape[0]))), group
+                watch = role in WATCH or role == "up" and self.original.config.blocks
+                watch = self.head if role == "head" else watch and not self.head_only
+                group = self.sums.setdefault(key, Sum(w.shape[1])) if watch else None
+                self.here[name] = (None if role == "head" else np.ascontiguousarray(finite_rows(w, 0, w.shape[0]))), group
             return Watched(*self.here[name], seen)

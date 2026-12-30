@@ -12,11 +12,19 @@ Names of the weights:
     N.attn_post_norm  N.ffn_post_norm                                     where a norm stands behind the attention or the feed-forward part
                       without N.post_norm                                 where attention and feed-forward part read the same norm
     N.head_gate                                                           where a gate stands behind the attention: a row for each query head
-    back                                                                  a small matrix between the last norm and the output matrix, see spread.py
+    back                                                                  a correction after the last norm, including between passes, see spread.py
 The graph writer may ask for two joined matrices: N.qkv holds the rows of q, then k, then v; N.gu the rows of gate, then up.
 In the same order N.qkv_bias holds the three biases.
 """
 from dataclasses import asdict, dataclass, fields
+from typing import Literal
+
+
+def back_mode(between, head):
+    """Keep the original boolean for graphs without a correction between passes."""
+    if between:
+        return "both" if head else "between"
+    return bool(head)
 
 
 @dataclass(frozen=True)
@@ -60,7 +68,7 @@ class Config:
     input_width: int = 0             # numbers of a token in the input "embeddings"; 0 = hidden (WeVisOne-VL: its vector, three more and a flag)
     given_rotation: bool = False     # cosine and sine come from there too, not from the position times a frequency; theta says nothing then
     vectors_between: tuple = ()      # layers behind which one more vector of the token is added to the hidden state (WeVisOne-VL: 0, 1 and 2)
-    back: bool = False               # n + B n behind the last norm, with the matrix `back`, where the hidden state was spread and the output matrix is the token table
+    back: bool | Literal["between", "both"] = False  # True applies n + B n only before the head
     # In step with an old file. What the model computes does not depend on the fields from here on, but for the last digits, and a graph that comes from
     # no file leaves them as they are. First the order of its operators:
     split: str = "heads"             # heads | width: q, k and v are cut out of a row of heads, or out of one row of numbers
@@ -74,7 +82,7 @@ class Config:
     conv_layers, conv_length, extra_norms, position_window = (), 0, False, False
     linear_heads, channel_gates, basis = 0, False, 0
     mamba_heads, parallel_attention = 0, False
-    expert_layers, shared_layers = (), ()
+    expert_layers, shared_layers, blocks = (), (), ()
 
     def __post_init__(self):
         if min(self.heads, self.kv_heads, self.head_dim) < 1 or not self.theta > 0:
@@ -101,10 +109,19 @@ class Config:
             (self.input_width == 0 or self.input_width > self.hidden, "input_width is more than hidden, or 0"),
             (not self.given_rotation or not (self.tables or self.frequencies or self.turned), "a rotation that is given has no table, no frequencies and turns whole heads"),
             (self.window >= 0 and (self.window > 0) == (len(self.window_layers) > 0), "window and window_layers need each other"),
+            (self.back in (True, False) or self.back_between and bool(self.norms_between), "back needs a known placement and a norm there"),
             (self.activation in ("silu", "gelu"), f"activation: {self.activation!r} is not one of silu, gelu"),
         ):
             if not ok:
                 raise ValueError(what)
+
+    @property
+    def back_between(self):
+        return self.back in ("between", "both")
+
+    @property
+    def back_at_head(self):
+        return self.back in (True, "both")
 
     @property
     def joined(self):
@@ -116,6 +133,8 @@ class Config:
 
     @classmethod
     def from_dict(cls, d):
+        if cls is Config and "blocks" in d:
+            return NemotronConfig.from_dict(d)
         if cls is Config and "expert_layers" in d:
             return (ExpertLinearConfig if "linear_heads" in d else ExpertConfig).from_dict(d)
         if cls is Config and "mamba_heads" in d:
@@ -137,12 +156,14 @@ class Matrix:
     bits        2, 4 or 8 (signed, zero point 0), 16 or 32 (floating point)
     block       columns that share one scale; 0 = one scale a row
     scale_bits  16 or 32, how the scales are stored; 0 for floating point matrices
+    section     the section of a file in which its numbers lie; None for one that is computed
     """
 
     shape: tuple
     bits: int
     block: int = 0
     scale_bits: int = 32
+    section = None
 
     def codes(self, start, count):
         """The stored numbers of whole rows as bytes. Two or four signed codes per byte, low bits first."""
@@ -274,3 +295,54 @@ class MambaConfig(Config):
 
     def states(self, layer):
         return tuple(f"kv_cache_m{kind}_{layer}" for kind in "cr")
+
+
+@dataclass(frozen=True)
+class NemotronConfig(MambaConfig):
+    """One block per residual addition. A dense block has no cache."""
+
+    blocks: tuple = ()
+
+    def __post_init__(self):
+        if len(self.blocks) != self.layers or set(self.blocks) - set("M*-E"):
+            raise ValueError("give one Nemotron-H block for each layer")
+        if not set(self.blocks) - {"-"}:
+            raise ValueError("use a schedule with a Mamba or attention block so the runtime has state to carry")
+        for field, kind in (("conv_layers", "M"), ("unrotated", "*")):
+            indices = tuple(i for i, block in enumerate(self.blocks) if block == kind)
+            object.__setattr__(self, field, indices)
+        Config.__post_init__(self)
+        if self.conv_layers:
+            if min(self.mamba_heads, self.groups) < 1 or self.mamba_heads % self.groups:
+                raise ValueError("the number of Mamba heads must be a multiple of the number of groups")
+            if self.mamba_width not in (16, 32, 64, 128) or not 16 <= self.state_size <= 1024 or self.state_size & (self.state_size - 1):
+                raise ValueError("a GPU needs a mamba_head_dim of 16, 32, 64 or 128 and an ssm_state_size that is a power of two from 16 through 1024")
+        if self.parallel_attention or not self.mamba_norm or self.norms_behind or self.side_by_side:
+            raise ValueError("use single blocks with norms in front and gated RMS in Mamba")
+
+
+def expected(role, hidden, roles, wide, ffn, vocab, qk_norm):
+    """The shape of a weight by its role in the decoder."""
+    short = roles.kv_heads * roles.head_dim
+    whole = qk_norm == "whole"
+    return {
+        "embed": (vocab, hidden),
+        "head": (vocab, hidden),
+        "back": (hidden, hidden),
+        "abc": (3 * hidden, hidden),
+        "q": (wide, hidden),
+        "k": (short, hidden),
+        "v": (short, hidden),
+        "o": (hidden, wide),
+        "head_gate": (wide // roles.head_dim, hidden),
+        "shared_gate": (1, hidden),
+        "channel_gate": (wide, hidden),
+        "gate": (ffn, hidden),
+        "up": (ffn, hidden),
+        "down": (hidden, ffn),
+        "qn": (1, wide if whole else roles.head_dim),
+        "kn": (1, short if whole else roles.head_dim),
+        "q_bias": (1, wide),
+        "k_bias": (1, short),
+        "v_bias": (1, short),
+    }.get(role, (1, hidden))

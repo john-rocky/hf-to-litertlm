@@ -2,6 +2,11 @@
 import argparse
 import difflib
 import os
+from pathlib import Path
+
+from .line_ends import FORM
+
+TEXT = "text.original"
 
 
 def above_zero(text):
@@ -30,10 +35,23 @@ def form_name(text):
     return text
 
 
-def add_forms(parser):
+def file_form(text):
+    if text.endswith(":" + TEXT):
+        raise argparse.ArgumentTypeError(f"Give --form {TEXT} without a graph name because it updates the whole file.")
+    return text if text in (FORM, TEXT) else form_name(text)
+
+
+def add_forms(parser, parse=form_name, finished=False):
     """The arguments that choose how the graph is written."""
-    parser.add_argument("--form", type=form_name, action="append", default=[], metavar="NAME", help="a form other than the default, by its name in fast/forms.json, for example attention.one_operator; with prompt: or decode: in front of it only there; may be given more than once")
-    parser.add_argument("--path", choices=("webgpu", "metal", "opencl", "cpu"), help="make the file for one way of computing. The released runtime uses webgpu on a Mac, on Windows and on Linux, and opencl on Android; for cpu the attention is written as two products in every graph")
+    help_text = ("a graph form from fast/forms.json, for example attention.one_operator. "
+                 "Use prompt: or decode: in front of it to change only that graph. May be given more than once.")
+    if finished:
+        help_text += f" Use {FORM} alone to fix line ends without changing the graph."
+        help_text += f" Use {TEXT} alone with --original MODEL to update the chat settings and tokenizer."
+    parser.add_argument("--form", type=file_form if finished else parse, action="append", default=[], metavar="NAME", help=help_text)
+    parser.add_argument("--path", choices=("webgpu", "metal", "opencl", "cpu"), help="make the file for one way of computing. The released runtime uses webgpu on a Mac, on Windows and on Linux, and opencl on Android. "
+                        "For cpu the language model can use two products for attention. A draft model can still use one attention operator. "
+                        "That can make LiteRT-LM choose a different CPU library for the whole decoder.")
     parser.add_argument("--runtime", metavar="VERSION", help="make the file for this version of LiteRT-LM, for example 0.21.0")
     parser.add_argument("--why", action="store_true", help="give the reason for each chosen form, with its timing, and what has not been timed")
 
@@ -48,6 +66,10 @@ def add_threads(parser, used="the rounding and the test"):
 
 def add_original(parser, writes=True):
     parser.set_defaults(change=None)
-    parser.add_argument("--original", metavar="PATH", help="original checkpoint folder or repository for --form head.int4")
+    help_text = "original checkpoint folder or repository for --form head.int4"
+    if writes:
+        help_text += f", or a folder or owner/model[@REVISION] for --form {TEXT} (only settings, template and tokenizer)"
+    parser.add_argument("--original", metavar="PATH", help=help_text)
     if writes:
         parser.add_argument("--keep-table", action="store_true", help="with --form head.int4: a token table that shares its numbers with the output matrix keeps them, and the file holds both")
+        parser.add_argument("--template", type=Path, metavar="FILE", help=f"with --form {TEXT}: a chat template to use in place of the author's")

@@ -7,18 +7,20 @@ tensor that is missing, one of another shape and one that nobody asked for all e
 """
 import json
 import math
-import struct
 from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 
 from .errors import Refused, Unusable
-from .hf_config import ENDS, LAYER, TYPES, factors, language_part, notes, passes, to_config
+from .hf_config import DECODERS, ENDS, LAYER, factors, language_part, notes, passes, to_config
 from .pack import JOINED
 from .record import Config, Matrix
 
 NUMBERS = {"BF16": "<u2", "F16": "<f2", "F32": "<f4"}
+# A shard can also hold numbers the decoder does not use.
+ELEMENT_BYTES = {"BOOL": 1, "F8_E4M3": 1, "F8_E5M2": 1, "BF16": 2, "F16": 2, "F32": 4, "F64": 8}
+ELEMENT_BYTES.update({f"{kind}{bits}": bits // 8 for kind in ("I", "U") for bits in (8, 16, 32, 64)})
 ONE, INDEX = "model.safetensors", "model.safetensors.index.json"
 ADAPTER = "adapter_config.json", "adapter_model.safetensors"
 
@@ -30,14 +32,22 @@ class Original:
     weights: dict
     vectors: dict
     notes: list      # sentences for the user: what of the model is left out
+    folder: Path
+
+
+def unique_keys(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate key")
+    return obj
 
 
 def read_json(folder, name):
     try:
-        return json.loads((folder / name).read_text(encoding="utf-8"))
+        return json.loads((folder / name).read_text(encoding="utf-8"), object_pairs_hook=unique_keys if name == INDEX else None)
     except OSError:
         raise Unusable(f"{folder} has no readable {name}.") from None
-    except ValueError:
+    except (ValueError, RecursionError):
         raise Unusable(f"{folder / name} is not valid JSON. If it is so on Hugging Face too, tell the author, and name a folder that holds the model with a mended copy.") from None
 
 
@@ -107,6 +117,16 @@ class Vector(Matrix):
         return b""
 
 
+class Rate(Vector):
+    """The negative rate, computed once from the author's logarithm."""
+
+    def codes(self, start, count):
+        with np.errstate(over="ignore"):
+            values = np.frombuffer(super().codes(start, count), "<f4")
+            rate = (-np.exp(values.astype("f8"))).astype("<f4")
+        if not (np.isfinite(rate) & (rate < 0)).all():
+            raise Refused(f"Check {self.weight.name}. Its rates must be finite and negative in 32 bits.")
+        return rate.tobytes()
 
 
 def read_header(path):
@@ -115,31 +135,46 @@ def read_header(path):
     if size < 8:
         raise Unusable(f"{path.name} is missing or empty.")
     with open(path, "rb") as f:
-        length = struct.unpack("<Q", f.read(8))[0]
-        if length > size - 8:
-            raise Unusable(f"{path.name} is not a whole safetensors file.")
-        text = f.read(length)
+        def read(offset, count):
+            f.seek(offset)
+            return f.read(count)
+
+        return tensor_header(path.name, size, read)
+
+
+def tensor_header(file, size, read, remote=False):
+    """Check the two consecutive reads of a safetensors header before using any data offsets."""
+    length = int.from_bytes(read(0, 8), "little")
+    limit = 16 << 20 if remote else 100_000_000
+    if not 2 <= length <= min(size - 8, limit):
+        raise Unusable(f"Choose another copy of {file} because its header length is invalid.")
+    start = 8 + length
     try:
-        header = json.loads(text)
+        header = json.loads(read(8, length), object_pairs_hook=unique_keys)
         header.pop("__metadata__", None)
-        # File length alone cannot keep a read from crossing into the next tensor.
         places = []
         for name, x in header.items():
             begin, end = x["data_offsets"]
             kind, shape = x["dtype"], x["shape"]
-            if not all(type(n) is int and n >= 0 for n in (begin, end, *shape)) or end < begin:
+            if not isinstance(shape, list) or len(shape) > 32 or not isinstance(x["data_offsets"], list) or not isinstance(kind, str):
                 raise ValueError
-            if kind in NUMBERS and end - begin != math.prod(shape) * np.dtype(NUMBERS[kind]).itemsize:
-                raise Unusable(f"The byte range of {name} in {path.name} does not fit its shape and type. Re-download or re-export this shard.")
+            if not all(type(n) is int and 0 <= n < 2**63 for n in (begin, end, *shape)) or end < begin:
+                raise ValueError
+            if remote and (kind not in ELEMENT_BYTES or end > size - start):
+                raise Unusable(f"Choose another copy of {file} because {name} has an unknown type or lies outside the file.")
+            if kind in ELEMENT_BYTES and end - begin != math.prod(shape) * ELEMENT_BYTES[kind]:
+                raise Unusable(f"Download {file} again because the byte range of {name} does not fit its shape and type.")
             places.append((begin, end))
         places.sort()
-    except (ValueError, KeyError, TypeError, AttributeError):
-        raise Unusable(f"The list of tensors at the beginning of {path.name} is damaged. Download the file again.") from None
+    except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        raise Unusable(f"Download {file} again because its list of tensors is damaged.") from None
     if any(begin < end for (_, end), (begin, _) in zip(places, places[1:])):
-        raise Unusable(f"Two tensors of {path.name} lie at the same place.")
-    if (places[-1][1] if places else 0) != size - 8 - length:
-        raise Unusable(f"{path.name} does not have the length that its own list of tensors asks for. Download it again.")
-    return {k: (x["dtype"], x["shape"], 8 + length + x["data_offsets"][0]) for k, x in header.items()}
+        raise Unusable(f"Download {file} again because two tensors overlap.")
+    if (places[-1][1] if places else 0) != size - start:
+        if remote:
+            raise Unusable(f"Choose another copy of {file} because its length disagrees with its header.")
+        raise Unusable(f"{file} does not have the length that its own list of tensors asks for. Download it again.")
+    return {k: (x["dtype"], x["shape"], start + x["data_offsets"][0]) for k, x in header.items()}
 
 
 def weight_files(folder, names=None):
@@ -175,13 +210,22 @@ def read_index(folder):
     return listed
 
 
-def read_tensors(folder):
+def check_index(file, header, listed):
+    """An index can name more than a shard holds, for example an output matrix that is the token table. What the work misses is refused where it is read."""
+    if listed and (wrong := next((k for k in header if listed.get(k) != file), None)):
+        raise Refused(f"{wrong} lies in {file}, and the index or another file says otherwise. Download the model again.")
+
+
+def read_tensors(folder, files=None, listed=None):
     """{tensor: (path, type, shape, place)} over all files of the checkpoint."""
-    files, tensors = weight_files(folder), {}
-    listed = read_index(folder) if files != [ONE] else None
+    files, tensors = files or weight_files(folder), {}
+    if listed is None and files != [ONE]:
+        listed = read_index(folder)
     for name in files:
-        for k, x in read_header(folder / name).items():
-            if k in tensors or listed and listed.get(k) != name:
+        header = read_header(folder / name)
+        check_index(name, header, listed)
+        for k, x in header.items():
+            if k in tensors:
                 raise Refused(f"{k} lies in {name}, and the index or another file says otherwise. Download the model again.")
             tensors[k] = (folder / name, *x)
     return {k: x for k, x in tensors.items() if not k.endswith("rotary_emb.inv_freq")}  # old files keep these numbers, and nobody reads them
@@ -205,6 +249,10 @@ def shapes(c):
     ends = dict(embed=(c.vocab, c.hidden), norm=(c.hidden,), head=(c.vocab, c.hidden))
     if c.back:
         ends["back"] = c.hidden, c.hidden
+    if c.blocks:
+        from . import nemotron
+
+        return ends | nemotron.shapes(c)
     shared = norms | {role: layer[role] for role in ("gate", "up", "down")}  # the norms and the feed-forward part are the same in all layers
     other = shared | (linear_shapes(c) if c.linear_heads else {"abc": (3 * c.hidden, c.hidden), "filter": (c.hidden, c.conv_length), "o": (c.hidden, c.hidden)})
     return ends | {f"{i}.{role}": shape for i in range(c.layers) for role, shape in (other if i in c.conv_layers else layer).items()}
@@ -219,6 +267,10 @@ def linear_shapes(c):
 
 def place(name, sizes, kind):
     """(tensor, its first row that belongs to the weight, the shape that the whole tensor has to have, how many rows stand together: see Weight)"""
+    if kind is DECODERS["nemotron_h"]:
+        from . import nemotron
+
+        return nemotron.place(name, sizes)
     i, _, role = name.rpartition(".")
     if not i:
         return {**ENDS, **kind.tensors}[name], 0, sizes[name], 0
@@ -243,14 +295,16 @@ def same_numbers(a, b):
 class Checkpoint:
     """The tensors of the decoder, by the names that they have in a model which is nothing but this decoder."""
 
-    def __init__(self, folder, kind, whole):
+    def __init__(self, folder, kind, whole, tensors=None):
         self.begin, others = (whole.begin, whole.others) if whole else (kind.begin, kind.others)
         self.tensors, self.names, self.used = {}, {}, set()
-        for name, entry in read_tensors(folder).items():
+        for name, entry in (read_tensors(folder) if tensors is None else tensors).items():
             begin = next((x for x in self.begin if name.startswith(x)), None)
             if begin is None and name.startswith(others):
                 continue
             tensor = name if begin is None else self.begin[begin] + name[len(begin) :]
+            if kind is DECODERS["lfm3"]:
+                tensor = tensor.replace(".self_attn.g_proj.", ".self_attn.gate_proj.")
             if tensor in self.tensors:
                 raise Refused(f"The checkpoint holds {self.names[tensor]} and {name}, and a decoder has one such weight.")
             self.tensors[tensor], self.names[tensor] = entry, name
@@ -267,10 +321,10 @@ class Checkpoint:
         self.used.add(tensor)
         return weight_at(self.name(tensor), self.tensors[tensor], first, whole, shape, factor, run)
 
-    def tie(self, shape):
+    def tie(self, shape, table=ENDS["embed"]):
         """The last matrix is the token table. Some checkpoints hold it a second time, and then the two have to be the same."""
         if ENDS["head"] in self.tensors:
-            if not same_numbers(*(self.weight(ENDS[name], 0, shape, 0, shape) for name in ("embed", "head"))):
+            if not same_numbers(*(self.weight(name, 0, shape, 0, shape) for name in (table, ENDS["head"]))):
                 raise Refused("config.json says that the token table is also the last matrix, but the checkpoint holds two different ones.")
 
     def check_all_used(self):
@@ -281,16 +335,19 @@ class Checkpoint:
 def read_settings(folder, context=None):
     """(config.json of the decoder, the model that it is a part of or None, its Config). Needs no weights."""
     c, whole = language_part(read_json(Path(folder), "config.json"))
-    return c, whole, to_config(c, context)
+    config = to_config(c, context)
+    if c["model_type"] == "qwen3_5_moe_text":
+        raise Refused("This tool cannot write Qwen 3.5 expert weights. Use a dense checkpoint.")
+    return c, whole, config
 
 
 def read_model(folder, context=None):
     c, whole, config = read_settings(folder, context)
-    kind = TYPES[c["model_type"]]
+    kind = DECODERS[c["model_type"]]
     factor, checkpoint = factors(c), Checkpoint(Path(folder), kind, whole)
     sizes, tied, found = shapes(config), c.get("tie_word_embeddings", kind.tied), {}
     if tied:
-        checkpoint.tie(sizes["embed"])
+        checkpoint.tie(sizes["embed"], kind.tensors.get("embed", ENDS["embed"]))
     own = config.layers // passes(c)  # the layers that the checkpoint holds; the weights of a further pass are the same ones
     for name, shape in sizes.items():
         layer, _, role = name.rpartition(".")
@@ -305,7 +362,11 @@ def read_model(folder, context=None):
     rows = {k for k, w in found.items() if len(w.shape) == 1 or k.endswith(".filter")}
     weights = {k: w for k, w in found.items() if k not in rows}
     vectors = {k: Vector(w, float(k.rpartition(".")[2] in kind.less_one)) for k, w in found.items() if k in rows}
-    return Original(c["model_type"], config, weights, vectors, notes(c, whole))
+    if config.blocks:
+        for i in config.conv_layers:
+            name = f"{i}.rate"
+            vectors[name] = Rate(found[name])
+    return Original(c["model_type"], config, weights, vectors, notes(c, whole), Path(folder))
 
 
 def weight_at(name, entry, first, whole, shape, factor, run=0):
@@ -322,7 +383,7 @@ def read_head(source, shape):
     folder = source.folder
     outer, _ = language_part(read_json(folder, "config.json"))
     c = outer.get("text_config", outer)
-    kind = TYPES.get(c.get("model_type"))
+    kind = DECODERS.get(c.get("model_type"))
     ties = {v for d in (outer, c) if (v := d.get("tie_word_embeddings")) is not None}
     if len(ties) > 1:
         raise Refused("The outer and text model settings disagree on whether the output weights share the token table. Use a checkpoint with consistent tie_word_embeddings settings.")
@@ -332,7 +393,9 @@ def read_head(source, shape):
         source.get_weights(lambda text: None, only=source.read[0])
         names = read_header(folder / source.read[0])
     heads = (ENDS["head"], "language_model.lm_head.weight", "model.language_model.lm_head.weight")
-    tables = (ENDS["embed"], "language_model.model.embed_tokens.weight", "model.language_model.embed_tokens.weight")
+    tables = (ENDS["embed"], "backbone.embeddings.weight", "language_model.model.embed_tokens.weight", "model.language_model.embed_tokens.weight")
+    if kind is DECODERS["nemotron_h"]:
+        tables += ("model.embeddings.weight",)
     tied = next(iter(ties), kind.tied if kind else not set(heads).intersection(names))
     candidates = [n for n in (tables if tied else heads) if n in names]
     if len(candidates) != 1:
@@ -345,6 +408,7 @@ def read_head(source, shape):
     if listed:
         source.get_weights(lambda text: None, only=file)
         names = read_header(folder / file)
+        check_index(file, names, listed)
         if name not in names:
             raise Refused(f"{file} is missing {name}, which {INDEX} lists there. Use the index and shards from the same checkpoint revision.")
     size = (c.get("vocab_size", shape[0]), c.get("hidden_size", shape[1]))

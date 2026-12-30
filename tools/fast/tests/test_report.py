@@ -129,6 +129,26 @@ class Fields(Folder):
         self.assertEqual(report["asked_for_outside_its_limits"], ["attention.two_products"])
         self.assertIn(["webgpu", "0.21.0"], look["proven_on"]["cache.operator"])
 
+    def test_language_matrix_with_one_block_per_row(self):
+        from fast.check_file import File
+        from fast.check_rounding import compare_with_original
+        from fast.read_lm import read
+        from test_original import run_model, write_original
+
+        write_original(self.folder, "llama")
+        code, text = run_model(self.folder, self.new, "--bits", 4, "--scales", 64, "--output-scales", 64,
+                               "--context", 128, "--threads", 1, "--json", self.report)
+        self.assertEqual(code, 0, text)
+        result = json.loads(self.report.read_text())
+        self.assertEqual(result["scale_bits"], 32)
+        self.assertEqual(result["weights"]["0.q"], "4 bits, a scale a row")
+        matrices = read(self.new).matrices
+        for key in ("0.q", "head"):
+            self.assertEqual((matrices[key].block, matrices[key].scale_bits), (0, 32))
+        self.assertEqual((matrices["0.down"].block, matrices["0.down"].scale_bits), (32, 16))
+        line = compare_with_original(File(self.new), self.folder, 1)
+        self.assertTrue(line.passed, line)
+
     def test_the_new_file_has_the_forms(self):
         write_tiny_file(self.old)
         self.write("--no-test")

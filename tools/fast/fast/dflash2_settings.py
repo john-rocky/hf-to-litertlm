@@ -1,0 +1,160 @@
+"""The settings and tensor names of DFlash 2."""
+
+from dataclasses import replace
+
+import numpy as np
+
+from . import draft_settings
+from .errors import Refused, Unusable
+
+CHANNELS, RANK, BEST = 16, 256, 16
+KERNELS = "attention_conv", "mlp_conv"
+LAYER = {k: k + ".kernel_projection.weight" for k in KERNELS} | {k + "_base": k + ".base_kernel" for k in KERNELS}
+SELECT = dict(state="candidate_selector.hidden_projection.weight", pred="candidate_selector.predecessor_codebook", succ="candidate_selector.successor_codebook")
+OTHER = {
+    "mlp.w1.weight": "mlp.gate_proj.weight", "mlp.w2.weight": "mlp.down_proj.weight", "mlp.w3.weight": "mlp.up_proj.weight",
+    "self_attn.out_proj.weight": "self_attn.o_proj.weight", "self_attn.q_layernorm.weight": "self_attn.q_norm.weight", "self_attn.k_layernorm.weight": "self_attn.k_norm.weight",
+}
+
+BLOCK = dict(conv_kernel_size=2, conv_group_size=CHANNELS, selector_rank=RANK, selector_top_k=BEST)
+WORDS = set("""
+architectures attention_bias attention_dropout attention_mode auto_map aux_hidden_state_layer_ids block_size bos_token_id checkpoint_format
+draft_vocab_size dtype eos_token_id head_dim hidden_act hidden_size initializer_range intermediate_size is_causal layer_types markov_head_type mask_token_id
+max_position_embeddings max_window_layers mlp_bias model_type norm_eps num_attention_heads num_hidden_layers num_key_value_heads
+num_target_layers pad_token_id prediction_tokens rms_norm_eps rope_is_neox_style rope_parameters rope_theta sample_from_anchor
+sliding_window sliding_window_non_causal speculators_config speculators_model_type speculators_version target_hidden_size target_layer_ids
+target_model target_vocab_size tie_word_embeddings torch_dtype trained_context_length transformers_version use_cache use_sliding_window verified_anchor_tokens vocab_size
+""".split()) | BLOCK.keys()
+
+
+def require(ok, what):
+    if not ok:
+        raise Refused(f"This tool cannot read DFlash 2 with {what}.")
+
+
+def fields(s, names):
+    require(isinstance(s, dict), "settings that are not an object")
+    if extra := sorted(s.keys() - names):
+        require(False, f"the unknown setting {extra[0]}")
+
+
+def recognized(s):
+    for part in (s, s.get("dflash_config"), s.get("native_model_kwargs"), s.get("transformer_layer_config")):
+        if isinstance(part, dict) and part.keys() & (BLOCK.keys() | {"candidate_selector"}):
+            return True
+    return any("dflash2" in str(s.get(key)).lower() for key in ("architectures", "model_type", "speculators_model_type"))
+
+
+def settings(s):
+    """Bring the words about a block together, keeping the library's layer numbers for drafter.known."""
+    s = s.copy()
+    for key in ("native_model_kwargs", "dflash_config"):
+        more = s.pop(key, {})
+        require(isinstance(more, dict), f"{key}={more!r}")
+        for k, v in more.items():
+            require(k not in s or s[k] == v, f"two values for {k}")
+        s.update(more)
+    layers = s.get("transformer_layer_config", {})
+    library = draft_settings.library(s)
+    kind = s.get("speculators_model_type")
+    require(isinstance(layers, dict) and (kind == "dflash2" if library else kind is None), f"speculators_model_type={kind!r}")
+    fields(s, WORDS | {"transformer_layer_config"})
+    fields(layers, WORDS - BLOCK.keys())
+    if library:
+        layers = s["transformer_layer_config"] = layers.copy()
+        if "rope_is_neox_style" in s:
+            require(layers.get("rope_is_neox_style", s["rope_is_neox_style"]) == s["rope_is_neox_style"], "two values for rope_is_neox_style")
+            layers["rope_is_neox_style"] = s["rope_is_neox_style"]
+        require(s.get("sample_from_anchor") is False, f"sample_from_anchor={s.get('sample_from_anchor')!r}")
+        require(s.get("target_hidden_size") in (None, layers.get("hidden_size")), "a different target_hidden_size")
+        require("is_causal" not in s and "is_causal" not in layers, "is_causal in a speculators model")
+    else:
+        require("sliding_window_non_causal" not in s, "sliding_window_non_causal outside a speculators model")
+    for key, value in BLOCK.items():
+        require(s.get(key) == value, f"{key}={s.get(key)!r} instead of {value}")
+    if s.get("mask_token_id") is None:
+        raise Refused("The draft model gives no mask_token_id. Ask its maker for the mask token and put its number in config.json.")
+    c = layers if library else s
+    taps = s.get("aux_hidden_state_layer_ids" if library else "target_layer_ids")
+    require(isinstance(taps, list) and taps and all(type(i) is int for i in taps), "no usable list of target layers")
+    check_layers(c, library)
+    block, vocab = s.get("block_size"), c["vocab_size"]
+    require(type(block) is int and block >= 2, f"block_size={block!r}")
+    require(type(s["mask_token_id"]) is int and 0 <= s["mask_token_id"] < vocab, f"mask_token_id={s['mask_token_id']!r}")
+    known = vocab if s.get("draft_vocab_size") is None else s["draft_vocab_size"]
+    require(type(known) is int and BEST <= known <= vocab, f"draft_vocab_size={known!r}")
+    for key, value in dict(attention_mode="gqa", markov_head_type="vanilla", verified_anchor_tokens=1, prediction_tokens=block - 1, sample_from_anchor=False).items():
+        require(s.get(key, value) == value, f"{key}={s.get(key)!r}")
+    for key in ("rope_is_neox_style", "is_causal", "use_sliding_window", "sliding_window_non_causal"):
+        require(type(c.get(key, s.get(key, False))) is bool, f"an invalid {key}")
+    if "speculators_config" in s:
+        check_proposals(s["speculators_config"], block)
+    return s
+
+
+def check_layers(c, library):
+    for key in ("hidden_size", "vocab_size", "num_hidden_layers", "num_attention_heads", "num_key_value_heads", "head_dim", "intermediate_size"):
+        require(type(c.get(key)) is int and c[key] > 0, f"{key}={c.get(key)!r}")
+    require(c["num_attention_heads"] % c["num_key_value_heads"] == 0, "unequal groups of query heads")
+    width = c["head_dim"]
+    require(width >= 8 and width & (width - 1) == 0, f"head_dim={width} outside the powers of two from 8 up")
+    require(c["hidden_size"] % CHANNELS == 0, f"hidden_size outside groups of {CHANNELS}")
+    eps = c.get("rms_norm_eps")
+    require(isinstance(eps, (int, float)) and np.isfinite(eps) and eps > 0, f"rms_norm_eps={eps!r}")
+    rope = c.get("rope_parameters") or {}
+    fields(rope, {"rope_type", "rope_theta", "partial_rotary_factor"})
+    if c.get("rope_theta") is not None:
+        require(rope.get("rope_theta", c["rope_theta"]) == c["rope_theta"], "two values for rope_theta")
+    theta = rope.get("rope_theta", c.get("rope_theta"))
+    require(isinstance(theta, (int, float)) and np.isfinite(theta) and theta > 0, f"rope_theta={theta!r}")
+    if c.get("layer_types") is not None:
+        kinds = c["layer_types"]
+        require(isinstance(kinds, list) and len(kinds) == c["num_hidden_layers"] and all(isinstance(k, str) for k in kinds), "an invalid layer_types list")
+        if "sliding_attention" in kinds:
+            window = c.get("sliding_window")
+            require(c.get("use_sliding_window", not library) and type(window) is int and window > 0, "sliding attention without a window")
+
+
+def check_proposals(spec, block):
+    fields(spec, {"algorithm", "default_proposal_method", "proposal_methods", "verifier"})
+    require(spec.get("algorithm") == "dflash2" and spec.get("default_proposal_method") == "greedy", "another proposal method")
+    fields(spec.get("verifier", {}), {"architectures", "name_or_path"})
+    methods = spec.get("proposal_methods", [])
+    require(isinstance(methods, list), "an invalid list of proposal_methods")
+    for method in methods:
+        fields(method, {"proposal_type", "accept_tolerance", "speculative_tokens", "verifier_accept_k"})
+        require(method.get("speculative_tokens") == block - 1, "a proposal length inconsistent with block_size")
+        require(method.get("proposal_type") == "greedy" and method.get("accept_tolerance") == 0 and method.get("verifier_accept_k") == 1, "another proposal rule")
+
+
+def shapes(d):
+    n = d.config.hidden
+    layer = {k: (4 * (n // CHANNELS), n) for k in KERNELS} | {k + "_base": (2, 2, n) for k in KERNELS}
+    return {f"{i}.{key}": size for i in range(d.config.layers) for key, size in layer.items()} | {
+        "state": (RANK, n), "pred": (d.config.vocab, RANK), "succ": (d.short or d.config.vocab, RANK)}
+
+
+def standard(tensors):
+    found = {}
+    for name, entry in tensors.items():
+        if name.endswith("_codebook.weight"):
+            name = name.removesuffix(".weight")
+        if name.startswith("layers.") and name.count(".") >= 2:
+            _, layer, role = name.split(".", 2)
+            name = f"layers.{layer}.{OTHER.get(role, role)}"
+        require(name not in found, f"two tensors for {name}")
+        found[name] = entry
+    return found
+
+
+def with_kernels(checkpoint):
+    """Only these small constants have to be read before the graph is written."""
+    bases = {}
+    for i in range(checkpoint.drafter.config.layers):
+        for kind in KERNELS:
+            weight = checkpoint(f"{i}.{kind}_base")
+            base = weight.rows(0, 4).reshape(weight.shape)
+            if not np.isfinite(base).all():
+                raise Unusable(f"{weight.name} has values that are not finite. Check the weights of the draft model.")
+            bases[f"d{i}.{kind}"] = base
+    return replace(checkpoint.drafter, bases=bases)

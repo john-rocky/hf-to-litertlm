@@ -70,6 +70,84 @@ class BlocksTest(unittest.TestCase):
             found = blocks.by_matrix(scales, None, model(576, 9, 3, 64, 1536, 49152))
             self.assertTrue(all(found[role] and not width % found[role] for role, width in dict(q=576, gate=576, o=576, down=1536, head=576).items()), found)
 
+    def test_graph_limit_before_weights(self):
+        import tempfile
+        from test_original import run_model, write_original
+        from fast import find_model, read_hf
+        from fast.errors import Refused
+
+        with tempfile.TemporaryDirectory() as path, mock.patch.object(find_model.Source, "get_weights", side_effect=AssertionError):
+            folder = Path(path)
+            new = folder / "large.litertlm"
+            for layers, advice in ((80, "--scales 128"), (180, "--rounding text --scales row")):
+                write_original(folder, "llama", num_hidden_layers=layers, hidden_size=8192, num_attention_heads=64,
+                               num_key_value_heads=8, intermediate_size=28672, vocab_size=128256)
+                c = read_hf.read_settings(folder, 256)[2]
+                matrices = {k: s for k, s in read_hf.shapes(c).items() if "." in k and len(s) == 2}
+                self.assertEqual(blocks.scale_bytes(matrices, "32"), 4278190080 * layers // 80)
+                with self.assertRaisesRegex(Refused, "2 GiB.*" + advice):
+                    run_model(folder, new, "--bits", 4, "--context", 256)
+                self.assertFalse(new.exists())
+
+    def test_try_size_advice(self):
+        import tempfile
+        from test_original import run_model, write_original
+        from fast.errors import Refused
+
+        with tempfile.TemporaryDirectory() as path:
+            folder = Path(path)
+            args = folder, folder / "new.litertlm", "--bits", 4, "--context", 256
+            for layers, vocab, choice in ((160, 2100000, "row"), (155, 800000, "128")):
+                write_original(folder, "llama", num_hidden_layers=layers, hidden_size=8192, num_attention_heads=64,
+                               num_key_value_heads=8, intermediate_size=28672, vocab_size=vocab)
+                with self.assertRaises(Refused) as refused:
+                    run_model(*args)
+                words = str(refused.exception).split("Try ")[1].rstrip(".").split()
+                self.assertEqual(words, ["--rounding", "text", "--scales", choice, "--output-scales", "row"])
+                # Stop just after the second size check, before building the large graph.
+                with mock.patch("fast.model.metadata.describe", side_effect=StopIteration), self.assertRaises(StopIteration):
+                    run_model(*args, *words)
+            write_original(folder, "llama", vocab_size=600000000)
+            with self.assertRaisesRegex(Refused, "Choose a smaller model"):
+                run_model(*args)
+
+    def test_shared_scales(self):
+        from fast.errors import Refused
+
+        c = model(8192, 64, 8, 128, 28672)
+        c.layers = 2
+        a = SimpleNamespace(table=4, output_bits=4, scales="32", output_scales=None)
+        shapes = dict.fromkeys(("embed", "head", "0.q", "1.q"), (1500000, 8192))
+        blocks.check_size(c, shapes, 2, True, a)
+        with self.assertRaisesRegex(Refused, "--scales 128"):
+            blocks.check_size(c, shapes, 1, True, a)
+        with self.assertRaisesRegex(Refused, "--scales 128"):
+            blocks.check_size(c, shapes, 2, False, a)
+
+    def test_builder_limit(self):
+        import numpy as np
+        from flatbuffers.builder import Builder
+        from fast import pack
+        from fast.errors import Refused
+
+        data = pack.tfl.BufferT()
+        data.data = np.zeros(1 << 20, "u1")
+        with mock.patch.object(Builder, "MAX_BUFFER_SIZE", 1 << 20), self.assertRaisesRegex(Refused, "2 GiB"):
+            pack.packed(data)
+
+    def test_first_builder_limit(self):
+        import tempfile
+        from flatbuffers.builder import Builder
+        from test_original import Rotation, run_model, write_original
+        from fast.errors import Refused
+
+        with tempfile.TemporaryDirectory() as path, mock.patch.object(Builder, "MAX_BUFFER_SIZE", 1 << 20):
+            folder = Path(path)
+            write_original(folder, "llama", head_dim=64, rope_scaling=Rotation.LLAMA3, rope_theta=500000., max_position_embeddings=131072)
+            with self.assertRaisesRegex(Refused, "graph exceeds the 2 GiB limit"):
+                run_model(folder, folder / "large.litertlm", "--bits", 4, "--context", 4096)
+            self.assertEqual(list(folder.glob("large*")), [])
+
     def test_the_words(self):
         self.assertEqual(blocks.in_words(blocks.by_matrix("fit", None, model(4096, 32, 8, 128, 12288))), "16-bit scale for 128 weights (output matrix, token table: 32)")
         self.assertEqual(blocks.in_words(blocks.by_matrix("128", None, model(4096, 32, 8, 128, 12288)), 8), "16-bit scale for 128 weights (output matrix: 32)")

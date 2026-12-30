@@ -8,7 +8,9 @@ they fit. The questions of the test are short. Without more prompts some graphs 
     left_out(sizes, prompts, room)  how long a prompt has to be for each of the others
     text_of(count, low, high)       a text of such a length
     tokens_with(engine)             how the runtime counts, for text_of
-    not_reached(names)              what to say about graphs that no prompt reaches"""
+    not_reached(names)              what to say about graphs that no prompt reaches
+    Pace(sizes, room)               whether a step of a prompt would take longer than the runtime waits
+    too_slow(tasks, names)          what to say about tasks and graphs that were left out for that"""
 import bisect
 
 from .check_inplace import PROMPT
@@ -19,6 +21,7 @@ from .old_graph import Model
 from .skim import Skim
 
 AFTER = 64  # places of the cache that stay free behind such a prompt, for what the test asks then
+PATIENCE = 480  # seconds. LiteRT-LM waits 600 seconds between steps. Leave room for a slower run.
 
 
 def sizes_of(path):
@@ -85,6 +88,39 @@ def tokens_with(engine):
         session.run_prefill(["a"])
         in_front = session.get_benchmark_info().last_prefill_token_count - len(engine.tokenize("a"))
     return lambda text: in_front + len(engine.tokenize(text))
+
+
+class Pace:
+    """Estimate the rate from the longest measured prompt. Each graph computes all its places, filled or not."""
+
+    def __init__(self, sizes, room):
+        self.sizes, self.places, self.seconds = sorted({n for n in sizes.values() if n <= room}, reverse=True), 0, 0
+
+    def work(self, tokens):
+        places = 0
+        for n in self.sizes:
+            places += tokens // n * n
+            tokens %= n
+        return places + (self.sizes[-1] if tokens else 0)
+
+    def note(self, tokens, seconds):
+        if self.sizes and seconds and self.work(tokens) >= self.places:
+            self.places, self.seconds = self.work(tokens), seconds
+
+    def too_slow(self, tokens):
+        if not self.places or not tokens:
+            return False
+        # The CPU takes the largest graph it can fill first. Each run restarts the clock.
+        longest = next((n for n in self.sizes if n <= tokens), self.sizes[-1])
+        return longest * self.seconds / self.places > PATIENCE
+
+
+def too_slow(tasks, names):
+    if not tasks and not names:
+        return ""
+    parts = [f"{len(tasks)} of the tasks"] * bool(tasks) + [f"the prompt graph{'s' * (len(names) > 1)} {', '.join(names)}"] * bool(names)
+    return (f"; {' and '.join(parts)} left out, because this machine would need longer for one step of a prompt of that length than the 10 minutes after which LiteRT-LM gives up."
+            " A faster machine can check that too")
 
 
 def not_reached(names):

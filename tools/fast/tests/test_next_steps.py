@@ -80,7 +80,7 @@ class Commands(unittest.TestCase):
         code, text, _ = fast("file", self.old, self.new, "--threads", 2, "--form", "activations.fp16")
         self.assertEqual(code, 1, text)
         code, text, _ = fast("test", self.old, self.new.with_name("new.unchecked.litertlm"), "--threads", 2)
-        self.assertEqual((code, "add --gpu" in text, "rename it" in text), (0, True, False), text)
+        self.assertEqual((code, "CPU checks cannot verify this edit on a GPU" in text, "rename it" in text), (1, True, False), text)
 
     def test_the_name_of_a_form(self):
         write_tiny_file(self.old)

@@ -83,6 +83,21 @@ class Widened(unittest.TestCase):
         for line in ("kernels", "logits", "control"):
             self.assertIn(" ok ", said[line])
 
+    def test_unnamed_computed_product(self):
+        from fast.check_file import File
+        from fast.check_weights import compare_weights
+        from fast.errors import Refused
+
+        self.write("1.q", computed)
+        old = File(self.old)
+        graph = old.decoder
+        sub = graph.subgraph(next(iter(graph.signatures)))
+        product = next(op for op in sub.operators if graph.name(op) == "FULLY_CONNECTED" and graph.stored(graph.source(sub, op.inputs[1])) is None)
+        index = product.outputs[0]
+        sub.tensors[index].name = None
+        with self.assertRaisesRegex(Refused, rf"first gives tensor {index}\)"):
+            compare_weights(old, File(self.new), 1)
+
     def test_computed(self):
         """A matrix that is not stored as such is no reason to say nothing of it."""
         self.write("1.q", computed)

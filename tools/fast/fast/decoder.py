@@ -28,6 +28,18 @@ def write_graph(config, form="published", lengths=(1024, 256, 64, 16, 4, 1), fro
     """`form` says how the parts of the graph are written: a name, or a dictionary as in parts.py. `front` holds the operators of an old graph that
     stand in front of its layers (front.py), for a Config that speaks of them."""
     prompt, decode = forms_of(form)
+    known(config, lengths, decode, front)
+    model = Model()
+    calls = [Call(model.graph(f"prefill_{t}"), config, prompt, t, front) for t in lengths] + [Call(model.graph("decode"), config, decode, front=front)]
+    for call in calls:  # all signatures are declared by now, so the bodies of their operators come behind them
+        call.experts = experts
+        call.build()
+        model.signature(call.g, call.inputs, call.outputs)
+    return model.serialize()
+
+
+def known(config, lengths, decode, front=None):
+    """Raises a ValueError where it is not known how such a decoder is written."""
     if not lengths or min(lengths) < 1 or len(set(lengths)) < len(lengths):
         raise ValueError(f"lengths must hold every prompt length once, and none below 1, but it is {list(lengths)}")
     if max(lengths) > config.cache:
@@ -49,13 +61,6 @@ def write_graph(config, form="published", lengths=(1024, 256, 64, 16, 4, 1), fro
     turn = {turned_width(config), turned_width(config, stretched=True)}
     if any(n % 8 for n in (config.head_dim, *turn)):
         raise ValueError(f"a GPU turns the numbers of a head in groups of eight, and a head of this model has {config.head_dim}, of which {' or '.join(map(str, sorted(turn)))} turn")
-    model = Model()
-    calls = [Call(model.graph(f"prefill_{t}"), config, prompt, t, front) for t in lengths] + [Call(model.graph("decode"), config, decode, front=front)]
-    for call in calls:  # all signatures are declared by now, so the bodies of their operators come behind them
-        call.experts = experts
-        call.build()
-        model.signature(call.g, call.inputs, call.outputs)
-    return model.serialize()
 
 
 def stretched_layers(c):
@@ -87,9 +92,17 @@ class Call:
         self.turns_rows = self.fuses and config.qk_norm in ("none", "after") and not config.tables
 
     def build(self):
+        h = self.layers(self.begin())
+        if h is not None:
+            self.result("logits", self.scores(h))
+
+    def layers(self, h):
+        """The hidden state behind the last layer, [1, T, N]. None where a prompt ends at the last cache."""
         g, c = self.g, self.c
-        h = self.begin()
-        for layer in range(c.layers):
+        end = c.layers
+        if c.blocks and not self.decode and self.form.end == "cache":
+            end = max((i + 1 for i, block in enumerate(c.blocks) if block in "M*"), default=c.layers)
+        for layer in range(end):
             name = f"{layer}."
             self.rotation = c
             if self.partial and layer in c.frequency_layers:
@@ -97,15 +110,21 @@ class Call:
             self.rotated = layer not in c.unrotated
             self.q_scale = c.q_scale if self.rotated else (c.unrotated_q_scale or c.q_scale)
             self.stretched = self.rotated and layer in self.stretched_layers
-            last = layer == c.layers - 1 and not self.decode and self.form.end == "cache"
+            last = layer == end - 1 and not self.decode and self.form.end == "cache"
             x = self.norm_in_front(h, name + "in_norm")
+            if c.blocks and c.blocks[layer] == "-":
+                up = self.linear(x, name + "up", c.ffn)
+                g.sub.operators[-1].builtinOptions.fusedActivationFunction = 1  # RELU
+                h = g.add(h, self.linear(g.each(OP.SQUARE, up), name + "down", c.hidden))
+                self.passed(layer, h)
+                continue
             parallel = c.parallel_attention
             if c.mamba_heads and layer in c.conv_layers:
                 y = mamba_step.layer(self, layer, x, last)
                 if parallel and not last:
                     other = self.linear(y, name + "mo", c.hidden)
             if c.linear_heads and layer in c.conv_layers:
-                y = delta_block.layer(self, layer, x)
+                y = self.state_layer(layer, x)
             elif layer in c.conv_layers and not c.mamba_heads:
                 y = self.convolution(layer, x)
             elif parallel or layer not in c.conv_layers:
@@ -114,9 +133,12 @@ class Call:
                 if not last:
                     y = self.attend(q, k, v, self.head_gate(x, name), near=layer in c.window_layers)
             if last:
-                return
+                return None
             y = self.linear(y, name + "o", c.hidden)
             h = g.add(h, self.norm_behind(g.add(other, y) if parallel else y, name + "attn_post_norm"))
+            if c.blocks:
+                self.passed(layer, h)
+                continue
             x = x if c.side_by_side else self.norm_in_front(h, name + "post_norm")
             if layer in c.expert_layers:
                 branch = self.experts.parts[g.sub.name][layer]
@@ -133,14 +155,28 @@ class Call:
             h = g.add(h, self.norm_behind(y, name + "ffn_post_norm"))
             if layer in c.norms_between:
                 h = self.stream_norm(h, "norm")
+                if c.back_between:
+                    h = g.add(h, self.linear(h, "back", c.hidden))
             if layer in c.vectors_between:
                 h = g.add(h, self.copied.between(layer))
+            self.passed(layer, h)
+        return h
+
+    def state_layer(self, layer, x):
+        return delta_block.layer(self, layer, x)
+
+    def passed(self, layer, h):
+        """`h` stands behind `layer` now. A graph with a draft model inside keeps some of these: see drafted.py."""
+
+    def scores(self, h, all_rows=False):
+        """The scores of the token behind the last row, or behind every row."""
+        g, c = self.g, self.c
         h = self.stream_norm(h, "norm")
-        if self.t > 1:
+        if self.t > 1 and not all_rows:
             h = g.slice(h, [0, self.t - 1, 0], [1, 1, c.hidden])
-        if c.back:
+        if c.back_at_head:
             h = g.add(h, self.linear(h, "back", c.hidden))
-        self.result("logits", self.scaled(self.linear(h, "head", c.vocab), c.logit_scale))
+        return self.scaled(self.linear(h, "head", c.vocab), c.logit_scale)
 
     # Ports, matrices, factors
 
@@ -177,9 +213,9 @@ class Call:
         self.mask = self.port("mask", [1, 1, t, c.cache], BOOL if self.form.mask == "bool" else FLOAT32)
         if self.form.cache == "operator":
             self.live = self.port("param_tensor", [1, 1, 1, 7], INT32)
-            if self.form.attention != "two_products":
+            if self.form.attention != "two_products" and (not c.blocks or "*" in c.blocks):
                 self.live = live_range(g, self.live)
-        if self.form.rotation != "written":
+        if self.form.rotation != "written" and (not c.blocks or "*" in c.blocks):
             self.positions = g.reshape(self.input_pos, [1, t])
         self.looked_up = {}  # h as the table of the tokens gives it, [T, N]: a norm over groups of channels cuts that
         if not vectors:
@@ -196,7 +232,7 @@ class Call:
             h = g.add(h, g.cast(g.op(OP.MINIMUM, [self.input_pos, g.integers([0])], [1], INT32)))  # no position is below 0
         # Cosine and sine, once for all layers of a kind: False for those that turn by theta, True for the stretched ones.
         self.waves = {}
-        if self.form.rotation == "written" and len(self.stretched_layers) < c.layers:
+        if self.form.rotation == "written" and not c.blocks and len(self.stretched_layers) < c.layers:
             self.waves[False] = self.compute_waves(own_frequencies(c))
         if self.stretched_layers:
             if c.given_rotation and (self.front.table is None or self.form.rotation == "computed"):

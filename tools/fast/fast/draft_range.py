@@ -1,0 +1,218 @@
+"""Measure the unscaled draft with the rounded matrices. Only values crossing an operator boundary need room on the GPU."""
+from dataclasses import replace
+
+import numpy as np
+
+from . import plain_look, progress, small_table, text_inputs
+from .drafter import FACTORS
+from .drafter_weights import DIGIT, NORM_READERS, SMALL, Scaled, active_scales, scaled
+from .errors import Refused
+from .prove_drafts import Plainly
+from .quantize import LEAST_BLOCK_SCALE, RUN
+from .reading import numbers_of
+from .reference import norm
+
+TARGET = 8192
+PLACES = 24
+PASSES = 3
+ELEMENTS = 1 << 22
+STATE = {"start", "input", "middle", "output", "o", "down", "after", "after_product", "e", "h", "h2"}
+NORMS = {"in_norm", "post_norm", "before", "before_product"}
+
+
+class Product:
+    """Expand only a strip of a matrix at a time, even for the vocabulary."""
+
+    def __init__(self, matrix, count=lambda x: None, pool=None, half=False):
+        self.half = half
+        self.matrix, self.shape, self.count = matrix, matrix.shape, count
+        self.data, self.pool = None, pool
+
+    def rows(self, start, length):
+        if self.data is not None:
+            return self.data[start:start + length]
+        w = numbers_of(self.matrix, start, length, least=LEAST_BLOCK_SCALE if self.half else 0)
+        self.count(w)
+        return w
+
+    def times(self, x):
+        rows, columns = self.shape
+        step = max(1, (RUN if self.pool else ELEMENTS) // columns)
+        out = np.empty((*x.shape[:-1], rows), "f4")
+
+        def part(i):
+            w = self.rows(i, min(step, rows - i))
+            np.matmul(x, w.T, out=out[..., i:i + step])
+
+        # Workers write disjoint rows of the result. Never queue expanded strips.
+        strips = range(0, rows, step)
+        if self.pool and len(strips) > 1:
+            list(self.pool.map(part, strips))
+        else:
+            for i in strips:
+                part(i)
+        return out
+
+    def take(self, ids):
+        ids = np.asarray(ids)
+        if self.data is not None:
+            return self.data[ids]
+        rows = np.concatenate([self.rows(int(i), 1) for i in ids.ravel()])
+        return rows.reshape(*ids.shape, -1)
+
+
+class Weights:
+    def __init__(self, matrices, d):
+        self.matrices, self.cache, self.room = matrices, {}, ELEMENTS * 4
+        if d.short:
+            names = numbers_of(matrices["draft.names"], 0, d.short).astype(int)
+            self.ids = names @ np.array([DIGIT * SMALL, SMALL, DIGIT, 1])
+
+    def __call__(self, name):
+        if name not in self.cache:
+            m = self.matrices[name]
+            if m.bits == 32:
+                self.cache[name] = numbers_of(m, 0, 1)[0]
+            else:
+                product = self.cache[name] = Product(m)
+                # Repeated lookups and narrow products otherwise round the same rows at every place.
+                size = m.shape[0] * m.shape[1]
+                if size <= min(self.room, ELEMENTS):
+                    product.data = product.rows(0, m.shape[0])
+                    self.room -= size
+        return self.cache[name]
+
+
+def look(d, count, weights, tokens, taps, language, places, see):
+    hidden = norm(taps[:-1], weights("norm"), language.norm_eps, language.norm_groups, language.mean_by_sum)
+    pairs = plain_look.pair(d, weights, weights("embed").take(tokens[1:]), hidden, see=see)
+    for end in places:
+        rows = pairs[:end]
+        for i in range(count):
+            if i:
+                vector = weights("embed").take([word])
+                rows = np.concatenate([rows, plain_look.pair(d, weights, vector, state, True, see)])
+            state = plain_look.layer(d.config, weights, rows, last=True, state=d.state, see=see)[0]
+            _, ids, true = plain_look.choose(d, weights, state, see)
+            word = ids[true.argmax()]
+
+
+def measure(old, d, drafts, added, tokens, taps):
+    peaks = {}
+
+    def see(name, values):
+        top = float(np.abs(values).max(initial=0))
+        if not np.isfinite(top):
+            raise Refused(f"The sample gave a non-finite result at {name} in the draft model.")
+        peaks[name] = max(peaks.get(name, 0), top)
+        return values
+
+    weights = Weights(old.matrices | added, d)
+    places = np.linspace(1, len(tokens) - 1, PLACES, dtype=int)
+    with np.errstate(over="ignore"):
+        if d.kind == "look_ahead":
+            look(d, drafts, weights, tokens, taps, old.config, places, see)
+        else:
+            plain = Plainly(d, drafts, weights, see)
+            context = plain.context(taps)
+            for end in places:
+                progress.part(f"drafting behind token {end}")
+                plain.block(context[:end], int(tokens[end]))
+    return peaks
+
+
+def counts(matrix, divide):
+    """How many nonzero rows or blocks would need the floor at each divisor."""
+    low = dict.fromkeys(FACTORS, 0)
+    total = 0
+    for scales in active_scales(matrix):
+        total += len(scales)
+        for f in FACTORS:
+            bound = LEAST_BLOCK_SCALE * f if divide else LEAST_BLOCK_SCALE / f
+            low[f] += np.count_nonzero(scales < bound)
+    return total, low
+
+
+def choose(d, matrices, peaks):
+    factors, warnings, changes = {}, [], []
+    layers = ["look"] if d.kind == "look_ahead" else [f"d{i}" for i in range(d.config.layers)]
+    for kind, roles in (("state", STATE), ("norms", NORMS if d.kind == "dflash2" else set())):
+        top, name = max(((size, key) for key, size in peaks.items() if key.split(".")[-1] in roles), default=(0, kind))
+        wanted = next((f for f in FACTORS if top / f < TARGET), FACTORS[-1])
+        divide = kind == "state"
+        found, ceiling = {}, FACTORS[-1]
+        readers = ("o", "down") if divide else NORM_READERS if roles else ()
+        for key in (f"{prefix}.{role}" for prefix in layers for role in readers):
+            m = matrices[key]
+            scales = np.frombuffer(m.scales(0, m.shape[0]), f"<f{m.scale_bits // 8}")
+            if not divide:
+                largest = float(scales.max())
+                if largest > np.finfo("f2").max:
+                    raise Refused(f"{key} has a scale too large for 16 bits.")
+                if largest:
+                    ceiling = min(ceiling, float(np.finfo("f2").max) / largest)
+            if scales.min() < float(LEAST_BLOCK_SCALE) * (wanted if divide else 1):
+                found[key] = counts(m, divide)
+        fits = [f for f in FACTORS if all(20 * low[f] <= total for total, low in found.values())]
+        if divide:
+            factor = min(wanted, max(fits, default=1))
+        else:
+            needed = min(fits, default=FACTORS[-1])
+            factor = min(max(wanted, needed), max(f for f in FACTORS if f <= ceiling))
+        factors[kind] = factor
+        if factor < wanted:
+            warnings.append(f"{kind} limited to {factor} instead of {wanted} to keep scales normal in 16 bits")
+        if factor > wanted:
+            changes.append(f"dividing {kind} by {factor:,} to keep small scales normal in 16 bits")
+        elif factor != 1:
+            changes.append(f"{name} reached {top:,.6g}, dividing {kind} by {factor:,}")
+        for key, (total, low) in found.items():
+            warn_floor(warnings, key, low[factor], total)
+    for key, m in matrices.items():
+        if isinstance(m, Scaled) and m.original is not m.rounded:
+            low = total = 0
+            for scales in active_scales(m.original):
+                low += np.count_nonzero(scales * m.factor < LEAST_BLOCK_SCALE)
+                total += len(scales)
+            warn_floor(warnings, key, low, total)
+        elif getattr(m, "least", 0):
+            m.scales(0, 0)
+            raised, total = zip(*m.floor_counts.values())
+            warn_floor(warnings, key, sum(raised), sum(total))
+    for key, value in peaks.items():
+        role = key.split(".")[-1]
+        divisor = factors["state"] if role in STATE else factors["norms"] if role in NORMS else 1
+        if value / divisor >= TARGET:
+            warnings.append(f"{key} still reaches {value / divisor:,.6g} in the sample")
+            break
+    if changes or warnings:
+        print("range     " + ". ".join(changes + warnings), flush=True)
+    report = factors | {"before": peaks, "warnings": warnings, "largest_half": None, "finite": None, "same": None, "drafts": None, "largest_array_bytes": None}
+    return replace(d, **factors), report
+
+
+def warn_floor(warnings, name, raised, total):
+    if 20 * raised > total:
+        warnings.append(f"{name} needs the 16-bit floor for {raised:,} of {total:,} nonzero rows or blocks")
+
+
+def prompt_length(lengths, room, width):
+    fitting = sorted(n for n in lengths if n + PASSES * width <= room)
+    return next((n for n in fitting if n >= 16), max(fitting, default=0))
+
+
+def prepare(old, d, drafts, added, sample_states, lengths=()):
+    progress.step("measuring the draft model on sample conversations")
+    prompt = prompt_length(lengths, old.config.cache, drafts + 1)
+    needed = max(text_inputs.LONG, prompt + PASSES * (drafts + 1))
+    if sample_states:
+        tokens, taps = sample_states[0]
+        if len(tokens) < needed:
+            tokens = small_table.sample(old, 1, needed)[0]
+    else:
+        piece = small_table.sample(old, 1, needed)
+        tokens, taps = piece[0], small_table.read_sample(old, piece[:, :text_inputs.LONG], d.taps)[2]
+    # The extra tokens are only for checking the packed file. Keep calibration unchanged.
+    peaks = measure(old, d, drafts, added, tokens[:len(taps)], taps)
+    d, report = choose(d, added, peaks)
+    return d, scaled(d, added), tokens, report

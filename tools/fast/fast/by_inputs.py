@@ -10,6 +10,7 @@ import mmap
 import signal
 import tempfile
 import time
+from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 from contextlib import closing, contextmanager, nullcontext
@@ -20,12 +21,13 @@ from threading import Lock
 
 import numpy as np
 
-from . import spread
+from . import pack, spread
 from .cores import Cores, ahead, several
 from .errors import Unusable
-from .quantize import LARGEST_BLOCK_SCALE, LEAST, LEAST_BLOCK_SCALE, Rounded, as_stored, check_width, rounded, weights_per_scale
+from .names import waiting_name
+from .quantize import LARGEST_BLOCK_SCALE, LEAST, LEAST_BLOCK_SCALE, Rounded, as_stored, check_width, finite_rows, floor_count, rounded, weights_per_scale
 from .record import Matrix
-from .text_inputs import GROUPS, Reading, Sum
+from .text_inputs import ENOUGH, GROUPS, RUN, WATCH, Reading, Sum
 
 # Fractions of the largest adjusted weight magnitude divided by seven, with a floor on the magnitude.
 PARTS = np.array([1.0, 0.94, 0.88, 0.82, 0.76, 0.7, 0.64, 0.58, 0.52], "f4")
@@ -220,11 +222,11 @@ def rows_in_order(w, inputs):
 def whole_rows(w, inputs):
     """Choose one scale for a row in column order, by the errors in the diagonal and then in the whole product."""
     w = np.ascontiguousarray(w[:, inputs.order].T)
-    plain = np.maximum(np.abs(w).max(0), LEAST) / np.float32(7)
+    plain = np.maximum(np.abs(w).max(0) / np.float32(7), LEAST_BLOCK_SCALE)
     best, least = plain, np.full(len(plain), np.inf, "f4")
     d = np.empty_like(w)
     for clip in CLIPS:
-        scale = plain * clip
+        scale = np.maximum(plain * clip, LEAST_BLOCK_SCALE)
         np.divide(w, scale, out=d)
         np.clip(np.rint(d, out=d), -8, 7, out=d)
         d *= scale
@@ -233,7 +235,7 @@ def whole_rows(w, inputs):
         loss = inputs.size @ d
         better = loss < least
         best, least = np.where(better, scale, best), np.where(better, loss, least)
-    tried = best[None] * FACTORS[:, None]
+    tried = np.maximum(best[None] * FACTORS[:, None], LEAST_BLOCK_SCALE)
     codes, error = try_scales(w[:, None], np.zeros_like(w[:, None]), inputs.root, tried, step=32)
     choice, rows = error.argmin(0), np.arange(w.shape[1])
     out = np.empty(w.T.shape, "i1")
@@ -242,7 +244,7 @@ def whole_rows(w, inputs):
 
 
 def some_rows(start, weights, inputs, batch, root_file=None):
-    w = weights.rows(start, min(batch, weights.shape[0] - start))
+    w = finite_rows(weights, start, min(batch, weights.shape[0] - start))
     if root_file is None:
         codes, scales = round_rows(w, inputs)
     else:
@@ -255,12 +257,13 @@ def some_rows(start, weights, inputs, batch, root_file=None):
                 inputs.root = None
     if not np.isfinite(scales).all() or inputs.block and scales.max() > LARGEST_BLOCK_SCALE:
         raise Unusable(f"{weights.name} holds values that are not finite numbers, or too large for the chosen scales.")
-    return ((codes[:, 0::2] & 15) | (codes[:, 1::2] << 4)).view("u1"), scales.astype("<f2" if inputs.block else "<f4")
+    packed = ((codes[:, 0::2] & 15) | (codes[:, 1::2] << 4)).view("u1")
+    return packed, scales.astype("<f2" if inputs.block else "<f4"), floor_count(w, scales, 4, LEAST_BLOCK_SCALE)
 
 
 def round_matrix(weights, inputs, pool, batch=None, root_file=None):
     """(codes, two values a byte; scales as they are stored) of a whole matrix. `weights` has a shape and rows(start, count)."""
-    return next(round_group([weights], inputs, pool, batch, root_file))
+    return next(round_group([weights], inputs, pool, batch, root_file))[:2]
 
 
 def round_group(weights, inputs, pool, batch=None, root_file=None):
@@ -270,8 +273,8 @@ def round_group(weights, inputs, pool, batch=None, root_file=None):
     runs = [range(0, w.shape[0], batch) for w in weights]
     parts = iter(pool.map(some, (start for run in runs for start in run), (w for w, run in zip(weights, runs) for _ in run)))
     for run in runs:
-        codes, scales = zip(*(next(parts) for _ in run))
-        yield np.concatenate(codes), np.concatenate(scales)
+        codes, scales, counts = zip(*(next(parts) for _ in run))
+        yield np.concatenate(codes), np.concatenate(scales), dict(zip(run, counts))
 
 
 class Kept(Matrix):
@@ -279,7 +282,8 @@ class Kept(Matrix):
 
     bits = 4
 
-    def __init__(self, stored, scales, block):
+    def __init__(self, stored, scales, block, counts):
+        self.floor_counts = counts
         self.shape, self.stored, self.found = (len(stored), 2 * stored.shape[1]), stored, scales
         self.block, self.scale_bits = block, 16 if block else 32
 
@@ -309,12 +313,38 @@ def doubt(inputs, tokens):
     return min(most, max(least, (4 * inputs / tokens) ** 2))
 
 
-def rounded_by_inputs(original, pieces, pool, folder, tell, scales="32", table=8, timings=None, threads=1, reader=None, output=4):
+def need_room(a, original, pieces, groups, head_only):
+    """Check scratch space before reading the text."""
+    weights = original.weights
+    if head_only:
+        rows, inputs = weights["head"].shape
+        pack.need_room(waiting_name(a.new), rows * inputs // 2 + 4 * inputs**2)
+        print(f"text      rounding only the output matrix using {len(pieces)} pieces of {len(pieces[0])} tokens", flush=True)
+        return
+    size = sum(w.shape[0] * w.shape[1] for w in {id(w): w for w in weights.values()}.values()) // 2
+    tokens, inputs = len(pieces) * len(pieces[0]), max(w.shape[1] for w in weights.values())
+    uses = Counter(id(w) for name, w in weights.items() if name.rpartition(".")[2] in WATCH)
+    twice = [w.shape[1] for w in {id(w): w for w in weights.values()}.values() if uses[id(w)] > 1]  # layers that run twice: their sums wait for the second time
+    sums = sum(2 * width * (width + RUN) for width in twice)
+    path = waiting_name(a.new)
+    pack.need_room(path, size + sums + groups * 4 * inputs**2)  # the codes, the sums and some factors; the last two are gone before the new file is written
+    pack.need_room(path, 2 * size, 0 if a.no_test else size)
+    print(f"text      rounding projection weights using {len(pieces)} pieces of {len(pieces[0])} tokens; the widest matrix has {inputs:,} inputs", flush=True)
+    if tokens < ENOUGH * inputs:
+        print(f"warning   {tokens:,} tokens are few for a matrix with {inputs:,} inputs: "
+              "a file rounded with fewer tokens than inputs can lose the thread in the middle of texts. Give talks with "
+              f"{ENOUGH * inputs:,} tokens or more with --text", flush=True)
+
+
+def rounded_by_inputs(original, pieces, pool, folder, tell, scales="32", table=8, timings=None, threads=1, reader=None, output=4, *, head_only=False):
     """Round the products by their inputs and keep their codes in `folder` until the new file is written. An output matrix of 8 bits is rounded
     number by number.
 
-    `reader`: the model that reads the text, where the hidden state of `original` was spread (see spread.py)."""
+    `reader`: the model that reads the text, where the hidden state of `original` was spread (see spread.py).
+    With `head_only` the layers already have their codes. Only the output matrix needs a sum."""
     weights, made, waiting = {name: w for name, w in original.weights.items() if name != "back"}, {}, {}
+    if head_only:
+        weights = {"head": weights["head"]}
     last = {id(w): name for name, w in weights.items() if name != "embed"}  # some models run their layers several times: where a matrix comes last
     alone = {name: w for name, w in weights.items() if name != "embed" and (name.rpartition(".")[2] not in GROUPS or name == "head" and output == 8)}
     for name, w in weights.items():
@@ -324,7 +354,7 @@ def rounded_by_inputs(original, pieces, pool, folder, tell, scales="32", table=8
     # Separate interpreters can run the little steps of the column loop at the same time.
     # A persistent pool of spawned workers also works on systems that cannot fork.
     workers = own_workers(threads) if threads > 1 and weights["head"].shape[0] >= 4 * ROWS else nullcontext(pool)
-    reading = Reading(reader or original, pieces, cores.of(pool), tell, output == 4, max(8, threads))
+    reading = Reading(reader or original, pieces, cores.of(pool), tell, output == 4, max(8, threads), head_only=head_only)
 
     def whole_sums():
         """Of each group (its layer, its name, its matrices, the sum). Where the layers run twice, the first sum waits for the second."""
@@ -375,8 +405,8 @@ def rounded_by_inputs(original, pieces, pool, folder, tell, scales="32", table=8
         workers as jobs, closing(whole_sums()) as found, closing(several(found, round_one, AT_ONCE if threads > 1 else 1, stop)) as groups,
     ):  # fmt: skip
         for names, block, products in groups:
-            for name, (codes, found) in zip(names, products, strict=True):
-                made[id(weights[name])] = file.tell(), codes.shape, found, block
+            for name, (codes, found, counts) in zip(names, products, strict=True):
+                made[id(weights[name])] = file.tell(), codes.shape, found, block, counts
                 codes.tofile(file)
         file.flush()
         stored = np.memmap(file, "u1", "r")
@@ -384,10 +414,13 @@ def rounded_by_inputs(original, pieces, pool, folder, tell, scales="32", table=8
         ended = time.monotonic()  # most matrices are rounded while the text is read; this tells how long the last ones took behind it
         timings.update(reading_text=round(reading.ended - began, 1), rounding_matrices=round(ended - reading.ended, 1),
                        decoder=round(reading.forward_seconds, 1), input_sums=round(reading.sum_seconds, 1))
-    made = {key: Kept(stored[at : at + shape[0] * shape[1]].reshape(shape), found, block) for key, (at, shape, found, block) in made.items()}
+    made = {key: Kept(stored[at : at + shape[0] * shape[1]].reshape(shape), found, block, counts) for key, (at, shape, found, block, counts) in made.items()}
+    if head_only:
+        head = made[id(weights["head"])]
+        return {"head": head, "embed": head} if table == 4 and weights["head"] is original.weights["embed"] else {"head": head}
     embed = weights["embed"]
-    token_table = made[id(embed)] if table == 4 and embed is weights["head"] else Rounded(embed, table, pool, weights_per_scale(scales, "embed") if table == 4 else 0, "error")
-    back = {"back": Rounded(original.weights["back"], 8, pool, least=LEAST_BLOCK_SCALE)} if original.config.back else {}  # a GPU raises a smaller scale
+    token_table = made[id(embed)] if table == 4 and embed is weights["head"] else Rounded(embed, table, pool, weights_per_scale(scales, "embed") if table == 4 else 0, "error", LEAST_BLOCK_SCALE)
+    back = {"back": Rounded(original.weights["back"], 8, pool, least=LEAST_BLOCK_SCALE)} if original.config.back else {}
     others = dict(rounded(alone, 4, pool, output=output))
     if table == output == 8 and embed is weights["head"]:
         others["head"] = token_table

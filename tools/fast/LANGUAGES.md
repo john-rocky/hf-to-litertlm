@@ -30,7 +30,7 @@ python         20    -0.021    13 of 20      0.26      0.097
 OPEN      ko, ar looked lower in the last set: read set 2 with both files.
 ```
 
-`a token` is the mean difference in the logarithm of a token's chance, new minus trusted: Korean, at -0.079, is about 8% less likely. `LOWER` marks a kind more than 0.03 lower, and more than chance would give. One word sums up:
+`a token` is the mean difference in the logarithm of a token's chance, new minus trusted, with the same weight for every piece: Korean, at -0.079, is about 8% less likely. `LOWER` marks a kind more than 0.03 lower, and more than chance would give. One word sums up:
 
 | Word | Exit code | What to do |
 |---|---|---|
@@ -44,6 +44,6 @@ Here the second set gave `BELOW`: for Korean and Arabic, `smaller.litertlm` must
 
 For a model that knows only its own chats, add `--front TEXT` to both `read` commands, with the beginning of a chat as `TEXT`. Without a GPU, add `--cpu` to both; that is much slower: reading 120 pieces with MNN-Pocket-0.3B took over half an hour a file on a busy Linux server.
 
-`read --plain` and `read --original MODEL` compute on a CPU in 32-bit floats, with the numbers in the file or the author's weights. `compare --stronger` is for this pair, original first: it shows what the rounding cost, not what a GPU does. Beside a GPU reading, both give `VOID`.
+`read --plain` and `read --original MODEL` compute on a CPU in 32-bit floats, with the numbers in the file or the author's weights. `compare --stronger` is for this pair, original first: it shows what the rounding cost, not what a GPU does. It judges single pieces only, so read the differences yourself, also after `CLEAR`. Beside a GPU reading, both give `VOID`.
 
 None of this measures speed or right answers. To count right answers, see [`ask`](SMALLER.md#before-the-new-file-replaces-another).

@@ -34,7 +34,7 @@ uv run fast.py ask smaller.litertlm new.replies
 uv run fast.py compare trusted.replies new.replies
 ```
 
-`ask` puts 2,357 questions to a file on your GPU, each in a chat of its own: 1,000 short calculations in two wordings, 57 long numbers to copy, and 300 word problems from [GSM8K](https://github.com/openai/grade-school-math) (MIT), which it downloads. That took 11 minutes a file on an Apple M4 Max. After a stop, the same command goes on where it was. Without a GPU, add `--cpu` to both `ask` commands; that is much slower.
+`ask` puts 2,357 questions to a file on your GPU, each in a chat of its own: 1,000 short calculations in two wordings, 57 long numbers to copy, and 300 word problems from [GSM8K](https://github.com/openai/grade-school-math) (MIT), which it downloads. That took 11 minutes a file on an Apple M4 Max. After a stop, the same command goes on where it was. If the model's chat template writes the date into the prompt, that works on the same day only. Without a GPU, add `--cpu` to both `ask` commands; that is much slower.
 
 `compare` goes by the questions that only one of the two files got right, and ends with one word:
 
@@ -42,7 +42,7 @@ uv run fast.py compare trusted.replies new.replies
 |---|---|---|
 | `CLEAR` | 0 | No clear loss, and a loss of 2 in 100 calculations is unlikely. Go on with the steps below |
 | `BELOW` | 1 | The new file lost right answers, or more of its replies broke off: keep the other |
-| `OPEN` | 3 | Too close to tell. Above the word, `compare` says what to ask next, mostly 1,000 more calculations (`--sets sums2,only2`). Then give `compare` all replies: `trusted.replies new.replies trusted2.replies new2.replies`. If it says `OPEN` again, keep the other file |
+| `OPEN` | 3 | Too close to tell, or only a part of the questions could be compared. Above the word, `compare` says what to ask next, mostly 1,000 more calculations (`--sets sums2,only2`). Then give `compare` all replies: `trusted.replies new.replies trusted2.replies new2.replies`. If it says `OPEN` again, keep the other file |
 | `VOID` | 2 | The replies cannot be compared; the reason follows |
 
 On an Apple M4 Max with LiteRT-LM 0.21.0, these two files gave `BELOW`:
@@ -70,7 +70,9 @@ uv run fast.py model ibm-granite/granite-4.2-3b mac.litertlm --bits 4 --rounding
 
 In the matrices of the layers, all weights of a row then share one scale; the token table and the output matrix keep one for 32 weights. The file gets smaller, and the GPU reads fewer bytes for every token.
 
-In many models a few numbers of the hidden state, which each layer hands to the next, are many times larger than the others. The weights that meet them would set the scale of their whole row. `--spread` first turns the hidden state by one fixed rotation, and then no number stands out. The scores stay the same until the weights are rounded. The reply takes no more steps, except in a model with one matrix for the token table and the output, such as Ministral 3 3B: there the tool adds a small 8-bit matrix.
+In many models a few numbers of the hidden state, which each layer hands to the next, are many times larger than the others. The weights that meet them would set the scale of their whole row.
+
+`--spread` first turns the hidden state by one fixed rotation, and then no number stands out. The scores stay the same until the weights are rounded. The reply takes no more steps, except in two kinds of models, for which the tool adds a small 8-bit matrix: those with one matrix for the token table and the output, such as Ministral 3 3B, and those that run their layers twice, such as Nanbeige 4.3.
 
 `--form attention.rows` computes the attention in another way. On the GPU of an Apple M5 Max, MiniCPM5-2B replied 1.02 times as fast with it (LiteRT-LM 0.21.0).
 
@@ -80,4 +82,18 @@ We timed files made this way on Macs only. On a phone, time the new file and you
 
 If you let the model think before it answers, ask that way too: add `--think --tokens 3000` to both `ask` commands. The new file can think much longer, and a reply that meets its limit counts as wrong: `compare` shows how many were `cut` for each file.
 
-`--spread` does not take models with a norm behind the attention or the feed-forward part (Olmo 2 and 3, LFM3), or models that run their layers twice (Nanbeige 4.3).
+`--spread` does not take models with a norm behind the attention or the feed-forward part (Olmo 2 and 3, LFM3).
+
+## The same model with another setting
+
+With `--rounding text`, the layers take most of the time. When you change only the length of the context (`--context`), the bits of the token table (`--table`) or those of the output matrix (`--output-bits`), name the file that you have:
+
+```sh
+uv run fast.py model openbmb/MiniCPM5-2B longer.litertlm --bits 4 --rounding text --scales fit --context 32768 --layers-from smaller.litertlm
+```
+
+The tool then copies the rounded layers from `smaller.litertlm`. On a Linux PC with 8 cores, their rounding had taken 24 minutes, and the new file was written in half a minute. The usual checks follow, and a longer context makes them longer: 35 minutes and 26 GB of memory here, on a busy PC.
+
+Give all other options as before: the tool refuses a file that was rounded in another way. Use the file as `model` wrote it, and not one that `file` has changed since.
+
+Another chat template works too (`--template FILE`), as long as the sample text reads the same with it. A file that an earlier version of this tool made from a folder is refused, because it does not say which weights it came from.

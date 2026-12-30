@@ -12,6 +12,8 @@ import numpy as np
 from flatbuffers import flexbuffers
 from litert_lm_builder import tflite_schema_py_generated as tfl
 
+from .errors import Refused
+
 OP = tfl.BuiltinOperator
 FLOAT32, INT32, INT64, BOOL = (getattr(tfl.TensorType, k) for k in ("FLOAT32", "INT32", "INT64", "BOOL"))
 NUMPY = {FLOAT32: "<f4", INT32: "<i4", INT64: "<i8", BOOL: "?"}
@@ -20,6 +22,7 @@ WEIGHT = "weight:"
 ARITHMETIC = {OP.ADD, OP.SUB, OP.MUL, OP.DIV, OP.MINIMUM, OP.MAXIMUM, OP.GREATER, OP.LESS}
 CONSTANT_INPUT_OPS = ARITHMETIC | {OP.CONCATENATION, OP.SELECT_V2}
 TWO_TENSORS = {OP.SUB, OP.MINIMUM, OP.MAXIMUM, OP.GREATER, OP.LESS}  # a GPU refuses these with one tensor at both inputs
+SIDE_BY_SIDE = ARITHMETIC | {OP.GREATER_EQUAL, OP.LESS_EQUAL, OP.EQUAL, OP.NOT_EQUAL, OP.LOGICAL_AND, OP.LOGICAL_OR, OP.FLOOR_DIV, OP.FLOOR_MOD, OP.SELECT_V2}
 
 # Options that an operator carries even where all of them have their default values.
 DEFAULT_OPTIONS = {
@@ -86,7 +89,8 @@ class Graph:
 
     def whole_on_a_gpu(self):
         """A GPU takes a graph whole or not at all, and the released path refuses some things that a CPU computes without a word: most operators whose inputs are
-        all constants, arithmetic with a computed number that has no dimensions, and some operators with one tensor at two inputs."""
+        all constants, arithmetic with a computed number that has no dimensions, and some operators with one tensor at two inputs. It lines up a constant list
+        of floats with the last axes of the result, as a CPU does, but takes a list of whole numbers by its own shape, where a single axis is the batch."""
         made = set(self.sub.inputs)
         for o in self.sub.operators:
             inputs, kind = [x for x in o.inputs if x >= 0], self.model.schema.operatorCodes[o.opcodeIndex].builtinCode
@@ -96,6 +100,9 @@ class Graph:
                 raise ValueError(f"{self.sub.name}: operator {kind} takes a computed number without dimensions, which no GPU path takes")
             if kind in TWO_TENSORS and len(set(inputs)) < len(inputs):
                 raise ValueError(f"{self.sub.name}: operator {kind} takes one tensor twice, which no GPU path takes")
+            lists = [self.shapes[x] for x in inputs if x not in made and self.types[x] in (INT32, INT64, BOOL) and np.prod(self.shapes[x]) > 1]
+            if kind in SIDE_BY_SIDE and any(shape[0] != 1 and len(shape) < len(self.shapes[o.outputs[0]]) for shape in lists):
+                raise ValueError(f"{self.sub.name}: operator {kind} takes a list of whole numbers with fewer axes than its result, which a GPU lines up in another way")
             made.update(o.outputs)
 
     # Tensors
@@ -258,6 +265,9 @@ class Builder(flatbuffers.Builder):
 
 
 def packed(item, identifier=None):
-    b = Builder(1 << 20)
-    b.Finish(item.Pack(b), file_identifier=identifier)
+    try:
+        b = Builder(1 << 20)
+        b.Finish(item.Pack(b), file_identifier=identifier)
+    except flatbuffers.builder.BuilderSizeError:
+        raise Refused("The graph exceeds the 2 GiB limit. Try fewer prompt graphs or larger blocks of weights per scale.") from None
     return bytes(b.Output())

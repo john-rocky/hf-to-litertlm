@@ -22,12 +22,13 @@ class Languages(unittest.TestCase):
                 self.assertEqual(languages.of_a_card(said), codes)
 
     def test_a_card_in_a_folder(self):
+        named = lambda folder: languages.of_a_card(languages.card_of(folder).get("language"))
         with tempfile.TemporaryDirectory() as folder:
-            self.assertEqual(languages.of_a_folder(folder), [])
+            self.assertEqual(named(folder), [])
             for text, codes in (("---\nlicense: mit\nlanguage:\n- en\n- ko\n---\n# Model\n", ["en", "ko"]), ("---\nlanguage: ar\n---\n", ["ar"]), ("# no front\n", []), ("---\nlanguage: [en\n---\n", [])):
                 with self.subTest(text=text):
                     (Path(folder) / "README.md").write_text(text)
-                    self.assertEqual(languages.of_a_folder(folder), codes)
+                    self.assertEqual(named(folder), codes)
 
     def test_what_the_sample_text_lacks(self):
         talks = text_inputs.read_talks(None)
@@ -59,7 +60,7 @@ class Languages(unittest.TestCase):
             pieces.sources()["files"].get(kind) or pieces.file_of(kind, pieces.sources())
 
     def test_a_name_on_the_hub(self):
-        for card, codes in ((SimpleNamespace(language=["en", "ko"]), ["en", "ko"]), (None, [])):
+        for card, codes in ((SimpleNamespace(to_dict=lambda: {"language": ["en", "ko"]}), ["en", "ko"]), (None, [])):
             with mock.patch("huggingface_hub.HfApi") as server, mock.patch.object(find_model, "download", return_value=Path(".")):
                 server().model_info.return_value = SimpleNamespace(siblings=[], sha="0123abcd", last_modified=None, card_data=card)
                 self.assertEqual(find_model.ask_server("owner/model").languages, codes)

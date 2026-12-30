@@ -15,6 +15,7 @@ SHA-256 of the pieces that is printed says whether they did:
 The tool does not round with any of it. If you round a model with a text of your own (--text), take other pages than these.
 """
 import hashlib
+import http.client
 import json
 import re
 import time
@@ -115,7 +116,7 @@ def fetch(repository, commit, path, sha256):
         time.sleep(wait)
         try:
             data = urllib.request.urlopen(url, timeout=60).read()
-        except OSError as error:
+        except (OSError, http.client.HTTPException) as error:
             why = f": {error}"
             continue
         if hashlib.sha256(data).hexdigest() == sha256:

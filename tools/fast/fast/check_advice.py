@@ -26,12 +26,21 @@ def advised(name, line, model=False):
         now = FOR_A_MODEL.get(name, FOR_A_MODEL["weights"])
     elif not now:
         now = FOR_TWO_FILES.get("answers on a GPU" if name == "answers" and line.details.get("backend") == "gpu" else name, KEEP)
-    return line._replace(sentence=f"{line.sentence}. Now: {now}", details=line.details | {"now": now})
+    return line._replace(sentence=f"{line.sentence.rstrip('.')}. Now: {now}", details=line.details | {"now": now})
+
+
+def for_test(line, gpu_only=False):
+    """The advice of `model` for the command `test`, which prints its report and writes none."""
+    now = line.details.get("now", "")
+    if MODEL_ISSUE not in now:
+        return line
+    said = now.replace("the report that --json REPORT writes", f"the output of: python fast.py test MODEL NEW{' --gpu' if gpu_only else ''} --json")
+    return line._replace(sentence=line.sentence.replace(now, said), details=line.details | {"now": said})
 
 
 def _other_form(line, model):
     from .plans import other_attention
 
     forms = " ".join(f"--form {name}" for name in other_attention(line.details))
-    command = "model MODEL NEW" if model else "file OLD NEW"
-    return f"write the file with another attention, which has no such limit; python fast.py {command} does so by itself (or with {forms})"
+    command = "model MODEL RETRY.litertlm --bits 8" if model else "file OLD RETRY.litertlm"
+    return f"write a new file with another form of attention. Run python fast.py {command} {forms}"

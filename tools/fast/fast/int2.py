@@ -11,8 +11,9 @@ from pathlib import Path
 import numpy as np
 
 from .check_file import File, TYPE, int2_scales
+from .check_stopped import NotFinished
 from .container import HEADER_AT, Container, Table
-from .errors import Refused
+from .errors import Refused, Unusable
 from .pack import ALIGN, PAGE, need_room
 
 CHUNK = 1 << 20
@@ -231,7 +232,10 @@ def copies(old, new):
     """Check disk space before creating either file. Both are verified before either can run."""
     with tempfile.TemporaryDirectory(prefix="fast-int2-") as folder:
         paths = [Path(folder) / f"{name}.litertlm" for name in ("old", "new")]
-        need_room(paths[0], 0, room(Path(old).stat().st_size, Path(new).stat().st_size))
+        try:
+            need_room(paths[0], 0, room(Path(old).stat().st_size, Path(new).stat().st_size))
+        except Unusable as error:
+            raise NotFinished(f"{error}. Free space for the temporary INT4 copies and try again.") from error
         for source, target in zip((old, new), paths):
             Copy(source).write(target)
             verify(source, target)

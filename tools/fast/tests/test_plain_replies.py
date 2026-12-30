@@ -48,6 +48,61 @@ def whole(original, tokens):
 
 
 class Plain(Folder):
+    def test_small_files_before_weights(self):
+        from fast.errors import Refused
+
+        folder = write_original(self.folder, "llama")
+        source = mock.Mock(folder=folder, revision="revision", read=["model.safetensors"])
+        template = folder / "chat_template.jinja"
+        override = folder / "other.jinja"
+        template.rename(override)
+        with mock.patch.object(plain_replies, "find_model", return_value=source):
+            with self.assertRaisesRegex(Refused, "no chat template"):
+                plain_replies.Plain("owner/model")
+            source.get_weights.assert_not_called()
+            with mock.patch.object(plain_replies.Plain, "worker", side_effect=Unusable("ready to ask")):
+                with self.assertRaisesRegex(Unusable, "ready to ask"):
+                    asking.ask("owner/model", folder / "out", ["sums"], first=1, template=override)
+            source.get_weights.assert_called_once()
+            source.get_weights.reset_mock()
+            (folder / "config.json").write_text('{"model_type":"unsupported"}')
+            with self.assertRaisesRegex(Refused, "not supported"):
+                plain_replies.Plain("owner/model")
+            source.get_weights.assert_not_called()
+
+    def test_override_adds_to_the_authors_stops(self):
+        folder = write_original(self.folder, "llama", eos_token_id=4)
+        config = read_model(folder).config
+        override = chat_template.read(folder).replace("<|end|>", "<|start|>")
+        settings = dict(chat_template=override, think=False)
+        with (mock.patch.object(plain_replies, "small_model"), mock.patch.object(plain_replies, "_own_process"),
+              plain_replies.prompt_reader(folder, config, settings) as (_, _, _, stops)):
+            self.assertEqual(stops, {1, 2, 4})
+
+    def test_thinking_switch_required(self):
+        folder = write_original(self.folder, "llama")
+        config = read_model(folder).config
+        body = ("{% if enable_thinking is undefined %}{{ raise_exception('choose a mode') }}{% endif %}"
+                "{% for m in messages %}{{ m.content }}{% endfor %}{{ 'think' if enable_thinking else 'direct' }}")
+        (folder / "chat_template.jinja").write_text(body)
+        for think in (True, False):
+            settings = dict(chat_template=None, think=think)
+            with (self.subTest(think=think), mock.patch.object(plain_replies, "small_model"), mock.patch.object(plain_replies, "_own_process"),
+                  plain_replies.prompt_reader(folder, config, settings) as (_, chat, _, _)):
+                text = chat_template.render(chat.template, chat_template.parts([chat_template.USER]), add_generation_prompt=True, enable_thinking=think)
+                self.assertEqual(text, chat_template.QUESTION + ("think" if think else "direct"))
+
+    def test_mamba_refused_before_getting_weights(self):
+        from test_nemotron import settings
+
+        for pattern in ("M", "M-*-"):
+            (self.folder / "config.json").write_text(json.dumps(settings(pattern)))
+            source = mock.Mock(folder=self.folder)
+            with (self.subTest(pattern=pattern), mock.patch.object(plain_replies, "find_model", return_value=source),
+                  self.assertRaisesRegex(Unusable, "Mamba")):
+                plain_replies.Plain("owner/model")
+            source.get_weights.assert_not_called()
+
     def test_changed_local_weights_with_same_size_and_time(self):
         import os
         folder = write_original(self.folder, "llama")
@@ -116,9 +171,9 @@ class Plain(Folder):
         with mock.patch.object(questions, "fetch", return_value=problems):
             rows = questions.questions(questions.DEFAULTS, copies=questions.copies(count, 4096))
         lengths = [count(row["question"]) + ask_prompt.allowance(row, None) for row in rows]
-        self.assertEqual((len(lengths), max(lengths)), (2357, 4056))
+        self.assertEqual((len(lengths), max(lengths)), (2357, 3960))
         largest = plain_decoder.sizes(c, max(lengths))
-        self.assertEqual(largest, 1063256064)
+        self.assertEqual(largest, 1038090240)
         with mock.patch.object(plain_decoder.parallel, "available", return_value=largest):
             ranges = list(plain_decoder.groups(c, lengths))
         self.assertEqual([i for start, end in ranges for i in range(start, end)], list(range(len(rows))))

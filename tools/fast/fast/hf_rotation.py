@@ -11,6 +11,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from .errors import Refused
+from .graph import frequencies
 
 
 @dataclass(frozen=True)
@@ -36,6 +37,45 @@ def read_rotation(settings, base, width, longest):
     if missing := [k for k in needed if k not in s]:
         raise Refused(f"config.json does not say {', '.join(missing)} for the rotary positions, and this tool does not guess it.")
     return way(s, float(base), width, longest)
+
+
+def olmo_rotations(c, layers, width):
+    """OLMo 3 uses the outer rope_theta and the old rope_scaling only for full attention."""
+    from .hf_config import one_rotation, one_spelling
+
+    def rotation(settings, outer=None):
+        base = settings.get("rope_theta", outer if outer is not None else 500000.0)
+        if type(base) not in (int, float) or not 0 < base < math.inf:
+            raise Refused("Cannot compute the OLMo 3 rotation. Give a positive finite rope_theta in config.json.")
+        return one_rotation(dict(c, rope_theta=outer), settings | {"rope_theta": base}, width)
+
+    settings = c.get("rope_parameters") or {}
+    if not settings.keys() & {"sliding_attention", "full_attention"}:
+        settings = {"full_attention": settings}
+    if settings.keys() - {"sliding_attention", "full_attention"}:
+        raise Refused("Cannot tell which OLMo 3 layers use these rotations. Group rope_parameters by attention type.")
+    if len(layers) < c["num_hidden_layers"]:
+        near = one_spelling(settings.get("sliding_attention") or {})
+        if near.get("rope_type", "default") != "default":
+            raise Refused("Cannot scale the rotation inside an OLMo 3 window. Use a checkpoint with the default sliding rotation.")
+        local = rotation(near)
+        if not layers:
+            return {"theta": local.base}, None
+
+    far = one_spelling(settings.get("full_attention") or {})
+    old = one_spelling(c.get("rope_scaling") or {})
+    if far.get("rope_type", old.get("rope_type", "default")) == "default":
+        far.pop(LENGTHS, None)
+        old.pop(LENGTHS, None)
+    if any(far[k] != old[k] for k in far.keys() & old.keys()):
+        raise Refused("OLMo 3 has conflicting full attention settings. Make rope_parameters and rope_scaling agree in config.json.")
+    full = rotation(far | old, c.get("rope_theta"))
+    if len(layers) == c["num_hidden_layers"]:
+        return {"theta": full.base, "frequencies": full.frequencies, "rope_gain": full.gain}, full.longest
+    turns = full.frequencies or tuple(frequencies(full.base, width).tolist())
+    if np.float32(full.gain) == 1 and np.array_equal(np.float32(turns), frequencies(local.base, width)):
+        return {"theta": local.base}, full.longest
+    return {"theta": local.base, "frequencies": turns, "frequency_layers": layers, "rope_gain": full.gain}, full.longest
 
 
 def plain(base, width):

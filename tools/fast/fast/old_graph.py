@@ -27,7 +27,7 @@ class Tensor:
 
     @cached_property
     def name(self):
-        return self.table.text(3)
+        return self.table.text(3) or f"tensor {self.index}"
 
     @cached_property
     def place(self):
@@ -248,3 +248,34 @@ class Model:
 def constant(graph, tensor):
     """Whether a tensor holds numbers of the file: no operator makes it, and it is no input."""
     return tensor is not None and id(tensor) not in graph.made and tensor.place is not None
+
+
+class GraphNotes:
+    """Only copy notes whose contents do not depend on the numbering of the old graph."""
+
+    def __init__(self, old, safe):
+        self.old, self.keep, self.omitted = old, [], []
+        for entry in old.table.tables(6):
+            name = entry.text(0)
+            if name in safe:
+                self.keep.append((name, entry.number(1, "I")))
+            else:
+                self.omitted.append(name or "unnamed metadata")
+        if old.table.vector(5)[1]:
+            self.omitted.append("metadata_buffer")
+
+    def __call__(self, model):
+        model.description = self.old.table.text(3) or None
+        buffers = {0: 0}
+        for name, index in self.keep:
+            if index not in buffers:
+                at, size, _ = self.old.buffer(index)
+                buffer = tfl.BufferT()
+                buffer.data = np.frombuffer(self.old.source.read(at, size), "u1")
+                buffers[index] = len(model.buffers)
+                model.buffers.append(buffer)
+            note = tfl.MetadataT()
+            note.name, note.buffer = name, buffers[index]
+            if model.metadata is None:
+                model.metadata = []
+            model.metadata.append(note)

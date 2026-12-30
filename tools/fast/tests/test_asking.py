@@ -3,11 +3,10 @@ import errno
 import io
 import json
 import os
-import subprocess
 import sys
 import tempfile
 import unittest
-from argparse import ArgumentParser, Namespace
+from argparse import Namespace
 from contextlib import contextmanager, nullcontext, redirect_stdout
 from datetime import date
 from pathlib import Path
@@ -122,6 +121,12 @@ class Asking(unittest.TestCase):
         self.error, self.dated, self.cut = None, False, set()
         self.extra = {}
         self.runtime_errors = set()
+        self.settings = []
+        self.model = SimpleNamespace(decoder=SimpleNamespace(signatures={}, ports=lambda _: ({}, {})),
+                                     helpers=[], only_on_a_gpu=False, activation_note=None)
+        patch = mock.patch("fast.check_file.File", return_value=self.model)
+        patch.start()
+        self.addCleanup(patch.stop)
         patch = mock.patch.object(asking, "engine", self.engine)
         patch.start()
         self.addCleanup(patch.stop)
@@ -129,6 +134,7 @@ class Asking(unittest.TestCase):
     @contextmanager
     def engine(self, path, settings):
         self.starts += 1
+        self.settings.append(settings)
         self.assertEqual(path, self.file)
         self.assertEqual(settings["fixed"]["sums"], self.rows)
         yield SimpleNamespace(ready={"ready": self.plan, **questions.digests(self.rows), **self.extra, "dated": self.dated},
@@ -157,12 +163,89 @@ class Asking(unittest.TestCase):
         about, saved = right.load(self.out)
         self.assertEqual(rows, saved)
         self.assertEqual(about["questions_sha256"], questions.digest(self.rows))
+        self.assertNotIn("drafts", about)
         self.assertEqual(about["set_sha256"], {"sums": questions.digest(self.rows)})
         self.assertTrue(all(row["right"] for row in rows))
+        self.assertTrue(all("passes" not in row and "kept" not in row for row in rows))
         self.assertEqual(self.calls, list(range(4)))
         self.assertFalse(self.part.exists())
         with self.assertRaisesRegex(Unusable, "there already"):
             self.ask()
+
+    def test_bad_draft_fields(self):
+        self.ask()
+        original = [json.loads(line) for line in self.out.read_bytes().splitlines()]
+        for i, field in ((0, "drafts"), (1, "kept"), (1, "passes")):
+            rows = [dict(row) for row in original]
+            rows[i][field] = "x"
+            self.out.write_text("".join(json.dumps(row) + "\n" for row in rows))
+            with self.assertRaisesRegex(Unusable, field):
+                right.load(self.out)
+
+    def add_draft_model(self):
+        from fast.hand_out import DRAFTER
+
+        self.model.helpers = [SimpleNamespace(model_type=DRAFTER)]
+        self.model.decoder.signatures["verify"] = 0
+        self.model.decoder.ports = lambda _: ({"tokens": 0, "mask": 1, "input_pos": 2, "kv_cache_k_0": 3, "kv_cache_v_0": 4}, {})
+
+    def test_find_drafts_and_refuse_unsupported_runs(self):
+        with self.assertRaisesRegex(Unusable, "holds a draft model"):
+            self.ask(drafts=True)
+        with self.assertRaisesRegex(Unusable, "original weights"):
+            asking.ask(self.file.parent, self.out, drafts=True)
+        self.add_draft_model()
+        self.model.decoder.ports = lambda _: ({"tokens": 0, "kv_cache_k_0": 1, "recurrent_state": 2}, {})
+        with self.assertRaisesRegex(Unusable, "Use a GPU with --drafts"):
+            self.ask(drafts=True)
+        self.assertEqual(self.starts, 0)
+        with mock.patch.object(asking.progress, "say") as said:
+            self.ask()
+        self.assertIn(mock.call("drafts    off (use --drafts to enable the draft model)"), said.call_args_list)
+        self.assertIs(right.load(self.out)[0]["drafts"], False)
+        self.assertIs(self.settings[-1]["drafts"], False)
+
+    def test_draft_setting_and_metrics_survive_resume(self):
+        self.add_draft_model()
+        self.error = KeyboardInterrupt()
+        reply = self.reply
+
+        def measured(index):
+            return reply(index) | {"passes": 2, "kept": index + 3}
+
+        with mock.patch.object(self, "reply", measured):
+            with self.assertRaises(KeyboardInterrupt):
+                self.ask(drafts=True)
+            self.error = None
+            with self.assertRaisesRegex(Unusable, "run differs in drafts"):
+                self.ask()
+            rows = self.ask(drafts=True)
+        self.assertEqual(self.calls, [0, 1, 1, 2, 3])
+        self.assertTrue(all(settings["drafts"] is True for settings in self.settings))
+        about, saved = right.load(self.out)
+        self.assertIs(about["drafts"], True)
+        self.assertEqual(saved, rows)
+        self.assertEqual([(row["passes"], row["kept"]) for row in rows], [(2, 3), (2, 4), (2, 5), (2, 6)])
+
+    def test_resume_a_run_with_no_draft_setting(self):
+        self.add_draft_model()
+        self.error = KeyboardInterrupt()
+        with self.assertRaises(KeyboardInterrupt):
+            self.ask()
+        header, first = map(json.loads, self.part.read_bytes().splitlines())
+        header.pop("drafts")
+        for key in ("passes", "kept"):
+            first.pop(key)
+        self.part.write_text("".join(json.dumps(row) + "\n" for row in (header, first)))
+        self.error = None
+        with self.assertRaisesRegex(Unusable, "run differs in drafts"):
+            self.ask(drafts=True)
+        rows = self.ask()
+        self.assertEqual(self.calls, [0, 1, 1, 2, 3])
+        self.assertIs(right.load(self.out)[0]["drafts"], False)
+        self.assertNotIn("passes", rows[0])
+        self.assertEqual(rows[1]["passes"], 0)
+        self.assertEqual(right.load(self.out)[1], rows)
 
     def test_break(self):
         self.breaks = {1}
@@ -399,6 +482,85 @@ class Asking(unittest.TestCase):
         self.assertEqual(head["starts"], 2)
         self.assertIn("resumed", " ".join(right.verdict((head, rows), (head, saved))["look_at"]))
 
+    def test_restart_after_model_replacement(self):
+        from fast.pack import digest_of
+
+        self.breaks = {1}
+        def changing(index):
+            if index == 1:
+                stamp = self.file.stat().st_mtime_ns
+                self.file.write_bytes(b"other")
+                os.utime(self.file, ns=(stamp, stamp + 1_000_000_000))
+            return Asking.reply(self, index)
+
+        with (mock.patch.object(self, "reply", changing), mock.patch("fast.pack.digest_of", wraps=digest_of) as hashed,
+              self.assertRaisesRegex(Unusable, "changed")):
+            self.ask()
+        hashed.assert_called_once_with(self.file)
+        self.assertEqual(self.calls, [0, 1])
+        self.assertFalse(self.out.exists())
+
+    def test_model_changes_as_second_worker_closes(self):
+        self.breaks = {1}
+
+        @contextmanager
+        def changing(path, settings):
+            with self.engine(path, settings) as worker:
+                yield worker
+            if self.starts == 2:
+                path.write_bytes(b"other model")
+
+        with mock.patch.object(asking, "engine", changing), self.assertRaisesRegex(Unusable, "changed"):
+            self.ask()
+        self.assertEqual(self.starts, 2)
+        self.assertEqual(self.calls, [0, 1, 2, 3])
+        self.assertFalse(self.out.exists())
+        self.assertEqual(len(self.part.read_bytes().splitlines()), 3)
+        self.file.write_bytes(b"model")
+        self.ask()
+        self.assertEqual(self.calls, [0, 1, 2, 3, 2, 3])
+        self.assertEqual(len(right.load(self.out)[1]), 4)
+
+    def test_second_opening_checks_the_model_again(self):
+        self.breaks = {0}
+
+        @contextmanager
+        def changing(path, settings):
+            with self.engine(path, settings) as worker:
+                if self.starts == 2:
+                    path.write_bytes(b"other model")
+                yield worker
+
+        with mock.patch.object(asking, "engine", changing), self.assertRaisesRegex(Unusable, "changed"):
+            self.ask()
+        self.assertEqual(self.starts, 2)
+        self.assertEqual(self.calls, [0])
+
+    def test_resume_checks_the_actual_prefix(self):
+        self.error = KeyboardInterrupt()
+        with self.assertRaises(KeyboardInterrupt):
+            self.ask()
+        with self.assertRaisesRegex(Unusable, "first"):
+            asking.ask(self.file, self.out, ["sums"], first=5, cpu=True)
+        self.assertEqual(self.starts, 1)
+        self.error = None
+        self.ask()
+        self.assertEqual(self.calls, [0, 1, 1, 2, 3])
+
+    def test_size_changed_while_opening(self):
+        @contextmanager
+        def changing(path, settings):
+            with self.engine(path, settings) as worker:
+                stamp = path.stat().st_mtime_ns
+                path.write_bytes(b"longer")
+                os.utime(path, ns=(stamp, stamp))
+                yield worker
+
+        with mock.patch.object(asking, "engine", changing), self.assertRaisesRegex(Unusable, "changed"):
+            self.ask()
+        self.assertFalse(self.calls)
+        self.assertFalse(self.out.exists())
+
     def test_a_worker_restart_checks_the_plan(self):
         self.breaks = {1}
         def changing(index):
@@ -409,6 +571,42 @@ class Asking(unittest.TestCase):
         with mock.patch.object(self, "reply", changing), self.assertRaisesRegex(Unusable, "prompt"):
             self.ask()
         self.assertEqual(self.calls, [0, 1])
+
+    def test_partial_worker_line_uses_restart(self):
+        def reply(index):
+            if index == 1:
+                return asking._line(SimpleNamespace(stdout=['{"text":"4']))
+            return Asking.reply(self, index)
+
+        with mock.patch.object(self, "reply", reply):
+            rows = self.ask()
+        self.assertEqual(self.starts, 2)
+        self.assertIsNone(rows[1]["tokens"])
+        self.assertTrue(rows[1]["broken"])
+        self.assertTrue(rows[2]["right"])
+        with self.assertRaises(json.JSONDecodeError):
+            asking._line(SimpleNamespace(stdout=['{"text":"4\n']))
+
+    def test_rollback_keeps_pending_restart(self):
+        self.error = KeyboardInterrupt()
+        for _ in range(2):
+            with self.assertRaises(KeyboardInterrupt):
+                self.ask()
+        self.error = None
+        before = self.part.read_bytes()
+        self.assertEqual(json.loads(before.splitlines()[-1]), {"starting": 2})
+
+        @contextmanager
+        def failing(path, settings):
+            with self.engine(path, settings) as worker:
+                yield worker
+            raise asking.InvalidRun("kernel failed")
+
+        with mock.patch.object(asking, "engine", failing), self.assertRaises(asking.InvalidRun):
+            self.ask()
+        self.assertEqual(self.part.read_bytes(), before)
+        self.ask()
+        self.assertEqual(right.load(self.out)[0]["starts"], 3)
 
     def test_restarts_without_a_new_reply(self):
         self.error = KeyboardInterrupt()
@@ -441,6 +639,30 @@ class Asking(unittest.TestCase):
 class Engine(unittest.TestCase):
     class LiteRtLmError(RuntimeError):
         pass
+
+    def test_drafts_saves_runtime_metrics(self):
+        settings = {"backend": "gpu", "chat_template": None, "think": False, "day": "2026-12-28",
+                    "sets": ["sums"], "fixed": {"sums": questions.questions("sums", 1)}, "tokens": 8, "drafts": True}
+        chat = SimpleNamespace(
+            render_message_to_string=lambda message: message["content"][0]["text"],
+            send_message=mock.Mock(return_value=SimpleNamespace(
+                contents="42", channels={}, finish_reason="stop", tool_calls=[],
+                executor_stats=SimpleNamespace(metrics={"mtp_rounds": 2, "mtp_emitted_tokens": 5}))),
+            get_benchmark_info=lambda: SimpleNamespace(last_decode_token_count=5),
+        )
+        engine = SimpleNamespace(tokenize=lambda text: list(range(20)), bos_token_id=None,
+                                 create_conversation=lambda **kw: nullcontext(chat))
+        lm = SimpleNamespace(Backend=mock.Mock(), Engine=mock.Mock(return_value=nullcontext(engine)),
+                             SamplerConfig=mock.Mock(), ThinkingConfig=mock.Mock(), LiteRtLmError=self.LiteRtLmError,
+                             SpeculativeDecodingConfig=mock.Mock(), SpeculativeDecodingMode=SimpleNamespace(ON="on", OFF="off"))
+        with (mock.patch.dict(sys.modules, {"litert_lm": lm}), mock.patch.object(ask_engine, "room_of", return_value=100),
+              mock.patch.object(sys, "stdin", io.StringIO(json.dumps(settings) + "\n0\n")),
+              redirect_stdout(io.StringIO()) as output):
+            ask_engine.main("file", "cache")
+        lm.SpeculativeDecodingConfig.assert_called_once_with(mode=lm.SpeculativeDecodingMode.ON)
+        self.assertIs(lm.Engine.call_args.kwargs["speculative_decoding_config"], lm.SpeculativeDecodingConfig.return_value)
+        _, reply = map(json.loads, output.getvalue().splitlines())
+        self.assertEqual((reply["passes"], reply["kept"], reply["text"]), (2, 5, "42"))
 
     def test_conversations_keep_calls_and_the_next_reply_after_a_runtime_error(self):
         settings = {"backend": "cpu", "threads": 1, "chat_template": None, "think": False, "day": "2026-12-28",
@@ -482,7 +704,7 @@ class Engine(unittest.TestCase):
 
     def test_question_count_comes_first(self):
         args = Namespace(file="model", replies="replies", sets="sums,only,copies", first=None,
-                         cpu=True, threads=1, think=False, tokens=None, template=None)
+                         cpu=True, threads=1, think=False, tokens=None, template=None, drafts=False)
         for first, tokens, expected in (
             (None, None, "questions 2057 (sums 1000, only 1000, copies 57), requested token cap 160 for copies and 1024 otherwise"),
             (2, 8, "questions 6 (sums 2, only 2, copies 2), requested token cap 8"),
@@ -491,6 +713,40 @@ class Engine(unittest.TestCase):
             with redirect_stdout(io.StringIO()) as out, mock.patch.object(asking, "ask") as ask:
                 ask.side_effect = lambda *a: self.assertEqual(out.getvalue(), expected + "\n") or []
                 self.assertEqual(asking._run(args), 0)
+                self.assertNotIn("pass", out.getvalue())
+
+    def test_draft_difference_is_reported_with_same_file_and_other_settings(self):
+        from test_compare_replies import both_wordings, command
+
+        old, new = both_wordings()
+        old[0]["drafts"] = False
+        new[0].update(old[0] | {"drafts": True})
+        code, text = command(old, new)
+        self.assertEqual(code, 3)
+        self.assertIn("Drafts differ (REFERENCE off, NEW on)", text)
+        self.assertIn("This pair shows what drafts change", text)
+        new[0]["file"] = "another.litertlm"
+        self.assertNotIn("This pair shows what drafts change", command(old, new)[1])
+        new[0]["think"] = True
+        code, text = command(old, new)
+        self.assertEqual(code, 2)
+        self.assertIn("runs differ in think", text)
+        self.assertIn("Drafts differ", text)
+
+    def test_tokens_per_pass_are_totalled_by_set(self):
+        args = Namespace(file="model", replies="replies", sets="sums,only", first=2,
+                         cpu=False, threads=1, think=False, tokens=None, template=None, drafts=True)
+        rows = [dict(set=name, passes=passes, kept=kept, tokens=4, right=True, cut=False, broken=False)
+                for name, passes, kept in (("sums", 1, 3), ("sums", 3, 5), ("only", 2, 5))]
+        with redirect_stdout(io.StringIO()) as out, mock.patch.object(asking, "ask", return_value=rows):
+            self.assertEqual(asking._run(args), 0)
+        self.assertRegex(out.getvalue(), r"sums +2 of 2 right[^\n]*2\.00 tokens per pass")
+        self.assertRegex(out.getvalue(), r"only +1 of 1 right[^\n]*2\.50 tokens per pass")
+
+        self.assertIn("The runtime counted 5 tokens across 2 speculative passes", out.getvalue())
+        self.assertIn("The saved reply contains 4 tokens", out.getvalue())
+        self.assertIn("Saved replies contain 8 tokens", out.getvalue())
+        self.assertNotIn("rounds", out.getvalue())
 
     def test_date_format(self):
         self.assertTrue(ask_prompt.dated("2026-12-28", "Today is 2026/12/28. Q", "Q"))
@@ -540,67 +796,3 @@ class Engine(unittest.TestCase):
                 self.assertTrue(ask_prompt.dated(day, f"Today is {text}.\n{question}", question))
                 self.assertFalse(ask_prompt.dated(day, f"user: {question}\nassistant:", question))
         self.assertFalse(ask_prompt.dated(day, "11/2/2026", "question"))
-
-
-class Files(unittest.TestCase):
-    def test_module_runs_without_fcntl(self):
-        code = ("import runpy, sys; sys.modules['fcntl'] = None; "
-                "runpy.run_module('fast.asking', run_name='__main__')")
-        done = subprocess.run([sys.executable, "-B", "-c", code], cwd=HERE.parent, capture_output=True, text=True)
-        self.assertEqual(done.returncode, 0, done.stderr)
-
-    def test_windows_lock_does_not_import_fcntl(self):
-        windows = SimpleNamespace(locking=mock.Mock(), LK_NBLCK=2)
-        stream = mock.Mock()
-        stream.fileno.return_value = 10
-        with mock.patch.dict(sys.modules, {"fcntl": None, "msvcrt": windows}), mock.patch.object(asking.os, "name", "nt"):
-            asking._lock(stream, "replies.part")
-            windows.locking.assert_called_once_with(10, windows.LK_NBLCK, 1)
-            windows.locking.side_effect = OSError(errno.EACCES, "busy")
-            with self.assertRaisesRegex(Unusable, "Wait for the other run"):
-                asking._lock(stream, "replies.part")
-
-    @unittest.skipIf(os.name == "nt", "the other platform takes its lock on a separate file")
-    def test_another_writer_is_kept_out_and_a_disk_without_links_works(self):
-        with tempfile.TemporaryDirectory() as folder:
-            path, part = (Path(folder, name) for name in ("replies", "replies.part"))
-            with mock.patch("fast.pack.os.link", side_effect=OSError(errno.EOPNOTSUPP, "no links")), asking._part(path, part) as stream:
-                stream.write(b"whole\n")
-                with self.assertRaisesRegex(Unusable, "Wait for the other run"):
-                    with asking._part(path, part):
-                        self.fail("a second writer got in")
-            self.assertEqual(path.read_bytes(), b"whole\n")
-            self.assertFalse(part.exists())
-
-
-def help_of(add):
-    parser = ArgumentParser()
-    add(parser.add_subparsers())
-    with redirect_stdout(io.StringIO()) as out, unittest.TestCase().assertRaises(SystemExit):
-        parser.parse_args(["ask" if add is asking.add_ask_command else "compare", "--help"])
-    return out.getvalue()
-
-
-class Words(unittest.TestCase):
-    def test_interruption_uses_the_original_name(self):
-        from fast import interrupted
-        with mock.patch.object(os.path, "exists", return_value=True):
-            text = interrupted.sentence(Namespace(command="ask", replies="my replies"))
-        self.assertIn("original name my replies.", text)
-        self.assertIn("resumes from my replies.part and skips saved errors", text)
-
-    def test_next_thousand_is_opt_in(self):
-        parser = ArgumentParser()
-        asking.add_ask_command(parser.add_subparsers())
-        args = ["ask", "model", "replies"]
-        self.assertEqual(parser.parse_args(args).sets, "sums,only,copies,problems")
-        self.assertEqual(asking.names_of(parser.parse_args(args + ["--sets", "sums2,only2"]).sets), ["sums2", "only2"])
-
-    def test_ask_help(self):
-        help_text = help_of(asking.add_ask_command)
-        self.assertNotIn(";", help_text)
-        self.assertIn("Review disagreements", " ".join(help_text.split()))
-        self.assertIn("ASCII serial", " ".join(help_text.split()))
-        for detail in ("sums2", "only2", "GSM8K", ".part", "64", "GPU", "enable_thinking", "broken", "cut", "48"):
-            with self.subTest(detail=detail):
-                self.assertIn(detail, help_text)

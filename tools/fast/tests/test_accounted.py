@@ -85,6 +85,171 @@ class Accounted(unittest.TestCase):
             tiny_file.write_tiny_file(self.old)
         return rewrite.Rewrite(self.old)
 
+    def test_token_numbers(self):
+        class Decoder(tiny_file._Decoder):
+            def port(self, name, shape, kind=TYPE.FLOAT32):
+                x = super().port(name, shape, kind)
+                if name != "tokens":
+                    return x
+                g = self.g
+                if self.tokens == changed:
+                    ids = list(range(tiny_file.VOCABULARY))
+                    ids[13] = 10
+                    return g.add(OP.GATHER, [g.ints(*ids), x], shape, kind, options="GatherOptions")
+                for a, b in ((TYPE.INT32, TYPE.INT64), (TYPE.INT64, TYPE.INT32)):
+                    x = g.add(OP.CAST, [x], shape, b, options="CastOptions", inDataType=a, outDataType=b)
+                x = g.slice(x, [0, 0], shape)
+                return g.add(OP.STRIDED_SLICE, [x, g.ints(0, 0), g.ints(*shape), g.ints(1, 1)], shape, kind, options="StridedSliceOptions")
+
+        changed = 0
+        self.assertLess(self.plan(Decoder).proved_old, 1e-11)
+        for changed in (None, 8):
+            with self.subTest(tokens=changed), self.assertRaisesRegex(Refused, "changes token numbers"):
+                self.plan(Decoder)
+
+    def test_reshaped_token_table(self):
+        import numpy as np
+
+        class Decoder(tiny_file._Decoder):
+            def port(self, name, shape, kind=TYPE.FLOAT32):
+                x = super().port(name, shape, kind)
+                if name != "tokens":
+                    return x
+                g = self.g
+                table = g.reshape(g.tensor([len(ids), 1], kind, data=ids.tobytes()), len(ids))
+                return g.add(OP.GATHER, [table, x], shape, kind, options="GatherOptions")
+
+        ids = np.arange(tiny_file.VOCABULARY, dtype="<i4")
+        self.assertLess(self.plan(Decoder).proved_old, 1e-11)
+        ids[128], ids[130] = ids[130], ids[128]
+        with self.assertRaisesRegex(Refused, "changes token numbers"):
+            self.plan(Decoder)
+
+    def test_wrapped_token_substitution(self):
+        lookup = tiny_file._Graph.look_up
+
+        def changed(g, tokens, count, width):
+            if count == (1 if vectors else 4):
+                shape = g.shapes[tokens]
+                ids = list(range(tiny_file.VOCABULARY))
+                ids[13] = 10
+                tokens = g.add(OP.GATHER, [g.ints(*ids), tokens], shape, TYPE.INT32, options="GatherOptions")
+                if cut:
+                    tokens = g.add(OP.SLICE, [tokens, g.reshape(g.ints(0, 0), 2), g.ints(*shape)], shape, TYPE.INT32)
+                else:
+                    tokens = g.add(OP.ADD, [tokens, g.ints(0)], shape, TYPE.INT32, options="AddOptions")
+            return lookup(g, tokens, count, width)
+
+        for vectors in (False, True):
+            for cut in (False, True):
+                with self.subTest(vectors=vectors, cut=cut), mock.patch.object(tiny_file._Graph, "look_up", changed):
+                    tiny_file.write_tiny_file(self.old, vectors=vectors, cache=64, prompts=(16, 4))
+                    with self.assertRaisesRegex(Refused, "changes token numbers"):
+                        rewrite.Rewrite(self.old, ["input.tokens" if vectors else "attention.two_products"])
+
+    def test_unchanged_tokens(self):
+        class Decoder(tiny_file._Decoder):
+            def port(self, name, shape, kind=TYPE.FLOAT32):
+                x = super().port(name, shape, kind)
+                if name != "tokens":
+                    return x
+                g = self.g
+                if self.tokens == 32:
+                    start = g.reshape(g.ints(0, 0), 2)
+                    size = g.add(OP.SUB, [g.ints(0, 0), g.ints(1, 1)], [2], kind, options="SubOptions")
+                    return g.add(OP.SLICE, [x, start, size], shape, kind)
+                if self.tokens == 8:
+                    return g.add(OP.TRANSPOSE, [x, g.ints(1, 0)], shape[::-1], kind)
+                return g.add(OP.ADD, [x, g.ints(offset)], shape, kind, options="AddOptions")
+
+        offset = 0
+        self.assertLess(self.plan(Decoder).proved_old, 1e-11)
+        offset = 1
+        with self.assertRaisesRegex(Refused, "signature decode, difference"):
+            self.plan(Decoder)
+
+    def test_unused_rounding(self):
+        class Decoder(tiny_file._Decoder):
+            def build(self, signature):
+                super().build(signature)
+                if self.tokens == 8:
+                    g = self.g
+                    x = g.sub.operators[-1].outputs[0]
+                    half = g.add(OP.CAST, [x], g.shapes[x], TYPE.FLOAT16, options="CastOptions", inDataType=TYPE.FLOAT32, outDataType=TYPE.FLOAT16)
+                    g.reshape(half, self.t, self.s["hidden"])
+
+        self.assertLess(self.plan(Decoder).proved_old, 1e-11)
+
+    def test_separate_embedder(self):
+        lookup = tiny_file._Graph.look_up
+
+        def changed(g, tokens, count, width):
+            if count != 1:
+                return lookup(g, tokens, count, width)
+            if change == "numbers":
+                ids = list(range(tiny_file.VOCABULARY))
+                ids[13] = 10
+                tokens = g.add(OP.GATHER, [g.ints(*ids), tokens], g.shapes[tokens], TYPE.INT32, options="GatherOptions")
+            x = lookup(g, tokens, count, width)
+            half = g.add(OP.CAST, [x], g.shapes[x], TYPE.FLOAT16, options="CastOptions", inDataType=TYPE.FLOAT32, outDataType=TYPE.FLOAT16)
+            if change == "rounding":
+                return g.add(OP.CAST, [half], g.shapes[x], TYPE.FLOAT32, options="CastOptions", inDataType=TYPE.FLOAT16, outDataType=TYPE.FLOAT32)
+            return x
+
+        for change, reason in (("numbers", "changes token numbers"), ("rounding", "rounds intermediate"), ("unused", None)):
+            with self.subTest(change=change), mock.patch.object(tiny_file._Graph, "look_up", changed):
+                tiny_file.write_tiny_file(self.old, vectors=True, cache=64, prompts=(16, 4))
+                if reason:
+                    with self.assertRaisesRegex(Refused, f"decode_embedder.*{reason}"):
+                        rewrite.Rewrite(self.old, ["input.tokens"])
+                else:
+                    self.assertTrue(rewrite.Rewrite(self.old, ["input.tokens"]).takes_tokens_now("decode"))
+
+    def test_rounding_in_the_copied_front(self):
+        from fast import accounted
+        from test_front import WIDE, wide_vectors, with_picture
+
+        cut = tiny_file._Graph.slice
+
+        def rounded(g, x, begin, size):
+            y = cut(g, x, begin, size)
+            if begin == [0, 0, 0] and g.shapes[x][-1] > size[-1]:
+                for a, b in ((TYPE.FLOAT32, TYPE.FLOAT16), (TYPE.FLOAT16, TYPE.FLOAT32)):
+                    y = g.add(OP.CAST, [y], size, b, options="CastOptions", inDataType=a, outDataType=b)
+            return y
+
+        with mock.patch.multiple(tiny_file, _Decoder=with_picture(), _embedder=wide_vectors), mock.patch.object(tiny_file._Graph, "slice", rounded):
+            tiny_file.write_tiny_file(self.old, **WIDE, cache=64, prompts=(16, 4))
+        old = rewrite.opened(self.old)
+        self.assertIn("CAST", old.front.kinds)
+        with self.assertRaisesRegex(Refused, "rounds intermediate"):
+            accounted.check(old.model)
+
+    def test_rounding_in_one_prompt(self):
+        def rounded(g, x):
+            for a, b in ((TYPE.FLOAT32, TYPE.FLOAT16), (TYPE.FLOAT16, TYPE.FLOAT32)):
+                x = g.add(OP.CAST, [x], g.shapes[x], b, options="CastOptions", inDataType=a, outDataType=b)
+            return x
+
+        class Decoder(tiny_file._Decoder):
+            def cache(self, name, new, shape, axis):
+                if self.t == 8 and name == "kv_cache_v_0":
+                    g = self.g
+                    new = g.mul(rounded(g, g.mul(new, g.floats(2.0**-power, []))), g.floats(2.0**power, []))
+                return super().cache(name, new, shape, axis)
+
+        class Ordinary(tiny_file._Decoder):
+            def angles(self):
+                self.mask = rounded(self.g, self.mask)
+                super().angles()
+                self.cos = rounded(self.g, self.cos)
+                self.sin = self.g.mul(self.sin, rounded(self.g, self.g.floats(1, [])))
+
+        for power in (0, 28):
+            with self.subTest(power=power), self.assertRaisesRegex(Refused, "prefill_8.*16 bits"):
+                self.plan(Decoder)
+        self.assertLess(self.plan(Ordinary).proved_old, 1e-11)
+
     def test_refused_by_name(self):
         state = dict(norm="0.post_norm")
         for name, kind, how in (

@@ -15,6 +15,7 @@ LiteRT-LM 0.21.0 puts the start token that a file names in front of a first text
 marks of their chat very unlikely. With --front "TEXT" the beginning of a chat stands right in front of every piece, for both files
 the same.
 """
+import codecs
 import hashlib
 import json
 import math
@@ -82,17 +83,70 @@ def with_pieces(about, pieces, found):
     return about | {"pieces": rows}
 
 
+class InvalidRun(Unusable):
+    """Even completed replies from this worker cannot be used."""
+
+
+def changed(path):
+    return InvalidRun(f"{path} changed or became unreadable. The run did not finish. Try again with a stable file and a new output name.")
+
+
+def model_stamp(path):
+    try:
+        info = os.stat(path)
+    except OSError:
+        raise changed(path) from None
+    return info.st_size, info.st_mtime_ns
+
+
+def unchanged(path, stamp):
+    if stamp is not None and model_stamp(path) != stamp:
+        raise changed(path)
+
+
+def model_digest(path, stamp):
+    from .pack import digest_of
+
+    try:
+        digest = digest_of(path)
+    except OSError:
+        raise changed(path) from None
+    unchanged(path, stamp)
+    return digest
+
+
+class RuntimeLog:
+    def __init__(self, path):
+        self.path, self.offset, self.tail = path, 0, ""
+        self.decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        self.failure = None
+
+    def check(self):
+        from .check_answers import broken_kernel
+
+        with self.path.open("rb") as stream:
+            stream.seek(self.offset)
+            said = self.decoder.decode(stream.read())
+            self.offset = stream.tell()
+        text = self.tail + said
+        self.tail = text[-32:]  # Longer than any of the kernel diagnostic prefixes.
+        if fault := broken_kernel(text):
+            self.failure = InvalidRun(f"The run did not finish because {fault}. Try again with --cpu and a new output name.")
+            raise self.failure
+        return said
+
+
 def read(path, pieces, cpu=False, floats32=False, threads=8, front=""):
     """The reading of a file as a dict. `front` stands in front of every piece."""
     import importlib.metadata
 
     from .check_answers import _adapter, _own_process
     from .check_original import error_line
-    from .pack import digest_of
     from .pieces import digest
 
+    stamp = model_stamp(path)
     about = {
-        "format": FORMAT, "file": Path(path).name, "bytes": os.path.getsize(path), "sha256": digest_of(path), "bits": bits_of(path),
+        "format": FORMAT, "file": Path(path).name, "bytes": stamp[0], "sha256": model_digest(path, stamp), "bits": bits_of(path),
         "runtime": f"LiteRT-LM {importlib.metadata.version('litert-lm-api')}", "backend": "cpu" if cpu else "gpu", "floats": floats_of(path, floats32),
         "pieces_sha256": digest(pieces), "in_front": front,
     }
@@ -101,23 +155,31 @@ def read(path, pieces, cpu=False, floats32=False, threads=8, front=""):
         given, log = Path(folder, "pieces.json"), Path(folder, "log.txt")
         given.write_text(json.dumps([p | {"given": front + p["given"]} for p in pieces]), encoding="utf-8")
         command = [sys.executable, "-m", __name__, str(Path(path).absolute()), str(given), about["backend"], str(int(floats32)), str(threads), folder]
+        unchanged(path, stamp)
+        diagnostics, messages = RuntimeLog(log), []
         with open(log, "wb") as errors, _own_process(command, stdout=subprocess.PIPE, stderr=errors, text=True, cwd=Path(__file__).resolve().parents[1]) as process:
             for line in process.stdout:
                 if line.startswith("{"):
+                    messages.append(diagnostics.check())
+                    unchanged(path, stamp)
                     x = json.loads(line)
+                    if "opened" in x:
+                        continue
                     if "new_engine" in x:
                         about["new_engine_for_every_piece"] = x["new_engine"]
                     else:
                         found[x["id"]] = x["front"], x["rest"], x["scores"]
                         progress.part(f"piece {len(found)} of {len(pieces)}")
             code = process.wait()
-        said = log.read_text(encoding="utf-8", errors="replace")
+        messages.append(diagnostics.check())
+        said = "".join(messages)
+        unchanged(path, stamp)
     if code or len(found) != len(pieces):
         raise Unusable(f"the runtime did not read all pieces of {path}: {error_line(said)[:300]} (exit {code}, after {len(found)} of {len(pieces)} pieces)")
     return with_pieces(about | {"gpu": None if cpu else _adapter(said)}, pieces, found)
 
 
-def numbers_of(m, start, count):
+def numbers_of(m, start, count, least=0):
     """Rows of a stored matrix as 32-bit numbers."""
     codes = np.frombuffer(bytes(m.codes(start, count)), "u1").reshape(count, -1)
     if m.bits in (16, 32):
@@ -127,6 +189,8 @@ def numbers_of(m, start, count):
     for n in range(each):
         whole[:, n::each] = (codes << (8 - m.bits * (n + 1))).view("i1") >> (8 - m.bits)
     scales = np.frombuffer(bytes(m.scales(start, count)), "<f2" if m.scale_bits == 16 else "<f4").astype("f4").reshape(count, -1)
+    if least:
+        np.maximum(scales, least, out=scales)
     return (whole.reshape(count, scales.shape[1], -1) * scales[:, :, None]).reshape(count, -1)
 
 
@@ -145,6 +209,8 @@ def of_the_file(path):
     except Refused as why:
         raise Unusable(f"--plain reads the numbers of files that this tool knows, and not of {path}: {why}") from None
     c = old.config
+    if old.front is not None or c.given_rotation:
+        raise Unusable("--plain cannot run the operators before the layers in this file. Run read without --plain.")
     if c.linear_heads or c.mamba_heads or old.experts or not all(isinstance(m, (StoredMatrix, StoredRow)) for m in old.matrices.values()):
         raise Unusable("--plain knows models of attention and feed-forward layers alone")
     vectors = {name: m for name, m in old.matrices.items() if isinstance(m, StoredRow)}
@@ -176,10 +242,11 @@ def read_plainly(path, pieces, model=None, threads=8, front=""):
     from .check_original import in_own_process
     from .check_texts import chances
     from .find_model import find_model
-    from .pack import digest_of
     from .pieces import digest
 
+    stamp = model_stamp(path)
     cut, error = in_own_process(__name__, path, data=json.dumps([[front + p["given"], p["rest"]] for p in pieces]))
+    unchanged(path, stamp)
     if error:
         raise Unusable(f"the released runtime does not cut the pieces into tokens: {error}")
     room = min(TOKENS, File(path).decoder.slots())
@@ -194,11 +261,12 @@ def read_plainly(path, pieces, model=None, threads=8, front=""):
         about = {"file": source.in_words(), "bytes": None, "sha256": identity(source), "bits": None}
         decoder, rows, vectors = of_the_original(source.folder, room)
     else:
-        about = {"file": Path(path).name, "bytes": os.path.getsize(path), "sha256": digest_of(path), "bits": bits_of(path)}
+        about = {"file": Path(path).name, "bytes": stamp[0], "sha256": model_digest(path, stamp), "bits": bits_of(path)}
         decoder, rows, vectors = of_the_file(path)
     progress.step(f"the plain decoder reads {len(pieces)} pieces", progress.BY_SIZE)
     with ThreadPoolExecutor(threads) as pool:
         scores = chances(decoder, rows, vectors, [before + rest for _, before, rest in cut], pool, progress.part)
+    unchanged(path, stamp)
     about = {"format": FORMAT} | about | {"runtime": f"the plain decoder of fast.py {__version__}", "backend": "plain", "floats": "fp32", "gpu": None, "pieces_sha256": digest(pieces), "in_front": front}
     return with_pieces(about, pieces, {p["id"]: (of_tokens(before), of_tokens(rest), as_scores(s[len(before) - 1 :])) for p, (_, before, rest), s in zip(pieces, cut, scores, strict=True)})
 
@@ -281,6 +349,7 @@ def _main(path, pieces, backend, floats32, threads, folder):
         return {"id": piece["id"], "front": of_tokens(front), "rest": of_tokens(rest), "scores": as_scores(scores)}
 
     with open_engine() as engine:
+        print('{"opened": true}', flush=True)
         first, _, again = (score(engine, piece) for piece in (pieces[0], pieces[min(1, len(pieces) - 1)], pieces[0]))
         forgets = first["scores"] == again["scores"]  # does the engine know nothing of what it has read before?
         print(json.dumps({"new_engine": not forgets}), flush=True)
@@ -288,6 +357,7 @@ def _main(path, pieces, backend, floats32, threads, folder):
             print(json.dumps(score(engine, piece)), flush=True)
     for piece in [] if forgets else pieces:
         with open_engine() as engine:
+            print('{"opened": true}', flush=True)
             print(json.dumps(score(engine, piece)), flush=True)
 
 

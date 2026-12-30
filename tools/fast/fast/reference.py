@@ -8,6 +8,7 @@ import numpy as np
 from .basis import changed
 from .errors import Refused
 from .graph import erf, frequencies
+from .proof_math import sigmoid
 
 ACTIVATIONS = {"silu": lambda x: x / (1 + np.exp(-x)), "gelu": lambda x: 0.5 * x * (1 + erf(x / 2**0.5))}
 
@@ -33,13 +34,17 @@ def turn(x, cosine, sine):
     return np.concatenate([a * cosine - b * sine, b * cosine + a * sine, rest], axis=-1)
 
 
-def rotations(c, weight, positions, in_32_bits=False):
+def rotations(c, weight, positions, in_32_bits=False, stored=True):
     """Two pairs (cosine, sine) for these positions: by theta, and for the layers that turn by numbers of their own.
 
-    `in_32_bits`: the angle is rounded once, as a graph rounds it. At position 32,767 that moves a head by up to 0.002."""
+    `in_32_bits`: the angle is rounded once, as a graph rounds it. At position 32,767 that moves a head by up to 0.002.
+    `stored`: the frequencies and the gain are rounded before any arithmetic, as a graph stores them. A text is read without that before a
+    rounding: with it, some weights would be rounded otherwise than in earlier versions of this tool."""
 
     def computed(row, factor):
-        angle = positions[:, None].astype(np.float64) * np.asarray(row, np.float64)
+        row = np.asarray(row, np.float32 if stored else np.float64)
+        factor = float(np.float32(factor)) if stored else factor
+        angle = positions[:, None].astype(np.float64) * row
         angle = angle.astype(np.float32).astype(np.float64) if in_32_bits else angle
         return np.cos(angle) * factor, np.sin(angle) * factor
 
@@ -56,6 +61,8 @@ def before_a_text(c):
     """What the layers without an ordinary attention hold before the first token, as `history` of decoder() wants it."""
     from .gated_delta import KEY_WIDTH
 
+    if c.mamba_heads:
+        return lambda layer: (np.zeros((3, c.channels), "f4"), np.zeros((c.mamba_heads, c.state_size, c.mamba_width), "f4"))
     if not c.linear_heads:
         return lambda layer: np.zeros((c.conv_length - 1, c.hidden), "f4")
     return lambda layer: (np.zeros((c.conv_length - 1, c.channels), "f4"), np.zeros((c.linear_heads, KEY_WIDTH, c.linear_value), "f4"))
@@ -100,10 +107,12 @@ def linear_out(c, weight, p, y, projected, epsilon):
     return y.reshape(*projected.shape[:-1], -1) * ACTIVATIONS["silu"](weight(p + "z").times(z_input))
 
 
-def linear(c, weight, x, p, initial, epsilon, ends=None):
+def linear(c, weight, x, p, initial, epsilon, ends=None, proof=False):
     """Convolve the projected channels, then read the updated matrix of each value head. Its states are the rows of the convolution, and the matrices in
     front of the last token and behind it, or with `ends` {how many tokens were read: the matrices}."""
     from .gated_delta import update
+    if proof and len(x) > 16 and c.linear_value >= 64:
+        from .proof_math import corrections as update
 
     previous, state = initial
     rows, projected, inputs = linear_parts(c, weight, x, p, previous, epsilon)
@@ -118,10 +127,10 @@ def linear(c, weight, x, p, initial, epsilon, ends=None):
 
 
 def decoder(config, weight, h, positions, slots, allowed, keys, values, hidden=-np.inf, outside=None, given=None, between=None, in_32_bits=False, history=None, last_only=False,
-            attention=np.float64, ends=None, stand=None, batch=None):
+            attention=np.float64, ends=None, stand=None, batch=None, behind=None, by_layer=False, between_norm="norm", stored=True, proof=False):
     """Yield each layer's cache updates, including attention keys and values, convolution history, and recurrent state where applicable.
     With a batch, update caches in place and yield logits only for batch.read, possibly zero rows.
-    Otherwise yield logits for all input tokens, or just the final token with last_only=True.
+    Otherwise yield logits for all input tokens, or just the final ones: last_only=True for one, a number for so many.
 
     weight(name)  the stand-in of a matrix, or the numbers of a gain
     h             [tokens, hidden]
@@ -134,17 +143,21 @@ def decoder(config, weight, h, positions, slots, allowed, keys, values, hidden=-
     outside       what is added to the score of a slot outside the window of a layer; None: such a slot is one that may not be read
     given         cosine and sine [tokens, width] where the Config says that they come from outside
     between       {layer: [tokens, hidden]}, what is added to the hidden state behind a layer
-    in_32_bits    see rotations
+    between_norm  the original gain while reading text when the head has absorbed the final gain
+    in_32_bits, stored   see rotations
     attention     the kind of number that it is computed in; 32 bits are enough, and twice as fast, where nothing is compared
+    proof         allow blocked recurrence, tiled SiLU and shared large caches for the stand-in comparisons
     ends          see linear()
     stand         the positions of the tokens that the slots hold, where a slot has not the number of its token's position
     batch         a group of independent texts, with their own caches and positions, for ask
+    behind        by_layer      yield the hidden state after each layer too, so several texts can share one layer in memory
+    behind(layer, h) is called with the hidden state that a layer hands on: a draft model reads some of them
     """
     c, t = config, len(positions)
     epsilon = float(np.float32(c.norm_eps))
     unit = lambda x, name: norm(x, weight(name), epsilon, by_sum=c.mean_by_sum)
     stream = lambda x, name: norm(x, weight(name), epsilon, c.norm_groups, c.mean_by_sum, c.centered_norms)  # on the hidden state
-    by_theta, by_own = ([x.astype(attention) for x in pair] for pair in rotations(c, weight, positions, in_32_bits))
+    by_theta, by_own = ([x.astype(attention) for x in pair] for pair in rotations(c, weight, positions, in_32_bits, stored))
     heads = lambda x, n: x.reshape(t, n, c.head_dim).swapaxes(0, 1)
     h = h * c.embed_scale
     if batch is None:
@@ -153,17 +166,25 @@ def decoder(config, weight, h, positions, slots, allowed, keys, values, hidden=-
     for layer in range(c.layers):
         p = f"{layer}."
         x = h if c.norms_behind else stream(h, p + "in_norm")
+        if c.blocks and c.blocks[layer] == "-":
+            yield ()
+            up = weight(p + "up").times(x)
+            h = h + weight(p + "down").times(np.maximum(up, 0) ** 2)
+            del up
+            if behind:
+                behind(layer, h)
+            continue
         if c.mamba_heads and layer in c.conv_layers:
             from .mamba_step import plain
 
-            states, y = plain(c, weight, x, p, history(layer), epsilon)
+            states, y = plain(c, weight, x, p, history(layer), epsilon, ends, in_32_bits)
             if c.parallel_attention:
                 other = weight(p + "mo").times(y)
             else:
                 yield states
                 a = weight(p + "o").times(y)
         if c.linear_heads and layer in c.conv_layers:
-            states, y = linear(c, weight, x, p, history(layer), epsilon, ends) if batch is None else batch.linear(layer, x, p, epsilon)
+            states, y = linear(c, weight, x, p, history(layer), epsilon, ends, proof) if batch is None else batch.linear(layer, x, p, epsilon)
             yield states
             a = weight(p + "o").times(changed(weight, y, c.basis))
         elif layer in c.conv_layers and not c.mamba_heads:
@@ -197,7 +218,15 @@ def decoder(config, weight, h, positions, slots, allowed, keys, values, hidden=-
                 all_k, all_v = keys(layer, q * scale), values(layer)
                 all_k[:, slots], all_v[:, slots] = k, v
                 share = c.heads // c.kv_heads
-                scores = q * scale @ np.repeat(all_k, share, axis=0).swapaxes(1, 2)
+                # At the real cache boundary a single repeated array can take
+                # a gigabyte. Broadcast each key head over its group of queries.
+                # The reductions still cover the full head width and every slot.
+                grouped = proof and share > 1 and all_k.nbytes >= 16 << 20
+                if grouped:
+                    q = q.reshape(c.kv_heads, share, t, c.head_dim)
+                    scores = q * scale @ all_k[:, None].swapaxes(-1, -2)
+                else:
+                    scores = q * scale @ np.repeat(all_k, share, axis=0).swapaxes(1, 2)
                 if layer not in c.window_layers:
                     scores = np.where(allowed, scores, hidden)
                 elif c.position_window:
@@ -207,7 +236,9 @@ def decoder(config, weight, h, positions, slots, allowed, keys, values, hidden=-
                 else:
                     scores = np.where(allowed, scores, hidden) + np.where(near, 0.0, outside)
                 scores = np.exp(scores - scores.max(-1, keepdims=True))
-                a = scores / scores.sum(-1, keepdims=True) @ np.repeat(all_v, share, axis=0)
+                a = scores / scores.sum(-1, keepdims=True) @ (all_v[:, None] if grouped else np.repeat(all_v, share, axis=0))
+                if grouped:
+                    a = a.reshape(c.heads, t, c.head_dim)
             if c.head_gates:
                 a = a / (1 + np.exp(-weight(p + "head_gate").times(x))).T[:, :, None]
             a = a.swapaxes(0, 1).reshape(t, -1)
@@ -217,12 +248,19 @@ def decoder(config, weight, h, positions, slots, allowed, keys, values, hidden=-
             if c.parallel_attention:
                 a = a + other
         h = h + (stream(a, p + "attn_post_norm") if c.norms_behind or c.extra_norms else a)
+        if c.blocks:
+            if behind:
+                behind(layer, h)
+            continue
         if not c.side_by_side:
             x = h if c.norms_behind else stream(h, p + "post_norm")
         x = changed(weight, x, c.basis)
         if layer not in c.expert_layers or layer in c.shared_layers:
             gate = weight(p + "gate").times(x)
-            y = ACTIVATIONS[c.activation](gate * c.gate_scale if c.mamba_heads else gate) * weight(p + "up").times(x)
+            scaled = gate * c.gate_scale if c.mamba_heads else gate
+            active = sigmoid(scaled, silu=True) if proof and c.activation == "silu" else ACTIVATIONS[c.activation](scaled)
+            y = active * weight(p + "up").times(x)
+            del scaled, active
             a = weight(p + "down").times(changed(weight, y, c.basis))
         if layer in c.expert_layers:
             chosen = weight(p + "moe")(x)
@@ -235,9 +273,15 @@ def decoder(config, weight, h, positions, slots, allowed, keys, values, hidden=-
             a *= c.down_scale
         h = h + (stream(a, p + "ffn_post_norm") if c.norms_behind or c.extra_norms else a)
         if layer in c.norms_between:
-            h = stream(h, "norm")
+            h = stream(h, between_norm)
+            if c.back_between:
+                h = h + weight("back").times(h)
         if layer in c.vectors_between:
             h = h + between[layer]
+        if by_layer:
+            yield h
+        if behind:
+            behind(layer, h)
         # Many of these steps may wait side by side at the keys of the next layer. What only this layer needed must not wait with them.
         gate = y = scores = all_k = all_v = q = k = v = x = a = None
     # A proof compares the last row. The others can take gigabytes for a long prompt.
@@ -246,7 +290,7 @@ def decoder(config, weight, h, positions, slots, allowed, keys, values, hidden=-
         if not len(h):
             yield np.empty((0, c.vocab), "f4")
             return
-    h = stream(h[-1:] if last_only else h, "norm")
-    if c.back:
+    h = stream(h[-int(last_only):] if last_only else h, "norm")
+    if c.back_at_head:
         h = h + weight("back").times(h)
     yield weight("head").times(changed(weight, h, c.basis)) * c.logit_scale

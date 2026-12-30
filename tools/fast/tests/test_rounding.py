@@ -13,11 +13,12 @@ import numpy as np
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE.parent), str(HERE)]
 import wrong_files  # noqa: E402
-from test_original import tensors, write_original  # noqa: E402
+from test_original import run_model, tensors, write_original  # noqa: E402
 
-from fast.check_file import File  # noqa: E402
+from fast.check_file import File, matrices  # noqa: E402
 from fast.check_rounding import compare_with_original  # noqa: E402
 from fast.hf_config import TYPES  # noqa: E402
+from fast.quantize import LEAST_BLOCK_SCALE  # noqa: E402
 
 
 class Rounding(unittest.TestCase):
@@ -67,6 +68,28 @@ class Rounding(unittest.TestCase):
                 line = compare_with_original(File(wrong), original, 2)
                 self.assertFalse(line.passed, line.sentence)
                 self.assertIn("down of layer 1 is not the original's", line.sentence)
+
+    def test_rows_of_small_numbers(self):
+        """A GPU that computes in 16 bits raises a scale below 2^-14, and then the whole row is too long. So no row of a new file has one, and its codes fit the scale that it has."""
+        names = {"up": "model.layers.1.mlp.up_proj.weight", "embed": "model.embed_tokens.weight"}
+        weights = tensors("qwen2")
+        for name in names.values():
+            weights[name] = weights[name] / np.abs(weights[name]).max()
+            weights[name][3] *= 1e-7
+            weights[name][5] *= 2e-3
+        original = self.folder / "small_rows"
+        original.mkdir()
+        write_original(original, "qwen2", weights)
+        for words in (("--bits", "8"), ("--bits", "4")):
+            with self.subTest(words=words):
+                new = self.folder / f"small_rows_{words[1]}.litertlm"
+                code, said = run_model(original, new, *words)
+                self.assertEqual(code, 0, said)
+                file = File(new)
+                line = compare_with_original(file, original, 2)
+                self.assertTrue(line.passed, line.sentence)
+                scales = np.concatenate([m.scales.ravel() for _, m in matrices(file.decoder, "decode") if m.bits <= 8])
+                self.assertEqual(scales.min(), LEAST_BLOCK_SCALE)
 
     def test_another_original(self):
         """One tensor of the original is another one than when the file was made: each kind of tensor shows."""

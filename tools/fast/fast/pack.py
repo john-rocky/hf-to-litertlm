@@ -26,6 +26,7 @@ from litert_lm_builder import tflite_schema_py_generated as tfl
 from litert_lm_builder.runtime.proto.embedding_metadata_pb2 import EmbeddingMetadata
 from litert_lm_builder.runtime.proto.llm_metadata_pb2 import LlmMetadata
 
+from . import progress
 from .container import HEADER_AT, KIND, KIND_NAMES, MAGIC
 from .errors import Refused, Unusable
 from .forms import OLDEST_RUNTIME, version
@@ -37,7 +38,9 @@ VERSION = 1, 9, 0  # of the container: the one that knows sections of weights
 PAGE = 16384  # a section begins at a multiple of this
 ALIGN = 64  # and a matrix inside the section of weights at a multiple of this
 RUN = 1 << 26  # bytes that are held in memory at once
-MADE = "made_by", "made_from", "made_with"  # the notes of a new file about its making, written by origin.py
+ORIGIN = "made_by", "made_from", "made_with"
+GRAPH = "graph_made_with"
+MADE = *ORIGIN, GRAPH
 FIRST_ID = 1 << 31  # outside weights are numbered from here
 JOINED = {"qkv": ("q", "k", "v"), "gu": ("gate", "up"), "qkv_bias": ("q_bias", "k_bias", "v_bias"),
           "zba": ("z", "b", "a"), "ba": ("b", "a")}
@@ -72,9 +75,24 @@ class Builder(flatbuffers.Builder):
 
 
 def packed(item, identifier=None):
-    b = Builder()
-    b.Finish(item.Pack(b), file_identifier=identifier)
+    try:
+        b = Builder()
+        b.Finish(item.Pack(b), file_identifier=identifier)
+    except flatbuffers.builder.BuilderSizeError:
+        raise Refused("The graph exceeds the 2 GiB limit. Try fewer prompt graphs or larger blocks of weights per scale.") from None
     return bytes(b.Output())
+
+
+def scale_layout(m):
+    """The delegate refuses a block scale tensor with just one block per row."""
+    return (0, 32) if m.block and m.block == m.shape[1] else (m.block, m.scale_bits)
+
+
+def packed_scales(m, start, count):
+    scales = m.scales(start, count)
+    if m.scale_bits == 16 and scale_layout(m)[1] == 32:
+        return np.frombuffer(scales, "<f2").astype("<f4").tobytes()
+    return scales
 
 
 class Weight:
@@ -87,7 +105,7 @@ class Weight:
         if not names or any(n not in matrices for n in names):
             raise Unusable(f"the graph asks for the weight {name}, which the model does not have")
         self.parts = [matrices[n] for n in names]
-        self.schemes = {(m.bits, m.block, m.scale_bits) for m in self.parts}
+        self.schemes = {(m.bits, *scale_layout(m)) for m in self.parts}
         self.is_row = role not in ("a", "b", "ba") and all(m.shape[0] == 1 for m in self.parts)
         widths = {m.shape[1] for m in self.parts}
         if len(self.schemes) != 1 or (len(widths) != 1 and not self.is_row):
@@ -108,7 +126,7 @@ class Weight:
                 yield m.codes(start, min(rows, m.shape[0] - start))
 
     def scales(self):
-        return b"".join(bytes(m.scales(0, m.shape[0])) for m in self.parts)
+        return b"".join(bytes(packed_scales(m, 0, m.shape[0])) for m in self.parts)
 
 
 class Scales:
@@ -228,14 +246,15 @@ class Binder:
             return
         # A four-row history has one row too many for a four-tap filter. Keep the whole
         # history, with zero weight on the oldest row, in both the CPU and GPU operators.
-        if name.endswith(".filter") and w.is_row and shape[1] == 5 and w.shape[1] == 4 * shape[-1]:
+        if name.endswith(".filter") and w.is_row and shape[1:-1] in ((5,), (5, 1), (1, 5)) and w.shape[1] == 4 * shape[-1]:
             tensor.buffer = self.buffer((w.identity, "extended"), lambda: bytes(4 * shape[-1]) + b"".join(w.codes()))
             tensor.name = name
             return
         filter_shape = name.endswith(".filter") and w.is_row and len(shape) in (3, 4) and shape[0] == 1
         if filter_shape:
-            filter_shape = shape[2:-1] in ((), (1,)) and shape[1] * shape[-1] == w.shape[1]
-        one_axis = w.is_row and max(shape) == math.prod(shape) == w.shape[1]  # a row of numbers stays in its order, whichever axis it lies on
+            filter_shape = (len(shape) == 3 or 1 in shape[1:-1]) and math.prod(shape) == w.shape[1]
+        # A row of numbers stays in its order, whichever axis it lies on. The gains of a draft model's heads lie on two: one row for each head of each layer.
+        one_axis = w.is_row and math.prod(shape) == w.shape[1] and (max(shape) == w.shape[1] or name == "draft.kn")
         if shape != w.shape and not filter_shape and not one_axis:
             raise Unusable(f"the graph wants {name} as {list(shape)}, and the model has {list(w.shape)}")
         if w.bits == 16:
@@ -292,13 +311,8 @@ class Binder:
         return self.buffers[w.identity]
 
     def scale(self, graph, tensor, w):
-        q = tensor.quantization
         if not w.block:
-            row = np.frombuffer(w.scales(), "<f4" if w.scale_bits == 32 else "<f2").astype("<f4")  # 16 bits fit into 32 exactly
-            q.scale = row
-            if w.bits != 2 or any(getattr(m, "zeros", True) for m in w.parts):
-                q.zeroPoint = np.zeros(w.shape[0], "<i8")
-            return
+            return row_scales(tensor, w)
         if w.bits == 2 and getattr(w.parts[0], "external_scales", False):
             block_scale(graph, tensor, w, external=self.place(Scales(w)))
         else:
@@ -334,10 +348,19 @@ class Binder:
         yield from self.tail.pieces()
 
 
+def row_scales(tensor, w):
+    q = tensor.quantization
+    q.scale = np.frombuffer(w.scales(), "<f4" if w.scale_bits == 32 else "<f2").astype("<f4")
+    if w.bits != 2 or any(getattr(m, "zeros", True) for m in w.parts):
+        q.zeroPoint = np.zeros(w.shape[0], "<i8")
+
+
 def block_scale(graph, tensor, w, buffer=0, *, external=0):
     """A separate tensor of scales, shared by all signatures through its buffer."""
     q = tensor.quantization
     name = tensor.name.decode() if isinstance(tensor.name, bytes) else tensor.name
+    if not name:
+        name = f"tensor {graph.tensors.index(tensor)}"
     s = tfl.TensorT()
     s.name, s.type, s.hasRank = name + "_scales", STORED[w.scale_bits], True
     s.shape = np.array([w.shape[0], w.shape[1] // w.block], "<i4")
@@ -417,25 +440,32 @@ def write_file(path, graph, matrices, sections, items=None, at=None, system=None
     return write_sections(path, parts, system)
 
 
-def file_parts(graph, matrices, sections, items, at, elsewhere, describe, runtime):
+def file_parts(graph, matrices, sections, items, at, elsewhere, describe, runtime, weight_notes=None):
     """The sections ready to write, with the matrices joined as the graph asks for them."""
-    items = dict(items or {"model_type": "tf_lite_prefill_decode"})
+    items = dict(items or {})
+    items.setdefault("model_type", "tf_lite_prefill_decode")
     bound = Binder(graph, matrices, elsewhere)
     if describe:
         describe(bound.model)
     parts = [(kind, dict(notes), lambda d=with_oldest_runtime(kind, data, runtime): (d,)) for kind, notes, data in sections]
     own = [("TFLiteModel", items, bound.graph)]
+    notes = {k: v for k, v in (weight_notes or {}).items() if k not in ("sha256", "model_type")}
     if bound.weights.chunks:
-        own.append(("TFLiteWeights", {"model_type": items["model_type"]}, bound.weights.pieces))
+        own.append(("TFLiteWeights", notes | {"model_type": items["model_type"]}, bound.weights.pieces))
+    else:
+        controls = {"model_type", "backend_constraint", "prefer_activation_type", "model_spread", "model_rounding", "nemotron_h"}
+        for key, value in notes.items():
+            if key.lower() not in controls:
+                items.setdefault(key, value)
     at = len(parts) if at is None else at
     parts[at:at] = own
     return parts
 
 
-def write_sections(path, parts, system=None, container_version=VERSION):
+def write_sections(path, parts, system=None, container_version=VERSION, *, keep_notes=()):
     """Writes any sections, [(kind, notes, function that gives the data piece by piece)], and returns {"bytes": size, "sha256": hash}.
 
-    Every section gets the note sha256, and the file an id that follows from its content."""
+    The file gets an id from the section hashes. Each section gets a sha256 note unless its index is in keep_notes."""
     if os.path.exists(path):
         raise Unusable(f"{path} is there already; this tool never writes over a file")
     part = f"{path}.part"
@@ -457,6 +487,9 @@ def write_sections(path, parts, system=None, container_version=VERSION):
                 table.append((kind, {**notes, "sha256": digest.hexdigest()}, begin, f.tell()))
                 begin = -(-f.tell() // PAGE) * PAGE
             system = stamped(system or {}, table)
+            for index in keep_notes:
+                kind, _, start, end = table[index]
+                table[index] = (kind, parts[index][1], start, end)
             data = head(system, table)
             if HEADER_AT + len(data) > PAGE:
                 raise Unusable("the header of the new file is too long")
@@ -466,13 +499,17 @@ def write_sections(path, parts, system=None, container_version=VERSION):
             end = max([PAGE, *(stop for *_, stop in table)])
             if f.seek(0, os.SEEK_END) < end:  # the last part is empty, or there is none
                 f.truncate(end)
+    except BaseException as e:
+        os.remove(part)
+        if isinstance(e, OSError):
+            raise Unusable(f"{path} can not be written: {e}") from None
+        raise
+    try:
         give_name(part, path)
     except OSError as e:
         raise Unusable(f"{path} can not be written: {e}") from None
-    finally:
-        if os.path.exists(part):
-            os.remove(part)
-    return {"bytes": os.path.getsize(path), "sha256": digest_of(path)}
+    with progress.during("hashing the new file"):
+        return {"bytes": os.path.getsize(path), "sha256": digest_of(path)}
 
 
 def need_room(path, size, for_test=0):
@@ -492,9 +529,28 @@ def give_name(old, new):
     except FileExistsError:
         raise Unusable(f"{new} is there already; this tool never writes over a file") from None
     except OSError:  # a disk that has no second names
-        if os.path.exists(new):
-            raise Unusable(f"{new} is there already; this tool never writes over a file") from None
-        os.rename(old, new)
+        from . import interrupted
+
+        out = reservation = None
+        try:
+            with interrupted.reserving():
+                try:
+                    out = open(new, "xb")
+                except FileExistsError:
+                    raise Unusable(f"{new} is there already; this tool never writes over a file") from None
+                with out as stream:
+                    reservation = os.fstat(stream.fileno())
+            os.replace(old, new)
+        except BaseException:
+            # A signal can arrive after replace has moved the finished file.
+            if out is not None:
+                try:
+                    current = os.lstat(new)
+                    if not current.st_size and (reservation is None or os.path.samestat(reservation, current)):
+                        os.remove(new)
+                except FileNotFoundError:
+                    pass
+            raise
     else:
         os.remove(old)
 

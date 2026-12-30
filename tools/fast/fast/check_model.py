@@ -13,9 +13,9 @@ from pathlib import Path
 import numpy as np
 
 from .check import tell_lines
-from .check_file import File, layers, tables
+from .check_file import File, tables
 from .check_logits import Comparison, slots_first
-from .check_rounding import product_places, stored_by_place
+from .check_rounding import model_places, stored_by_place
 from .check_run import look_up, multiply
 from .reference import before_a_text, decoder
 
@@ -49,16 +49,16 @@ class AgainstTheOriginal(Comparison):
             numbers = Numbers(self.new, self.original, pool, [*ends, *range(size, n)])
             *caches, scores = decoder(
                 c, numbers, numbers.vectors(tokens), positions, np.arange(n), np.tri(n, dtype="?"), lambda layer, q: empty.copy(), lambda layer: empty.copy(), in_32_bits=True,
-                history=before_a_text(c), ends=self._ends(n) if c.linear_heads else None, stand=positions,
+                history=before_a_text(c), ends=self._ends(n) if c.linear_heads or c.mamba_heads else None, stand=positions,
             )
-        states = {name: x for layer in c.conv_layers for name, x in (zip(c.states(layer), caches[layer]) if c.linear_heads else [(f"kv_cache_c_{layer}", caches[layer])])}
+        states = {name: x for layer in c.conv_layers for name, x in (zip(c.states(layer), caches[layer]) if c.linear_heads or c.mamba_heads else [(f"kv_cache_c_{layer}", caches[layer])])}
         rows = {}
         for layer, pair in enumerate(caches):
             if layer in c.conv_layers:
                 continue
             for part, x in zip("kv", pair):
                 name = f"kv_cache_{part}_{layer}"
-                shape = slots_first(np.empty(programs["decode"].port(name)[1], "?"), programs["decode"].slots).shape[1:]
+                shape = slots_first(np.empty(programs["decode"].port(name)[1], "?"), programs["decode"].slots, name, self.new).shape[1:]
                 rows[name] = x.swapaxes(0, 1).astype("f4").reshape(n, *shape)
         self.text.cache = {name: x[:size] for name, x in rows.items()}
         behind = {}
@@ -84,7 +84,7 @@ class Numbers:
     def __init__(self, file, original, pool, wanted):
         self.original, self.pool, self.wanted = original, pool, wanted
         self.table, self.parts, stored = tables(file)[0], {}, stored_by_place(file.decoder, "decode")
-        for layer, parts, place in product_places(layers(file.decoder), "back" in original.weights):
+        for layer, parts, place in model_places(original.config):
             first = 0
             for part in parts:
                 name = part if layer is None else f"{layer}.{part}"
@@ -101,7 +101,7 @@ class Numbers:
     def __call__(self, name):
         if name in self.parts:
             return Part(self, name)
-        if name.endswith(("q_bias", "k_bias", "v_bias")):
+        if name.endswith((".q_bias", ".k_bias", ".v_bias")):
             return np.float32(0)  # the products hold it already
         return np.frombuffer(self.original.vectors[name].codes(0, 1), "<f4")
 

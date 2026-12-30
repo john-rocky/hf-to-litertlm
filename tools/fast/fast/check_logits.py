@@ -1,9 +1,7 @@
 """Two lines of the test: do both files compute the same, and would this comparison notice a wrong one?
 
-The old file reads a text: some ordinary sentences, then random tokens. That gives a filled cache, and the scores behind some of its
-positions. The new file then answers single questions from this cache: every prompt graph reads its part of the text once from the
-start and once behind other tokens, and the graph for one token runs at the start, in the middle, at the end of the text and in the
-last slot of the cache. The slots behind the position in question hold the rest of the text, which the mask has to hide.
+The old file fills a cache with ordinary text and random tokens. The new prompt graphs read from the start and behind other tokens
+where they fit. Decode runs at the start, middle, end and last slot. The mask must hide later tokens already in the cache.
 
 The control asks one of these questions again with a wrong copy of the new graph: in one matrix the scales of every second row are
 1 % too large. If all of them were, a model with a norm behind this matrix would divide the fault out again. Where even this copy
@@ -93,7 +91,7 @@ class Text:
                 state[len(state) - len(rows) :] = rows
             return value
         if name in self.cache:
-            slots_first(value, question.program.slots)[: len(self.cache[name])] = self.cache[name]
+            slots_first(value, question.program.slots, name, question.program.graph.file)[: len(self.cache[name])] = self.cache[name]
         return value
 
     def separate(self, program, d, values):
@@ -127,9 +125,11 @@ def history(cache):
     return cache[0].T if cache.shape[1] > cache.shape[2] else cache[0]
 
 
-def slots_first(cache, slots):
+def slots_first(cache, slots, name="", file=None):
     """The same cache with its slots as the first dimension, whatever the order in the file."""
     axes = [axis for axis, n in enumerate(cache.shape) if n == slots]
+    if len(axes) > 1 and cache.ndim == 4 and getattr(file, "made_here", False):
+        axes = [i for i, part in enumerate("kv", 2) if i in axes and name.startswith(f"kv_cache_{part}_")]
     if len(axes) != 1:
         raise Refused(f"a cache of the shape {list(cache.shape)}: these checks can not tell its {slots} slots from the rest.")
     return np.moveaxis(cache, axes[0], 0)
@@ -223,7 +223,7 @@ def _run(question, d, text, threads, on_cache, on_attention, branches):
                     question.rows[name] = rows.copy()
                 on_cache(question, name, old, new)
                 continue
-            on_cache(question, name, *(slots_first(cache, program.slots) for cache in (before[name], after)))
+            on_cache(question, name, *(slots_first(cache, program.slots, name, program.graph.file) for cache in (before[name], after)))
 
 
 def _multiply(jobs, pool, wrong_matrix, branches):
@@ -296,10 +296,8 @@ class Comparison:
         self.programs = {file: self._programs(file, prompts[file], slots[file]) for file in (old, new)}
         self.slots, self.reach = slots, {file: min(p.reach() for p in self.programs[file].values()) for file in (old, new)}
         self.last = min(*slots.values(), self.reach[old]) - 1
-        # Every prompt graph of the new file runs from the start, and once more behind other tokens.
         self.places = sorted({(at, name) for name, count in prompts[new].items() for at in (0, self.size - count)})
-        self.counts = prompts
-        self.prompt_fallback = False
+        self.counts, self.prompt_fallback = prompts, False
         self.rows = min(m.rows for file in (old, new) for m in tables(file))
         tokens = np.random.default_rng(0).integers(0, self.rows, self.size)
         ordinary = ordinary_tokens(old, min(ORDINARY, self.size * 5 // 8))
@@ -360,7 +358,8 @@ class Comparison:
         short = _place_holder(slots) and self.size + 64 < slots
         room = min(prompts.values()) if any(n.startswith(RUNNING) for n in file.decoder.ports("decode")[0]) else 0
         length = min(self.size + max(64, room), slots) if short else slots
-        cache = file.decoder.subgraph("decode").tensors[next(i for n, i in file.decoder.ports("decode")[0].items() if n.startswith("kv_cache_k_"))].shape
+        sub = file.decoder.subgraph("decode")
+        cache = next((sub.tensors[i].shape for n, i in file.decoder.ports("decode")[0].items() if n.startswith("kv_cache_k_")), ())
         while short and length in cache:
             length += 1
         programs = {name: Program(file.decoder, name, length) for name in [*prompts, "decode"]}
@@ -384,8 +383,10 @@ class Comparison:
                 return Line(False, f"{sentence}. {DECODE_READ}" if self.prompt_fallback else sentence), Line(False, "not run")
         limit, lowered = self._limit()
         worst, where = max((gap, f"{q}, {name}") for q in self.questions for name, gap in q.gaps.items())
-        prompts = ", ".join(str(n) for n in sorted(self.counts[self.new].values(), reverse=True))
-        ran = f"prompt graphs of {prompts} tokens from the start and behind others, single tokens up to the last slot {self.last:,}"
+        prompts = ", ".join(map(str, sorted(self.counts[self.new].values(), reverse=True)))
+        behind = ", ".join(map(str, sorted((self.counts[self.new][name] for at, name in self.places if at), reverse=True)))
+        more = " and behind others" if behind == prompts else f", {behind} behind other tokens" if behind else ""
+        ran = f"prompt graphs of {prompts} tokens from the start{more}, single tokens up to the last slot {self.last:,}"
         if self.reach[self.old] < self.slots[self.old]:
             ran += f" that both files reach (the old one has a table of {self.reach[self.old]:,} positions for {self.slots[self.old]:,} slots, and fails behind them)"
         if self.exchanged:
@@ -565,11 +566,18 @@ def _place_holder(n):
 def _matrix_in_the_middle(file):
     """(layer, key) of the matrix behind the attention of a layer in the middle: it stands alone in every form of the graph."""
     middle = max(1, layers(file.decoder) // 2)
+    if file.blocks:
+        middle = min((i + 1 for i, kind in enumerate(file.blocks) if kind != "-"), key=lambda n: abs(n - middle))
     return middle - 1, next(m.identity for place, m in matrices(file.decoder, "decode") if place == (middle, 1))
 
 
 def _gap(a, b, size=None):
-    """The largest difference, as a part of the largest number."""
+    if not np.isfinite(a).all() or not np.isfinite(b).all() or size is not None and not np.isfinite(size):
+        return np.inf
+    if np.array_equal(a, b):
+        return 0.
+    if size == 0 or not a.any() or not b.any():
+        return np.inf
     gap = float(np.abs(a - b).max() / (np.abs(a).max() if size is None else size))
     return gap if np.isfinite(gap) else np.inf
 

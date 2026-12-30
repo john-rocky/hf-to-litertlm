@@ -149,7 +149,7 @@ class Asked(Folder):
         code, text = fast("look", self.old)
         self.assertEqual((code, "in 32-bit numbers" in text), (0, True), text)
         code, text, report = self.write("--form", "activations.fp16")
-        self.assertEqual((code, report["test"]["passed"], "unchecked GPU verification is incomplete" in text), (1, True, True), text)
+        self.assertEqual((code, report["test"]["passed"], "unchecked GPU verification is incomplete" in text), (1, False, True), text)
         self.assertEqual(self.left(), ["new.unchecked.litertlm", "old.litertlm", "plain.litertlm", "report.json"])
         new = next(s for s in Container(self.folder / "new.unchecked.litertlm").sections if s.kind == "TFLiteModel")
         self.assertEqual(new.items["prefer_activation_type"], "fp16")
@@ -161,6 +161,100 @@ class Asked(Folder):
 
 
 class Packed(Folder):
+    def test_unnamed_decoder(self):
+        from fast.plans import plan_for
+
+        write_tiny_file(self.old, cache=64, prompts=(16, 4))
+        c = Container(self.old)
+        for index, notes in enumerate(({}, {"prefer_activation_type": "fp32"}, {"author": "somebody"})):
+            with self.subTest(notes=notes):
+                old, new = (self.folder / f"{name}{index}.litertlm" for name in ("old", "new"))
+                items = {"TFLiteModel": notes, "TFLiteWeights": {}}
+                write_sections(old, [(s.number, items.get(s.kind, s.items), lambda s=s: [c.data(s)]) for s in c.sections], c.system)
+                plan = plan_for(old)
+                plan.write(new)
+                self.assertTrue(plan.compare(new)["same"])
+                result = Container(new)
+                graph = next(s for s in result.sections if s.kind == "TFLiteModel")
+                self.assertEqual(graph.model_type, "tf_lite_prefill_decode")
+                self.assertTrue(notes.items() <= graph.items.items())
+                self.assertEqual(result.weights_of(graph.model_type).model_type, graph.model_type)
+
+    def test_notes_when_the_last_weight_moves_inside(self):
+        import tiny_file
+        from test_widened import halves, widened
+
+        def matrix(g, name):
+            if name != "embed":
+                return widened(g, name)
+            table = halves(g, name).astype("<f4")
+            return g.floats(table, table.shape)
+
+        with mock.patch.object(tiny_file._Graph, "matrix", matrix):
+            write_tiny_file(self.old, cache=64, prompts=(16, 4))
+        c = Container(self.old)
+        notes = {"TFLiteWeights": {"license": "test", "author": "weights"}, "TFLiteModel": {"author": "graph"}}
+        controls = dict(Backend_Constraint="gpu", PREFER_ACTIVATION_TYPE="fp32", MODEL_TYPE="tf_lite_embedder",
+                        model_spread="none", model_rounding="other", nemotron_h="M")
+        notes["TFLiteWeights"].update(controls)
+        middle = self.folder / "with_notes.litertlm"
+        write_sections(middle, [(s.number, s.items | notes.get(s.kind, {}), lambda s=s: [c.data(s)]) for s in c.sections], c.system)
+        plan = Rewrite(middle, ["attention.two_products"])
+        plan.write(self.new)
+        self.assertTrue(plan.compare(self.new)["same"])
+        result = Container(self.new)
+        result.check_hashes()
+        self.assertFalse(any(s.kind == "TFLiteWeights" for s in result.sections))
+        graph = next(s for s in result.sections if s.kind == "TFLiteModel")
+        self.assertEqual((graph.items["license"], graph.items["author"]), ("test", "graph"))
+
+        self.assertTrue(controls.keys().isdisjoint(graph.items))
+        again = Rewrite(self.new, ["attention.two_products"])
+        self.assertTrue(again.is_fast)
+        self.assertEqual((again.form, again.needs_gpu), (plan.form, plan.needs_gpu))
+
+    def test_notes_after_two_rewrites(self):
+        import numpy as np
+        from fast.check_file import File
+        from fast.plans import plan_for
+
+        write_tiny_file(self.old, cache=64, prompts=(16, 4))
+        first = Rewrite(self.old)
+        parts = []
+        for kind, notes, pieces in first._parts():
+            if kind == "TFLiteWeights":
+                notes = notes | {"license": "test"}
+            if kind == "TFLiteModel":
+                m = pack.tfl.ModelT.InitFromPackedBuf(b"".join(pieces()), 0)
+                m.metadata, m.metadataBuffer = [], [1]
+                for name in (b"CONVERSION_METADATA", b"min_runtime_version", b"model_control_dependencies", b"buffer_location"):
+                    b, entry = pack.tfl.BufferT(), pack.tfl.MetadataT()
+                    b.data = np.frombuffer(name + b"\0", "u1")
+                    entry.name, entry.buffer = name, len(m.buffers)
+                    m.buffers.append(b)
+                    m.metadata.append(entry)
+                pieces = lambda: [pack.packed(m, b"TFL3")]
+            parts.append((kind, notes, pieces))
+        middle = self.folder / "middle.litertlm"
+        write_sections(middle, parts)
+        plan = plan_for(middle, ["attention.two_products"])
+        words = list(plan.words(plan.report()))
+        left_out = ["min_runtime_version", "model_control_dependencies", "buffer_location", "metadata_buffer"]
+        self.assertEqual(plan.report()["omitted_metadata"], left_out)
+        for name in left_out:  # every exported file has some of these, and only an unknown one is worth a line
+            self.assertEqual(any(line.startswith("look at   ") and name in line for line in words), name == "model_control_dependencies", words)
+        plan.write(self.new)
+        self.assertTrue(plan.compare(self.new)["same"])
+        result = Container(self.new)
+        self.assertEqual(result.weights_of("tf_lite_prefill_decode").items["license"], "test")
+        for s in result.sections:
+            self.assertEqual(hashlib.sha256(result.data(s)).hexdigest(), s.items["sha256"])
+        m = File(self.new).decoder.model
+        self.assertIsNone(m.metadataBuffer)
+        self.assertEqual([n.name for n in m.metadata], [b"CONVERSION_METADATA"])
+        for n in m.metadata:
+            self.assertEqual(bytes(m.buffers[n.buffer].data), n.name + b"\0")
+
     def test_a_list_that_is_there_twice(self):
         """The proof on the finished file sees a shape and the inputs of an operator that are the same bytes."""
 

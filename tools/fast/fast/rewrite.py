@@ -1,13 +1,6 @@
-"""From a finished file to a faster one with the same weights.
-
-The order is the safety of it: the old graph is read and proved first, then the new graph is written in memory and proved in the
-same way, and only then a file is written. Whatever is not understood ends the work before that.
-"""
+"""From a finished file to a faster one with the same weights. Both graphs are proved before a file is written."""
 from collections import Counter
 from functools import cached_property
-
-from google.protobuf.message import DecodeError
-from litert_lm_builder.runtime.proto.executor_metadata_pb2 import ExecutorMetadata
 
 from . import contract, embedder, forms, lift, linear, linear_counts, parallel, precision, progress, prompt_lengths, recurrent
 from .container import Container, Source
@@ -16,18 +9,19 @@ from .embedder import equal, for_a_graph, same_numbers, table_of
 from .errors import Refused, Unusable
 from .fields import Graph as Tables, open_graph
 from .inplace import unread_scores
+from .line_ends import LineEnds
 from .lists import each_once
-from .old_graph import OUTSIDE, Model
+from .old_graph import OUTSIDE, GraphNotes, Model
+from .origin import new_graph
 from .pack import ALIGN, PAGE, RUN, file_parts, write_sections
 from .prove import LIMIT, PASSING
 from .prove_new import prove_graph, stand_in_by_name  # noqa: F401
 from .read_lm import proof_tokens, read, short_sizes
 from .report import model_type, other_senses, weights_hash
-from .roles import PORT, RUNNING
+from .roles import RUNNING, own_axes
 from .skim import Skim
 from .weight_map import by_matrix, whole_map
 
-AXES = {"k": 2, "v": 3}  # along which axis the caches of the new graph grow
 ONE_OPERATOR = "attention.one_operator"
 PRODUCTS = "attention.two_products"  # hides a slot by itself, whatever the scores are
 BLOCK = "linear_attention.block"
@@ -52,20 +46,6 @@ def inside(sentence):
     """A sentence as a part of another one: without its point, and with a small letter in front, unless it begins with a name such as WebGPU."""
     first = sentence.split()[0]
     return (sentence[0].lower() + sentence[1:] if first[1:] == first[1:].lower() else sentence).rstrip(".")
-
-
-def own_axes(data):
-    """The section that tells the runtime along which axis each cache grows, made true for the new graph. The runtime takes the smallest size
-    on these axes for the longest context (runtime/executor/litert/state.cc in LiteRT-LM): a wrong one would leave the width of a head."""
-    try:
-        meta = ExecutorMetadata.FromString(bytes(data))
-    except DecodeError:
-        raise Unusable("the file is damaged: its notes about the caches can not be read") from None
-    ports = [(b, PORT.match(b.decode_input_name or b.prefill_input_name)) for b in meta.llm_executor_metadata.state_buffers if b.HasField("sequence_axis")]
-    wrong = [(b, AXES[m[1]]) for b, m in ports if m and b.sequence_axis != AXES[m[1]]]
-    for b, axis in wrong:
-        b.sequence_axis = axis
-    return meta.SerializeToString(deterministic=True) if wrong else data
 
 
 def check_linear(decode, switches):
@@ -94,6 +74,7 @@ def opened(where, switches=None, before_layers=None):
         old.proved = old.prove()
     except Refused as reason:
         if not str(where).startswith("https://"):
+            progress.step("checking the old file hashes")
             Container(where).check_hashes()  # a damaged file is no unknown model
         if old is not None and old.config.linear_heads and not isinstance(reason, recurrent.SizeError):
             raise recurrent.ProofError(str(reason)) from None
@@ -128,12 +109,15 @@ class Rewrite:
             self.automatic_block = check_linear(decode, names)
 
         self.old = old = opened(where, None if anyway else switches, before_layers)
+        self.graph_notes = GraphNotes(old.model, {"CONVERSION_METADATA"})  # the others are what an exporter noted about its own graph
+        progress.step("planning the new graph")
+        self.lines = LineEnds(old.container)
         if self.activation_form == precision.ACCUM and precision.plain_half(old.section) and lift.already_lifted(old.model):
             raise Refused("The decoder already has its small scales raised.")
         if self.preview and old.config.mamba_heads and not switches:
             switches = ["mamba.step"]
         self.half = bool(self.activation_form) or not precision.fact(old.section)
-        self.bits = old.matrices["0.o"].bits
+        self.bits = old.matrices["0.o" if "0.o" in old.matrices else "0.down"].bits
         if contract.opened(old.config.cache) % 4:
             raise Refused(f"The cache has {old.config.cache} slots, and a GPU runs the attention as one operator only for a multiple of 4.")
         self.limit = PASSING if old.passes else LIMIT
@@ -156,7 +140,7 @@ class Rewrite:
             old.matrices["embed"] = self.automatic_table or for_a_graph(table_of(old.container, old.config), old.matrices["head"], self.half)
         self.lengths = prompt_lengths.lengths_for(old.lengths, old.config.cache) if "prompt" in self.form["prompt"] else old.lengths
         self.reasons += prompt_lengths.why_no_longer(old.lengths, self.lengths)
-        if old.config.conv_layers and max(self.lengths) > COUNTED:
+        if old.config.conv_layers and not old.config.blocks and max(self.lengths) > COUNTED:
             raise Refused(f"The state of a convolution goes by the number of real tokens in a prompt, and a GPU that computes in 16 bits only counts up to {COUNTED:,} of them. This file has a prompt graph of {max(self.lengths):,}.")
         if old.experts and self.lengths != old.lengths:
             raise Refused("Each prompt graph needs its original expert router. Omit --form prompt.lengths to keep the original prompt graphs.")
@@ -167,12 +151,7 @@ class Rewrite:
         except ValueError as e:
             raise Refused(f"This tool has no form for the model: {e}") from None
         self.new = Model(Source(self.graph))
-        self.oldest_runtime = forms.OLDEST_RUNTIME if path == "cpu" else contract.oldest_runtime(self.new)
-        if old.experts:
-            # Earlier GPU kernels can fuse the sum into moe incorrectly.
-            self.oldest_runtime = max(self.oldest_runtime, "0.21.0", key=forms.version)
-            if runtime and forms.version(runtime) < forms.version(self.oldest_runtime):
-                raise Unusable(f"This mixture-of-experts rewrite requires LiteRT-LM {self.oldest_runtime} or later. Run a supported release and give its version with --runtime.")
+        self.oldest_runtime = contract.oldest_runtime(self.new, cpu=path == "cpu", runtime=runtime)
         if runtime and forms.version(runtime) < forms.version(self.oldest_runtime):
             refusal = recurrent.ProofError if self.automatic_block else Unusable
             raise refusal(
@@ -190,6 +169,7 @@ class Rewrite:
         except (Refused, Unusable) as e:  # a fault of the writer, and none of the file
             refusal = recurrent.ProofError if old.config.linear_heads else Refused
             raise refusal(f"The graph that this tool would write for this model does not pass its own proof: {e}") from None
+        progress.step("checking the graph inputs and scales")
         self.before, self.after = kinds(old.model), kinds(self.new)
         self._same_ports()
         self._same_scales()
@@ -233,7 +213,7 @@ class Rewrite:
             reasons.append(input_reason)
         if self.old.config.mamba_heads:
             from .mamba import check_form
-            check_form(form, reasons)
+            check_form(form, reasons, self.old.config.blocks)
         return form, reasons, table
 
     @cached_property
@@ -280,7 +260,7 @@ class Rewrite:
             has, signature = kinds(self.old.model, name), self.old.model.signature(name)
             choice = lambda **forms: next((form for form, there in forms.items() if there), None)
             out[place] = {
-                "projection": choice(joined=rows[self.old.roles.first + "q"] is not None),
+                "projection": choice(joined=rows.get(self.old.roles.first + "q") is not None),
                 "rotation": choice(fused=has["odml.qkv_norm_rope"], operator=has["odml.rope"], written=has["MUL"]),
                 "feed_forward": choice(joined=rows.get("0.gate") is not None),
                 "cache": choice(operator=has["odml.cache_update"]),
@@ -390,7 +370,9 @@ class Rewrite:
     @property
     def stays(self):
         """Nothing is left to do: the old graphs are fast, and none is added."""
-        return self.is_fast and self.lengths == self.old.lengths
+        return self.is_fast and self.lengths == self.old.lengths and not any(
+            m.block and m.block == m.shape[1] for m in self.old.matrices.values()
+        )
 
     def _graph_with(self, switches):
         """The graph in the form with these switches, or None when it is not for this model, this path or this runtime. Nothing is proved, so this takes
@@ -409,9 +391,9 @@ class Rewrite:
     def slow_parts(self):
         """What costs time in the old graph, in words."""
         old, out = self.before, []
-        if self.old.roles.rows[self.old.roles.first + "q"] is None:
+        if self.old.roles.rows.get(self.old.roles.first + "q", False) is None:
             out.append("q, k and v come from three matrices in every attention layer")
-        if self.old.roles.rows.get("0.gate", False) is None and self.old.config.activation == "silu":
+        if self.old.roles.rows.get("0.gate", False) is None and self.form["decode"].get("feed_forward") == "joined":
             out.append("gate and up come from two")
         if old["DYNAMIC_UPDATE_SLICE"] > self.after["DYNAMIC_UPDATE_SLICE"]:
             out.append("the whole cache is copied for every token")
@@ -453,10 +435,8 @@ class Rewrite:
         part, name = reason.split(":", 1)[0].split(".")
         return [place for place, parts in self.form.items() if parts.get(part) == name]
 
-    # The new file
-
     def _kept(self):
-        """The sections that go into the new file as they are: all but the old graph and its weights."""
+        """The sections other than the old graph and its weights."""
         own = self.old.section
         gone = {own.begin} | {m.section.begin for m in self.old.matrices.values() if m.section is not None and m.section.model_type == own.model_type}
         return [s for s in self.old.container.sections if s.begin not in gone], gone
@@ -466,7 +446,7 @@ class Rewrite:
         if self.lifts:
             return PAGE + sum(PAGE + (self.lifts.size if kind == "TFLiteModel" else sum(map(len, pieces()))) for kind, _, pieces in self.parts)
         kept, gone = self._kept()
-        size = sum(s.end - s.begin for s in kept) + len(self.graph) + PAGE * (len(kept) + 3)
+        size = self.lines.growth + sum(s.end - s.begin for s in kept) + len(self.graph) + PAGE * (len(kept) + 3)
         c = self.old.config
         if c.linear_heads:
             size += len(c.conv_layers) * (4 * (c.linear_heads + (c.channels if c.conv_length == 5 else 0)) + ALIGN)
@@ -474,22 +454,26 @@ class Rewrite:
             if m is not self.automatic_table and (m.section is None or m.section.begin in gone):
                 size += m.shape[0] * m.shape[1] * m.bits // 8 + ALIGN
             if m.scale_bits:  # a row of 8 bits has a zero point of 8 bytes beside its scale
-                size += m.shape[0] * (m.shape[1] // m.block * m.scale_bits // 8 if m.block else 12) + ALIGN
+                size += m.shape[0] * (m.shape[1] // m.block * m.scale_bits // 8 if m.block and m.block < m.shape[1] else 12) + ALIGN
         return size
 
     def write(self, path, origin={}):
         """Writes the new file and returns its size and hash. The old one is compared with its own hashes first: a damaged file must not get new ones."""
         old, container = self.old, self.old.container
+        progress.step("checking the old file hashes")
         self.hashes_checked = container.check_hashes()
         self._no_other_reader()
-        if self.automatic_table is not None and not equal(self.automatic_table, old.matrices["head"]):
-            raise Unusable("The token table and the last matrix differ in a full comparison, so run file on a local copy to choose the form again.")
-        return write_sections(path, self.parts if self.lifts else self._parts(), container.system | origin)
+        if self.automatic_table is not None:
+            progress.step("comparing the token table and output matrix")
+            if not equal(self.automatic_table, old.matrices["head"]):
+                raise Unusable("The token table and the last matrix differ in a full comparison, so run file on a local copy to choose the form again.")
+        progress.step("writing the new file")
+        return write_sections(path, self.parts if self.lifts else self._parts(), new_graph(container.system, origin))
 
     def _parts(self):
         old, own, container = self.old, self.old.section, self.old.container
         kept, gone = self._kept()
-        data = lambda s: own_axes(container.data(s)) if s.kind == "ExecutorMetadataProto" else container.data(s)
+        data = lambda s: own_axes(container.data(s)) if s.kind == "ExecutorMetadataProto" else self.lines.data(s)
         sections = [(s.number, {k: v for k, v in s.items.items() if k != "sha256"}, data(s)) for s in kept]
         elsewhere, matrices = {}, dict(old.matrices)
         for name, m in old.matrices.items():
@@ -511,7 +495,8 @@ class Rewrite:
             items={k: v for k, v in own.items.items() if k != "sha256"} | self.notes | ({precision.NOTE: "fp32"} if old.config.mamba_heads else {}) or None,
             at=sum(s.begin < own.begin for s in kept),
             elsewhere=elsewhere,
-            describe=lambda model: setattr(model, "description", old.model.table.text(3) or None),
+            describe=self.graph_notes,
+            weight_notes=next((s.items for s in container.sections if s.begin in gone and s.kind == "TFLiteWeights"), None),
             runtime=self.oldest_runtime,
         )
 

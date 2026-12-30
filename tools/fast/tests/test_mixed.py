@@ -51,10 +51,193 @@ def scores(original, positions, slots, room, stand=None):
     return last
 
 
+class AuthorSettings(Folder):
+    def config(self, kind, context=256, **changes):
+        return read_settings(write_original(self.folder, kind, **changes), context)[2]
+
+    def test_windows_follow_the_layers(self):
+        full, slide = "full_attention", "sliding_attention"
+        qwen = dict(use_sliding_window=True, max_window_layers=1)
+        self.assertEqual(self.config("qwen3", 4096, **qwen).cache, 4096)
+        self.assertRaisesRegex(Unusable, "4096", self.config, "qwen3", 4100, **qwen)
+        self.assertEqual(self.config("qwen3", 8192, **(qwen | dict(max_window_layers=4))).cache, 8192)
+        self.assertEqual(self.config("qwen3", 8192, use_sliding_window=True).cache, 8192)
+        self.assertRaisesRegex(Unusable, "4096", self.config, "qwen3", 8192, use_sliding_window=True, layer_types=[slide] * 4)
+        self.assertRaisesRegex(Unusable, "128", self.config, "ministral3", sliding_window=128, use_sliding_window=False)
+        for kind in ("qwen3", "smollm3"):
+            with self.subTest(kind=kind):
+                settings = dict(sliding_window=128, use_sliding_window=True, layer_types=[full] * 4)
+                self.assertEqual(self.config(kind, **settings).cache, 256)
+                self.assertEqual(self.config(kind, sliding_window=128).cache, 256)
+        self.assertRaisesRegex(Unusable, "128", self.config, "smollm3", sliding_window=128, use_sliding_window=True)
+        self.assertEqual(self.config("smollm3", sliding_window=128, use_sliding_window=True, no_rope_layers=[1] * 4).cache, 256)
+
+    def test_qwen_first_window(self):
+        self.assertEqual(self.config("qwen3", 4100, num_hidden_layers=28, use_sliding_window=True).cache, 4100)
+        self.assertRaisesRegex(Unusable, "4096", self.config, "qwen3", 4100, num_hidden_layers=29, use_sliding_window=True)
+
+    def test_explicit_schedule_without_a_switch(self):
+        settings = dict(sliding_window=4096, layer_types=["sliding_attention", "full_attention"] * 2)
+        for kind in ("qwen3", "smollm3"):
+            self.assertEqual(self.config(kind, **settings).cache, 256)
+        self.assertEqual(self.config("qwen3", 4100, **settings).cache, 4100)
+        self.assertRaisesRegex(Unusable, "4096", self.config, "smollm3", 4100, **settings)
+
+    def test_context_at_the_window_limit(self):
+        settings = dict(head_dim=128, sliding_window=128, use_sliding_window=False)
+        automatic = self.config("ministral3", None, **settings)
+        self.assertEqual(automatic.cache, 124)
+        self.assertRaisesRegex(Unusable, "--context 124", self.config, "ministral3", 128, **settings)
+        self.assertEqual(self.config("ministral3", automatic.cache, **settings), automatic)
+        self.assertRaisesRegex(Unusable, "No context", self.config, "ministral3", None, head_dim=64, sliding_window=64)
+
+    def test_schedule_types(self):
+        for kind, key, value in (("qwen3", "num_hidden_layers", "4"), ("qwen3", "num_hidden_layers", True),
+                                 ("qwen3_5_text", "layer_types", False), ("qwen3_5_text", "layer_types", [[]] * 4),
+                                 ("smollm3", "no_rope_layers", True), ("smollm3", "no_rope_layers", "1110")):
+            with self.subTest(key=key, value=value):
+                self.assertRaisesRegex(Refused, key, self.config, kind, use_sliding_window=True, sliding_window=4096, **{key: value})
+
+    def test_olmo_defaults(self):
+        plain = self.config("olmo3", rope_scaling=None)
+        default = dict(rope_type="default", rope_theta=500000.)
+        old = dict(type="default", original_max_position_embeddings=4096)
+        nested = dict(full_attention=default, sliding_attention=dict(default, partial_rotary_factor=1.))
+        for parameters, scaling in ((default, None), (None, old), (None, default), (nested, None), (nested, old), (default, old)):
+            with self.subTest(parameters=parameters, scaling=scaling):
+                self.assertEqual(self.config("olmo3", rope_scaling=scaling, rope_parameters=parameters), plain)
+        self.assertRaisesRegex(Refused, "partial_rotary_factor", self.config, "olmo3",
+                               rope_parameters=dict(sliding_attention=dict(partial_rotary_factor=.5)))
+
+    def test_olmo_full_attention_settings(self):
+        dynamic = dict(rope_type="dynamic", factor=8., alpha=1000.)
+        self.assertRaisesRegex(Refused, "dynamic", self.config, "olmo3", rope_scaling=dynamic)
+        self.assertRaisesRegex(Refused, "dynamic", self.config, "olmo3", rope_scaling=None, rope_parameters=dict(full_attention=dynamic))
+        nested = dict(full_attention=dict(rope_theta=10000.))
+        self.assertRaisesRegex(Refused, "rope_theta", self.config, "olmo3", rope_parameters=nested, rope_scaling=None)
+        self.assertRaisesRegex(Refused, "rope_scaling", self.config, "olmo3", rope_theta=None, rope_parameters=nested, rope_scaling=dict(rope_theta=20000.))
+        self.assertRaisesRegex(Refused, "rope_scaling", self.config, "olmo3", rope_parameters=dict(full_attention=dict(type="default")))
+        self.assertRaisesRegex(Refused, "rope_scaling", self.config, "olmo3", rope_parameters=dict(full_attention=dict(factor=4.)))
+        self.assertEqual(self.config("olmo3", rope_parameters=dict(full_attention=dict(type="yarn", factor=8.))), self.config("olmo3"))
+
+    def test_olmo_single_rotation(self):
+        from test_nemotron import proof
+
+        plain = self.config("olmo3", rope_scaling=None)
+        for base, layers, expected in ((10000., ["full_attention"] * 4, replace(plain, theta=10000., max_timescale=10000.)),
+                                       (500000.001, OWN["olmo3"]["layer_types"], plain)):
+            with self.subTest(base=base):
+                c = self.config("olmo3", layer_types=layers, rope_theta=base, rope_scaling=None)
+                self.assertEqual(c, expected)
+                self.assertEqual(write_graph(c, "max", [8]), write_graph(expected, "max", [8]))
+                self.assertLess(proof(c), 1e-11)
+        self.assertEqual(self.config("olmo3", rope_theta=500000.1, rope_scaling=None).frequency_layers, (1, 3))
+        scaled = self.config("olmo3", rope_theta=10000.)
+        full = self.config("olmo3", rope_theta=10000., layer_types=["full_attention"] * 4)
+        self.assertEqual((full.theta, full.frequency_layers, full.frequencies, full.rope_gain), (10000., (), scaled.frequencies, 1.2))
+
+    def test_olmo_bases(self):
+        plain = dict(rope_scaling=None, rope_theta=10000.)
+        c = self.config("olmo3", **plain)
+        self.assertEqual((c.theta, c.frequency_layers), (500000., (1, 3)))
+        np.testing.assert_allclose(c.frequencies, 10000. ** (-np.arange(0, WIDTH, 2) / WIDTH), rtol=1e-7)
+        nested = dict(sliding_attention=dict(rope_theta=500000.), full_attention=dict(rope_theta=10000.))
+        self.assertEqual(c, self.config("olmo3", rope_scaling=None, rope_theta=None, rope_parameters=nested))
+        scaled = self.config("olmo3", rope_theta=10000.)
+        self.assertEqual((scaled.theta, scaled.frequency_layers, scaled.rope_gain), (500000., (1, 3), 1.2))
+        self.assertNotEqual(c.frequencies, scaled.frequencies)
+        # With this training length the YaRN ramp goes from pair 2 to pair 6.
+        expected = 10000. ** (-np.arange(8) / 8) * [1, 1, 1, 25/32, 9/16, 11/32, 1/8, 1/8]
+        np.testing.assert_allclose(scaled.frequencies, expected, rtol=1e-12)
+        nested["sliding_attention"] = dict(rope_theta=20000.)
+        self.assertEqual(self.config("olmo3", **plain, rope_parameters=nested).theta, 20000.)
+        nested["sliding_attention"]["rope_type"] = "yarn"
+        self.assertRaisesRegex(Refused, "window", self.config, "olmo3", **plain, rope_parameters=nested)
+
+    def test_unused_full_rotation(self):
+        slide = "sliding_attention"
+        for kind, layers, base in (("lfm3", ["conv", slide, slide, "conv"], 10000.), ("olmo3", [slide] * 4, 500000.)):
+            with self.subTest(kind=kind):
+                c = self.config(kind, layer_types=layers)
+                self.assertEqual((c.theta, c.frequencies, c.frequency_layers, c.rope_gain), (base, (), (), 1.))
+                changed = dict(sliding_attention=dict(rope_theta=base), full_attention=dict(rope_theta=999., partial_rotary_factor=1.))
+                self.assertEqual(c, self.config(kind, layer_types=layers, rope_parameters=changed, rope_scaling=None))
+
+    def test_ministral_rotation(self):
+        settings = dict(head_dim=128, max_position_embeddings=262144, rope_theta=1e6)
+        self.assertRaisesRegex(Refused, "rope_parameters", self.config, "ministral3", 32768, rope_parameters=None, **settings)
+        rope = dict(type="yarn", rope_theta=1e6, factor=16., original_max_position_embeddings=16384, max_position_embeddings=262144,
+                    beta_fast=32., beta_slow=1., mscale=1., mscale_all_dim=1., llama_4_scaling_beta=.1)
+        c = self.config("ministral3", 16384, rope_parameters=rope, **settings)
+        self.assertAlmostEqual(c.frequencies[32], .0003382353, places=9)
+        self.assertEqual(c.rope_gain, 1.)
+        self.assertRaisesRegex(Unusable, "16384", self.config, "ministral3", 16388, rope_parameters=rope, **settings)
+        rope["max_position_embeddings"] = 32768
+        self.assertRaisesRegex(Refused, "max_position_embeddings", self.config, "ministral3", rope_parameters=rope, **settings)
+
+    def test_granite_zero(self):
+        from fast.hf_config import factors
+
+        self.assertRaisesRegex(Refused, "attention_multiplier", self.config, "granite", attention_multiplier=0.)
+        settings = dict(model_type="granite", **OWN["granite"])
+        for name in ("embedding_multiplier", "logits_scaling"):
+            self.assertRaisesRegex(Refused, name, factors, settings | {name: 0.})
+        self.assertEqual(factors(settings)["norm"], 1 / 12)
+
+    def test_missing_head_and_rotation_schedule(self):
+        self.assertEqual(self.config("qwen3", head_dim=None).head_dim, 128)
+        self.assertEqual(self.config("smollm3", no_rope_layers=None).unrotated, (3,))
+        self.assertEqual(self.config("smollm3", no_rope_layers=None, no_rope_layer_interval=2).unrotated, (1, 3))
+        self.assertEqual(self.config("smollm3", no_rope_layers=[0, 1, 1, 1], no_rope_layer_interval=0).unrotated, (0,))
+        self.assertRaisesRegex(Refused, "no_rope_layer_interval", self.config, "smollm3", no_rope_layers=None, no_rope_layer_interval=0)
+
+    def test_qwen_schedules_and_prefixes(self):
+        from fast.hf_config import to_config
+        from test_original import BASE
+
+        dense = BASE | OWN["qwen3_5_text"] | dict(model_type="qwen3_5_text", architectures=["Qwen3_5ForCausalLM"])
+        moe = dense | dict(model_type="qwen3_5_moe_text", architectures=["Qwen3_5MoeForCausalLM"], num_experts=8, num_experts_per_tok=2,
+                           moe_intermediate_size=32, shared_expert_intermediate_size=32)
+        del moe["intermediate_size"]
+        for settings in (dense, moe):
+            with self.subTest(kind=settings["model_type"]):
+                implicit = dict(settings)
+                del implicit["layer_types"]
+                self.assertEqual(to_config(implicit, 256), to_config(settings, 256))
+                five = implicit | dict(num_hidden_layers=5, full_attention_interval=3)
+                expected = ["linear_attention"] * 2 + ["full_attention"] + ["linear_attention"] * 2
+                c = to_config(five, 256)
+                self.assertEqual(c.conv_layers, (0, 1, 3, 4))
+                self.assertEqual(c, to_config(five | dict(layer_types=expected, full_attention_interval=2), 256))
+                for bad in (0, -1, True, 2.5):
+                    self.assertRaisesRegex(Refused, "full_attention_interval", to_config, implicit | dict(full_attention_interval=bad), 256)
+                for share in (0., .01):
+                    rope = dict(rope_theta=10000., partial_rotary_factor=share)
+                    self.assertRaisesRegex(Refused, "partial_rotary_factor", to_config, settings | dict(rope_parameters=rope), 256)
+                self.assertEqual(to_config(settings | dict(head_dim=256, rope_parameters=dict(rope_theta=10000.)), 512).turned, 64)
+
+    def test_lfm_gate_names(self):
+        from fast.check_rounding import _original
+
+        old = tensors("lfm3")
+        new = {name.replace("self_attn.gate_proj", "self_attn.g_proj"): value for name, value in old.items()}
+        for weights in (old, new):
+            model = read_model(write_original(self.folder, "lfm3", weights))
+            checked, extra, *_ = _original(self.folder)
+            self.assertFalse(extra)
+            for i in (1, 2):
+                expected = old[f"model.layers.{i}.self_attn.gate_proj.weight"]
+                np.testing.assert_array_equal(model.weights[f"{i}.head_gate"].rows(0, len(expected)), expected)
+                np.testing.assert_array_equal(checked[i, "head gate"].data, expected)
+        write_original(self.folder, "lfm3", old | new)
+        self.assertRaises(Refused, read_model, self.folder)
+        self.assertRaises(Refused, _original, self.folder)
+
+
 class MixedSettings(Folder):
     WRONG = (
         ("qwen3_5_text", dict(attn_output_gate=False), "attn_output_gate"),
-        ("qwen3_5_text", dict(layer_types=None), "every layer"),
+        ("qwen3_5_text", dict(layer_types=["full_attention"]), "every layer"),
         ("qwen3_5_text", dict(layer_types=["linear_attention"] * 2 + ["mamba", "full_attention"]), "mamba"),
         ("qwen3_5_text", dict(linear_num_key_heads=None), "linear_num_key_heads"),
         ("qwen3_5_text", dict(linear_key_head_dim=64), "linear_key_head_dim"),
@@ -169,6 +352,23 @@ class Parts(Folder):
                 self.assertRaisesRegex(Refused, "does not have", read_model, self.write(whole, kind, more=("another_part.",)))
                 self.assertRaisesRegex(Refused, "another_size", read_model, self.write(whole, kind, another_size=3))
 
+    def test_output_matrix_without_rotations(self):
+        from fast.find_model import Source
+        from fast.read_hf import read_head
+
+        path = self.write("mistral3", "ministral3") / "config.json"
+        wrapper = json.loads(path.read_text())
+        text = wrapper["text_config"]
+        del text["rope_parameters"]
+        text["rope_theta"] = 1e6
+        path.write_text(json.dumps(wrapper))
+        source = Source(self.folder, "local")
+        source.missing()
+        expected = tensors("ministral3")["lm_head.weight"]
+        found = read_head(source, expected.shape)
+        np.testing.assert_array_equal(found.rows(0, len(expected)), expected)
+        self.assertRaisesRegex(Refused, "rope_parameters", read_settings, self.folder)
+
     def test_a_setting_that_stands_outside_once_more(self):
         """Xiaomi-OCR-0 writes the base of its rotation beside text_config too, where it stands in rope_parameters."""
         base = OWN["qwen3_5_text"]["rope_parameters"]["rope_theta"]
@@ -199,7 +399,7 @@ class Scales(Folder):
 
     def test_which_models_can_be_spread(self):
         found = {kind for kind in TYPES if not spread.fits(read_settings(write_original(self.folder, kind))[2])}
-        self.assertEqual(set(TYPES) - found, {"olmo2", "olmo3", "nanbeige", "lfm3"})
+        self.assertEqual(set(TYPES) - found, {"olmo2", "olmo3", "lfm3"})
 
 
 class TheOutputMatrix(Folder):

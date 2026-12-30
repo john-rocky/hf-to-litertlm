@@ -352,7 +352,11 @@ def choose(config, kind, bits, path=None, runtime=None, switches=(), ledger=None
         raise Unavailable(
             f"no form of {part} is the default for the {place} on {', '.join(paths)} with {runtime}: name one of {', '.join(names)}"
         )
-    if apart := config.activation != "silu":
+    apart = config.activation != "silu"
+    width = next((n for n in (config.ffn, getattr(config, "shared_width", 0)) if n % 4), None)
+    if width and any(name.rpartition(":")[2] == "feed_forward.joined" for name in switches):
+        raise LedgerError(f"feed_forward.joined needs a width divisible by 4. This model has width {width}. Omit that form to keep the matrices separate.")
+    if apart or width or getattr(config, "blocks", ()):
         taken = {key: e for key, e in taken.items() if key[1] != "feed_forward"}
     form = {place: {part: e["id"].split(".")[1] for (at, part), e in taken.items() if at == place} for place in PLACES["both"]}
 
@@ -366,6 +370,10 @@ def choose(config, kind, bits, path=None, runtime=None, switches=(), ledger=None
         reasons.append(f"asked for: {new['id']} instead of {old['id']}{timing_of(old, bits, paths, models)}")
     if apart:
         reasons.append("feed_forward: from two matrices and with ordinary operators, because no GPU has an operator of its own for a gate with this activation")
+    elif width:
+        for parts in form.values():
+            parts["feed_forward"] = "apart"
+        reasons.append(f"feed_forward.apart: The gate and up matrices stay separate. The joined gate needs a width divisible by 4 on a GPU. This model has width {width}.")
     for p in paths if path else [*paths, *release["must_not_lose"]]:
         reasons += not_timed(taken, defaults, p, models)
     return form, reasons

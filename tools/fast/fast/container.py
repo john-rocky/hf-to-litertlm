@@ -5,6 +5,7 @@ Nothing is loaded as a whole, so a file of many gigabytes, or one behind an http
 import hashlib
 import http.client
 import mmap
+import re
 import struct
 import time
 import urllib.error
@@ -14,7 +15,7 @@ import numpy as np
 from litert_lm_builder import litertlm_header_schema_py_generated as header
 
 from . import progress
-from .errors import Unusable
+from .errors import RESOURCES, Unusable
 
 KIND = header.AnySectionDataType
 KIND_NAMES = {v: k for k, v in vars(KIND).items() if isinstance(v, int)}
@@ -46,6 +47,8 @@ class Source:
         except FileNotFoundError:
             raise Unusable(f"there is no file {self.name}{'' if is_file_name(self.name) else TAKES}") from None
         except OSError as e:
+            if any(e.errno == number for number, _, _ in RESOURCES):
+                raise
             raise Unusable(f"{self.name} can not be read: {e.strerror}") from None
         except ValueError:
             raise Unusable(f"{self.name} is empty") from None
@@ -205,7 +208,9 @@ class Section:
         self.number = table.number(3, "B")
         self.kind = KIND_NAMES.get(self.number, "unknown")
         self.begin, self.end = table.number(1, "Q"), table.number(2, "Q")
-        self.items = notes(table.tables(0))
+        pairs = table.tables(0)
+        self.items = notes(pairs)
+        self.duplicate_hash = sum(p.text(0) == "sha256" for p in pairs) > 1
         self.model_type = str(self.items.get("model_type", "")).lower()
 
 
@@ -239,7 +244,11 @@ class Container:
         """Compares every section with the sha256 that the header names for it. Returns how many sections have one."""
         checked = 0
         for number, section in enumerate(self.sections, 1):
-            if want := section.items.get("sha256"):
+            if "sha256" in section.items:
+                want = section.items["sha256"]
+                if section.duplicate_hash or not isinstance(want, str) or not re.fullmatch("[0-9a-fA-F]{64}", want):
+                    reason = "repeats sha256" if section.duplicate_hash else "needs 64 hex digits for sha256"
+                    raise Unusable(f"{self.source.name} is damaged: section {number} ({section.kind}) {reason}.")
                 digest = hashlib.sha256()
                 for at in range(section.begin, section.end, self.PIECE):
                     piece = self.source.read(at, min(self.PIECE, section.end - at))
@@ -249,7 +258,7 @@ class Container:
                     if isinstance(piece.obj, mmap.mmap) and hasattr(mmap, "MADV_DONTNEED"):
                         start = at - at % mmap.PAGESIZE
                         piece.obj.madvise(mmap.MADV_DONTNEED, start, at + len(piece) - start)
-                if digest.hexdigest() != str(want).lower():
-                    raise Unusable(f"{self.source.name} is damaged: section {number} ({section.kind}) does not have the sha256 that its header names; get the file again")
+                if digest.hexdigest() != want.lower():
+                    raise Unusable(f"{self.source.name} is damaged: section {number} ({section.kind}) does not have the sha256 that its header names. Get the file again.")
                 checked += 1
         return checked

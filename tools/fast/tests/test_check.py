@@ -19,7 +19,7 @@ import wrong_files  # noqa: E402
 from test_inplace import weights_inside  # noqa: E402
 from tiny_file import write_tiny_file  # noqa: E402
 
-from fast import check_answers, check_logits, pack  # noqa: E402
+from fast import answer_tasks, check_answers, check_logits, pack  # noqa: E402
 from fast.check import FAILED, PASSED, UNSUPPORTED, UNUSABLE, test_report  # noqa: E402
 from fast.check_advice import advised  # noqa: E402
 from fast.check_answers import _adapter, _place  # noqa: E402
@@ -95,6 +95,86 @@ class Check(unittest.TestCase):
 
     def new(self, name):
         return Path(self.folder.name) / f"{name}.litertlm"
+
+    def test_gather_token_table(self):
+        import tiny_file
+        from fast.check_file import tables
+
+        def lookup(g, ids, count, width):
+            codes, scales = g.model.weights["embed"]
+            table = g.floats(codes * scales, codes.shape)
+            return g.add(tiny_file.OP.GATHER, [table, ids], [1, count, width], options="GatherOptions")
+
+        old, new = self.new("gather"), self.new("gather_fast")
+        with mock.patch.object(tiny_file._Graph, "look_up", lookup):
+            write_tiny_file(old)
+        Rewrite(old).write(new)
+        file = File(old)
+        op = next(op for op in file.decoder.subgraph("decode").operators if file.decoder.name(op) == "GATHER")
+        before = list(op.inputs)
+        self.assertEqual(tables(file)[0].rows, tiny_file.VOCABULARY)
+        self.assertEqual(list(op.inputs), before)
+        code, _, text = self.run_test(old, new)
+        self.assertEqual(code, PASSED, text)
+
+    def test_two_views_of_one_buffer(self):
+        from copy import copy
+        from test_original import run_model, write_original
+
+        old, new = self.new("shared"), self.new("view")
+        with tempfile.TemporaryDirectory() as folder, mock.patch("fast.model.LENGTHS", (64, 16)):
+            code, said = run_model(write_original(Path(folder), "llama"), old, "--bits", 8, "--context", 256, "--threads", 1)
+            self.assertEqual(code, 0, said)
+        file = wrong_files.File(old)
+        tensor = file.matrices(file.graphs["prefill_64"])[0][1]
+        buffers = file.model.externalBuffers
+        view = copy(next(x for x in buffers if x.id == tensor.externalBuffer))
+        view.length //= 2
+        view.id = tensor.externalBuffer = max(x.id for x in buffers) + 1
+        buffers.append(view)
+        tensor.type = wrong_files.TYPE.INT4
+        file.write(new)
+        self.assertIn("prefill_64", self.refused(old, new, "weights"))
+        logits, _ = check_logits.Comparison(File(old), File(new), 1).run()
+        self.assertFalse(logits.passed, logits.sentence)
+
+    def test_prompt_rows_are_a_subset(self):
+        from fast.check_weights import _match
+
+        def matrix(*values):
+            return SimpleNamespace(rows=len(values), columns=32, bits=8, bias=None,
+                                   codes=np.repeat(np.array(values, "i1")[:, None], 32, 1), scales=np.ones((len(values), 1), "f4"))
+
+        for related in (True, False):
+            for rows, ok in (((2, 3), True), ((1, 2, 3, 99), False), ((1, 2, 3), True), ((2, 2), False)):
+                with self.subTest(rows=rows, related=related):
+                    self.assertEqual(_match([matrix(1, 2, 3)], [matrix(*rows)], False, related)[0] is None, ok)
+            self.assertIsNone(_match([matrix(1, 2, 2)], [matrix(2, 2)], False, related)[0])
+            self.assertIsNotNone(_match([matrix(1, 2)], [matrix(1), matrix(2), matrix(3)], False, related)[0])
+
+    def test_zero_states_and_kernels(self):
+        from fast import check_kernels
+
+        program = SimpleNamespace(graph=SimpleNamespace(name=lambda op: "test"), slots=1)
+        op = SimpleNamespace(inputs=[], outputs=[])
+        z = np.zeros((1, 2, 128, 16), "f4")
+        for a, b, gap in ((z, z, 0.), (z, z + 1, np.inf), (z + np.inf, z + np.inf, np.inf), (z + np.nan, z + np.nan, np.inf)):
+            self.assertEqual(check_logits._gap(a, b), gap)
+            self.assertEqual(check_logits._gap(a, b, 0.), gap)
+            with mock.patch.multiple(check_kernels, definition=lambda *args: lambda *xs: [a], attributes=lambda op: {}, _run=lambda *args: [b]):
+                self.assertEqual(check_kernels._difference(program, {}, op, None, 1), gap)
+
+    def test_prompt_at_the_end(self):
+        for lengths in ((64, 16), (64,)):
+            path = self.new(f"full{len(lengths)}")
+            write_tiny_file(path, cache=64, prompts=lengths)
+            file = File(path)
+            line = check_logits.Comparison(file, file, 1).run()[0]
+            self.assertTrue(line.passed, line.sentence)
+            if len(lengths) == 2:
+                self.assertIn("64, 16 tokens from the start, 16 behind other tokens", line.sentence)
+            else:
+                self.assertNotIn("behind", line.sentence)
 
     def test_right_files_pass(self):
         for bits, old in self.old.items():
@@ -253,11 +333,11 @@ class Check(unittest.TestCase):
 
         with mock.patch.object(lm.Conversation, "send_message", side_effect=RuntimeError("decode failed")):
             with self.assertRaisesRegex(RuntimeError, "decode failed"):
-                check_answers._main(str(self.old[8]), 512, "cpu", 2, "3")
+                answer_tasks.main(str(self.old[8]), 512, "cpu", 2, "3")
 
     def test_the_capital_of_italy(self):
         said = {"Rome": True, "Roma.": True, "**ROMA**": True, "The capital is Rome": True, "Romania": False, "aroma": False, "Milan": False, "": False}
-        self.assertEqual({text: bool(check_answers.ROME.search(text)) for text in said}, said)
+        self.assertEqual({text: bool(answer_tasks.ROME.search(text)) for text in said}, said)
 
     def test_the_chances_of_a_text(self):
         """What --gpu asks beside the small tasks, here on a CPU: with the whole length that a GPU gets, and with a short one."""
@@ -275,8 +355,8 @@ class Check(unittest.TestCase):
         for name, details, model, words in (
             ("weights", {}, False, "keep the old file"),
             ("control", {}, False, "can not judge"),
-            ("limits", {"faults": [fault, fault]}, False, "fast.py file OLD NEW does so by itself (or with --form prompt:attention.two_products)"),
-            ("limits", {"faults": [fault]}, True, "fast.py model MODEL NEW does so by itself"),
+            ("limits", {"faults": [fault, fault]}, False, "fast.py file OLD RETRY.litertlm --form prompt:attention.two_products"),
+            ("limits", {"faults": [fault]}, True, "fast.py model MODEL RETRY.litertlm --bits 8 --form prompt:attention.two_products"),
             ("answers", {"backend": "cpu"}, False, "keep the old file;"),
             ("answers", {"backend": "gpu"}, False, "for this GPU"),
             ("answers", {"backend": "gpu", "now": check_answers.NEWER}, False, "update litert-lm"),

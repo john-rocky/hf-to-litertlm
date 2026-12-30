@@ -9,6 +9,7 @@ import numpy as np
 from .errors import Refused
 from .flow import Flow
 from .roles import hidden_values
+from .rotation import LOOKUPS
 
 # What a decoder of this family does with the numbers of the tokens, and the operators that exporters write for it. All of them are smooth in the
 # numbers, or only put them into another order, so what they do shows at small numbers too. CAST and SELECT_V2 are looked at more closely below.
@@ -26,22 +27,96 @@ PARTS = {
 KNOWN = set().union(*PARTS.values())
 
 
-def check(model):
+def token_indices(flow, graph, tokens, index):
+    """Track token positions through changes of shape and token numbers through lookup tables."""
+    from .simulate import COMPUTE
+
+    if index == tokens:
+        return set()
+    steps = flow.backward([index])[0]
+    casts = {s.index for s in steps if s.kind == "CAST" and all(flow.tensors[x].type in ("INT32", "INT64") for x in (*s.inputs, *s.outputs))}
+    original = np.arange(flow.size(tokens))
+    current, order = tokens, original
+    numbers, constants = None, {}
+    for s in sorted(steps, key=lambda s: s.index):
+        if not s.inputs:
+            return casts
+        source = s.inputs[0]
+        if s.kind == "GATHER" and s.inputs[1] == current and source in flow.fixed | constants.keys() and len(flow.tensors[source].shape) == 1:
+            table = constants[source] if source in constants else flow.values(source)
+            if table.dtype.kind != "i":
+                return casts
+            if numbers is None:
+                numbers = table
+            elif np.all((numbers >= 0) & (numbers < len(table))):
+                numbers = table[numbers]
+            else:
+                return casts
+        elif s.kind == "ADD" and current in s.inputs and not s.operator.option(0, "b"):
+            zero = s.inputs[1 - s.inputs.index(current)]
+            if zero not in flow.fixed or flow.size(zero) != 1 or flow.values(zero).any():
+                return casts
+        elif s.kind in ("RESHAPE", "SUB") and set(s.inputs) <= flow.fixed:
+            try:
+                constants[s.outputs[0]] = COMPUTE[s.kind](s.operator, *map(flow.values, s.inputs))
+            except (IndexError, TypeError, ValueError, Refused):
+                return casts
+            continue
+        elif source == current and s.kind in ("TRANSPOSE", "SLICE", "STRIDED_SLICE") and set(s.inputs[1:]) <= flow.fixed | constants.keys():
+            try:
+                x = order.reshape(flow.tensors[source].shape)
+                order = COMPUTE[s.kind](s.operator, x, *(constants[i] if i in constants else flow.values(i) for i in s.inputs[1:])).ravel()
+            except (IndexError, TypeError, ValueError, Refused):
+                return casts
+        elif source != current or s.index not in casts and s.kind not in ("RESHAPE", "SQUEEZE", "EXPAND_DIMS"):
+            return casts  # The numerical proof runs the graph with its computed arguments.
+        current = s.outputs[0]
+    reordered = not np.array_equal(order, original)
+    if current != index or numbers is None and not reordered:
+        return casts
+    for lookup in flow.readers[index]:
+        if lookup.kind not in LOOKUPS or lookup.inputs[1 - LOOKUPS[lookup.kind]] != index:
+            continue
+        table = flow.tensors[lookup.inputs[LOOKUPS[lookup.kind]]]
+        if len(table.shape) != 2:
+            continue
+        rows = min(table.shape[0], len(numbers)) if numbers is not None else 0
+        if (reordered or rows and np.any(numbers[:rows] != np.arange(rows))) and flow.outputs.keys() & flow.forward(lookup.outputs)[2]:
+            raise Refused(f"The graph {graph} changes token numbers before lookup. The new graph would look up other tokens. Keep the original file.")
+    return casts
+
+
+def check_rounding(flow, graph, step):
+    if flow.tensors[step.inputs[0]].type == "FLOAT32" and flow.tensors[step.outputs[0]].type == "FLOAT16":
+        if flow.outputs.keys().isdisjoint(flow.forward(step.outputs)[2]):
+            return
+        raise Refused(f"The graph {graph} rounds intermediate values to 16 bits with CAST. The new graph would skip that rounding. Keep the original file.")
+
+
+def check(model, front=None):
     """Raises Refused for a model with an operator on the hidden state, on q, k and v, on a cache or on the scores that belongs to no part."""
     for name in model.signature_names:
         from .experts import branches
 
         call = model.signature(name)
         copied = {o for part in branches(call) for o in part.operators}
-        _check(name, Flow(call), copied)
+        _check(name, Flow(call), copied, front and front.operators(call))
 
 
-def _check(graph, flow, copied=()):
+def _check(graph, flow, copied=(), front=None):
     from . import mamba, recurrent
 
     linear = recurrent.operations(flow) | mamba.operations(flow)
     caches = [x for name, x in flow.inputs.items() if name.startswith("kv_cache_")]
     numbers = hidden_values(flow)[0] | flow.forward(caches)[2]
+    casts = set()
+    if "tokens" in flow.inputs:
+        for s in flow.steps:
+            if s.kind not in LOOKUPS or s.outputs[0] not in numbers:
+                continue
+            table = LOOKUPS[s.kind]
+            if s.inputs[table] in flow.fixed and len(flow.tensors[s.inputs[table]].shape) == 2:
+                casts.update(token_indices(flow, graph, flow.inputs["tokens"], s.inputs[1 - table]))
     products = {s.index for s in flow.steps if s.kind == "BATCH_MATMUL"}
     scores = {s.index for s in flow.backward([s.inputs[0] for s in flow.steps if s.kind == "SOFTMAX"], products)[0]}
     states = {x for x, name in flow.outputs.items() if name.startswith(("kv_cache_c_", "kv_cache_lc_", "kv_cache_mc_"))}
@@ -61,8 +136,10 @@ def _check(graph, flow, copied=()):
         if s.kind in ("RESHAPE", "CAST", "SUM", "ADD", "EQUAL") and s.inputs[0] in padding and set(s.inputs[1:]) <= flow.fixed:
             padding.update(s.outputs)
             continue
-        if not numbers.intersection(s.inputs):
+        if not numbers.intersection(s.inputs) or s.index in casts:
             continue
+        if s.kind == "CAST" and not (front and id(s.operator) in front):
+            check_rounding(flow, graph, s)
         whole = s.kind == "CAST" and any(not flow.tensors[x].type.startswith("FLOAT") for x in (*s.inputs, *s.outputs))
         if states and (s.kind == "DEPTHWISE_CONV_2D" or s.kind == "GATHER_ND" and s.index in gathered):
             continue

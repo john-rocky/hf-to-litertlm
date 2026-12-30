@@ -1,20 +1,23 @@
-"""What can be done with a finished file. There are three answers, tried in this order:
+"""What can be done with a finished file. The plans for a graph are tried in this order:
 
 whole     every layer is understood: the graph is written anew (rewrite.py)
 in place  the layers are not known, but parts of the graphs can be edited while everything else is copied (inplace.py)
 none      neither, and one sentence says why
 
-Both kinds of plan have the same methods: report, words, output_bytes, write, compare, test. A test gives None when it did not get to its
-end. `needs_gpu` says that a CPU can not show what the plan changes.
+The tokenizer can also be mended by itself, without running the graph.
+A graph test gives None when it did not get to its end. `needs_gpu` says that a CPU can not show what the plan changes.
 """
-from . import contract, lift, precision
+from . import contract, lift, precision, progress
+from .arguments import TEXT
 from .check_stopped import NotFinished
 from .container import Container, Table
-from .errors import Refused
+from .errors import Refused, Unusable
 from .forms import version
+from .line_ends import FORM, HOW, WHAT, LineEnds
 from .lists import each_once
 from .old_graph import Model
-from .pack import PAGE, oldest_runtime, write_sections
+from .origin import NAME, graph_words, named_model, new_graph
+from .pack import GRAPH, PAGE, oldest_runtime, write_sections
 from .recurrent import ByName, ProofError, SizeError
 from .report import describe, in_words, model_type, tool, versions
 from .rewrite import BLOCK, HAS_BLOCK, PRODUCTS, Rewrite, kinds
@@ -24,7 +27,44 @@ COMPUTED = "rotation.computed"  # the angles as the old graph computes them
 ASKED = "the edits in place were asked for with --in-place"
 
 
-def plan_for(where, switches=(), path=None, runtime=None, head=False, preview=False, in_place=False):
+def plan_for(where, switches=(), path=None, runtime=None, head=False, preview=False, in_place=False, *, original=None, template=None):
+    from .inplace import NothingToEdit
+
+    if TEXT in switches:
+        if len(switches) != 1 or head or in_place or path or runtime:
+            raise Unusable(f"Give --form {TEXT} alone with --original MODEL to keep the graph as it is.")
+        if not original:
+            raise Unusable(f"Give --original MODEL with --form {TEXT} to name the source of the chat settings and tokenizer.")
+        from .text_original import TextOriginal
+
+        return TextOriginal(Container(where), original, template)
+    if FORM in switches:
+        if len(switches) != 1 or head:
+            raise Unusable(f"Give --form {FORM} alone to keep the graph as it is.")
+        return TokenizerOnly(LineEnds(Container(where), explicit=True), [FORM])
+    try:
+        plan = graph_plan(where, switches, path, runtime, head, preview, in_place)
+    except Refused as why:
+        container = Container(where)
+        lines = LineEnds(container)
+        notice = f" {lines.reason}" if lines.notice() else ""
+        if message := contract.draft_layout(container):
+            refusal = Refused(message + notice)
+            refusal.front = ""
+            raise refusal from None
+        if notice:
+            raise Refused(f"{why}{notice}") from None
+        if not lines.section:
+            raise
+        if isinstance(why, NothingToEdit) and not switches and not head:
+            return TokenizerOnly(lines)
+        raise Refused(f"{why} {WHAT} {HOW}") from None
+    if isinstance(plan, Whole) and plan.lines.section and plan.stays and not head:
+        return TokenizerOnly(plan.lines, list(switches))
+    return plan
+
+
+def graph_plan(where, switches, path, runtime, head, preview, in_place):
     if in_place:
         return InPlace(where, ASKED, [name.rpartition(":")[2] for name in switches], head, path=path, runtime=runtime)
     try:
@@ -80,7 +120,7 @@ class Whole(Rewrite):
         return [f"prompt:{PRODUCTS}"] * products + [COMPUTED] * computed
 
     def report(self):
-        return describe(self)
+        return describe(self) | self.lines.report()
 
     def words(self, report, why=False):
         return in_words(report, why)
@@ -90,24 +130,97 @@ class Whole(Rewrite):
         return test_written(old, new, name, gpu, threads, report, no_gpu=no_gpu)
 
 
-def test_written(old, new, name, gpu, threads, report, change=None, *, no_gpu=False):
+def test_written(old, new, name, gpu, threads, report, change=None, *, no_gpu=False, answers_only=False):
     from .check import UNSUPPORTED, test_report
 
-    result = test_report(old, new, gpu, threads, change=change, tell=lambda line: print(line, flush=True), output_name=name, no_gpu=no_gpu)
+    result = test_report(old, new, gpu, threads, change=change, tell=lambda line: print(line, flush=True), output_name=name, no_gpu=no_gpu, answers_only=answers_only)
     report["test"] = result if result.get("exit") == UNSUPPORTED else result | {"new": str(name)}
     return result["passed"] if result["finished"] else None
+
+
+class CopySections:
+    """Replace selected sections and check the rest against the old file."""
+
+    keep_notes = False
+    own_notes = (NAME,)
+
+    def __init__(self, container, replacements):
+        self.container, self.replacements = container, replacements
+
+    def output_bytes(self):
+        return PAGE + sum(PAGE + max(s.end - s.begin, len(self.replacements.get(s, b""))) for s in self.container.sections)
+
+    def write(self, path, origin=None):
+        old = self.container
+        self.hashes_checked = old.check_hashes()
+        parts = [(s.number, s.items, lambda s=s: [self.replacements[s] if s in self.replacements else old.data(s)]) for s in old.sections]
+        keep = [i for i, s in enumerate(old.sections) if self.keep_notes and s not in self.replacements]
+        system = old.system | (origin or {})
+        if origin and (named := named_model(old.system)):
+            system[NAME] = "@".join(filter(None, named))
+        if words := graph_words(old.system):
+            system[GRAPH] = words
+        return write_sections(path, parts, system, old.version, keep_notes=keep)
+
+    def compare(self, path):
+        from .check_inplace import digest
+        from .pack import MADE
+
+        old = self.container
+        try:
+            new = Container(path)
+            new.check_hashes()
+        except Unusable as why:
+            raise Refused(str(why)) from None
+        system = lambda c: {k: v for k, v in c.system.items() if k not in (*MADE, *self.own_notes, "uuid", "creation_timestamp")}
+        if old.version != new.version or system(old) != system(new) or len(old.sections) != len(new.sections):
+            raise Refused("The version, notes or number of sections changed.")
+        notes = lambda s: {k: v for k, v in s.items.items() if k != "sha256"}
+        for a, b in zip(old.sections, new.sections):
+            keep = self.keep_notes and a not in self.replacements
+            if a.number != b.number or notes(a) != notes(b) or (keep and a.items != b.items):
+                raise Refused(f"The notes of the section {a.kind} changed.")
+            if a in self.replacements:
+                if new.data(b) != self.replacements[a]:
+                    raise Refused(f"The new section {a.kind} differs from the planned bytes.")
+            elif digest(old, a).hex() != (b.items.get("sha256") or digest(new, b).hex()).lower():
+                raise Refused(f"The section {a.kind} changed.")
+        return {"same": True, "sections": len(old.sections)}
+
+
+class TokenizerOnly(CopySections):
+    """Copy every other section without asking the tool to understand the graph."""
+
+    def __init__(self, lines, asked=()):
+        super().__init__(lines.container, {lines.section: lines.packed} if lines.section else {})
+        self.lines, self.asked = lines, list(asked)
+
+    def report(self):
+        changed = self.lines.section is not None
+        return {
+            "tool": tool(), "versions": versions(), "taken": False, "asked_for": self.asked,
+            "changed": changed, "rewrite": "tokenizer" if changed else "none",
+            "why_not": self.lines.reason,
+            "needs": {"output_bytes": self.output_bytes() if changed else 0, "with_test": {"temporary_disk_bytes": 0}},
+            **self.lines.report(),
+        }
+
+    def words(self, report, why=False):
+        yield "what      " + (report["why_not"] or "Only the tokenizer changes. The graph and weights stay as they are.")
 
 
 class InPlace:
     def __init__(self, where, why, forms=(), head=False, path=None, runtime=None):
         from .inplace import plan_edits
 
+        progress.step("planning the edits in place")
         precision.requested(forms, runtime)
         self.why, self.container, self.asked_for = str(why), Container(where), list(forms)
         self.by_name = isinstance(why, ByName)
         self.plan = plan_edits(self.container, forms, head=head, path=path)
+        self.lines = self.plan.lines
         self.needs_gpu = self.plan.needs_gpu
-        first = contract.oldest_runtime(Model(self.container.source, self.plan.section.begin))
+        first = contract.oldest_runtime(Model(self.container.source, self.plan.section.begin), runtime=runtime)
         self.oldest_runtime = oldest_runtime(self.container, max(first, self.plan.activation_runtime, key=version))
         self.hashes_checked = 0
 
@@ -125,6 +238,7 @@ class InPlace:
             "taken": False,
             "changed": True,
             "rewrite": "in_place",
+            **self.lines.report(),
             "why_not": None,
             "why_not_whole": self.why,
             "edits": plan.edits,
@@ -151,21 +265,28 @@ class InPlace:
                 yield f"operators {count['before']} in {name}; in the new file {count['after']}"
         if space := report["needs"].get("with_test"):
             yield f"disk      allow {space['temporary_disk_bytes']:,} bytes for the test including two temporary INT4 copies"
-        yield "the rest  is copied as it is, byte for byte"
+        if not self.lines.section:
+            yield "the rest  is copied as it is, byte for byte"
         yield f"runtime   LiteRT-LM {report['meant_for']['oldest_runtime']} or later opens the new file"
         yield from (f"warning   {text}" for text in report["warnings"])
         yield from (f"fact      {text}" for text in report["facts"])
 
     def output_bytes(self):
-        """The size of the new file, or a little more: an edit only takes away."""
-        if self.plan.lifts:
-            return PAGE + sum(PAGE + (self.plan.lifts.size if s is self.plan.section else s.end - s.begin) for s in self.container.sections)
+        """Allow for a longer tokenizer and a fresh page for each section."""
+        if self.plan.lifts or self.lines.section:
+            size = lambda s: self.plan.lifts.size if self.plan.lifts and s is self.plan.section else s.end - s.begin
+            return PAGE + self.lines.growth + sum(PAGE + size(s) for s in self.container.sections)
         return self.container.source.size + PAGE
 
     def write(self, path, origin={}):
+        progress.step("checking the old file hashes")
         self.hashes_checked = self.container.check_hashes()
+        progress.step("writing the new file")
         parts = [(kind, notes, lambda data=data: data if isinstance(data, list) else [data]) for kind, notes, data in self.plan.sections]
-        return write_sections(path, parts, self.container.system | origin, self.container.version)
+        system = new_graph(self.container.system, origin)
+        if self.plan.notes and not self.plan.found and (words := graph_words(self.container.system)):
+            system[GRAPH] = words
+        return write_sections(path, parts, system, self.container.version)
 
     def compare(self, path, *, checked_embedder=False):
         """The proof on the finished file: the structure, every section and every number."""
@@ -200,11 +321,21 @@ class InPlace:
             if gpu:
                 self._tell("gpu", self.plan.run_on_gpu(new, threads), test)
         except NotFinished as why:
-            print(f"{'gpu' if test['checks'][-1]['name'] == 'answers' else 'answers':9} STOPPED {why}")
-            test |= {"finished": False, "verdict": str(why)}
+            name = why.check or ("gpu" if test["checks"][-1]["name"] == "answers" else "answers")
+            print(f"{name:9} STOPPED {why}")
+            test |= {"finished": False, "verdict": str(why), "exit": 1}
+            test["checks"].append({"name": name, "passed": False, "sentence": str(why), "finished": False, "again": why.again})
+            return None
+        if self.plan.only_on_a_gpu and not answered_on_gpu(report):
+            from .check import GPU_PENDING
+            from .names import test_command
+
+            test.update(GPU_PENDING, verdict=f"Not finished. Only a GPU may run this file. Run {test_command(old, new, gpu=True)}")
             return None
         if result["answers"].get("int2_copies") and not answered_on_gpu(report):
             test["verdict"] = "Passed with temporary INT4 copies for CPU checks. " + (f"{OPENED}." if opened.passed else "Native INT2 execution was not tested.")
+        elif self.plan.only_on_a_gpu:
+            test["verdict"] = f"Passed on the GPU of this machine. {name} can take the place of {old}."
         elif answered_on_gpu(report):
             test["verdict"] = f"Passed on a CPU and on the GPU of this machine: {name} can take the place of {old}."
         else:
@@ -233,4 +364,4 @@ def low_scores(checks):
 
 def other_attention(line):
     """The names of the forms to take instead."""
-    return sorted({f"{fault['part']}:{PRODUCTS}" for fault in line["faults"]})
+    return sorted({f"{fault['part']}:{PRODUCTS}" for fault in line.get("faults") or ()})

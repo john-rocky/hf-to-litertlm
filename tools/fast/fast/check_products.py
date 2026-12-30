@@ -9,8 +9,8 @@ The limit leaves room above what right files gave. The text is short, so an erro
 (check_rounding.WHOLE) bound that, and the line "texts" reads more. Plain rounding itself passes: how much the text brought stands in the line."""
 import numpy as np
 
-from .check_file import Line, layers
-from .check_rounding import plain, product_places, stored_by_place
+from .check_file import Line
+from .check_rounding import model_places, plain, stored_by_place
 
 LIMIT = 1.2  # times the squared error of plain rounding, for the products of a matrix
 HARDLY = 0.85  # the median of a part, such as all matrices `down`: a choice between files that a text had rounded and plain ones
@@ -25,7 +25,7 @@ class Products:
     def __init__(self, file, original):
         self.file, self.original, self.stacks, self.sums = file, original, {}, {}
         stored = stored_by_place(file.decoder, "decode")
-        for i, parts, place in product_places(layers(file.decoder), "back" in original.weights):
+        for i, parts, place in model_places(original.config):
             at = 0
             for part in parts:
                 name = part if i is None else f"{i}.{part}"
@@ -60,9 +60,9 @@ class Products:
         """x [tokens, columns] came into these rows of the original, and they gave `products`."""
         x, products = x.reshape(-1, x.shape[-1]), products.reshape(-1, products.shape[-1])
         other, scales = plain(weights, self.stacks[name][0][0].block, name == "back")
-        error, allowed = (np.square(x @ w.T - products).sum(0) for w in (self.rows(name, start, len(weights)), other))
-        used = np.square(x).sum(0).reshape(scales.shape[1], -1).sum(1)
-        self.sums[name][:, start : start + len(weights)] += error, np.maximum(allowed, np.square(scales) @ used / 12)
+        error, allowed = (np.square(np.subtract(x @ w.T, products, dtype="f8")).sum(0) for w in (self.rows(name, start, len(weights)), other))
+        used = np.square(x, dtype="f8").sum(0).reshape(scales.shape[1], -1).sum(1)
+        self.sums[name][:, start : start + len(weights)] += error, np.maximum(allowed, np.square(scales, dtype="f8") @ used / 12)
 
     def line(self):
         times, empty = {}, []
@@ -71,7 +71,7 @@ class Products:
             if not off and not room:
                 empty.append(name)
                 continue
-            ratio = off / room if room else float("inf")
+            ratio = off / room if room and np.isfinite(room) else float("inf")
             times[name] = ratio if np.isfinite(ratio) else float("inf")
         if not times:
             first = words(empty[0]) if empty else "any matrix"
@@ -93,4 +93,4 @@ class Products:
 
 def words(name):
     layer, _, part = name.rpartition(".")
-    return f"{part} of layer {layer}" if layer else "the matrix in front of the output matrix" if part == "back" else "the matrix that gives the scores"
+    return f"{part} of layer {layer}" if layer else "the correction of the last norm" if part == "back" else "the matrix that gives the scores"

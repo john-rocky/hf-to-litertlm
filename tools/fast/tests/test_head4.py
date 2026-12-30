@@ -94,7 +94,7 @@ class Head(unittest.TestCase):
         scales = np.frombuffer(m.scales(0, ROWS), "<f4")[:, None]
         self.name = "model.embed_tokens.weight" if tie else "lm_head.weight"
         self.values = (codes + np.float32(0.2)) * scales
-        write_original(self.folder, "llama", {self.name: self.values}, vocab_size=ROWS, tie_word_embeddings=tie)
+        write_original(self.folder, "llama", {self.name: self.values}, vocab_size=ROWS, hidden_size=m.shape[1], tie_word_embeddings=tie)
 
     def convert(self, full=False):
         more = [] if full else ["--no-test"]
@@ -113,6 +113,30 @@ class Head(unittest.TestCase):
             self.assertIn("apart", checks["answers"])
             self.assertIn("old_right", checks["answers"])
         return report
+
+    def test_unnamed_output_matrix(self):
+        serialize = tiny_file._Model.serialize
+
+        def unnamed(model):
+            for sub in model.schema.subgraphs:
+                for tensor in sub.tensors:
+                    tensor.name = None
+            return serialize(model)
+
+        with mock.patch.object(tiny_file._Model, "serialize", unnamed):
+            self.make(tie=False)
+        self.convert()
+
+    def test_one_block_output(self):
+        tiny_file.write_tiny_file(self.old, hidden=32, layers=1)
+        head = head4.locate(Container(self.old))[0]
+        self.original(head, False)
+        command("file", *self.options, self.old, self.new, "--json", self.report, "--threads", "1", "--no-test")
+        m = head4.locate(Container(self.new))[0]
+        self.assertEqual((m.bits, m.block, m.scale_bits), (4, 0, 32))
+        report = json.loads(self.report.read_text())
+        self.assertEqual(report["weights"]["head"], "4 bits, a scale a row")
+        self.assertLessEqual(report["same_weights"]["head"]["furthest_in_steps"], 0.5)
 
     def test_gpu_only(self):
         from test_inplace import weights_inside
@@ -133,8 +157,8 @@ class Head(unittest.TestCase):
         change = SimpleNamespace(original=original, reference=reference)
         new = self.folder / "new file.litertlm"
         waiting = Path(waiting_name(new))
-        for passed, suffix in ((True, "failed"), (None, "unchecked")):
-            with self.subTest(suffix=suffix):
+        for passed in (True, None):  # no check has failed, and only a GPU can tell the rest
+            with self.subTest(passed=passed):
                 line = Line(passed, "CPU result", {"finished": passed is not None})
                 report, output = {}, {}
                 waiting.touch()
@@ -142,11 +166,12 @@ class Head(unittest.TestCase):
                       mock.patch.object(head4, "checks_for", return_value=(lambda *_, **__: [("answers", line)], True)),
                       mock.patch("builtins.print") as printed, named_by_result(new, output)):
                     output["passed"] = test_written(old, waiting, new, False, 1, report, change)
-                current = new.with_name(f"new file.{suffix}.litertlm")
+                current = new.with_name("new file.unchecked.litertlm")
                 self.assertEqual(output["path"], str(current))
                 self.assertTrue(current.is_file())
-                verdict = printed.call_args.args[0]
-                self.assertEqual(verdict, report["test"]["verdict"])
+                self.assertEqual((report["test"]["finished"], report["test"]["needs_gpu"]), (False, True))
+                verdict = report["test"]["verdict"]
+                self.assertNotIn(verdict, [call.args[0] for call in printed.call_args_list])  # the writer says it behind the name
                 self.assertEqual(shlex.split(verdict.split("run ", 1)[1]), [
                     "python", "fast.py", "test", "--form", "head.int4", "--original", str(original), str(old), str(current), "--gpu",
                 ])

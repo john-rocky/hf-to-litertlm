@@ -151,7 +151,14 @@ def make_front(old, new, table, left):
     system = schema.SystemMetadataT([pair(k, v) for k, v in items(new.top)]) if new.top is not None else None
     objects = [schema.SectionObjectT([pair(k, v) for k, v in items(raw)], begin, end, s.number)
                for s, raw, (begin, end) in zip(new.sections, new.parts, table)]
-    objects.extend(schema.SectionObjectT([pair("note", NOTE)], s.begin, s.end, KIND.GenericBinaryData) for s in left)
+    # The runtime looks up a binary by name, including the empty name.
+    used = {s.items.get("name") for s in new.sections}
+    number = 0
+    for s in left:
+        number += 1
+        while (name := f"unused part {number}") in used:
+            number += 1
+        objects.append(schema.SectionObjectT([pair("note", NOTE), pair("name", name)], s.begin, s.end, KIND.GenericBinaryData))
     sections = schema.SectionMetadataT(objects)
     limit = min(PAGE, *(s.begin for s in old.sections)) if old.sections else PAGE
     for pad in (0, 4):
@@ -217,8 +224,13 @@ def check_written(path, old, new, table, left, size, start):
         if ((got.begin, got.end) != table[i] or got.number != part.number or repr(list(items(got_raw))) != repr(list(items(want_raw)))
                 or not same(out.source, got.begin, new.source, part.begin, part.end - part.begin)):
             raise CheckFailed(f"Part {i + 1} of NEW did not come through whole.")
+    used = {s.items.get("name") for s in new.sections}
     for part, got in zip(left, out.sections[len(table):]):
-        if (got.number, got.items, got.begin, got.end) != (KIND.GenericBinaryData, {"note": NOTE}, part.begin, part.end):
+        name = got.items.get("name")
+        if not isinstance(name, str) or not name or name in used:
+            raise CheckFailed("An unused part of OLD has a missing or repeated name.")
+        used.add(name)
+        if (got.number, got.items, got.begin, got.end) != (KIND.GenericBinaryData, {"note": NOTE, "name": name}, part.begin, part.end):
             raise CheckFailed("An unused part of OLD has the wrong name or range.")
         if part.begin < PAGE and not same(out.source, part.begin, old.source, part.begin, part.end - part.begin):  # behind the first page all bytes were compared
             raise CheckFailed("An unused part of OLD has changed.")
@@ -264,6 +276,9 @@ def write_replacement(a, report):
         refuse("OLD has nonzero bytes outside its parts.")
     table, left, appended, size = places(old, new)
     front, start = make_front(old, new, table, left)
+    checked = new.check_hashes()
+    if checked != len(new.sections):
+        print(f"Checked SHA-256 sums for {checked} of {len(new.sections)} sections of NEW.")
     need_room(a.out, size)
     try:
         with TemporaryDirectory(dir=os.path.dirname(a.out) or ".") as folder:
@@ -306,7 +321,7 @@ def describe(a, report, old, new, table, appended, size, cuts, digest):
 def replace(a):
     check_names(a.out, a.json)
     report, start = {"command": "replace", "changed": False, "exit": 4}, time.monotonic()
-    with open_new(a.json) if a.json else nullcontext() as log:
+    with open_new(a.json, a.out) if a.json else nullcontext() as log:
         try:
             report["exit"] = write_replacement(a, report)
         except CheckFailed as e:

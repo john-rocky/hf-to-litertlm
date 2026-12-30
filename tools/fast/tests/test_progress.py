@@ -44,6 +44,14 @@ class Marks(unittest.TestCase):
 
         self.assertEqual(self.said(work, first=0.5), [])
 
+    def test_nested_step(self):
+        progress.step("checking the chat template")
+        self.addCleanup(progress.step, "")
+        outer = progress._step
+        with progress.during("hashing the new file"):
+            self.assertEqual(progress._step.name, "hashing the new file")
+        self.assertIs(progress._step, outer)
+
     def test_a_step_that_is_announced(self):
         self.assertEqual(self.said(lambda: progress.step("the check answers", "minutes")), ["working   the check answers; this takes minutes"])
         with redirect_stderr(io.StringIO()) as out:

@@ -19,6 +19,8 @@ from fast import contract  # noqa: E402
 from fast.container import Source  # noqa: E402
 from fast.contract import ATTENTION, FUSED, GATE, NORM, OTHER, PRODUCT, REFUSED, TURN, UNREAD, WRITE, WRONG  # noqa: E402
 from fast.decoder import write_graph  # noqa: E402
+from fast.graph import FLOAT32, INT32  # noqa: E402
+from fast.graph import Model as ModelMaker  # noqa: E402
 from fast.old_graph import Model  # noqa: E402
 from fast.record import Config  # noqa: E402
 
@@ -47,11 +49,14 @@ class Graph:
         self.signature = next(s for s in self.model.signatureDefs if s.signatureKey == signature.encode())
         self.graph = self.model.subgraphs[self.signature.subgraphIndex]
 
-    def found(self):
-        """{(condition, effect)}"""
+    def breaks(self):
         builder = flatbuffers.Builder(1 << 20)
         builder.Finish(self.model.Pack(builder), b"TFL3")
-        return {(b.check, b.effect) for b in contract.broken(Model(Source(bytes(builder.Output()))))}
+        return contract.broken(Model(Source(bytes(builder.Output()))))
+
+    def found(self):
+        """{(condition, effect)}"""
+        return {(b.check, b.effect) for b in self.breaks()}
 
     def port(self, name, rename=None, ports=None):
         port = next(p for p in ports or self.signature.inputs if p.name == name.encode())
@@ -431,6 +436,23 @@ right("two constants joined", lambda g: g.add(g.graph.operators[-1], OP.CONCATEN
 case("a product with a computed number without dimensions", {"scalar_arithmetic": REFUSED}, lambda g: with_scalar(g, OP.MUL, "MulOptions"))
 case("a sum with a computed number without dimensions", {"scalar_arithmetic": REFUSED}, lambda g: with_scalar(g, OP.ADD, "AddOptions"))
 right("a choice with a computed number without dimensions as the second value", scalar_choice)
+
+
+def beside(g, shape, number=OP.ADD, type=TYPE.INT32, result=None):
+    """A constant list beside a computed tensor of two axes."""
+    last = g.graph.operators[-1]
+    x = g.add(last, OP.RESHAPE, [g.port("input_pos"), g.tensor([2], TYPE.INT32, [1, 1])], [1, 1], TYPE.INT32)
+    x = x if type == TYPE.INT32 else g.add(last, OP.CAST, [x], [1, 1], type)
+    count = int(np.prod(shape))
+    return g.add(last, number, [x, g.tensor(shape, type, np.arange(count))], [1, count], type if result is None else result)
+
+
+for kind, result in (("ADD", None), ("MUL", None), ("MINIMUM", None), ("LESS_EQUAL", TYPE.BOOL), ("NOT_EQUAL", TYPE.BOOL)):
+    case(f"a list with one axis for two, {kind}", {"fewer_axes": WRONG}, functools.partial(beside, shape=[8], number=getattr(OP, kind), result=result))
+case("truth values with one axis for two", {"fewer_axes": WRONG}, lambda g: beside(g, [8], OP.LOGICAL_AND, TYPE.BOOL))
+right("a list with as many axes", lambda g: beside(g, [1, 8]))
+right("a single whole number", lambda g: beside(g, [1]))
+right("floats with one axis for two", lambda g: beside(g, [8], type=TYPE.FLOAT32))
 right("a computed number without dimensions cast, reshaped and packed", with_scalar)
 case("a number less itself", {"same_input": REFUSED}, lambda g: g.add(
     g.graph.operators[-1], OP.SUB, [g.port("input_pos")] * 2, [1], TYPE.INT32, tfl.BuiltinOptions.SubOptions, tfl.SubOptionsT()))
@@ -438,6 +460,19 @@ right("a number times itself", lambda g: g.add(
     g.graph.operators[-1], OP.MUL, [g.port("input_pos")] * 2, [1], TYPE.INT32, tfl.BuiltinOptions.MulOptions, tfl.MulOptionsT()))
 case("a table of words in 16 bits", {"word_table": REFUSED}, lambda g: g.add(
     g.graph.operators[-1], OP.EMBEDDING_LOOKUP, [g.port("input_pos"), g.tensor([48, 8], TYPE.FLOAT16, np.zeros(384))], [1, 8], TYPE.FLOAT32))
+
+
+def block_matrix(g, columns):
+    t = g.graph.tensors[g.tensor([4, columns], TYPE.INT8, np.arange(4 * columns) % 8)]
+    t.name = b"single_block_weight"
+    q = t.quantization = tfl.QuantizationParametersT()
+    q.detailsType, q.details = tfl.QuantizationDetails.BlockwiseQuantization, tfl.BlockwiseQuantizationT()
+    q.details.blockSize, q.details.zeroPoints = 32, -1
+    q.details.scales = g.tensor([4, columns // 32], TYPE.FLOAT16, np.ones(4 * (columns // 32)))
+
+
+case("a single block per row", {"one_block": REFUSED}, lambda g: block_matrix(g, 32))
+right("two blocks per row", lambda g: block_matrix(g, 64))
 case("a number without a shape", {"written_shape": UNREAD}, lose_a_shape)
 right("a number that says that it has no axes", lambda g: lose_a_shape(g, rank=True))
 case("a table with 4,099 rows", {"open_length": REFUSED}, lambda g: shorten_table(g, 4099), "published", cache=4099, **STRETCHED)
@@ -465,6 +500,40 @@ case("a table for the usual length", {"table_rows": UNREAD}, lambda g: shorten_t
 
 
 class Contract(unittest.TestCase):
+    def test_one_block_names_the_matrix(self):
+        g = Graph()
+        block_matrix(g, 32)
+        self.assertTrue(any(b.check == "one_block" and "single_block_weight" in b.text for b in g.breaks()))
+
+    def test_batch_of_a_shorter_list(self):
+        for result in ([1, 3, 4], [1, 1, 3, 4]):
+            for shape, wrong in (([4], True), ([1, 4], False), ([3, 4], True), ([1, 1, 4], False), ([1, 3, 4], False)):
+                with self.subTest(result=result, shape=shape):
+                    g = Graph()
+                    index = beside(g, shape)
+                    g.graph.tensors[index].shape = result
+                    self.assertEqual(g.found(), {("fewer_axes", WRONG)} if wrong else set())
+                    writer = ModelMaker().graph("main")
+                    x = writer.tensor(result, INT32, "x")
+                    values = writer.constant(range(int(np.prod(shape))), shape, INT32)
+                    y = writer.op(OP.ADD, [x, values], result, INT32)
+                    if wrong:
+                        with self.assertRaisesRegex(ValueError, "fewer axes"):
+                            writer.model.signature(writer, {"x": x}, {"y": y})
+                    else:
+                        writer.model.signature(writer, {"x": x}, {"y": y})
+
+    def test_the_writer_makes_no_such_list(self):
+        def write(shape, type=INT32):
+            g = ModelMaker().graph("main")
+            x = g.tensor([1, 5, 4], type, "x")
+            y = g.op(OP.ADD, [x, g.constant(range(4), shape, type)], [1, 5, 4], type)
+            g.model.signature(g, {"x": x}, {"y": y})
+
+        self.assertRaisesRegex(ValueError, "fewer axes than its result", write, [4])
+        for shape, *type in ([1, 1, 4],), ([4], FLOAT32):
+            write(shape, *type)
+
     def test_the_graphs_of_the_writer_break_nothing(self):
         for form in FORMS:
             for config in CONFIGS:

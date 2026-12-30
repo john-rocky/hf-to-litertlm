@@ -81,6 +81,10 @@ def main():
                 passed, count, seconds, said = done.result()
                 tests += count
                 print(f"{'ok' if passed else 'FAILED':<8}{running[done]:<24}{count:>4} tests {seconds:>6.0f} s", flush=True)
+                if passed and running[done] == "test_draft_kernels":
+                    for line in said.splitlines():
+                        if line.startswith("GPU open  "):
+                            print(line, flush=True)
                 if not passed:
                     failed.append(running[done])
                     print(said, flush=True)

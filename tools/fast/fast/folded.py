@@ -103,7 +103,7 @@ class Parts:
             self.differ("somebody else reads or makes a state that lies the other way")
         for t, parts in self.joined.items():
             if parts:
-                self.differ(f"nothing cuts the tensor {self.new_tensors[t].Name().decode()} into its old parts")
+                self.differ(f"nothing cuts {tensor_name(self.new_tensors, t)} into its old parts")
         return self.values
 
     def differ(self, what):
@@ -237,14 +237,15 @@ class Parts:
         if not np.array_equal(bits(np.concatenate(parts)), bits(have)):
             self.differ(f"{what}: the numbers that they add")
 
-    def same_constant(self, old, new):
+    def same_constant(self, index, new):
         """Whether a constant in a body is this one of the old graph."""
-        c, name = self.c, old.Name().decode()
+        c, old = self.c, self.old_tensors[index]
         if not any(p for p in (c.old.inside[old.Buffer()], old.ExternalBuffer())):
             return False
         x, y = c.tensor(old), c.tensor(new)
         if x != y or x[1]:  # scales that are tensors themselves are not followed into a body
             return False
+        name = tensor_name(self.old_tensors, index)
         c.constant(old.Buffer(), new.Buffer(), name)
         c.weight(old.ExternalBuffer(), new.ExternalBuffer(), name)
         return True
@@ -304,7 +305,7 @@ class Parts:
         op, what = self.after[p.new], f"the RESHAPE {p.new}"
         ins, outs = numbers(op, "Inputs"), numbers(op, "Outputs")
         if self.c.new.codes[op.OpcodeIndex()] != "RESHAPE" or len(ins) != 2 or len(outs) != 1 or not self.pair(p.of, ins[0]):
-            self.differ(f"{what} does not take the old tensor {self.old_tensors[p.of].Name().decode()}")
+            self.differ(f"{what} does not take {tensor_name(self.old_tensors, p.of)} from the old graph")
         a, b = self.old_tensors[p.of], self.new_tensors[outs[0]]
         if nameless(a, *SIZES) != nameless(b, *SIZES) or np.prod(shape(a)) != np.prod(shape(b)) or shape(a) == shape(b):
             self.differ(f"{what}: the type or the size of its result")
@@ -384,10 +385,10 @@ class Parts:
         weights = [n for n, (a, b) in enumerate(zip(middle, ports)) if n != i and a != b]
         for n, (a, b) in enumerate(zip(before + made, after + makes)):
             if n in weights:
-                if not self.same_constant(self.old_tensors[a], tensors[middle[n]]) or not self._same_weights(self.old_tensors[a], self.new_tensors[b]):
-                    self.differ(f"{what}: its weights {self.old_tensors[a].Name().decode()}")
+                if not self.same_constant(a, tensors[middle[n]]) or not self._same_weights(self.old_tensors[a], self.new_tensors[b]):
+                    self.differ(f"{what}: its weights {tensor_name(self.old_tensors, a)}")
             elif not self.pair(a, b):
-                self.differ(f"{what} reads or makes something else than {self.old_tensors[a].Name().decode()}")
+                self.differ(f"{what} reads or makes something else than {tensor_name(self.old_tensors, a)}")
         self.values |= dict(zip(makes, made))
         once = [*ports, *came, *inner, *y]  # what comes in and what an operator makes
         if len(set(once)) != len(once) or len({*once, *middle, x[1], goes[1]}) != len(tensors):
@@ -539,7 +540,7 @@ class _Body:
         self.used.add(new)
         if new not in self.value:
             if (n := self.outer.get(new)) is None:  # a constant of the body
-                if not self.p.same_constant(self.p.old_tensors[old], self.tensors[new]):
+                if not self.p.same_constant(old, self.tensors[new]):
                     return False
             elif n in self.p.results or self.p.values.get(n, old) != old or not self.p.pair(old, n):
                 return False
@@ -548,7 +549,7 @@ class _Body:
 
     def _made(self, old, new):
         if new in self.value or new in self.outer or self.c.tensor(self.p.old_tensors[old]) != self.c.tensor(self.tensors[new]):
-            self.p.differ(f"{self.what}: the tensor {self.tensors[new].Name().decode()} in its body")
+            self.p.differ(f"{self.what}: {tensor_name(self.tensors, new)} in its body")
         self.value[new] = old
 
     def finish(self, inner, outer):
@@ -558,15 +559,19 @@ class _Body:
         for b, n in zip(inner, outer):
             if b in laid:
                 if nameless(self.p.new_tensors[n]) != nameless(self.tensors[b]):
-                    self.p.differ(f"{self.what}: its result {self.p.new_tensors[n].Name().decode()}")
+                    self.p.differ(f"{self.what}: its result {tensor_name(self.p.new_tensors, n)}")
                 (self.p.joined if b in self.rows else self.p.shaped)[n] = laid[b]
                 self.p.results.add(n)
                 continue
             if not self.p.pair(self.value[b], n):
-                self.p.differ(f"{self.what}: its result {self.p.new_tensors[n].Name().decode()}")
+                self.p.differ(f"{self.what}: its result {tensor_name(self.p.new_tensors, n)}")
             self.p.values[n] = self.value[b]
         if len(self.used - {-1}) != len(self.tensors):
             self.p.differ(f"{self.what} has a tensor in its body that nothing uses")
+
+
+def tensor_name(tensors, index):
+    return (tensors[index].Name() or b"").decode("utf-8", "replace") or f"tensor {index}"
 
 
 def shape(tensor):

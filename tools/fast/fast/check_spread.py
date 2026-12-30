@@ -15,6 +15,7 @@ from .check_file import Line
 SOME = 24  # tokens that both read
 SAME = 0.01  # of the spread of the scores; numbers of 32 bits leave far less
 NEAR = 1e-4  # of the length of a row; numbers of 32 bits leave far less
+CLOSE = 2e-5  # of a row's usual size. Between two processors it was 4e-6 at most
 AT_ONCE = 32  # rows or columns of a matrix that are computed once more, beside the first and the last
 NORMS = "first norm", "second norm", "last norm"
 READS = dict.fromkeys(("q", "k", "v", "q k v", "head gate", "channel_gate", "a b c", "channels", "z", "a", "b"), 0) | {"gate": 1, "up": 1, "gate up": 1}  # which of these norms stands in front of a matrix
@@ -32,8 +33,20 @@ class Asked:
         return self.tensor.floats(start, start + count)
 
 
+def computed_alike(x, y):
+    """Whether two rows agree that were computed apart. Sums and exponentials end differently on another processor."""
+    return bool((np.abs(x - y) <= CLOSE * np.sqrt(np.square(x).mean(-1, keepdims=True))).all())
+
+
+def same_rows(tensor, x, y):
+    """Whether y holds the rows x of a tensor. A copied row is exact."""
+    return np.array_equal(x, y) or getattr(tensor, "computed", False) and computed_alike(x, y)
+
+
 class Turned:
     """The way back: weights of spread.py with the names of check_rounding.py. `data` has the shape alone."""
+
+    computed = True
 
     def __init__(self, weights):
         self.weights, self.data = weights, np.broadcast_to(np.float32(0), weights.shape)
@@ -52,7 +65,7 @@ class Mean:
         return np.full((count, 1), self.mean, "f4")
 
 
-def in_the_coordinates_of_the_file(original, tied, groups):
+def in_the_coordinates_of_the_file(original, tied, groups, blocks=(), between=False):
     """{(layer, part): Tensor}, as a file with a spread hidden state has to hold them. `groups`: so many groups of channels have a norm of their own."""
     found, gains = dict(original), {}
     for (layer, part), t in original.items():
@@ -64,11 +77,12 @@ def in_the_coordinates_of_the_file(original, tied, groups):
     for (layer, part), t in original.items():
         if part in spread.BEHIND:
             found[layer, part] = Turned(spread.Writes(Asked(t), groups))
-        elif part in READS:
-            found[layer, part] = Turned(spread.Reads(Asked(t), groups, gains[layer, NORMS[READS[part]]]))
+        elif part in READS or blocks and part == "dt":
+            norm = "first norm" if blocks else NORMS[READS[part]]
+            found[layer, part] = Turned(spread.Reads(Asked(t), groups, gains[layer, norm]))
         elif part in ("table", "head"):
             found[layer, part] = Turned(spread.Reads(Asked(t), groups, last if part == "head" and not tied else None))
-    if tied:
+    if tied or between:
         found[None, "back"] = Turned(spread.Back(last - 1, groups, Asked(original[None, "table"])))
     return found
 
@@ -88,6 +102,7 @@ def wrong_matrices(author, original):
     a row, so the difference is held against that length."""
     r, random = rotation(author.config.hidden, author.config.norm_groups), np.random.default_rng(1)
     gain = {name: np.frombuffer(row.codes(0, 1), "<f4") for name, row in author.vectors.items() if name == "norm" or name.endswith((".in_norm", ".post_norm"))}
+    tied = author.weights["head"] is author.weights["embed"]
     size = {name: np.float32(np.abs(x).mean()) for name, x in gain.items()}
     wrong = [name for name in gain if not np.all(np.frombuffer(original.vectors[name].codes(0, 1), "<f4") == size[name])]
     some = lambda many: np.unique(np.concatenate([[0, many - 1], random.choice(many, min(many, AT_ONCE), replace=False)]))
@@ -101,7 +116,9 @@ def wrong_matrices(author, original):
             small = gain["norm"] / size["norm"] - np.float32(1)  # in 32 bits, as the file has it: with gains that are nearly even most digits are gone here
             mine, before = rows(weight, places), r[:, places].T * small.astype("f8")
         else:
-            norm = "norm" if role == "head" and not original.config.back else f"{layer}.{spread.FRONT[role]}" if layer else None
+            norm = "norm" if role == "head" and not tied else None
+            if layer:
+                norm = f"{layer}.{'in_norm' if author.config.blocks else spread.FRONT[role]}"
             mine, before = rows(weight, places), rows(author.weights[name], places) * (gain[norm].astype("f8") / size[norm] if norm else 1)
         if not (np.abs(mine - before @ r) <= NEAR * np.sqrt(np.square(before).sum(1, keepdims=True))).all():
             wrong.append(name)

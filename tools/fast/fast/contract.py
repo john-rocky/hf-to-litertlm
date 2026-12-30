@@ -14,10 +14,12 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from .forms import OLDEST_RUNTIME
+from .errors import Unusable
+from .forms import OLDEST_RUNTIME, version
 from .given import WINDOW, Given, before, opened
-from .graph import ARITHMETIC, CONSTANT_INPUT_OPS, TWO_TENSORS
+from .graph import ARITHMETIC, CONSTANT_INPUT_OPS, SIDE_BY_SIDE, TWO_TENSORS
 from .old_graph import NUMPY, OPERATORS, constant
+from .stored import BLOCKWISE
 
 REFUSED = "refused"  # a GPU does not open the file
 WRONG = "wrong"  # it opens the file and computes something else, without an error
@@ -30,6 +32,7 @@ WHOLE, MASK, FLOATS = {"INT32"}, {"BOOL", "FLOAT32", "FLOAT16"}, {"FLOAT32", "FL
 NUMBERS, SUMS = FLOATS | {"INT16", "INT8", "INT4", "UINT8"}, ("ADD", "SUB", "MINIMUM", "MAXIMUM")
 ARITHMETIC_NAMES = {OPERATORS[code] for code in ARITHMETIC}
 CONSTANTS_ALONE = {OPERATORS[code] for code in CONSTANT_INPUT_OPS}
+IN_PAIRS, LISTS = {OPERATORS[code] for code in SIDE_BY_SIDE}, {"INT64", "INT32", "INT16", "BOOL"}
 ONCE = {OPERATORS[code] for code in TWO_TENSORS} | {WRITE}
 WHOLE_ATTENTION = {ATTENTION, "odml.scaled_dot_product_attention"}  # as one operator, in the newer and the older spelling
 LONG_STEP = "0.21.0"  # from this version on a GPU takes a short convolution over 7 tokens as one operator, before it over 2 to 4
@@ -65,6 +68,29 @@ class Break:
         return f"{self.where}: {self.text}"
 
 
+def one_block(graph, tensor):
+    if len(tensor.shape) != 2 or tensor.type not in ("INT2", "INT4", "INT8") or not constant(graph, tensor):
+        return False
+    q = tensor.quantization
+    return q and q.number(4, "B") == BLOCKWISE and (d := q.table(5)) and d.number(2) == tensor.shape[1]
+
+
+def draft_layout(container):
+    """The verify graph holds the matrices of the draft model as well as the decoder's."""
+    from .weight_map import opened
+
+    for section in container.sections:
+        if section.kind != "TFLiteModel" or not section.model_type.endswith("prefill_decode"):
+            continue
+        model = opened(container, section)
+        if "verify" in model.signature_names:
+            for graph in with_bodies(model.signature("verify").graph):
+                for t in graph.tensors:
+                    if one_block(graph, t):
+                        return (f"{t.name} is stored in a layout that a GPU refuses. "
+                                "Run draft again on the file without a draft model.")
+
+
 def broken(model):
     """Every condition that a graph of the model breaks."""
     found = []
@@ -88,8 +114,23 @@ def with_bodies(graph):
         yield from with_bodies(graph.model.graph(body))
 
 
-def oldest_runtime(model):
-    """The first version of LiteRT-LM whose GPU takes the graph. One before 0.21.0 refuses a short convolution over more than 4 tokens as one operator."""
+def expert_runtime(model):
+    # Earlier GPU kernels can fuse the sum into moe incorrectly.
+    from .skim import MOE
+
+    if MOE in model.codes and any(o.kind == MOE for name in model.signature_names for o in model.signature(name).graph.operators):
+        return "0.21.0"
+    return ""
+
+
+def oldest_runtime(model, *, cpu=False, runtime=None):
+    """The first version of LiteRT-LM for the graph. The length of a short convolution matters only on a GPU."""
+    if first := expert_runtime(model):
+        if runtime and version(runtime) < version(first):
+            raise Unusable(f"Files with experts need LiteRT-LM {first} or later. Give a supported version with --runtime.")
+        return first
+    if cpu:
+        return OLDEST_RUNTIME
     found = [o.attributes for name in model.signature_names for o in model.signature(name).graph.operators if o.kind == "odml.short_conv_step"]
     return LONG_STEP if any(a.get("conv_L_cache", 0) > 4 for a in found) else OLDEST_RUNTIME
 
@@ -189,10 +230,18 @@ class Net(Given):
         elif len(o.inputs) == 2 and name.startswith("gelu"):
             yield "gate", REFUSED, f"with two inputs a GPU knows SiLU only, and not {name}."
 
+    def rows_behind(self, o):
+        """How many rows a write puts behind those of the new tokens. The block of a draft model stands there (drafted.py), for the attention that reads this cache and for no later one."""
+        write = o if o.kind == WRITE else self.maker.get(id(o.inputs[1]))
+        if write is None or write.kind != WRITE or not self.tokens:
+            return 0
+        return max(write.inputs[0].shape[write.attributes.get("k_update_ts_idx", 2)] - self.tokens, 0)
+
     def live_range(self, o):
         """A kernel is told the first slot to write, the end of those in use, twice, and the number of new tokens, which is read for a ring only.
         The runtime gives the first three. A cache shorter than the context is a ring, for which the graph has to work them out."""
-        t, a, count = o.inputs[-1] if o.kind == ATTENTION else o.inputs[2], o.attributes, self.count
+        t, a, behind = o.inputs[-1] if o.kind == ATTENTION else o.inputs[2], o.attributes, self.rows_behind(o)
+        count = self.count + behind
         if t.type not in WHOLE:
             return  # an attention that is told no slots
         if t.shape not in ((1, 1, 1, 7), (1, 1, 7), (1, 7)):
@@ -206,7 +255,7 @@ class Net(Given):
                 yield "live_range", UNREAD, "its range of slots follows from more than the inputs that the runtime fills, so it was not checked."
                 return
             (*live, new), end = told.flat[:4].tolist(), min(first + count, cache)
-            least, most = min(first, cache) if old else end, min(first + max(self.tokens, 1), cache)  # old: k and v without the new tokens
+            least, most = min(first, cache) if old else end, min(first + max(self.tokens, 1) + behind, cache)  # old: k and v without the new tokens
             if live[0] != first % cache or live[1] != live[2] or not least <= live[1] <= most:
                 yield "live_range", WRONG, f"for {count} tokens from position {first} on it is told {live}, and right is {[first % cache, end, end]}."
                 return
@@ -242,7 +291,7 @@ class Net(Given):
     def attention(self, o):
         """sdpa_transposed_parser.cc, _kernel.cc and _support.cc. One kernel does it all where the cache is one of odml.cache_update in floats. With
         is_causal and the slots in use it drops a mask of BOOL and hides only what comes behind a token. For a prompt it takes each row of q for
-        a token, and the one of Metal writes zeros from the row on where the new tokens end."""
+        a token, and the one of Metal writes zeros from the row on where the new tokens end. Rows behind the new tokens count as new to it."""
         (*_, rows, width), k, causal, ranged = o.inputs[0].shape, o.inputs[1], o.attributes.get("is_causal"), o.inputs[-1].type in WHOLE
         mask, slots = next((t for t in o.inputs[3:4] if t.type not in WHOLE), None), k.shape[2]
         if k.type not in FLOATS or not o.attributes.get("from_cache_update", self.made_by(k) == WRITE):
@@ -260,7 +309,7 @@ class Net(Given):
         if rows > 2 and width <= 128 and (mask is None or dropped or len(mask.shape) < 4 or mask.shape[1] == 1):  # the kernel of Metal for a prompt
             if causal and not ranged:
                 yield "causal_mask", WRONG, "is_causal is set without the slots in use, and Metal then takes the first token of a prompt for slot 0."
-            elif ranged and self.tokens and rows != self.tokens:
+            elif ranged and self.tokens and rows != self.tokens and (causal or rows > self.rows_behind(o)):
                 yield "rows_of_heads", WRONG, f"q has {rows} rows for {self.tokens} tokens, and Metal takes each row for a token."
 
     def mask_behind_product(self, o):
@@ -281,6 +330,9 @@ class Net(Given):
         tensors = [(g, t) for g in with_bodies(self.graph) for t in g.tensors]
         if missing := [t for _, t in tensors if t.table.vector(0)[0] is None and not t.table.number(8, "B")]:  # core/model/verifier.cc wants one
             yield "written_shape", UNREAD, f"the tensor {missing[0].name} has no shape. A single number should have an empty one."
+        for g, t in tensors:
+            if one_block(g, t):
+                yield "one_block", REFUSED, f"a GPU does not open the matrix {t.name}, because its scales are stored in a layout that the GPU path refuses"
         for name in set(WINDOW) & set(self.inputs):  # this one is about speed only (llm_litert_compiled_model_executor.cc of LiteRT-LM)
             yield "window_input", OTHER, f"with the input {name} the runtime does not start the next token on the GPU ahead of time."
         lengths = {t.shape[-1] for name, t in self.inputs.items() if "mask" in name or "pos" in name and self.name.startswith("prefill")}
@@ -295,9 +347,10 @@ class Net(Given):
 
     def runtime_inputs(self):
         """Most operators of a GPU want at least one input that is computed, those of arithmetic want an axis on every computed one, and some do not take
-        one tensor twice."""
+        one tensor twice. A constant list that is not of floats keeps its own shape (ParseInputsWithConstTensor in tflite/model_builder.cc of the delegate):
+        its first axis is the batch. With fewer axes than the result, only a batch of one lines up correctly."""
         made = self.graph.made | self.ports.keys()
-        constants, scalars, twice = defaultdict(list), defaultdict(list), defaultdict(list)
+        constants, scalars, twice, lists = (defaultdict(list) for _ in range(4))
         for o in self.graph.operators:
             if o.added:
                 continue
@@ -309,6 +362,8 @@ class Net(Given):
                 scalars[o.kind].append(o)
             elif o.kind in ONCE and len({id(t) for t in runtime}) < len(runtime):
                 twice[o.kind].append(o)
+            elif o.kind in IN_PAIRS and any(id(t) not in made and t.type in LISTS and t.shape and t.shape[0] != 1 and len(t.shape) < len(o.outputs[0].shape) for t in inputs):
+                lists[o.kind].append(o)
         for kind, ops in constants.items():
             count = len(ops)
             text = f"{count} {kind} {'operator has' if count == 1 else 'operators have'} only constant inputs. Store each result as a constant."
@@ -322,6 +377,11 @@ class Net(Given):
             count = len(ops)
             text = f"{count} {kind} {'operator takes' if count == 1 else 'operators take'} one tensor at two inputs. Give each input a tensor of its own."
             yield "same_input", REFUSED, text, f"{self.name}, operator {ops[0].at} ({kind})"
+        for kind, ops in lists.items():
+            count = len(ops)
+            text = (f"{count} {kind} {'operator takes' if count == 1 else 'operators take'} a constant list of whole numbers with fewer axes than the result. "
+                    "Give the list as many axes.")
+            yield "fewer_axes", WRONG, text, f"{self.name}, operator {ops[0].at} ({kind})"
 
     def word_tables(self):
         """A GPU looks tokens up in a table of 8 or 4 bits, or in one of 32-bit floats that lies in the section of the graph."""

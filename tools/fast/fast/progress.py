@@ -49,6 +49,18 @@ def step(name, takes=""):
         say(f"working   {name}; this takes {takes}")
 
 
+@contextmanager
+def during(name):
+    """Return to the caller's step when a nested operation finishes."""
+    global _step
+    before = _step
+    step(name)
+    try:
+        yield
+    finally:
+        _step = before
+
+
 def part(name):
     """Which part of the step begins, such as a graph of the file."""
     _step.part, _step.place = name, ""
@@ -113,12 +125,16 @@ def told(look_every=1.0):
     """While this runs, the lines are said."""
     global _told, _watcher
     over, _told = threading.Event(), True
-    thread = None
+    thread = closed = None
 
     def watch():
-        while not over.wait(look_every):
-            if _step.name and (line := _step.due()):
-                say(line)
+        nonlocal closed
+        try:
+            while not over.wait(look_every):
+                if _step.name and (line := _step.due()):
+                    say(line)
+        except BrokenPipeError as error:
+            closed = error
 
     def toggle(start):
         nonlocal thread
@@ -129,13 +145,17 @@ def told(look_every=1.0):
         else:
             over.set()
             thread.join()
+            if closed:
+                raise closed
 
     _watcher = toggle
     toggle(True)
     try:
         yield
     finally:
-        toggle(False)
-        step("")
-        _watcher = None
-        _told = False
+        try:
+            toggle(False)
+        finally:
+            _watcher = None
+            _told = False
+            step("")

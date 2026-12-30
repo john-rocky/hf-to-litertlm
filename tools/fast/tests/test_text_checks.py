@@ -60,6 +60,69 @@ class Weights(unittest.TestCase):
         tensor = check_rounding.Tensor(original, "F32", original.shape, 1)
         return check_rounding._compare("decode", [("q", tensor, None)], [m], SimpleNamespace(map=map), by_text)[0]
 
+    def test_nonfinite_inputs(self):
+        from fast import by_inputs, quantize
+
+        x = np.ones((1, 32), "f2")
+        w = SimpleNamespace(shape=x.shape, name="key projection", rows=lambda start, count: x.astype("f4"))
+        inputs = by_inputs.Inputs(np.eye(32), 32, .1)
+        for bits in (0x7fff, 0xffff, 0x7e00, 0x7c00, 0xfc00):
+            x.view("u2")[0, -1] = bits
+            with self.subTest(bits=bits), self.assertRaisesRegex(Unusable, w.name):
+                quantize.Rounded(w, 4, None, 32, "error", quantize.LEAST_BLOCK_SCALE).find_scales((0, 1))
+            with self.subTest(bits=bits), self.assertRaisesRegex(Unusable, w.name):
+                quantize.Rounded(w, 8, None).find_scales((0, 1))
+            with self.subTest(bits=bits), self.assertRaisesRegex(Unusable, w.name):
+                by_inputs.some_rows(0, w, inputs, 1)
+
+    def test_saturated_blocks(self):
+        scales = np.ones((1, 1), "f2")
+        for code in (7, -8):
+            stored = np.full((1, 32), 4, "f4")
+            stored[0, 0] = code
+            original = stored.copy()
+            for n in (np.inf, np.nan, 1e25):
+                original[0, 0] = np.copysign(n, code)
+                with self.subTest(code=code, n=n):
+                    for by_text in (False, True):
+                        if np.isfinite(n):
+                            self.assertTrue(self.verdict(original, stored, scales, 32, by_text))
+                        else:
+                            with self.assertRaisesRegex(check_rounding.NotFinished, "damaged checkpoint"):
+                                self.verdict(original, stored, scales, 32, by_text)
+            original[0, 0] = code + np.copysign(.6, code)
+            self.assertIsNone(self.verdict(original, stored, scales, 32, False))
+
+    def test_damaged_checkpoint(self):
+        from test_nemotron import checkpoint
+        from test_original import run_model, tensors
+        from fast.check import test_report
+
+        with tempfile.TemporaryDirectory() as path:
+            folder = Path(path)
+            for kind, names in (("qwen2", ["model.layers.0.self_attn.k_proj.weight", "model.layers.0.self_attn.q_proj.bias", "model.norm.weight"]),
+                                ("nemotron_h", ["backbone.layers.0.mixer.A_log", "backbone.layers.0.mixer.D"])):
+                if kind == "nemotron_h":
+                    weights = checkpoint(folder)
+                else:
+                    weights = tensors(kind)
+                    write_original(folder, kind, weights)
+                new = folder / f"{kind}.litertlm"
+                code, said = run_model(folder, new, "--bits", 8, "--context", 256, "--threads", 1)
+                self.assertEqual(code, 0, said)
+                config = (folder / "config.json").read_bytes()
+                for name in names:
+                    with self.subTest(name=name):
+                        damaged = weights[name].copy()
+                        damaged.flat[0] = np.nan
+                        write_original(folder, "llama", weights | {name: damaged})
+                        (folder / "config.json").write_bytes(config)
+                        report = test_report(folder, new, threads=1, no_gpu=True, tell=lambda line: None)
+                        self.assertFalse(report["finished"], report)
+                        self.assertFalse(report["passed"])
+                        self.assertIn("damaged checkpoint", report["checks"][0]["sentence"])
+                        self.assertNotRegex(json.dumps(report), "do not use|open an issue|do not understand")
+
     def test_a_swap_after_other_distant_rows(self):
         original = np.full((256, 32), 7, "f4")
         original[33, :8] = 6
@@ -90,6 +153,25 @@ class Weights(unittest.TestCase):
 
 
 class Products(unittest.TestCase):
+    def test_large_scale_in_products(self):
+        stored = np.full((1, 512), 4, "f4")
+        stored[0, 0] = 7
+        original = stored.copy()
+        original[0, 0] = 1e25
+        x = np.zeros_like(stored)
+        x[0, 0] = 1e-7
+        self.assertLess(check_rounding.text_ratios(0, original, stored)[0], check_rounding.WHOLE)
+        check = check_products.Products.__new__(check_products.Products)
+        check.stacks = {"head": ([SimpleNamespace(rows=1, block=0, floats=lambda a, b: stored[a:b])], 0)}
+        check.sums = {"head": np.zeros((2, 1))}
+        check.add("head", 0, original, x, x @ original.T)
+        line = check.line()
+        self.assertFalse(line.passed)
+        self.assertAlmostEqual(line.details["times_plain"], 588, places=2)
+        for error, allowed in ((1, np.inf), (np.inf, 1), (np.nan, 1), (0, np.nan)):
+            check.sums["head"][:, 0] = error, allowed
+            self.assertFalse(check.line().passed)
+
     def test_a_silent_matrix_does_not_hide_an_error(self):
         check = check_products.Products.__new__(check_products.Products)
         silent = np.zeros((2, 1))

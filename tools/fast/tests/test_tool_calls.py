@@ -244,6 +244,12 @@ class File(unittest.TestCase):
         self.assertFalse(meta.HasField("tool_call_config"))
         self.assertIn(metadata.CALLS_ARE_TEXT, notes)
 
+    def test_tool_result_must_reach_the_next_prompt(self):
+        body = template(JSON).replace("{{ m.content }}", "{% if m.role != 'tool' %}{{ m.content }}{% else %}clear{% endif %}")
+        _, meta, _, chat = self.about(body)
+        self.assertIsNone(chat.calls)
+        self.assertFalse(meta.supports_function_calling or meta.HasField("tool_call_config"))
+
     @unittest.skipUnless(importlib.util.find_spec("litert_lm"), "needs litert-lm")
     def test_the_runtime_is_asked_with_a_tool_as_well(self):
         for call, more in ((JSON, 9), (KEYS, 9), (PYTHON, 3)):  # all three settings of the thinking switch

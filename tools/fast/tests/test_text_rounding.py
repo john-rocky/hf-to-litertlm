@@ -26,7 +26,7 @@ from fast.check_rounding import compare_with_original, stored_by_place  # noqa: 
 from fast.cores import Cores, Ended  # noqa: E402
 from fast.errors import Refused, Unusable  # noqa: E402
 from fast.hf_config import TYPES  # noqa: E402
-from fast.quantize import LEAST, block_scales, check_width  # noqa: E402
+from fast.quantize import LEAST, LEAST_BLOCK_SCALE, block_scales, check_width  # noqa: E402
 from fast.read_hf import read_model  # noqa: E402
 
 COLUMNS, ROWS = 128, 70
@@ -399,12 +399,15 @@ class Command(unittest.TestCase):
         """The most weights a scale that each layer's widths allow, 32 in the output matrix, and the token table in 4 bits."""
         new = self.place / "new.litertlm"
         with mock.patch.multiple(text_inputs, LONG=32, PIECES=8, FEWEST=4):
-            code, told = run_model(self.original, new, "--bits", "4", "--rounding", "text", "--context", "256", "--no-test")
+            with mock.patch.object(text_inputs, "decoder", side_effect=text_inputs.decoder) as read:
+                code, told = run_model(self.original, new, "--bits", "4", "--rounding", "text", "--context", "256", "--no-test")
+            self.assertEqual({call.kwargs["stored"] for call in read.call_args_list}, {False})
         self.assertEqual(code, 0, told)
         file = File(new)
         blocks = {place: {m.block for m in stack} for place, stack in stored_by_place(file.decoder, "decode").items()}
         self.assertEqual(blocks.pop((4, 4)), {32})
-        self.assertEqual({(place[1] == 3, *found) for place, found in blocks.items()}, {(False, 64), (True, 32)})  # down has 96 columns
+        # One scale for 64 weights is one for each row where a row holds 64, and is stored as such. The matrix down has 96 columns.
+        self.assertEqual({(place[1] == 3, *found) for place, found in blocks.items()}, {(False, 0), (True, 32)})
         self.assertIn("with one 16-bit scale for 64 weights (down, output matrix, token table: 32) and a 4-bit token table", told)
         self.assertEqual((tables(file)[0].bits, tables(file)[0].block), (4, 32))
 
@@ -541,6 +544,19 @@ class Command(unittest.TestCase):
         y[2] = 0.5
         self.assertIn("1 of 64 rows are more than 8 times as far off", verdict(y))
 
+    def test_a_row_of_small_numbers(self):
+        """A GPU raises a scale below 2^-14, so no row gets one, and the codes of a row fit the scale that it has."""
+        random = np.random.default_rng(5)
+        x, w = random.normal(0, 1, (400, 64)).astype("f4"), random.normal(0, 0.05, (8, 64)).astype("f4")
+        w[2] *= 1e-6
+        w[5] *= 2e-3
+        codes, scales = by_inputs.round_rows(w, by_inputs.Inputs(x.T @ x, 0, 0.1))
+        self.assertEqual((scales[2, 0], scales[5, 0]), (LEAST_BLOCK_SCALE, LEAST_BLOCK_SCALE))
+        self.assertFalse(codes[2].any())
+        lost = np.square((codes * scales - w) @ x.T).sum(1) / np.square(w @ x.T).sum(1)
+        self.assertLess(lost[5], 0.05)
+        self.assertGreater(np.delete(scales, [2, 5]).min(), 10 * LEAST_BLOCK_SCALE)
+
     def test_8_bits_need_no_text(self):
         with self.assertRaisesRegex(Unusable, "requires --bits 4"):
             run_model(self.original, self.place / "new.litertlm", "--bits", "8", "--rounding", "text")
@@ -630,7 +646,8 @@ class OptionGrid(unittest.TestCase):
                     self.assertEqual(head.identity == lookup.identity, shared)
                     self.assertEqual(head.block, 32)  # whatever --scales says
                     layers = {m.block for place, stack in stored_by_place(file.decoder, "decode").items() if place != (2, 4) for m in stack}
-                    self.assertEqual(layers, {int(scales)} if scales.isdigit() else {0} if scales == "row" else {0, 32})
+                    # Every matrix has 128 columns, so one scale for 128 weights is one for each row.
+                    self.assertEqual(layers, {0} if scales in ("row", "128") else {int(scales)} if scales.isdigit() else {0, 32})
                     self.assertEqual(lookup.bits, table)
                     self.assertEqual(head.raw_scales.dtype, np.dtype("<f2"))
                     check = found["test"]["checks"][0]

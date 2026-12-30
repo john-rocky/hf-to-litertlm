@@ -19,7 +19,7 @@ HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE.parent), str(HERE)]
 from fast import ask_engine, ask_prompt, asking, beside, paired, questions, right  # noqa: E402
 from fast.errors import Unusable  # noqa: E402
-from test_asking import help_of  # noqa: E402
+from test_asking_files import help_of  # noqa: E402
 from test_right import sample, save  # noqa: E402
 
 
@@ -250,6 +250,48 @@ class Comparison(unittest.TestCase):
             self.assertEqual(result["word"], "VOID")
             self.assertIn(key, result["why"])
 
+    def test_reordered_sets_with_matching_digests(self):
+        old, new = both_wordings(1000)
+        head, rows = new
+        head["sets"].reverse()
+        rows[:] = rows[1000:] + rows[:1000]
+        head.update(questions.digests(questions.questions(head["sets"])))
+        self.assertNotEqual(old[0]["questions_sha256"], head["questions_sha256"])
+        self.assertEqual(command(old, new)[0], 0)
+        head.pop("set_sha256")
+        self.assertEqual(command(old, new)[0], 2)
+
+    def with_copies(self, *rooms):
+        old, new = both_wordings(1000)
+        for (head, rows), room in zip((old, new), rooms):
+            head["sets"].append("copies")
+            copies = list(questions.copies(lambda text: len(text.split()), room))
+            head.update(questions.digests(questions.questions("sums,only") + copies))
+            rows.extend(sample("copies", 57)[1])
+        return old, new
+
+    def test_different_copies_keep_clear_open(self):
+        old, new = self.with_copies(2048, 4096)
+        code, text = command(old, new)
+        self.assertEqual(code, 3)
+        self.assertEqual(text.count("   CLEAR"), 2)
+        self.assertRegex(text, "copies +VOID.*questions differ")
+        self.assertIn("without the copies", text)
+        self.assertTrue(text.endswith("OPEN\n"))
+
+    def test_different_copies_do_not_hide_a_loss(self):
+        old, new = self.with_copies(2048, 4096)
+        for row in new[1][:60]:
+            row.update(text="0")
+        code, text = command(old, new)
+        self.assertEqual(code, 1)
+        self.assertTrue(text.endswith("BELOW\n"))
+
+    def test_a_slightly_smaller_room_gets_the_same_copies(self):
+        old, new = self.with_copies(4096, 4032)
+        code, text = command(old, new)
+        self.assertEqual((code, text.count("   CLEAR")), (0, 3), text)
+
     def test_only_different_copies_are_void(self):
         old, new = pair(400)
         for (head, rows), room in zip((old, new), (2048, 4096)):
@@ -260,7 +302,7 @@ class Comparison(unittest.TestCase):
         new[1][-1].update(limit=1, cut=True)
         result = right.verdict(old, new)
         self.assertEqual(result["sets"]["copies"]["word"], "VOID")
-        self.assertEqual(result["sets"]["sums"]["word"], "CLEAR")
+        self.assertEqual(result["sets"]["sums"]["word"], "OPEN")
         code, text = command(old, new)
         self.assertEqual(code, 3)
         self.assertRegex(text, "copies +VOID.*questions differ")
@@ -277,7 +319,7 @@ class Comparison(unittest.TestCase):
         code, text = command(old, new, most_lost=3.124)
         self.assertEqual(code, 3)
         self.assertIn("--most-lost 3.124", text)
-        self.assertEqual(command(old, new, most_lost=16)[0], 0)
+        self.assertEqual(command(old, new, most_lost=16)[0], 3)
 
     def test_most_lost_cli_and_report(self):
         parser = ArgumentParser()
@@ -379,7 +421,7 @@ class Comparison(unittest.TestCase):
         for h, _ in (old, new):
             h.update(backend="gpu", gpu=None)
         code, text = command(old, new)
-        self.assertEqual(code, 0)
+        self.assertEqual(code, 3)
         self.assertIn("look at", text)
 
     def test_different_precision_is_reported(self):
@@ -394,7 +436,7 @@ class Comparison(unittest.TestCase):
         new[0]["tokens"] = 1024
         self.assertEqual(ask_prompt.allowance(old[1][0], None), ask_prompt.allowance(new[1][0], 1024))
         code, text = command(old, new)
-        self.assertEqual(code, 0)
+        self.assertEqual(code, 3)
         self.assertEqual(text.count("limits were not saved"), 1)
 
     def test_different_effective_limits(self):
@@ -410,7 +452,7 @@ class Comparison(unittest.TestCase):
             rows[0].update(reply)
             self.assertEqual(reply["limit"], room - 20)
         code, text = command(old, new)
-        self.assertEqual(code, 0)
+        self.assertEqual(code, 3)
         self.assertIn("Reply limits differed", text)
 
     def test_stale_grades(self):
@@ -453,7 +495,7 @@ class Comparison(unittest.TestCase):
                 report = Path(folder, "report")
                 code, text = command(old, new, report=report)
                 result = json.loads(report.read_text())["sets"]["sums"]
-                self.assertEqual((code, result["word"]), (0, "CLEAR") if loss == 4 else (3, "OPEN"))
+                self.assertEqual((code, result["word"]), (3, "OPEN"))
                 self.assertGreater(result["new_right"], result["reference_right"])
                 marked = loss == 5
                 self.assertIs(result["kinds"]["two digits"]["look"], marked)
@@ -526,7 +568,10 @@ class Comparison(unittest.TestCase):
                 expression = q["question"].split("?")[0].removeprefix("What is ")
                 text = q["answer"] if bare or q["kind"] != "products" else "#### " + expression + " = " + q["answer"]
                 row.update(asking._judged(ask_prompt.for_replies(q), dict(text=text, cut=False)))
-        self.assertIn("   CLEAR", command(old, new)[1])
+        code, text = command(old, new)
+        self.assertEqual(code, 3)
+        self.assertIn("400 questions, right 400 and 400", text)
+        self.assertIn("   OPEN", text)
 
     def test_compare_help(self):
         help_text = help_of(beside.add_compare_command)
@@ -544,7 +589,7 @@ class Comparison(unittest.TestCase):
         old, new = both_wordings()
         for i, (head, _) in enumerate((old, new), 1):
             head.update(backend="gpu", gpu={"name": "same GPU", "software": False}, threads=i)
-        self.assertEqual(command(old, new)[0], 0)
+        self.assertEqual(command(old, new)[0], 3)
 
     def test_why_below(self):
         old, new = sample("problems", 300), sample("problems", 300)
@@ -564,7 +609,7 @@ class Comparison(unittest.TestCase):
     def test_reaching_the_smaller_limit(self):
         old, new = both_wordings()
         old[1][0]["limit"] = 16
-        self.assertEqual(command(old, new)[0], 0)
+        self.assertEqual(command(old, new)[0], 3)
         new[1][0]["tokens"] = 16
         self.assertEqual(command(old, new)[0], 2)
 
@@ -599,4 +644,4 @@ class Comparison(unittest.TestCase):
         code, text = command(old, new)
         self.assertEqual(code, 2)
         self.assertIn("No successful decodes on REFERENCE", text)
-        self.assertIn("CLEAR", text)
+        self.assertIn("   OPEN", text)

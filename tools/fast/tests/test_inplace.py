@@ -200,6 +200,37 @@ class EditInPlace(unittest.TestCase):
         write_sections(new, plan.sections, plan.container.system)
         return plan, new
 
+    def test_unnamed_tensors(self):
+        from fast.check_file import File
+
+        def unnamed(model):
+            for sub in model.subgraphs:
+                for t in sub.tensors:
+                    t.name = None
+
+        weights_inside(self.at / "apart.litertlm", self.at / "unnamed.litertlm", unnamed)
+        plan, new = self.edited("unnamed")
+        self.assertTrue(plan.check(new)["passed"])
+        graph = File(new).decoder
+        sub = graph.subgraph("decode")
+        op = next(o for o in sub.operators if graph.name(o) == "FULLY_CONNECTED")
+        self.assertEqual(graph.matrix(sub, op).label, f"tensor {op.inputs[1]}")
+        # A constant can be shared. Change the first one the comparison reads.
+        shape = graph.subgraph(next(iter(graph.signatures))).tensors[1]
+        self.assertIsNone(shape.name)
+        data = graph.stored(shape)
+        after = Container(new)
+        sections = []
+        for s in after.sections:
+            part = bytearray(after.data(s))
+            if s.begin == graph.begin:
+                part[data.ctypes.data - graph.file.bytes.ctypes.data - s.begin] ^= 1
+            sections.append((s.number, s.items, part))
+        wrong = self.at / "changed_constant.litertlm"
+        write_sections(wrong, sections, after.system)
+        with self.assertRaisesRegex(Refused, r"numbers of tensor 1\b"):
+            plan.check(wrong)
+
     def test_cut(self):
         for name in ("inside", "apart"):
             with self.subTest(name):
@@ -421,6 +452,43 @@ class EditInPlace(unittest.TestCase):
             with mock.patch("fast.check_answers.compare_answers", lambda *_: Line(False, "nothing but !!!", {"gpu": True})):
                 with self.assertRaisesRegex(Refused, "nothing but !!!"):
                     plan.run("new", 1, gpu=True)
+
+    def test_gpu_only(self):
+        import json
+        import runpy
+        from fast import check, check_answers
+
+        old = self.at / "gpu_only.litertlm"
+        weights_inside(self.at / "apart.litertlm", old, notes={"backend_constraint": "GPU"})
+        parser = runpy.run_path(str(HERE.parent / "fast.py"))["arguments"]()
+        self.enterContext(mock.patch.object(run_inplace, "same_answers", side_effect=AssertionError("CPU answers")))
+        states = self.enterContext(mock.patch.object(run_inplace, "same_states", return_value={"passed": True, "what": "same"}))
+
+        def ask(path, context, backend, threads, tasks, graphs):
+            self.assertEqual(backend, "gpu")
+            score = -1.0 if Path(path) == old else value
+            return {"task": (True, "yes"), "chances": (True, [score])}, None, {"name": "GPU", "software": software}
+
+        self.enterContext(mock.patch.object(check_answers, "_ask", ask))
+        for i, (gpu, software, value, code, suffix) in enumerate((
+            (False, False, -1., 1, ".unchecked"), (True, True, -1., 1, ".unchecked"),
+            (True, False, -1., 0, ""), (True, False, -2., 1, ".failed"),
+        )):
+            new = self.at / f"on_gpu{i}.litertlm"
+            report = new.with_suffix(".json")
+            a = parser.parse_args(["file", str(old), str(new), "--in-place", "--gpu" if gpu else "--no-gpu", "--json", str(report)])
+            with self.subTest(gpu=gpu, software=software, value=value):
+                states.reset_mock()
+                self.assertEqual(a.run(a), code)
+                states.assert_called_once()
+                path = new.with_suffix(suffix + ".litertlm")
+                self.assertTrue(path.exists())
+                result = check.test_report(old, path, gpu=gpu, no_gpu=not gpu, tell=lambda _: None)
+                self.assertEqual(states.call_count, 2)
+                self.assertEqual((result["exit"], result["finished"]), (code, suffix != ".unchecked"))
+                if suffix == ".unchecked":
+                    for test in (json.loads(report.read_text())["test"], result):
+                        self.assertEqual(test | check.GPU_PENDING, test)
 
     def test_accumulation_in_place(self):
         from test_file import fast

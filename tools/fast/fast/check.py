@@ -32,9 +32,11 @@ from contextlib import contextmanager
 from pathlib import Path
 from threading import Lock, local
 
-from .names import failed_name, test_command
+from .names import test_command
 
 PASSED, FAILED, UNUSABLE, UNSUPPORTED = 0, 1, 2, 3
+NEEDS_GPU = "needs a GPU"  # no check has failed, and only a GPU can tell the rest: a test that is not finished, exit code FAILED
+GPU_PENDING = {"needs_gpu": True, "passed": False, "finished": False, "exit": FAILED}
 NEEDS = {"ai_edge_litert": "ai-edge-litert", "jinja2": "jinja2", "litert_lm": "litert-lm"}
 NOT_ASKED = "Not every position was asked: one wrong row in a table of the rotation (cosine and sine) can pass here. `file` reads every row of what it writes."
 ANSWER_CHECK = "the check answers: the released runtime answers with the new file on"
@@ -44,14 +46,14 @@ _worker = local()
 def add_test_command(parsers):
     """Adds `test` to the commands of fast.py. `run(arguments)` returns the exit code."""
     p = parsers.add_parser("test", help="compare a new file with the old file or the original model", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    from .arguments import add_original
+    from .arguments import above_zero, add_original
 
     p.add_argument("--form", choices=["head.int4"], action="append", default=[], help="compare an INT4 output matrix with the original")
     add_original(p, writes=False)
     p.add_argument("old", type=Path, metavar="OLD", help="old file or original checkpoint folder")
     p.add_argument("new", type=Path, metavar="NEW")
     add_gpu_options(p)
-    p.add_argument("--threads", type=int, default=min(8, os.cpu_count() or 1), help="threads of the processor; default here: %(default)s")
+    p.add_argument("--threads", type=above_zero, default=min(8, os.cpu_count() or 1), help="threads of the processor; default here: %(default)s")
     p.add_argument("--json", action="store_true", help="print a report for programs")
     p.set_defaults(run=_run)
 
@@ -83,68 +85,94 @@ def _run(arguments):
     return report["exit"]
 
 
-def test_report(old, new, gpu=False, threads=8, tell=print, change=None, *, output_name=None, no_gpu=False):
+def test_report(old, new, gpu=False, threads=8, tell=print, change=None, *, output_name=None, no_gpu=False, answers_only=False):
     """Compares the files, tells each line as soon as it is known, and returns all of it as data: {"exit", "passed", "finished", "verdict", "gpu", "checks": [{"name", "passed", "sentence", "seconds", numbers}]}.
-    "finished" is false for an unsupported comparison or a check that reports incomplete execution. Read "exit" and "passed" for the outcome.
+    An unsupported or interrupted comparison has "finished" false. When only a GPU can finish, "needs_gpu" is true,
+    "passed" and "finished" are false and "exit" is 1. Other reports omit "needs_gpu".
     When writing, output_name is the requested name before the checks determine the file's actual name."""
     report = {"old": str(old), "new": str(new), "gpu": gpu, "checks": []}
 
     def named(text):
         return text if output_name is None else text.replace(str(new), str(output_name))
 
-    code, verdict = _test(old, new, gpu, threads, lambda line: tell(named(line)), report["checks"], change, output_name=output_name, no_gpu=no_gpu)
+    code, verdict = _test(old, new, gpu, threads, lambda line: tell(named(line)), report["checks"], change, output_name=output_name, no_gpu=no_gpu, answers_only=answers_only)
+    needs_gpu = code == NEEDS_GPU
     # A file that was edited in place has no line "weights", and all of it was compared; the line "pictures" may have asked at every position.
     if code == PASSED and not Path(old).is_dir() and report["checks"][0]["name"] == "weights" and not any(check.get("every_position") for check in report["checks"]):
         verdict += f" {NOT_ASKED}"
-    # The writer gives the advice after it has given the failed file its name.
-    if output_name is None or not (code == FAILED and report["checks"] and report["checks"][-1]["name"] == "opens"):
+    # The writer gives the advice after it has given the file its name.
+    refused_open = code == FAILED and report["checks"] and report["checks"][-1]["name"] == "opens"
+    if output_name is None or not (needs_gpu and not answers_only or refused_open):
         tell(named(verdict) if code == UNSUPPORTED else verdict)
+    report["verdict"] = verdict
+    if needs_gpu:
+        return report | GPU_PENDING
     finished = code != UNSUPPORTED and all(check.get("finished", True) for check in report["checks"])
-    return report | {"exit": code, "passed": code == PASSED, "finished": finished, "verdict": verdict}
+    return report | {"exit": code, "passed": code == PASSED, "finished": finished}
 
 
-def _test(old, new, gpu, threads, tell, checks, change=None, *, output_name=None, no_gpu=False):
+def _test(old, new, gpu, threads, tell, checks, change=None, *, output_name=None, no_gpu=False, answers_only=False):
     """(exit code, verdict). Every line goes to `tell` and to `checks`."""
     if missing := [package for module, package in NEEDS.items() if importlib.util.find_spec(module) is None]:
         return UNUSABLE, f"The test needs the released runtime: pip install {' '.join(missing)}"
     from . import precision
-    from .check_advice import advised
+    from .check_advice import advised, for_test
     from .check_file import File, Refused, Unusable
     from .check_opens import NOW, OPENED
     from .check_pair import edited_pair
+    from .check_stopped import NotFinished, resource_issue
 
     name_in_verdict = new if output_name is None else output_name
     pending = None
     try:
         from_checkpoint = change is None and Path(old).is_dir()
         files = (File(new),) if from_checkpoint else (File(change.reference if change else old), File(new))
+        if gpu and "verify" in files[-1].decoder.signatures:
+            from .contract import draft_layout
+            from .container import Container
+
+            if message := draft_layout(Container(new)):
+                checks.append({"name": "kernels", "passed": False, "sentence": message, "seconds": 0})
+                return FAILED, message
         begin = time.monotonic()
         try:
-            accumulation = not from_checkpoint and precision.changed_form(files[0].activation_note, files[1].activation_note) == precision.ACCUM
+            changed_precision = not from_checkpoint and precision.changed_form(files[0].activation_note, files[1].activation_note) is not None
         except Refused as error:
             return FAILED, str(error)
         if from_checkpoint:
             from .check_original import checkpoint_lines
 
             lines, only_a_gpu = functools.partial(checkpoint_lines, old, files[0]), files[0].only_on_a_gpu
+        elif answers_only:
+            # The writer has already compared every copied section, including the graphs.
+            lines, only_a_gpu = functools.partial(_answer_lines, *files), files[1].only_on_a_gpu
         elif change:
             from .head4 import checks_for
 
             lines, only_a_gpu = checks_for(change, old, *files)
         else:
             lines, only_a_gpu = edited_pair(old, new) or (functools.partial(_lines, *files), files[1].only_on_a_gpu)
-        if accumulation:
-            # The writer uses the CPU result and decides the name after it checks for a real GPU.
-            only_a_gpu = output_name is None or files[1].only_on_a_gpu
+        only_a_gpu |= changed_precision
         pending = lines(gpu, threads, no_gpu=no_gpu)
         for name, line in pending:
-            if line.passed is not None and name != "opens" and not from_checkpoint:
+            if answers_only:
+                line = line._replace(sentence=line.sentence.replace("; ", ". "))
+            elif line.passed is not None and name != "opens" and not from_checkpoint:
                 line = advised(name, line)
+            elif from_checkpoint:
+                line = for_test(line)
             stopped = line.passed is not None and not line.details.get("finished", True)
             tell(f"{name:9} {'not run' if line.passed is None or line.details.get('shown') is False else 'ok' if line.passed else 'STOPPED' if stopped else 'FAILED':7} {line.sentence}")
             seconds, begin = round(time.monotonic() - begin, 1), time.monotonic()
             checks.append({"name": name, "passed": line.passed, "sentence": line.sentence, "seconds": seconds} | line.details)
+            if stopped and name == "opens":
+                return FAILED, f"Not finished. {line.sentence.rstrip('.')}. Test the file on a machine that can run it on a GPU."
             if stopped and not line.details.get("again", True):
+                from .check_answers import BOTH_KERNELS
+                from .check_stopped import NO_VERIFY_ROOM, SLOW, TOO_LONG
+
+                if line.sentence == BOTH_KERNELS or any(text in line.sentence for text in (SLOW, TOO_LONG, NO_VERIFY_ROOM)):
+                    return FAILED, f"Not finished: {line.sentence}."
                 return FAILED, f"Not finished: a CPU found no fault in {name_in_verdict}, but this machine has no GPU that can run the two files. Test it on a machine with a larger one, or without --gpu."
             if stopped:
                 return FAILED, f"Not finished, and nothing is known about {name_in_verdict}: start the test again."
@@ -152,7 +180,15 @@ def _test(old, new, gpu, threads, tell, checks, change=None, *, output_name=None
                 if name == "opens":
                     return FAILED, f'Refused by the line "opens". {NOW}'
                 return FAILED, f'Refused by the line "{name}": do not use {name_in_verdict}{" on a GPU" if name == "limits" or line.sentence.startswith("a GPU ") else ""}.'
+    except BrokenPipeError:
+        raise
     except (OSError, Unusable) as error:
+        issue = str(error) if isinstance(error, NotFinished) else resource_issue(error)
+        if issue:
+            checks.append({"name": "test", "passed": False, "finished": False, "sentence": issue, "seconds": 0})
+            if isinstance(error, NotFinished) and not error.again:
+                checks[-1]["again"] = False
+            return FAILED, f"Not finished: {issue}."
         return UNUSABLE, str(error).replace(str(new), str(name_in_verdict))
     except Refused as error:
         return UNSUPPORTED, f"Not tested: {error}"
@@ -160,19 +196,19 @@ def _test(old, new, gpu, threads, tell, checks, change=None, *, output_name=None
         if close := getattr(pending, "close", None):
             close()
     ran = checks[-1]
+    if answers_only:
+        if only_a_gpu and not ran.get("gpu"):
+            return NEEDS_GPU, "Run this command with --gpu on a GPU that can open the file."
+        return PASSED, "The file passed the answer checks."
     if only_a_gpu and not ran.get("gpu"):
         why = "only a GPU may run this file" if files[-1].only_on_a_gpu else "CPU checks cannot verify this edit on a GPU"
-        retry_path = new
-        if output_name is not None and all(check.get("finished", True) for check in checks):
-            retry_path = failed_name(output_name)
-        retry = test_command(old, retry_path, change.original if change else None, gpu=True)
-        return FAILED, f"Not finished: {why}. On the target GPU, run {retry}"
+        return NEEDS_GPU, f"Not finished: {why}. On the target GPU, run {test_command(old, new, change.original if change else None, gpu=True)}"
     if ran.get("gpu"):
         if from_checkpoint:
             return PASSED, f"Passed on a CPU and the GPU of this machine ({ran['adapter']['name']}): {name_in_verdict} agrees with the original model."
+        if files[-1].only_on_a_gpu:
+            return PASSED, f"Passed on the GPU of this machine ({ran['adapter']['name']}). {name_in_verdict} can take the place of {old}."
         return PASSED, f"Passed on a CPU and on the GPU of this machine ({ran['adapter']['name']}): {name_in_verdict} can take the place of {old}."
-    if from_checkpoint and gpu and ran["name"] == "opens":
-        return FAILED, f"Not finished: a CPU found no fault in {name_in_verdict}, and the GPU path of this machine did not answer. See the line opens."
     if from_checkpoint:
         return PASSED, f"Passed on a CPU: {name_in_verdict} agrees with the original model." + (" The kernels for a GPU answered too, but no GPU ran them in this test." if gpu else "")
     opened = any(line["name"] == "opens" and line["passed"] for line in checks)
@@ -188,8 +224,8 @@ def _lines(old, new, gpu, threads, original=None, *, checked_embedder=False, no_
     """Yields (name, check_file.Line)."""
     from . import progress
     from .check_advice import KEEP, OLD_ANGLES
-    from .check_answers import compare_answers, cpu_answers
-    from .check_file import Line, layers, source_of_angles
+    from .check_answers import cpu_answers
+    from .check_file import layers, source_of_angles
     from .check_opens import check_opens
     from .check_weights import compare_weights
 
@@ -197,6 +233,7 @@ def _lines(old, new, gpu, threads, original=None, *, checked_embedder=False, no_
         layers(file.decoder)  # refuses a file that these lines can not run
     progress.step("the check weights")
     yield "weights", compare_weights(old, new, threads, checked_embedder=checked_embedder)
+    progress.step("checking the picture inputs")
     if line := _pictures(old.path, new.path):
         yield "pictures", line
     paths = Path(old.path).absolute(), Path(new.path).absolute()
@@ -216,6 +253,15 @@ def _lines(old, new, gpu, threads, original=None, *, checked_embedder=False, no_
         return
 
     yield from run_lines(__name__, *paths, threads)
+    yield from _answer_lines(old, new, gpu, threads, original, no_gpu=no_gpu, cpu_advice=cpu_advice)
+
+
+def _answer_lines(old, new, gpu, threads, original=None, *, no_gpu=False, cpu_advice=lambda line: line):
+    from . import progress
+    from .check_answers import compare_answers, cpu_answers
+    from .check_file import Line
+    from .check_opens import check_opens
+
     yield "opens", check_opens(old.path if original is None else original, new.path, gpu, no_gpu)
     slots = min(file.decoder.slots() for file in (old, new))
     for backend in ("cpu", "gpu") if gpu else ("cpu",):
@@ -343,15 +389,21 @@ def run_lines(module, *arguments, beside=False):
     one_thread = {name: "1" for name in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS", "VECLIB_MAXIMUM_THREADS")}
     command = [sys.executable, "-m", module, *map(str, arguments)]
     place = Path(__file__).resolve().parents[1]
-    with tempfile.TemporaryFile("w+") as messages:
-        with _own_process(command, stdout=subprocess.PIPE, stderr=messages, text=True, env=os.environ | one_thread, cwd=place) as process:
+    with tempfile.TemporaryFile("w+", errors="replace") as messages:
+        with _own_process(command, stdout=subprocess.PIPE, stderr=messages, env=os.environ | one_thread, cwd=place) as process:
             missing, passed = ["kernels", "logits", "control", "limits"], True
             note = " (other checks run beside it)" if beside else ""
             progress.step("the checks kernels, logits, control and limits: every graph runs on this CPU" + note, progress.BY_SIZE)
+            malformed = None
             for text in process.stdout:
-                if not text.startswith("["):
+                if malformed or not text.startswith(b"[" if isinstance(text, bytes) else "["):
                     continue
-                name, *line = json.loads(text, parse_constant=lambda _: None)  # a number without end is no JSON
+                try:
+                    name, *line = json.loads(text, parse_constant=lambda _: None)  # a number without end is no JSON
+                except (json.JSONDecodeError, UnicodeDecodeError) as error:
+                    # A killed worker can leave just the beginning of its last line.
+                    malformed = error
+                    continue
                 if name == "refused":
                     raise Refused(line[1])
                 missing.remove(name)
@@ -361,9 +413,15 @@ def run_lines(module, *arguments, beside=False):
         messages.seek(0)
         errors = [line for line in messages if line.strip()] or ["no message"]
     if missing and passed:
-        raise_own_fault(process.returncode, "\n".join(errors))
+        log = "\n".join(errors)
+        raise_own_fault(process.returncode, log)
         reason = f"the process that runs the graphs ended with exit {process.returncode}: {errors[-1][:200]}"
-        yield missing[0], not_finished(why_stopped(errors[-1], reason)) if was_stopped(process.returncode, errors[-1]) else Line(False, reason)
+        if was_stopped(process.returncode, log):
+            yield missing[0], not_finished(why_stopped(log, reason))
+        elif malformed and process.returncode >= 0:
+            raise malformed
+        else:
+            yield missing[0], Line(False, reason)
 
 
 def tell_lines(make, alone=False):

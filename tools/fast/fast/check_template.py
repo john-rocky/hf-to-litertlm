@@ -24,6 +24,10 @@ SMALL = dict(layers=1, hidden=16, heads=1, kv_heads=1, head_dim=16, ffn=16, pref
 LENGTHS = 16, 4, 1
 
 
+class MediaError(Refused):
+    """Keep the case and the template's full explanation when renewing a file."""
+
+
 class Ones(Matrix):
     """A matrix of ones; nobody asks this model for an answer."""
 
@@ -38,10 +42,14 @@ class Ones(Matrix):
         return np.ones(count or self.shape[0], "<f4").tobytes()
 
 
+def small_config(vocab, cache):
+    return Config(**SMALL, vocab=vocab, cache=cache, theta=10000.0, norm_eps=1e-6)
+
+
 @contextmanager
 def small_model(folder, config, template, kind="generic_model", sections=None):
     """The path of a model of one small layer with this tokenizer, this template and this name of the type."""
-    small = Config(**SMALL, vocab=config.vocab, cache=config.cache, theta=10000.0, norm_eps=1e-6)
+    small = small_config(config.vocab, config.cache)
     with tempfile.TemporaryDirectory(prefix="fast-template-") as place:
         path = Path(place) / "small.litertlm"
         form, _ = forms.choose(small, "llama", 8, None, None, [])
@@ -84,8 +92,11 @@ def check_template(folder, config, template, chat, kind="generic_model"):
         error = error.partition("Failed to apply template: ")[2] or error
         raise Refused(f"The released runtime can not use the chat template: {error}. Give another one with --template FILE.")
     written, stop, *skips = result
-    for (what, _, _, wanted), got in zip(cases, written):
+    for (what, messages, _, wanted), got in zip(cases, written):
         if got != wanted:
+            if isinstance(messages[-1]["content"], list):
+                reason = f"The template says “{got['error']}”" if isinstance(got, dict) else "The runtime writes a different prompt"
+                raise MediaError(f"{reason} for {what}. Give a compatible template with --template FILE.")
             raise Refused(f"The released runtime writes the chat template in another way. For {what} it writes {got[:150]!r}, and the local check expected {wanted[:150]!r}. Give another one with --template FILE.")
     behind = len(cases) + len(with_tools)
     same = [wanted for *_, wanted in with_tools] == written[len(cases) : behind]
@@ -171,9 +182,10 @@ def tokenizer_pipe(engine, lm):
 def main(path, what="prompts"):
     import litert_lm as lm
 
-    if what == "tokens":
+    if what in ("tokens", "detokenize"):
         with tempfile.TemporaryDirectory(prefix="fast-template-") as cache, lm.Engine(path, backend=lm.Backend.CPU(), max_num_tokens=512, cache_dir=cache) as engine:
-            print(json.dumps([engine.tokenize(text) for text in json.load(sys.stdin)]))
+            read = engine.tokenize if what == "tokens" else engine.detokenize
+            print(json.dumps([read(row) for row in json.load(sys.stdin)]))
         return
     if what == "tokenizer":
         with lm.Engine(path, backend=lm.Backend.CPU(thread_count=1), max_num_tokens=512, cache_dir=str(Path(path).parent)) as engine:
@@ -188,9 +200,12 @@ def main(path, what="prompts"):
             try:
                 prompts.append(write(messages, context))
             except RuntimeError as error:
-                if not context.get("tools"):
+                if context.get("tools"):
+                    prompts.append(f"an error, {error}")
+                elif isinstance(messages[-1]["content"], list) and "Failed to apply template: " in str(error):
+                    prompts.append({"error": str(error).partition("Failed to apply template: ")[2]})
+                else:
                     raise
-                prompts.append(f"an error, {error}")
         stop, short = runtime_stop(engine, lm, data["again"], data["marks"], data["template"]) if data.get("again") else (None, [])
     print(json.dumps([prompts, stop, short]))
 

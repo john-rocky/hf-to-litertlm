@@ -9,6 +9,9 @@ from .rotation import COMPARES, computed_row, given, looked_up, of_its_own, read
 from .simulate import COMPUTE
 
 
+SLOT_COMPARISONS = COMPARES | {"EQUAL", "NOT_EQUAL"}
+
+
 class Layer:
     """`tables` keeps what was read from tables of cosine and sine, because all layers read the same ones."""
 
@@ -65,7 +68,7 @@ class Layer:
         flow, slots, mask = self.flow, self.roles.cache, self.flow.inputs["mask"]
         ends = self.mask
         steps = sorted(flow.backward(ends)[0], key=lambda s: s.index)
-        if not any(s.kind in COMPARES for s in steps):
+        if not any(s.kind in SLOT_COMPARISONS for s in steps):
             return 0
         port = flow.tensors[mask]
         nothing = np.full(port.shape, port.type == "BOOL", bool if port.type == "BOOL" else float)

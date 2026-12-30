@@ -6,9 +6,12 @@ check that has failed makes it NEW.failed.
 import os
 import signal
 import sys
+from contextlib import contextmanager
 
+from .arguments import TEXT
 from .names import test_command, waiting_name
 
+_reserving = False
 _signal = None  # the number of the signal that has asked for the end
 
 
@@ -24,7 +27,21 @@ def listen():
 def _stop(number, _):
     global _signal
     _signal = number
-    sys.exit(exit_code())
+    if not _reserving:
+        sys.exit(exit_code())
+
+
+@contextmanager
+def reserving():
+    """An exclusive open can create the name before Python can record that it belongs to us."""
+    global _reserving
+    _reserving = True
+    try:
+        yield
+    finally:
+        _reserving = False
+        if _signal is not None:
+            sys.exit(exit_code())
 
 
 def asked(error):
@@ -50,12 +67,14 @@ def sentence(a):
     """What the user reads. `a`: the arguments of the command."""
     if a.command == "ask" and os.path.exists(a.replies + ".part"):
         return f"Stopped. Run the same command with the original name {a.replies}. It resumes from {a.replies}.part and skips saved errors."
-    if a.command not in ("file", "model") or os.path.exists(a.new):
+    if a.command not in ("file", "model", "draft") or os.path.exists(a.new):
         return "Stopped."
     waiting = waiting_name(a.new)
     if not os.path.exists(waiting):
         return "Stopped; nothing was written."
     if a.command == "file":
+        if TEXT in getattr(a, "form", ()):
+            return f"{waiting} remains unchecked. Repeat the file command with a new output name."
         retry = test_command(a.old, waiting, a.original, gpu=a.gpu)
         return f"{waiting} remains unchecked. Run {retry}"
     return f"Stopped; {waiting} is written, but it is not through its test. Remove it before you start again."

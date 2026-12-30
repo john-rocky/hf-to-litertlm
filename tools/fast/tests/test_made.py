@@ -1,6 +1,7 @@
 """made/made.json and made/older.json, the lists of published files that this tool can write again: every line is whole, MADE.md shows the same, a chat
 template loses one piece without a change to the rest, and a file that is older than the tool is known by its weights."""
 import contextlib
+import errno
 import importlib.util
 import io
 import re
@@ -76,9 +77,104 @@ class MadeTest(unittest.TestCase):
                 fetched = lambda row, name, *_: files.get(name, files[published])
                 with self.subTest(published), mock.patch.multiple(make_again, files_made=list, older_files=lambda: [row], fetched=fetched, apart=lambda *_, gap=gap: (gap, gap, 200)), \
                         contextlib.redirect_stdout(said := io.StringIO()):
-                    with mock.patch.object(sys, "argv", ["make_again.py", "again", "--folder", folder]):
+                    with mock.patch.object(sys, "argv", ["make_again.py", "again", "--folder", str(Path(folder, f"{published}-{gap}"))]):
                         self.assertEqual(make_again.main(), code)
                     self.assertIn(words, said.getvalue())
+
+    def test_occupied_outputs(self):
+        row = make_again.files_made()[0]
+        for suffix in (".litertlm", ".unchecked.litertlm"):
+            with self.subTest(suffix), tempfile.TemporaryDirectory() as folder, mock.patch.object(make_again.subprocess, "run") as run:
+                new = Path(folder, row["file"])
+                existing = new.with_suffix(suffix)
+                existing.write_bytes(b"earlier run")
+                with self.assertRaisesRegex(make_again.Missing, "--folder"):
+                    make_again.write(TOP, row, None, new)
+                run.assert_not_called()
+                self.assertEqual(existing.read_bytes(), b"earlier run")
+
+    def test_tool_extraction(self):
+        import tarfile
+
+        data = io.BytesIO()
+        with tarfile.open(fileobj=data, mode="w") as archive:
+            for name in ("fast.py", "fast/__init__.py"):
+                archive.addfile(tarfile.TarInfo("tools/fast/" + name))
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(make_again.subprocess, "run") as run:
+            root = Path(folder)
+            partial = root / "tool-old/tools/fast"
+            partial.mkdir(parents=True)
+            (partial / "fast.py").write_bytes(b"mine")
+            with self.assertRaises(make_again.Missing):
+                make_again.tool_at("old", root)
+            self.assertEqual((partial / "fast.py").read_bytes(), b"mine")
+            run.assert_not_called()
+            run.side_effect = [mock.Mock(stdout=""), mock.Mock(returncode=0, stdout=data.getvalue())]
+            tool = make_again.tool_at("new", root)
+            self.assertTrue((tool / "fast/__init__.py").is_file())
+            self.assertEqual(make_again.tool_at("new", root), tool)
+            self.assertEqual(run.call_count, 2)
+
+            def interrupted(archive, place, *, filter):
+                self.assertEqual(filter, "data")
+                archive.extract("tools/fast/fast.py", place, filter=filter)
+                raise OSError("disk full")
+
+            run.side_effect = [mock.Mock(stdout=""), mock.Mock(returncode=0, stdout=data.getvalue())]
+            with mock.patch.object(tarfile.TarFile, "extractall", interrupted), self.assertRaises(OSError):
+                make_again.tool_at("interrupted", root)
+            with self.assertRaises(make_again.Missing):
+                make_again.tool_at("interrupted", root)
+
+    def test_published_name(self):
+        row = dict(words="", prompt_graphs="", also="")
+        for suffix in (".litertlm", ".unchecked.litertlm"):
+            with self.subTest(suffix), tempfile.TemporaryDirectory(prefix="two words ") as folder:
+                old, new = Path(folder, "old.litertlm"), Path(folder, "new.litertlm")
+                result = new.with_suffix(suffix)
+
+                def write(command, **kwargs):
+                    made = command[-2].with_suffix(suffix)
+                    self.assertNotEqual(made.parent, new.parent)
+                    made.write_bytes(b"finished")
+                    if race:
+                        result.write_bytes(b"earlier run")
+                    return mock.Mock(stdout=make_again.test_command(old, made, gpu=made != command[-2]) + "\n")
+
+                with mock.patch.object(make_again.subprocess, "run", write), contextlib.redirect_stdout(said := io.StringIO()), \
+                        mock.patch.object(make_again.os, "link", side_effect=OSError(errno.EOPNOTSUPP, "no links")):
+                    race = False
+                    self.assertEqual(make_again.write(TOP, row, old, new), result)
+                    self.assertEqual(result.read_bytes(), b"finished")
+                    self.assertEqual(said.getvalue().strip(), make_again.test_command(old, result, gpu=result != new))
+                    result.unlink()
+                    race = True
+                    with self.assertRaises(make_again.Missing):
+                        make_again.write(TOP, row, old, new)
+                    self.assertEqual(result.read_bytes(), b"earlier run")
+
+    def test_download_names(self):
+        row = make_again.files_made()[0]
+        wanted = make_again.hashlib.sha256(b"right").hexdigest()
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(make_again.urllib.request, "urlopen") as fetch:
+            root = Path(folder)
+            path = root / f"{wanted[:8]}-model"
+            path.write_bytes(b"wrong")
+            with self.assertRaisesRegex(make_again.Missing, "--folder"):
+                make_again.fetched(row, "model", wanted, root)
+            self.assertEqual(path.read_bytes(), b"wrong")
+            path.write_bytes(b"right")
+            self.assertEqual(make_again.fetched(row, "model", wanted, root), path)
+            fetch.assert_not_called()
+
+            def appeared(*args, **kwargs):
+                (root / f"{wanted[:8]}-other").write_bytes(b"mine")
+                return io.BytesIO(b"right")
+
+            fetch.side_effect = appeared
+            with self.assertRaisesRegex(make_again.Missing, "--folder"):
+                make_again.fetched(row, "other", wanted, root)
+            self.assertEqual((root / f"{wanted[:8]}-other").read_bytes(), b"mine")
 
     def test_how_far_apart_two_files_read(self):
         def read(path, pieces, cpu, threads):

@@ -12,69 +12,56 @@ and a small model may get no task right at all. When the two do not agree there,
 import json
 import math
 import os
-import random
 import re
 import subprocess
 import sys
 import tempfile
-from contextlib import nullcontext
 from pathlib import Path
 
+from .answer_tasks import ALL, ALL_TASKS, CHANCES, CHAT, COPY_NUMBERS, COUNTS, GRAPHS, NUMBERS, SCORE_NUMBERS, SPARE, TEMPLATE, THROUGH, TOO_LONG, TOO_SLOW
 from .check import _own_process
 from .check_file import File, Line
-from .check_stopped import TOO_SMALL, WORDS, NotFinished, Stopped, guarded, not_finished, raise_own_fault, was_stopped, why_stopped
-from .check_text import TEXT
+from .check_stopped import LIMIT, NotFinished, Stopped, decoded, not_finished, raise_own_fault, reason, resource_issue, retry, twice
 from .errors import Refused, Unusable
-from .prompt_graphs import AFTER, called, left_out, not_reached, room_for, sizes_of, text_of, tokens_with
+from .prompt_graphs import not_reached, too_slow
 
-SENTENCES = (
-    ("The capital of France is", "Paris"),
-    ("One, two, three, four, five, six,", "seven"),
-    ("The opposite of hot is", "cold"),
-)
-CHAT = "What is the capital of Italy? Answer with one word.", "Rome"
-ROME = re.compile(r"\b(rome|roma)\b", re.I)  # some models answer in Italian
-NUMBER = "The serial number of the device is"
-ALL = "0123456"  # the sentences, the question and the numbers
-ALL_TASKS = dict(zip(ALL, [*(task for task, _ in SENTENCES), CHAT[0], "a number behind 100 tokens", "a number in half the context", "a number in the whole context"]))
-CHANCES = "7"
-TEMPLATE = "the message about the chat template"  # beside the answers, when the runtime can not use it
-TOO_LONG = "too long"  # beside the answers: the tasks that the file has no room for
-GRAPHS = "the prompt graphs"  # beside the answers, on a CPU: those that got a prompt of their own, and those that none reaches
-THROUGH = "a number of 24 digits through "
-NUMBERS = "number prompts"
-SCORE_NUMBERS = "score numbers"
+OTHER_PIECES = "The scores of single tokens were not compared, because the two tokenizers cut the same text into different tokens"
+KERNEL_FAILURE = "the GPU path went on after an error"
+BOTH_KERNELS = "one kernel does not compile in either file, so this GPU path cannot check them"
 STATUS = re.compile(r"\b(RESOURCE_EXHAUSTED|DEADLINE_EXCEEDED|INVALID_ARGUMENT|UNIMPLEMENTED|FAILED_PRECONDITION|OUT_OF_RANGE|NOT_FOUND): .*")  # the runtime's reason
 APART = 0.1  # two files are not the same when the logarithms of the chances differ by more than this for the average token
 FAR = 0.4  # the same between a GPU and a CPU, where files with 8 bits round the inputs of every product: two right ones lie 0.2 apart
 ONE_TOKEN = 10  # a single token may lie so many times as far apart. In two right files of a 4B model with 8 bits the furthest of 250 tokens was 0.5 apart,
 # and 0.3 in one file that read its prompt at once and in two parts
 NEWER = "update litert-lm (pip install -U litert-lm) and try again, or test on another machine"
-SPARE = 16  # places of the context that stay free behind the text of _chances
 CONTEXT = {"cpu": 1024, "gpu": 2816}  # a graph that rounds its positions to 16 bits goes wrong behind 2,048 tokens, on a GPU only
 ADAPTER = re.compile(r"Selected adapter: (.*?), arch=.*?adapterType=([^\n]*)")  # the line in which the runtime names what runs its GPU kernels
 
 
 def answers(path, backend="cpu", threads=8):
-    """([(task, what the file says, whether that is right)], [prompt graphs that did not run], [tasks that it has no room for], what ran it)
-    for a single file, such as one that was made from the original model."""
+    """([(task, what the file says, whether that is right)], [prompt graphs that did not run], [tasks that it has no room for],
+    ([tasks], [prompt graphs]) that this machine is too slow for, what ran it) for a single file, such as one that was made from the original model."""
     context = min(File(path).decoder.slots(), CONTEXT[backend])
     found, error, adapter = _ask(path, context, backend, threads, ALL, None if backend == "cpu" else ())
+    if isinstance(error, Stopped):
+        raise NotFinished(*twice(f"The run of {path}", error))
     if error:
-        raise (NotFinished if isinstance(error, Stopped) else Unusable)(f"The released runtime does not get through {path}: {error}")
+        raise Unusable(f"The released runtime does not get through {path}: {error}")
     found.pop(NUMBERS, None)
-    missing = found.pop(GRAPHS, {"not_reached": []})["not_reached"]
+    found.pop(COUNTS, None)
+    graphs = found.pop(GRAPHS, {"not_reached": []})
+    slow = [ALL_TASKS[n] for n in found.pop(TOO_SLOW, [])], graphs.get(TOO_SLOW, [])
     if message := found.pop(TEMPLATE, None):
         raise Unusable(f"The released runtime can not use the chat template of {path}: {message}")
     too_long = [ALL_TASKS[n] for n in found.pop(TOO_LONG, [])]
-    return [(task, text, right) for task, (right, text) in found.items()], missing, too_long, adapter
+    return [(task, text, right) for task, (right, text) in found.items()], graphs["not_reached"], too_long, slow, adapter
 
 
 def needs_copies(old, slots, threads):
     """Only fall back for the CPU's datatype or allocation refusal on an actual INT2 file."""
     _, error, _ = _ask(old, min(slots, CONTEXT["cpu"]), "cpu", threads, "0", ())
     if isinstance(error, Stopped):
-        raise NotFinished(f"the run of the old file on a CPU was stopped twice: {error}")
+        raise NotFinished(*twice("the run of the old file on a CPU", error))
     if error and ("unsupported datatype (int2)" in error.lower() or "failed to allocate tensors" in error.lower()):
         return True
     if error:
@@ -92,13 +79,17 @@ def cpu_answers(old, new, slots, threads):
                 sentence = f"{NOTE}. {line.sentence[:1].upper()}{line.sentence[1:]}"
                 return line._replace(sentence=sentence, details=line.details | {"int2_copies": True})
     except NotFinished as why:
-        return not_finished(str(why))
+        return not_finished(str(why), why.again)
+    except BrokenPipeError:
+        raise
     except (OSError, Unusable, Refused) as why:
+        if issue := resource_issue(why):
+            return not_finished(issue)
         return Line(False, f"could not check INT2 answers on a CPU. {why}")
     return compare_answers(old.path, new.path, slots, "cpu", threads)
 
 
-def compare_answers(old, new, slots, backend, threads, old_on_cpu=False, both=False, changed=False):
+def compare_answers(old, new, slots, backend, threads, old_on_cpu=False, both=False, changed=False, *, gpu_only=False):
     """`slots` is the length of the cache. Use the CPU as a reference where the old file's state layout cannot run on the GPU."""
     context = min(slots, CONTEXT[backend])
     reference = "cpu" if old_on_cpu else backend
@@ -107,51 +98,102 @@ def compare_answers(old, new, slots, backend, threads, old_on_cpu=False, both=Fa
     mine, error, adapter = _ask(new, context, backend, threads, ALL + also, find)
     place, gpu = _place(backend, adapter)
     if isinstance(error, Stopped):
-        return not_finished(f"the run of the new file on {place} was stopped twice: {error}")
+        return not_finished(*twice(f"the run of the new file on {place}", error))
     if error:
         if old_on_cpu:
             return Line(False, f"the runtime does not get through the new file on {place}: {error}", {"backend": backend, "adapter": adapter, "gpu": gpu})
         _, same, _ = _ask(old, context, reference, threads, ALL, find)
-        if same and TOO_SMALL in error and TOO_SMALL in same:
-            return not_finished(f"{place} can hold neither of the two files: {error}", again=False)
+        if error.startswith(KERNEL_FAILURE) and same and same.startswith(KERNEL_FAILURE):
+            return not_finished(BOTH_KERNELS, again=False)
         blame = "; the old file does not run here either, so this may be the machine" if same else ""
         details = {"backend": backend, "adapter": adapter, "gpu": gpu} | ({"now": NEWER} if same else {})
         return Line(False, f"the runtime does not get through the new file on {place}: {error}{blame}", details)
     chances, message = mine.pop("chances", None), mine.pop(TEMPLATE, None)
-    numbers = mine.pop(NUMBERS, {})
+    numbers, counts = mine.pop(NUMBERS, {}), mine.pop(COUNTS, {})
     graphs = mine.pop(GRAPHS, {"asked": [], "not_reached": []})
-    left = mine.pop(TOO_LONG, [])
+    left, slow = mine.pop(TOO_LONG, []), mine.pop(TOO_SLOW, [])
     wrong = [task for task, (right, _) in mine.items() if not right]
     line = f"on {place} the new file gets {len(mine) - len(wrong)} of {len(mine)} small tasks right" + (f" (wrong: {', '.join(wrong)})" if wrong else "")
     template = {"works": False, "message": message, "in_both_files": None} if message else None
     details = {"backend": backend, "adapter": adapter, "gpu": gpu, "context": context, "chat_template": template,
                "tasks": [{"task": task, "new": text, "right": right} for task, (right, text) in mine.items()]}
+    for entry in details["tasks"]:
+        if entry["task"] in counts:
+            entry["tokens"] = counts[entry["task"]]
     details |= {"graphs_not_called": graphs["not_reached"], "left_out": [ALL_TASKS[n] for n in left]}
+    if slowly := too_slow(slow, graphs.get(TOO_SLOW, [])):
+        details["too_slow"] = [ALL_TASKS[n] for n in slow] + graphs.get(TOO_SLOW, [])
     through = "".join(f", 1 number through {graph}" for graph, *_ in graphs["asked"])
     silent = f"; {not_reached(graphs['not_reached'])}" if graphs["not_reached"] else ""
     everything = f"{line} (3 sentences, 1 chat question, 3 long numbers up to {context:,} tokens{through})"
     if left:
         everything = line = f"{line}; {len(left)} left out, because the files have no room for them"
+    if slowly:
+        everything = line = line + slowly
     if not mine:
         raise Refused(f"No answer task fits in the test's {context}-token context. Use a matching pair of files with a larger supported context.")
+    mine_scores = chances[1] if chances else None
+    if also and not _valid_scores(mine_scores):
+        return Line(False, NO_SCORES, details)
     if not wrong and not also and not message and not both:
         return Line(True, everything + silent, details)
-    again = "".join(n for n, task in zip([n for n in ALL if n not in left], mine) if task in wrong or (message and task == CHAT[0]))
+    tasks = dict(zip((n for n in ALL if n not in left and n not in slow), mine))
+    again = "".join(n for n, task in tasks.items() if task in wrong or (message and task == CHAT[0]))
     old_graphs = [x for x in graphs["asked"] if THROUGH + x[0] in wrong]
     if both or changed:
-        again, old_graphs = ALL, graphs["asked"]
+        again, old_graphs = "".join(n for n in ALL if n not in slow), graphs["asked"]
     theirs, error, _ = _ask(old, context, reference, threads, again + also, old_graphs)
+    kernel_failed = reference == "gpu" and error and error.startswith(KERNEL_FAILURE)
+    if kernel_failed and gpu_only:
+        return not_finished("The GPU could not compile a kernel of the old file. Try another GPU")
+    if kernel_failed:
+        old_on_cpu, reference = True, "cpu"
+        theirs, error, _ = _ask(old, context, reference, threads, again + also, old_graphs)
     if old_on_cpu:
         details["old_backend"] = reference
     if isinstance(error, Stopped):
-        return not_finished(f"{line}; the run of the old file was stopped twice: {error}")
+        return not_finished(*twice(f"{line}; the run of the old file", error))
     if error:
-        if reference == "cpu" and backend == "cpu":
+        if reference == "cpu":
             return Line(False, f"{line}, and the old file cannot be asked on a CPU: {error}", details | {"now": NEWER})
         return Line(False, f"{line}, and the old file does not run: {error}", details | {"now": NEWER})
-    theirs.pop(GRAPHS, None)
+    old_result = theirs.pop(GRAPHS, {})
+    old_counts = theirs.pop(COUNTS, {})
+    no_room, no_time = ([tasks[n] for n in theirs.pop(kind, []) if n in tasks] for kind in (TOO_LONG, TOO_SLOW))
+    no_time.extend(THROUGH + graph for graph in old_result.get(TOO_SLOW, []))
+    prompts = theirs.pop(NUMBERS, {})
+    repeat = {task: numbers[task] for task in wrong if task in numbers and task in theirs and theirs[task][0] and numbers[task] != prompts.get(task)}
+    if repeat:
+        copied, error, _ = _ask(old, context, reference, threads, repeat, old_graphs, True)
+        if isinstance(error, Stopped):
+            return not_finished(*twice(f"{line}. The second run of the old file", error))
+        if error:
+            return Line(False, f"{line}. The old file could not read the new prompt: {error}", details)
+        no_room.extend(copied.pop(TOO_LONG, []))
+        old_counts.update(copied.pop(COUNTS, {}))
+        copied.pop(NUMBERS, None)
+        theirs.update(copied)
+    if omitted := no_room + no_time:
+        details["old_left_out"] = omitted
+        details["tasks"] = [entry for entry in details["tasks"] if entry["task"] not in omitted]
+        for task in omitted:
+            mine.pop(task)
+            theirs.pop(task, None)
+        wrong = [task for task in wrong if task in mine]
+        notice = ". ".join(["With the tokenizer of the old file there was no room for: " + ", ".join(no_room)] * bool(no_room)
+                           + ["This machine is too slow to ask the old file for: " + ", ".join(no_time)] * bool(no_time))
+        if not mine:
+            raise Refused(f"{notice}. No tasks fit in both files.")
+        everything = line = f"{notice}. On {place} the new file gets {len(mine) - len(wrong)} of {len(mine)} remaining tasks right"
+    for entry in details["tasks"]:
+        if entry["task"] in old_counts:
+            entry["old_tokens"] = old_counts[entry["task"]]
+    if missing := set(wrong) - theirs.keys():
+        return Line(False, f"{line}. The old file did not answer {', '.join(sorted(missing))}.", details)
     alike, same = silent, theirs.pop(TEMPLATE, None)
-    if old_on_cpu:
+    if kernel_failed:
+        alike += ". A kernel of the old file did not compile on the GPU path, so the old file ran on a CPU"
+    elif old_on_cpu:
         alike += "; the old file ran on a CPU"
     if message:
         template["in_both_files"] = bool(same)
@@ -159,13 +201,17 @@ def compare_answers(old, new, slots, backend, threads, old_on_cpu=False, both=Fa
             return Line(False, f"the runtime can not use the chat template of the new file ({message}), and it can use the one of the old file", details)
         alike += f"; asked without the chat template: the runtime can not use the one in this file ({message}), in the old file as in the new one"
     if also:
-        mine_scores, old_scores = chances[1], theirs.pop("chances")[1]
+        old_scores = theirs.pop("chances")[1]
+        different_lengths = len(mine_scores) != len(old_scores)
         if changed:
-            apart = _apart(mine_scores, old_scores) if mine_scores and len(mine_scores) == len(old_scores) else None
-            if apart is None:
-                return Line(False, "the files did not give comparable scores for the same text", details)
-            found = Line(True, f"mean absolute difference in log scores {apart:.6g} over {len(mine_scores)} tokens", {"apart": apart})
-            if set(theirs) - {NUMBERS, TOO_LONG} != set(mine):
+            if different_lengths:
+                found = Line(True, OTHER_PIECES)
+            else:
+                apart = _apart(mine_scores, old_scores)
+                if apart is None:
+                    return Line(False, "the files did not give comparable scores for the same text", details)
+                found = Line(True, f"mean absolute difference in log scores {apart:.6g} over {len(mine_scores)} tokens", {"apart": apart})
+            if set(theirs) != set(mine):
                 return Line(False, "the files did not answer the same tasks", details)
             for task in details["tasks"]:
                 task["old_right"], task["old"] = theirs[task["task"]]
@@ -175,11 +221,11 @@ def compare_answers(old, new, slots, backend, threads, old_on_cpu=False, both=Fa
         elif old_on_cpu:
             found = _cpu_reference(mine_scores, old_scores)
         else:
-            found = _compare_chances(old, mine_scores, old_scores, context, threads)
+            found = _compare_chances(old, mine_scores, old_scores, context, threads, gpu_only)
         details |= found.details
         if not found.passed:
             return found._replace(sentence=f"on {place} {found.sentence}", details=details)
-        alike += f"; {found.sentence}"
+        alike += f". {found.sentence[0].upper()}{found.sentence[1:]}"
     if not wrong:
         return Line(True, everything + alike, details)
     for task in details["tasks"]:
@@ -188,7 +234,7 @@ def compare_answers(old, new, slots, backend, threads, old_on_cpu=False, both=Fa
     lost = [task for task in wrong if theirs[task][0]]
     if lost:
         old_right = {task: f"the old file gets this one right: {task} (the new one says {mine[task][1][:60]!r})" for task in lost}
-        if changed:
+        if changed or old_on_cpu or also and different_lengths:
             line, alike = line + alike, ""
         if strict := next((task for task in lost if task not in numbers), None):
             return Line(False, f"{line}; {old_right[strict]}", details)
@@ -196,9 +242,6 @@ def compare_answers(old, new, slots, backend, threads, old_on_cpu=False, both=Fa
         checked = {entry["task"]: entry for entry in details["tasks"] if entry["task"] in old_right}
         for entry in checked.values():
             entry.update(apart=None, limit=limit)
-        old_numbers = theirs.get(NUMBERS, {})
-        if other_text := next((task for task in lost if numbers[task] != old_numbers.get(task)), None):
-            return Line(False, f"{line}; {old_right[other_text]}. The files did not get the same prompt for this number", details)
         # Both files score the same continuation. Use a space only if the old reply has one, since it can add a token.
         wanted = {task: (text, (" " if theirs[task][1].startswith(" ") else "") + number) for task, (text, number) in numbers.items() if task in checked}
         scores = []
@@ -207,7 +250,7 @@ def compare_answers(old, new, slots, backend, threads, old_on_cpu=False, both=Fa
             if error:
                 fault = f"{line}; {old_right[lost[0]]}"
                 if isinstance(error, Stopped):
-                    stopped = not_finished(f"{fault}. Scoring the right number in the {name} file was stopped twice: {error}")
+                    stopped = not_finished(*twice(f"{fault}. Scoring the right number in the {name} file", error))
                     return stopped._replace(details=details | stopped.details)
                 return Line(False, f"{fault}. The {name} file could not score the right number: {error}", details)
             scores.append(scored)
@@ -219,7 +262,7 @@ def compare_answers(old, new, slots, backend, threads, old_on_cpu=False, both=Fa
         return Line(True, line + alike, details)
     different = sum(theirs[task][1] != mine[task][1] for task in wrong)
     words = f"with other words in {different}" if different else "in the same words"
-    if len(wrong) == len(mine):
+    if len(wrong) == len(mine) and not omitted:
         where = f"with the new file on {place} and the old file on a CPU" if old_on_cpu else f"on {place}"
         text = f"{where} the runtime opens both files and runs them, but neither gets any of {len(mine)} small tasks right ({words})"
         return Line(True, text + ("" if also else ", so this line shows no more than that") + alike, details)
@@ -244,22 +287,35 @@ def _number_distances(mine, theirs, checked, old_right, limit):
     return passed, words
 
 
+NO_SCORES = "the new file has no result for an ordinary text (not a number)"
+
+
+def _valid_scores(scores):
+    return scores is not None and len(scores) > 0 and all(isinstance(s, (int, float)) and math.isfinite(s) for s in scores)
+
+
 def _cpu_reference(mine, theirs):
     """Compare the chances of the same text across the two backends."""
-    apart = _apart(mine, theirs) if mine and len(mine) == len(theirs) else None
+    if not _valid_scores(mine):
+        return Line(False, NO_SCORES, {"apart": None})
+    if len(mine) != len(theirs):
+        return Line(True, OTHER_PIECES)
+    apart = _apart(mine, theirs)
     details = {"from_the_old_file_on_a_cpu": {"new": apart}, "limit_there": FAR}
     if apart is None:
         return Line(False, "the files do not give comparable scores for an ordinary text", details)
     return Line(apart <= FAR, f"the scores of an ordinary text differ by {apart:.3f} from the old file on a CPU (limit {FAR:g})", details)
 
 
-def _compare_chances(old, mine, theirs, context, threads):
+def _compare_chances(old, mine, theirs, context, threads, gpu_only=False):
     """A Line about the chances of a text on a GPU, `mine` of the new file and `theirs` of the old one.
 
     When they do not agree, one of the files goes wrong there, and it can be the old one. The judge is the old file on a CPU, which
     computes in 32 bits. The new file can not be the judge: a fault in its graph would be the same on both, and laid to the old file."""
-    if _apart(mine, mine) is None:
-        return Line(False, "the new file has no result for an ordinary text (not a number)", {"apart": None})
+    if not _valid_scores(mine):
+        return Line(False, NO_SCORES, {"apart": None})
+    if len(mine) != len(theirs):
+        return Line(True, OTHER_PIECES)
     apart = _apart(mine, theirs)
     if apart is not None and apart <= APART:
         text = f"it finds the tokens of a text as likely as the old one does (logarithms {apart:.3f} apart, limit {APART:g})"
@@ -267,12 +323,16 @@ def _compare_chances(old, mine, theirs, context, threads):
     fault = "the old file has no result for an ordinary text (not a number)"
     if apart is not None:
         fault = f"the new file finds the tokens of a text more or less likely than the old one: logarithms {apart:.2g} apart, limit {APART:g}"
+    if gpu_only:
+        return Line(False, fault, {"apart": apart})
     found, error, _ = _ask(old, context, "cpu", threads, CHANCES)
     if isinstance(error, Stopped):
-        return not_finished(f"{fault}; the run of the old file on a CPU, which tells the wrong one, was stopped twice: {error}")
+        return not_finished(*twice(f"{fault}. The run of the old file on a CPU, which tells the wrong one,", error))
     if error:
         return Line(False, f"{fault}; which of them is wrong is not known, because the old file does not run on a CPU: {error}", {"apart": apart, "now": NEWER})
     right = found["chances"][1]
+    if len(right) != len(mine):
+        return Line(False, f"{fault}. The CPU returned a different number of token scores.", {"apart": apart})
     from_cpu = {"old": _apart(theirs, right), "new": _apart(mine, right)}
     details = {"apart": apart, "from_the_old_file_on_a_cpu": from_cpu, "limit_there": FAR, "tokens_in_front": context - SPARE - len(right)}
     if from_cpu["new"] is None:
@@ -286,7 +346,7 @@ def _compare_chances(old, mine, theirs, context, threads):
 
 def _apart(mine, theirs):
     """How far the logarithms of the chances lie apart for the average token, or None when one of them is not a number."""
-    if not all(map(math.isfinite, [*mine, *theirs])):
+    if not theirs or not all(map(math.isfinite, [*mine, *theirs])):
         return None
     return sum(abs(x - y) for x, y in zip(mine, theirs, strict=True)) / len(theirs)
 
@@ -295,6 +355,16 @@ def _adapter(log):
     """What runs the kernels for a GPU: {"name", "software"}, or None when the log does not say it."""
     found = ADAPTER.search(log)
     return found and {"name": found[1], "software": bool(re.search("cpu|software", found[2], re.I))}
+
+
+def broken_kernel(log):
+    """LiteRT-LM 0.21.0 goes on without a kernel that does not compile, and its answers are then wrong or empty. Only the log tells."""
+    for pattern in (r"Error while parsing WGSL.*|\[Invalid (?:ShaderModule|ComputePipeline).*",
+                    r"\b(?:Validation error|Shape mismatch|Invalid ShaderModule|Invalid shader module)\b.*"):
+        for found in re.finditer(pattern, log):
+            if found[0].startswith("Validation error") and LIMIT.search(found[0]):
+                continue
+            return f"{KERNEL_FAILURE}, so its answers do not count ({found[0].strip()[:200]})"
 
 
 def _place(backend, adapter):
@@ -311,29 +381,30 @@ def _place(backend, adapter):
 
 def _ask(*arguments):
     """The result of _ask_once, or that of a second try when the first one was stopped."""
-    found = _ask_once(*arguments)
-    return _ask_once(*arguments) if isinstance(found[1], Stopped) else found
+    return retry(_ask_once, *arguments)
 
 
-def _ask_once(path, context, backend, threads, tasks=ALL, graphs=()):
+def _ask_once(path, context, backend, threads, tasks=ALL, graphs=(), copy=False):
     """`graphs`: [(prompt graph, low, high)] for numbers of so many tokens, or None for one through each graph that the tasks leave out.
-    `tasks`: task digits to answer, or {task: (text, target)} to score.
+    `tasks`: task digits to answer, or {task: (text, target)} to score or copy again.
 
     ({task: (right, text)}, None, adapter), or (None, why it did not work, adapter)."""
-    scoring = isinstance(tasks, dict)
-    command = [sys.executable, "-m", __name__, str(Path(path).absolute()), str(context), backend, str(threads), SCORE_NUMBERS if scoring else tasks]
+    mode = COPY_NUMBERS if copy else SCORE_NUMBERS if isinstance(tasks, dict) else tasks
+    command = [sys.executable, "-m", f"{__package__}.answer_tasks", str(Path(path).absolute()), str(context), backend, str(threads), mode]
     command += [json.dumps(graphs)] if graphs is None or graphs else []
-    done = _run_process(command, input=json.dumps(tasks) if scoring else None)
+    done = _run_process(command, input=json.dumps(tasks) if isinstance(tasks, dict) else None)
     raise_own_fault(done.returncode, done.stderr)
     adapter = _adapter(done.stderr)
+    if fault := broken_kernel(done.stderr):
+        return None, fault, adapter
     answers, beside, count = {}, {}, 0
     for line in done.stdout.splitlines():
-        if line.startswith("{"):
+        if not done.returncode and line.startswith("{"):
             answer = json.loads(line)
             if "cannot_score" in answer:
                 raise Refused(answer["cannot_score"])
-            if TOO_LONG in answer:
-                beside.setdefault(TOO_LONG, []).append(answer[TOO_LONG])
+            if kind := next((k for k in (TOO_LONG, TOO_SLOW) if k in answer), None):
+                beside.setdefault(kind, []).append(answer[kind])
                 count += 1
                 continue
             if GRAPHS in answer:
@@ -341,6 +412,8 @@ def _ask_once(path, context, backend, threads, tasks=ALL, graphs=()):
                 continue
             answers[answer["task"]] = answer["right"], answer["text"]
             count += "graph" not in answer
+            if "tokens" in answer:
+                beside.setdefault(COUNTS, {})[answer["task"]] = answer["tokens"]
             if NUMBERS in answer:
                 beside.setdefault(NUMBERS, {})[answer["task"]] = answer[NUMBERS]
             beside |= {TEMPLATE: answer["message"]} if "message" in answer else {}
@@ -350,158 +423,16 @@ def _ask_once(path, context, backend, threads, tasks=ALL, graphs=()):
     errors = [found[0] for x in lines if (found := STATUS.search(x))][:1] or [x for x in lines if "rror" in x] or lines or ["no message"]
     if backend == "cpu" and tasks == "0" and (match := re.search(r"unsupported datatype \(INT2\)|Failed to allocate tensors", done.stderr, re.I)):
         errors = [match[0]]
-    kind = Stopped if was_stopped(done.returncode, done.stderr) else str
-    return None, kind(why_stopped(done.stderr, f"{errors[-1].strip()[:200]} (exit {done.returncode}, after {len(answers)} answers)")), adapter
+    count = sum(line.startswith("{") and line.endswith("}") for line in done.stdout.splitlines())
+    last = f"{errors[-1].strip()[:200]} (exit {done.returncode}, after {count} answers)"
+    return None, reason(done.returncode, done.stderr, last, gpu=backend == "gpu"), adapter
 
 
 def _run_process(command, *, input=None):
     # Keep the cache removable even if the answer process has to be killed.
     with tempfile.TemporaryDirectory(prefix="fast-test-") as cache, _own_process(
         command, stdin=subprocess.PIPE if input is not None else None, stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE, text=True, cwd=Path(__file__).resolve().parents[1], env=os.environ | {"FAST_TEST_CACHE": cache},
+        stderr=subprocess.PIPE, cwd=Path(__file__).resolve().parents[1], env=os.environ | {"FAST_TEST_CACHE": cache},
     ) as process:
-        stdout, stderr = process.communicate(input)
-    return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
-
-
-def _main(path, context, backend, threads, tasks, graphs="[]"):
-    import litert_lm as lm
-
-    context, graphs, prompts = int(context), json.loads(graphs), []
-    sizes, slots = sizes_of(path) if graphs != [] else ({}, None)
-    room = room_for(sizes, slots, context)
-    if graphs:
-        room = min(slots or room, max(room, *(high + AFTER for *_, high in graphs)))
-    greedy = lm.SamplerConfig(top_k=1, top_p=1.0, temperature=0.0, seed=1)
-    where, more = lm.Backend.GPU(), {}
-    if backend == "cpu":
-        # One library for both files: the runtime would choose it by the operators of the graph, and they round differently.
-        where, more = lm.Backend.CPU(thread_count=int(threads)), {"enable_ynnpack": False, "enable_benchmark": True}
-
-    cache_dir = os.environ.get("FAST_TEST_CACHE")
-    with (nullcontext(cache_dir) if cache_dir else tempfile.TemporaryDirectory(prefix="fast-test-")) as cache, lm.Engine(
-        path, backend=where, max_num_tokens=room, cache_dir=cache, **more
-    ) as engine:
-
-        def note(talk):
-            if backend == "cpu":
-                prompts.append(talk.get_benchmark_info().last_prefill_token_count)
-
-        def go_on(text, tokens, target=None):
-            with engine.create_session(apply_prompt_template=False, sampler_config=greedy, max_output_tokens=tokens) as session:
-                session.run_prefill([text])
-                note(session)
-                if target is None:
-                    return session.run_decode().texts[0]
-                scores = session.run_text_scoring([target], store_token_lengths=True).token_scores
-                return scores[0] if scores else []
-
-        if tasks == SCORE_NUMBERS:
-            for task, (text, target) in json.load(sys.stdin).items():
-                print(json.dumps({"task": task, "right": True, "text": go_on(text, 40, target)}), flush=True)
-            return
-
-        def copy_number(task, text, answer, **more):
-            reply = go_on(text, 40)
-            right = answer in "".join(c for c in reply if c.isdigit())
-            print(json.dumps({"task": task, "right": right, "text": reply, NUMBERS: [text, answer]} | more), flush=True)
-
-        def fits(text, tokens):
-            return len(engine.tokenize(text)) + tokens < room
-
-        class PromptError(Exception):
-            pass
-
-        def in_a_chat(question):
-            with engine.create_conversation(sampler_config=greedy, extra_context={"enable_thinking": False}) as chat:
-                message = {"role": "user", "content": [{"type": "text", "text": question}]}
-                try:
-                    prompt = chat.render_message_to_string(message)
-                except (RuntimeError, ValueError) as error:
-                    if any(word in str(error) for word in WORDS):
-                        raise
-                    raise PromptError(str(error)) from error
-                if not fits(prompt, 48):
-                    return None
-                reply = chat.send_message(message, max_output_tokens=48)
-                note(chat)
-            return str(getattr(reply, "contents", reply))
-
-        for n in map(int, tasks):
-            more = {}
-            if str(n) == CHANCES:
-                try:
-                    scores = _chances(engine, context)
-                except Refused as why:
-                    print(json.dumps({"cannot_score": str(why)}), flush=True)
-                    return
-                print(json.dumps({"task": "chances", "right": True, "text": scores}), flush=True)
-                continue
-            if n < len(SENTENCES):
-                task, answer = SENTENCES[n]
-                reply = go_on(task, 8) if fits(task, 8) else None
-            elif n == len(SENTENCES):
-                task, answer = CHAT
-                try:
-                    reply = in_a_chat(task)
-                except PromptError as error:  # A failure after rendering is a failed run, even if a plain question works.
-                    reply, more = go_on(task, 48), {"message": " ".join(str(error).split())[:200]}
-            else:
-                place = n - len(SENTENCES) - 1
-                answer = "".join(random.Random(place).choices("0123456789", k=24))
-                text = _text_with_number(engine, answer, (100, context // 2, context - 100)[place])
-                name = ("a", "a second", "a third")[place]  # in a short context two of these texts can have the same length
-                tokens = len(engine.tokenize(text))
-                if tokens + 40 < room:
-                    copy_number(f"{name} number of 24 digits, {tokens:,} tokens", text, answer)
-                    continue
-                reply = None
-            if reply is None:
-                print(json.dumps({TOO_LONG: str(n)}), flush=True)
-                continue
-            right = bool(ROME.search(reply)) if task == CHAT[0] else answer.lower() in reply.lower()
-            print(json.dumps({"task": task, "right": right, "text": reply} | more), flush=True)
-        asked, left = [], left_out(sizes, prompts, room) if graphs is None else graphs
-        count = tokens_with(engine) if left else None
-        for graph, low, high in left:
-            answer = "".join(random.Random(low).choices("0123456789", k=24))
-            if text := text_of(count, low, high, f"{NUMBER} {answer}.\n\n", f"\n{NUMBER}"):
-                asked.append([graph, low, high])
-                copy_number(THROUGH + graph, text, answer, graph=graph)
-        if sizes:
-            ran = called(sizes, prompts, room)
-            print(json.dumps({GRAPHS: {"asked": asked, "not_reached": [name for name in sizes if name not in ran]}}), flush=True)
-
-
-def _chances(engine, context):
-    """How likely the file finds each token of the end of TEXT, behind as much of the rest, over and over, as there is room for."""
-    head, target = TEXT[:-200], TEXT[-200:]
-    room = context - len(engine.tokenize(target)) - SPARE  # some tokens are cut otherwise when the text is put together again
-    length = len(engine.tokenize(head))
-    if room <= 0 or not length:
-        raise Refused(f"Scoring needs a nonempty tokenized prompt and its full continuation within {context} tokens. Check the tokenizer or use a matching pair with a larger context.")
-    tokens = engine.tokenize(head * (room // length + 1))[-room:]
-    if len(tokens) != room:
-        raise Refused(f"The tokenizer gave {len(tokens)} tokens for a scoring prompt that needs {room}. Check that both files use the original tokenizer before retrying.")
-    with engine.create_session(apply_prompt_template=False) as session:
-        session.run_prefill([engine.detokenize(tokens)])
-        found = session.run_text_scoring([target], store_token_lengths=True).token_scores[0]
-    if len(found) < 10:
-        raise Refused(f"Scoring returned only {len(found)} of the 10 required token scores. Check that both files use the original tokenizer before retrying.")
-    return found
-
-
-def _text_with_number(engine, number, length):
-    """The number, about `length` tokens of other text, and the beginning of the sentence with the number again."""
-    head, tail, lines = f"{NUMBER} {number}.\n\n", f"\n{NUMBER}", []
-    rooms = ["kitchen", "garden", "office", "cellar", "library", "workshop", "hall", "studio"]
-    left = length - len(engine.tokenize(head + tail))
-    while left > 0:
-        line = f"Then the {rooms[len(lines) % 8]} was checked, and nothing was missing on shelf {'ABCDEFGHJK'[len(lines) // 8 % 10]}.\n"
-        left -= len(engine.tokenize(line))
-        lines.append(line)
-    return head + "".join(lines[:-1]) + tail
-
-
-if __name__ == "__main__":
-    guarded(_main, sys.argv[1:])
+        stdout, stderr = process.communicate(input.encode() if input is not None else None)
+    return subprocess.CompletedProcess(command, process.returncode, *decoded(process.returncode, stdout, stderr))

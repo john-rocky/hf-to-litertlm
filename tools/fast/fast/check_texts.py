@@ -51,7 +51,7 @@ def chances(original, rows, look_up, texts, pool, tell):
             return np.frombuffer(original.vectors[name].codes(0, 1), "<f4")
         with lock:
             if name not in here:
-                here[name] = Held(rows(name))
+                here[name] = rows(name) if name in ("cos", "sin") else Held(rows(name))
             return here[name]
 
     def reading(tokens):

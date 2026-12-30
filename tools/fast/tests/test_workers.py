@@ -113,6 +113,34 @@ os.fork = few
 print(parallel.prompts([2, 5, 7], lambda n, part: n, 5), len(calls), flush=True)
 """), "[2, 5, 7] 3")
 
+    @unittest.skipUnless(sys.platform == "linux", "one process elsewhere")
+    def test_interrupted_worker_startup(self):
+        import multiprocessing
+
+        process = multiprocessing.get_context("fork").Process
+        start = process.start
+        for error in (MemoryError(), SystemExit(130)):
+            started = []
+
+            def limited(child):
+                if started:
+                    raise error
+                start(child)
+                started.append(child)
+
+            with self.subTest(error=error), mock.patch.object(process, "start", limited):
+                try:
+                    with self.assertRaises(type(error)):
+                        parallel._submit(3, [2, 5], lambda n, part: n)
+                    child, = started
+                    child.join(2)
+                    self.assertFalse(child.is_alive())
+                finally:
+                    for child in started:
+                        if child.is_alive():
+                            child.kill()
+                            child.join()
+
     def test_no_memory_and_no_semaphores(self):
         """Neither a worker that gets no memory nor a system without semaphores for processes says anything about the file."""
         here = os.getpid()

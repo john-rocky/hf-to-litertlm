@@ -20,14 +20,14 @@ from .fields import open_graph
 from .flow import Flow
 from .front import Front, vectors_between
 from .kinds import check_notes, check_ports, check_signatures, compiled, no_decoder, section_names
-from .layers import Layer, alike
+from .layers import SLOT_COMPARISONS, Layer, alike
 from .lengths import SHORT, NotAlike, Unsure, free, holds_numbers, rename, short_cache, short_sizes
 from .old_graph import OUTSIDE, Model
 from .padded import prove_padded
-from .prove import LIMIT, PASSING, Weights, prove
-from .record import Config, ExpertConfig, ExpertLinearConfig, LinearConfig, MambaConfig, MixedConfig
+from .prove import LIMIT, PASSING, References, Weights, prove
+from .record import Config, ExpertConfig, ExpertLinearConfig, LinearConfig, MambaConfig, MixedConfig, expected
 from .roles import Roles, hidden_values
-from .rotation import COMPARES, in_config, in_pieces
+from .rotation import in_config, in_pieces
 from .simulate import Stacked
 from .stored import StoredFilter, StoredMatrix, StoredRow
 from .tables import loses_length, table_of, with_tables  # noqa: F401
@@ -56,6 +56,11 @@ class OldFile:
                 self.counted[name] = found
                 call.graph.counted = found
                 linear_counts.share_products(call.graph, found)
+        if "nemotron_h" in self.section.items:
+            from .nemotron_file import load
+
+            load(self)
+            return
         branches(self.decode)
         self.roles = Roles(Flow(self.decode))
         self.matrices = self._matrices()
@@ -202,7 +207,7 @@ class OldFile:
             side_by_side=roles.side_by_side,
             centered_norms=shared.pop("centered"),
             norms_between=roles.norms_between,
-            back="back" in m,
+            back=roles.back,
             mean_by_sum=layers[0].by_sum,
             passing_norm=self.passes,
             tables=tables,
@@ -344,13 +349,15 @@ class OldFile:
         Some exporters give a slot that may not be read the score -10,000, which a real score can fall below. If a graph does just that, it
         is taken, and `hides` keeps the number: the new graph, which hides for any score, is the more exact one of the two. Decode and the
         prompt graphs may hide in different ways, so each is measured with its own number."""
-        accounted.check(self.model)
+        accounted.check(self.model, self.front)
         if self.front:
             self.front.prove()
         limit, refusals = PASSING if self.passes else LIMIT, []
-        for hidden in self._ways_to_hide(limit):
+        stand_ins = self.stand_ins()
+        references = References(stand_ins[0])
+        for hidden in self._ways_to_hide(limit, stand_ins, references):
             try:
-                worst = prove_model(self._short_model, self.config, *self.stand_ins(), limit=limit, hidden=hidden, old=True, front=self.front)
+                worst = prove_model(self._short_model, self.config, *stand_ins, limit=limit, hidden=hidden, old=True, front=self.front, references=references)
                 self.hides = max((float(n) for n in np.hstack([*hidden.values()]) if np.isfinite(n)), default=None)  # the one that a real score passes first
                 self.table_ends = self._end_of_table()
                 return worst
@@ -360,7 +367,7 @@ class OldFile:
             raise Refused("The graph compares positions with each other, and not as for layers that see a window of the last tokens, which this tool knows.")
         raise min(refusals, key=lambda e: getattr(e, "difference", np.inf))  # the way that came nearest says most
 
-    def _ways_to_hide(self, limit):
+    def _ways_to_hide(self, limit, stand_ins=None, references=None):
         """{graph: the score of a hidden slot}: none at all in every graph, and then for each graph a number that it holds itself. A graph can hide what
         lies outside a window like the rest, or add such a number there; then the score is a pair, see `prove`. What one token on a short cache
         agrees with comes first, because everything else is only refused for good at the full length, which takes long."""
@@ -373,10 +380,12 @@ class OldFile:
         if len(ways) == 1 or not sizes:
             return ways
         decode, few = self._short_model(sizes).signature("decode"), replace(c, cache=sizes[c.cache])
+        stand_ins = stand_ins or self.stand_ins()
 
         def agrees(hidden):
             try:  # behind a window the token sees all slots, for that is where the ways differ
-                return prove(decode, few, *self.stand_ins(), max(1, c.window), limit=limit, hidden=hidden["decode"], used=True, full=c.window > 0, front=self.front) <= limit
+                return prove(decode, few, *stand_ins, max(1, c.window), limit=limit, hidden=hidden["decode"], used=True,
+                             full=c.window > 0, front=self.front, references=references) <= limit
             except Refused:
                 return False
 
@@ -416,24 +425,27 @@ def proof_tokens(c, lengths):
 
 def kinds_within(graph):
     """The kinds of operators of a graph and of the bodies in it."""
-    kinds, graphs = set(), [graph]
+    kinds, seen, graphs = set(), set(), [graph]
     while graphs:
         for o in graphs.pop().operators:
-            if o.kind not in kinds and o.body is not None:
+            if o.body is not None and o.body not in seen:
+                seen.add(o.body)
                 graphs.append(o.outputs[0].model.graph(o.body))
             kinds.add(o.kind)
     return kinds
 
 
 def chooses_slots(signature):
-    """Whether a graph may work out by itself which slots a token sees: what comes out of its comparisons meets the numbers of the tokens in another way
-    than as a factor, which is how cosine and sine meet them."""
-    if not COMPARES & kinds_within(signature.graph):
+    """Whether comparisons choose slots beyond the supplied mask. Cosine and sine only meet token values as factors."""
+    if not SLOT_COMPARISONS & kinds_within(signature.graph):
         return False
     flow = Flow(signature)
     state = hidden_values(flow)[0]
     meets = {s.index for s in flow.steps if state.intersection(s.inputs)}
-    return any(s.kind != "MUL" for s in flow.forward([x for s in flow.steps if s.kind in COMPARES for x in s.outputs], meets)[1])
+    # The writer converts the mask to booleans and repeats it for each head.
+    stop = {s.index for s in flow.steps if s.kind not in ("CAST", "CONCATENATION") and not (s.kind in ("EQUAL", "NOT_EQUAL") and any(flow.number(x) == 0 for x in s.inputs))}
+    mask = flow.forward([flow.inputs.get("mask")], stop)[2]
+    return any(s.kind != "MUL" for s in flow.forward([x for s in flow.steps if s.kind in SLOT_COMPARISONS for x in s.outputs if x not in mask], meets)[1])
 
 
 def len_of(signature):
@@ -451,7 +463,7 @@ def with_own_sizes(attempt, sizes):
         return attempt({})
 
 
-def prove_model(open_model, config, weights, stand_in, kernels=None, limit=LIMIT, hidden=-np.inf, old=False, front=None, rounded=True):
+def prove_model(open_model, config, weights, stand_in, kernels=None, limit=LIMIT, hidden=-np.inf, old=False, front=None, rounded=True, references=None):
     """Shows that every graph of a model computes the decoder of `config`. open_model(sizes) gives the model with other sizes in its shapes.
 
     Long prompts and long caches are made short (lengths.py). The positions stay those of the long cache, so a table that ends before
@@ -468,14 +480,19 @@ def prove_model(open_model, config, weights, stand_in, kernels=None, limit=LIMIT
         if config.conv_layers:
             (mamba if config.mamba_heads else convolutions).ports(model.signature(name), config)
     c, weights, rows = with_tables(model, config, weights, old)
+    if references is None or references.weights is not weights:
+        references = References(weights)
     prompts = sorted(int(n.split("_")[1]) for n in model.signature_names if n != "decode")
 
     def run(signature, start, sizes):
         few = replace(c, cache=sizes.get(c.cache, c.cache))
-        one = lambda at, used: prove(signature, few, weights, stand_in, at, kernels, limit, hides[signature.name], used, front=front)
+        one = lambda at, used: prove(signature, few, weights, stand_in, at, kernels, limit, hides[signature.name], used,
+                                     front=front, references=references)
         try:
             return one(start, False)
         except Refused as refusal:
+            if start >= few.cache - len_of(signature):
+                raise  # used=True would clear an empty suffix and repeat exactly this run.
             # Some graphs read only the slots up to the end that param_tensor gives. The runtime never lets a token see a slot behind it
             # (FillAttentionMask and FillSingleBufferCacheParamTensor in LiteRT-LM 0.21.0). Then the last slots of the cache are tried too.
             try:
@@ -489,7 +506,8 @@ def prove_model(open_model, config, weights, stand_in, kernels=None, limit=LIMIT
         if len_of(signature) > SHORT and not chooses_slots(signature):
             return 0.0
         few = replace(c, cache=sizes.get(c.cache, c.cache))
-        return prove(signature, few, weights, stand_in, end(sizes) - len_of(signature), kernels, limit, hides[signature.name], full=True, front=front)
+        return prove(signature, few, weights, stand_in, end(sizes) - len_of(signature), kernels, limit, hides[signature.name],
+                     full=True, front=front, references=references)
 
     def run_prompt(tokens, part):
         """The ways to run a prompt graph, the fastest first. A refusal counts when it comes from the graph as it is."""
@@ -508,6 +526,10 @@ def prove_model(open_model, config, weights, stand_in, kernels=None, limit=LIMIT
                 prove_padded(signature, open_model(shorter).signature("decode"), one, weights, stand_in, kernels, limit, hides[signature.name], front, old, single=shortest and bool(c.conv_layers), rounded=rounded)
             return (trial, worst) if part else worst
 
+        if c.linear_heads:
+            # The last state must include every token, even for graphs with
+            # identical operators at two lengths.
+            return with_own_sizes(lambda sizes: run_it(open_model(sizes).signature(name), sizes), short_cache(c, tokens))
         if old and c.mamba_heads and tokens > 1:
             from .mamba_lengths import shorten
 
@@ -543,8 +565,8 @@ def prove_model(open_model, config, weights, stand_in, kernels=None, limit=LIMIT
         found = [run_at_the_end(decode, sizes), *(run(decode, start, sizes) for start in starts)]
         if 0 < c.window < end(sizes):  # the first token that no longer sees slot 0
             few = replace(c, cache=sizes.get(c.cache, c.cache))
-            found.append(prove(decode, few, weights, stand_in, c.window, kernels, limit, hides["decode"], full=True, front=front))
-        if c.window and sizes:
+            found.append(prove(decode, few, weights, stand_in, c.window, kernels, limit, hides["decode"], full=True, front=front, references=references))
+        if sizes and (c.window or chooses_slots(decode)):
             found.append(run_at_the_end(open_model({}).signature("decode"), {}))
         return max(found)
 
@@ -559,32 +581,6 @@ def prove_model(open_model, config, weights, stand_in, kernels=None, limit=LIMIT
     token = with_own_sizes(run_decode, short_cache(c, 1))
     count = 1 if front or kernels or model.source.address else parallel.workers(c, max(prompts, default=0))
     return max([token] + parallel.prompts(prompts, run_prompt, count))
-
-
-def expected(role, hidden, roles, wide, ffn, vocab, qk_norm):
-    short = roles.kv_heads * roles.head_dim
-    whole = qk_norm == "whole"
-    return {
-        "embed": (vocab, hidden),
-        "head": (vocab, hidden),
-        "back": (hidden, hidden),
-        "abc": (3 * hidden, hidden),
-        "q": (wide, hidden),
-        "k": (short, hidden),
-        "v": (short, hidden),
-        "o": (hidden, wide),
-        "head_gate": (wide // roles.head_dim, hidden),
-        "shared_gate": (1, hidden),
-        "channel_gate": (wide, hidden),
-        "gate": (ffn, hidden),
-        "up": (ffn, hidden),
-        "down": (hidden, ffn),
-        "qn": (1, wide if whole else roles.head_dim),
-        "kn": (1, short if whole else roles.head_dim),
-        "q_bias": (1, wide),
-        "k_bias": (1, short),
-        "v_bias": (1, short),
-    }.get(role, (1, hidden))
 
 
 def read(where, before_layers=None):

@@ -10,15 +10,22 @@ from .graph import BOOL, OP, filled, tfl
 from .operators import activated, unit
 
 
-def layer(call, index, x):
-    c, g, t = call.c, call.g, call.t
-    conv, state = c.states(index)
+def projections(call, index, x):
+    c, g = call.c, call.g
     p, h, d = f"{index}.", c.linear_heads, c.linear_value
     row = call.linear(x, p + "channels", c.channels)
     widths = dict(z=h * d, b=h, a=h)
     z_input = g.multiply(x, g.weight(p + "z_gain", [c.hidden])) if c.z_gain else x
     parts = [call.linear(z_input if group == "z" else x, p + group, sum(widths[n] for n in group)) for group in c.gate_groups]
     gates = g.concat(parts, 2) if len(parts) > 1 else parts[0]
+    return row, gates
+
+
+def layer(call, index, x):
+    c, g, t = call.c, call.g, call.t
+    conv, state = c.states(index)
+    p, h, d = f"{index}.", c.linear_heads, c.linear_value
+    row, gates = projections(call, index, x)
     if t > 1 and index == c.conv_layers[0]:
         call.real = convolutions.real_tokens(g, call.mask, t)
     mask, count = call.real if t > 1 else (None, None)
@@ -26,8 +33,23 @@ def layer(call, index, x):
     current = call.port(state, [1, h, gated_delta.KEY_WIDTH, d])
     mixed, history = convolve(g, c, row, previous, p + "filter", count)
     call.result(conv, history)
-    inputs = [mixed, gates, g.weight(p + "a_log", [h]), g.weight(p + "a_bias", [h]), g.weight(p + "out_norm", [d]), current]
-    if t > 1:
+    y, new = matrix(g, c, p, mixed, gates, current, mask)
+    call.result(state, new)
+    return y
+
+
+def softplus(b, a):
+    negative = b.multiply(b.each(OP.ABS, a), b.number(-1))
+    tail = b.each(OP.LOG, b.add(b.each(OP.EXP, negative), b.number(1)))
+    return b.add(b.each(OP.RELU, a), tail)
+
+
+def matrix(g, c, p, mixed, gates, current, mask, raw=None):
+    """With (gain, epsilon) in raw, read the matrix before the final norm and gate. See late.py."""
+    t, h, d = g.shapes[mixed][1], c.linear_heads, c.linear_value
+    epsilon = raw[1] if raw else c.norm_eps
+    inputs = [mixed, gates, g.weight(p + "a_log", [h]), g.weight(p + "a_bias", [h]), g.constant(np.full(d, raw[0]), [d]) if raw else g.weight(p + "out_norm", [d]), current]
+    if mask is not None:
         inputs.append(mask)
 
     def body(b, mixed, gates, log, bias, gain, old, flag=None):
@@ -38,13 +60,13 @@ def layer(call, index, x):
         a = b.add(a, bias)
         if c.log_rate:
             rate = b.multiply(b.each(OP.EXP, log), b.number(-1))
-            negative = b.multiply(b.each(OP.ABS, a), b.number(-1))
-            tail = b.each(OP.LOG, b.add(b.each(OP.EXP, negative), b.number(1)))
-            decay = b.multiply(b.add(b.each(OP.RELU, a), tail), rate)
+            decay = b.multiply(softplus(b, a), rate)
         else:
             soft = b.each(OP.LOG, b.add(b.each(OP.EXP, a), b.number(1)))
             large = b.op(OP.GREATER, [a, b.number(20)], b.shapes[a], BOOL)
             decay = b.multiply(b.select(large, a, soft), b.weight(p + "rate", [h]))
+        if raw:  # The first row can wipe the matrix. Keep the cumulative sums precise behind it.
+            decay = b.op(OP.MAXIMUM, [decay, b.number(-90)], b.shapes[decay])
         if flag is not None:
             take, decay, q = (b.multiply(y, flag) for y in (take, decay, q))
         q, k = (normalized(b, y, c) for y in (q, k))
@@ -55,12 +77,12 @@ def layer(call, index, x):
             q = b.multiply(q, b.number(gated_delta.KEY_WIDTH ** -0.5))
         v = b.reshape(v, [1, t, h, d])
         y, new = update(b, q, k, v, take, decay, old)
-        y = b.multiply(unit(b, b.reshape(y, [t * h, d]), c.norm_eps), gain)
+        y = b.multiply(unit(b, b.reshape(y, [t * h, d]), epsilon), gain)
         return b.multiply(b.reshape(y, [1, t, h * d]), activated(b, z, "silu")), new
 
-    y, new = g.composite(gated_delta.NAME, inputs, [[1, t, h * d], g.shapes[current]], recurrent.attributes(c), body)
-    call.result(state, new)
-    return y
+    attributes = recurrent.attributes(c)
+    attributes["norm_eps"] = float(np.float32(epsilon))
+    return g.composite(gated_delta.NAME, inputs, [[1, t, h * d], g.shapes[current]], attributes, body)
 
 
 def convolve(g, c, row, previous, name, count):

@@ -27,7 +27,7 @@ from fast.quantize import LEAST_BLOCK_SCALE  # noqa: E402
 from fast.read_hf import read_model  # noqa: E402
 from fast.read_lm import read  # noqa: E402
 
-NOT = {"olmo2": "a norm behind", "olmo3": "a norm behind", "nanbeige": "reads or writes the hidden state", "lfm3": "a norm behind"}
+NOT = {"olmo2": "a norm behind", "olmo3": "a norm behind", "lfm3": "a norm behind"}
 
 
 def gain_of_a_prompt_graph(file, one_number, skip=0, ones=False):
@@ -119,7 +119,8 @@ class Model(unittest.TestCase):
                         self.assertRaisesRegex(Refused, f"--spread is not for this model: .*{NOT[kind]}", spread.turned, author)
                         continue
                     turned, reader = spread.turned(author)
-                    self.assertEqual(turned.config.back, tied)
+                    expected = ("both" if tied else "between") if kind == "nanbeige" else tied
+                    self.assertEqual(turned.config.back, expected)
                     for line in same_model(author, turned, 2), same_scores(author, reader, 2):
                         self.assertTrue(line.passed, line.sentence)
 

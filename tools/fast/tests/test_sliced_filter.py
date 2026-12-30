@@ -125,14 +125,27 @@ class Sliced(Linear):
         return b.transpose(y, 0, 2, 1, 3), new
 
 
+class Flagged(Sliced):
+    """In the graph for one token a flag of the token multiplies what goes into the convolution, as in the published file of Qwen3.5-35B-A3B."""
+
+    def flags(self):
+        found = super().flags()
+        if self.t == 1:
+            g, product = self.g, self.g.product
+            real = g.add(OP.NOT_EQUAL, [self.inputs["tokens"], g.ints(257)], [1, 1], TYPE.BOOL)
+            row = g.reshape(g.add(OP.CAST, [real], [1, 1], options="CastOptions", inDataType=TYPE.BOOL, outDataType=TYPE.FLOAT32), 1, 1, 1)
+            g.product = lambda x, name, *args: g.mul(product(x, name, *args), row) if name.endswith(".x") else product(x, name, *args)
+        return found
+
+
 class SlicedFilter(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.old, self.new = (Path(folder.name) / f"{n}.litertlm" for n in ("old", "new"))
 
-    def write(self, fault="", **options):
-        with mock.patch.object(tiny_file, "_Decoder", Sliced):
+    def write(self, fault="", kind=Sliced, **options):
+        with mock.patch.object(tiny_file, "_Decoder", kind):
             tiny_file.write_tiny_file(self.old, layers=3, hidden=N, cache=64, prompts=(5, 1),
                                       fault=fault, damage="prefill_1" if fault == "mask" else "prefill_5", prefix="", key=128, custom=True, **options)
 
@@ -186,6 +199,12 @@ class SlicedFilter(unittest.TestCase):
         self.write("mode")
         with self.assertRaisesRegex(Refused, "token-by-token"):
             Comparison(File(self.old), File(self.new), 1).run()
+
+    def test_a_flag_in_front_of_the_convolution(self):
+        """The rows with the flag are read by the convolution alone, and the check of its state needs them."""
+        self.write(kind=Flagged)
+        for line in Comparison(File(self.old), File(self.old), 1).run():
+            self.assertTrue(line.passed, line)
 
     def test_partial(self):
         base = float(np.float32(1e28))

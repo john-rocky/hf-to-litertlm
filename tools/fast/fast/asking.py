@@ -16,8 +16,9 @@ from pathlib import Path
 from . import progress
 from .ask_prompt import allowance, for_replies, template_of
 from .errors import Unusable
-from .questions import DEFAULTS, SETS, SIZES, digest, questions
-from .right import ABOUT, BROKEN_WORDS, FORMAT, grade, regrade, reply_line
+from .questions import DEFAULTS, SETS, SIZES, digest, effective_first, questions
+from .reading import InvalidRun, RuntimeLog, model_digest, model_stamp, unchanged
+from .right import ABOUT, BROKEN_WORDS, FORMAT, check_draft_fields, grade, regrade, reply_line
 
 BREAKS = 3
 
@@ -30,7 +31,6 @@ def names_of(text):
 
 
 def about(path, cpu):
-    from .pack import digest_of
     from .reading import bits_of, floats_of
 
     try:
@@ -40,17 +40,41 @@ def about(path, cpu):
     if not path.is_file() or path.suffix != ".litertlm":
         raise Unusable(f"Give ask a readable .litertlm file in place of {path}.")
     progress.step("reading the model file")
+    stamp = model_stamp(path)
     return {
-        "format": FORMAT, "file": path.name, "bytes": path.stat().st_size, "sha256": digest_of(path),
+        "format": FORMAT, "file": path.name, "bytes": stamp[0], "sha256": model_digest(path, stamp),
         "bits": bits_of(path), "runtime": f"LiteRT-LM {runtime}", "backend": "cpu" if cpu else "gpu",
         "floats": floats_of(path, False),
-    }
+    }, stamp
+
+
+def draft_setting(path, cpu, wanted):
+    from .check_file import File
+    from .hand_out import DRAFTER
+
+    model = File(path)
+    if "verify" not in model.decoder.signatures or not any(g.model_type == DRAFTER for g in model.helpers):
+        if wanted:
+            raise Unusable("Use --drafts with a .litertlm file that holds a draft model.")
+        return None
+    if wanted and cpu:
+        inputs, _ = model.decoder.ports("verify")
+        # A verify graph can take the tokens and cache controls on a CPU, but cannot roll back other states there.
+        controls = {"tokens", "embeddings", "input_pos", "mask", "param_tensor"}
+        if model.only_on_a_gpu or any(name not in controls and not name.startswith(("kv_cache_k_", "kv_cache_v_")) for name in inputs):
+            raise Unusable("Use a GPU with --drafts because this model keeps state beyond its key and value caches.")
+    return wanted
 
 
 def _line(process):
     for line in process.stdout:
         if line.startswith("{"):
-            row = json.loads(line)
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError:
+                if line.endswith("\n"):
+                    raise
+                return None
             if "unusable" in row:
                 raise Unusable(row["unusable"])
             return row
@@ -63,10 +87,10 @@ class Engine:
         from .check_answers import _adapter
         from .check_original import error_line
 
-        self.process = process
+        self.process, self.log = process, log
         self._send(start)
         self.ready = _line(process)
-        said = log.read_text(encoding="utf-8", errors="replace")
+        said = log.check()
         if self.ready is None:
             code = process.wait()
             raise Unusable(f"Use a file and backend that LiteRT-LM can open (exit {code}, {error_line(said)[:200]}).")
@@ -80,7 +104,9 @@ class Engine:
         return True
 
     def reply(self, index):
-        return _line(self.process) if self._send(index) else None
+        reply = _line(self.process) if self._send(index) else None
+        self.log.check()
+        return reply
 
     def groups(self, start):
         for index in range(start, len(self.ready["ready"])):
@@ -93,18 +119,27 @@ class Engine:
 def engine(path, settings):
     from .check_answers import _own_process
 
-    with tempfile.TemporaryDirectory(prefix="fast-ask-") as folder:
-        log = Path(folder, "log.txt")
-        command = [sys.executable, "-B", "-m", "fast.ask_engine", str(path.absolute()), folder]
-        with log.open("wb") as errors, _own_process(
-            command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors, text=True, encoding="utf-8",
-            cwd=Path(__file__).resolve().parents[1],
-        ) as process:
+    log = None
+    try:
+        with tempfile.TemporaryDirectory(prefix="fast-ask-") as folder:
+            log = RuntimeLog(Path(folder, "log.txt"))
+            command = [sys.executable, "-B", "-m", "fast.ask_engine", str(path.absolute()), folder]
             try:
-                yield Engine(process, log, settings)
+                with log.path.open("wb") as errors, _own_process(
+                    command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors, text=True, encoding="utf-8",
+                    cwd=Path(__file__).resolve().parents[1],
+                ) as process:
+                    try:
+                        yield Engine(process, log, settings)
+                    finally:
+                        with suppress(BrokenPipeError):
+                            process.stdin.close()
             finally:
-                with suppress(BrokenPipeError):
-                    process.stdin.close()
+                log.check()
+    finally:
+        # Cleanup can replace the exception that tells ask to take back the rows.
+        if log and log.failure:
+            raise log.failure
 
 
 def _occupied(path):
@@ -208,6 +243,7 @@ def _read(stream, part):
             if type(starts) is not int or starts < 1:
                 raise _take_away(part, "its start count is invalid")
             continue
+        check_draft_fields(row, part)
         rows.append(row)
         end += len(line)
     return rows, end, starts
@@ -216,8 +252,17 @@ def _read(stream, part):
 def _same(before, after, part):
     if before["day"] != after["day"] and (before.get("dated") or after.get("dated")):
         raise _take_away(part, "the chat template puts the day in the prompt, so ask all questions on one day")
-    ignore = {"day", "threads"} if after["backend"] == "gpu" else {"day"}
-    if fields := [key for key, value in after.items() if key not in ignore and (key not in before or before[key] != value)]:
+    ignore = {"day", "drafts", "threads"} if after["backend"] == "gpu" else {"day", "drafts"}
+    if before["sets"] == after["sets"] and effective_first(before) == effective_first(after):
+        ignore.add("first")
+    if after.get("sha256") and before.get("sha256") == after["sha256"]:
+        ignore.add("source_files")
+    fields = [key for key, value in after.items() if key not in ignore and (key not in before or before[key] != value)]
+    # Older ask always ran with drafts off, even when the file held a draft model.
+    drafts = after.get("drafts")
+    if before.get("drafts", False if drafts is not None else None) is not drafts:
+        fields.append("drafts")
+    if fields:
         raise _take_away(part, f"the run differs in {', '.join(fields)}")
 
 
@@ -279,12 +324,31 @@ def _rewrite(stream, part, lines, pending, files):
 def _judged(row, reply):
     if reply is None:
         reply = {"cut": False, "tokens": None, "text": "", "thought": ""}
-    found = row | reply
+    found = {"passes": 0, "kept": 0} | row | reply
     return found | grade(found)
 
 
-def ask(path, out, sets=DEFAULTS, first=None, cpu=False, threads=8, think=False, tokens=None, template=None):
+@contextmanager
+def _worker_rows(stream, path, stamp, pending):
+    start = stream.tell()
+    try:
+        try:
+            yield
+        finally:
+            unchanged(path, stamp)
+    except InvalidRun:
+        stream.seek(start)
+        stream.truncate()
+        if pending:
+            _save(stream, {"starting": pending})
+        os.fsync(stream.fileno())
+        raise
+
+
+def ask(path, out, sets=DEFAULTS, first=None, cpu=False, threads=8, think=False, tokens=None, template=None, drafts=False):
     """Ask the selected questions and give the file its name when all replies are in it."""
+    if os.path.basename(out) == "":
+        raise Unusable("Give ask a file name for the replies. Leave off the final slash.")
     model, path, out, sets = str(path), Path(path), Path(out), list(sets)
     template_text, template_hash = template_of(template)
     part = Path(str(out) + ".part")
@@ -297,15 +361,26 @@ def ask(path, out, sets=DEFAULTS, first=None, cpu=False, threads=8, think=False,
             if not lines:
                 raise _take_away(part, "the first line needs an ask header")
         if path.suffix == ".litertlm" and not path.is_dir():
-            settings = about(path, cpu)
+            settings, stamp = about(path, cpu)
+            try:
+                settings["drafts"] = draft_setting(path, cpu, drafts)
+            finally:
+                unchanged(path, stamp)
+            if settings["drafts"] is not None:
+                progress.say("drafts    on" if drafts else "drafts    off (use --drafts to enable the draft model)")
             open_worker = partial(engine, path)
             progress.step("the released runtime answers questions")
         else:
+            if drafts:
+                raise Unusable("Use --drafts with a packaged .litertlm file because original weights do not use drafts.")
             from .plain_replies import Plain
 
-            original = Plain(model)
+            stamp = None
+            original = Plain(model, template_text, think)
             settings, open_worker = original.about, original.worker
             progress.step("the author's weights answer questions on the processor")
+        if settings.get("drafts") is None:
+            settings.pop("drafts", None)
         settings |= {"day": date.today().isoformat(), "template": template_hash, "machine": platform.machine(), "system": platform.system(),
                      "sets": sets, "first": first, "think": think, "tokens": tokens, "threads": threads}
         if lines:
@@ -315,7 +390,9 @@ def ask(path, out, sets=DEFAULTS, first=None, cpu=False, threads=8, think=False,
         fixed = {name: questions([name], first) for name in sets if name != "copies"}
         crashes, errors = [], []
         while True:
-            with open_worker(settings | {"fixed": fixed, "chat_template": template_text}) as worker:
+            unchanged(path, stamp)
+            with ExitStack() as attempt, open_worker(settings | {"fixed": fixed, "chat_template": template_text}) as worker:
+                unchanged(path, stamp)
                 plan = worker.ready["ready"]
                 header = settings | {key: worker.ready[key] for key in ("dated", "questions_sha256")} | {"gpu": worker.gpu}
                 if "set_sha256" in worker.ready:
@@ -323,6 +400,7 @@ def ask(path, out, sets=DEFAULTS, first=None, cpu=False, threads=8, think=False,
                 if "embedded_template" in worker.ready:
                     header["embedded_template"] = worker.ready["embedded_template"]
                 add_digests = bool(lines) and "set_sha256" in header and "set_sha256" not in lines[0]
+                update_mode = bool(lines) and ("drafts" in header) != ("drafts" in lines[0])
                 if lines:
                     if add_digests:
                         lines[0]["set_sha256"] = header["set_sha256"]
@@ -337,10 +415,17 @@ def ask(path, out, sets=DEFAULTS, first=None, cpu=False, threads=8, think=False,
                         add_digests = True
                     elif lines[0]["prompts_sha256"] != header["prompts_sha256"]:
                         raise _take_away(part, "the planned prompts or reply limits changed")
-                if changed or add_digests:
+                if update_mode:
+                    if "drafts" in header:
+                        lines[0]["drafts"] = header["drafts"]
+                    else:
+                        lines[0].pop("drafts")
+                        for row in rows:
+                            row.pop("passes", None)
+                            row.pop("kept", None)
+                if changed or add_digests or update_mode:
                     stream, end = _rewrite(stream, part, lines, starts, files)
                 saved = max((row.get("starts", 1) for row in rows), default=int(bool(lines)))
-                starts = max(starts, saved) + 1
                 if not lines:
                     stream = files.enter_context(_part(out, part, header))
                     stream.seek(0, os.SEEK_END)
@@ -351,6 +436,9 @@ def ask(path, out, sets=DEFAULTS, first=None, cpu=False, threads=8, think=False,
                     if stream.read(1) != b"\n":
                         stream.write(b"\n")
                         end += 1
+                # The guard must outlive the worker to catch diagnostics from shutdown.
+                attempt.enter_context(_worker_rows(stream, path, stamp, starts if starts > saved else 0))
+                starts = max(starts, saved) + 1
                 pending = starts > 1 and len(rows) < len(plan)
                 if pending:
                     # Keep the count until a reply is ready.
@@ -361,6 +449,9 @@ def ask(path, out, sets=DEFAULTS, first=None, cpu=False, threads=8, think=False,
                     for reply in group:
                         question = plan[len(rows)]
                         row = _judged(question, reply)
+                        if "drafts" not in header:
+                            row.pop("passes")
+                            row.pop("kept")
                         row["starts"] = starts
                         if len(rows) + 1 == len(plan):
                             row["end_day"] = date.today().isoformat()
@@ -407,6 +498,7 @@ def add_ask_command(parsers):
         "Use --sets sums2,only2 for the next 1,000. Copies uses 57 prompts at 19 lengths. Problems downloads GSM8K for 300 questions."))
     p.add_argument("--first", type=above_zero, metavar="N", help="ask only the first N questions of each set")
     p.add_argument("--cpu", action="store_true", help="use CPU for packaged files (default GPU). Original weights always use CPU")
+    p.add_argument("--drafts", action="store_true", help="enable the draft model in a packaged file. A model with state beyond its key and value caches needs a GPU")
     p.add_argument("--template", metavar="FILE", help="check and use this Jinja template")
     add_threads(p, "asking on a CPU")
     p.add_argument("--think", action="store_true", help="request enable_thinking (default off). Templates can ignore it")
@@ -423,12 +515,20 @@ def _run(a):
     low, *rest = sorted({allowance({"set": name}, a.tokens) for name in sets})
     limits = f"{low} for copies and {rest[-1]} otherwise" if rest else str(low)
     print(f"questions {sum(sizes.values())} ({counts}), requested token cap {limits}", flush=True)
-    rows = ask(a.file, a.replies, sets, a.first, a.cpu, a.threads, a.think, a.tokens, a.template)
+    rows = ask(a.file, a.replies, sets, a.first, a.cpu, a.threads, a.think, a.tokens, a.template, a.drafts)
     print(BROKEN_WORDS)
     for name in sets:
         found = [row for row in rows if row["set"] == name]
+        passes, kept = (sum(row.get(key, 0) for row in found) for key in ("passes", "kept"))
+        rate = ""
+        if passes:
+            saved = sum(row.get("tokens") or 0 for row in found)
+            unit = "pass" if passes == 1 else "passes"
+            replies = "The saved reply contains" if len(found) == 1 else "Saved replies contain"
+            rate = (f". The runtime counted {kept} tokens across {passes} speculative {unit}, {kept / passes:.2f} tokens per pass. "
+                    f"{replies} {saved} tokens.")
         print(f"{name:<9} {sum(row['right'] for row in found)} of {len(found)} right, "
-              f"{sum(row['cut'] for row in found)} reached the limit, {sum(row['broken'] for row in found)} broken")
+              f"{sum(row['cut'] for row in found)} reached the limit, {sum(row['broken'] for row in found)} broken{rate}")
     print(f"written   {a.replies}")
     print(f"compare   python fast.py compare REFERENCE {quoted(a.replies)}")
     return 0

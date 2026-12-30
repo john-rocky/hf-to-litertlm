@@ -5,14 +5,16 @@ its place without a word: the work ends, and the sentence names the folder of th
 
 The small files come first. The weights are gigabytes, so they are fetched only when the small files have shown that the model can be taken.
 """
+import math
 import re
 import shutil
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .errors import Unusable
-from .languages import of_a_card, of_a_folder
+from . import progress
+from .errors import Refused, Unusable
+from .languages import card_of, of_a_card
 from .read_hf import ADAPTER, INDEX, ONE, weight_files
 
 SMALL = ["*.json", "*.jinja"]
@@ -28,6 +30,8 @@ class Source:
     sizes: dict | None = None                 # {file: bytes} in the repository; None for a folder of the user
     read: list = field(default_factory=list)  # the files of weights that the work reads
     languages: list = field(default_factory=list)  # as the model's card names them
+    licence: str = ""                         # and the licence, with the name and the link of one that has no short name of its own
+    extract: dict | None = None              # tensors read from a separate look-ahead file
 
     def missing(self, only=None):
         """The files of weights that are not on this machine yet. A model that is not whole, or that is there twice, is refused here."""
@@ -44,10 +48,11 @@ class Source:
         if not missing:
             return
         size, free = sum(self.sizes[f] or 0 for f in missing), shutil.disk_usage(self.folder).free
-        tell(f"{files_in_words(missing)}, {size / 1e9:.1f} GB")
-        if size > free:
-            raise Unusable(f"{self.name} needs {size / 1e9:.1f} GB for its weights, and the disk of {self.folder} has {free / 1e9:.1f} GB left. HF_HOME names another place.")
-        download(self.name, self.revision, missing)
+        with progress.during("downloading the weights"):
+            tell(f"{files_in_words(missing)}, {size_in_words(size)}")
+            if size > free:
+                raise Unusable(f"{self.name} needs {size_in_words(size)} for its weights, and the disk of {self.folder} has {size_in_words(free)} left. HF_HOME names another place.")
+            download(self.name, self.revision, missing)
 
     def weights(self):
         """[(file, bytes, the day on which it was written here)] of the files that the work reads."""
@@ -55,7 +60,56 @@ class Source:
         return [(name, s.st_size, datetime.fromtimestamp(s.st_mtime, timezone.utc).strftime("%Y-%m-%d")) for name, s in found]
 
     def as_dict(self):
-        return {"name": self.name, "revision": self.revision, "changed": self.changed, "folder": str(self.folder), "weights": [list(x) for x in self.weights()]}
+        found = {"name": self.name, "revision": self.revision, "changed": self.changed, "folder": str(self.folder), "weights": [list(x) for x in self.weights()]}
+        if self.extract:
+            found["extract"] = self.extract
+        return found | ({"licence": self.licence} if self.licence else {})
+
+    def in_a_note(self):
+        """The name for others: a folder of this machine has none."""
+        return f"{self.name}@{self.revision}" if self.revision else "a folder"
+
+    def open_weight(self, file):
+        path = self.folder / file
+        if path.is_file() or not self.revision:
+            return open(path, "rb")
+        from huggingface_hub import HfFileSystem
+
+        return HfFileSystem().open(f"{self.name}/{file}", "rb", revision=self.revision, cache_type="none")
+
+    def one_tensor(self, file, choose):
+        """(name, type, shape, bytes) of one tensor in a file of weights, or None. choose(names) says which. The rest of the file is not fetched if it is not here."""
+        from contextlib import ExitStack
+
+        from . import read_hf
+        from .look_ahead_download import NoRanges, reader
+
+        there = self.folder / file
+        size = there.stat().st_size if there.is_file() else (self.sizes or {}).get(file)
+        if type(size) is not int or size < 10:
+            raise Unusable(f"Check the size of {file} before reading the tensor.")
+        try:
+            with ExitStack() as stack:
+                read = reader(stack, self, file, size)
+                header = read_hf.tensor_header(file, size, read, remote=not there.is_file())
+                if (self.folder / INDEX).is_file():
+                    read_hf.check_index(file, header, read_hf.read_index(self.folder))
+                name = choose(list(header))
+                if name is None:
+                    return None
+                kind, shape, at = header[name]
+                length = math.prod(shape) * read_hf.ELEMENT_BYTES.get(kind, 0)
+                if not 0 < length <= 16 << 20:
+                    raise Unusable(f"{name} has an invalid size for a norm row.")
+                return name, kind, shape, read(at, length)
+        except NoRanges:
+            raise Unusable(f"Download {file} first because the server does not support ranges.") from None
+        except (Refused, Unusable):
+            raise
+        except Exception as e:
+            if there.is_file() or not self.revision:
+                raise Unusable(f"{there} can not be read: {type(e).__name__}: {e}") from None
+            raise not_downloaded(self.name, e) from None
 
     def in_words(self):
         """One line by which a person sees whether this is the model that was meant."""
@@ -67,18 +121,33 @@ class Source:
         return f"{self.name}: {files_in_words(self.read)}, {sum(n for _, n, _ in found):,} bytes, written on {max(day for *_, day in found)}"
 
 
+def size_in_words(size):
+    return f"{size / 1e9:.1f} GB" if size >= 1e8 else f"{size:,} bytes"
+
+
 def files_in_words(names):
     return names[0] if len(names) == 1 else f"{len(names)} files of weights"
 
 
-def find_model(model, head=False):
+TEXT_FILES = ["config.json", "generation_config.json", "chat_template.jinja", "tokenizer.json",
+              "tokenizer_config.json", "special_tokens_map.json", "added_tokens.json"]
+
+
+def find_model(model, head=False, small=None, *, text_only=False):
     """The Source of a model, with its small files on this machine."""
+    if text_only:
+        small = TEXT_FILES
     if Path(model).is_dir():
-        source = Source(Path(model), model, languages=of_a_folder(model))
+        if text_only:
+            return Source(Path(model), model)
+        card = card_of(model)
+        source = Source(Path(model), model, languages=of_a_card(card.get("language")), licence=licence_of(card))
     elif re.fullmatch(r"[\w.-]+/[\w.-]+(@[\w./-]+)?", model):
-        source = ask_server(*model.split("@"))
+        source = ask_server(*model.split("@")) if small is None else ask_server(*model.split("@"), small=small)
     else:
         raise Unusable(f"{model} is neither a folder nor a name on Hugging Face such as owner/model.")
+    if text_only:
+        return source
     if head:
         names = set(source.sizes) if source.sizes is not None else {p.name for p in source.folder.iterdir()}
         files = [name for name in names if name.endswith(".safetensors")]
@@ -89,7 +158,7 @@ def find_model(model, head=False):
     return source
 
 
-def ask_server(model, revision=None):
+def ask_server(model, revision=None, small=SMALL):
     try:
         from huggingface_hub import HfApi
     except ImportError:
@@ -100,7 +169,21 @@ def ask_server(model, revision=None):
         raise not_downloaded(model, e) from None
     sizes = {f.rfilename: f.size for f in now.siblings or [] if "/" not in f.rfilename}
     changed = now.last_modified and now.last_modified.strftime("%Y-%m-%d")
-    return Source(download(model, now.sha, SMALL), model, now.sha, changed, sizes, languages=of_a_card(getattr(now.card_data, "language", None)))
+    card = now.card_data.to_dict() if now.card_data else {}
+    return Source(download(model, now.sha, small), model, now.sha, changed, sizes, languages=of_a_card(card.get("language")), licence=licence_of(card, f"https://huggingface.co/{model}/blob/{now.sha}/"))
+
+
+def licence_of(card, place=""):
+    """What a card says behind `license:`. One without a short name of its own is `other`, and then `license_name` and `license_link` say which it is; the link can be a file beside the card."""
+    short, name, link = (x.strip() if isinstance(x := card.get(key), str) else "" for key in ("license", "license_name", "license_link"))
+    licences = card.get("license")
+    if isinstance(licences, list):
+        short = ", ".join(x.strip() for x in licences if isinstance(x, str) and x.strip())
+    if short == "other":
+        short = name or short
+    if link and not link.startswith(("http://", "https://")):
+        link = place + link
+    return " ".join(x for x in (short, link and f"({link})") if x)
 
 
 def download(model, revision, files):

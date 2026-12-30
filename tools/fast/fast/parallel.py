@@ -103,7 +103,7 @@ def _submit(count, lengths, run):
             for n, parts in work.items():
                 groups[n] = [pool.submit(_one, n, part) for part in parts]
             _wait([job for group in groups.values() for job in group], notices)
-        except OSError:
+        except BaseException:
             # Where a process can not start, nobody ends those before it, and Python would wait for them at its own end.
             for child in multiprocessing.active_children():
                 if child not in others:

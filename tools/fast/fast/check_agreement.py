@@ -22,7 +22,7 @@ from pathlib import Path
 import numpy as np
 
 from .check_file import File, Line
-from .check_stopped import not_finished, was_stopped, why_stopped
+from .check_stopped import NotFinished, not_finished, run_checked
 from .check_text import TEXT, Vocabulary
 from .reference import before_a_text, decoder
 
@@ -40,16 +40,16 @@ def asked(path, threads, length, *which):
     """What the runtime picks behind so many beginnings of the text (see main), or the line that tells why it did not get through."""
     from .check_original import error_line
 
-    for _ in range(2):
-        done = subprocess.run([sys.executable, "-m", __name__, str(Path(path).absolute()), str(threads), str(length), *which],
-                              capture_output=True, text=True, cwd=Path(__file__).resolve().parents[1])
-        if not was_stopped(done.returncode, done.stderr):
-            break
-    found = next((json.loads(line) for line in done.stdout.splitlines() if line.startswith("{")), None)
-    if found and not done.returncode:
-        return found
+    try:
+        done = run_checked(subprocess.run, [sys.executable, "-m", __name__, str(Path(path).absolute()), str(threads), str(length), *which],
+                           repeat=True, capture_output=True, cwd=Path(__file__).resolve().parents[1])
+    except NotFinished as why:
+        return not_finished(str(why), why.again)
+    if not done.returncode:
+        if found := next((json.loads(line) for line in done.stdout.splitlines() if line.startswith("{")), None):
+            return found
     text = f"the runtime does not get through the file: {error_line(done.stderr)[:200]} (exit {done.returncode})"
-    return not_finished(why_stopped(done.stderr, text)) if was_stopped(done.returncode, done.stderr) else Line(False, text)
+    return Line(False, text)
 
 
 def compare_agreement(path, original, threads, products=None):
@@ -118,7 +118,8 @@ def next_scores(original, tokens, threads, products=None):
 
         vectors = np.concatenate([original.weights["embed"].rows(token, 1) for token in tokens])
         places = np.arange(n)
-        steps = decoder(c, weight, vectors, places, places, np.tri(n, dtype="?"), lambda layer, q: empty.copy(), lambda layer: empty.copy(), history=before_a_text(c))
+        steps = decoder(c, weight, vectors, places, places, np.tri(n, dtype="?"), lambda layer, q: empty.copy(), lambda layer: empty.copy(),
+                        history=before_a_text(c), between_norm="between_norm" if "between_norm" in original.vectors else "norm")
         with np.errstate(over="ignore"):  # exp of a large number, whose inverse is the 0 that is wanted
             for last in steps:
                 pass

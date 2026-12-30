@@ -1,4 +1,5 @@
 """Read every way a small download can stop and continue with a replacement."""
+import hashlib
 import io
 import json
 import runpy
@@ -312,6 +313,30 @@ class Replace(unittest.TestCase):
                 self.out.unlink()
                 self.report.unlink()
 
+    def test_unnamed_binary_after_two_replacements(self):
+        def release(path, data):
+            make_file(path, [self.main, (BINARY, {}, data), (BINARY, {"name": "unused part 1"}, b"active")], pages=25, end=PAGE)
+
+        release(self.old, b"old")
+        for i, data in enumerate((b"new", b"neu"), 1):
+            release(self.new, data)
+            self.call()
+            before, after = self.old.read_bytes(), self.out.read_bytes()
+            self.assertEqual(after[PAGE:len(before)], before[PAGE:])
+            parts = read_header(after[:PAGE])[2]
+            lookup = {}
+            for kind, items, start, end in parts:
+                name = next((v for k, _, v in items if k == b"name"), b"")
+                lookup[kind, name] = after[start:end]
+            self.assertEqual(lookup[BINARY, b""], data)
+            self.assertEqual(lookup[BINARY, b"unused part 1"], b"active")
+            self.assertEqual(len(lookup), len(parts))
+            self.assertEqual(lookup[BINARY, b"unused part 2"], b"old")
+            if i == 2:
+                self.assertEqual(lookup[BINARY, b"unused part 3"], b"new")
+            self.old, self.out = self.out, self.out.with_name("third.litertlm")
+            self.report.unlink()
+
     def test_replace_again_and_skip_a_release(self):
         original = self.old
         make_file(original, [self.eyes, self.fixed], stamp="one")
@@ -364,6 +389,35 @@ class Replace(unittest.TestCase):
         make_file(self.old, [self.eyes])
         self.new.write_bytes(b"not a model")
         self.call(2)
+
+    def test_new_with_a_wrong_sum(self):
+        kind, notes, data = graph(EYES, "new eyes")
+        make_file(self.old, [self.eyes])
+        for sum_of in (b"other bytes", data):
+            with self.subTest(right=sum_of is data):
+                make_file(self.new, [(kind, notes | {"sha256": hashlib.sha256(sum_of).hexdigest()}, data)])
+                _, text = self.call(0 if sum_of is data else 2)
+                if sum_of is not data:
+                    self.assertIn("new.litertlm is damaged: section 1 (TFLiteModel) does not have the sha256", text)
+                    self.report.unlink()
+
+    def test_hash_notes(self):
+        make_file(self.old, [self.eyes, self.fixed])
+        kind, notes, data = self.eyes
+        digest = hashlib.sha256(data).hexdigest().upper()
+        for values in ({"sha256": ""}, {"sha256": "G" * 64}, {"sha256": "a" * 63}, {"sha256": ("Int32", 1)},
+                       {"sha257": "a" * 64, "sha256": digest}, {"sha256": digest, "sha257": digest}):
+            with self.subTest(values=values):
+                make_file(self.new, [(kind, notes | values, data), self.fixed])
+                self.new.write_bytes(self.new.read_bytes().replace(b"sha257", b"sha256"))
+                with self.assertRaisesRegex(replace.Unusable, "damaged.*sha256"):
+                    replace.Container(self.new).check_hashes()
+                _, text = self.call(2)
+                self.assertIn("sha256", text)
+                self.report.unlink()
+        make_file(self.new, [(kind, notes | {"sha256": digest}, data), self.fixed])
+        _, text = self.call()
+        self.assertIn("1 of 2 sections of NEW", text)
 
     def test_old_byte_changed_before_check(self):
         make_file(self.old, [self.eyes, self.fixed])

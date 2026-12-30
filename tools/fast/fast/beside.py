@@ -5,7 +5,7 @@
 
 Sums and only
   BELOW   In either wording NEW loses more than it wins with two-sided sign test p < 0.05.
-  CLEAR   Otherwise the paired 95% interval starts above -2 points in both wordings from the start.
+  CLEAR   Ask each set in full. The paired 95% interval must start above -2 points in both wordings.
   OPEN    Finish --sets sums,only first. If still OPEN, add --sets sums2,only2 and compare both pairs.
   After 2,000 calculations keep the reference if still OPEN.
   Both wordings together give one sign per calculation for information only.
@@ -20,7 +20,7 @@ All replies
   For problems, an accuracy loss over 3 percentage points at 300 questions gives BELOW.
   For copies the limit is 5 points at 57 questions. Both sets also use the sign test above.
   Shorter runs of these two sets stay OPEN unless BELOW. Otherwise they are CLEAR.
-  VOID means incompatible runs or no successful decode on one side.
+  VOID means incompatible runs or no complete visible reply on one side in a set.
   Read the notes on prompts and machines.
 
 Readings only

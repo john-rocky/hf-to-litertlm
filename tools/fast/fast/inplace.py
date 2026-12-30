@@ -24,6 +24,7 @@ from .errors import Refused
 from .fields import Rows, open_graph, readers
 from .forms import version
 from .kinds import check_notes, compiled, no_decoder
+from .line_ends import LineEnds
 from .old_graph import OUTSIDE, Model
 from .pack import PAGE, with_oldest_runtime
 from .regraph import Stretch, Uses, read_tables, sweep, take_out, written
@@ -230,7 +231,8 @@ def forms_in_place():
 
 def find_decoder(container):
     """The section with the graph that the runtime drives."""
-    models = [s for s in container.sections if s.kind == "TFLiteModel" and s.model_type.endswith("prefill_decode")]
+    models = [s for s in container.sections if s.kind == "TFLiteModel" and
+              (s.model_type.endswith("prefill_decode") or not s.model_type and "decode" in Model(container.source, s.begin).signature_names)]
     if len(models) != 1:
         raise no_decoder(container.sections) if not models else Refused(f"The file has {len(models)} decoders; this tool takes files with one.")
     check_notes(container.sections)
@@ -275,6 +277,8 @@ class Plan:
         """`without`: names of edits that are not made by themselves, but only where `forms` has them."""
         activation = precision.requested(forms)
         self.container, self.section = container, find_decoder(container)
+        backends = self.section.items.get("backend_constraint", "").lower()
+        self.only_on_a_gpu = "gpu" in backends and "cpu" not in backends
         self.skim = Skim(Model(container.source, self.section.begin))
         self.already_lifted = False
         if precision.plain_half(self.section):
@@ -309,6 +313,7 @@ class Plan:
         if not found and not self.notes and not head:
             raise NothingToEdit(" ".join(["The prompt graphs of this file end at the caches already; there is nothing that can be edited in place.", *self.facts]))
         self.facts += [x for x in [other_senses(container)] if x]
+        self.lines = LineEnds(container)
         self.found, self.claims, self.order = found, {}, {}
         for name in dict.fromkeys(name for _, claims in found for name in claims):
             count = self.skim.signatures[name].graph.count
@@ -316,7 +321,7 @@ class Plan:
         self.edits = [{"name": edit.name, "what": edit.what} for edit, _ in found]
         self.runtime = max((edit.runtime for edit, _ in found if edit.runtime), key=version, default="")
         self.activation_runtime = precision.oldest_runtime(activation)
-        self.runtime = max(self.runtime, self.activation_runtime, key=version)
+        self.runtime = max(self.runtime, self.activation_runtime, contract.expert_runtime(self.skim.model), key=version)
         if self.notes:
             self.edits.append({"name": activation, "what": precision.what(self.section, activation), "warning": precision.WARNING})
         self.lifts = lift.inspect(container, self.section) if self.notes else None
@@ -378,7 +383,7 @@ class Plan:
                 new = self.lifts.write()
                 if "bytes_saved" in self.report:
                     self.report["bytes_saved"] += self.lifts.graph.size - sum(map(len, new))
-            data = self.container.data(s) if new is None else new
+            data = self.lines.data(s) if new is None else new
             if self.runtime and s.kind == ABOUT:
                 first = contract.oldest_runtime(self.skim.model)
                 data = with_oldest_runtime(s.number, data, max(first, self.activation_runtime, key=version))
@@ -474,15 +479,16 @@ class Plan:
     @property
     def needs_gpu(self):
         """Whether a CPU can not show what this plan changes: the new file is not checked before a GPU has answered with it."""
-        return bool(self.notes)
+        return self.only_on_a_gpu or bool(self.notes)
 
     def run(self, path, threads=4, gpu=False):
         """Runs the old and the new file on a CPU, and with `gpu` on the GPU of this machine, and compares caches, scores and answers.
         Needs ai-edge-litert and litert-lm. {line: {"what", "passed"}}, "passed" (nothing failed) and "checked" (nothing is missing)."""
         from .run_inplace import run_both
 
-        result = run_both(self.container.source.name, path, threads, sorted({state for claim in self.claims.values() for state in claim.turned}))
-        if operators := " and ".join(edit.operator for edit, _ in self.found if edit.operator and edit.operator != norms.NAME):
+        turned = sorted({state for claim in self.claims.values() for state in claim.turned})
+        result = run_both(self.container.source.name, path, threads, turned, self.only_on_a_gpu)
+        if not self.only_on_a_gpu and (operators := " and ".join(edit.operator for edit, _ in self.found if edit.operator and edit.operator != norms.NAME)):
             result["answers"]["what"] += f"; a CPU ran the plain operators inside {operators}: what a GPU has in their place was compared with them by its formula, and a run on a GPU (--gpu) shows it"
         if any(edit.form == ledger.NORM for edit, _ in self.found):
             result["answers"]["what"] += ". The graph proof compared the RMS norm bodies with the kernel formula"
@@ -493,7 +499,7 @@ class Plan:
     def run_on_gpu(self, path, threads=4):
         from .run_inplace import run_on_gpu
 
-        return run_on_gpu(self.container.source.name, path, slots_of(self.skim) or 1024, threads, any(claim.turned for claim in self.claims.values()))
+        return run_on_gpu(self.container.source.name, path, slots_of(self.skim) or 1024, threads, any(claim.turned for claim in self.claims.values()), self.only_on_a_gpu)
 
 
 def together(count, claims):

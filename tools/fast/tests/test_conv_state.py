@@ -21,7 +21,7 @@ import tiny_file  # noqa: E402
 from test_inplace import OP, TYPE, OddDecoder, write_sections  # noqa: E402
 from test_linear import answer  # noqa: E402
 
-from fast import check_answers, conv_state, inplace  # noqa: E402
+from fast import answer_tasks, check_answers, conv_state, inplace  # noqa: E402
 from fast.container import Container  # noqa: E402
 from fast.errors import Refused  # noqa: E402
 from fast.inplace import NothingToEdit, find_decoder, plan_edits  # noqa: E402
@@ -237,7 +237,7 @@ class TurnedStates(unittest.TestCase):
 
     def test_gpu_compares_with_the_old_file_on_a_cpu(self):
         plan, old, new = self.edited("as in LFM2", FORMS["as in LFM2"], END)
-        task = check_answers.SENTENCES[0][0]
+        task = answer_tasks.SENTENCES[0][0]
         for score, got_right, why in ((-1.2, True, None), (-1.5, True, "limit 0.4"), (-1.2, False, "the old file gets this one right")):
             def ask(path, context, backend, threads, tasks, graphs):
                 if Path(path) == old:
@@ -362,7 +362,7 @@ FAULTS = {
     "a state that nobody turns": (turned(no_more_turning), "is not the old operator between two TRANSPOSEs"),
     "an operator too many": (turned(scaled), "is not the old operator between two TRANSPOSEs"),
     "another input": (turned(other_input), "reads or makes something else"),
-    "nothing at all": (lambda model, claims: None, "the tensor kv_cache_c_1|the inputs of"),
+    "nothing at all": (lambda model, claims: None, "kv_cache_c_1 in|the inputs of"),
 }
 
 

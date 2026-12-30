@@ -9,17 +9,21 @@ What is found here is a proposal. prove.py shows whether it holds.
 import re
 
 import numpy as np
+from google.protobuf.message import DecodeError
+from litert_lm_builder.runtime.proto.executor_metadata_pb2 import ExecutorMetadata
 
 from . import basis
-from .errors import Refused
+from .errors import Refused, Unusable
 from .flow import ROOTS
 from .moe import MOE
+from .record import back_mode
 from .rotation import angles, given, looked_up
 from .simulate import COMPUTE
 
 STATE = re.compile(r"kv_cache_l?c_(\d+)$")
 RUNNING = re.compile(r"kv_cache_(l?)r_(\d+)$")
 PORT = re.compile(r"kv_cache_([kv])_(\d+)$")
+AXES = {"k": 2, "v": 3}  # along which axis the caches of the new graph grow
 ACTIVATIONS = {"LOGISTIC", "GELU", "RELU", "TANH"}
 GATES = {"LOGISTIC": "silu", "GELU": "gelu"}  # by this operator the gate of a feed-forward part is told from the other matrix
 MOVES = {"RESHAPE", "TRANSPOSE", "SLICE", "STRIDED_SLICE", "SPLIT", "SPLIT_V", "SQUEEZE", "EXPAND_DIMS"}  # operators that only move numbers
@@ -361,9 +365,19 @@ class Roles:
         for s in heads:
             self.name("head", s)
         sums = {frozenset(s.inputs) for s in self.flow.steps if s.kind == "ADD"}
-        for s in self.matrices:  # n + B n between the last norm and the output matrix, see spread.py
-            if heads and s.index not in used and self.reach[s.index][1] == heads and frozenset((s.inputs[0], s.outputs[0])) in sums:
-                self.name("back", s)
+        # A correction adds its product to its own input. Between passes it reads a gain
+        # directly, while the final correction can read just the last row of that gain.
+        normalized = {self.flow.steps[i].outputs[0] for i in self.gains}
+        self.corrections = set()
+        for s in self.matrices:
+            if s.index in used or frozenset((s.inputs[0], s.outputs[0])) not in sums:
+                continue
+            if s.inputs[0] in normalized or heads and self.reach[s.index][1] == heads:
+                if not self.corrections:
+                    self.name("back", s)
+                elif s.inputs[1] != self.tensors["back"]:
+                    raise Refused("The corrections of the last norm do not share a matrix.")
+                self.corrections.add(s.index)
                 used.add(s.index)
         groups = {}
         for s in self.matrices:
@@ -432,6 +446,7 @@ class Roles:
     def norms(self):
         """A gain belongs to the matrices that read it, or, where a norm stands behind a part, to the one matrix it follows."""
         back = {s.index: name for name, s in self.steps.items() if not name.endswith("_bias")}
+        back.update(dict.fromkeys(self.corrections, "back"))
         for layer, pair in self.experts.items():
             for step in pair:
                 back[step.index] = f"{layer}.gate"
@@ -439,6 +454,7 @@ class Roles:
             if step:
                 back[step.index] = f"{layer}.gate"
         self.side_by_side = False  # whether the matrices of the attention and those of the feed-forward part read one norm
+        corrected, final = set(), False
         between = {}  # the gains that stand behind a layer and in front of the next one
         for index, value in self.gains.items():
             step = self.flow.steps[index]
@@ -447,13 +463,14 @@ class Roles:
             ports = {self.flow.outputs[x] for x in values if x in self.flow.outputs}
             _, behind, before = self.flow.backward([x for x in step.inputs if x != value], self.stop)
             stream = any(self.flow.inputs.get(n) in before for n in ("tokens", "embeddings"))  # it sees the sum of all layers
-            behind = {back.get(s.index, "?") for s in behind}
+            behind = {back.get(s.index, "?") for s in behind} - {"back"}
             kinds = {n.split(".")[-1] for n in ahead}
             if len(behind) == 1 and not stream and min(behind).endswith((".o", ".down")):
                 layer, part = min(behind).split(".")
                 name = f"{layer}.{'attn' if part == 'o' else 'ffn'}_post_norm"
             elif "head" in ahead <= {"head", "back"}:
                 name = "norm"
+                final = "back" in ahead
             elif len(ahead) == 1 and kinds == {"o"}:
                 layer = min(ahead).split(".")[0]
                 name = f"{layer}.{'kn' if ports else 'qn'}"
@@ -462,8 +479,11 @@ class Roles:
             elif kinds <= {"q", "k", "v", "head_gate", "channel_gate", "abc", "mamba", "channels", "z", "b", "a", "gate", "up"} and len({n.split(".")[0] for n in ahead}) == 1:
                 name = f"{min(ahead).split('.')[0]}.{'post_norm' if kinds <= {'gate', 'up'} else 'in_norm'}"
                 self.side_by_side |= name.endswith("in_norm") and not kinds.isdisjoint({"gate", "up"})
-            elif not ahead and behind - {"?"}:  # no matrix reads it, only the norms of the layers behind it
-                between[max(int(n.split(".")[0]) for n in behind - {"?"})] = value
+            elif ahead <= {"back"} and behind - {"?"}:
+                layer = max(int(n.split(".")[0]) for n in behind - {"?"})
+                between[layer] = value
+                if ahead:
+                    corrected.add(layer)
                 continue
             else:
                 raise Refused(f"The graph multiplies its hidden state by a row of numbers, {self.flow.tensors[value].name.strip(';').split('/')[-1]}, whose part is not known.")
@@ -471,6 +491,9 @@ class Roles:
         for layer, value in between.items():
             if "norm" not in self.tensors or self.flow.tensors[value].place != self.flow.tensors[self.tensors["norm"]].place:
                 raise Refused(f"The graph has a norm of its own between layer {layer} and layer {layer + 1}, which this tool does not write.")
+        if (corrected and corrected != set(between)) or len(self.corrections) != len(corrected) + final:
+            raise Refused("The graph does not apply the same correction at every norm between passes.")
+        self.back = back_mode(corrected, final)
         self.norms_between = tuple(sorted(between))
 
     def table(self):
@@ -481,14 +504,14 @@ class Roles:
                         self.name("embed", s, x)
 
     def complete(self):
-        named = {s.index for s in self.steps.values()}
+        named = {s.index for s in self.steps.values()} | self.corrections
         named.update(router.index for _, router in self.experts.values())
         if left := [s for s in self.matrices if s.index not in named]:
             shape = " x ".join(map(str, self.shape(left[0])))
             raise Refused(f"The graph has {len(left)} matrices whose part in the model is not known, the first of size {shape}.")
         for index, value in self.biases.items():
             if value not in self.flow.fixed or np.any(self.flow.values(value)):
-                name = next(n for n, s in self.steps.items() if s.index == index)
+                name = "back" if index in self.corrections else next(n for n, s in self.steps.items() if s.index == index)
                 raise Refused(f"The matrix {name} has a bias; this tool knows a bias on q, k and v only.")
         post = "0.attn_post_norm" in self.tensors
         self.extra_norms = bool(self.conv and post and "0.in_norm" in self.tensors)
@@ -527,3 +550,17 @@ class Roles:
         if extra := set(self.tensors) - want:
             raise Refused(f"The graph has the weight {min(extra)}, but not in every layer.")
         self.norms_behind = behind
+
+
+def own_axes(data):
+    """The section that tells the runtime along which axis each cache grows, made true for the new graph. The runtime takes the smallest size
+    on these axes for the longest context (runtime/executor/litert/state.cc in LiteRT-LM): a wrong one would leave the width of a head."""
+    try:
+        meta = ExecutorMetadata.FromString(bytes(data))
+    except DecodeError:
+        raise Unusable("the file is damaged: its notes about the caches can not be read") from None
+    ports = [(b, PORT.match(b.decode_input_name or b.prefill_input_name)) for b in meta.llm_executor_metadata.state_buffers if b.HasField("sequence_axis")]
+    wrong = [(b, AXES[m[1]]) for b, m in ports if m and b.sequence_axis != AXES[m[1]]]
+    for b, axis in wrong:
+        b.sequence_axis = axis
+    return meta.SerializeToString(deterministic=True) if wrong else data

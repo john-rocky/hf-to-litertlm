@@ -33,7 +33,7 @@ class Product:
         self.router = program.routers.get(self.target)
         self.key = self.matrix.identity  # the same matrix in another graph of the file has the same key
         self.shape = [int(n) for n in tensors[self.target].shape]
-        self.relu = self.target in program.graph.repeated(program.signature)
+        self.relu = self.target in program.graph.repeated(program.signature) or getattr(op.builtinOptions, "fusedActivationFunction", 0) == 1
         if getattr(op.builtinOptions, "fusedActivationFunction", 0) and not self.relu:
             raise Refused(f"{program.graph.file.path}: a product with an activation of its own; these checks do not know that.")
 
@@ -187,6 +187,7 @@ class Program:
         ends.update(self.mixtures)  # compare the mixture before it goes into the residual sum
         ends |= {int(i) for op, _ in self.attentions[d] for i in op.inputs[:4]}  # for check_limits
         ends |= {int(op.inputs[1]) for op in self.operators[d] if self.graph.name(op) == "odml.gated_delta_block"}
+        ends |= {int(op.inputs[0]) for op in self.operators[d] if self.graph.name(op) == "odml.short_conv_step"}  # its rows go into the state
         return [int(i) for op in self.operators[d] for i in op.outputs if self.last_use.get(int(i), -1) > d or i in ends]
 
     def model_content(self, d):

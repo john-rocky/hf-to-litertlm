@@ -22,14 +22,14 @@ def of_a_card(language):
     return list(dict.fromkeys(m[1] for m in codes if m))
 
 
-def of_a_folder(folder):
-    """The same from a README.md that lies beside the model."""
+def card_of(folder):
+    """{key: value} at the head of a README.md that lies beside the model."""
     try:
         from huggingface_hub.repocard import metadata_load
 
-        return of_a_card((metadata_load(Path(folder) / "README.md") or {}).get("language"))
-    except Exception:  # no such file, no such package, or a card that can not be read: then nothing is said about languages
-        return []
+        return metadata_load(Path(folder) / "README.md") or {}
+    except Exception:  # no such file, no such package, or a card that can not be read: then nothing is said about it
+        return {}
 
 
 def lacking(languages, talks):

@@ -38,6 +38,60 @@ def table(row, count=4096, gain=1.0, rounded=True):
     return [x.astype("f4").astype("f8") for x in waves(row, count, gain, rounded)]
 
 
+class OriginalRotations(unittest.TestCase):
+    def config(self, kind, context):
+        from test_original import BASE, OWN, TYPES, Rotation
+        from fast.hf_config import to_config
+
+        settings = BASE | dict(model_type=kind, architectures=[TYPES[kind].name]) | OWN.get(kind, {})
+        if kind == "llama":
+            settings.update(head_dim=64, rope_theta=500000., rope_scaling=Rotation.LLAMA3, max_position_embeddings=131072)
+        return to_config({k: v for k, v in settings.items() if v is not None}, context)
+
+    def test_written_rotations(self):
+        from test_nemotron import proof
+
+        form = dict.fromkeys(("prompt", "decode"), {"rotation": "written"})
+        for kind in ("llama", "olmo3", "ministral3"):
+            with self.subTest(kind=kind):
+                self.assertLess(proof(self.config(kind, 256), form, (64, 16)), 1e-11)
+
+    def test_late_positions(self):
+        from types import SimpleNamespace
+        from fast.reference import rotations
+
+        c = self.config("llama", 32768)
+        positions = np.array([4095, 16383, 32767])
+        tables = Call.waves_of_slots(SimpleNamespace(c=c))
+        for ref, table in zip(rotations(c, None, positions, True)[1], tables):
+            np.testing.assert_array_equal(ref, table[positions])
+
+    def test_a_text_is_read_with_the_exact_frequencies(self):
+        """A rounding with a text writes the same bytes as earlier versions, which did not round these numbers first."""
+        from fast.reference import rotations
+
+        c, positions = self.config("ministral3", 1024), np.arange(0, 1024, 7)
+        angle = positions[:, None] * np.asarray(c.frequencies, "f8")
+        exact = np.cos(angle) * c.rope_gain, np.sin(angle) * c.rope_gain
+        for stored in (False, True):
+            found = rotations(c, None, positions, stored=stored)[1]
+            self.assertEqual([np.array_equal(a, b) for a, b in zip(found, exact)], [not stored] * 2)
+
+    def test_one_wrong_cosine(self):
+        from test_nemotron import proof
+
+        c, lookup = self.config("llama", 256), Call.look_up
+
+        def wrong(call, parts):
+            parts[0] = parts[0].copy()
+            parts[0][137, 1] += .01
+            return lookup(call, parts)
+
+        self.assertLess(proof(c, "max", (64, 16)), 1e-11)
+        with mock.patch.object(Call, "look_up", wrong), self.assertRaises(Refused):
+            proof(c, "max", (64, 16))
+
+
 class ReadTables(unittest.TestCase):
     def test_to_the_last_digit(self):
         for i, row in enumerate(rows_of_frequencies(12)):

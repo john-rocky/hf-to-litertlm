@@ -80,6 +80,31 @@ class Precision(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.source, self.old, self.new, self.wrong = [Path(folder.name) / f"{n}.litertlm" for n in ("source", "old", "new", "wrong")]
 
+    def test_existing_token_table_in_half_precision(self):
+        generate = tiny_file._random_weights
+
+        def weights(*args):
+            data = generate(*args)
+            codes, scales = data["embed"]
+            codes[13], scales[13] = 109, 600
+            codes[13, -1] = code
+            return data
+
+        for code in (109, 127):
+            with self.subTest(code=code), patch.object(tiny_file, "_random_weights", weights):
+                tiny_file.write_tiny_file(self.source, cache=64, prompts=(16, 4))
+                old, ready = (self.old.with_name(f"{name}{code}.litertlm") for name in ("old", "ready"))
+                changed(self.source, old, lambda *_: False, True)
+                plan_for(old).write(ready)
+                for path, in_place in ((old, False), (ready, True)):
+                    with self.subTest(in_place=in_place):
+                        if code == 109:
+                            plan = plan_for(path, [precision.FORM], in_place=in_place)
+                            self.assertEqual(plan.report()["rewrite"], "in_place" if in_place else "whole")
+                        else:
+                            with self.assertRaisesRegex(Refused, "token vector.*16 bits"):
+                                plan_for(path, [precision.FORM], in_place=in_place)
+
     def test_product_bits(self):
         """Let the CPU delegate run the complete product, including its own rounding of the input."""
 
@@ -202,6 +227,21 @@ class Precision(unittest.TestCase):
                     self.assertIn("sums in matrix products go from 16 to 32 bits, which can be slower and more exact", words)
                 self.wrong.unlink()
 
+    def test_retest_needs_gpu(self):
+        import subprocess
+
+        tiny_file.write_tiny_file(self.source)
+        changed(self.source, self.old, lambda *_: False, "fp32")
+        for form in (precision.FORM, precision.ACCUM):
+            with self.subTest(form=form):
+                new = self.new.with_name(form + ".litertlm")
+                plan_for(self.old, [form]).write(new)
+                done = subprocess.run([sys.executable, HERE.parent / "fast.py", "test", self.old, new, "--threads", "1", "--no-gpu", "--json"], capture_output=True, text=True)
+                self.assertEqual(done.returncode, 1, done.stderr)
+                report = json.loads(done.stdout)
+                self.assertEqual(report["checks"][0]["name"], "weights")
+                self.assertEqual(report | check.GPU_PENDING, report)
+
     def test_accumulation_with_cpu_checks(self):
         small(self.source, 4, vectors=True)
         changed(self.source, self.old, lambda *_: False, "fp32")
@@ -214,7 +254,7 @@ class Precision(unittest.TestCase):
         report = json.loads(report.read_text())
         self.assertEqual(report["meant_for"]["oldest_runtime"], "0.21.0")
         self.assertEqual([line["name"] for line in report["test"]["checks"]], ["weights", "kernels", "logits", "control", "limits", "opens", "answers"])
-        self.assertTrue(report["test"]["passed"], words)
+        self.assertEqual([report["test"][k] for k in ("needs_gpu", "passed", "finished", "exit")], [True, False, False, 1], words)
         code, words = fast("test", self.old, unchecked, "--threads", 1)
         self.assertEqual(code, 1, words)
         self.assertIn("CPU checks cannot verify this edit on a GPU", words)
@@ -223,6 +263,26 @@ class Precision(unittest.TestCase):
         code, words = fast("test", self.old, self.wrong, "--threads", 1)
         self.assertEqual(code, 1, words)
         self.assertIn("bad_precision", words)
+
+    def test_the_name_while_only_a_gpu_can_tell(self):
+        """All checks on a CPU pass, so the new file has not failed. It waits for a GPU, and its name says that."""
+        tiny_file.write_tiny_file(self.source, cache=2048, prompts=(256, 16))
+        plain, fp32 = self.old, self.old.with_name("fast.litertlm")
+        changed(self.source, plain, lambda *_: False, "fp32")
+        code, words = fast("file", plain, fp32, "--threads", 2, "--no-gpu")
+        self.assertEqual(code, 0, words)
+        for old, edited in ((plain, False), (fp32, True)):  # the second pair differs in this one edit, and has checks of its own
+            with self.subTest(edited=edited):
+                new = self.new.with_name(f"new{edited}.litertlm")
+                unchecked, report = new.with_suffix(".unchecked.litertlm"), new.with_suffix(".json")
+                code, words = fast("file", old, new, "--form", precision.FORM, "--threads", 2, "--no-gpu", "--json", report)
+                self.assertEqual((code, unchecked.exists(), new.with_suffix(".failed.litertlm").exists()), (1, True, False), words)
+                report = json.loads(report.read_text())
+                self.assertEqual((report["output"]["path"], report["test"].get("needs_gpu", False), report["test"]["finished"]), (str(unchecked), True, False))
+                self.assertTrue(all(line["passed"] is not False for line in report["test"]["checks"]), words)
+                self.assertIn("GPU verification is incomplete", report["why_not"])
+                self.assertEqual(words.count("On the target GPU, run"), 1, words)
+                self.assertIn(f"test {old} {unchecked} --gpu", words)
 
     def test_accumulation_keeps_existing_lifts(self):
         small(self.source)
@@ -321,7 +381,8 @@ class Precision(unittest.TestCase):
         before = np.concatenate([old.constant(tensors[n]) for n in (b"0.q_scales", b"0.k_scales", b"0.v_scales")])
         np.testing.assert_array_equal(scales, 4 * before)
         report = check.test_report(self.old, self.new, threads=1, tell=lambda _: None, no_gpu=True)
-        self.assertTrue(report["passed"], report)
+        self.assertEqual(report | check.GPU_PENDING, report)
+        self.assertTrue(all(line["passed"] is not False for line in report["checks"]), report)
         self.assertEqual(next(x for x in report["checks"] if x["name"] == "logits")["limit"], LIMIT)
 
         def other_table(model, name):

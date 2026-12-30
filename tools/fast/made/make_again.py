@@ -37,9 +37,11 @@ import http.client
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
 import urllib.request
 from pathlib import Path
 from struct import pack
@@ -52,6 +54,7 @@ from fast.check_texts import TEXTS
 from fast.check_weights import compare_weights
 from fast.container import Container
 from fast.errors import Refused, Unusable
+from fast.names import test_command
 from litert_lm_builder.runtime.proto.llm_metadata_pb2 import LlmMetadata
 
 PIECE = 1 << 22
@@ -85,17 +88,33 @@ def address(page, revision, name):
     return f"https://huggingface.co/{page}/resolve/{revision}/{name}"
 
 
+def occupied(path):
+    folder = path.parent
+    other = folder.with_name(folder.name + "-new") if folder.name else folder / "again"
+    while os.path.lexists(other):
+        other = other.with_name(other.name + "-new")
+    return Missing(f"{path} already exists. It was left unchanged. Run again with --folder \"{other}\".")
+
+
+def available(path):
+    if os.path.lexists(path):
+        raise occupied(path)
+
+
 def fetched(row, name, wanted, folder):
     """A file by the revision in the list: today the page may hold other content under the same name."""
     path = folder / f"{wanted[:8]}-{name}"
     if path.is_file() and sha256(path) == wanted:
         return path
+    available(path)
     where = address(row["page"], row["revision"], name)
     print(f"fetching  {where}", flush=True)
     try:
-        with urllib.request.urlopen(where, timeout=60) as there, open(path, "wb") as here:
+        with urllib.request.urlopen(where, timeout=60) as there, open(path, "xb") as here:
             while piece := there.read(PIECE):
                 here.write(piece)
+    except FileExistsError:
+        raise occupied(path) from None
     except (OSError, http.client.HTTPException) as e:
         raise Missing(f"{where} did not come: {e!r}") from None
     if sha256(path) != wanted:
@@ -106,25 +125,72 @@ def fetched(row, name, wanted, folder):
 def tool_at(version, folder):
     """tools/fast as it was in one commit of this repository."""
     place = folder / f"tool-{version}"
-    if not (place / "tools/fast/fast.py").is_file():
+    tool = place / "tools/fast"
+    complete = place / ".complete"
+    if not (complete.is_file() and (tool / "fast.py").is_file()):
+        available(place)
         top = subprocess.run(["git", "-C", HERE, "rev-parse", "--show-toplevel"], capture_output=True, text=True).stdout.strip()
         packed = subprocess.run(["git", "-C", top or HERE, "archive", version, "tools/fast"], capture_output=True)
         if packed.returncode:
             raise Missing(f"this folder does not know the version {version}. In a git clone of the repository: git fetch --unshallow")
         with tarfile.open(fileobj=io.BytesIO(packed.stdout)) as archive:
+            try:
+                place.mkdir()
+            except FileExistsError:
+                raise occupied(place) from None
             archive.extractall(place, filter="data")
-    return place / "tools/fast"
+        if not (tool / "fast.py").is_file():
+            raise Missing(f"The tool at {version} is incomplete. No file was written. Use --tool with a complete copy.")
+        complete.touch(exist_ok=False)
+    return tool
+
+
+def check_output(new):
+    available(new)
+    available(new.with_suffix(".unchecked.litertlm"))
+
+
+def publish(made, path):
+    try:
+        os.link(made, path)
+    except FileExistsError:
+        raise occupied(path) from None
+    except OSError:
+        with made.open("rb") as source:
+            try:
+                target = path.open("xb")
+            except FileExistsError:
+                raise occupied(path) from None
+            try:
+                with target:
+                    shutil.copyfileobj(source, target, PIECE)
+            except BaseException:
+                path.unlink()
+                raise
 
 
 def write(tool, row, old, new):
     """The file that the tool wrote, or None."""
-    command = [tool / "fast.py", "file", old, new, *row["words"].split(), "--no-test"]
-    if row["prompt_graphs"]:
-        command = [HERE / "with_lengths.py", tool, row["prompt_graphs"], *command]
-    for left in (new, unchecked := new.with_suffix(".unchecked.litertlm")):
-        left.unlink(missing_ok=True)
-    subprocess.run([sys.executable, "-B", *command], cwd=tool)
-    return next((path for path in (new, unchecked) if path.is_file()), None)
+    check_output(new)
+    # An older tool may replace existing files. Only edit a result from this run.
+    with tempfile.TemporaryDirectory(dir=new.parent) as folder:
+        target = Path(folder, new.name)
+        command = [tool / "fast.py", "file", old, target, *row["words"].split(), "--no-test"]
+        if row["prompt_graphs"]:
+            command = [HERE / "with_lengths.py", tool, row["prompt_graphs"], *command]
+        done = subprocess.run([sys.executable, "-B", *command], cwd=tool, stdout=subprocess.PIPE, text=True)
+        for made in (target, target.with_suffix(".unchecked.litertlm")):
+            if made.is_file():
+                if row["also"].startswith(WITHOUT):
+                    take_out(row["also"].removeprefix(WITHOUT), made)
+                path = new.parent / made.name
+                publish(made, path)
+                said = (done.stdout or "").replace(os.sep + target.parent.name + os.sep, os.sep)
+                print(said, end="")
+                if "fast.py test " not in said:
+                    print(f"Run {test_command(old, path, gpu=path != new)}")
+                return path
+        print(done.stdout, end="")
 
 
 def take_out(piece, path):
@@ -219,10 +285,9 @@ def main():
     worst = 0
     for row in chosen:
         try:
+            check_output(folder / row["file"])
             tool = asked.tool.resolve() if asked.tool else tool_at(row["version"], folder) if row["version"] else HERE.parent
             made = write(tool, row, fetched(row, row["made_from"], row["made_from_sha256"], folder), folder / row["file"])
-            if made and row["also"].startswith(WITHOUT):
-                take_out(row["also"].removeprefix(WITHOUT), made)
             published = made and not row["version"] and fetched(row, row["file"], row["sha256"], folder)
             same = made and (same_weights(row, made, published) if published else compare(row, made))
         except (Missing, Refused, Unusable) as e:

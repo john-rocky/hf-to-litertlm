@@ -244,6 +244,37 @@ class Forms(unittest.TestCase):
                 forms.choose(EIGHT, "llama", 4, runtime=runtime, ledger=self.load(FORMS))
         self.assertIn("webgpu with 0.21.0, decode: 163.8 to 201.3", forms.choose(EIGHT, "llama", 4, runtime="0.20.1", ledger=self.load(FORMS))[1][0])
 
+    def test_gate_width(self):
+        from fast import contract
+        from fast.container import Source
+        from fast.decoder import write_graph
+        from fast.old_graph import Model
+
+        for width in (96, 98):
+            config = replace(TWO, ffn=width, cache=256)
+            for path in (None, *forms.PATHS):
+                with self.subTest(width=width, path=path):
+                    form, reasons = forms.choose(config, "", 8, path=path)
+                    self.assertEqual({parts["feed_forward"] for parts in form.values()}, {"apart" if width == 98 else "joined"})
+                    if width == 98:
+                        choices = [line for line in reasons if line.startswith("feed_forward.")]
+                        self.assertEqual(len(choices), 1)
+                        self.assertRegex(choices[0], r"^feed_forward\.apart:.*divisible by 4.*98")
+                    self.assertEqual(contract.broken(Model(Source(write_graph(config, form, [8])))), [])
+
+    def test_joined_by_name(self):
+        from fast.record import ExpertConfig
+
+        for name in ("feed_forward.joined", "prompt:feed_forward.joined", "decode:feed_forward.joined"):
+            for config in (replace(TWO, ffn=98), ExpertConfig(**vars(TWO), shared_width=98)):
+                with self.subTest(name=name, width=config.ffn):
+                    with self.assertRaisesRegex(forms.LedgerError, r"feed_forward\.joined.*divisible by 4.*98"):
+                        forms.choose(config, "", 8, switches=[name])
+                    form, _ = forms.choose(config, "", 8)
+                    self.assertEqual({parts["feed_forward"] for parts in form.values()}, {"apart"})
+            form, _ = forms.choose(replace(TWO, ffn=96), "", 8, switches=[name])
+            self.assertEqual({parts["feed_forward"] for parts in form.values()}, {"joined"})
+
     def test_the_ledger_of_this_folder(self):
         for config in (EIGHT, TWO):
             for bits in (4, 8):

@@ -39,6 +39,8 @@ def wanted(o, c):
     a, out = o.attributes, {}
 
     def say(name, right, value):
+        if name == "max_timescale" and "base" in a:
+            name = "base"
         if name in a:
             out[name] = right(a[name]) if callable(right) else a[name] == right, value
 
@@ -49,6 +51,8 @@ def wanted(o, c):
         say("epsilon", lambda x: near(x, c.norm_eps), c.norm_eps)
 
     def rotation():
+        if "base" in a and "max_timescale" in a and a["base"] != a["max_timescale"]:
+            raise Refused(f"The rotation in {o.kind} gives different values for base and max_timescale. Use the same base for both.")
         body = o.inputs[0].model.graph(o.body)
         if not any(x is body.inputs[1] for step in body.operators for x in step.inputs):  # the positions are not read: nothing turns
             return equal("proportion", 0.0)
@@ -57,13 +61,14 @@ def wanted(o, c):
         say("min_timescale", lambda x: x == 1, 1.0)
         row, gain = turned_by(body, c)
         if gain == 1 and (turn := partial(row)):
-            equal("max_timescale", turn[0])
+            n = np.count_nonzero(row)
+            say("max_timescale", lambda b: 0 < b < math.inf and np.array_equal(frequencies(b, 2 * len(row))[:n], row[:n]), turn[0])
             equal("proportion", turn[1])
             # Without a proportion a GPU turns every pair. odml.rope also accepts another name for it.
             if "proportion" not in a and contract.attributes(o).get("proportion", 1.0) != turn[1]:
                 raise Refused(f"The body of {o.kind} turns a fraction {turn[1]} of the pairs, but the operator does not give that proportion.")
             return
-        fits = lambda base: base > 1 and gain == 1 and np.allclose(frequencies(base, 2 * len(row)), row, rtol=1e-6, atol=0)
+        fits = lambda base: 0 < base < math.inf and gain == 1 and np.allclose(frequencies(base, 2 * len(row)), row, rtol=1e-6, atol=0)
         base = c.theta if fits(c.theta) else base_of(np.array(row, "<f4"), 2 * len(row))[0]
         say("max_timescale", fits, base if fits(base) else "a rotation that no base describes")
         equal("proportion", 1.0)
@@ -119,7 +124,7 @@ def passing_gains(o, c):
     return any(np.allclose(q, s, rtol=1e-3, atol=0) for s in scales) and np.allclose(k, 1, rtol=1e-3, atol=0)
 
 
-def compare(signature, config):
+def compare(signature, config, owners=None):
     """Raises Refused for the first operator whose attributes and body disagree."""
     ops = signature.graph.operators
     # The kernel uses sums of squares. Its two head norms use means, with epsilon divided by the width.
@@ -129,11 +134,12 @@ def compare(signature, config):
             continue
         if o.kind == "odml.rms_norm" and o.outputs[0].index in inner:
             continue  # Both epsilons are checked against the kernel in recurrent.ports.
-        for name, (right, value) in wanted(o, config).items():
+        c = owners.get(o, config) if owners else config
+        for name, (right, value) in wanted(o, c).items():
             if not right:
                 raise Refused(
                     f"The file contradicts itself: an operator {o.kind} in {signature.name} says {name} = {o.attributes[name]}, and its body "
                     f"computes with {value}. A GPU goes by the first and a CPU by the second, so the two give different answers."
                 )
-        if not passing_gains(o, config):
+        if not passing_gains(o, c):
             raise Refused(f"The file contradicts itself: an operator {o.kind} in {signature.name} scales q or k in another way than its body does.")

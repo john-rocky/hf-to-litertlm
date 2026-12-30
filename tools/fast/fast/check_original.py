@@ -33,7 +33,7 @@ from .check_products import Products
 from .check_replies import compare_replies
 from .check_rounding import compare_with_original
 from .check_spread import same_model
-from .check_stopped import TOO_SMALL, NotFinished, not_finished, was_stopped, why_stopped
+from .check_stopped import CONTEXT, NotFinished, not_finished, resource_issue, run_checked
 from .check_texts import compare_texts
 from .container import Container
 from .errors import Unusable
@@ -72,7 +72,7 @@ def checkpoint_lines(folder, file, gpu, threads, *, no_gpu=False):
     yield from ends_told(checks(file.path, chat, original, threads, file.rounding == "text", author))
     line = opens_alone(file.path, no_gpu, asked=gpu)
     yield "opens", line
-    if not gpu or not line.details.get("shown", True):
+    if not gpu or not line.passed:
         return
     if file.rounding == "text":
         yield "replies", compare_replies(file.path, original, threads)
@@ -80,11 +80,15 @@ def checkpoint_lines(folder, file, gpu, threads, *, no_gpu=False):
 
 
 def _lines(path, chat, original, threads, by_text):
-    folder = original.weights["embed"].path.parent
+    folder = original.folder
     try:
         progress.step("the check weights")
         yield "weights", compare_with_original(File(path), folder, threads, by_text)
         yield from run_lines("fast.check_model", Path(path).absolute(), folder.resolve(), original.config.cache, threads)
+    except OSError as error:
+        if not (issue := resource_issue(error)):
+            raise
+        raise NotFinished(issue) from error
     except Refused as error:
         yield "graph", Line(False, f"these checks do not understand the file: {error}")
         return
@@ -95,6 +99,7 @@ def _lines(path, chat, original, threads, by_text):
     products = Products(File(path), original) if by_text else None
     yield "agreement", compare_agreement(path, original, threads, products)
     if products:
+        progress.step("checking the matrix products")
         products.read(threads)
         yield "products", products.line()
         progress.step("the check texts: the original and the numbers of the file read short texts", progress.BY_SIZE)
@@ -132,19 +137,23 @@ def compare_prompts(path, cases, again=(), marks=None, excluded=()):
 
 def judge_answers(path, threads, backend="cpu"):
     from .check_answers import _place, answers
-    from .prompt_graphs import not_reached
+    from .prompt_graphs import not_reached, too_slow
 
     try:
-        found, missing, too_long, adapter = answers(path, backend, threads)
+        found, missing, too_long, slow, adapter = answers(path, backend, threads)
+    except NotFinished as why:
+        return not_finished(str(why), why.again)
     except Unusable as error:
         return Line(False, str(error))
     details = {"tasks": [{"task": task, "new": text, "right": right} for task, text, right in found], "graphs_not_called": missing, "left_out": too_long}
+    if slowly := too_slow(*slow):
+        details["too_slow"] = [*slow[0], *slow[1]]
     place, gpu = _place(backend, adapter)
     details |= {"gpu": True, "adapter": adapter} if gpu else {}
     if not found:
         return Line(True, "not asked: the file has no room for any of the small tasks", details | {"shown": False})
     line = f"{sum(right for *_, right in found)} of {len(found)} small tasks are right on {place.rstrip(',')}" + (f"; {not_reached(missing)}" if missing else "")
-    line += f"; {len(too_long)} left out, because the file has no room for them" if too_long else ""
+    line += (f"; {len(too_long)} left out, because the file has no room for them" if too_long else "") + slowly
     wrong = [f"{task!r} gives {text[:60]!r}" for task, text, right in found if not right]
     if not any(text.strip() for _, text, _ in found):
         return Line(False, "the runtime gets through the file, but it says nothing at all", details)
@@ -161,15 +170,13 @@ def in_own_process(module, path, *arguments, data=""):
     """(what the module prints, None), or (None, why it did not work). A crash there is an answer too, and the file is closed behind it."""
     command = [sys.executable, "-m", module, str(Path(path).absolute()), *map(str, arguments)]
     place = Path(__file__).resolve().parents[1]
-    done = subprocess.run(command, input=data, capture_output=True, text=True, cwd=place)
-    messages = "\n".join((done.stdout, done.stderr))
-    small = done.returncode != 0 and TOO_SMALL in messages
-    if small or was_stopped(done.returncode, messages):
-        if done.returncode < 0 and not done.stderr.strip():
-            reason = f"the system ended the process (signal {-done.returncode}), often because memory ran out"
-        else:
-            reason = f"the process was stopped: {error_line(done.stderr or done.stdout)[:300]} (exit {done.returncode})"
-        raise NotFinished(why_stopped(messages, reason), again=not small)
+    gpu = module == "fast.check_replies"
+    done = run_checked(subprocess.run, command, gpu=gpu, input=data.encode(), capture_output=True, cwd=place)
+    if gpu:
+        from .check_answers import broken_kernel
+
+        if fault := broken_kernel(done.stderr):
+            return None, fault
     lines = [line for line in done.stdout.splitlines() if line.startswith("[")]
     if done.returncode == 0 and lines:
         return json.loads(lines[-1]), None
@@ -212,7 +219,7 @@ def main(path):
 
 
 def lacks_room(error):
-    return bool(re.search(r"too long|not enough space left in the context window|context(?: window)? (?:is )?too small", str(error), re.I))
+    return bool(CONTEXT.search(str(error)) or re.search("too long", str(error), re.I))
 
 
 def no_room(error):

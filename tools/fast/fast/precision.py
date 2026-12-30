@@ -97,6 +97,8 @@ def _note_refusal(note, form):
 
 
 def why_not(section, skim, form=FORM):
+    if "nemotron_h" in section.items:
+        return "Nemotron-H needs 32-bit activations for every layer schedule."
     if reason := _note_refusal(section.items.get(NOTE), form):
         return reason
     seen = set()

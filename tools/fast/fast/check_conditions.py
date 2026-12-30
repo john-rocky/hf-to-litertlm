@@ -33,8 +33,10 @@ def compare_conditions(old, new):
     if faults:
         does = "does not open it" if faults[0].effect == contract.REFUSED else "computes something else"
         more = f" ({len(faults) - 1:,} more of this kind)" if len(faults) > 1 else ""
-        text = f"a GPU {does}: {faults[0]}{more}"
-        return Line(False, text, {"conditions": [{"check": f.check, "effect": f.effect, "where": f.where, "text": f.text} for f in faults]})
+        details = {"conditions": [{"check": f.check, "effect": f.effect, "where": f.where, "text": f.text} for f in faults]}
+        if faults[0].check == "one_block":
+            return Line(False, faults[0].text + more, details | {"now": "write the file anew with this version"})
+        return Line(False, f"a GPU {does}: {faults[0]}{more}", details)
     if (where := _hides_too_low(model)) and not (old and _hides_too_low(previous or _open(old))):
         name, number = where
         text = f"{name} hides slots of the cache with {number:.0e}, which is minus infinity in the 16 bits of most GPUs"

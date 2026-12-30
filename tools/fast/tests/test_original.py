@@ -37,6 +37,7 @@ GRANITE = dict(attention_multiplier=0.25, embedding_multiplier=3.0, residual_mul
 YARN = dict(rope_type="yarn", factor=8.0, original_max_position_embeddings=4096, beta_fast=32.0, beta_slow=1.0)
 PLAIN_GRANITE = dict(shared_intermediate_size=FFN, num_local_experts=0, position_embedding_type="rope", normalization_function="rmsnorm", layer_types=["attention"] * LAYERS)
 OWN = {  # what config.json of a type says besides BASE
+    "qwen3": dict(head_dim=WIDTH),
     "granite": GRANITE,
     "granitemoehybrid": GRANITE | PLAIN_GRANITE,
     "ministral": dict(layer_types=["full_attention", "sliding_attention"] * 2, sliding_window=4096),
@@ -185,6 +186,13 @@ class MissingTokens(Folder):
         for steps, more in (([space, line, join], {"<0x0A>": 100}), ([space, join], {"<0x0A>": 100, "\n": 101}), ([space, join], {}), ([space], {"<0x0A>": 100})):
             with self.subTest(steps=steps, more=more):
                 self.assertEqual(decoders(steps, **more), (steps, True))
+                section = metadata.Tokenizer(self.folder, VOCAB).section()
+                self.assertIs(metadata.with_line_ends(section), section)
+        with self.subTest("the section of an older file"):
+            path.write_text(json.dumps(there | dict(decoder=dict(type="Sequence", decoders=[space, join]), model=there["model"] | dict(vocab=words | {"<0x0A>": 100}))))
+            older = metadata.as_section(path.read_bytes())
+            text = lambda section: json.loads(zlib.decompress(section[8:]))
+            self.assertEqual(text(metadata.with_line_ends(older)), text(metadata.Tokenizer(self.folder, VOCAB).section()))
 
     def test_a_gap_is_refused(self):
         for ids in ((101,), (100, 102), range(100, VOCAB + 1)):
@@ -194,6 +202,83 @@ class MissingTokens(Folder):
     def test_a_vocabulary_with_a_hole_is_refused(self):
         """The runtime counts the words, and would give the added token the number 99."""
         self.assertRaisesRegex(Refused, "does not hold '<sound_100>' as token 100", self.tokenizer, 100, hole=50)
+
+
+class ChatSettings(Folder):
+    def setUp(self):
+        super().setUp()
+        write_original(self.folder, "llama")
+        self.config = read_settings(self.folder, 256)[2]
+        self.path = self.folder / "tokenizer.json"
+        self.doc = json.loads(self.path.read_text())
+
+    def test_configured_and_inferred_stops(self):
+        from fast.check_template import small_config
+
+        def stops(end):
+            sections, _, _ = metadata.describe(self.folder, self.config, TEMPLATE.replace("<|end|>", end))
+            meta = metadata.LlmMetadata.FromString(sections[0][2])
+            return [s.token_ids.ids[0] for s in meta.stop_tokens]
+
+        config = self.folder / "config.json"
+        self.config = small_config(248320, 256)
+        config.write_text(json.dumps({"text_config": {"eos_token_id": 248044}}))
+        self.assertEqual(stops("<|end|>"), [248044, 2])
+        added = self.doc["added_tokens"]
+        added.append(added[0] | dict(id=3, content="word0", special=False))
+        self.path.write_text(json.dumps(self.doc))
+        config.write_text(json.dumps({"eos_token_id": [4, 5], "text_config": {"eos_token_id": [5, 6]}}))
+        generation = self.folder / "generation_config.json"
+        generation.write_text(json.dumps({"eos_token_id": [7, 4, 7]}))
+        self.assertEqual(stops("word0<|end|>"), [7, 4, 5, 6, 2])
+        self.assertEqual(stops("  word0 "), [7, 4, 5, 6, 3])
+        self.assertEqual(stops("<|end|>more"), [7, 4, 5, 6, 2])
+        generation.write_text(json.dumps({"eos_token_id": 3}))
+        self.assertEqual(stops("word0<|end|>"), [3, 4, 5, 6, 2])
+        generation.write_text("{}")
+        config.write_text("{}")
+        self.assertEqual(stops("word0<|end|>"), [2])
+        self.assertEqual(stops("plain text<|end|><|start|>"), [2])
+
+    def test_token_numbers_before_and_after_adding_tokens(self):
+        words = self.doc["model"]["vocab"]
+        for word, i in (("<|end|>", VOCAB), ("<|end|>", 3), ("other", 3), ("other", -1)):
+            with self.subTest(word=word, i=i), self.assertRaises(Refused):
+                self.doc["model"]["vocab"] = words | {word: i}
+                self.path.write_text(json.dumps(self.doc))
+                metadata.describe(self.folder, self.config)
+        self.doc["model"]["vocab"] = {w: i for w, i in words.items() if i < 100}
+        self.doc["model"]["vocab"]["<|end|>"] = 100
+        self.path.write_text(json.dumps(self.doc))
+        with self.assertRaisesRegex(Refused, "two numbers"):
+            metadata.describe(self.folder, self.config)
+        self.doc["model"]["vocab"]["<|end|>"] = 2
+        self.path.write_text(json.dumps(self.doc))
+        self.assertEqual(metadata.Tokenizer(self.folder, VOCAB).ids["<|end|>"], 2)
+        beside = {str(i): {"content": "same"} for i in (100, 101)}
+        (self.folder / "tokenizer_config.json").write_text(json.dumps({"added_tokens_decoder": beside}))
+        with self.assertRaises(Refused):
+            metadata.describe(self.folder, self.config)
+
+    def test_sampling_limits(self):
+        meta = metadata.LlmMetadata(max_num_tokens=32768)
+        metadata.set_sampling(meta, {"do_sample": True}, [], 128256)
+        self.assertEqual(meta.sampler_params.k, 50)
+        for context, rows, k, expected in ((512, 128256, 0, 4096), (32768, 128256, -1, 4096), (512, 128, 0, 128),
+                                           (32768, 128256, 0, 4096),
+                                           (512, 128, None, 50), (512, 128, 20, 20)):
+            meta, notes = metadata.LlmMetadata(max_num_tokens=context), []
+            metadata.set_sampling(meta, dict(do_sample=True, top_k=k, top_p=0.9), notes, rows)
+            self.assertEqual(meta.sampler_params.k, expected)
+            self.assertAlmostEqual(meta.sampler_params.p, 0.9)
+            if k in (0, -1):
+                self.assertIn(f"{expected:,}", notes[0])
+            else:
+                self.assertFalse(notes)
+        for option in ("temperature", "top_p"):
+            meta = metadata.LlmMetadata(max_num_tokens=512)
+            metadata.set_sampling(meta, {"do_sample": True, option: 0}, [], 128)
+            self.assertFalse(meta.HasField("sampler_params"))
 
 
 class Dust(Folder):
@@ -326,7 +411,7 @@ class Settings(Folder):
             ("mistral", dict(sliding_window=1024), 1024),
             ("ministral", {}, 4096),
             ("ministral3", {}, 4096),
-            ("olmo3", dict(sliding_window=None), 4096),  # the length that the library takes when config.json is silent
+            ("olmo3", dict(sliding_window=None), 8192),
             ("phi3", dict(max_position_embeddings=131072), 4096),
         ):
             with self.subTest(kind=kind):
@@ -334,7 +419,7 @@ class Settings(Folder):
                 self.assertRaisesRegex(Unusable, str(longest), read_model, self.folder, longest + 4)
                 self.assertRaisesRegex(Unusable, "multiple of 4", read_model, self.folder, longest - 2)
                 self.assertEqual(read_model(self.folder, longest).config.cache, longest)
-                self.assertEqual(read_model(self.folder).config.cache, 1984 if longest == 2048 else longest)  # 2 query heads a key head x 1,024 tokens
+                self.assertEqual(read_model(self.folder).config.cache, 1984 if longest == 2048 else min(4096, longest))  # 2 query heads a key head x 1,024 tokens
 
     def test_the_cache_is_no_size_of_the_model(self):
         write_original(self.folder, "llama", max_position_embeddings=131072, hidden_size=4096)

@@ -1,31 +1,136 @@
-"""Three notes in the header of a new file that say how it was made. `litert-lm-peek` prints them.
+"""Notes in the header of a new file that say how it was made. `litert-lm-peek` prints them.
 
 made_by    this tool: its version, and the first digits of a SHA-256 over all of its files
 made_from  the old file with its SHA-256, or the model on Hugging Face with its revision
 made_with  the words of the command that decide what the new file holds
 
-A folder has no name that others could look up, so a file that was made from one says no more than that. Paths of this machine are left out.
+A folder has a digest of its settings and weights instead of a revision. Paths of this machine are left out.
 """
+import hashlib
 import os
 import platform
+import re
+from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
+from threading import Event
 
+from . import progress
 from .loops import running
-from .pack import MADE, digest_of
+from .errors import Refused, Unusable
+from .pack import GRAPH, ORIGIN, RUN, digest_of
 from .report import tool
+
+REPO = re.compile(r"([\w.-]+/[\w.-]+)(?:@([\w./-]+))?")
+NAME = "old_made_from"
+
+
+def named_model(system):
+    """A draft file and a renewed one keep the language model's name under old_made_from."""
+    for key in ("made_from", NAME):
+        if match := REPO.fullmatch(str(system.get(key, ""))):
+            return match.groups()
+    for key in ("made_with", GRAPH, "old_made_with"):
+        words = str(system.get(key, "")).split()
+        for option, value in zip(words, words[1:]):
+            if option == "--original" and (match := REPO.fullmatch(value)):
+                return match.groups()
+    return None
 
 
 def notes(made_from, *words):
     mine = tool()
-    return dict(zip(MADE, (f"hf-to-litertlm/tools/fast {mine['version']}, sha256 {mine['sha256'][:12]}", made_from, " ".join(map(str, words)))))
+    return dict(zip(ORIGIN, (f"hf-to-litertlm/tools/fast {mine['version']}, sha256 {mine['sha256'][:12]}", made_from, " ".join(map(str, words)))))
 
 
-def of_a_file(a, sha256):
+def graph_words(system):
+    return system.get(GRAPH, system.get("made_with", ""))
+
+
+def new_graph(system, origin):
+    kept = {k: v for k, v in system.items() if k != GRAPH}
+    if origin and (named := named_model(system)):
+        kept[NAME] = "@".join(filter(None, named))
+    return kept | origin
+
+
+def input_digest(path):
+    try:
+        return digest_of(path)
+    except OSError:
+        raise Unusable(f"{path} can not be read.") from None
+
+
+def checkpoint_state(folder, names):
+    from .read_hf import INDEX
+
+    files = ["config.json", *names]
+    if (folder / INDEX).is_file():
+        files.append(INDEX)
+    try:
+        state = {}
+        for name in files:
+            stat = (folder / name).stat()
+            state[name] = stat.st_size, stat.st_mtime_ns
+        return state
+    except OSError as why:
+        raise Unusable(f"Cannot read the checkpoint ({why}). Check the original folder.") from None
+
+
+def check_checkpoint(folder, before, path):
+    from .check_stopped import NotFinished
+    from .read_hf import weight_files
+
+    try:
+        if checkpoint_state(folder, weight_files(folder)) == before:
+            return
+    except (OSError, Refused, Unusable):
+        pass
+    raise NotFinished(f"The checkpoint changed or became unreadable. The file remains at {path}. Try again with a stable copy of the folder.")
+
+
+def checkpoint_digest(source, threads):
+    """Hash the files that the model reads, in name order even when they finish out of order."""
+    stop = Event()
+
+    def line(name):
+        if stop.is_set():
+            return ""
+        path = source.folder / name
+        try:
+            size, digest = path.stat().st_size, hashlib.sha256()
+            with open(path, "rb") as file:
+                while not stop.is_set() and (piece := file.read(RUN)):
+                    digest.update(piece)
+            return f"{name} {size} {digest.hexdigest()}\n"
+        except BaseException:
+            stop.set()
+            raise
+
+    progress.step("hashing config.json and the checkpoint weights")
+    try:
+        # Each reader holds a large buffer, regardless of the number of shards.
+        pool = ThreadPoolExecutor(min(4, threads))
+        try:
+            jobs = [pool.submit(line, name) for name in sorted(["config.json", *source.read])]
+            if wait(jobs, timeout=5, return_when=FIRST_EXCEPTION).not_done and not stop.is_set():
+                progress.say("working   Computing the SHA-256 of the checkpoint for the file header.")
+            return hashlib.sha256("".join(job.result() for job in jobs).encode()).hexdigest()
+        finally:
+            stop.set()
+            pool.shutdown(cancel_futures=True)
+    except OSError as why:
+        raise Unusable(f"Cannot read the checkpoint ({why}). Check the original folder.") from None
+
+
+def of_a_file(a, sha256, source=None):
     """For the command `file`."""
     words = ["file", *(["--in-place"] if a.in_place else []), *choices(a)]
     if a.original:
-        words += ["--original", "FOLDER" if os.path.isdir(a.original) else a.original]
+        name = "FOLDER" if os.path.isdir(a.original) else a.original
+        words += ["--original", source.in_a_note() if source and source.revision else name]
     if a.keep_table:
         words.append("--keep-table")
+    if template := getattr(a, "template", None):
+        words += ["--template", f"FILE (sha256 {input_digest(template)})"]
     return notes(f"{os.path.basename(a.old)}, sha256 {sha256}", *words)
 
 
@@ -37,13 +142,17 @@ def of_a_model(a, source):
         words += ["--rounding", a.rounding, *scales, *(["--output-scales", a.output_scales] if a.output_scales else []), "--output-bits", a.output_bits, "--table", a.table]
         if a.rounding == "text":  # which loops added the sums has a say in what the file holds
             words += ["--loops", running()] if running() else [f"(on {platform.machine()})"]
+            if not a.text:  # the text that comes with the tool can change
+                from .text_inputs import SAMPLE  # not at the top: it needs jinja2, and `file --no-test` does without
+
+                words.append(f"(sample text, sha256 {digest_of(SAMPLE)[:12]})")
     if a.context:
         words += ["--context", a.context]
     if a.type != "generic_model":
         words += ["--type", a.type]
     for name in ("text", "template"):
         if path := getattr(a, name):
-            words += [f"--{name}", f"FILE (sha256 {digest_of(path)})"]
+            words += [f"--{name}", f"FILE (sha256 {input_digest(path)})"]
     return notes(f"{source.name}@{source.revision}" if source.revision else "a folder", *words, *choices(a))
 
 

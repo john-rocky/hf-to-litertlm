@@ -394,6 +394,206 @@ class Pieces(unittest.TestCase):
 
 
 class Read(unittest.TestCase):
+    def test_only_a_complete_result_gets_the_name(self):
+        from fast.new_file import whole_or_none
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder, "reading.json")
+            script = """
+import os, sys
+from fast.new_file import whole_or_none
+with whole_or_none(sys.argv[1]) as out:
+    out.write('{"set":')
+    out.flush()
+    os._exit(7)
+"""
+            done = subprocess.run([sys.executable, "-c", script, path], cwd=HERE.parent)
+            self.assertEqual(done.returncode, 7)
+            self.assertFalse(path.exists())
+            with self.assertRaises(Unusable):
+                with whole_or_none(path) as first:
+                    first.write("late")
+                    self.assertFalse(path.exists())
+                    with whole_or_none(path) as second:
+                        second.write("first")
+            self.assertEqual(path.read_text(), "first")
+            with self.assertRaises(Unusable), whole_or_none(path):
+                self.fail("opened an existing file")
+
+    def test_kernel_failure_during_a_successful_read(self):
+        piece = dict(id="1", kind="en", given="a", rest="b")
+        messages = ("Error while parsing WGSL", "[Invalid ShaderModule", "[Invalid ComputePipeline", "Shape mismatch", "Validation error")
+        for index, message in enumerate(messages):
+            stage = index % 3
+            @contextlib.contextmanager
+            def worker(command, stderr, **kwargs):
+                def diagnostic(index):
+                    if index == stage:
+                        stderr.write(message.encode())
+                        stderr.flush()
+
+                def lines():
+                    diagnostic(0)
+                    yield '{"opened": true}'
+                    self.assertNotEqual(stage, 0)
+                    diagnostic(1)
+                    yield '{"id":"1","front":[1,"a"],"rest":[1,"b"],"scores":[-1]}'
+                    self.assertEqual(stage, 2)
+
+                yield mock.Mock(stdout=lines(), wait=lambda: 0)
+                diagnostic(2)
+
+            with (self.subTest(stage=stage), mock.patch("fast.check_answers._own_process", worker),
+                  self.assertRaisesRegex(Unusable, "went on after an error")):
+                reading.read(__file__, [piece])
+
+    def test_worker_reports_each_real_opening(self):
+        engine = mock.MagicMock(bos_token_id=None)
+        engine.tokenize.return_value = [1]
+        session = engine.create_session.return_value.__enter__.return_value
+        session.get_benchmark_info.return_value.last_prefill_token_count = 1
+        session.run_text_scoring.side_effect = [mock.Mock(token_scores=[[v]]) for v in (-1, -2, -3, -1, -2)]
+        data = [dict(id=i, given="a", rest="b") for i in (1, 2)]
+        with (tempfile.TemporaryDirectory() as folder, mock.patch("litert_lm.Engine") as opening,
+              contextlib.redirect_stdout(io.StringIO()) as output):
+            path = Path(folder, "pieces.json")
+            path.write_text(json.dumps(data))
+            opening.return_value.__enter__.return_value = engine
+            reading._main("m.litertlm", path, "cpu", "0", "1", folder)
+        self.assertEqual(opening.call_count, 3)
+        events = list(map(json.loads, output.getvalue().splitlines()))
+        self.assertEqual([next(iter(row)) for row in events], ["opened", "new_engine", "opened", "id", "opened", "id"])
+
+    def test_file_changes_between_pieces_or_during_shutdown(self):
+        data = [dict(id=i, kind="en", given="a", rest="b") for i in (1, 2)]
+        for stage in ("opening", "closing"):
+            @contextlib.contextmanager
+            def worker(*args, **kwargs):
+                def lines():
+                    yield '{"opened":true}'
+                    yield '{"new_engine":true}'
+                    for i in (1, 2):
+                        if stage == "opening" and i == 2:
+                            model.write_bytes(b"another file")
+                        yield '{"opened":true}'
+                        self.assertFalse(stage == "opening" and i == 2)
+                        yield json.dumps(dict(id=i, front=[1, "a"], rest=[1, "b"], scores=[-i]))
+                yield mock.Mock(stdout=lines(), wait=lambda: 0)
+                if stage == "closing":
+                    model.unlink()
+
+            with (self.subTest(stage=stage), tempfile.TemporaryDirectory() as folder,
+                  mock.patch("fast.check_answers._own_process", worker)):
+                model = Path(folder, "m.litertlm")
+                model.write_bytes(b"model")
+                with self.assertRaisesRegex(Unusable, "changed or became unreadable.*did not finish"):
+                    reading.read(model, data, cpu=True)
+
+    def test_model_changes_during_plain_tokenization(self):
+        with tempfile.TemporaryDirectory() as folder:
+            model = Path(folder, "m.litertlm")
+            model.write_bytes(b"model")
+
+            def cut(*args, **kwargs):
+                model.write_bytes(b"new model")
+                return [(False, [1], [2])], None
+
+            with mock.patch("fast.check_original.in_own_process", cut), self.assertRaisesRegex(Unusable, "changed"):
+                reading.read_plainly(model, [dict(id=1, kind="en", given="a", rest="b")])
+
+    def test_disappearing_file_has_the_same_message(self):
+        from fast import asking
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder, "m.litertlm")
+            path.write_bytes(b"model")
+            for target in ("fast.pack.digest_of", "fast.reading.os.stat"):
+                with self.subTest(target=target), mock.patch(target, side_effect=FileNotFoundError()):
+                    with mock.patch.object(Path, "is_file", return_value=True), self.assertRaises(Unusable) as ask:
+                        asking.about(path, True)
+                    with self.assertRaises(Unusable) as read:
+                        reading.read(path, [], cpu=True)
+                    self.assertIn("changed or became unreadable", str(ask.exception))
+                    self.assertEqual(str(ask.exception), str(read.exception))
+
+    def test_log_split_inside_adapter_name(self):
+        @contextlib.contextmanager
+        def worker(command, stderr, **kwargs):
+            stderr.write(b"Selected adapter: G\xc3")
+            stderr.flush()
+            yield mock.Mock(stdout=['{"opened":true}'], wait=lambda: 0)
+            stderr.write(b"\x89, arch=test, adapterType=GPU\n")
+
+        with mock.patch("fast.check_answers._own_process", worker):
+            self.assertEqual(reading.read(__file__, [])["gpu"]["name"], "GÉ")
+
+    def test_log_reads_only_new_diagnostics_and_detects_split_messages(self):
+        from fast.check_answers import broken_kernel
+
+        @contextlib.contextmanager
+        def worker(command, stderr, **kwargs):
+            def lines():
+                for i in range(20):
+                    stderr.write(b"x" * 256)
+                    stderr.flush()
+                    yield '{"opened":true}'
+                stderr.write(b"[Invalid Compute")
+                stderr.flush()
+                yield '{"opened":true}'
+                stderr.write(b"Pipeline")
+                stderr.flush()
+                yield '{"opened":true}'
+                self.fail("missed a split kernel diagnostic")
+            yield mock.Mock(stdout=lines())
+
+        with (mock.patch("fast.check_answers._own_process", worker),
+              mock.patch("fast.check_answers.broken_kernel", wraps=broken_kernel) as check):
+            with self.assertRaisesRegex(Unusable, "went on after an error"):
+                reading.read(__file__, [], cpu=True)
+            self.assertEqual(check.call_count, 22)
+            self.assertLessEqual(max(len(call.args[0]) for call in check.call_args_list), 256 + 64)
+
+    def test_publication_and_input_errors_are_distinct(self):
+        from fast.new_file import whole_or_none
+
+        with tempfile.TemporaryDirectory() as folder:
+            out = Path(folder, "reading.json")
+            with (mock.patch.object(pieces, "make", side_effect=PermissionError(13, "denied", "piece_sources.json")),
+                  self.assertRaisesRegex(Unusable, "piece_sources.json") as error):
+                pieces._run(Namespace(out=out, kinds=["en"], number=1))
+            self.assertNotIn(str(out), str(error.exception))
+            self.assertFalse(out.exists())
+            with mock.patch.object(tempfile.TemporaryDirectory, "cleanup", side_effect=PermissionError(13, "denied")):
+                with whole_or_none(out) as stream:
+                    stream.write("whole")
+            self.assertEqual(out.read_text(), "whole")
+
+    def test_stored_rotation_scores(self):
+        from dataclasses import replace
+        from fast.reference import rotations
+
+        with tempfile.TemporaryDirectory() as folder, ThreadPoolExecutor(1) as pool:
+            original = read_model(write_original(Path(folder), "llama"), 256)
+            c = original.config
+            tables = dict(zip(("cos", "sin"), rotations(c, None, np.arange(c.cache))[1]))
+
+            def rows(name):
+                if name in tables:
+                    return tables[name]
+                return original.weights[name].rows(0, original.weights[name].shape[0])
+
+            def scores(model):
+                return check_texts.chances(model, rows, lambda tokens: rows("embed")[tokens], [[1, 2, 3]], pool, lambda text: None)
+
+            stored = replace(original, config=replace(c, tables=True))
+            np.testing.assert_allclose(scores(stored), scores(original), atol=1e-6)
+            tables["sin"][:] = 0
+            self.assertFalse(np.allclose(scores(stored), scores(original)))
+
+    def test_operators_in_front(self):
+        with mock.patch("fast.rewrite.opened", return_value=Namespace(front=object(), config=Namespace())), self.assertRaisesRegex(Unusable, "before the layers"):
+            reading.of_the_file("model.litertlm")
+
     def test_the_chance_of_the_right_token(self):
         """The released runtime on a CPU beside the plain decoder: every score belongs to the token that stands there. The runtime rounds the inputs of a
         product to 8 bits, so the two are near each other and not equal; with the scores moved by one token they are far apart."""
@@ -429,7 +629,9 @@ class Read(unittest.TestCase):
                 self.assertEqual(x["rest"], reading.of_tokens(tokens[12:]))
                 self.assertLess(np.abs(right - x["scores"]).mean(), 0.05)
                 self.assertGreater(np.abs(right[1:] - x["scores"][:-1]).mean(), 0.5)
-            self.assertEqual((found["backend"], found["gpu"], found["bits"], found["new_engine_for_every_piece"]), ("cpu", None, 8.0, False))
+            self.assertEqual((found["backend"], found["gpu"], found["bits"]), ("cpu", None, 8.0))
+            # On some CPUs the runtime gives a piece other last digits when it reads it again. Then every piece gets a new engine.
+            self.assertIs(type(found["new_engine_for_every_piece"]), bool)
             self.refusals(folder, new, original, mine, front and next(word for word, n in tokenizer["model"]["vocab"].items() if n == front[0]))
 
     def refusals(self, folder, new, original, mine, start):

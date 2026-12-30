@@ -146,10 +146,19 @@ class Lifts:
 
     def _scan(self, sub, seen, shared):
         graph = self.graph
+        tables = {op.inputs[1 if name == LOOKUP else 0] for op in sub.operators or ()
+                  if (name := graph.codes[op.opcodeIndex]) in (LOOKUP, "GATHER")}
         for i, t in matrices(graph, sub):
             s, block = scales(graph, sub, t)
             if not np.isfinite(s).all() or (s < 0).any():
                 raise Unsafe("A matrix has a negative or nonfinite scale.")
+            if i in tables:
+                bound = 8 if t.type == TYPE.INT4 else 128
+                large = np.flatnonzero((s > precision.LARGEST / bound).any(1))
+                if len(large):
+                    high = s[large].astype("f8")
+                    if (high > precision.LARGEST).any() or (high * peaks(graph, t, s.shape, large) > precision.LARGEST).any():
+                        raise Unsafe("A scale or a token vector is outside the range of 16 bits. Keep the original precision.")
             p = place(graph, t)
             layout = t.type, tuple(t.shape), s.dtype, s.shape, block is None
             if p in seen:

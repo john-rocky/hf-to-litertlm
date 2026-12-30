@@ -10,7 +10,8 @@ from dataclasses import dataclass, field, replace
 
 from .errors import Refused, Unusable
 from .graph import frequencies
-from .hf_rotation import read_rotation
+from .hf_layers import active_window, check_schedule, qwen_experts, scheduled, unturned_layers
+from .hf_rotation import olmo_rotations, read_rotation
 from .lengths import other_sizes
 from .record import Config, LinearConfig, MixedConfig
 from .wholes import WHOLES
@@ -113,7 +114,7 @@ TYPES = {
     "ministral": Type("MinistralForCausalLM", window=4096),
     "ministral3": Type("Ministral3ForCausalLM"),
     "qwen2": Type("Qwen2ForCausalLM", config={"qkv_bias": True}, only={"attention_bias": (True, False, None)}),  # it has them, and never reads the key
-    "qwen3": Type("Qwen3ForCausalLM", config={"qk_norm": "before"}),
+    "qwen3": Type("Qwen3ForCausalLM", config={"qk_norm": "before"}, head_dim=128, window=4096),
     "relic": Type(  # Qwen 3, but the layers with a window turn by a base of their own. config.json calls it qwen3, see `settled`
         "Y2kSwaForCausalLM",
         "rope_local_base_freq",
@@ -134,7 +135,7 @@ TYPES = {
         sizes={"ffn": "shared_intermediate_size"},
     ),
     "olmo2": Type("Olmo2ForCausalLM", config={"qk_norm": "whole", "norms_behind": True}, tensors=BEHIND),
-    "olmo3": Type("Olmo3ForCausalLM", config={"qk_norm": "whole", "norms_behind": True}, tensors=BEHIND, window=4096),
+    "olmo3": Type("Olmo3ForCausalLM", config={"qk_norm": "whole", "norms_behind": True}, tensors=BEHIND, window=4096, near=True),
     "smollm3": Type("SmolLM3ForCausalLM", "no_rope_layers no_rope_layer_interval", tied=True),
     "phi3": Type(
         "Phi3ForCausalLM",
@@ -242,6 +243,10 @@ OWN_CODE = {
 }
 
 
+# Paired decoders and models with a schedule of single blocks.
+DECODERS = TYPES | {"nemotron_h": Type("NemotronHForCausalLM", begin={"model.": "backbone."}, tensors={"embed": "backbone.embeddings.weight"})}
+
+
 def needed(c, key):
     if c.get(key) is None:
         raise Refused(f"config.json does not say {key}, and this tool does not guess it.")
@@ -261,7 +266,7 @@ def language_part(c):
     if len(said := {x[tie] for x in (c, inner) if x.get(tie) is not None}) > 1:
         raise Refused(f"config.json says both true and false for {tie}.")
     inner |= {tie: said.pop()} if said else {}
-    inside = {**rope_settings(inner), **inner}  # some authors write a setting of the rotation once more outside
+    inside = {**(inner.get("rope_parameters") or inner.get("rope_scaling") or {}), **inner}  # some authors write a setting of the rotation once more outside
     outside = unknown({k: v for k, v in c.items() if k != "text_config" and v != inside.get(k)}, set(whole.keys.split()) | SILENT | own_code(c))
     refuse_unknown(outside)
     if inner.get("model_type") not in TYPES:
@@ -275,7 +280,8 @@ def settled(c):
     if c.get("model_type") == "qwen3" and c.get("architectures") == [TYPES["relic"].name]:
         return {**c, "model_type": "relic"}
     if c.get("model_type") not in ("lfm2", "lfm3"):
-        return c
+        return scheduled(c)
+    check_schedule(c)
     c = dict(c)
     for own, usual in (("tie_embedding", "tie_word_embeddings"), ("block_ff_dim", "intermediate_size")):
         if (said := c.pop(own, None)) is not None:
@@ -296,7 +302,7 @@ def own_code(c):
 
 
 def unknown_type(kind):
-    return f"Models of the type {kind} are not supported; supported are {', '.join([*TYPES, *WHOLES])}."
+    return f"Models of the type {kind} are not supported; supported are {', '.join([*DECODERS, *WHOLES])}."
 
 
 def check_class(c, name):
@@ -331,6 +337,8 @@ def known_keys(c):
 
 def notes(c, whole):
     """Sentences for the user: what of the model is left out, and what was taken for a remark."""
+    if c["model_type"] == "nemotron_h":
+        return []
     found = [f"{k} = {json.dumps(v)[:60]}" for k, v in sorted(unknown(c, known_keys(c)).items())]
     told = f"config.json also holds {', '.join(found)}. This tool does not know that and takes it for a remark that changes nothing."
     again = f"The model runs its {c['num_hidden_layers']} layers {passes(c)} times. Here every pass counts as layers of its own; their weights are stored once."
@@ -362,6 +370,12 @@ def check(c):
 def rope_settings(c):
     """What config.json says about them: older files under rope_scaling, newer ones under rope_parameters."""
     old, new = (one_spelling(c.get(k) or {}) for k in ("rope_scaling", "rope_parameters"))
+    if c.get("model_type") == "ministral3":
+        for settings in (old, new):
+            if settings.pop("max_position_embeddings", None) not in (None, c.get("max_position_embeddings")):
+                raise Refused("The rotation and model lengths differ. Use matching values for max_position_embeddings in config.json.")
+        if not (old or new):
+            raise Refused("Ministral 3 needs explicit rotation settings. Use a config.json with rope_parameters or rope_scaling.")
     if old and new and any(k not in new or new[k] != v for k, v in old.items()):
         raise Refused("config.json describes the rotary positions twice, under rope_scaling and under rope_parameters, and not in the same way.")
     return new or old
@@ -398,11 +412,13 @@ def one_rotation(c, rope, width):
 
 
 def turned_share(c):
-    """The part of a head that the positions turn. Some types read it among the rotary settings, and there it has to be given."""
+    """The part of a head that the positions turn, given on its own or among the rotary settings."""
     key = "partial_rotary_factor"
     if key not in TYPES[c["model_type"]].rope:
         return c.get(key) or 1.0
-    said = {x for x in (c.get(key), rope_settings(c).get(key)) if x}
+    said = {x for x in (c.get(key), rope_settings(c).get(key)) if x is not None}
+    if not said and c["model_type"] == "qwen3_5_text":
+        return 0.25
     if len(said) != 1:
         raise Refused(f"config.json gives no single {key}, and this tool does not guess it.")
     return said.pop()
@@ -428,7 +444,7 @@ def mixed_layers(c):
 
 
 def window(c):
-    return c["sliding_window"] if "sliding_window" in c else TYPES[c["model_type"]].window
+    return active_window(c, TYPES[c["model_type"]].window)
 
 
 def near_layers(c, cache):
@@ -441,8 +457,10 @@ def near_layers(c, cache):
 
 def in_groups(turned, width):
     """How many numbers of a head turn. A graph for a GPU has no way to turn a part of a head but in groups of eight."""
+    if turned <= 0:
+        raise Refused("No part of the head would turn. Use a partial_rotary_factor that turns at least one group of eight.")
     if turned != width and turned % 8:
-        raise Refused(f"The positions turn {turned} of the {width} numbers of a head. This tool can only write that for a multiple of eight.")
+        raise Refused(f"The positions turn {turned} of the {width} numbers of a head. Choose a partial_rotary_factor that turns a multiple of eight.")
     return turned
 
 
@@ -451,6 +469,9 @@ def two_rotations(c, width):
     stays as it is. The author's code calls that `default` as well, the transformers library `proportional`."""
     rope = rope_settings(c)
     near, far = (one_spelling(rope.get(kind) or {}) for kind in ("sliding_attention", "full_attention"))
+    layers = tuple(i for i, kind in enumerate(kinds_of_layers(c)) if kind in WHOLE_TEXT)
+    if not layers and "sliding_attention" in rope:
+        return {"theta": one_rotation(c, near, width).base}, None
     share = far.pop("partial_rotary_factor", None)
     if set(rope) != {"sliding_attention", "full_attention"} or not share or near.get("partial_rotary_factor") not in (None, 1):
         raise Refused("config.json does not say for both kinds of layers how their heads turn (rope_parameters), and this tool does not guess it.")
@@ -459,7 +480,6 @@ def two_rotations(c, width):
     near, far = one_rotation(c, near, width), one_rotation(c, far, width)
     turns = frequencies(far.base, width)
     turns[in_groups(int(share * width), width) // 2 :] = 0
-    layers = tuple(i for i, kind in enumerate(kinds_of_layers(c)) if kind in WHOLE_TEXT)
     return {"theta": near.base, "frequencies": tuple(turns.tolist()), "frequency_layers": layers}, None
 
 
@@ -476,28 +496,11 @@ def rotation_fields(c, head_dim):
             raise Refused("Relic needs a positive finite number for rope_local_base_freq.")
         return {"theta": float(base), "frequencies": tuple(frequencies(far.base, head_dim).tolist()), "frequency_layers": layers}, far.longest
     turned = in_groups(int(head_dim * turned_share(c)), head_dim)
-    rope, layers = rope_settings(c), ()
-    if c["model_type"] == "olmo3":  # the layers with a window turn by the base alone, the others by what the settings say
-        if "full_attention" in rope or "sliding_attention" in rope:
-            near, rope = rope.get("sliding_attention") or {}, rope.get("full_attention") or {}
-            if one_rotation(c, near, turned) != one_rotation(c, {"rope_theta": rope.get("rope_theta")}, turned):
-                raise Refused("config.json scales the rotary positions of the layers with a window, which this tool does not know.")
+    if c["model_type"] == "olmo3":
         layers = tuple(i for i, kind in enumerate(kinds_of_layers(c)) if kind in WHOLE_TEXT)
-    r = one_rotation(c, rope, turned)
-    fields = {"theta": r.base, "frequencies": r.frequencies, "rope_gain": r.gain, "turned": 0 if turned == head_dim else turned}
-    return fields | ({"frequency_layers": layers} if r.frequencies else {}), r.longest
-
-
-def unturned_layers(c):
-    if c["model_type"] != "smollm3":
-        return ()
-    turns, every = c.get("no_rope_layers"), c.get("no_rope_layer_interval")
-    if not turns and not every:
-        raise Refused("config.json does not say which layers leave the positions out (no_rope_layers).")
-    turns = turns or [int((i + 1) % every != 0) for i in range(needed(c, "num_hidden_layers"))]
-    if len(turns) != c["num_hidden_layers"]:
-        raise Refused("no_rope_layers in config.json does not have one value for every layer.")
-    return tuple(i for i, turn in enumerate(turns) if not turn)
+        return olmo_rotations(c, layers, turned)
+    r = one_rotation(c, rope_settings(c), turned)
+    return {"theta": r.base, "frequencies": r.frequencies, "rope_gain": r.gain, "turned": 0 if turned == head_dim else turned}, r.longest
 
 
 # The whole
@@ -505,17 +508,14 @@ def unturned_layers(c):
 
 def passes(c):
     """How many times the model runs its layers."""
-    return needed(c, "num_loops") if "num_loops" in TYPES[c["model_type"]].keys.split() else 1
+    return needed(c, "num_loops") if "num_loops" in DECODERS[c["model_type"]].keys.split() else 1
 
 
 def limits(c, turn_limit):
     """[(positions, why no more)]"""
     found = [(needed(c, "max_position_embeddings"), "The model was made for {} positions")]
-    if window(c) and c.get("use_sliding_window") is not False:
-        if not TYPES[c["model_type"]].near:
-            found.append((window(c), "The model looks back over {} positions only"))
-    elif "sliding_attention" in (c.get("layer_types") or ()):
-        raise Refused("Some layers look back over a window (layer_types), but config.json does not say how long it is.")
+    if (length := window(c)) and not TYPES[c["model_type"]].near:
+        found.append((length, "The model looks back over {} positions only"))
     if turn_limit:
         found.append((turn_limit, "Behind {} positions the model turns its heads in another way"))
     return found
@@ -536,12 +536,19 @@ def without_doubles(config):
     """A cache whose length is no other size of the model. Many are 4,096 wide, and then the proof of the graph can not tell the two apart and has
     to run at full length, which takes ten times as long."""
     group = config.heads // config.kv_heads
-    sizes = other_sizes(config) | {group * tokens for tokens in (64, 256, 1024)}
+    sizes = other_sizes(config, proof=False) | {group * tokens for tokens in (64, 256, 1024)}
     return replace(config, cache=next((n for n in range(config.cache, 63, -64) if n not in sizes), config.cache))
 
 
 def to_config(c, context=None):
     """The Config for the graph writer. `context` is the number of tokens that the file shall have room for."""
+    if c.get("model_type") == "nemotron_h":
+        from .nemotron import config as nemotron_config
+
+        return nemotron_config(c, context)
+    if c.get("model_type") == "qwen3_5_moe_text":
+        return qwen_experts(c, context)
+    c = scheduled(c)
     check(c)
     t = TYPES[c["model_type"]]
     sizes = {ours: needed(c, theirs if c.get(theirs) is not None else t.same.get(theirs, theirs)) for ours, theirs in {**SIZES, **t.sizes}.items()}
@@ -553,16 +560,28 @@ def to_config(c, context=None):
         if c.get(key) not in (None, head_dim):
             raise Refused(f"config.json gives two sizes of a head (head_dim and {key}).")
     rotation, turn_limit = rotation_fields(c, head_dim)
-    cache = choose_context(context, limits(c, turn_limit))
+    bounds = limits(c, turn_limit)
+    cache = choose_context(context, bounds)
     scale = float(needed(c, "attention_multiplier")) if "attention_multiplier" in t.keys else 0.0
+    if "attention_multiplier" in t.keys and scale == 0:
+        raise Refused("This tool cannot write zero attention scaling. Use a checkpoint with a nonzero attention_multiplier.")
     own, sizes["layers"] = sizes["layers"], sizes["layers"] * passes(c)
     between = tuple(range(own - 1, sizes["layers"] - 1, own))
     kind, more = mixed_layers(c)
     try:
         config = kind(**sizes, head_dim=head_dim, cache=cache, q_scale=scale, unrotated=unturned_layers(c), norms_between=between, **rotation, **more, **near_layers(c, cache), **t.config)
-        if context in (config.kv_heads, config.head_dim):
-            raise Unusable(f"{context} is also a size of this model, and the test of the file could not tell the two apart. Take --context {context + 4}.")
-        return config if context else without_doubles(config)
+        if context is None:
+            config = without_doubles(config)
+        taken = config.kv_heads, config.head_dim
+        if config.cache not in taken:
+            return config
+        longest = min(bounds)[0]
+        for n in (config.cache + 4, config.cache - 4, config.cache + 8, config.cache - 8):
+            if 64 <= n <= longest and n not in taken:
+                if context is None:
+                    return replace(config, cache=n)
+                raise Unusable(f"The file check cannot distinguish context {context} from a model dimension. Take --context {n}.")
+        raise Unusable("No context fits this model and its file check. Use a checkpoint that allows a longer context.")
     except ValueError as e:
         raise Refused(f"config.json describes a decoder that this tool can not write: {e}.") from None
 
@@ -570,7 +589,10 @@ def to_config(c, context=None):
 def factors(c):
     """Granite multiplies the token vectors, what each part adds, and the scores. Here the weights carry these factors. The last matrix gets
     the factor of the token table, so that a table which serves as both is stored once, and the gain of the last norm makes up for it."""
-    if "residual_multiplier" not in TYPES[c["model_type"]].keys:
+    if "residual_multiplier" not in DECODERS[c["model_type"]].keys:
         return {}
     part, table = float(needed(c, "residual_multiplier")), float(needed(c, "embedding_multiplier"))
-    return {"embed": table, "head": table, "norm": 1 / (table * float(needed(c, "logits_scaling"))), "o": part, "down": part}
+    logits = float(needed(c, "logits_scaling"))
+    if not table or not logits:
+        raise Refused("Cannot scale the last norm. Use a checkpoint with nonzero embedding_multiplier and logits_scaling.")
+    return {"embed": table, "head": table, "norm": 1 / (table * logits), "o": part, "down": part}

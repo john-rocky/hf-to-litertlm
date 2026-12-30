@@ -16,7 +16,7 @@ from litert_lm_builder import tflite_schema_py_generated as tfl
 
 from .errors import Refused, Unusable
 from .fields import Place, chosen, content, known, numbers, open_graph, readers, schema
-from .folded import TURN, Parts
+from .folded import TURN, Parts, tensor_name
 from .forms import version
 from .pack import MADE, notes_about_model
 from .skim import EFFECTS, MOE, NAMES
@@ -127,12 +127,13 @@ class Comparison:
             if a not in pairs and b not in back:
                 pairs[a], back[b] = b, a  # first, because the scales of a tensor may be a tensor themselves
                 x, y = self.tensor(old_tensors[a], a in states), self.tensor(new_tensors[b])
+                label = tensor_name(old_tensors, a)
                 if x[0] != y[0]:
-                    self.differ(f"the tensor {old_tensors[a].Name().decode()} in {where}")
+                    self.differ(f"{label} in {where}")
                 if len(x[1]) != len(y[1]) or not all(pair(m, n) for m, n in zip(x[1], y[1])):
-                    self.differ(f"the scales of {old_tensors[a].Name().decode()} in {where}")
-                self.constant(old_tensors[a].Buffer(), new_tensors[b].Buffer(), old_tensors[a].Name().decode())
-                self.weight(old_tensors[a].ExternalBuffer(), new_tensors[b].ExternalBuffer(), old_tensors[a].Name().decode())
+                    self.differ(f"the scales of {label} in {where}")
+                self.constant(old_tensors[a].Buffer(), new_tensors[b].Buffer(), label)
+                self.weight(old_tensors[a].ExternalBuffer(), new_tensors[b].ExternalBuffer(), label)
             return pairs.get(a) == b and back.get(b) == a
 
         def all_pair(a, b, what):
@@ -159,7 +160,7 @@ class Comparison:
         cut, remade = ({t for k in some for t in numbers(ops[k], "Outputs")} for some, ops in ((claim.gone, before), (claim.added, after)))
         for a, b in pairs.items():
             if (a in cut or b in remade) and values.get(b) != a:  # what stays reads something that nobody makes any more, or another thing
-                self.differ(f"the tensor {old_tensors[a].Name().decode()} in {where} is made by another operator, or by none")
+                self.differ(f"{tensor_name(old_tensors, a)} in {where} is made by another operator, or by none")
         if claim.added:
             self.in_order(new, new_tensors, after, where)
         if self.tidy:
@@ -378,8 +379,13 @@ def compare_files(old, new, graph_of, claims, changed_notes={}, runtime="", *, c
     """`old` and `new` are open Containers, graph_of(container) the section with the edited graph, changed_notes what the header says about
     that section in place of the old notes. `runtime` is the release that the new file asks for, where an edit
     needs a later one. Everything else has to be equal."""
+    from .line_ends import KIND, only_line_ends
+    from .origin import NAME, named_model
+
     of_the_file = "uuid", "creation_timestamp", *MADE  # these do not speak of the model
     notes = [{k: v for k, v in c.system.items() if k not in of_the_file} for c in (old, new)]
+    if NAME in notes[1] and (named := named_model(old.system)):
+        notes[0][NAME] = "@".join(filter(None, named))
     sections = old.sections, new.sections
     if checked_embedder:
         from .check_embedder import is_embedder
@@ -397,6 +403,8 @@ def compare_files(old, new, graph_of, claims, changed_notes={}, runtime="", *, c
             raise Refused(f"The section {a.kind} of the new file is not described as in the old one.")
         # Weights that only the edited graph reads may lie in other places. They are compared one by one, with the graph.
         if a is changed[0] or a.kind == "TFLiteWeights" and readers(old, a) == [changed[0]]:
+            continue
+        if a.kind == KIND and old.data(a) != new.data(b) and only_line_ends(old.data(a), new.data(b)):
             continue
         if digest(old, a) != digest(new, b) and not (runtime and a.kind == ABOUT and only_later(old.data(a), new.data(b), a.number, runtime)):
             raise Refused(f"The section {a.kind} of the new file is not that of the old one.")

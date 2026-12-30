@@ -11,6 +11,7 @@ from tempfile import TemporaryDirectory
 
 import numpy as np
 
+from . import progress
 from .check_embedder import check_embedder, is_embedder
 from .container import Container
 from .embedder import EMBEDDER, equal, same_numbers
@@ -18,9 +19,10 @@ from .errors import Refused, Unusable
 from .find_model import find_model
 from .inplace import find_decoder
 from .old_graph import constant
-from .pack import need_room
+from .pack import need_room, packed_scales, scale_layout
 from .quantize import Rounded
 from .read_hf import read_head
+from .report import scheme
 from .stored import StoredMatrix
 from .weight_map import opened
 
@@ -119,18 +121,20 @@ def verify_old(head, weight):
 
 def verify_new(matrix, rounded):
     """Read back both nibbles independently and compare every scale, even in an all-zero block."""
-    if matrix.shape != rounded.shape or (matrix.bits, matrix.block, matrix.scale_bits) != (4, 32, 16):
+    if matrix.shape != rounded.shape or (matrix.bits, matrix.block, matrix.scale_bits) != (4, *scale_layout(rounded)):
+        if not scale_layout(rounded)[0]:
+            raise Refused("The output matrix needs four bits and one FLOAT32 scale per row.")
         raise Refused("The output matrix needs four bits and one FLOAT16 scale for every 32 numbers.")
     worst = 0.0
     for run in rounded.runs(0, matrix.shape[0]):
         data = matrix.codes(*run)
-        if matrix.scales(*run) != rounded.scales(*run):
+        if matrix.scales(*run) != packed_scales(rounded, *run):
             raise Refused(f"The output matrix has a wrong scale in the rows starting at {run[0]}.")
         if data != rounded.round_run(run):
             raise Refused(f"The output matrix has a wrong code in the rows starting at {run[0]}.")
         pairs = np.frombuffer(data, "i1")
         codes = np.stack(((pairs << 4) >> 4, pairs >> 4), axis=1).reshape(-1, 32)
-        scales = np.frombuffer(matrix.scales(*run), "<f2").astype("f8").reshape(-1, 1)
+        scales = np.frombuffer(matrix.scales(*run), "<f2" if matrix.block else "<f4").astype("f8").reshape(-1, 1)
         steps = np.abs(rounded.weights.rows(*run).reshape(-1, 32) / scales - codes)
         if not steps.max() <= 0.5:
             raise Refused("A number of the new matrix differs from the original by more than half a step.")
@@ -143,6 +147,7 @@ class Change:
         """`keep` leaves a token table with the same numbers as it is, and gives the products a matrix of their own."""
         from .int2 import in_container
 
+        progress.step("reading the old file")
         self.container = Container(old)
         head, products, lookups = locate(self.container)
         if head.bits == 4:
@@ -150,9 +155,12 @@ class Change:
         if in_container(self.container):
             raise Refused("--form head.int4 cannot use an input with INT2 tensors. Use a finished file without INT2 tensors or omit both --form head.int4 and --original.")
         self.original = original
+        progress.step("finding the original model")
         self.source = find_model(original, head=True)
+        progress.step("reading the checkpoint")
         weight = read_head(self.source, head.shape)
         self.rounded = Rounded(weight, 4, pool, 32, "bounded")
+        progress.step("checking the output matrix and token table")
         verify_old(head, weight)
         # Several signatures may give a single range of bytes different tensor numbers.
         seen = {}
@@ -172,8 +180,9 @@ class Change:
         if self.tied:
             self.targets.update(tied)
         self.embedder_tables = {k: m for k, m in tied.items() if self.tied and is_embedder(k[0])}
+        block, scale_bits = scale_layout(self.rounded)
         self.details = {"original": self.source.as_dict(), "tensor": weight.name, "shape": list(head.shape), "tied": self.tied, "table_kept": bool(self.kept),
-                        "old_margin_in_steps": MARGIN, "bits": 4, "block": 32, "scale_bits": 16}
+                        "old_margin_in_steps": MARGIN, "bits": 4, "block": block, "scale_bits": scale_bits}
         self.reference = None
 
     def write_reference(self, folder):
@@ -181,7 +190,9 @@ class Change:
 
         self.reference = Path(folder) / "reference.litertlm"
         need_room(self.reference, self.container.source.size)
+        progress.step("checking the old file hashes")
         self.hashes = self.container.check_hashes()
+        progress.step("writing the reference file")
         write_reference(self.reference, self.container, self.targets, self.rounded, self.kept.values())
 
     def check(self, path):
@@ -195,9 +206,14 @@ class Change:
             if not matches(head, m):
                 raise Refused("The new graphs do not read one INT4 output matrix with the same scales.")
             q = m.tensor.quantization
-            if not q or not m.block or q.table(5).number(1) != -1:
+            if not self.details["block"]:
+                if not q or m.block or q.number(4, "B") or q.vector(3)[1] != m.shape[0]:
+                    raise Refused("The INT4 output matrix needs row scales and zero points of zero.")
+            elif not q or not m.block or q.table(5).number(1) != -1:
                 raise Refused("The INT4 output matrix must have block scales without zero points.")
         for (section, i, _), m in (products | (lookups if self.tied else {})).items():
+            if not m.block:
+                continue
             index = m.tensor.quantization.table(5).number(0)
             if m.tensor.model.graph(i).tensors[index].shape != (head.shape[0], head.shape[1] // 32):
                 raise Refused("The output matrix has the wrong shape for its scales.")
@@ -226,14 +242,14 @@ class Change:
     def describe(self, report):
         report |= {"changed": True, "why_not": None, "head": self.details}
         report["asked_for"] = [*report["asked_for"], FORM]
-        report["warnings"] = [*report["warnings"], WARNING]
+        report["warnings"] = [*report["warnings"], WARNING if self.details["block"] else WARNING.replace("blockwise ", "")]
         report["needs"]["reference_bytes"] = self.container.source.size
         matrices = "the output matrix and its tied token table" if self.tied else "the output matrix"
         table = " The token table keeps its numbers, so the file holds both." if self.kept else ""
         what = f"Write {matrices} in INT4 from the original weights.{table}"
         for name in ("head", "embed") if self.tied else ("head",):
             report.setdefault("bits", {})[name] = 4
-            report.setdefault("weights", {})[name] = "4 bits, a scale for 32 numbers"
+            report.setdefault("weights", {})[name] = scheme(self.rounded)
         if report["taken"]:
             report["rewrite"] = "whole"
             report["form"] = {name: parts | {"head": "int4"} for name, parts in report["form"].items()}
@@ -253,7 +269,6 @@ def table_kept(new):
         return False  # the test names the fault of that file in its own words
 
 
-@contextmanager
 def prepared(a):
     """Validate the pair of options before opening any output, including the report."""
     original = getattr(a, "original", None)
@@ -269,6 +284,11 @@ def prepared(a):
     if a.command == "file" and a.old.startswith("https://"):
         raise Unusable("The command file needs a local copy of the old file.")
     a.form = [name for name in a.form if name != FORM]
+    return _prepare(a, original)
+
+
+@contextmanager
+def _prepare(a, original):
     with ThreadPoolExecutor(getattr(a, "threads", 8)) as pool:
         keep = table_kept(a.new) if a.command == "test" else a.keep_table
         a.change = Change(a.file if a.command == "look" else a.old, original, pool, keep)
@@ -313,6 +333,7 @@ def checks_for(change, original, reference, new):
         if pair:
             slots = min(reference.decoder.slots(), new.decoder.slots())
             for backend in ("cpu", "gpu") if gpu else ("cpu",):
+                progress.step("checking answers against the old file")
                 yield "answers", compare_answers(original, new.path, slots, backend, threads, changed=True)
 
     return lines, new.only_on_a_gpu or bool(pair and pair[1])

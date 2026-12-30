@@ -24,7 +24,8 @@ bring less there, or nothing; that was not timed, and phones were not. The numbe
 WebGPU, which is what it uses on a Mac (ML Drift, ml_drift/common/kernels/fully_connected.cc, GetWorkGroupSize and the loop over src_groups)."""
 import math
 
-from .quantize import weights_per_scale
+from .errors import Refused
+from .quantize import FINE, KEPT, weights_per_scale
 
 SIZES = 128, 64, 32
 CORES = 40  # of the largest GPU of a Mac laptop
@@ -80,7 +81,18 @@ def by_matrix(scales, output, c):
     `output` is the word for the output matrix and the token table: a number, or row."""
     linear = c.linear_heads * c.linear_value if c.linear_heads else 0  # the width of what a linear attention gives to `o`
     whole = {"q k v channel_gate": ((c.heads + 2 * c.kv_heads) * c.head_dim, c.hidden), "gate up": (2 * c.ffn, c.hidden), "o": (c.hidden, math.gcd(c.heads * c.head_dim, linear)), "down": (c.hidden, c.ffn)}
-    if c.linear_heads:
+    if getattr(c, "blocks", ()):
+        whole = {"up": (c.ffn, c.hidden), "down": (c.hidden, c.ffn)}
+        widths = []
+        if "*" in c.blocks:
+            whole["q k v"] = c.joined, c.hidden
+            widths.append(c.heads * c.head_dim)
+        if c.mamba_heads:
+            widths.append(c.mamba_heads * c.mamba_width)
+            whole["channels z dt"] = widths[-1] + c.channels + c.mamba_heads, c.hidden
+        if widths:
+            whole["o"] = c.hidden, math.gcd(*widths)
+    elif c.linear_heads:
         whole["channels z"] = c.channels, c.hidden
     elif c.conv_layers:
         whole["abc"] = 3 * c.hidden, c.hidden
@@ -89,6 +101,42 @@ def by_matrix(scales, output, c):
     if scales == "spread":  # a spread hidden state needs one scale a row alone in what reads it, see spread.py
         made |= {role: 0 for role in made if role not in ("o", "down")}
     return made | dict.fromkeys(("head", "embed"), 0 if output == "row" else largest(c.hidden, int(output or FINEST)))
+
+
+def scale_bytes(shapes, scales):
+    total = 0
+    for name, (rows, width) in shapes.items():
+        block = weights_per_scale(scales, name)
+        total += rows * (2 * (width // block) if block and block != width else 4)
+    return total
+
+
+def check_size(c, shapes, passes, tied, a):
+    """Only distinct four-bit matrices. Signatures, repeated layers and a tied table share their scales."""
+    matrices = {}
+    for name, shape in shapes.items():
+        layer, _, role = name.rpartition(".")
+        if len(shape) != 2 or role in (*KEPT, *FINE, "filter", "back") or layer and int(layer) >= c.layers // passes:
+            continue
+        if name == "embed" and (a.table != 4 or tied) or name == "head" and a.output_bits != 4:
+            continue
+        matrices[name] = shape
+    size = scale_bytes(matrices, a.scales)
+    limit = 2**31
+    if size < limit:
+        return
+    reason = f"The scales alone need {size:,} bytes. The graph cannot exceed 2 GiB."
+    for choice, output in (("128", a.output_scales), ("128", "128"), ("128", "row"), ("row", a.output_scales), ("row", "row")):
+        text = "--rounding text " if "row" in (choice, output) else ""
+        proposed = matrices
+        if text and not tied and getattr(a, "table_for_text", a.table) == 4:
+            proposed = matrices | {"embed": shapes["embed"]}
+        if output != a.output_scales and not ("head" in proposed or "embed" in proposed):
+            continue
+        if scale_bytes(proposed, by_matrix(choice, output, c)) < limit:
+            ends = f" --output-scales {output}" if output != a.output_scales else ""
+            raise Refused(f"{reason} Try {text}--scales {choice}{ends}.")
+    raise Refused(f"{reason} Even one scale per row is too many. Choose a smaller model.")
 
 
 def in_words(scales, table=4, output=4):

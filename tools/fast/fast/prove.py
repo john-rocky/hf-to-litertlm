@@ -55,7 +55,7 @@ class Weights:
             rows, columns = self.shapes[name]
             size = SMALL if name == "embed" or name.endswith((".o", ".down", ".mo")) else self.on_q if name.endswith(self.holds_q) else 1.0
             size *= self.low.get(name, 1.0)
-            gate = name.endswith((".head_gate", ".shared_gate", ".a", ".b"))
+            gate = name.endswith((".head_gate", ".shared_gate", ".a", ".b", ".dt"))
             self.made[name] = gain(name, columns) * size if rows == 1 and not gate else StandIn(name, (rows, columns), size)
         return self.made[name]
 
@@ -84,6 +84,35 @@ def keeping_history(plain, c, start):
             yield rows[start:].copy(), *rest
         else:
             yield result
+
+
+class References:
+    """Completed plain runs belonging to one set of stand-ins, local to a proof.
+
+    Only the graph-independent side is saved. Charge the entire backing array
+    for a view and keep at most 384 MiB of arrays and keys per process.
+    """
+
+    def __init__(self, weights):
+        self.weights = weights
+        self.entries = {}
+        self.left = 384 << 20
+
+    def save(self, key, layers, sizes):
+        def space(x):
+            if isinstance(x, tuple):
+                return sum(map(space, x))
+            while isinstance(x.base, np.ndarray):
+                x = x.base
+            return x.nbytes
+
+        size = sum(map(space, layers)) + sum(len(x) for x in key if isinstance(x, bytes))
+        if size > 384 << 20:
+            return
+        while size > self.left:
+            self.left += self.entries.pop(next(iter(self.entries)))[0]
+        self.entries[key] = size, layers, sizes.copy()
+        self.left -= size
 
 
 def prompt_tokens(signature, c, count):
@@ -172,7 +201,7 @@ def matrix_order(x, c, fused):
     return x.swapaxes(-1, -2) if c.mamba_heads and not fused else x
 
 
-def prove(signature, config, weights, stand_in, start, kernels=None, limit=LIMIT, hidden=-np.inf, used=False, full=False, front=None):
+def prove(signature, config, weights, stand_in, start, kernels=None, limit=LIMIT, hidden=-np.inf, used=False, full=False, front=None, references=None):
     """Compares one signature with the reference; its tokens begin at position `start`. Returns the largest difference.
 
     The position may lie behind the end of the cache. The tokens are then written into its last slots, as DYNAMIC_UPDATE_SLICE does.
@@ -214,11 +243,26 @@ def prove(signature, config, weights, stand_in, start, kernels=None, limit=LIMIT
         "embeddings": random("embeddings", (t, c.input_width or c.hidden)) * SMALL,
         "tokens": prompt_tokens(signature, c, t)[0],
     }
-    h = weights("embed").take(given["tokens"]) if "tokens" in signature.inputs else given["embeddings"]
-    h, handed = front.values(h, positions) if front else (h, {})
-    plain = decoder(c, weights, h, positions, slots, allowed, before.keys, before.values, hidden, outside, history=before.history, last_only=True, **handed)
-    plain = progress.counted(keeping_history(plain, c, t), c.layers, "layer")
-    layers, lazy = [], c.linear_heads and signature.graph.model.unsure
+    tokens = "tokens" in signature.inputs
+    key = saved = None
+    if references is not None and references.weights is weights and front is None:
+        # Embeddings are drawn deterministically by shape. The effective mask,
+        # including the low-slot challenge, matters even at identical positions.
+        key = (c, limit, hidden, outside, positions.tobytes(), slots.tobytes(), low,
+               None if alone is None else alone.tobytes(), np.packbits(allowed).tobytes(),
+               given["tokens"].tobytes() if tokens else None)
+        saved = references.entries.get(key)
+    lazy = c.linear_heads and signature.graph.model.unsure
+    if saved is not None:
+        _, layers, scales = saved
+        before.sizes.update(scales)
+    else:
+        h = weights("embed").take(given["tokens"]) if tokens else given["embeddings"]
+        h, handed = front.values(h, positions) if front else (h, {})
+        plain = decoder(c, weights, h, positions, slots, allowed, before.keys, before.values, hidden, outside,
+                        history=before.history, last_only=True, proof=True, **handed)
+        plain = progress.counted(keeping_history(plain, c, t), c.layers, "layer")
+        layers = []
 
     def through(i):
         """A trial cache length can make a reshape ambiguous in the very first attention.
@@ -226,6 +270,8 @@ def prove(signature, config, weights, stand_in, start, kernels=None, limit=LIMIT
         if i >= len(layers):
             progress.part(f"{signature.name}, the plain decoder")
             layers.extend(plain if i == c.layers else islice(plain, i + 1 - len(layers)))
+            if key is not None and len(layers) == c.layers + 1:
+                references.save(key, layers, before.sizes)
             progress.part(signature.name)
 
     fused = c.mamba_heads and signature.inputs[c.states(c.conv_layers[0])[0]].shape[1] == 3

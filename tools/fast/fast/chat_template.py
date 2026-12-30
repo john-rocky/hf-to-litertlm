@@ -162,6 +162,7 @@ class Chat:
     def __init__(self, template, special, kind="generic_model"):
         template = re.sub("\r\n?", "\n", template)  # as the library reads it; the runtime would write the \r
         self.author, self.special, self.start = template, special, special.get("bos_token", "")
+        self.media = []
         self.as_parts = needs_parts(template, special)
         env = compiled(template).environment
         names = jinja2.meta.find_undeclared_variables(env.parse(without_marks(template)))
@@ -182,7 +183,8 @@ class Chat:
         # A start token in metadata precedes every prompt, even one with a system message.
         self.begins = False
         if self.start and plain.startswith(self.start) and not self.prompt([USER], bos_token="").startswith(self.start):
-            self.begins = all(text.startswith(self.start) for *_, text in self.cases(every=True))
+            starts = TALKS | {"an assistant first": [ASSISTANT, USER], "an assistant alone": [ASSISTANT]}
+            self.begins = all(text.startswith(self.start) for *_, text in self.cases(starts, every=True))
         starts_again = self.begins and self.start_comes_again()
         self.thought = marks_of_thought(template, thinking)
         named = "".join(f"{{%- set {k} = {json.dumps(v, ensure_ascii=False)} -%}}\n" for k, v in special.items() if k in template and (k != "bos_token" or starts_again or not self.begins))
@@ -250,19 +252,16 @@ class Chat:
         self.unrepaired = self.template = front + body
         question = self.second_question_fails() and self.opening([USER, ASSISTANT], ANSWER, AGAIN)
         result = self.calls and self.stops_behind([USER], call(FIRST), RESULT) and self.opening([USER, call(FIRST)], self.calls.end, RESULT)
-        lines = []
-        for pattern, opening in ((BEHIND_CALL, result), (BEHIND_ANSWER, question)):
-            content = json.dumps(NEXT)
-            if self.as_parts:
-                if pattern == BEHIND_CALL:
-                    content = f"[dict(type='tool_response', name={CALL_NAME}, response={content})]"
-                else:
-                    content = f"[dict(type='text', text={content})]"
-            lines.append(pattern % (json.dumps(opening + NEXT, ensure_ascii=False), content) if opening else "")
-        if question or result:
-            inside = f"{{%- if (messages | last).tool_calls -%}}{lines[0]}{{%- else -%}}{lines[1]}{{%- endif -%}}" if self.calls else lines[1]
-            return front + OPEN_END % (inside, body.removesuffix("\n"))
-        return self.template
+        if not (question or result):
+            return self.template
+        text = json.dumps(NEXT)
+        user = f"[dict(type='text', text={text})]" if self.as_parts else text
+        tool = f"[dict(type='tool_response', name={CALL_NAME}, response={text})]" if self.as_parts else text
+        inside = BEHIND_ANSWER % (json.dumps(question + NEXT, ensure_ascii=False), user) if question else ""
+        if self.calls:
+            line = BEHIND_CALL % (json.dumps(result + NEXT, ensure_ascii=False), tool) if result else ""
+            inside = f"{{%- if (messages | last).tool_calls -%}}{line}{{%- else -%}}{inside}{{%- endif -%}}"
+        return front + OPEN_END % (inside, body.removesuffix("\n"))
 
     def prompt(self, messages, **context):
         """Render the source with normalized input and defaults."""
@@ -329,18 +328,34 @@ class Chat:
         text = self.prompt(messages, **context)
         return text.removeprefix(self.start) if self.begins else text
 
-    def cases(self, talks=TALKS, every=False, **given):
+    def check_part(self, what, messages, context, kind, number, counts):
+        advice = "Give a compatible template with --template FILE."
+        try:
+            wanted = self.expected(messages, **context)
+            got = render(self.template, parts(messages), add_generation_prompt=True, **context)
+        except (TemplateError, ValueError, LookupError, ArithmeticError) as error:
+            raise Refused(f"The chat template cannot write {what}. It says “{error}”. {advice}") from None
+        found = counts(got)
+        if found[kind] < number:
+            raise Refused(f"The new chat template loses an {kind} placeholder in {what}. {advice}")
+        if found[kind] != number or sum(found.values()) != number:
+            raise Refused(f"The new chat template writes extra placeholders in {what}. {advice}")
+        if got != wanted:
+            raise Refused(f"The new prompt differs from the author's for {what}. {advice}")
+        self.media.append((what, messages, context, wanted))
+
+    def cases(self, talks=None, every=False, **given):
         """[(what it is, messages, context, prompt)] for every conversation that the author's template takes. `every`: with the switch for the thoughts
         turned both ways, also where a question alone does not show it."""
         found = []
-        for what, messages in talks.items():
+        for what, messages in (TALKS if talks is None else talks).items():
             for context in SWITCHES if every or self.can_think else ({},):
                 name = what if not context else f"{what}, thinking {'on' if context['enable_thinking'] else 'off'}"
                 try:
                     found.append((name, messages, context | given, self.expected(messages, **context, **given)))
                 except TemplateError:
                     continue
-        return found
+        return found + self.media if talks is None else found
 
     def tool_cases(self, every=False):
         """The same for conversations with a tool, where the tool is in the prompt: a template can leave it out, always or in one way of thinking.
@@ -387,21 +402,28 @@ class Chat:
         return self.stops_behind([USER], ASSISTANT, AGAIN)
 
     def stops_behind(self, talk, answer, follow):
-        """Return true if rendering fails, the first rendering omits the answer, or the continued rendering does not start with the first.
-        For tool calls, check for the tool name in place of the answer text.
-
-        The runtime takes the thoughts out of an answer and gives them to the template apart. Many templates write them for the last answer only."""
+        """The runtime must be able to continue from the completed answer, with or without thoughts."""
         shown = NAME if "tool_calls" in answer else ANSWER
+        result = "739152846" if follow["role"] == "tool" else ""
+        if result:
+            follow = follow | {"content": json.dumps({"sky": result})}
         given = {"tools": [TOOL]} if any("tool_calls" in m for m in (*talk, answer)) else {}
-        for thoughts, context in product(({}, A_THOUGHT) if self.thought else ({},), SWITCHES):
+        # A header inferred from question two can change with the turn number or a system message.
+        earlier = [[]]
+        if NEXT in self.template:
+            earlier = [system + [USER, ASSISTANT | {"content": "Paris."}] * n for system, n in product(([], [SYSTEM]), range(4))]
+        for history, thoughts, context in product(earlier, ({}, A_THOUGHT) if self.thought else ({},), SWITCHES):
+            messages = [*history, *talk, answer | thoughts]
             try:
-                before = render(self.template, parts([*talk, answer | thoughts]), add_generation_prompt=False, **context, **given)
-                after = render(self.template, parts([*talk, answer | thoughts, follow]), add_generation_prompt=True, **context, **given)
+                before = render(self.template, parts(messages), add_generation_prompt=False, **context, **given)
+                after = render(self.template, parts([*messages, follow]), add_generation_prompt=True, **context, **given)
             except TemplateError:
+                if history and self.refuses([*messages, follow], add_generation_prompt=True, **context, **given):
+                    continue
                 if context and self.refuses([USER], add_generation_prompt=True, **context, **given):
                     continue
                 return True
-            if shown not in before or not after.startswith(before):
+            if shown not in before or NEXT in before or not after.startswith(before) or (result and result not in after[len(before):]):
                 return True
         return False
 

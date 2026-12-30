@@ -2,7 +2,9 @@
 reaches is named. Small random models, no download; about half a minute.
 
     python -m unittest tests.test_prompt_graphs        or        python tests/test_prompt_graphs.py"""
+import contextlib
 import importlib.util
+import io
 import json
 import random
 import subprocess
@@ -20,9 +22,9 @@ import tiny_file  # noqa: E402
 from litert_lm_builder import tflite_schema_py_generated as tfl  # noqa: E402
 from test_inplace import weights_inside  # noqa: E402
 
-from fast import check_answers, run_inplace  # noqa: E402
+from fast import answer_tasks, check_answers, check_original, prompt_graphs, run_inplace  # noqa: E402
 from fast.errors import Refused  # noqa: E402
-from fast.prompt_graphs import AFTER, called, left_out, not_reached, opened, room_for, sizes_of, text_of  # noqa: E402
+from fast.prompt_graphs import AFTER, Pace, called, left_out, not_reached, opened, room_for, sizes_of, text_of  # noqa: E402
 
 HAS_RUNTIME = importlib.util.find_spec("litert_lm") is not None
 NAMES = lambda *sizes: {f"prefill_{n}": n for n in sizes}
@@ -140,6 +142,68 @@ class InPlace(unittest.TestCase):
         self.assertTrue(line["what"].endswith(not_reached(["prefill_2048"])))
 
 
+class Slow(unittest.TestCase):
+    """The runtime restarts its ten-minute clock after each graph."""
+
+    def test_one_run_at_a_time(self):
+        pace = Pace(NAMES(128, 1024), 2048)
+        pace.note(100, 90)
+        self.assertFalse(pace.too_slow(924))
+        self.assertTrue(pace.too_slow(1024))
+        pace.note(924, 720)
+        self.assertFalse(pace.too_slow(256))
+        self.assertTrue(pace.too_slow(1025))
+
+    def test_start_token_selects_the_larger_graph(self):
+        for start in (0, 1):
+            runtime = mock.MagicMock()
+            engine = runtime.Engine.return_value.__enter__.return_value
+            engine.tokenize.side_effect = lambda text: range(255 if text == "number" else 10)
+            session = engine.create_session.return_value.__enter__.return_value
+            session.get_benchmark_info.return_value.last_prefill_token_count = 10 + start
+            session.run_decode.return_value.texts = ["answer"]
+            with (mock.patch.dict(sys.modules, litert_lm=runtime), contextlib.redirect_stdout(io.StringIO()) as out,
+                  mock.patch.object(answer_tasks, "sizes_of", return_value=(NAMES(256, 64), 512)),
+                  mock.patch.object(answer_tasks, "text_with_number", return_value="number"),
+                  mock.patch.object(answer_tasks, "left_out", return_value=[]),
+                  mock.patch.object(answer_tasks, "time", monotonic=mock.Mock(side_effect=[0, 160, 160, 320]))):
+                answer_tasks.main("new", 512, "cpu", 1, "04", "null")
+            rows = list(map(json.loads, out.getvalue().splitlines()))
+            self.assertEqual(rows[1].get(answer_tasks.TOO_SLOW), "4" if start else None)
+            self.assertEqual(session.run_prefill.call_count, 1 if start else 2)
+
+    def test_pace(self):
+        pace = Pace({"a": 1024, "b": 128, "c": 16, "too large": 4096}, 2048)
+        self.assertEqual([pace.work(n) for n in (0, 5, 16, 17, 130, 924, 1100)], [0, 16, 16, 32, 144, 928, 1024 + 80])
+        self.assertFalse(pace.too_slow(1024))
+        pace.note(500, 200.)  # 512 places
+        pace.note(5, 60.)  # a short prompt says less about a long one
+        self.assertEqual((pace.places, pace.too_slow(1024), pace.too_slow(1100)), (512, False, False))
+        pace.note(500, 260.)
+        self.assertTrue(pace.too_slow(1024))
+        self.assertFalse(Pace({}, 512).too_slow(9999))
+
+    @unittest.skipUnless(HAS_RUNTIME, "needs litert-lm")
+    def test_long_prompts_are_left_out(self):
+        path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "a.litertlm"
+        tiny_file.write_tiny_file(path, cache=4096, prompts=(1024, 256, 64, 4))
+        said = io.StringIO()
+        with mock.patch.object(prompt_graphs, "PATIENCE", 0), contextlib.redirect_stdout(said):
+            answer_tasks.main(str(path), 1024, "cpu", 2, answer_tasks.ALL, "null")
+        done = subprocess.CompletedProcess([], 0, said.getvalue(), "")
+        with mock.patch("fast.check_answers._run_process", return_value=done):
+            line = check_original.judge_answers(path, 2)
+            both = check_answers.compare_answers("old", "new", 4096, "cpu", 2)
+        for found in line, both:
+            self.assertTrue(found.passed or found is both, found.sentence)
+            self.assertIn("; 3 of the tasks and the prompt graphs ", found.sentence)
+            self.assertIn("left out, because this machine would need longer for one step of a prompt of that length than the 10 minutes after which LiteRT-LM gives up", found.sentence)
+            self.assertEqual(len(found.details["tasks"]), 4)
+            self.assertEqual(found.details["too_slow"][:3], ["a number behind 100 tokens", "a number in half the context", "a number in the whole context"])
+            self.assertIn("prefill_1024", found.details["too_slow"])
+            self.assertNotIn("prefill_1024", found.details["graphs_not_called"])
+
+
 class Anew(unittest.TestCase):
     """The small tasks for a file that was written anew: words are compared there, not bits."""
 
@@ -150,9 +214,35 @@ class Anew(unittest.TestCase):
             with self.subTest(sizes, cache=cache):
                 path.unlink(missing_ok=True)
                 tiny_file.write_tiny_file(path, cache=cache, prompts=sizes)
-                found, silent, too_long, _ = check_answers.answers(path, threads=2)
-                self.assertEqual(too_long, [])
+                found, silent, too_long, slow, _ = check_answers.answers(path, threads=2)
+                self.assertEqual((too_long, slow), ([], ([], [])))
                 self.assertEqual(([task for task, *_ in found][7:], silent), ([check_answers.THROUGH + name for name in more], missing))
+
+    def test_old_graph_left_out_only_with_a_reason(self):
+        graph = "prefill_1024"
+        task = check_answers.THROUGH + graph
+        for slow in ([], [graph]):
+            wanted = [[graph, 1024, 1089]]
+
+            def run(command, **kwargs):
+                tasks, graphs = command[-2:]
+                rows = [{"task": f"ordinary {n}", "right": n != "0", "text": "answer"} for n in tasks]
+                if Path(command[3]).name == "new":
+                    rows.append({"task": task, "graph": graph, "right": False, "text": "no"})
+                    rows.append({check_answers.GRAPHS: {"asked": wanted, "not_reached": []}})
+                else:
+                    self.assertEqual((tasks, json.loads(graphs)), ("0", wanted))
+                    rows.append({check_answers.GRAPHS: {"asked": [], "not_reached": [], check_answers.TOO_SLOW: slow}})
+                return subprocess.CompletedProcess(command, 0, "\n".join(map(json.dumps, rows)), "")
+
+            with mock.patch.object(check_answers, "_run_process", side_effect=run):
+                line = check_answers.compare_answers("old", "new", 2048, "cpu", 1)
+            self.assertEqual(line.passed, bool(slow), line)
+            if slow:
+                self.assertEqual(line.details["old_left_out"], [task])
+                self.assertEqual([entry["task"] for entry in line.details["tasks"]], [f"ordinary {n}" for n in check_answers.ALL])
+            else:
+                self.assertIn("did not answer", line.sentence)
 
     def test_the_old_file_is_asked_the_same(self):
         """The old file copies and scores the numbers through the same graphs."""

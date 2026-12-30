@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 
 from . import __version__, embedder, forms, precision, prompt_lengths
-from .pack import RUN, notes_about_model, oldest_runtime
+from .pack import RUN, notes_about_model, oldest_runtime, packed_scales, scale_layout
 from .read_lm import loses_length
 
 ROLES = "0.q", "0.head_gate", "0.o", "0.gate", "0.down", "back", "head", "embed"
@@ -49,7 +49,7 @@ def describe(plan):
         conv = f"{c.conv_layers[0]}."
         names = first + "q", first + "head_gate", conv + "abc", conv + "filter", *ROLES[2:]
         if c.mamba_heads:
-            names = first + "q", conv + "mamba", conv + "filter", *ROLES[2:]
+            names = first + "q", conv + ("channels" if c.blocks else "mamba"), conv + "filter", *ROLES[2:]
         elif c.linear_heads:
             names = first + "q", first + "channel_gate", conv + "channels", conv + "filter", conv + "z", conv + "b", conv + "a", *ROLES[2:]
     return {
@@ -88,6 +88,7 @@ def describe(plan):
             "passed": True,
         },
         "warnings": [precision.WARNING] * bool(plan.notes) + [embedder.WARNING] * plan.takes_tokens_now("decode"),
+        **({"omitted_metadata": plan.graph_notes.omitted} if plan.graph_notes.omitted and not plan.stays else {}),
         "facts": plan.facts(),
         "not_known": "the speed: time both files on your GPU",
     }
@@ -110,7 +111,8 @@ def needs(plan):
 def scheme(m):
     if m.bits > 8:
         return f"{m.bits} bits, floating point"
-    return f"{m.bits} bits, " + (f"a scale for {m.block} numbers" if m.block else "a scale a row")
+    block, _ = scale_layout(m)
+    return f"{m.bits} bits, " + (f"a scale for {block} numbers" if block else "a scale a row")
 
 
 SENSES = {"vision": ("pictures", "looks at a picture"), "audio": ("sound", "listens to a sound")}  # words in the names of the other models of a file
@@ -128,6 +130,8 @@ def other_senses(container):
 def parts_in_words(c):
     """What this model has and most decoders do not, a sentence for each, from the Config as a dict."""
     some = lambda layers: f"in {len(layers)} of {c['layers']} layers"
+    if c.get("blocks"):
+        yield f"Nemotron-H blocks {''.join(c['blocks'])} with one residual sum per block"
     if c.get("conv_layers"):
         if c.get("mamba_heads"):
             yield f"{some(c['conv_layers'])} Mamba-2 keeps one convolution history per layer and one matrix per head ({c['mamba_heads']} heads)"
@@ -152,8 +156,12 @@ def parts_in_words(c):
 
 def in_words(r, why=False):
     """The report as the lines of the command `look`."""
+    from .inplace import NOTES  # which imports this module
+
     c = r["config"]
     heads = f"{c['heads']} query heads on {c['kv_heads']} key heads of {c['head_dim']} numbers"
+    if c.get("blocks") and "*" not in c["blocks"]:
+        heads = "no attention"
     yield f"what      a decoder of {c['layers']} layers, {c['hidden']} wide, {heads}, {c['vocab']} tokens, a cache of {c['cache']}"
     yield from (f"part      {text}" for text in parts_in_words(c))
     groups = {}
@@ -187,6 +195,8 @@ def in_words(r, why=False):
         what = f"adds {hides:,.0f} to the score of a slot outside a window" if c["window"] and not c.get("position_window") else f"gives a hidden slot the score {hides:,.0f}"
         yield f"exact     {which} {what}, which a real score can fall below{then}"
     yield from (f"warning   {text}" for text in r["warnings"])
+    for name in sorted({*r.get("omitted_metadata", ())} - NOTES - {"metadata_buffer"}):
+        yield f"look at   The new graph omits {name}. It may refer to old operator, tensor or buffer numbers. Keep the original file if you need this note."
     yield from (f"fact      {text}" for text in r["facts"])
 
 
@@ -205,12 +215,13 @@ def weights_hash(matrices):
     digest = hashlib.sha256()
     for name in sorted(matrices):
         m = matrices[name]
-        digest.update(f"{name} {m.shape} {m.bits} {m.block} {m.scale_bits}\n".encode())
+        block, bits = scale_layout(m)
+        digest.update(f"{name} {m.shape} {m.bits} {block} {bits}\n".encode())
         rows = max(1, RUN * 8 // (m.shape[1] * m.bits))
         for start in range(0, m.shape[0], rows):
             count = min(rows, m.shape[0] - start)
             digest.update(m.codes(start, count))
-            digest.update(m.scales(start, count))
+            digest.update(packed_scales(m, start, count))
     return {"matrices": len(matrices), "sha256": digest.hexdigest()}
 
 

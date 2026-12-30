@@ -19,9 +19,65 @@ from fast.errors import Refused  # noqa: E402
 from fast.read_hf import read_settings  # noqa: E402
 from test_original import TEMPLATE, Folder, write_original  # noqa: E402
 
+PARTS = ("{{bos_token}}{% for m in messages %}{{m.role}}:"
+         "{% for p in m.content %}{{p.text if p.type=='text' else '<'+p.type+'>'}}{% endfor %}"
+         "<|end|>{% endfor %}{% if add_generation_prompt %}assistant:{% endif %}")
+
+
+def enable_media(meta):
+    meta.jinja_prompt_template = PARTS.removeprefix("{{bos_token}}")
+    inputs = meta.llm_model_type.generic_model
+    inputs.delimiter_regex = "(<image>|<audio>|<other>)"
+    inputs.image_token_regex = "(<image>)"
+    inputs.audio_token_regex = "(<audio>)"
+    return inputs
+
 
 @unittest.skipUnless(importlib.util.find_spec("litert_lm"), "litert-lm is not installed")
 class Runtime(Folder):
+    def test_renewal_checks_each_enabled_part(self):
+        from fast.check_template import small_model
+        from fast.container import Container
+        from tests.test_text_original import FORM, about, copy, run
+
+        write_original(self.folder, "llama")
+        config = read_settings(self.folder, 256)[2]
+        with small_model(self.folder, config, TEMPLATE) as base:
+            meta = about(Container(base))
+            old = copy(base, self.folder / "old.litertlm")
+        body = PARTS
+        template = self.folder / "chat_template.jinja"
+        template.write_text(body.replace("{% for p", "{% if m.content is string %}{{m.content}}{% else %}{% for p")
+                            .replace("<|end|>", "{% endif %}<|end|>"))
+        (self.folder / "tokenizer_config.json").write_text(json.dumps({"bos_token": "<|start|>"}))
+        (self.folder / "config.json").write_text(json.dumps({"text_config": {"vocab_size": config.vocab, "eos_token_id": [2, 7]}}))
+        new = self.folder / "new.litertlm"
+        inputs = enable_media(meta)
+        for kind in ("image", "audio"):
+            setattr(inputs, kind + "_enabled", True)
+            source = copy(old, self.folder / f"{kind}.litertlm", meta=meta)
+            done = run("file", source, new, *FORM, "--original", self.folder, "--no-test")
+            self.assertEqual(done.returncode, 3, done.stdout + done.stderr)
+            self.assertIn(f"{kind} placeholder", done.stderr)
+            self.assertFalse(new.exists())
+            setattr(inputs, kind + "_enabled", False)
+        inputs.image_enabled = inputs.audio_enabled = True
+        source = copy(old, self.folder / "both.litertlm", meta=meta)
+        template.write_text(body.replace("+p.type+", "+p.type.swapcase().lower()+"))
+        done = run("file", source, new, *FORM, "--original", self.folder, "--no-test")
+        self.assertEqual(done.returncode, 3, done.stdout + done.stderr)
+        self.assertIn("swapcase", done.stderr)
+        self.assertIn("first question with image", done.stderr)
+        self.assertFalse(new.exists())
+        template.write_text(body)
+        done = run("file", source, new, *FORM, "--original", self.folder, "--no-test")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertIn("writes all 42 normalized test prompts", done.stdout)
+        fresh = about(Container(new))
+        self.assertEqual(fresh.start_token.token_str, "<|start|>")
+        self.assertEqual(fresh.llm_model_type.generic_model, inputs)
+        self.assertEqual([s.token_ids.ids[0] for s in fresh.stop_tokens], [2, 7])
+
     def test_the_runtime_is_asked_about_the_template(self):
         write_original(self.folder, "llama")
         config = read_settings(self.folder)[2]
@@ -64,7 +120,7 @@ with patch("fast.check_file.File", return_value=file), patch.object(check.read_h
         write_original(self.folder, "llama")
         config = read_settings(self.folder)[2]
         chat = chat_template.Chat(BROKEN, {})
-        original = SimpleNamespace(config=config, weights={"embed": SimpleNamespace(path=self.folder / "model.safetensors")})
+        original = check_original.read_hf.read_model(self.folder)
         with (small_model(self.folder, config, BROKEN) as path,
               mock.patch.object(check_original, "compare_with_original"),
               mock.patch.object(check_original, "run_lines", return_value=[])):
@@ -88,7 +144,7 @@ with patch("fast.check_file.File", return_value=file), patch.object(check.read_h
                 self.assertEqual(line.passed, passed)
                 self.assertIn(words, line.sentence)
         for found, too_long, words in (([("a", "b", True)], ["c"], "1 of 1 small tasks are right on a CPU; 1 left out, because the file has no room"), ([], ["c"], "not asked: the file has no room")):
-            with mock.patch("fast.check_answers.answers", return_value=(found, [], too_long, None)):
+            with mock.patch("fast.check_answers.answers", return_value=(found, [], too_long, ([], []), None)):
                 line = judge_answers("file", 1)
                 self.assertTrue(line.passed)
                 self.assertIn(words, line.sentence)
@@ -98,7 +154,7 @@ with patch("fast.check_file.File", return_value=file), patch.object(check.read_h
         file = SimpleNamespace(path="file", rounding="text", only_on_a_gpu=False)
         for software in (False, True):
             adapter = {"name": "a name", "software": software}
-            with self.subTest(software=software), mock.patch("fast.check_answers.answers", return_value=([("a", "b", True)], [], [], adapter)) as asked:
+            with self.subTest(software=software), mock.patch("fast.check_answers.answers", return_value=([("a", "b", True)], [], [], ([], []), adapter)) as asked:
                 line = judge_answers(file.path, 1, "gpu")
                 self.assertEqual(asked.call_args.args, ("file", "gpu", 1))
                 self.assertEqual(line.details.get("gpu", False), not software)
@@ -140,7 +196,105 @@ with patch("fast.check_file.File", return_value=file), patch.object(check.read_h
         self.assertEqual(error_line(""), "no message")
 
 
+class Media(unittest.TestCase):
+    def setUp(self):
+        self.old = metadata.LlmMetadata()
+        self.inputs = enable_media(self.old)
+        self.inputs.image_enabled = True
+
+    def check(self, expression):
+        from fast.text_original import check_media
+
+        chat = chat_template.Chat(PARTS.replace("'<'+p.type+'>'", f"({expression})"), {"bos_token": "<s>"})
+        check_media(chat, self.old)
+        return chat.cases()
+
+    def test_counts_only_the_delimiters_old_recognizes(self):
+        for expression, reason in (("''", "loses"), ("'<pic>'", "loses"), ("'<other>'", "loses"),
+                                   ("'<image><image>'", "extra"), ("'<image><audio>'", "extra")):
+            with self.subTest(expression=expression), self.assertRaisesRegex(Refused, reason):
+                self.check(expression)
+        self.inputs.image_token_regex = "(<image>|<pic>)"
+        with self.assertRaisesRegex(Refused, "image placeholder"):
+            self.check("'<pic>'")
+        self.inputs.delimiter_regex = "(<image>|<pic>)"
+        self.check("'<pic>'")
+
+    def test_each_question_and_order(self):
+        for condition, reason in (("messages|length == 1", "second question"),
+                                  ("m.content|length > 1", "alone"),
+                                  ("m.content[0].type != 'text'", "after text"),
+                                  ("p.path is defined", "without a path"),
+                                  ("m == messages[-1]", "both questions"),
+                                  ("loop.first or m.content[0].type == 'text'", "file and bytes")):
+            with self.subTest(condition=condition), self.assertRaisesRegex(Refused, reason):
+                self.check(f"'<image>' if {condition} else ''")
+
+    def test_only_cases_that_old_accepts(self):
+        condition = "messages|length > 1 and p.path is defined"
+        self.old.jinja_prompt_template = PARTS.replace("'<'+p.type+'>'", f"('<image>' if {condition} else '')")
+        cases = self.check(f"'<image>' if {condition} else raise_exception('not supported')")
+        self.assertEqual(len(cases), 7)
+        with self.assertRaisesRegex(Refused, "second question"):
+            self.check("''")
+
+    def test_path_and_template_errors(self):
+        self.check("'<image>' if p.blob or p.path[0] == '/' else raise_exception('absolute path needed')")
+        for expression, reason in (("raise_exception('Only portraits. Try another.')", "Only portraits. Try another."),
+                                   ("p.path.index('!')", "substring not found"),
+                                   ("'<image>' + (' ' if tools is none else '')", "differs")):
+            with self.subTest(expression=expression), self.assertRaisesRegex(Refused, reason) as caught:
+                self.check(expression)
+            self.assertNotIn("loses", str(caught.exception))
+
+
 class Template(unittest.TestCase):
+    def test_checks_use_the_checkpoint_folder_above_the_shard(self):
+        import tempfile
+        from test_original import tensors
+
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (folder / "shards").mkdir()
+        shard = "shards/00001.safetensors"
+        weights = tensors("llama")
+        write_original(folder, "llama", weights, name=shard)
+        (folder / "model.safetensors.index.json").write_text(json.dumps({"weight_map": dict.fromkeys(weights, shard)}))
+        original = check_original.read_hf.read_model(folder)
+        with (mock.patch.object(check_original, "File") as file, mock.patch.object(check_original, "compare_with_original") as compare,
+              mock.patch.object(check_original, "run_lines", return_value=[("graph", None)]) as run):
+            lines = check_original._lines("file", None, original, 1, False)
+            self.assertEqual(next(lines)[0], "weights")
+            self.assertEqual(next(lines)[0], "graph")
+        compare.assert_called_once_with(file.return_value, folder, 1, False)
+        self.assertEqual(run.call_args.args[2], folder.resolve())
+
+    def test_completion_with_changing_turn_headers(self):
+        body = "{% for m in messages %}[{{ m.role }}]{% if loop.last and m.role == 'assistant' %}last{% endif %}HEADER{{ m.content }}<end>{% endfor %}"
+        for header in ("{{ loop.index }}: ", "{{ 'later' if loop.index >= 7 else 'early' }}: ",
+                       "{{ 'system' if messages[0].role == 'system' else 'plain' }}: ", "fixed: "):
+            with self.subTest(header=header):
+                chat = chat_template.Chat(body.replace("HEADER", header), {})
+                if header == "fixed: ":
+                    self.assertIn("cut_at", chat.template)
+                else:
+                    self.assertEqual(chat.template, chat.unrepaired)
+                    with self.assertRaisesRegex(Refused, "cannot keep the previous answer"):
+                        metadata.describe_chat(chat, None, metadata.LlmMetadata(), [])
+                for talk in ([], [chat_template.SYSTEM]):
+                    for _ in range(4):
+                        talk.extend([chat_template.USER, chat_template.ASSISTANT])
+                        text = chat_template.render(chat.template, chat_template.parts(talk), add_generation_prompt=False)
+                        self.assertNotIn(chat_template.NEXT, text)
+                        if header == "fixed: ":
+                            self.assertTrue(chat.prompt(talk + [chat_template.AGAIN]).startswith(text))
+
+    def test_assistant_first_keeps_the_whole_header(self):
+        body = "{% for m in messages %}{% if m.role != 'assistant' %}{{ bos_token }}{% endif %}{{ m.role }}:{{ m.content }}{% endfor %}"
+        chat = chat_template.Chat(body, {"bos_token": "<s>"})
+        self.assertFalse(chat.begins)
+        for talk in ([chat_template.ASSISTANT, chat_template.USER], [chat_template.USER, chat_template.ASSISTANT, chat_template.AGAIN]):
+            self.assertEqual(chat_template.render(chat.template, chat_template.parts(talk), add_generation_prompt=True), chat.prompt(talk))
+
     def test_unrepairable_end_keeps_the_original(self):
         for body in ("{{ (messages | last).content }}{% for m in messages %}[{{ m.role }}]{{ m.content }}{% endfor %}",
                      "{% for m in messages %}{{ m.content | join(' ') }}{% endfor %}"):
@@ -176,6 +330,20 @@ class Template(unittest.TestCase):
 
     def test_metadata_example(self):
         self.assertIn("sections, notes, chat = describe", metadata.__doc__)
+
+    def test_stop_numbers_do_not_scan_the_list_for_each_id(self):
+        class Number(int):
+            __hash__ = int.__hash__
+
+            def __eq__(self, other):
+                raise AssertionError("Compared two different stop numbers")
+
+        ids = list(map(Number, range(1000)))
+        notes = []
+        with mock.patch.object(metadata, "int", Number, create=True):
+            kept = metadata.in_the_table(ids, 999, "a stop token", notes)
+        self.assertEqual(list(map(int, kept)), list(range(999)))
+        self.assertIn("999", notes[0])
 
     def test_failed_rewind_fails_the_check(self):
         with mock.patch.object(check_original, "written_prompts", return_value=((["prompt"], True, "a question"), None)):

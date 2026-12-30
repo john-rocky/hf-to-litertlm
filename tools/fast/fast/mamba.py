@@ -169,7 +169,7 @@ def stand_in(weights, name):
     a = random(name, n)
     role = name.split(".")[-1]
     if role == "rate":
-        weights.made[name] = -weights(name)
+        weights.made[name] = -np.abs(weights(name))
     elif role == "dt_bias":
         weights.made[name] = a - 5
     elif role in ("filter", "conv_bias"):
@@ -204,11 +204,12 @@ def ports(call, c):
     fused = bool(steps or updates)
     if fused and (len(steps) != len(c.conv_layers) or len(updates) != len(steps)):
         raise Refused("Each Mamba layer must have one convolution and one update.")
-    wanted = {f"kv_cache_{k}_{i}" for i in range(c.layers) if c.parallel_attention or i not in c.conv_layers for k in "kv"}
+    wanted = {f"kv_cache_{k}_{i}" for i in range(c.layers) if c.parallel_attention or i not in c.conv_layers and (not c.blocks or c.blocks[i] == "*") for k in "kv"}
     if fused:
         # The runtime's choice of in-place updates applies to the whole decoder.
         caches = [o for o in ops if o.kind == "odml.cache_update"]
-        if ("param_tensor" not in call.inputs or 2 * len(caches) != len(wanted)
+        written = c.blocks and "param_tensor" not in call.inputs and not caches
+        if not written and ("param_tensor" not in call.inputs or 2 * len(caches) != len(wanted)
                 or {x for o in caches for x in o.inputs[3:5]} != {call.inputs.get(n) for n in wanted}
                 or {x for o in caches for x in o.outputs} != {call.outputs.get(n) for n in wanted}):
             raise Refused(f"{call.name} needs in-place updates for all attention caches. Supply param_tensor and matching key and value cache inputs and outputs.")
@@ -248,9 +249,23 @@ def switches_for(c, switches):
         if named:
             raise Refused("Use mamba.step only with a Mamba model.")
         return switches
+    if c.blocks and FORM not in switches:
+        return [FORM, *switches]
     if FORM not in switches:
         raise ByName("Use --form mamba.step to write the Mamba layers for both prompts and decode.")
     return switches
+
+
+def softplus(flow, time, x):
+    """The upper limit on EXP must apply to the same input that restores the linear tail."""
+    for kind in ("LOG", "ADD", "EXP", "MINIMUM"):
+        op = flow.maker.get(x)
+        if not op or op.kind != kind:
+            return False
+        if kind in ("ADD", "MINIMUM") and flow.number(op.inputs[1]) != (1 if kind == "ADD" else 80):
+            return False
+        x = op.inputs[0]
+    return x == time
 
 
 def operations(flow):
@@ -275,6 +290,8 @@ def operations(flow):
                 allowed.update((s.index, check.index))
         elif s.kind == "RELU" and flow.maker[s.inputs[0]].kind in ("SELECT", "SELECT_V2"):
             allowed.add(s.index)
+        elif s.kind == "MAXIMUM" and softplus(flow, *s.inputs):
+            allowed.add(s.index)
         elif s.kind == "MINIMUM":
             a, limit = s.inputs
             if (flow.number(limit) == np.inf and flow.maker[a].kind == "RELU"
@@ -287,9 +304,9 @@ def requires_full(activation_form):
     return Refused(f"mamba.step requires 32-bit activations. Remove --form {activation_form}.")
 
 
-def check_form(form, reasons):
+def check_form(form, reasons, blocks=()):
     for parts in form.values():
-        if parts.get("attention") not in ("one_operator", "two_products") or parts.get("cache") != "operator":
+        if not blocks and (parts.get("attention") not in ("one_operator", "two_products") or parts.get("cache") != "operator"):
             raise Refused("mamba.step needs cache.operator and either attention.one_operator or attention.two_products. Select these forms for both prompt and decode.")
         if "activations" in parts:
             raise requires_full(f"activations.{parts['activations']}")

@@ -8,11 +8,21 @@ from .errors import Refused, Unusable
 from .questions import digests
 
 
-REPLY_COUNTS = RUN_FLAGS = ()
+REPLY_COUNTS = "passes", "kept"
+RUN_FLAGS = ("drafts",)
 
 
 def mode_notes(heads, same_prompts):
-    return ()
+    old, new = heads
+    same_file = old.get("sha256") and old["sha256"] == new.get("sha256")
+    states = [h.get("drafts", False if same_file and other.get("drafts") is not None else None) for h, other in (heads, heads[::-1])]
+    if states[0] != states[1]:
+        labels = {True: "on", False: "off", None: "unrecorded"}
+        yield f"Drafts differ (REFERENCE {labels[states[0]]}, NEW {labels[states[1]]})."
+        ignore = {"drafts", "regraded"}
+        if (set(states) == {True, False} and same_prompts and old["sha256"]
+                and {k: v for k, v in old.items() if k not in ignore} == {k: v for k, v in new.items() if k not in ignore}):
+            yield "The same model file was asked both ways with otherwise matching settings. This pair shows what drafts change."
 
 
 def room_of(path, details=None):
@@ -47,6 +57,11 @@ def fit(engine, chat, user):
     return text, record(text, len(prompt) + start)
 
 
+def draft_metrics(reply):
+    stats = getattr(getattr(reply, "executor_stats", None), "metrics", None) or {}
+    return {"passes": int(stats.get("mtp_rounds", 0)), "kept": int(stats.get("mtp_emitted_tokens", 0))}
+
+
 def answer(engine, conversation, row, room, tokens, expected=None):
     from litert_lm import LiteRtLmError
 
@@ -67,7 +82,7 @@ def answer(engine, conversation, row, room, tokens, expected=None):
     calls = [call.name for call in reply.tool_calls]
     # LiteRT-LM 0.21 counts the stop token and says "stop" for both ways to reach the output limit.
     cut = reply.finish_reason == "max_tokens" or count >= limit
-    found = prompt | {"id": row["id"], "text": text, "thought": thought, "tokens": count, "cut": cut}
+    found = prompt | {"id": row["id"], "text": text, "thought": thought, "tokens": count, "cut": cut} | draft_metrics(reply)
     if calls:
         found["calls"] = calls
     return found
@@ -84,6 +99,9 @@ def main(path, cache):
     where, more = lm.Backend.GPU(), {"cache_dir": ":nocache"}
     if settings["backend"] == "cpu":
         where, more = lm.Backend.CPU(thread_count=settings["threads"]), {"cache_dir": cache, "enable_ynnpack": False}
+    if settings.get("drafts") is not None:
+        mode = lm.SpeculativeDecodingMode.ON if settings["drafts"] else lm.SpeculativeDecodingMode.OFF
+        more["speculative_decoding_config"] = lm.SpeculativeDecodingConfig(mode=mode)
     try:
         details = {}
         room = room_of(path, details)

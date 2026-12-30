@@ -10,9 +10,9 @@ decide the scale of a whole row, so a row with one scale loses the fine steps fo
     o and down                                       write into the state:  W' = R^T W
     the token table                                  begins it:             W' = W R
 
-Before the rounding the scores stay what they are, and the graph gets no operator more, with one exception. Where one matrix is both the token table and the
-output matrix, the gain of the last norm stands between the two. There the graph multiplies once more in front of the output matrix:
-n + B n, with the small matrix B = R^T diag(gain / mean - 1) R, named `back`.
+Before rounding the scores stay what they are. A shared token table cannot absorb the last gain, and between passes the next residual
+needs the gain on the state itself. In either place the norm already gives the mean times the normalized state. To this result n
+the graph adds B n, with the same small matrix B = R^T diag(gain / mean - 1) R, named `back`.
 
 R is an orthonormal cosine transform behind a row of fixed signs. Where the norms run over groups of channels (K2 Horizon), every group is turned by itself.
 It does not fit a model with a norm behind the attention or the feed-forward part, because no matrix stands behind that gain, nor one that takes a mean away.
@@ -27,7 +27,7 @@ from threading import Lock
 import numpy as np
 
 from .errors import Refused
-from .record import Matrix
+from .record import Matrix, back_mode
 
 KIND = "cosines 1"  # goes into the header of a file: a reader that knows no other must refuse another
 FRONT = dict.fromkeys(("q", "k", "v", "head_gate", "channel_gate", "abc", "channels", "z", "a", "b"), "in_norm") | {"gate": "post_norm", "up": "post_norm"}  # what reads which norm
@@ -152,7 +152,7 @@ def fits(config):
         return "it has a norm behind its attention and its feed-forward part, whose gain has no matrix behind it that could take it up"
     if config.centered_norms:
         return "its norms take the mean of the hidden state away, which a rotation does not keep"
-    if config.norms_between or config.vectors_between or config.expert_layers or config.mamba_heads or config.side_by_side:
+    if config.vectors_between or config.expert_layers or config.mamba_heads and not config.blocks or config.side_by_side:
         return "something in it reads or writes the hidden state that this tool can not turn yet"
 
 
@@ -169,6 +169,10 @@ def gains(original):
     return found
 
 
+def configuration(config, tied):
+    return replace(config, back=back_mode(config.norms_between, tied))
+
+
 def turned(original):
     """(the Original in the new coordinates, the same Original with its gains in the matrices and nothing turned: what is to read the text)"""
     c = original.config
@@ -176,20 +180,35 @@ def turned(original):
         raise Refused(f"--spread is not for this model: {why}.")
     found, groups = gains(original), c.norm_groups
     weights, plain, tied = {}, {}, original.weights["head"] is original.weights["embed"]
+    config = configuration(c, tied)
+    # Rounding collects inputs by matrix identity. Keep that identity across passes,
+    # but only when every use folds in the same gain.
+    shared = {}
     for name, w in original.weights.items():
         layer, _, role = name.rpartition(".")
-        if role in BEHIND:
-            weights[name], plain[name] = Writes(w, groups), w
-        elif name == "embed":
+        if name == "embed":
             weights[name], plain[name] = Reads(w, groups), w
-        elif name == "head":
-            gain = None if tied else found["norm"][0]
-            weights[name], plain[name] = (weights["embed"], w) if tied else (Reads(w, groups, gain), Reads(w, groups, gain, turned=False))
+        elif name == "head" and tied:
+            weights[name], plain[name] = weights["embed"], w
+        elif role in BEHIND:
+            if id(w) not in shared:
+                shared[id(w)] = Writes(w, groups), w
+            weights[name], plain[name] = shared[id(w)]
         else:
-            gain = found[f"{layer}.{'in_norm' if c.side_by_side else FRONT[role]}"][0]
-            weights[name], plain[name] = Reads(w, groups, gain), Reads(w, groups, gain, turned=False)
-    if tied:
-        weights["back"] = Back(found["norm"][0] - 1, groups, w)
+            norm = "norm" if name == "head" else f"{layer}.{'in_norm' if c.blocks else FRONT[role]}"
+            gain = found[norm][0]
+            if id(w) not in shared:
+                shared[id(w)] = Reads(w, groups, gain), Reads(w, groups, gain, turned=False)
+            elif not np.array_equal(shared[id(w)][0].gain, gain):
+                raise Refused(f"The shared matrix {name} reads a different gain in another pass.")
+            weights[name], plain[name] = shared[id(w)]
+    if config.back:
+        weights["back"] = Back(found["norm"][0] - 1, groups, original.weights["embed"])
     rows = {name: Row(c.hidden, mean) for name, (_, mean) in found.items()}
-    left = rows | ({"norm": original.vectors["norm"]} if tied else {})  # a table that is also the output matrix can not take the last gain up
-    return replace(original, config=replace(c, back=tied), weights=weights, vectors={**original.vectors, **rows}), replace(original, weights=plain, vectors={**original.vectors, **left})
+    left = original.vectors | rows
+    if tied:
+        left["norm"] = original.vectors["norm"]
+    elif c.norms_between:
+        # Only the final use has a matrix to absorb the gain. In the original coordinates the other uses are diagonal.
+        left["between_norm"] = original.vectors["norm"]
+    return replace(original, config=config, weights=weights, vectors=original.vectors | rows), replace(original, weights=plain, vectors=left)

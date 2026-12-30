@@ -6,6 +6,8 @@ model, two prompt graphs of the same file tell the two apart: what differs betwe
 No file has a second graph with another cache. Where the length of the cache equals another size, say that of a row of all heads, the shapes stay
 as they are written, and what a number means is settled where the value is made (`Unsure`, `settled`).
 """
+from math import prod
+
 import numpy as np
 
 from .errors import Refused
@@ -21,20 +23,33 @@ class Unsure(int):
     """A shorter length for a number that also stands for something else in the shapes of a graph."""
 
 
-def settled(shape, count, unsure):
+def settled(shape, count, unsure, source=None):
     """The shape that a value of `count` numbers has when some sizes in it may stand for a length that was made short. There has to be one way only."""
-    if not unsure:
+    if not unsure or count > 0 and prod(shape) == count:
         return shape
     ways = [()]
     for n in shape:
         ways = [w + (m,) for w in ways for m in dict.fromkeys((n, unsure.get(n, n)))]
-    fit = [w for w in ways if np.prod(w, dtype=np.int64) == count]
+    fit = [w for w in ways if prod(w) == count]
+    if len(fit) > 1 and source:
+        # A reshape cannot transpose the slots. Keep a shortened input axis only
+        # at the same row-major stride (e.g. [1,G,T,C] -> [1,1,G*T,C]).
+        # This preserves exactly the same groups of numbers. A transposed input
+        # stays transposed and must still fit the product and the numerical check.
+        written, actual = source
+
+        def changes(before, after):
+            return [(a, b, prod(after[i + 1:])) for i, (a, b) in enumerate(zip(before, after)) if a != b]
+
+        axes = changes(written, actual)
+        if len(written) == len(actual) and axes and all(unsure.get(a) == b for a, b, _ in axes):
+            fit = [w for w in fit if changes(shape, w) == axes]
     if len(fit) != 1:
         raise Refused(f"A value of {count} numbers does not fit the shape {list(shape)} in one way only.")
     return fit[0]
 
 
-def other_sizes(c):
+def other_sizes(c, *, proof=True):
     """The sizes of a decoder that do not change with the length of a prompt or of the cache, and may stand in its shapes and constants."""
     d, h, j = c.head_dim, c.heads, c.kv_heads
     heads = {h, j, h + j, h + 2 * j}
@@ -45,8 +60,11 @@ def other_sizes(c):
         wide.update((2 * c.hidden, 3 * c.hidden, c.conv_length, c.conv_length - 1))
     if c.mamba_heads:
         wide.update((c.mamba_heads, c.mamba_width, c.mamba_heads * c.mamba_width, c.state_size, c.mamba_width * c.state_size, c.channels))
+    if c.blocks:
+        wide.update((c.groups, c.groups * c.state_size, c.mamba_heads * c.mamba_width // c.groups))
     if c.linear_heads:
-        wide.update((c.linear_heads, c.linear_keys, c.linear_value, c.channels, c.linear_heads * c.linear_value, 128 * c.linear_keys, 256 * c.linear_keys))
+        wide.update((c.linear_heads, c.linear_keys, c.linear_value, c.channels, 128 * c.linear_keys, 256 * c.linear_keys))
+        wide.update(c.linear_heads * (c.linear_value + extra) for extra in range(3 if proof else 1))
     return heads | {n * d for n in heads} | groups | wide | parts | {c.hidden, c.ffn, 2 * c.ffn, c.vocab, d, d // 2, 2 * d, c.window}
 
 
@@ -56,14 +74,32 @@ def free(c, start, taken=frozenset()):
     return next(n for n in range(start, 1 << 20) if not {n, n - 1, group * n} & (other_sizes(c) | taken))
 
 
+def prompt_sizes(c, tokens):
+    """Dimensions and offsets tied to this prompt, including those inside composite bodies."""
+    found = {tokens, tokens - 1, c.heads // c.kv_heads * tokens}
+    if c.linear_heads:
+        # Counted positions, convolution history, flattened head norms, and
+        # delta_block.chunks (the last group may be padded to a full block).
+        width = min(64, 1 << (tokens - 1).bit_length())
+        blocks = (tokens + width - 1) // width
+        found.update((tokens + 1, tokens + c.conv_length - 2, tokens + c.conv_length - 1,
+                      tokens * c.linear_heads, tokens * c.linear_keys, width, blocks, blocks * width))
+        if c.basis:
+            found.update(tokens * n // c.basis for n in (c.hidden, c.ffn, c.heads * c.head_dim, c.linear_heads * c.linear_value))
+    return found
+
+
 def short_cache(c, tokens):
     """{slots: fewer slots}, Unsure where the length of the cache is another size as well. Slots have to stay outside a window. A table with a row
     for every position keeps its rows, for the positions stay those of the long cache."""
-    prompt, beside = {tokens, tokens - 1, c.heads // c.kv_heads * tokens}, tokens + 67  # `prompt`: what a prompt of this length puts into its graph
-    if c.cache <= c.window + 2 * beside:
+    prompt, beside = prompt_sizes(c, tokens), tokens + 67
+    if c.cache <= c.window + (beside if c.linear_heads else 2 * beside):
+        return {}
+    short = free(c, c.window + beside, prompt)
+    if short >= c.cache:
         return {}
     kind = Unsure if c.cache in other_sizes(c) | prompt else int
-    return {c.cache: kind(free(c, c.window + beside, prompt))}
+    return {c.cache: kind(short)}
 
 
 def short_sizes(c, tokens):
@@ -71,7 +107,7 @@ def short_sizes(c, tokens):
 
     The number of tokens also stands in a graph once for each query head that shares a key head, and as the place of the last token."""
     group, few = c.heads // c.kv_heads, free(c, 11)
-    if tokens <= SHORT or {tokens, tokens - 1, group * tokens} & (other_sizes(c) | {c.cache}):
+    if c.linear_heads or tokens <= SHORT or {tokens, tokens - 1, group * tokens} & (other_sizes(c) | {c.cache}):
         return short_cache(c, tokens)
     return {tokens: few, tokens - 1: few - 1, group * tokens: group * few} | short_cache(c, few)
 

@@ -1,7 +1,7 @@
 """Runs a graph in numpy, with small stand-ins for its weight matrices.
 
 Two graphs that are meant to compute the same thing can be compared this way in seconds, without reading one weight: each matrix is
-replaced by a random one of low rank that is known by its name. All arithmetic is done in 64 bits. The body of a composite is run, as
+replaced by a random one of low rank that is known by its name. Arithmetic defaults to 64 bits. The body of a composite is run, as
 a runtime without a kernel for it does; `kernels` may hold functions that stand for such kernels.
 """
 import zlib
@@ -14,6 +14,7 @@ from .graph import erf
 from .moe import MOE, mixture, one_hot, top
 from .lengths import settled
 from .old_graph import constant
+from .proof_math import product, projection, sigmoid
 
 RANK = 6
 
@@ -31,7 +32,7 @@ class StandIn:
         self.columns = random(name + " columns", (shape[1], RANK)) / shape[1] ** 0.5
 
     def times(self, x):
-        return (x @ self.columns) @ self.rows.T
+        return projection(x @ self.columns, self.rows)
 
     def take(self, rows):
         return self.rows[rows] @ self.columns.T
@@ -45,7 +46,12 @@ class Stacked:
         self.shape = sum(n for _, _, n in parts), parts[0][0].shape[1]
 
     def times(self, x):
-        return np.concatenate([(x @ m.columns) @ m.rows[at : at + n].T for m, at, n in self.parts], axis=-1)
+        result = np.empty((*x.shape[:-1], self.shape[0]))
+        first = 0
+        for m, at, n in self.parts:
+            projection(x @ m.columns, m.rows[at : at + n], result[..., first:first+n])
+            first += n
+        return result
 
 
 def gain(name, count):
@@ -77,17 +83,19 @@ def shaped(o, y):
 
 def half(x):
     """Numbers as a GPU that computes in 16 bits would hold them. Beyond 65,504 there is only infinity."""
-    return x.astype("f2").astype("f8") if x.dtype.kind == "f" else x
+    return x.astype("f2").astype(x.dtype) if x.dtype.kind == "f" else x
 
 
-def run(graph, inputs, weights, kernels=None, watch=None, keep=True, body=False, half_width=False, copied=()):
+def run(graph, inputs, weights, kernels=None, watch=None, keep=True, body=False, half_width=False, copied=(), single=False, count=None):
     """Computes the outputs of a graph from the values of its inputs, both as lists. An input may be a function that makes its value.
 
     weights(tensor) gives the stand-in of a constant, or None for a constant whose own numbers are to be used.
     watch(tensor, value) is called for every value on the way. Without `keep` the outputs are only shown to it, and not returned.
+    count(array) can measure storage, including the temporary results inside a composite.
+    With `single` the floating-point tensors and composite bodies use float32.
     With `half_width` the result of every operator is rounded to 16 bits, but nothing inside the body of a composite.
-    `copied`: id() of the operators that the new graph has as they are. An activation may be built into them. In all others this tool knows none, and
-    a comparison would not always show one: the hidden state is kept small there, and some activations only cut what is large.
+    `copied`: id() of the operators that the new graph has as they are. An activation may be built into them. Elsewhere only a matrix product may include ReLU.
+    Check other activations explicitly. A comparison at small inputs could miss a cut at a large value.
     """
     values = {id(t): v for t, v in zip(graph.inputs, inputs, strict=True)}
     rounded = set()
@@ -118,7 +126,9 @@ def run(graph, inputs, weights, kernels=None, watch=None, keep=True, body=False,
                 raise Refused(f"The graph reads the value {tensor.name}, which nothing makes.")
             if int(np.prod(tensor.shape)) > (1 << 24 if id(tensor) in tables else 1 << 20):
                 raise Refused(f"The graph holds a matrix, {tensor.name}, whose part in the model this tool does not know.")
-            x = tensor.values().astype(number_type(tensor))
+            x = tensor.values().astype(np.float32 if single and number_type(tensor) == np.float64 else number_type(tensor))
+        if count and isinstance(x, np.ndarray):
+            count(x)
         values[id(tensor)] = x
         return x
 
@@ -130,7 +140,7 @@ def run(graph, inputs, weights, kernels=None, watch=None, keep=True, body=False,
             if kernels and o.kind in kernels:
                 out = kernels[o.kind](o, x)
             else:
-                out = run(graph.model.graph(o.body), x, weights, kernels, body=True)
+                out = run(graph.model.graph(o.body), x, weights, kernels, body=True, single=single, count=count)
         elif o.kind in COMPUTE:
             try:
                 out = (COPIED if id(o) in copied else COMPUTE)[o.kind](o, *x)
@@ -141,12 +151,16 @@ def run(graph, inputs, weights, kernels=None, watch=None, keep=True, body=False,
         for t, v in zip(o.outputs, out if isinstance(out, (list, tuple)) else [out], strict=True):
             if not fits(t, v.shape, body):
                 raise Refused(f"The graph contradicts itself: {o.kind} makes {list(v.shape)} where {list(t.shape)} is written.")
+            if single and v.dtype == np.float64:
+                v = v.astype("f4")
             # Merely moving a rounded result cannot change any of its bits.
             if half_width and not (o.kind in ("RESHAPE", "TRANSPOSE", "SLICE", "SQUEEZE", "EXPAND_DIMS")
                                    and o.inputs[0] in rounded):
                 v = half(v)
             if half_width:
                 rounded.add(t)
+            if count:
+                count(v)
             if watch:
                 watch(t, v)
             if id(t) in last:
@@ -208,16 +222,19 @@ def two_plain(function):
 
 
 def divide(a, b):
-    return a / b if a.dtype == np.float64 else np.trunc(a / b).astype(np.int64)
+    return a / b if a.dtype.kind == "f" else np.trunc(a / b).astype(np.int64)
 
 
 def fully_connected(o, x, w, bias=None):
-    plain(o)
+    relu = o.option(0, "b") == 1
+    if not relu:
+        plain(o)
     if o.option(1, "b"):
         raise Refused("The graph has a matrix with shuffled weights, which this tool does not know.")
     x = x.reshape(-1, w.shape[1])
     y = w.times(x) if hasattr(w, "times") else x @ w.T
-    return shaped(o, y if bias is None else y + bias)
+    y = y if bias is None else y + bias
+    return shaped(o, np.maximum(y, 0) if relu else y)
 
 
 def lookup(o, rows, table):
@@ -227,6 +244,8 @@ def lookup(o, rows, table):
 def matrix_product(o, a, b):
     a = np.swapaxes(a, -1, -2) if o.option(0, "?", False) else a
     b = np.swapaxes(b, -1, -2) if o.option(1, "?", False) else b
+    if a.ndim >= 3 and b.ndim >= 3 and a.dtype == np.float64:
+        return product(a, b)
     return a @ b
 
 
@@ -238,19 +257,43 @@ def softmax(o, x):
 
 
 def reduce(function):
-    return lambda o, x, axes: function(x, axis=tuple(int(a) for a in np.atleast_1d(axes)), keepdims=bool(o.option(0, "?", False)))
+    return lambda o, x, axes: function(x, axis=tuple(int(a) for a in np.ravel(axes)), keepdims=bool(o.option(0, "?", False)))
 
 
 def reshape(o, x, shape=None):
     if shape is None:
-        return shaped(o, x)
+        shape = o.outputs[0].shape
+    if np.ndim(shape) > 1:  # LiteRT uses the operator's shape when its second input is not a vector.
+        shape = o.options.numbers(0) if o.options else ()
+        if tuple(shape) == (0,) and x.size == 1:
+            return x.reshape(())
     shape = tuple(int(n) for n in np.atleast_1d(shape))
-    return x.reshape(shape if -1 in shape else settled(shape, x.size, o.outputs[0].model.unsure))
+    unsure = o.outputs[0].model.unsure
+    if unsure and -1 not in shape:
+        shape = settled(shape, x.size, unsure, (o.inputs[0].shape, x.shape))
+    return x.reshape(shape)
+
+
+def broadcast(o, x, shape):
+    # A non-singleton input determines the corresponding output axis.
+    unsure = o.outputs[0].model.unsure
+    target = [int(n) for n in shape]
+    for i, n in enumerate(reversed(x.shape), 1):
+        if n != 1 and n == unsure.get(target[-i]):
+            target[-i] = n
+    return np.broadcast_to(x, target)
 
 
 def cut(o, x, start, size):
     unsure = o.outputs[0].model.unsure
-    size = [unsure[int(s)] if s > n and unsure.get(int(s)) == n else s for n, s in zip(x.shape, size, strict=True)]  # the whole of an axis that was made short
+    if unsure:
+        # Look-ahead attention puts a few draft scores before the slots.
+        # Only shorten a suffix that ends at the same boundary in both layouts.
+        size = list(size)
+        for i, (n, a, s) in enumerate(zip(x.shape, start, size, strict=True)):
+            end = int(a + s)
+            if (short := unsure.get(int(s))) is not None and a + short == n and o.inputs[0].model.sizes.get(end, end) == o.inputs[0].shape[i]:
+                size[i] = short
     for n, a, s in zip(x.shape, start, size, strict=True):
         if a < 0 or a + max(s, 0) > n:
             raise Refused("The graph cuts out more than there is.")
@@ -274,11 +317,15 @@ def concatenate(o, *x):
 
 
 def split(o, axis, x):
-    return np.split(x, len(o.outputs), axis=int(axis))
+    return np.split(x, len(o.outputs), axis=int(np.asarray(axis).item()))
 
 
 def split_sizes(o, x, sizes, axis):
-    return np.split(x, np.cumsum(sizes)[:-1].astype(int), axis=int(axis))
+    axis = int(np.asarray(axis).item())
+    sizes = np.asarray(sizes).ravel()
+    if -1 in sizes:
+        sizes = np.where(sizes == -1, x.shape[axis] - sizes[sizes != -1].sum(), sizes)
+    return np.split(x, np.cumsum(sizes)[:-1].astype(int), axis=axis)
 
 
 def gather(o, x, rows):
@@ -305,6 +352,12 @@ def depthwise(o, x, w, bias):
     """A valid convolution over time, one filter per channel, with no bias. Time is the height or the width, and the other one is 1."""
     options = (o.option(0, "b"), o.option(1), o.option(2), o.option(3), o.option(5, "i", 1), o.option(6, "i", 1))
     plain(o, 4)
+    if options[0] == 0 and options[3] > 1:  # late.py sums and spreads the log decays of each head
+        width, multiple = w.shape[2], options[3]
+        if (options == (0, 1, 1, multiple, 1, 1) and x.shape[:2] == (1, 1) and w.shape == (1, 1, width, x.shape[-1] * multiple)
+                and bias.shape == w.shape[-1:]):
+            rows = np.pad(np.repeat(x, multiple, axis=3), ((0, 0), (0, 0), ((width - 1) // 2, width // 2), (0, 0)))
+            return bias + sum(rows[:, :, i : i + x.shape[2]] * tap for i, tap in enumerate(w[0, 0]))
     time = 1 if x.shape[2] == 1 else 2
     if options != (1,) * 6 or x.shape[3 - time] != 1 or w.shape[time] not in (3, 4, 5, 7) or w.size != w.shape[time] * w.shape[3] or w.shape[3] != x.shape[3]:
         raise Refused("This tool takes only a valid short convolution with unit stride, dilation and multiplier.")
@@ -367,9 +420,9 @@ COMPUTE = {
     "RESHAPE": reshape,
     "SQUEEZE": shaped,
     "EXPAND_DIMS": lambda o, x, axis: shaped(o, x),
-    "TRANSPOSE": lambda o, x, order: np.transpose(x, [int(i) for i in order]),
-    "BROADCAST_TO": lambda o, x, shape: np.broadcast_to(x, tuple(int(n) for n in shape)),
-    "TILE": lambda o, x, times: np.tile(x, [int(n) for n in times]),
+    "TRANSPOSE": lambda o, x, order: np.transpose(x, [int(i) for i in np.ravel(order)]),
+    "BROADCAST_TO": broadcast,
+    "TILE": lambda o, x, times: np.tile(x, [int(n) for n in np.ravel(times)]),
     "SLICE": cut,
     "STRIDED_SLICE": strided,
     "CONCATENATION": concatenate,
@@ -378,6 +431,7 @@ COMPUTE = {
     "SPLIT_V": split_sizes,
     "GATHER": gather,
     "GATHER_ND": gather_nd,
+    "ARG_MAX": lambda o, x, axis: np.argmax(x, axis=int(np.asarray(axis).item())),
     "DEPTHWISE_CONV_2D": depthwise,
     "SELECT": lambda o, c, a, b: np.where(c, a, b),
     "REDUCE_ALL": reduce(np.all),
@@ -386,7 +440,7 @@ COMPUTE = {
     "DYNAMIC_UPDATE_SLICE": write_slice,
     "CAST": lambda o, x: x.astype(number_type(o.outputs[0])),
     "SELECT_V2": lambda o, c, a, b: np.where(c, a, b),
-    "LOGISTIC": lambda o, x: 1 / (1 + np.exp(-x)),
+    "LOGISTIC": lambda o, x: sigmoid(x),
     "GELU": gelu,
     "RELU": lambda o, x: np.maximum(x, 0.0),
     "TANH": lambda o, x: np.tanh(x),

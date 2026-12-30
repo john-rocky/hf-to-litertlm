@@ -4,6 +4,8 @@ This is written apart from the code that writes files, on purpose: a mistake in 
 """
 import mmap
 import os
+import re
+from copy import copy
 from typing import NamedTuple
 
 import numpy as np
@@ -45,7 +47,11 @@ class File:
             self.map = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
         self.bytes = np.frombuffer(self.map, "u1")
         try:
-            sections = container.LiteRTLMMetaDataT.InitFromPackedBuf(self.map, 32).sectionMetadata.objects
+            header = container.LiteRTLMMetaDataT.InitFromPackedBuf(self.map, 32)
+            sections = header.sectionMetadata.objects
+            entries = header.systemMetadata.entries if header.systemMetadata else None
+            maker = next((item.value.value for item in entries or [] if item.key == b"made_by"), None)
+            self.made_here = isinstance(maker, bytes) and bool(re.fullmatch(rb"hf-to-litertlm/tools/fast [^, ]+, sha256 [0-9a-f]{12}", maker))
         except Exception as error:
             raise Unusable(f"{path}: the list of its sections can not be read.") from error
         end = max(s.endOffset for s in sections)
@@ -61,6 +67,9 @@ class File:
         backends = _item(section, b"backend_constraint").lower()
         note = next((item.value.value for item in section.items or [] if item.key == precision.NOTE.encode()), None)
         self.activation_note = note.decode("utf-8", "replace") if isinstance(note, bytes) else note
+        self.blocks = _item(section, b"nemotron_h")
+        if self.blocks and self.activation_note not in precision.FULL:
+            raise Refused("Nemotron-H needs 32-bit activations. Rebuild the file with the original settings.")
         self.rounding = _item(section, b"model_rounding") or "plain"
         self.spread = _item(section, b"model_spread")
         if self.spread not in ("", spread.KIND):
@@ -126,12 +135,17 @@ class Graph:
             return x.group, x.offset
         return "buffer", tensor.buffer
 
+    def label(self, tensor):
+        if tensor.name:
+            return tensor.name.decode("utf-8", "replace")
+        return next(f"tensor {i}" for sub in self.model.subgraphs for i, t in enumerate(sub.tensors) if t is tensor)
+
     def stored(self, tensor):
         """The bytes of a constant as they lie in the file, or None for a tensor that is computed."""
         if tensor.externalBuffer:
             x = self.external[tensor.externalBuffer]
             if self.groups.get(x.group) is None:
-                raise Refused(f"{tensor.name.decode()}: the file does not say in which section its numbers lie.")
+                raise Refused(f"{self.label(tensor)}: the file does not say in which section its numbers lie.")
             at = self.groups[x.group] + x.offset
             return self.file.bytes[at : at + x.length]
         buffer = self.model.buffers[tensor.buffer]
@@ -225,6 +239,8 @@ def int2_scales(graph, sub, tensor):
         if scale.type in (TYPE.FLOAT16, TYPE.FLOAT32) and graph.stored(scale) is not None:
             data = graph.constant(scale)
             if data.size == rows * (width // 128):
+                if width == 128:
+                    return data.reshape(rows, 1).astype("<f4"), 0
                 return data.reshape(rows, -1), 128
     raise Refused("An INT2 matrix needs one scale per row or per block of 128 columns.")
 
@@ -234,7 +250,7 @@ class Matrix:
 
     def __init__(self, graph, sub, op):
         tensor = graph.source(sub, op.inputs[1])
-        self.label = tensor.name.decode()
+        self.label = graph.label(tensor)
         if tensor.type not in BITS:
             raise Refused(f"{self.label}: a matrix of a kind that these checks do not know (type {tensor.type}).")
         self.bits, (self.rows, self.columns) = BITS[tensor.type], (int(n) for n in tensor.shape)
@@ -248,10 +264,11 @@ class Matrix:
         bias = op.inputs[2] if len(op.inputs) > 2 else -1
         self.bias = None if bias < 0 else graph.constant(graph.source(sub, bias)).reshape(self.rows, -1)
         # Two matrices with the same identity are the same numbers in the same place of the file.
-        self.identity = self.codes.ctypes.data, self.rows, *(None if x is None else hash(x.tobytes()) for x in (self.scales, self.bias))
-
+        layout = None if self.scales is None else (self.block, self.scales.shape, self.raw_scales.dtype)
+        self.identity = (self.codes.ctypes.data, self.bits, self.rows, self.columns, layout,
+                         *(None if x is None else hash(x.tobytes()) for x in (self.scales, self.bias)))
         if self.bits == 2:
-            self.identity += (self.bits, self.block, self.raw_scales.dtype, self.raw_scales.tobytes())
+            self.identity += (self.raw_scales.tobytes(),)
 
     def _scales(self, graph, sub, tensor):
         """[rows, blocks] in 32 bits, or None for a matrix that is stored as floats."""
@@ -361,14 +378,22 @@ def _caches(ports):
 def _in_order(graph, signature):
     sub, (inputs, _) = graph.subgraph(signature), graph.ports(signature)
     found, positions = [], {inputs.get("input_pos")}
+    tokens = {inputs.get("tokens")}
     turns = changes_of_basis(graph, signature)
     here = {tensor: (layer + 1, 0) for tensor, layer in _caches(inputs).items()}
     for op in sub.operators:
         before = [here[i] for i in op.inputs if i in here]
         layer, step = max(before, default=(0, 0))
         name = graph.name(op)
-        if name in ("RESHAPE", "CAST", "SQUEEZE", "EXPAND_DIMS") and op.inputs[0] in positions:
-            positions.add(op.outputs[0])
+        if name in ("RESHAPE", "CAST", "SQUEEZE", "EXPAND_DIMS"):
+            if op.inputs[0] in positions:
+                positions.add(op.outputs[0])
+            if op.inputs[0] in tokens:
+                tokens.add(op.outputs[0])
+        if (name == "GATHER" and op.inputs[1] in tokens and not (op.builtinOptions.axis or op.builtinOptions.batchDims)
+                and len(sub.tensors[op.inputs[0]].shape) == 2):
+            op = copy(op)
+            op.inputs, name = op.inputs[::-1], "EMBEDDING_LOOKUP"
         by_position = name == "EMBEDDING_LOOKUP" and op.inputs[0] in positions
         if name in ("FULLY_CONNECTED", "EMBEDDING_LOOKUP") and not by_position and graph.stored(graph.source(sub, op.inputs[1])) is not None:
             if op.outputs[0] in turns:
@@ -396,6 +421,11 @@ def source_of_angles(graph):
 def layers(graph):
     """How many layers the cache of a graph has, counting each pair of linear states once."""
     names = {n for n in graph.ports("decode")[0] if n.startswith("kv_cache")}
+    if blocks := getattr(graph.file, "blocks", ""):
+        pairs = {"M": ("mc", "mr"), "*": ("k", "v"), "-": ()}
+        if not names or set(blocks) - pairs.keys() or names != {f"kv_cache_{part}_{i}" for i, block in enumerate(blocks) for part in pairs[block]}:
+            raise Refused("Check the states and block numbers in the Nemotron-H schedule.")
+        return len(blocks)
     if any(n.startswith("kv_cache_mr_") for n in names):
         keys = {i for i in range(len(names)) if f"kv_cache_k_{i}" in names}
         layers = {i for i in range(len(names)) if f"kv_cache_mc_{i}" in names}

@@ -35,7 +35,7 @@ def prove_padded(prompt, decode, config, weights, stand_in, kernels=None, limit=
         _follow(prompt, decode, config, weights, stand_in, kernels, hidden, limit, False, front, old, split=True)
     # Both runs compare with the same unrounded decoder on the same tokens.
     reference = []
-    ways = [(limit, False)] if old else [(limit, False), (max(HALF, limit) if rounded else np.inf, True)]
+    ways = [(limit, False)] if old or config.blocks and config.mamba_heads else [(limit, False), (max(HALF, limit) if rounded else np.inf, True)]
     if prompt.inputs["input_pos"].shape[0] == 2 and not config.conv_layers and config.cache >= 3:
         # Keep the full two-token trial as well as trying one blank row.
         for way in ways:
@@ -131,7 +131,8 @@ def _follow(prompt, decode, c, weights, stand_in, kernels, hidden, limit, in_hal
         h, handed = front.values(vectors, places) if front else (vectors, {})
         progress.part(f"{decode.name}{', in 16 bits' if in_half else ''}, the plain decoder")
         hidden, outside = hidden if isinstance(hidden, tuple) else (hidden, None)
-        plain = decoder(c, weights, h, places, places, allowed, keys, values, hidden, outside, history=initial.history, last_only=True, **handed)
+        plain = decoder(c, weights, h, places, places, allowed, keys, values, hidden, outside,
+                        history=initial.history, last_only=True, proof=True, **handed)
         *layers, scores = progress.counted(keeping_history(plain, c, real), c.layers, "layer")
         if reference is not None:
             reference.extend((layers, scores))
@@ -140,7 +141,7 @@ def _follow(prompt, decode, c, weights, stand_in, kernels, hidden, limit, in_hal
         # A cache update may also write the unused slots behind the live range.
         # Compare every live slot, both before and after the token that follows.
         for i in range(c.layers):
-            if i in c.conv_layers and not c.parallel_attention:
+            if c.blocks and c.blocks[i] == "-" or i in c.conv_layers and not c.parallel_attention:
                 continue
             for kind, expected in zip("kv", layers[i][3] if c.parallel_attention else layers[i], strict=True):
                 name = f"kv_cache_{kind}_{i}"

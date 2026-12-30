@@ -26,14 +26,15 @@ def table_of(container, config):
     model = Model(container.source, found[0].begin, lambda group: outside(container, group))
     size, tables = (config.vocab, config.hidden), []
     for name in model.signature_names:
-        graph = model.signature(name).graph
+        call = model.signature(name)
+        graph = call.graph
         rows = {t.place[0]: t for o in graph.operators for t in o.inputs if constant(graph, t) and t.shape == size}
         if len(rows) != 1:
             raise Refused(f"The graph {name} has {len(rows)} tables of {size[0]} tokens, not one.")
         tables.append(StoredMatrix(graph, *rows.values()))
         if not same_numbers(tables[0], tables[-1]):
             raise Refused(f"The graph {name} takes the vectors of the tokens from another table than the others.")
-        prove_table(name, graph, tables[-1])
+        prove_table(call, tables[-1])
     return tables[0]
 
 
@@ -95,10 +96,24 @@ def equal(a, b, *, sample=False):
     return all(bytes(a.codes(*p)) == bytes(b.codes(*p)) for p in parts)
 
 
-def prove_table(name, graph, table):
+def prove_table(call, table):
     """Shows with random numbers that the graph gives the row of the table for every token, and nothing else."""
+    from .accounted import check_rounding, token_indices
+    from .flow import Flow
+    from .rotation import LOOKUPS
+
+    name, graph = call.name, call.graph
     if len(graph.inputs) != 1 or len(graph.outputs) != 1:
         raise Refused(f"The graph {name} takes more than the tokens, which this tool does not know.")
+    flow = Flow(call)
+    token_input, = flow.inputs.values()
+    for s in flow.forward([token_input])[0]:
+        if s.kind == "CAST":
+            check_rounding(flow, name, s)
+        if s.kind in LOOKUPS:
+            rows, indices = s.inputs[LOOKUPS[s.kind]], s.inputs[1 - LOOKUPS[s.kind]]
+            if rows in flow.fixed and flow.tensors[rows].place[0] == table.at:
+                token_indices(flow, name, token_input, indices)
     stand_in = StandIn("embed", table.shape)
     tokens = np.abs(random("tokens", graph.inputs[0].shape) * 1000).astype(np.int64) % table.shape[0]
     vectors = run(graph, [tokens], lambda t: stand_in if t.place and t.place[0] == table.at else None)[0]

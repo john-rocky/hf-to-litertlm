@@ -6,13 +6,12 @@
 the original, and what a person should look at. Some compatibility issues produce notes.
 """
 import json
-import re
 import zlib
 
 from litert_lm_builder.runtime.proto.executor_metadata_pb2 import ExecutorMetadata, StateBuffer
 from litert_lm_builder.runtime.proto.llm_metadata_pb2 import LlmMetadata
 
-from . import chat_template
+from . import chat_template, line_ends
 from .errors import Refused, Unusable
 from .read_hf import read_json
 from .tool_calls import MINICPM5
@@ -47,6 +46,30 @@ def optional(folder, name):
 # The tokenizer
 
 
+
+def as_section(data):
+    return len(data).to_bytes(8, "little") + zlib.compress(data)
+
+
+def with_line_ends(section):
+    """The tokenizer of an older file with the step of line_ends.insert, or the same bytes where it has that step or needs none."""
+    text = line_ends.changed(section)
+    return as_section(text) if text else section
+
+
+def token_table(doc, rows):
+    """Check both lists before an added token can hide a word or take its number."""
+    ids, names = {}, {}
+    for word, i in line_ends.entries(doc):
+        if type(i) is not int or not 0 <= i < rows or not isinstance(word, str):
+            raise Refused(f"Token {word!r} has an invalid number {i!r} for a table of {rows} rows. Check tokenizer.json against the model.")
+        if ids.setdefault(word, i) != i:
+            raise Refused(f"Token {word!r} has two numbers, {ids[word]} and {i}. Check tokenizer.json against the model.")
+        if names.setdefault(i, word) != word:
+            raise Refused(f"Token id {i} names both {names[i]!r} and {word!r}. Check tokenizer.json against the model.")
+    return ids, names
+
+
 class Tokenizer:
     """tokenizer.json, and the names of the special tokens from the two files beside it."""
 
@@ -57,19 +80,29 @@ class Tokenizer:
         self.data = path.read_bytes()
         try:
             self.read = json.loads(self.data)
-            self.added = {t["content"]: t["id"] for t in self.read["added_tokens"]}
-            words = self.read["model"].get("vocab") or {}
+            if self.read.get("added_tokens") is None:
+                self.read["added_tokens"] = []
+            if not isinstance(self.read["added_tokens"], list):
+                raise Refused("The added tokens in tokenizer.json are not a list. Save the tokenizer again with the transformers library.")
+            self.check_numbers(vocab)
         except (ValueError, KeyError, TypeError):
             raise Unusable(f"{path} is not a tokenizer. If the folder is a git clone, get the real files with `git lfs pull`.") from None
-        self.ids = {**(words if isinstance(words, dict) else {word: i for i, (word, _) in enumerate(words)}), **self.added}
-        if self.ids and max(self.ids.values()) >= vocab:
-            raise Refused(f"The tokenizer knows token {max(self.ids.values())}, but the token table of the model has only {vocab} rows.")
+        self.rows = vocab
         self.settings = optional(folder, "tokenizer_config.json")
         named = {**optional(folder, "special_tokens_map.json"), **{k: v for k, v in self.settings.items() if v is not None}}
         self.special = {k: named[k]["content"] if isinstance(named[k], dict) else named[k] for k in SPECIAL if named.get(k)}
         self.new = self.add_missing(vocab)
-        self.line_ends_first()
+        self.added = {t["content"]: t["id"] for t in self.read["added_tokens"]}
+        self.markers = {t["content"] for t in self.read["added_tokens"] if t.get("special") is True}
+        self.line_reason = line_ends.mend(self.read, self.ids)
+        if self.line_reason is None:
+            self.data = json.dumps(self.read, ensure_ascii=False).encode()
         self.check_all_there(folder)
+
+    def check_numbers(self, vocab):
+        if moved := line_ends.renumbered(self.read):
+            raise Refused("tokenizer.json gives {!r} the number {}, but the runtime numbers it {}. Save the tokenizer again with the transformers library.".format(*moved))
+        self.ids = token_table(self.read, vocab)[0]
 
     def add_missing(self, vocab):
         """The transformers library adds the tokens that only the files beside tokenizer.json name, behind all others. The runtime reads
@@ -82,21 +115,12 @@ class Tokenizer:
             return []  # check_all_there names the first one
         for i, name in missing:
             self.read["added_tokens"].append({"id": i} | {k: beside[str(i)].get(k, k == "content" and name) for k in ("content", "single_word", "lstrip", "rstrip", "normalized", "special")})
-            self.added[name] = self.ids[name] = i
+        self.check_numbers(vocab)
+        if any(not name for _, name in missing):
+            raise Refused("The runtime skips empty tokens. Remove the empty token from tokenizer_config.json and save the tokenizer again.")
         self.data = json.dumps(self.read, ensure_ascii=False).encode()
         return [name for _, name in missing]
 
-    def line_ends_first(self):
-        """ByteFallback shows a run of bytes only when all of them make whole letters. In a vocabulary that has a line end only as the byte <0x0A>, a line end
-        that is already on the screen would be taken back when half an emoji follows, and a runtime may stop there. As a letter of its own it stays."""
-        decoder = self.read.get("decoder") or {}
-        steps = decoder.get("decoders") or []
-        at = next((i for i, step in enumerate(steps) if step.get("type") == "ByteFallback"), None)
-        byte = {"String": "<0x0A>"}
-        if at is None or byte["String"] not in self.ids or "\n" in self.ids or any(step.get("pattern") == byte for step in steps[:at]):
-            return
-        steps.insert(at, {"type": "Replace", "pattern": byte, "content": "\n"})
-        self.data = json.dumps(self.read, ensure_ascii=False).encode()
 
     def check_all_there(self, folder):
         """A mark of the chat template that is cut into letters is no mark, and the model would never stop."""
@@ -117,45 +141,61 @@ class Tokenizer:
         data = self.data
         if self.read.get("truncation") or self.read.get("padding"):
             data = json.dumps({**self.read, "truncation": None, "padding": None}, ensure_ascii=False).encode()
-        return len(data).to_bytes(8, "little") + zlib.compress(data)
+        return as_section(data)
 
     def first_special(self, text):
-        """The special token that a text begins with, white space aside."""
-        text = text.lstrip()
-        return max((t for t in self.added if t and text.startswith(t)), key=len, default=None)
+        """The first special token, preferring the longest match at the same place."""
+        return min((t for t in self.markers if t and t in text), key=lambda t: (text.index(t), -len(t)), default=None)
 
 
 # When and how the model stops, thinks and samples
 
 
-def stop_tokens(folder, generation, tokenizer, chat, notes):
+def in_the_table(ids, rows, what, notes):
+    """The numbers for which the model has a token. The others would stand in the file without a meaning."""
+    known = [i for i in ids if type(i) is int and 0 <= i < rows]
+    numbers = set(known)
+    if wrong := [i for i in ids if type(i) is not int or i not in numbers]:
+        notes.append(f"The settings of the model name {', '.join(map(repr, wrong))} as {what}, but it has no such token. The file leaves this out.")
+    return known
+
+
+def stop_tokens(folder, generation, tokenizer, chat, notes, own=None):
     ids = []
-    for source in (generation, optional(folder, "config.json")):
+    config = optional(folder, "config.json")
+    for source in (generation, config, config.get("text_config") or {}):
         found = source.get("eos_token_id")
         ids += found if isinstance(found, list) else [] if found is None else [found]
-    end = tokenizer.first_special(chat.answer_end)
-    if end:
-        ids.append(tokenizer.added[end])
-    elif chat.answer_end.strip():
-        notes.append(f"The chat template ends an answer with the plain text {chat.answer_end!r}. The model stops only at its own end token.")
+    ids = in_the_table(dict.fromkeys(ids), tokenizer.rows, "a stop token", notes)
+    for template in (own, chat) if own else (chat,):
+        end = tokenizer.first_special(template.answer_end)
+        if not end and template.answer_end.strip() in tokenizer.added:
+            end = template.answer_end.strip()
+        if end:
+            ids.append(tokenizer.added[end])
+        elif template.answer_end.strip():
+            notes.append(f"The chat template ends an answer with the plain text {template.answer_end!r}. The model stops only at its own end token.")
     if not ids:
         raise Refused("Neither the configuration nor the chat template says at which token an answer ends.")
     return list(dict.fromkeys(ids))
 
 
-def set_sampling(meta, generation, notes):
+def set_sampling(meta, generation, notes, rows):
     """The author's own settings. Without them the runtime takes the most likely token every time."""
     if lost := [k for k, nothing in NOT_CARRIED.items() if generation.get(k) not in (None, nothing)]:
         values = ", ".join(f"{k} = {generation[k]}" for k in lost)
         notes.append(f"The author samples with {values}. A file can not carry that; an application has to set it if it can.")
-    if generation.get("suppress_tokens"):
-        meta.suppress_tokens.ids.extend(generation["suppress_tokens"])
-    if generation.get("do_sample") is not True or generation.get("temperature") == 0:
+    if kept := in_the_table(generation.get("suppress_tokens") or [], rows, "a token never to be written", notes):
+        meta.suppress_tokens.ids.extend(kept)
+    if generation.get("do_sample") is not True or generation.get("temperature") == 0 or generation.get("top_p") == 0:
         return
     s = meta.sampler_params
     s.type, s.temperature = s.TOP_P, float(generation.get("temperature") or 1.0)
     s.p = float(generation.get("top_p") or 1.0)
-    s.k = int(50 if generation.get("top_k") is None else generation["top_k"] or meta.max_num_tokens)  # 50 is what transformers takes; 0 is no limit
+    k = 50 if generation.get("top_k") is None else int(generation["top_k"])
+    s.k = k if k > 0 else min(rows, 4096)
+    if k <= 0:
+        notes.append(f"The author sets no limit on top_k. To limit GPU memory use, the file samples from the {s.k:,} most likely tokens.")
 
 
 def set_thinking(meta, chat, notes):
@@ -194,7 +234,7 @@ def describe_chat(chat, tokenizer, meta, notes):
         notes.append(f"{mode}, the runtime can stop after a thought ({stop}), so {advice}.")
     kind = meta.llm_model_type.WhichOneof("model_type")
     if kind != TYPES[0] and not chat.calls and (kind == "minicpm5" or chat.tool_cases()):
-        raise Refused(NOT_READ.format(kind))
+        raise CallsNotRead(kind)
     if chat.calls:
         set_calls(meta, chat.calls)
         if chat.calls is MINICPM5:
@@ -213,6 +253,12 @@ CALLS_ARE_TEXT = "The chat template can offer tools to the model. A call of a to
 NO_TOOLS = "The chat template can offer tools to the model, but the runtime writes them in another way than its author. Do not offer tools with this file."
 
 
+class CallsNotRead(Refused):
+    def __init__(self, kind):
+        self.kind = kind
+        super().__init__(NOT_READ.format(kind))
+
+
 def set_calls(meta, form):
     """With this the runtime hands a call over with its name and its arguments. It knows patterns since version 0.19. For a type with a name of
     its own it refuses them: there it reads JSON between the two marks that the type names."""
@@ -222,7 +268,7 @@ def set_calls(meta, form):
         return
     if kind != TYPES[0]:
         if form.argument:  # JSON alone is read there
-            raise Refused(NOT_READ.format(kind))
+            raise CallsNotRead(kind)
         named = getattr(meta.llm_model_type, kind)
         named.code_fence_start, named.code_fence_end = form.start, form.end
         return
@@ -249,8 +295,10 @@ def caches(config):
     meta = ExecutorMetadata()
     meta.llm_executor_metadata.max_history_size = 0 if config.conv_layers else config.cache
     for i in range(config.layers):
+        if config.blocks and config.blocks[i] == "-":
+            continue
         if i in config.conv_layers:
-            for port in config.states(i) if config.linear_heads else (f"kv_cache_c_{i}",):
+            for port in config.states(i) if config.linear_heads or config.mamba_heads else (f"kv_cache_c_{i}",):
                 meta.llm_executor_metadata.state_buffers.add(
                     prefill_input_name=port, prefill_output_name=port, decode_input_name=port, decode_output_name=port, type=StateBuffer.TYPE_LINEAR_ATTENTION
                 )
@@ -267,6 +315,8 @@ def caches(config):
 def describe(folder, config, template=None, kind=TYPES[0]):
     notes, generation = [], optional(folder, "generation_config.json")
     tokenizer = Tokenizer(folder, config.vocab)
+    if tokenizer.line_reason == line_ends.BOUNDARIES:
+        notes.append(tokenizer.line_reason)
     if tokenizer.new:
         notes.append(f"tokenizer.json lacks {len(tokenizer.new)} tokens that tokenizer_config.json names, such as {tokenizer.new[0]}. The file has them behind the others, where the transformers library puts them too.")
     try:
@@ -279,7 +329,7 @@ def describe(folder, config, template=None, kind=TYPES[0]):
     for i in stop_tokens(folder, generation, tokenizer, chat, notes):
         meta.stop_tokens.add().token_ids.ids.append(i)
     set_thinking(meta, chat, notes)
-    set_sampling(meta, generation, notes)
+    set_sampling(meta, generation, notes, config.vocab)
     sections = [
         ("LlmMetadataProto", {}, meta.SerializeToString(deterministic=True)),
         ("ExecutorMetadataProto", {}, caches(config).SerializeToString(deterministic=True)),

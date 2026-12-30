@@ -92,6 +92,13 @@ def _problems(first):
         yield question("problems", n, row["question"] + PROBLEM_END, norm(row["answer"].rsplit("####", 1)[1].strip()))
 
 
+def effective_first(header):
+    first = header["first"]
+    if type(first) is int and all(first >= SIZES[name] for name in header["sets"]):
+        return None
+    return first
+
+
 def questions(names, first=None, *, copies=None):
     """One list of questions, in the order of the sets, with first taken from each set."""
     if isinstance(names, str):
@@ -108,7 +115,7 @@ def questions(names, first=None, *, copies=None):
             found = copies
         else:
             raise Unusable(f"Choose a question set from {', '.join(SETS)}.")
-        rows.extend(found if first is None else islice(found, first))
+        rows.extend(found if first is None else islice(found, min(first, SIZES[name])))
     return rows
 
 
@@ -144,12 +151,15 @@ def serial(n):
     return "".join(random.Random(n).choices("0123456789", k=48))
 
 
+COPY_ROOM = 4000  # so that files with room for 4,032 and 4,096 tokens get the same questions
+
+
 def copies(count, room):
     """Three serial numbers at each of 19 targets before chat formatting. Lengths can repeat."""
     from .check_text import TEXT
 
     words = TEXT.split()
-    room = min(room, 4096)
+    room = min(room, COPY_ROOM)
     if room < 400:
         raise Unusable("Use a file with room for at least 400 tokens to ask the copy questions.")
     for step in range(19):

@@ -1,4 +1,13 @@
 """The two ways in which a file can end the work before anything is written. The text is shown to the user as it is."""
+import errno
+
+# A machine that has no more to give: the number of the error, its name and the words of the system.
+QUOTA = getattr(errno, "EDQUOT", -1)
+RESOURCES = (
+    (errno.ENOSPC, "ENOSPC", "no space left on device"), (QUOTA, "EDQUOT", "disk quota exceeded"),
+    (errno.EMFILE, "EMFILE", "too many open files"), (errno.ENFILE, "ENFILE", "file table overflow"),
+    (errno.EIO, "EIO", "input/output error"),
+)
 
 
 class Unusable(Exception):

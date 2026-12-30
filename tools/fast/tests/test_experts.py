@@ -209,6 +209,24 @@ class Experts(unittest.TestCase):
             with self.assertRaises(Unusable):
                 Whole(path, runtime="0.20.1")
 
+    def test_runtime_in_place(self):
+        from test_norms import Spelled
+        from fast.container import Container
+        from fast.pack import oldest_runtime
+        from fast.plans import plan_for
+
+        with tempfile.TemporaryDirectory() as folder:
+            old, new = (Path(folder) / f"{name}.litertlm" for name in ("old", "new"))
+            with patch.object(tiny_file, "_Decoder", Decoder), patch.object(tiny_file._Graph, "norm", lambda *args: Spelled(*args)):
+                tiny_file.write_tiny_file(old, layers=4, first=False)
+            with self.assertRaisesRegex(Unusable, "0.21.0"):
+                plan_for(old, in_place=True, runtime="0.20.0")
+            plan = plan_for(old, in_place=True)
+            self.assertEqual(plan.oldest_runtime, "0.21.0")
+            plan.write(new)
+            self.assertEqual(oldest_runtime(Container(new)), "0.21.0")
+            self.assertTrue(plan.compare(new)["same"])
+
     def test_faults(self):
         for fault in ("stream", "numbers", "weights", "gate", "routers", "operators", "factor", "sum", "reader",
                       "option", "activation", "scales", "type", "changed", "block", "router_scale"):

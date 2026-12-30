@@ -66,6 +66,158 @@ def hides_a_slot(right):
 
 
 class ShortProof(unittest.TestCase):
+    def test_prefix_and_window(self):
+        import tiny_file
+        from tiny_file import OP, TYPE
+
+        class Prefix(tiny_file._Decoder):
+            def near(self, count):
+                g, slots = self.g, self.s["cache"]
+                shape, every = [1, self.t, slots], g.ints(*range(slots))
+                end = g.add(OP.SUB, [g.reshape(self.positions, 1, self.t, 1), g.ints(count)], [1, self.t, 1], TYPE.INT32, options="SubOptions")
+                if comparison:
+                    stop = g.add(OP.MINIMUM, [every, end], shape, TYPE.INT32)
+                    start = g.add(OP.MINIMUM, [every, g.ints(1023)], [slots], TYPE.INT32)
+                    last = g.add(comparison, [every, stop], shape, TYPE.BOOL)
+                    first = g.add(comparison, [every, start], [slots], TYPE.BOOL)
+                    if comparison == OP.EQUAL:
+                        last = g.add(OP.LOGICAL_NOT, [last], shape, TYPE.BOOL)
+                    else:
+                        first = g.add(OP.LOGICAL_NOT, [first], [slots], TYPE.BOOL)
+                else:
+                    last = g.add(OP.GREATER, [every, end], shape, TYPE.BOOL)
+                    first = g.add(OP.LESS, [every, g.ints(1024)], [slots], TYPE.BOOL)
+                both = g.add(OP.LOGICAL_OR, [first, last], shape, TYPE.BOOL)
+                return g.plus(g.add(OP.SELECT_V2, [both, g.floats(0, []), g.floats(-1e4, [])], shape, options="SelectV2Options"), self.mask)
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder, "window.litertlm")
+            sizes = dict(cache=2048, prompts=(256, 64, 16, 8), windows={0: 128, 1: 128})
+            for comparison in (None, OP.EQUAL, OP.NOT_EQUAL):
+                with self.subTest(comparison=comparison), mock.patch.object(tiny_file, "_Decoder", Prefix):
+                    write_tiny_file(path, **sizes)
+                    with self.assertRaisesRegex(Refused, "compares positions"):
+                        rewrite.opened(path)
+            write_tiny_file(path, **sizes)
+            self.assertEqual(rewrite.opened(path).config.window, 128)
+
+    def test_moving_window(self):
+        import tiny_file
+        from tiny_file import TYPE
+
+        class Window(tiny_file._Decoder):
+            def near(self, count):
+                g, slots = self.g, self.s["cache"]
+                shape, every = [1, self.t, slots], g.ints(*range(slots))
+                end = g.add(OP.SUB, [g.reshape(self.positions, 1, self.t, 1), g.ints(count)], [1, self.t, 1], TYPE.INT32, options="SubOptions")
+                if comparison != OP.GREATER:
+                    end = g.add(OP.MINIMUM, [every, end], shape, TYPE.INT32)
+                last = g.add(comparison, [every, end], shape, TYPE.BOOL)
+                if comparison == OP.EQUAL:
+                    last = g.add(OP.LOGICAL_NOT, [last], shape, TYPE.BOOL)
+                return g.plus(g.add(OP.SELECT_V2, [last, g.floats(0, []), g.floats(-1e4, [])], shape, options="SelectV2Options"), self.mask)
+
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(tiny_file, "_Decoder", Window):
+            path = Path(folder, "window.litertlm")
+            for comparison in (OP.GREATER, OP.EQUAL, OP.NOT_EQUAL):
+                with self.subTest(comparison=comparison):
+                    write_tiny_file(path, cache=2048, prompts=(16, 4), windows={0: 128, 1: 128})
+                    self.assertEqual(rewrite.Rewrite(path, ["attention.two_products"]).old.config.window, 128)
+
+    def test_same_name_different_bodies(self):
+        from fast.container import Source
+        from fast.graph import Model
+        from fast.old_graph import Model as Read
+
+        model = Model()
+        g = model.graph("decode")
+        shape = [1, 1, 1, 8]
+        mask, tokens, pos = g.tensor(shape), g.tensor(shape), g.tensor([1])
+        first, = g.composite("example.mask", [mask], [shape], {}, lambda b, x: [b.add(x, b.number(0))])
+
+        def prefix(b, x, position):
+            slots = b.constant(np.arange(8), shape)
+            early = b.op(OP.EQUAL, [slots, position], shape, BOOL)
+            return [b.select(early, b.constant(np.zeros(8), shape), x)]
+
+        second, = g.composite("example.mask", [first, pos], [shape], {}, prefix)
+        model.signature(g, {"mask": mask, "embeddings": tokens, "input_pos": pos}, {"scores": g.add(tokens, second)})
+        self.assertTrue(read_lm.chooses_slots(Read(Source(model.serialize())).signature("decode")))
+
+    def test_mask_conversion_stays_short(self):
+        import tiny_file
+        from tiny_file import TYPE
+
+        class Converted(tiny_file._Decoder):
+            def port(self, name, shape, kind=TYPE.FLOAT32):
+                x = super().port(name, shape, kind)
+                if name != "mask":
+                    return x
+                g, zero = self.g, self.g.floats(0, [])
+                seen = g.add(comparison, [zero, x] if left else [x, zero], shape, TYPE.BOOL)
+                choices = [zero, x] if comparison == OP.EQUAL else [x, zero]
+                return g.add(OP.SELECT_V2, [seen, *choices], shape, options="SelectV2Options")
+
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(tiny_file, "_Decoder", Converted):
+            path = Path(folder, "mask.litertlm")
+            for comparison in (OP.EQUAL, OP.NOT_EQUAL):
+                for left in (True, False):
+                    with self.subTest(comparison=comparison, left=left), mock.patch.object(read_lm, "prove", wraps=read_lm.prove) as run:
+                        write_tiny_file(path, cache=2048, prompts=(16, 4))
+                        rewrite.opened(path)
+                        sizes = [c.args[1].cache for c in run.call_args_list if c.args[0].name == "decode"]
+                        self.assertLess(max(sizes), 2048)
+
+    def test_inferred_split_and_scalar_reshape(self):
+        import tiny_file
+        from ai_edge_litert.interpreter import Interpreter, OpResolverType
+        from fast.container import Source
+        from fast.old_graph import Model
+        from fast.simulate import run
+
+        model = tiny_file._Model({})
+        g = tiny_file._Graph(model, "run")
+        x = g.input([1, 4])
+        left = g.add(OP.SPLIT_V, [x, g.ints(-1, 2), g.ints(1)], [1, 2], options="SplitVOptions", numSplits=2)
+        right = g.tensor([1, 2])
+        g.sub.operators[-1].outputs.append(right)
+        shape = g.tensor([1, 1], tiny_file.TYPE.INT32, data=np.array([[1]], "<i4").tobytes())
+        scalar = g.add(OP.RESHAPE, [g.slice(x, [0, 0], [1, 1]), shape], [], options="ReshapeOptions", newShape=[0])
+        outputs = {"left": left, "right": right, "scalar": scalar}
+        g.sign("run", {"x": x}, outputs)
+        data, values = model.serialize(), np.arange(4, dtype="f4")[None]
+        cpu = Interpreter(model_content=data, num_threads=1, experimental_op_resolver_type=OpResolverType.BUILTIN_WITHOUT_DEFAULT_DELEGATES)
+        cpu.allocate_tensors()
+        expected = cpu.get_signature_runner("run")(x=values)
+        actual = run(Model(Source(data)).signature("run").graph, [values], lambda _: None)
+        for name, value in zip(outputs, actual, strict=True):
+            np.testing.assert_array_equal(value, expected[name], strict=True)
+
+    def test_split_axes(self):
+        from types import SimpleNamespace
+        from fast import simulate
+
+        op, x = SimpleNamespace(outputs=(1, 2)), np.arange(4, dtype="f4")[None]
+        for split in (lambda a: simulate.split(op, a, x), lambda a: simulate.split_sizes(op, x, [2, 2], a)):
+            for axis in (1, -1, [1], [-1], [[1]]):
+                np.testing.assert_array_equal(split(np.array(axis, "i4")), [[[0, 1]], [[2, 3]]])
+            with self.assertRaises(ValueError):
+                split(np.array([1, 1], "i4"))
+
+    def test_column_of_integers(self):
+        from types import SimpleNamespace
+        from fast.simulate import COMPUTE
+
+        x, axis = np.arange(4, dtype="f4").reshape(2, 2), np.array([[1]], "i4")
+        options = SimpleNamespace(numbers=lambda field: [1, 4])
+        output = SimpleNamespace(model=SimpleNamespace(unsure={}))
+        op = SimpleNamespace(option=lambda *args: False, options=options, outputs=[output])
+        for name, arg, want in (("ARG_MAX", axis, [1, 1]), ("SUM", axis, [1, 5]), ("MEAN", axis, [0.5, 2.5]),
+                                ("TRANSPOSE", [[1], [0]], x.T), ("TILE", [[1], [2]], np.tile(x, (1, 2))),
+                                ("RESHAPE", [[4], [1]], x.reshape(1, 4))):
+            with self.subTest(name):
+                np.testing.assert_array_equal(COMPUTE[name](op, x, np.asarray(arg, "i4")), want)
+
     def test_right_graphs(self):
         for name, config in MODELS.items():
             for form in ("products", "max", "plain"):

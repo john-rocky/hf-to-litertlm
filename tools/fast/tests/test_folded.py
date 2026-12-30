@@ -372,6 +372,21 @@ class Folded(unittest.TestCase):
             plan.sections  # writes and proves
         return plan
 
+    def test_unnamed_constants(self):
+        class Unnamed(ThreeProducts):
+            def build(self, signature):
+                super().build(signature)
+                for tensor in self.g.sub.tensors:
+                    tensor.name = None
+
+        self.old = self.old.with_name("unnamed.litertlm")
+        with mock.patch.object(tiny_file, "_Decoder", Unnamed):
+            tiny_file.write_tiny_file(self.old, cache=64, prompts=(16, 4))
+        plan = self.plan(edit(Maker()))
+        new = self.old.with_name("folded.litertlm")
+        write_sections(new, plan.sections, plan.container.system)
+        self.assertTrue(plan.check(new)["passed"])
+
     def test_right(self):
         """In every graph, alone and together with the cut of the prompt's end; and with a row, where only two products can be one."""
         end, block, row = inplace.EDITS[0], edit(Maker()), edit(Maker(), functools.partial(find, row=True))

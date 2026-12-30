@@ -16,7 +16,7 @@ HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE.parent), str(HERE)]
 from tiny_file import write_tiny_file
 
-from fast import check_opens, interrupted
+from fast import check_answers, check_drafts, check_opens, interrupted
 from fast.plans import answered_on_gpu
 
 CLI = HERE.parent / "fast.py"
@@ -104,18 +104,122 @@ class Opens(unittest.TestCase):
         self.assertEqual([line.strip() for line in lines if line.lstrip().startswith("OPERATOR_")], REASONS[:5])
         self.assertTrue(lines[-1].endswith(check_opens.NOW), text)
 
+    def test_delegate_status_is_a_refusal(self):
+        invalid = "INVALID_ARGUMENT: Linear layout can not have more than one non-linear dimension"
+        for message, reason in (("Failed to modify graph with delegate", invalid), ("Failed to create GPU Delegate", invalid),
+                                ("Failed to create GPU Delegate", "INTERNAL: unsupported layout")):
+            with self.subTest(message), self.children(child(1, stderr=f"{message}\nRuntimeError: {reason}\n"), taken()) as run:
+                line = check_opens.check_opens(self.old, self.new)
+                self.assertIs(line.details["opened"], False)
+                self.assertEqual(line.details["reasons"], [reason])
+                self.assertEqual(run.call_args.args[0][-1], str(self.old))
+                self.assertIs(line.passed, False)
+                self.assertIn(reason, line.sentence)
+
+    def test_delegate_status_of_the_machine(self):
+        for reason, said in (
+            ("INTERNAL: Device lost", None), ("INTERNAL: Failed to request device", None), ("UNKNOWN: Could not get a WebGPU adapter", None),
+            ("FAILED_PRECONDITION: driver is too old", None), ("UNAVAILABLE: No GPU adapter available", "the runtime found no GPU adapter."),
+            ("UNAVAILABLE: GPU is busy", "the GPU open process ended with an unrecognized error (exit 1)."), ("RESOURCE_EXHAUSTED: vkAllocateMemory", "the GPU runtime ran out of memory."),
+            ("INVALID_ARGUMENT: Max buffer size for this GPU is 1 byte", "the file hit a GPU adapter buffer limit."),
+        ):
+            with self.subTest(reason=reason):
+                probe = check_opens._result(1, "", ADAPTER + "GPU\nFailed to create DelegateKernelLiteRt: " + reason)
+                self.assertIsNone(probe.opened)
+                self.assertEqual(probe.sentence, said or reason)
+        for reason in ("INVALID_ARGUMENT: device layout", "UNIMPLEMENTED: driver layout", "INTERNAL: no such kernel"):
+            with self.subTest(reason=reason):
+                probe = check_opens._result(1, "", ADAPTER + "GPU\nFailed to modify graph with delegate\n" + reason)
+                self.assertIs(probe.opened, False)
+                self.assertEqual(probe.reasons, (reason,))
+
+    def test_kernel_failure_determines_the_filename(self):
+        real = check_answers._ask
+        for both in (True, False):
+            def ask(path, context, backend, *args):
+                if backend == "cpu":
+                    return real(path, context, backend, *args)
+                failure = check_answers.KERNEL_FAILURE if both or Path(path) != self.old else None
+                return None, failure, None
+
+            with self.subTest(both=both), mock.patch.object(check_answers, "_ask", ask):
+                path = self.folder / f"kernel{both}.litertlm"
+                code, text = self.cli("file", self.old, path, "--threads", 1, "--gpu")
+                self.assertEqual(code, 1, text)
+                self.assertTrue(path.with_suffix(".unchecked.litertlm" if both else ".failed.litertlm").exists(), text)
+                if both:
+                    self.assertIn("one kernel does not compile in either file, so this GPU path cannot check them", text)
+                    self.assertNotIn("Run it again", text)
+
+    def test_broken_in_both_files(self):
+        reason = "Error while parsing WGSL: invalid expression"
+        with self.children(child(stderr=reason), child(stderr=reason)):
+            line = check_opens.check_opens(self.old, self.new)
+        self.assertIsNone(line.passed)
+        self.assertEqual(line.sentence, "one kernel does not compile in either file, so replies on this GPU path can be wrong or empty with both.")
+        self.assertIn(reason, line.details["reasons"][0])
+
     def test_both_refused(self):
         with self.children(child(1, stderr=REFUSAL), child(1, stderr=REFUSAL)):
             line = check_opens.check_opens(self.old, self.new)
         self.assertIsNone(line.passed)
         self.assertIs(line.details["opened"], False)
-        self.assertIn("both files", line.sentence)
+        self.assertEqual(line.sentence, f"the GPU path refuses the old file as well as the new one ({REASONS[0]}). If this tool wrote the old file, make it again with this version.")
 
     def test_old_gave_no_verdict(self):
         with self.children(child(1, stderr=REFUSAL), child(-signal.SIGSEGV)):
             line = check_opens.check_opens(self.old, self.new)
         self.assertIsNone(line.passed)
         self.assertIn("old file gave no verdict", line.sentence)
+
+    def test_runtime_diagnostics_with_successful_exit(self):
+        for log, good in (("Validation error: invalid binding", False), ("Shape mismatch", False),
+                          ("Invalid shader module", False), ("[Invalid ShaderModule", False),
+                          ("WARNING: validation enabled. Shader cache unavailable.", True),
+                          ("CPU warning: input shape changed. No errors.", True)):
+            with self.subTest(log=log):
+                probe = check_opens._result(0, 'OPEN "answer"', log)
+                self.assertIs(probe.opened, good)
+                self.assertEqual(probe.says, "answer" if good else None)
+                ended = subprocess.CompletedProcess([], 0, '{"task":"x","right":true,"text":"y"}', log)
+                with mock.patch.object(check_answers, "_run_process", return_value=ended):
+                    found, why, _ = check_answers._ask_once(self.new, 1024, "gpu", 2, "1", ())
+                self.assertEqual(found is not None, good)
+                self.assertEqual(why is None, good)
+
+    def test_a_kernel_that_does_not_compile(self):
+        """The runtime goes on without it, ends as if nothing had happened, and says so in its log only. Whatever the process does then, the file is at fault."""
+        log = ADAPTER + "Discrete GPU\nE0000 environment.cc:110] Validation error: Error while parsing WGSL: :43:102 error: unable to parse expression\n  {var x"
+        late = child()
+        late.communicate.side_effect = subprocess.TimeoutExpired([], 300, stderr=log.encode())
+        for process in (child(stdout='OPEN "an answer"\n', stderr=log), child(-signal.SIGSEGV, stderr=log), late):
+            for old, words in ((taken(), "answered with the old file"), (child(-signal.SIGSEGV), "(Error while parsing WGSL: :43:102 error: unable to parse expression).")):
+                with self.subTest(words=words, code=process.returncode), self.children(process, old):
+                    line = check_opens.check_opens(self.old, self.new)
+                    self.assertIs(line.passed, False)
+                    self.assertIs(line.details["opened"], False)
+                    self.assertIn("the GPU path went on after an error", line.sentence)
+                    self.assertIn(words, line.sentence)
+        broken = child(stdout='OPEN "an answer"\n', stderr=log)
+        with self.children(broken, broken):
+            self.assertIsNone(check_opens.check_opens(self.old, self.new).passed)
+        from fast.model import opens_alone
+
+        with self.children(broken):
+            self.assertIs(opens_alone(self.new, False).passed, False)
+        for kind in ("[Invalid ShaderModule (unlabeled)] is invalid", "[Invalid ComputePipeline] is invalid"):
+            self.assertIn(kind, check_answers.broken_kernel(f"x\n{kind} due to a previous error."))
+
+    def test_answers_with_such_a_kernel_do_not_count(self):
+        ended = subprocess.CompletedProcess([], 0, '{"task": "x", "right": true, "text": "y"}\n', "Error while parsing WGSL: :1:2 error")
+        with mock.patch.object(check_answers, "_run_process", return_value=ended):
+            found, why, _ = check_answers._ask_once(self.new, 1024, "gpu", 2, "1", ())
+            self.assertIsNone(found)
+            self.assertIn("the GPU path went on after an error", why)
+            for mode in ("off", "on"):
+                found, why, _ = check_drafts.ask(self.new, "gpu", 2, mode)
+                self.assertIsNone(found)
+                self.assertIn("the GPU path went on after an error", why)
 
     def test_no_verdict(self):
         cases = [

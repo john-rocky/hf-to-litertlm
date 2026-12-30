@@ -23,10 +23,14 @@ from .right import AUTHOR, FORMAT
 class Plain:
     """The named checkpoint and the work of one run of ask."""
 
-    def __init__(self, name):
+    def __init__(self, name, template=None, think=False):
         progress.step("finding the original model")
         try:
             source = find_model(name)
+            config = read_hf.read_settings(source.folder)[2]
+            if config.mamba_heads:
+                raise Unusable("Ask cannot use original weights with Mamba layers. Give ask a .litertlm file instead.")
+            self.prepared = prepare_prompt(source.folder, config, template, think) if source.revision is not None else None
             source.get_weights(lambda text: progress.say(f"download  {text}"))
             folder = self.folder = source.folder
             weights = [(folder / file).stat() for file in source.read]
@@ -52,7 +56,7 @@ class Plain:
         if importlib.util.find_spec("litert_lm") is None:
             raise Unusable("Install LiteRT-LM 0.21.0 to read this model's tokenizer.") from None
 
-        with prompt_reader(self.folder, self.original.config, settings) as (engine, chat, start, stops):
+        with prompt_reader(self.folder, self.original.config, settings, self.prepared) as (engine, chat, start, stops):
             generation = metadata.optional(self.folder, "generation_config.json")
             worker = Replies(self.original, engine, chat, start, stops, settings, generation.get("suppress_tokens"))
             yield worker
@@ -83,30 +87,39 @@ class Tokenizer:
         return self.call("detokenize", tokens)
 
 
-@contextmanager
-def prompt_reader(folder, config, settings):
-    """Write a small file with the same tokenizer, as the template check does."""
-    override = settings["chat_template"]
+def prepare_prompt(folder, config, override, think):
+    """Check the small files before downloading any weights."""
     tokenizer = metadata.Tokenizer(folder, config.vocab)
-    if override is None:
-        template = chat_template.read(folder)
-    else:
-        template = override
+
+    def probe(template):
+        try:
+            return chat_template.Chat(template, tokenizer.special)
+        except chat_template.TemplateError:
+            return chat_template.Chat(template, tokenizer.special | {"enable_thinking": think})
+
     try:
-        chat = chat_template.Chat(template, tokenizer.special)
+        chat = probe(chat_template.read(folder) if override is None else override)
     except chat_template.TemplateError:
         raise Refused(BAD_TEMPLATE) from None
     start = tokenizer.ids[chat.start] if chat.begins else None
+    own = None
     if override is not None:
-        # A template passed at ask time changes the text. The model still owns its start token.
+        # An override changes the prompt but the model keeps its start and stop tokens.
         try:
-            own = chat_template.Chat(chat_template.read(folder), tokenizer.special)
+            own = probe(chat_template.read(folder))
             if own.begins:
                 start = tokenizer.ids[own.start]
         except (Refused, chat_template.TemplateError):
             pass
     generation = metadata.optional(folder, "generation_config.json")
-    stops = set(metadata.stop_tokens(folder, generation, tokenizer, chat, []))
+    stops = set(metadata.stop_tokens(folder, generation, tokenizer, chat, [], own))
+    return tokenizer, chat, start, stops
+
+
+@contextmanager
+def prompt_reader(folder, config, settings, prepared=None):
+    """Write a small file with the same tokenizer, as the template check does."""
+    tokenizer, chat, start, stops = prepared or prepare_prompt(folder, config, settings["chat_template"], settings.get("think", False))
     meta = metadata.LlmMetadata(max_num_tokens=512)
     meta.llm_model_type.generic_model.SetInParent()
     for token in sorted(stops):

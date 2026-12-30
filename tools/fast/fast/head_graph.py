@@ -18,7 +18,7 @@ from .embedder import EMBEDDER
 from .errors import Refused
 from .fields import content, open_graph, readers, without
 from .old_graph import OUTSIDE
-from .pack import ALIGN, FIRST_ID, PAGE, VERSION, Weight, block_scale, write_sections
+from .pack import ALIGN, FIRST_ID, PAGE, VERSION, Weight, block_scale, row_scales, write_sections
 from .regraph import Uses, read_tables, sweep, written
 
 
@@ -82,7 +82,10 @@ def change_tensor(g, index, model, w, scales, codes, outside):
             raise Refused("Another operator also reads the output matrix.")
     t.type, t.buffer, t.externalBuffer = tfl.TensorType.INT4, codes, outside.id if outside else 0
     t.quantization = tfl.QuantizationParametersT()
-    block_scale(g, t, w, scales)
+    if w.block:
+        block_scale(g, t, w, scales)
+    else:
+        row_scales(t, w)
 
 
 class ChangedGraph:
@@ -97,7 +100,7 @@ class ChangedGraph:
             group = OUTSIDE if owner == section.model_type else f"{OUTSIDE}:{owner}"
             self.new = external(model, group, w)
         codes = 0 if owner else buffer(model, b"".join(w.codes()))
-        scales = buffer(model, w.scales())
+        scales = buffer(model, w.scales()) if w.block else None
         for i, j in sorted(self.targets):
             change_tensor(model.subgraphs[i], j, model, w, scales, codes, self.new)
         kept = sweep(model, before)

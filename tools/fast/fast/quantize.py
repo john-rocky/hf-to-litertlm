@@ -13,8 +13,8 @@ import numpy as np
 from .errors import Refused, Unusable
 from .record import Matrix
 
-LEAST = np.float32(1e-9)  # a row of zeros gets the scale of a row whose largest value is this one
-LEAST_BLOCK_SCALE = np.float32(2.0**-14)  # the smallest 16 bit number with full precision; a scale of zero is an error in a runtime
+LEAST = np.float32(1e-9)  # in place of zero where something is divided by it
+LEAST_BLOCK_SCALE = np.float32(2.0**-14)  # of a row too: the smallest 16 bit number with full precision. A GPU raises a smaller one, and zero is an error in a runtime
 LARGEST_BLOCK_SCALE = 65280.0  # a matrix that needs a larger one is refused
 RUN = 1 << 19  # weights that one thread takes at a time: few enough to stay in the cache of a processor
 
@@ -101,15 +101,15 @@ def search_clip(x):
     return clip
 
 
-def row_scales(w):
-    return np.maximum(np.abs(w).max(1, keepdims=True), LEAST) / np.float32(127)
+def row_scales(w, least=0.0):
+    return np.maximum(np.abs(w).max(1, keepdims=True) / np.float32(127), np.float32(least or LEAST / 127))
 
 
-def block_scales(w, block, search):
+def block_scales(w, block, search, least=0.0):
     """Use "error" for the lowest squared error among tried scales, and "bounded" to keep that choice only if it passes the half-step test.
     Use "clip" for the runtime's clipping search. With None, floor the largest absolute block value, divide by seven, and convert to the stored scale."""
     x = w.reshape(-1, block or w.shape[1])
-    stored = as_stored if block else lambda scale: scale
+    stored = lambda scale: np.maximum(as_stored(scale) if block else scale, np.float32(least))
     largest = np.maximum(np.abs(x).max(1, keepdims=True), LEAST)
     if search == "clip":
         largest = np.minimum(largest, search_clip(x))
@@ -142,16 +142,34 @@ def check_width(columns, block):
         raise Refused(f"A matrix has {columns} columns; 4 bits need an even width. Use --bits 8.")
 
 
+def floor_count(w, scales, bits, least):
+    """Count a nonempty row once even when several blocks in it need the minimum scale."""
+    if not (scales == least).any():
+        return 0, len(w)
+    largest = np.abs(w.reshape(len(w), scales.shape[1], -1)).max(2)
+    small = (largest > 0) & (largest < np.float32(least) * (7 if bits == 4 else 127))
+    return np.count_nonzero((small & (scales == least)).any(1)), np.count_nonzero(largest.any(1))
+
+
+def finite_rows(weights, start, count):
+    w = weights.rows(start, count)
+    if not np.isfinite(w).all():
+        raise Unusable(f"{weights.name} holds values that are not finite numbers. Check the original model.")
+    return w
+
+
 class Rounded(Matrix):
     """A matrix whose numbers are rounded when they are asked for. The scales are kept, the weights are read again for the codes.
 
-    `weights` has a shape and a method rows(start, count) that returns 32 bit numbers.
+    `weights` has a shape and a method rows(start, count) that returns 32 bit numbers. No scale is below `least`: LEAST_BLOCK_SCALE for the
+    matrices of a file, 0 for one whose scales are multiplied before they are stored.
     """
 
     def __init__(self, weights, bits, pool, block=0, search=None, least=0.0):
         self.weights, self.shape, self.bits, self.block, self.search, self.least = weights, weights.shape, bits, block, search, least
         self.scale_bits = 16 if block else 32
         self.pool, self.found = pool, None
+        self.floor_counts = {}
         if bits == 4:
             check_width(self.shape[1], block)
         elif bits != 8 or block:
@@ -162,8 +180,11 @@ class Rounded(Matrix):
         return [(a, min(step, start + count - a)) for a in range(start, start + count, step)]
 
     def find_scales(self, run):
-        w = self.weights.rows(*run)
-        scales = block_scales(w, self.block, self.search) if self.bits == 4 else np.maximum(row_scales(w), np.float32(self.least))
+        # The 8-bit row maximum preserves infinities and NaNs for the scale check below.
+        w = finite_rows(self.weights, *run) if self.bits == 4 else self.weights.rows(*run)
+        scales = block_scales(w, self.block, self.search, self.least) if self.bits == 4 else row_scales(w, self.least)
+        if self.least:
+            self.floor_counts[run] = floor_count(w, scales, self.bits, self.least)
         if not np.isfinite(scales).all():
             raise Unusable(f"{self.weights.name} holds values that are not finite numbers.")
         if self.block and scales.max() > LARGEST_BLOCK_SCALE:
@@ -225,6 +246,5 @@ def rounded(weights, bits, pool, search="error", scales="32", table=8, output=4)
             continue
         small = bits == 4 and name != "back" and name.rpartition(".")[2] not in FINE and (name != "embed" or table == 4) and (name != "head" or output == 4)
         key = id(w), small
-        least = LEAST_BLOCK_SCALE if name == "back" else 0.0  # a GPU raises a smaller scale
-        made[key] = made.get(key) or Rounded(w, 4 if small else 8, pool, weights_per_scale(scales, name) if small else 0, search if small else None, least)
+        made[key] = made.get(key) or Rounded(w, 4 if small else 8, pool, weights_per_scale(scales, name) if small else 0, search if small else None, LEAST_BLOCK_SCALE)
         yield name, made[key]

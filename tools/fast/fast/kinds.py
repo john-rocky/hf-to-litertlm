@@ -54,7 +54,8 @@ def check_signatures(names):
         if m := re.match(r"prefill_(\d+)$", name):
             lengths.append(int(m[1]))
         elif name == "verify":
-            raise Refused("The decoder can also check several guessed tokens at once (verify), for the drafter in this file; the new graph would not have this.")
+            raise Refused("The decoder can also check several guessed tokens at once (verify), for the drafter in this file; the new graph would not have this. "
+                          "If this tool put the drafter in, work on the file from before.")
         elif name != DECODER:
             raise Refused(f"The decoder can also be called as {name}, which the new graph would not have.")
     if not lengths:

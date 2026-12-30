@@ -1,5 +1,5 @@
 """The first line of the test: does the new file hold the old file's weights, every row with its scales, in the same layer?
-Its tokenizer and its settings have to be the same as well.
+Its tokenizer may gain the line end step. Its settings may ask for a later runtime.
 
 A faster graph stacks matrices: q, k and v become one matrix, gate and up another. So the comparison goes by the place where a
 matrix works (see check_file.matrices): the matrices of a place in one file are cut out of those in the other. Where that does not
@@ -82,10 +82,10 @@ def compare_weights(old, new, threads, *, checked_embedder=False, related=True):
             if not related:
                 lacks += [f"{signature}{whose}, {_words(place, reference)}: {n:,} rows of decode are missing" for place, n in _left_out(places, own, last)]
             for place, stack in places.items():
-                known = {m.identity for m in own.get(place, [])}
-                if place != TABLE and (more := [m for m in stack if m.identity not in known]):
+                known = Counter(m.identity for m in own.get(place, []))
+                if place != TABLE and Counter(m.identity for m in stack) - known:
                     # Usually a prompt graph reads the very matrices of decode. It may also leave out those that it does not need.
-                    jobs.append((f"{signature}{whose}, {_words(place, reference)}", (reference if related else own).get(place, []), more, False))
+                    jobs.append((f"{signature}{whose}, {_words(place, reference)}", own.get(place, []), stack, False))
     with ThreadPoolExecutor(threads) as pool:
         results = list(pool.map(lambda job: _tables(*job[1:3]) if job[3] is None else _match(*job[1:], related), jobs))
         wrong = [f"{name}: {reason}" for (name, *_), (reason, *_) in zip(jobs, results) if reason] + lacks
@@ -279,6 +279,11 @@ def _words(place, reference):
         return "the matrix that gives the scores"
     if last[1] == 5 and place == (last[0], 4):
         return "the matrix in front of the output matrix"  # of a model with a spread hidden state
+    if layer < last[0] and (layer, 5) in reference:
+        if step == 4:
+            return f"the correction of the last norm before layer {layer}"
+        if step == 5:
+            return f"layer {layer}, q, k and v"
     if layer == 0:
         step = 4
     return f"layer {layer - 1 if step < 4 else layer}, {STEPS.get(step, f'product {step} behind the attention')}"
@@ -322,7 +327,7 @@ def _idle(stack):
 def _by_rows(old, new, whole, alone=None):
     """For each old matrix its rows and those of the new ones that are the same, or None if a row has no partner.
     `alone`, two empty lists, takes the rows of the old and of the new matrices without a partner instead."""
-    if alone is None and len({(m.columns, m.bits, layout(m)) for m in [*old, *new]}) > 1:
+    if whole and alone is None and len({(m.columns, m.bits, layout(m)) for m in [*old, *new]}) > 1:
         return None
     added = {id(m): _added(m, 0, m.rows) for m in [*old, *new]}
 
@@ -346,15 +351,15 @@ def _by_rows(old, new, whole, alone=None):
             if same := places.get(row(m, i)):
                 add(own, m, i)
                 add(parts, *same.pop(0))
-            elif alone is None:
-                return None
-            else:
+            elif alone is not None:
                 add(alone[0], m, i)
+            elif whole:
+                return None
         if own:
             found.append((own, parts))
     left = {(id(m), i) for same in places.values() for m, i in same}
     if alone is None:
-        return None if whole and left else found
+        return None if left else found
     for m in new:
         for i in range(m.rows):
             if (id(m), i) in left:
@@ -383,6 +388,8 @@ def _cut(old, new, whole):
     """Cuts the larger matrices into the smaller ones. `whole`: nothing may be left over.
 
     Returns (what does not fit, or None; for each old matrix its own parts and the same parts in the new file)."""
+    if not whole and not new:
+        return None, []
     if not old or not new:
         return f"{len(old)} matrices in the old file, {len(new)} in the new one", []
     old_is_small = len(old) >= len(new)
@@ -402,6 +409,8 @@ def _cut(old, new, whole):
             found += [([(m, 0, m.rows)], [(big, start, stop)]) for m, start, stop in parts]
         else:
             found.append(([(big, 0, big.rows)], [(m, 0, m.rows) for m, _, _ in parts]))
+    if left and not old_is_small and not whole:
+        return f"{sum(m.rows for m in left)} prompt rows have no match in decode", []
     if left and whole:
         return f"{sum(m.rows for m in left)} rows are missing", []
     order = {id(m): n for n, m in enumerate(old)}
@@ -456,7 +465,7 @@ def _unequal_rows(a, b, at_once=1 << 24):
 def _refuse_other_matrices(graph, filters):
     """A stored matrix that some other operator reads, or one that a graph computes first, would pass without a comparison."""
     products = [(sub, op) for sub in map(graph.subgraph, graph.signatures) for op in sub.operators if graph.name(op) == "FULLY_CONNECTED"]
-    if computed := [sub.tensors[op.outputs[0]].name.decode() for sub, op in products if graph.stored(graph.source(sub, op.inputs[1])) is None]:
+    if computed := [graph.label(sub.tensors[op.outputs[0]]) for sub, op in products if graph.stored(graph.source(sub, op.inputs[1])) is None]:
         raise Refused(f"{graph.file.path}: {len(computed)} products multiply with a matrix that is not stored as it is (the first gives {computed[0]}); these checks compare stored ones.")
     for sub in graph.model.subgraphs:
         for op in sub.operators:
@@ -490,8 +499,15 @@ def _other_graphs(old, new, checked_embedder=False):
 
 
 def _tokenizer(old, new):
-    pick = lambda file: [data.tobytes() for (kind, _), data in file.others().items() if "Tokenizer" in kind]
-    return [] if pick(old) == pick(new) else ["the tokenizer: it is not the old file's"]
+    from .line_ends import KIND, only_line_ends
+
+    pick = lambda file: [(kind, data.tobytes()) for (kind, _), data in file.others().items() if "Tokenizer" in kind]
+    before, after = pick(old), pick(new)
+    if before == after:
+        return []
+    if len(before) == len(after) == 1 and before[0][0] == after[0][0] == KIND and only_line_ends(before[0][1], after[0][1]):
+        return []
+    return ["the tokenizer: it is not the old file's"]
 
 
 def _changed_settings(old, new):

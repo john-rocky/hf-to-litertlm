@@ -11,16 +11,14 @@ from typing import NamedTuple
 
 from . import progress
 from .check import _own_process
-from .check_answers import SENTENCES, _adapter
+from .answer_tasks import SENTENCES
+from .check_answers import _adapter, broken_kernel
 from .check_file import Line
-from .check_stopped import TOO_SMALL, WORDS
+from .check_stopped import LATE, Limit, TooSlow, context_limit, decoded, delegate_status, gpu_trouble, resource_issue, twice
 from .parallel import available
 
 REFUSAL = "Following operations are not supported by GPU delegate"
 OPERATOR = re.compile(r"[A-Z][A-Z_0-9.]*: .+")
-NO_ADAPTER = re.compile(r"no (?:suitable |compatible |available )?(?:GPU )?adapters? (?:was |were )?found|no (?:GPU )?adapters? available|found no drivers", re.I)
-LIMIT = re.compile(r"maxBufferSize|maxStorageBufferBindingSize|buffer size.{0,80}(?:limit|exceed)|(?:limit|exceed).{0,80}buffer size", re.I)
-MEMORY = tuple(word.lower() for word in WORDS if word != "DEADLINE_EXCEEDED") + ("outofmemory", "out_of_device_memory", "out_of_host_memory")
 PATH_NAMES = {"cpu": "a CPU", "metal": "Metal", "opencl": "OpenCL"}
 OPENED = "The GPU path of this machine opened the file whole"
 OPEN_CHECK = "the check opens: the released runtime opens the new file on its GPU path"
@@ -33,6 +31,7 @@ class Probe(NamedTuple):
     adapter: dict | None = None
     reasons: tuple = ()
     says: str | None = None
+    broken: bool = False  # a kernel of the file does not compile, which is no matter of the machine
 
 
 def _line(probe, begin, passed=None, sentence=None):
@@ -71,6 +70,13 @@ def check_opens(old, new, gpu=False, no_gpu=False, *, threads=None, asked=False)
     if threads is None:
         progress.step(OPEN_CHECK, f"up to {_timeout(size):.0f} seconds")
     probe = _probe(new, size, threads)
+    if asked and isinstance(probe.sentence, TooSlow):
+        probe = _probe(new, size, threads)
+        if isinstance(probe.sentence, TooSlow):
+            text, _ = twice("the GPU open check", probe.sentence)
+            probe = probe._replace(sentence=Limit(text))
+    if probe.broken and old is None:
+        return _line(probe, begin, False)
     if probe.opened is False and old is None:
         reasons = "\n".join(f"          {reason}" for reason in probe.reasons)
         return _line(probe, begin, sentence=f"the GPU path of this machine refuses operators of this file, so use it on a CPU here.\n{reasons}")
@@ -81,11 +87,15 @@ def check_opens(old, new, gpu=False, no_gpu=False, *, threads=None, asked=False)
             before = _probe(old, Path(old).stat().st_size, threads)
         except OSError:
             before = Probe(None, "the old file could not be read.")
-        if before.opened:
-            sentence = probe.sentence + " It opened and answered with the old file."
-            return _line(probe, begin, False, sentence + "\n" + "\n".join(f"          {reason}" for reason in probe.reasons))
+        if before.opened or probe.broken and before.opened is None:
+            sentence = probe.sentence + (" It opened and answered with the old file." if before.opened else "")
+            return _line(probe, begin, False, sentence + "".join(f"\n          {reason}" for reason in probe.reasons if reason not in sentence))
+        if probe.broken and before.broken:
+            return _line(probe, begin, sentence="one kernel does not compile in either file, so replies on this GPU path can be wrong or empty with both.")
         if before.opened is False:
-            return _line(probe, begin, sentence="the GPU path refused operators in both files, so it cannot check this kind of file.")
+            reason = (probe.reasons or (probe.sentence,))[0].rstrip(".")
+            return _line(probe, begin, sentence=f"the GPU path refuses the old file as well as the new one ({reason}). "
+                                                "If this tool wrote the old file, make it again with this version.")
         return _line(probe, begin, sentence=f"the new file was refused and the old file gave no verdict ({before.sentence.rstrip('.')}).")
     return _line(probe, begin, probe.opened)
 
@@ -101,7 +111,7 @@ def _probe(path, size, threads=None):
         env["LP_NUM_THREADS"] = str(threads)
     try:
         # Mesa has a shader cache of its own.
-        with _own_process(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace",
+        with _own_process(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                           env=env,
                           cwd=Path(__file__).resolve().parents[1]) as process:
             stdout, stderr = process.communicate(timeout=_timeout(size))
@@ -109,13 +119,20 @@ def _probe(path, size, threads=None):
         log = why.stderr or ""
         if isinstance(log, bytes):
             log = log.decode(errors="replace")
-        return Probe(None, "the GPU open check reached its time limit.", _adapter(log))
-    except OSError:
-        return Probe(None, "the GPU open process could not start.")
-    return _result(process.returncode, stdout, stderr)
+        return _broken(log) or Probe(None, "the GPU open check reached its time limit.", _adapter(log))
+    except OSError as error:
+        return Probe(None, resource_issue(error) or "the GPU open process could not start.")
+    return _result(process.returncode, *decoded(process.returncode, stdout, stderr))
+
+
+def _broken(log):
+    fault = broken_kernel(log)
+    return fault and Probe(False, f"{fault}.", _adapter(log), (fault,), broken=True)
 
 
 def _result(code, stdout, stderr):
+    if broken := _broken(stderr):
+        return broken
     adapter = _adapter(stderr)
     if code == 0:
         for line in stdout.splitlines():
@@ -135,15 +152,18 @@ def _result(code, stdout, stderr):
         except ValueError:
             ended = f"signal {-code}"
         return Probe(None, f"the GPU open process ended by {ended}.", adapter)
-    if NO_ADAPTER.search(stderr):
-        return Probe(None, "the runtime found no GPU adapter.", adapter)
-    if TOO_SMALL in stderr or LIMIT.search(stderr):
-        return Probe(None, "the file hit a GPU adapter buffer limit.", adapter)
+    if issue := resource_issue(stderr):
+        return Probe(None, issue, adapter)
+    if why := context_limit(stderr):
+        return Probe(None, Limit(why), adapter)
+    if any(word in stderr for word in LATE):
+        return Probe(None, TooSlow("the GPU runtime stopped making progress."), adapter)
+    if why := gpu_trouble(stderr):
+        return Probe(None, Limit(why), adapter)
     if "DEADLINE_EXCEEDED" in stderr:
         return Probe(None, "the GPU runtime reached its time limit.", adapter)
-    log = stderr.lower()
-    if any(word in log for word in MEMORY):
-        return Probe(None, "the GPU runtime ran out of memory.", adapter)
+    if status := delegate_status(stderr):
+        return Probe(False, "the GPU delegate refused the new file.", adapter, (status[0].strip(),))
     reasons = _reasons(stderr)
     if reasons:
         return Probe(False, "the runtime refused operators in the new file.", adapter, reasons)

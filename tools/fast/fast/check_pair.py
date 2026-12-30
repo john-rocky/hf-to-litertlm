@@ -48,7 +48,7 @@ def _lines(plan, proof, old, new, gpu, threads, no_gpu):
     try:
         result = plan.run(new, threads)
     except NotFinished as why:
-        yield "answers", not_finished(str(why))
+        yield why.check or "answers", not_finished(str(why), why.again)
         return
     except Refused as why:
         yield "answers", Line(False, str(why), {})
