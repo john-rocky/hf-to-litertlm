@@ -47,6 +47,9 @@ class Limits:
     def look(self, question, op, causal, values, pool, prompt=None, reads=None):
         """`op` is an odml.sdpa_transposed that has just run, and `values` hold its inputs and results."""
         q, k, v, mask = (values[int(i)] for i in op.inputs[:4])
+        if k.dtype == np.int8:
+            # Quantized attention uses the products path, without the float Flash kernels.
+            return
         kernels = self.kernels(question.program, (op, causal))
         if not kernels and not prompt:
             return

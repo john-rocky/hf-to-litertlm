@@ -384,9 +384,9 @@ NO_COPIES = ("The other sets show no loss. For a verdict, give the new file the 
              "or ask both models without the copies (--sets sums,only,problems).")
 
 
-def _next(names, calculations, sets, partial):
+def _next(names, calculations, sets, details):
     """Finish any prefixes before asking for a second batch."""
-    needed = set(partial) - {"facts"}
+    needed = set(details["asked_first"]) - {"facts"}
     if "names2" in names and "names" not in names:
         needed.add("names")
     if calculations and (not {"sums", "only"} <= calculations or needed.intersection(("sums", "only"))):
@@ -410,6 +410,8 @@ def _next(names, calculations, sets, partial):
         if "names2" in names:
             return "After both batches of names OPEN is final. Keep the reference."
         extra.append("names2")
+    if extra:
+        details["next_sets"] = extra
     return f"Ask both models with --sets {','.join(extra)}. Then run compare REFERENCE NEW REFERENCE2 NEW2."
 
 
@@ -457,7 +459,7 @@ def verdict(reference, new, most_lost=None, *, more=()):
     if (calculations and not complete or left_out) and details["word"] == "CLEAR":
         details["word"] = "OPEN"
     if details["word"] == "OPEN":
-        details["next"] = _next(names, calculations, sets, details["asked_first"])
+        details["next"] = _next(names, calculations, sets, details)
     return details
 
 

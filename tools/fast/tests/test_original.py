@@ -559,6 +559,28 @@ class Download(Folder):
 
 
 class Words(Folder):
+    def test_float_cache_needs_no_balance(self):
+        from fast import check_original
+        from fast.check_file import File, Graph, Line
+
+        path = self.folder / "plain.litertlm"
+        run_model(write_original(self.folder, "llama"), path, "--bits", 8, "--context", 128, "--threads", 1)
+        original = read_model(self.folder, 128)
+        with mock.patch.object(Graph, "ports", autospec=True, side_effect=Graph.ports) as ports:
+            self.assertFalse(File(path).kv_scales)
+        with self.subTest("ports"):
+            ports.assert_not_called()
+
+        ok = Line(True, "ok")
+        chat = mock.Mock(text_content=False)
+        with mock.patch.multiple(check_original, File=mock.Mock(wraps=File), run_lines=mock.Mock(return_value=[]),
+                                 compare_prompts=mock.Mock(return_value=ok), compare_agreement=mock.Mock(return_value=ok),
+                                 judge_answers=mock.Mock(return_value=ok)), mock.patch("fast.check_cache.balanced", wraps=lambda f, o: o) as balanced:
+            lines = list(check_original._lines(path, chat, original, 1, False))
+            self.assertEqual([name for name, line in lines], ["weights", "prompts", "agreement", "answers"])
+            check_original.File.assert_called_once_with(path)
+            balanced.assert_not_called()
+
     def test_a_folder_without_weights(self):
         write_original(self.folder, "llama")
         for path in self.folder.glob("*.safetensors"):

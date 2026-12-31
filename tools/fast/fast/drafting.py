@@ -4,9 +4,11 @@
 
 OLD      A supported text decoder from model or file with token inputs, a packaged HF tokenizer
          and a Jinja chat template. Verification can require unpacking or converting state weights.
-DRAFTER  DSpark, DFlash or DFlash 2. A compatible Qwen 3.5 checkpoint can supply a look-ahead layer.
+DRAFTER  copy uses earlier text for edits and quotations. Free writing can be slower. Copy needs a file without an 8-bit cache.
+         Or give DSpark, DFlash or DFlash 2. A compatible Qwen 3.5 checkpoint can supply a look-ahead layer.
          Dory 2.0 needs DFlash 2 with taps numbered by visit, counting from zero.
 
+Use ask --drafts to try the file. In LiteRT-LM, ADAPTIVE measures speed and can turn drafts off.
 The language model checks each proposal. Accepted proposals can save passes.
 The samples cannot guarantee identical replies or a speedup.
 """
@@ -36,7 +38,7 @@ from .drafter_weights import Numbers, matrices, with_lifts
 from .errors import Differs, Refused, Unusable
 from .find_model import find_model
 from .forms import version
-from .given import opened
+from .given import by_itself, opened
 from .hand_out import DRAFTER, EMBEDDER, sections
 from .hf_config import ENDS, TYPES, factors
 from .look_ahead_download import table_rows
@@ -67,16 +69,16 @@ def draft_form(name):
 def add_draft_command(parsers):
     from .check import add_gpu_options
 
-    p = parsers.add_parser("draft", help="add DSpark, DFlash, DFlash 2 or a Qwen 3.5 look-ahead layer for speculative decoding", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p = parsers.add_parser("draft", help="copy earlier text or add DSpark, DFlash, DFlash 2 or a Qwen 3.5 look-ahead layer for speculative decoding", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("old", metavar="OLD", help="the .litertlm file, kept unchanged")
-    p.add_argument("drafter", metavar="DRAFTER", help="a draft model for this very language model: a folder, or a name on Hugging Face such as owner/model, with @revision behind it for one state of it")
+    p.add_argument("drafter", metavar="DRAFTER", help="copy for prompt lookup without another model, or a draft model for this very language model: a folder, or a name on Hugging Face such as owner/model, with @revision behind it for one state of it")
     p.add_argument("new", metavar="NEW", help="the file to write. Its name ends with .litertlm, and nothing of that name may be there")
-    p.add_argument("--drafts", type=above_zero, metavar="N", help=f"tokens to draft for each pass, 1 to {MOST}. Default 5 for DFlash 2, 3 for a look-ahead layer, {DRAFTS} otherwise")
+    p.add_argument("--drafts", type=above_zero, metavar="N", help=f"tokens to draft for each pass, 1 to {MOST}, or up to 15 for copy without linear attention. Default 3 for copy, 5 for DFlash 2, 3 for a look-ahead layer, {DRAFTS} otherwise")
     p.add_argument("--original", dest="author", metavar="MODEL", help="the language model as its author published it, a folder or a name on Hugging Face. The command says when it needs that")
     p.add_argument("--json", metavar="REPORT", help="write a report for programs into this new file")
     add_forms(p, draft_form)
     add_gpu_options(p)
-    p.add_argument("--no-test", action="store_true", help="skip precision and reply tests. Calibration still uses LiteRT-LM to tokenize samples. Graph and byte checks still run")
+    p.add_argument("--no-test", action="store_true", help="skip precision and reply tests. Draft model calibration still uses LiteRT-LM to tokenize samples. Copy needs no calibration. Graph and byte checks still run")
     add_threads(p, "the rounding of the draft model and the test")
     p.set_defaults(run=run)
 
@@ -120,19 +122,30 @@ def draft(a, report):
     sections = Container(a.old).sections
     if any("E" in section.items.get("nemotron_h", "") for section in sections):
         raise Refused("This tool cannot add a draft model to Nemotron-H with experts.")
-    if any("model_passes" in s.items for s in sections):
+    looped = any("model_passes" in s.items for s in sections)
+    if looped:
         if any(s.model_type == DRAFTER or "model_drafts" in s.items for s in sections):
             raise Refused("The dory2 file already holds a draft model.")
+        if a.drafter == "copy":
+            raise Refused("Copy cannot use a dory2 file. Give a DFlash 2 checkpoint folder or OWNER/MODEL.")
         if Path(a.drafter).is_absolute() and not Path(a.drafter).is_dir():
             raise Refused("Give a DFlash 2 checkpoint folder or OWNER/MODEL for dory2.")
-    progress.step("finding the draft model")
-    source = find_model(a.drafter, small=["config.json", INDEX, "tokenizer*.json", "special_tokens_map.json", "chat_template.jinja"])
-    print(f"drafter   {source.in_words()}", flush=True)
-    print(f"licence   {source.licence or 'its card names none. Ask its makers before you share the new file'}", flush=True)
-    report["drafter"] = source.as_dict()
+    source = None
+    if a.drafter == "copy":
+        folder = Path(a.drafter)
+        if (folder / "config.json").is_file() and any((folder / name).is_file() for name in (ONE, INDEX)):
+            raise Unusable("Write ./copy for the folder.")
+        report["drafter"] = {"kind": "copy"}
+    else:
+        progress.step("finding the draft model")
+        source = find_model(a.drafter, small=["config.json", INDEX, "tokenizer*.json", "special_tokens_map.json", "chat_template.jinja"])
+        print(f"drafter   {source.in_words()}", flush=True)
+        print(f"licence   {source.licence or 'its card names none. Ask its makers before you share the new file'}", flush=True)
+        report["drafter"] = source.as_dict()
     print("reading   the old file. A comparison of the whole graph with a plain decoder can take minutes.", flush=True)
     both = Both(a, source)
-    report["drafter"] = source.as_dict() | {"licence": source.licence or "not named"}
+    if source:
+        report["drafter"] = source.as_dict() | {"licence": source.licence or "not named"}
     report |= both.report()
     if not a.no_test and (a.gpu or not both.gpu_only):
         need_runtime()
@@ -142,7 +155,7 @@ def draft(a, report):
     passed = write_and_test(a, both, report)
     print("written   {path}, {bytes} bytes, sha256 {sha256}".format(**report["output"]))
     if passed:
-        print("\n".join(next_lines(a.new, both.gpu_only, bool(both.plan.old.config.parts))))
+        print("\n".join(next_lines(a.new, both.gpu_only, bool(both.plan.old.config.parts), copy=a.drafter == "copy")))
     if missing := report["test"]["not_run"]:
         print(f"incomplete  No complete result for {', '.join(missing)}.")
     if passed and a.path != "cpu" and not opened_on_gpu(report["test"]["checks"]):
@@ -186,7 +199,7 @@ def write_and_test(a, both, report):
                     passed = None if stopped else False
                     break
             ran = {row["name"] for row in checks if row["passed"] is not None and row.get("finished", True)}
-            missing = [name for name in ("graphs", "numbers", "range", "replies") if name not in ran]
+            missing = [name for name in ("graphs", "numbers", "range", "opens", "replies") if name not in ran]
             for row in checks:
                 if not row.get("finished", True) and row["name"] not in missing:
                     missing.append(row["name"])
@@ -197,7 +210,7 @@ def write_and_test(a, both, report):
     return passed
 
 
-def next_lines(new, gpu_only=False, looped=False):
+def next_lines(new, gpu_only=False, looped=False, *, copy=False):
     """What the reader does now with the file."""
     gpu = " --backend gpu" if gpu_only or looped else ""
     yield f'talk to it  {runtime()} run {quoted(new)}{gpu} --speculative-decoding adaptive --prompt "Hello"'
@@ -206,7 +219,10 @@ def next_lines(new, gpu_only=False, looped=False):
         backend = "enable_ynnpack=True, "
     yield f"in Python   litert_lm.Engine(..., {backend}speculative_decoding_config=litert_lm.SpeculativeDecodingConfig(mode=litert_lm.SpeculativeDecodingMode.ADAPTIVE))"
     yield "            ADAPTIVE is meant to draft only while that is measured to be faster, ON drafts for every token. Free prose or a high temperature can make both slower. Time your own prompts"
-    yield "share it    name both models and both licences beside the file. The terms of the draft model hold for it as well"
+    if copy:
+        yield "try it      ask for a corrected page or a long quotation with drafts on and off"
+    else:
+        yield "share it    name both models and both licences beside the file. The terms of the draft model hold for it as well"
 
 
 class Language(Whole):
@@ -245,8 +261,25 @@ class Both:
         if not metadata.LlmMetadata.FromString(bytes(old.container.data(sections["LlmMetadataProto"]))).jinja_prompt_template:
             raise Refused("Calibration needs a Jinja chat template in OLD.")
         self.turned = old.section.items.get("model_spread") == spread.KIND
-        self.asked = None
+        self.asked = None  # the original of the language model, where something is taken from it
         self.gpu_only = bool(c.linear_heads and not c.parts) or plan.gpu_only
+        if source is None:
+            from .copied import DEFAULT, lookup
+
+            self.look = None
+            try:
+                self.drafter = lookup(c)
+            except ValueError as e:
+                raise Refused(f"Cannot add drafts because {e}.") from None
+            self.drafts = a.drafts or DEFAULT
+            if self.drafts > self.drafter.most:
+                raise Unusable(f"Choose 1 to {self.drafter.most} drafts for copy with this model.")
+        else:
+            self._checkpoint(source, old, c)
+        self._build(a, plan, c)
+
+    def _checkpoint(self, source, old, c):
+        a = self.a
         progress.step("reading the draft checkpoint")
         settings = draft_settings.load(source.folder)
         kind = settings.get("model_type")
@@ -281,6 +314,8 @@ class Both:
         self.drafts = min(self.drafter.most, MOST, a.drafts or (3 if self.look else 5 if second else DRAFTS))
         if a.drafts and a.drafts > self.drafts:
             raise Unusable(f"--drafts {a.drafts}: this draft model writes 1 to {self.drafts} drafts for a pass.")
+
+    def _build(self, a, plan, c):
         self.check = "pairs" if a.path == "metal" else "one_operator"
         try:
             progress.step("building the draft graph")
@@ -291,10 +326,15 @@ class Both:
 
     def _plan(self):
         """Prove the base before adding draft state and fixing the verifier length."""
-        a, container = self.a, Container(self.a.old)
+        a, container, asked = self.a, Container(self.a.old), 0
         for s in container.sections:
             if s.model_type == DRAFTER:
                 raise Refused("The file holds a draft model already. Take the file that it was made from.")
+            if s.kind == "LlmMetadataProto":
+                try:
+                    asked = metadata.LlmMetadata.FromString(bytes(container.data(s))).max_num_tokens
+                except DecodeError:
+                    raise Unusable("Could not read the settings in OLD. Check the file and try again.") from None
             if s.kind == "ExecutorMetadataProto":
                 try:
                     executor = metadata.ExecutorMetadata.FromString(bytes(container.data(s)))
@@ -312,16 +352,22 @@ class Both:
         with lift.named_as_the_reason(container):
             plan = Language(a.old, a.form or (), a.path, a.runtime, anyway=True)
         old, c = plan.old, plan.old.config
-        regroup, self.original_cache = not old.experts and repacked(old), c.cache
-        if regroup and opened(c.cache) != c.cache and not c.tables and max(plan.lengths) <= opened(c.cache):
+        if a.drafter == "copy" and c.kv_scales:
+            raise Refused("Copy cannot use a file that keeps keys and values in 8 bits.")
+        regroup = not old.experts and repacked(old)
+        self.original_cache = c.cache
+        fixed = by_itself(c.cache, asked)
+        if fixed != c.cache and not c.tables and max(plan.lengths) <= fixed:
             # The verifier stores a row of slot numbers. Freeze the runtime default before making that row.
-            old.config = c = replace(c, cache=opened(c.cache))
-            print(f"cache     The draft graph fixes the context at {c.cache:,} tokens.", flush=True)
+            more = f" OLD can take up to {opened(c.cache):,} where an app asks for them." if fixed < opened(c.cache) else ""
+            old.config = c = replace(c, cache=fixed)
+            print(f"cache     The draft graph fixes the context at {c.cache:,} tokens.{more}", flush=True)
         if text := c.linear_heads and empty_places.unnamed(container, old.model.signature("decode")):
             print(f"look at   {text}", flush=True)
         for ok, what in (
             (not old.front, "operators stand in front of the layers of this model, as for pictures"),
             (not old.experts, "it has layers with experts"),
+            (not c.kv_scales, "it keeps the conversation's keys and values in 8 bits"),
             (not c.conv_layers or c.linear_heads or c.mamba_heads, "the language model has convolution-only layers that cannot go back behind a wrong draft"),
             (not c.mamba_heads and not (c.linear_heads and c.extra_norms), "some of its layers keep a state that can not go back behind a wrong draft"),
             ("embeddings" not in (c.prefill_input, c.decode_input), "its graphs take vectors, and the runtime wants graphs that look the tokens up themselves"),
@@ -481,7 +527,9 @@ class Both:
             if isinstance(old.matrices[name], StoredFilter):
                 old.matrices[name] = Numbers(old.matrices[name].floats())
         result, sample_states = None, []
-        if self.look:
+        if self.drafter.kind == "copy":
+            found = {}
+        elif self.look:
             found = look_ahead_weights.matrices(self.look, old, self.last_gain, self.turned, pool)
             result = small_table.fit(old, self.drafter, found, pool, sample_states)
         else:
@@ -491,6 +539,10 @@ class Both:
                 found[f"{i}.rate"] = Numbers(-np.exp(numbers_of(old.matrices[f"{i}.a_log"], 0, 1)))
             else:
                 found[f"{i}.a_log"] = Numbers(np.log(-numbers_of(old.matrices[f"{i}.rate"], 0, 1).astype("f8")))
+        if self.drafter.kind == "copy":
+            self.matrices, self.new = old.matrices | found, found
+            self.range = {"largest_digit": max(511, (old.config.vocab - 1) // 512)}
+            return None
         self.drafter, found, self.tokens, self.range = draft_range.prepare(old, self.drafter, self.drafts, found, sample_states, self.plan.lengths)
         if self.drafter.state != 1 or self.drafter.norms != 1:
             self.graph = write_drafted(old.config, self.plan._graph_form(), self.plan.lengths, self.drafter, self.drafts, self.check, low_scores=self.plan.low_scores)
@@ -515,6 +567,10 @@ class Both:
                 continue
             if KIND_NAMES.get(kind, kind) == "ExecutorMetadataProto":
                 pieces = with_caches(b"".join(pieces()), plan.old.config, self.drafter.config.layers, self.original_cache)
+            elif KIND_NAMES.get(kind, kind) == "LlmMetadataProto" and self.original_cache != plan.old.config.cache:
+                meta = metadata.LlmMetadata.FromString(b"".join(pieces()))
+                meta.max_num_tokens = min(meta.max_num_tokens, plan.old.config.cache)
+                pieces = lambda d=meta.SerializeToString(deterministic=True): (d,)
             elif KIND_NAMES.get(kind, kind) == "HF_Tokenizer_Zlib":
                 pieces = lambda d=metadata.with_line_ends(b"".join(pieces())): (d,)
             elif kind == "TFLiteModel":  # the graph that was written here; the sections of the old file have numbers for their kinds
@@ -535,6 +591,8 @@ class Both:
         previous = {f"old_{k}": before[k] for k in origin.ORIGIN if k in before}
         if name := language_name(before):
             previous[origin.NAME] = name
+        if self.drafter.kind == "copy":
+            return previous | origin.notes(old, "draft", "copy", *words[1:]) | {"drafter": "copy"}
         return previous | origin.notes(old, *words) | {
             "drafter": self.source.in_a_note(), "drafter_licence": self.source.licence or "not named"}
 
@@ -551,7 +609,9 @@ class Both:
         d, c = self.drafter, self.plan.old.config
         taps = ", ".join(map(str, d.taps))
         source = "visit" if c.parts else "layer"
-        if self.look:
+        if d.kind == "copy":
+            yield f"drafts    Copy up to {self.drafts} tokens per pass from the latest longest match in the conversation."
+        elif self.look:
             yield f"drafts    One look-ahead layer (look_ahead) reads the final state and proposes {self.drafts} tokens per pass."
         else:
             kind = {"dflash": "DFlash", "dflash2": "DFlash 2", "dspark": "DSpark"}[d.kind]
@@ -563,9 +623,14 @@ class Both:
         yield f"prompts   graphs of {', '.join(map(str, self.plan.lengths))} tokens"
         yield f"runtime   minimum targeted LiteRT-LM version {self.plan.oldest_runtime}"
         old = self.plan.old
-        if precision.fact(old.section) and not precision.why_not(old.section, Skim(old.model)):
-            yield (f"look at   OLD asks the GPU for 32-bit numbers, which is slower on many GPUs, and the new file keeps that. Where OLD answers as well in 16 bits, "
-                   f"change it first: `python fast.py file OLD BASE.litertlm --form {precision.FORM} --gpu`. Then give BASE.litertlm to this command.")
+        if precision.fact(old.section):
+            from .inplace import slots_of
+
+            skim = Skim(old.model)
+            form = precision.for_room(slots_of(skim) or 0) or precision.FORM
+            if not precision.why_not(old.section, skim, form):
+                yield (f"look at   OLD asks the GPU for 32-bit numbers, which is slower on many GPUs, and the new file keeps that. Where OLD answers as well in 16 bits, "
+                       f"change it first: `python fast.py file OLD BASE.litertlm --form {form} --gpu`. Then give BASE.litertlm to this command.")
         if self.gpu_only:
             yield "          GPU only. Use --gpu to check its replies."
         if why:
@@ -576,7 +641,7 @@ class Both:
         return {
             **self.plan.lines.notice(),
             "input": {"path": self.a.old, "bytes": os.path.getsize(self.a.old), "sha256": self.digest},
-            "drafts": {"kind": d.kind, "for_each_pass": self.drafts, "layers": d.config.layers, "reads_layers": list(d.taps), "tokens_known": d.short or d.config.vocab, "check": self.check,
+            "drafts": {"kind": d.kind, "for_each_pass": self.drafts, "layers": 0 if d.kind == "copy" else d.config.layers, "reads_layers": list(d.taps), "tokens_known": d.short or d.config.vocab, "check": self.check,
                        "table_scale": d.table_scale, "head_scale": d.head_scale, "spread": self.turned},
             "form": self.plan.form, "prompt_lengths": list(self.plan.lengths), "meant_for": {"path": self.a.path or ("gpu" if self.gpu_only else "any"), "oldest_runtime": self.plan.oldest_runtime},
         }

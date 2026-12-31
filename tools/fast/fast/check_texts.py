@@ -58,11 +58,15 @@ class Answer:
         return self.head.times(x[self.places])
 
 
-def chances(original, rows, look_up, texts, pool, tell, products=None, ranges=None, *, answers=()):
+def chances(original, rows, look_up, texts, pool, tell, products=None, ranges=None, *, answers=(), clipping=None):
     """For each text the logarithm of the chance of every token behind the first. rows(name) = the numbers of a matrix, look_up(tokens) = their
     vectors. All texts pass one layer together. With products, use the file's experts and its own choices.
     For the last len(answers) texts return the likeliest tokens in the answer spans instead of log chances."""
     c, here, lock = (products or ranges or original).config, {}, Lock()
+    if clipping:
+        from dataclasses import replace
+
+        c = replace(c, kv_scales=clipping.steps)
 
     def weight(name):
         if name in original.vectors:
@@ -88,7 +92,7 @@ def chances(original, rows, look_up, texts, pool, tell, products=None, ranges=No
             return request if name.endswith(".moe") else weight(name)
 
         return decoder(c, own, look_up(tokens), places, places, np.tri(n, dtype="?"), lambda layer, q: empty.copy(), lambda layer: empty.copy(), attention=np.float32,
-                       history=before_a_text(c))
+                       history=before_a_text(c), observe=clipping.observe if clipping else None)
 
     def of_tokens(pair):
         with np.errstate(over="ignore", invalid="ignore"):
@@ -207,6 +211,11 @@ def _readings(path, original, products, threads, by_text, sums, tell, ranges, tu
     spans = [(a, b) for _, a, b in questions]
     file = products.file if products else File(path)
     table = tables(file)[0]
+    clipping = None
+    if products and getattr(file, "kv_scales", None):
+        from .check_cache import Clipping
+
+        clipping = Clipping(tuple(file.kv_scales.get(i, ()) for i in range(products.config.layers)))
     if original is not None:
         # A sum needs hidden states for the whole prompt but scores only for its answer.
         c = original.config
@@ -245,7 +254,8 @@ def _readings(path, original, products, threads, by_text, sums, tell, ranges, tu
 
                 original = with_file_vectors(original, path)
             second = chances(original, lambda name: products.rows(name, 0, original.weights[name].shape[0]),
-                             lambda ids: look_up(table, np.array(ids)), tokens, pool, lambda where: tell(f"the numbers of the file, {where}"), products, answers=spans)
+                             lambda ids: look_up(table, np.array(ids)), tokens, pool, lambda where: tell(f"the numbers of the file, {where}"), products, answers=spans,
+                             **({"clipping": clipping} if clipping else {}))
     except Refused as why:
         if not sums:
             raise
@@ -256,7 +266,11 @@ def _readings(path, original, products, threads, by_text, sums, tell, ranges, tu
     n, more = len(long), finer(file) if by_text else ""
     if long:
         kinds, texts, _ = zip(*long)
-        yield "texts", judge(kinds, texts, [x[GIVEN - 1 :] for x in first[:n]], [x[GIVEN - 1 :] for x in second[:n]], more)
+        line = judge(kinds, texts, [x[GIVEN - 1 :] for x in first[:n]], [x[GIVEN - 1 :] for x in second[:n]], more)
+        if clipping:
+            sentence = ", ".join(f"{row['clipped']:,} of {row['total']:,} {name}" for name, row in clipping.counts.items())
+            line = line._replace(details=line.details | {"cache_clipping": clipping.counts}, sentence=line.sentence + f". The 8-bit cache cut off {sentence}")
+        yield "texts", line
     if sums:
         yield "sums", check_sums.result(kept, questions, first[n:], second[n:], by_text, more, left_out=len(cases) - len(kept), asked=asked) if forms else skipped
 

@@ -35,6 +35,7 @@ MODEL = {
     "hidden": (PLAIN, 64),
     "heads": (PLAIN, 8),
     "kv_heads": (PLAIN, 4),
+    "kv_scales": (PLAIN, ((0.125, 0.25), (0.25, 0.5))),
     "head_dim": (PLAIN, 24),
     "ffn": (PLAIN, 64),
     "vocab": (PLAIN, 60),
@@ -68,6 +69,7 @@ MODEL = {
 # How it is written, or what a GPU is told about it: some form shows it, and the numbers of the reference may stay as they are.
 WRITING = {
     "cache": (PLAIN, 44),
+    "kv_balance": (PLAIN, "fast.py KV balance {}"),
     "max_timescale": (PLAIN, 1e5),
     "prefill_input": (PLAIN, "tokens"),
     "decode_input": (PLAIN, "embeddings"),
@@ -113,7 +115,12 @@ class Fields(unittest.TestCase):
     def test_the_graph_changes(self):
         for name, (config, value) in (MODEL | WRITING).items():
             changed = replace(config, **{name: value}, **FOLLOW.get(name, {}))
-            same = [form for form in FORMS if graph(config, form) == graph(changed, form)]
+            forms = list(FORMS)
+            if name == "kv_scales":
+                with self.assertRaisesRegex(ValueError, "cache.operator"):
+                    graph(changed, "plain")
+                forms.remove("plain")
+            same = [form for form in forms if graph(config, form) == graph(changed, form)]
             with self.subTest(field=name, same_graph_in=same):
                 self.assertTrue(not same if name in MODEL else len(same) < len(FORMS))
 

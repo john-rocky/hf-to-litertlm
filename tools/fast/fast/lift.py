@@ -1,7 +1,8 @@
 """Put small scales in range after the matrices have been joined and before the graphs are packed.
 
 A row of zeros needs no scale. With blocks the power is still one for the entire product, including blocks of zeros.
-Divide before a product so its result never grows. Only a lookup has a known bound on its result.
+Divide before a product up to 2^4. For a fifth bit, raise only the small rows
+and undo the change on the output. Check the intermediate in the walk.
 """
 import copy
 from collections import Counter, defaultdict
@@ -23,11 +24,20 @@ TYPE, OP = tfl.TensorType, tfl.BuiltinOperator
 LINE, REACH = 2.0**-14, 1024.0
 PRODUCT, LOOKUP = "FULLY_CONNECTED", "EMBEDDING_LOOKUP"
 MAX_PRODUCT_POWER = 4  # Each further step costs small inputs another digit in 16 bits.
+ROW_POWER = 5
 PREFIX = b"fp16_lift_"
 
 
 class Unsafe(Refused):
     """Changing the form of the rest of the graph can not make this lift safe."""
+
+
+class TokenRange(Unsafe):
+    """The token table alone rules out half precision, before a walk is possible."""
+
+    def __init__(self, operator):
+        self.operator = operator
+        super().__init__(f"{operator}: A scale or a token vector is outside the range of 16 bits. Keep the original precision.")
 
 
 def assembled(parts, weights):
@@ -139,7 +149,7 @@ class Lifts:
         self.graph, self.model = graph, read_tables(graph)
         self.changes, self.added = {}, defaultdict(Counter)
         seen, self.rows = {}, 0
-        self.blocks, self.by_row = {}, {}
+        self.blocks, self.by_row, self.factors = {}, {}, {}
         shared = {}
         for sub in self.model.subgraphs:
             self._scan(sub, seen, shared)
@@ -148,7 +158,7 @@ class Lifts:
 
     def _scan(self, sub, seen, shared):
         graph = self.graph
-        tables = {op.inputs[1 if name == LOOKUP else 0] for op in sub.operators or ()
+        tables = {op.inputs[1 if name == LOOKUP else 0]: name for op in sub.operators or ()
                   if (name := graph.codes[op.opcodeIndex]) in (LOOKUP, "GATHER")}
         for i, t in matrices(graph, sub):
             s, block = scales(graph, sub, t)
@@ -160,7 +170,7 @@ class Lifts:
                 if len(large):
                     high = s[large].astype("f8")
                     if (high > precision.LARGEST).any() or (high * peaks(graph, t, s.shape, large) > precision.LARGEST).any():
-                        raise Unsafe("A scale or a token vector is outside the range of 16 bits. Keep the original precision.")
+                        raise TokenRange(tables[i])
             p = place(graph, t)
             layout = t.type, tuple(t.shape), s.dtype, s.shape, block is None
             if p in seen:
@@ -168,23 +178,26 @@ class Lifts:
                 if (result or (s < LINE).any()) and (previous != layout or not np.array_equal(s, values)):
                     raise Unsafe("Two graphs give the same matrix different scales or shapes.")
             else:
-                result = self._power(t, s, block)
+                result = self._power(t, s, block, sub, i)
                 seen[p] = layout, s, result
             if result is None:
                 continue
-            k, raised = result
+            k, raised, factors = result
             for kind, op in readers(graph, sub, i):
                 if shared.setdefault(p, kind) != kind:
                     raise Unsafe("Two kinds of operators read the same stored matrix with small scales.")
                 if kind == PRODUCT and k > MAX_PRODUCT_POWER:
-                    raise Unsafe(f"A matrix product needs a factor of 2^{k}, above the limit of 2^{MAX_PRODUCT_POWER} for small inputs.")
+                    out = sub.tensors[op.outputs[0]]
+                    if block or k != ROW_POWER or not len(listed(out.shape)) or out.shape[-1] != len(s):
+                        raise Unsafe(f"A matrix product needs a factor of 2^{k} and cannot divide its result by row.")
+                    self.factors[op] = factors
                 self.changes[op] = k
             if block is None:
                 t.quantization.scale = raised.ravel()
             else:
                 self._block(sub, t, block, raised, k)
 
-    def _power(self, t, s, block):
+    def _power(self, t, s, block, sub, i):
         rows = np.flatnonzero((s < LINE).any(1))
         if not len(rows):
             return None
@@ -198,7 +211,15 @@ class Lifts:
         k = -13 - frexp(least)[1]
         if not least or k > 28:
             raise Unsafe("A nonzero weight has a scale too small to undo with two factors in 16 bits.")
-        raised = np.ldexp(s.astype("f8"), k)
+        factors = None
+        power = k
+        if k == ROW_POWER and block is None and readers(self.graph, sub, i)[0][0] == PRODUCT:
+            # Each changed row ends up in [2^-14, 2^-13). No other
+            # result grows, and even tiny inputs keep all their bits.
+            power = np.zeros_like(s, dtype=int)
+            power[rows] = np.where(low, -13 - np.frexp(s[rows])[1], 0)
+            factors = np.ldexp(np.ones(len(s), "<f4"), -power.ravel())
+        raised = np.ldexp(s.astype("f8"), power)
         if block is None:
             empty = rows[~live[:, 0]]
             raised[empty] = s[empty]
@@ -216,7 +237,7 @@ class Lifts:
         raised = raised.astype(s.dtype)
         if block is None:
             self.by_row[place(self.graph, t)] = s, raised
-        return k, raised
+        return k, raised, factors
 
     def _block(self, sub, tensor, block, raised, k):
         # The old buffer may have other readers, even in a different section. Keep it and give this matrix a private copy.
@@ -260,20 +281,23 @@ class Lifts:
             line, factors, inputs = [], {}, {}
 
             def step(source, target, value):
-                if value not in cells:
-                    cells[value] = self._buffer(np.array([value], "<f4"))
-                if value not in factors:
+                data = np.asarray(value, "<f4")
+                key = data.shape, data.tobytes()
+                minimum = not data.ndim and value == REACH
+                if key not in cells:
+                    cells[key] = self._buffer(data)
+                if key not in factors:
                     t = tfl.TensorT()
-                    t.name, t.buffer, t.hasRank, t.shape = PREFIX + b"factor_%d" % cells[value], cells[value], True, np.array([], "<i4")
-                    factors[value] = len(sub.tensors)
+                    t.name, t.buffer, t.hasRank, t.shape = PREFIX + b"factor_%d" % cells[key], cells[key], True, np.array(data.shape, "<i4")
+                    factors[key] = len(sub.tensors)
                     sub.tensors.append(t)
                 op = tfl.OperatorT()
-                op.inputs, op.outputs = np.array([source, factors[value]], "<i4"), np.array([target], "<i4")
-                op.opcodeIndex = self._code(OP.MINIMUM if value == REACH else OP.MUL)
-                options = "MaximumMinimumOptions" if value == REACH else "MulOptions"
+                op.inputs, op.outputs = np.array([source, factors[key]], "<i4"), np.array([target], "<i4")
+                op.opcodeIndex = self._code(OP.MINIMUM if minimum else OP.MUL)
+                options = "MaximumMinimumOptions" if minimum else "MulOptions"
                 op.builtinOptionsType, op.builtinOptions = getattr(tfl.BuiltinOptions, options), getattr(tfl, options + "T")()
                 line.append(op)
-                self.added[sub]["MINIMUM" if value == REACH else "MUL"] += 1
+                self.added[sub]["MINIMUM" if minimum else "MUL"] += 1
 
             def intermediate(i):
                 here = len(sub.tensors)
@@ -287,6 +311,12 @@ class Lifts:
                 k = self.changes.get(op)
                 if not k:
                     line.append(op)
+                elif op in self.factors:
+                    line.append(op)
+                    out = int(op.outputs[0])
+                    here = intermediate(out)
+                    op.outputs = np.array([here], "<i4")
+                    step(here, out, self.factors[op])
                 elif self.graph.codes[op.opcodeIndex] == PRODUCT:
                     x = int(op.inputs[0])
                     if (x, k) not in inputs:
@@ -360,4 +390,4 @@ def fact(rows):
     if not rows:
         return text + " on a nonzero weight."
     return (text + ", which 16 bits can not hold. The tool raises the scales by a power of two. "
-            "It divides the result of a lookup or the input of a matrix product by the same amount.")
+            "It divides the lookup result, product input or affected output rows by the same amount.")

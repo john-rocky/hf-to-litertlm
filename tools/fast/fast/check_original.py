@@ -153,7 +153,7 @@ def _lines(path, chat, original, threads, by_text, no_sums=True, tuned=False):
             return
         sums = not no_sums and four_bits(file)
         with cpu_path(file) as cpu:
-            for name, line in _read(cpu, chat, original, threads, by_text, file.half_products, sums, tuned):
+            for name, line in _read(cpu, chat, original, threads, by_text, file, sums, tuned):
                 yield name, line
                 if file.half_products and line.passed is False:
                     return
@@ -169,7 +169,7 @@ def _lines(path, chat, original, threads, by_text, no_sums=True, tuned=False):
         yield "graph", Line(False, f"these checks do not understand the file: {error}")
 
 
-def _read(path, chat, original, threads, by_text, mixed, sums, tuned=False):
+def _read(path, chat, original, threads, by_text, file, sums, tuned=False):
     from .check_product_range import Ranges
 
     progress.step("the check prompts")
@@ -178,11 +178,14 @@ def _read(path, chat, original, threads, by_text, mixed, sums, tuned=False):
     again = chat.read_again()
     yield "prompts", compare_prompts(path, chat.cases(), again, chat.thought, chat.excluded(again))
     progress.step("the check agreement: the original model reads a text on this CPU", progress.BY_SIZE)
+    if file.kv_scales:
+        from .check_cache import balanced
+        original = balanced(file, original)
     m = original.config.mixture
     square = m and not m.gate
     products = Products(File(path), original, activation_only=not by_text) if by_text or square else None
     ranges = None
-    if mixed:
+    if file.half_products:
         from .check_expert_weights import placement, tables_by_layer
 
         config = products.config if products else placement(original.config, tables_by_layer(File(path).decoder, "decode"))
@@ -195,10 +198,10 @@ def _read(path, chat, original, threads, by_text, mixed, sums, tuned=False):
             yield from range_lines(line)
             if not line.passed:
                 return
-    if products and not ranges:
+    if products and not ranges and (by_text or square):
         progress.step("checking the matrix products")
         products.read(threads)
-    result = products.line() if products else None
+    result = products.line() if products and (by_text or square) else None
     if not agreement.passed and result and not result.passed and "activation_error" in result.details:
         yield "products", result
     yield "agreement", agreement
@@ -206,13 +209,14 @@ def _read(path, chat, original, threads, by_text, mixed, sums, tuned=False):
         if by_text and ranges and not result.passed:
             yield from range_lines(line)
         yield "products", result
-    if by_text or sums:
-        what = "texts and sums" if by_text and sums else "texts" if by_text else "sums"
-        progress.step(f"the check {what}: one pass per reader for {reading_work(by_text, sums)}", progress.BY_SIZE)
+    texts = by_text or bool(file.kv_scales)  # an 8-bit cache can cut keys and values off, whatever rounded the weights
+    if texts or sums:
+        what = "texts and sums" if texts and sums else "texts" if texts else "sums"
+        progress.step(f"the check {what}: one pass per reader for {reading_work(texts, sums)}", progress.BY_SIZE)
         if not by_text:  # what the lines above needed can hold less than all matrices
             products, ranges = Products(File(path), original), None
         try:
-            for name, line in readings(path, original, products, threads, by_text, sums, ranges=ranges, tuned=tuned):
+            for name, line in readings(path, original, products, threads, texts, sums, ranges=ranges, tuned=tuned):
                 if ranges and name == "texts":
                     yield from range_lines(ranges.line())
                 yield name, line

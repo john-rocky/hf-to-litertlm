@@ -145,6 +145,14 @@ def trial(s, c, drafter, weights, at, live, limit, kept=0, prior=None):
                 pending = state.copy()
             if end < live:
                 tokens[end] = (anchor + int(end == kept)) % c.vocab
+    copied = None
+    if drafter.kind == "copy":
+        from .prove_copy import boundary
+
+        copied = boundary(s, c, at, tokens, live, inputs, expected, prior.copied if prior else None)
+        if kept:
+            value_key = f"kv_cache_v_{c.layers}"
+            updates[value_key] = at, expected[value_key][:, :kept]
     worst = 0.
     names = {t: k for k, t in s.outputs.items()}
     committed = {port for i in c.conv_layers for port in c.states(i)}
@@ -165,7 +173,8 @@ def trial(s, c, drafter, weights, at, live, limit, kept=0, prior=None):
             if key not in expected:
                 return
             if (prior or kept) and at:
-                check(key, value[:, :at], before(key)[:, :at])
+                prefix = rows(key, inputs[s.inputs[key]]) if copied is not None and key == f"kv_cache_k_{c.layers}" else before(key)
+                check(key, value[:, :at], prefix[:, :at])
             value = value[:, at:at + live]
         elif key in expected:
             value = x[0] if key in committed else x[0, :live]
@@ -177,6 +186,6 @@ def trial(s, c, drafter, weights, at, live, limit, kept=0, prior=None):
     if expected:
         raise Differs(f"verify did not return {next(iter(expected))}.", 1.)
     if kept:
-        prior = SimpleNamespace(memory=memory, written=written, updates=updates, pending=pending, anchor=anchor)
+        prior = SimpleNamespace(memory=memory, written=written, updates=updates, pending=pending, anchor=anchor, copied=copied)
         worst = max(worst, trial(s, c, drafter, weights, at + kept, w, limit, prior=prior))
     return worst

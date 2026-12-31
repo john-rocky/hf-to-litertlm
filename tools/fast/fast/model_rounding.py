@@ -16,7 +16,13 @@ from .text_inputs import LONG, chosen, in_pieces, most_pieces, read_talks, sampl
 def text_pieces(a, source, plan, report):
     progress.step("reading the text for rounding")
     talks, most = tokens_of(source.folder, plan.config, read_template(a.template), sample_talks(plan.chat, a.text)), most_pieces(plan.config) if a.text else None
-    pieces, whole = in_pieces(talks, most), sum(map(len, talks))
+    if a.rounding == "plain":  # only to measure keys and values
+        from .kv_balance import sample
+
+        pieces = sample(talks)
+    else:
+        pieces = in_pieces(talks, most)
+    whole = sum(map(len, talks))
     report["text"] = {"file": str(a.text) if a.text else None, "talks": len(talks), "tokens": whole, "tokens_read": len(pieces) * len(pieces[0])}
     if a.text and whole > (most + 1) * LONG:
         print(f"text      {a.text} holds {whole:,} tokens. At most {most * LONG:,} of them are read, in talks taken evenly from the whole file", flush=True)
@@ -32,7 +38,7 @@ class Rounding:
     def __init__(self, a, pieces, layers=None, starts=None):
         self.layers, self.starts, self.saved = layers, starts, None
         self.a, self.pieces, self.made = a, pieces, None
-        self.timings, self.experts, self.counts, self.eight = {}, None, [], frozenset()
+        self.timings, self.experts, self.counts, self.eight, self.balance = {}, None, [], frozenset(), None
 
     def find_long(self, original, report, clock):
         """The original reads the beginnings of some conversations once, also when the file is written twice."""
@@ -71,8 +77,15 @@ class Rounding:
                 if isinstance(m, Rounded):
                     m.pool = pool
             return self.made
-        if not self.pieces:
+        if getattr(self.a, "kv_cache", None):
+            from .kv_balance import Balance
+
+            self.balance = Balance(original)
+        if not self.pieces or self.balance and self.a.rounding == "plain":
             made = self.plain(original, pool)
+            if self.balance:
+                progress.step("measuring keys and values on sample text")
+                self.balance.plain(original, self.pieces, pool, self.a.threads)
             return self.layers.take(original, made) if self.layers else made
         taken = self.layers.take(original, self.plain(original, pool)) if self.layers else None
         if taken and taken["head"] is not None:
@@ -89,7 +102,7 @@ class Rounding:
             else:
                 made = rounded_by_inputs(original, self.pieces, pool, Path(self.a.new).parent, progress.part,
                                          self.a.scales, self.a.table, self.timings, self.a.threads, reader, self.a.output_bits, self.counts, head_only=bool(taken),
-                                         eight=self.eight)
+                                         eight=self.eight, balance=self.balance)
             self.made = taken | made if taken else made
         except MemoryError:
             raise Unusable("There is too little memory for rounding by text. Try fewer threads or --rounding plain.") from None

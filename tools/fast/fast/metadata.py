@@ -336,6 +336,7 @@ def without_tools(sections, notes):
 def caches(config):
     """The keys and values that the runtime carries from one call to the next, and along which axis they grow. The states of a layer with linear
     attention or a convolution do not grow, and an earlier one can not be had again: so the notes say that there is no history."""
+    # StateBuffer describes the axes only. The graph ports carry the type and scale.
     meta = ExecutorMetadata()
     meta.llm_executor_metadata.max_history_size = 0 if config.conv_layers and not config.parts else config.cache
     for i in range(config.layers):
@@ -356,6 +357,32 @@ def caches(config):
                 type=kind, sequence_axis=axis, maximum_sequence_length=config.cache,
             )  # fmt: skip
     return meta
+
+
+def check_cache_ports(file):
+    """Match the named, growing states to the INT8 ports. Other states do not grow."""
+    from google.protobuf.message import DecodeError
+    from .errors import Refused
+
+    sections = [v for (kind, _), v in file.others().items() if kind == "ExecutorMetadataProto"]
+    if not sections:  # LiteRT-LM can also use the names alone.
+        return
+    try:
+        states = ExecutorMetadata.FromString(bytes(sections[0])).llm_executor_metadata.state_buffers
+    except DecodeError:
+        raise Refused("The cache metadata cannot be read.") from None
+    expected = {f"kv_cache_{part}_{i}": (axis, kind) for i in file.kv_scales for part, axis, kind in (
+        ("k", 2, StateBuffer.TYPE_GLOBAL_KEY_CACHE), ("v", 3, StateBuffer.TYPE_GLOBAL_VALUE_CACHE))}
+    for state in states:
+        name = state.decode_input_name
+        if not name.startswith(("kv_cache_k_", "kv_cache_v_")):
+            continue
+        if (expected.pop(name, None) != (state.sequence_axis, state.type)
+                or state.maximum_sequence_length != file.decoder.slots()
+                or not name == state.decode_output_name == state.prefill_input_name == state.prefill_output_name):
+            raise Refused(f"The cache metadata for {name} disagrees with the graph.")
+    if expected or len(sections) != 1:
+        raise Refused("The metadata must describe each INT8 cache once.")
 
 
 def describe(folder, config, template=None, kind=TYPES[0]):

@@ -181,7 +181,8 @@ class Commands(Folder):
         from fast.new_file import named_by_result, waiting_name
         from fast.plans import test_written
 
-        file = SimpleNamespace(mamba_fault=lambda: None, activation_note="fp32", half_products=True, only_on_a_gpu=True, passes=None, decoder=SimpleNamespace(signatures={}))
+        file = SimpleNamespace(mamba_fault=lambda: None, activation_note="fp32", half_products=True, only_on_a_gpu=True, passes=None,
+                               decoder=SimpleNamespace(signatures={}))
         new, output, report = self.folder / "out.litertlm", {}, {}
         waiting = Path(waiting_name(new))
         waiting.touch()

@@ -21,7 +21,7 @@ from test_draft_kinds import arguments
 from test_drafter import write_drafter
 from test_original import Folder, run_model, write_original
 
-from fast import check_draft_range, contract, drafter, find_model, simulate, small_table, spread
+from fast import check_draft_range, contract, drafter, find_model, simulate, small_table, spread, text_inputs
 from fast.check_file import TYPE, File
 from fast.container import Container, Source
 from fast.dflash2_settings import with_kernels
@@ -63,6 +63,24 @@ def unequal(hidden, sizes=(0.04, 0.0003, 0.005)):
 
 
 class Visits(Folder):
+    def test_writer_refuses_an_int8_cache(self):
+        c = read_model(write_original(self.folder, "dory2"), 128).config
+        folder = write_drafter(self.folder / "draft", SETTINGS, c)
+        d = with_kernels(drafter.Checkpoint(folder, drafter.read_settings(folder, c)))
+        c = replace(c, kv_scales=tuple((.01, .01) for _ in range(c.layers)))
+        with self.assertRaisesRegex(ValueError, "8-bit key/value cache"):
+            write_drafted(c, "published", [16], d, 3)
+
+    def test_command_names_the_int8_cache(self):
+        old = self.folder / "old.litertlm"
+        original = write_original(self.folder, "dory2")
+        folder = write_drafter(self.folder / "draft", SETTINGS, read_model(original, 64).config)
+        with patch.multiple(text_inputs, LONG=32, PIECES=8, FEWEST=4), \
+                patch("fast.model_rounding.tokens_of", return_value=[[1, *range(2, 55)]] * 6):
+            code, text = run_model(original, old, "--bits", 4, "--context", 64, "--threads", 1, "--kv-cache", "int8")
+        self.assertEqual(code, 0, text)
+        self.refused(old, folder, "This tool has no form for the file with a draft model: it keeps the conversation's keys and values in 8 bits.")
+
     def test_file(self):
         old, folder, new = self.write_and_check()
         self.refused(new, folder, "The dory2 file already holds a draft model.")

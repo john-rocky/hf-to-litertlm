@@ -3,8 +3,8 @@
     why_not(section, skim, form)   a sentence if the decoder in `section` can not be switched, None if it can
     fact(section)            a sentence if the file asks for 32 bits, None if it does not
 
-Without a note the runtime computes the text model in 16 bits. Some files ask for 32, which is slower on many GPUs. Whether the answers
-of a model stay as good in 16 bits can not be seen in the file, only on a GPU; what can be seen is what is sure to go wrong.
+Without a note the runtime computes the text model in 16 bits. These checks
+read the constants and positions. See sixteen for the run with real weights.
 """
 import numpy as np
 from litert_lm_builder import tflite_schema_py_generated as tfl
@@ -20,7 +20,7 @@ NOTES = {FORM: HALF, ACCUM: "fp16_fp32_accum"}
 LONG = 4096  # tokens of prompt and answer; with room for more, `model` asks for ACCUM
 WHAT = "The file asks a GPU for 16-bit floats in place of 32-bit ones."
 WARNING = (
-    "Whether the answers of this model stay as good in 16 bits has not been tested, and neither the file nor a CPU can show it: "
+    "Whether the answers of this model stay as good in 16 bits has not been tested on a GPU, and a CPU can show only some faults: "
     "there are models that answer with nothing but \"!!!\". Score the answers of both files on a GPU before you use or share the new one."
 )
 FACT = "This file asks the GPU to compute in 32-bit numbers."
@@ -117,7 +117,28 @@ def _note_refusal(note, form):
     return f"The file asks for `{note}`, a mixture of 16 and 32 bits, and this tool leaves that as it is."
 
 
+BYTE_CACHE = "The 16-bit check cannot simulate keys and values stored in 8 bits."
+
+
+class ByteCache(Refused):
+    """Stop before scoring or proposing a rewrite, even for a partial graph scan."""
+
+
+def check_cache(call):
+    from .kv_cache import PORTS
+
+    if any(name.startswith(PORTS) and tensor.type == "INT8" for name, tensor in call.inputs.items()):
+        raise ByteCache(BYTE_CACHE)
+
+
 def why_not(section, skim, form=FORM, *, rewrite=False):
+    from .given import opened
+    from .inplace import slots_of
+    from .kv_cache import PORTS
+
+    call = skim.signatures["decode"]
+    if any(name.startswith(PORTS) and call.graph.kind(t) == tfl.TensorType.INT8 for name, t in call.inputs):
+        return BYTE_CACHE
     if section.items.get("products") == "fp16":
         return "products.fp16 needs 32-bit activations. Omit the activation form."
     if any(_normalized_router(call.graph) for call in skim.signatures.values()):
@@ -131,6 +152,8 @@ def why_not(section, skim, form=FORM, *, rewrite=False):
         return "Nemotron-H needs 32-bit activations for every layer schedule."
     if reason := _note_refusal(section.items.get(NOTE), form):
         return reason
+    if form == FORM and for_room(opened(slots_of(skim) or 0)):
+        return f"With room for more than {LONG:,} tokens, use {ACCUM} to keep sums in 32 bits."
     seen = set()
     for name, call in skim.signatures.items():
         if reason := _spoiled(skim, call.graph, f"the graph {name}", seen):
@@ -179,4 +202,21 @@ def _spoiled(skim, graph, where, seen, inner=False):
 
 
 def _too_large(x):
-    return np.isfinite(x) and abs(x) > LARGEST
+    with np.errstate(over="ignore"):
+        return np.isfinite(x) and np.isinf(np.float16(x))
+
+
+def next_step(report, current):
+    result = report.get("planned", report)
+    details = result["details"]
+    best = details.get("recommended")
+    if not result["passed"] or best not in NOTES.values():
+        if current not in FULL:
+            return "A GPU runs this file in 16 bits. Check its answers on the target GPU before you rely on it."
+        return "Keep fp32 until the file passes on the target GPU."
+    if details.get("alternative", {}).get("details", {}).get("recommended", best) != best:
+        return f"The kernel paths disagree. Test {best} against fp32 on the target GPU before switching."
+    if current == best and "planned" not in report:
+        return f"Keep {best} and verify the answers on the target GPU."
+    need = " (LiteRT-LM 0.21.0 or later)" if best == NOTES[ACCUM] else ""
+    return f"Try fast.py file OLD NEW --form activations.{best}{need} and check the answers on the target GPU."

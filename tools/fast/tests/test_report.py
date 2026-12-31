@@ -24,8 +24,9 @@ from litert_lm_builder.runtime.proto.llm_metadata_pb2 import LlmMetadata  # noqa
 
 from fast import contract  # noqa: E402
 from fast.container import Container  # noqa: E402
+from fast.errors import Refused  # noqa: E402
 from fast.pack import write_sections  # noqa: E402
-from fast.plans import plan_for  # noqa: E402
+from fast.plans import graph_plan, plan_for  # noqa: E402
 from fast.report import in_words  # noqa: E402
 from fast.rewrite import kinds  # noqa: E402
 from fast.weight_map import joined  # noqa: E402
@@ -115,6 +116,23 @@ class Edited(Folder):
 
 
 class Fields(Folder):
+    def test_check_only_report(self):
+        from test_experts import write as write_experts
+
+        write_tiny_file(self.old, cache=128, prompts=(48, 12))
+        experts = self.folder / "experts.litertlm"
+        write_experts(experts, first=True)
+        for path, lengths, expected in ((self.old, [32], [32]), (experts, None, None)):
+            with self.subTest(path=path):
+                plan = graph_plan(path, [], None, None, False, False, False, lengths, for_check=True)
+                report = plan.report()
+                self.assertEqual(report["graph_checks"], {"passed": None})
+                self.assertEqual(report["requested_prompt_lengths"] if lengths else report["new_prompt_lengths"],
+                                 expected if lengths else plan.old.lengths)
+                with self.assertRaisesRegex(Refused, "has not been proved"):
+                    plan.write(self.new)
+                self.assertFalse(self.new.exists())
+
     def test_look_and_file(self):
         write_tiny_file(self.old)
         code, text = fast("look", self.old, "--json")

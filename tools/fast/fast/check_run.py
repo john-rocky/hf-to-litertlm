@@ -206,19 +206,21 @@ class Program:
         out = self.ready[1](**{f"t{i}": values[i] for i in self.needs(d)})
         return {int(name[1:]): value for name, value in out.items()}
 
-    def custom_layer(self, d, values, threads, packed=None):
+    def custom_layer(self, d, values, threads, packed=None, compare_cache=None):
         """Run custom updates and mixtures by their definitions, keeping
         the operators on either side in the interpreter."""
         if self.ready[0] != d:
             self.ready = d, {}  # reuse the interpreters of this depth across questions
-        return self._parts(self.operators[d], self.gives(d), values.copy(), threads, packed)
+        return self._parts(self.operators[d], self.gives(d), values.copy(), threads, packed, compare_cache)
 
-    def _parts(self, ops, ends, have, threads, packed=None):
+    def _parts(self, ops, ends, have, threads, packed=None, compare_cache=None):
         from . import check_experts, gated_delta
         from .check_kernels import _run
 
         cuts = {"CUSTOM"} if packed is None else {"CUSTOM", "DEPTHWISE_CONV_2D", "odml.short_conv_step"}
         cuts.add("gated_delta_update")
+        if compare_cache:
+            cuts.add("odml.cache_update")
         while ops:
             at = next((i for i, op in enumerate(ops) if id(op) in self.bodies or id(op) in self.sums or self.graph.name(op) in cuts), len(ops))
             part, ops = ops[:at], ops[at:]
@@ -227,6 +229,11 @@ class Program:
             have.update(zip(result, _run(self, part, result, have, threads, self.ready[1]), strict=True))
             if ops:
                 op, ops = ops[0], ops[1:]
+                if compare_cache and self.graph.name(op) == "odml.cache_update":
+                    outputs = _run(self, [op], list(op.outputs), have, threads, self.ready[1])
+                    compare_cache(op, have, outputs)
+                    have.update(zip(op.outputs, outputs))
+                    continue
                 if id(op) in self.sums:
                     axis, result = self.sums[id(op)]
                     have[result] = sum_product(*(have[i] for i in op.inputs), axis)

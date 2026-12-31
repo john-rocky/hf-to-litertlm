@@ -256,7 +256,7 @@ def low_scores(comparison, alone=False):
 
     def read(file, limits, decode=None):
         programs = [comparison.programs[file][name] for name in sorted(comparison.counts[file], key=comparison.counts[file].get)]
-        programs = [program for program in programs if any(program.attentions.values())]
+        programs = [program for program in programs if any(program.attentions.values()) and not getattr(file, "kv_scales", None)]
         return read_short_texts(programs, vocabulary, comparison.rows, limits, comparison.threads, decode) if programs else ""
 
     try:
@@ -347,6 +347,8 @@ def own_scores(program, tokens, threads):
 
     def look(question, op, causal, values, pool):
         q, k, mask = (values.get(int(op.inputs[n])) for n in (0, 1, 3))
+        if k.dtype == np.int8:
+            k = k.astype("f4") * question.program.sub.tensors[op.inputs[1]].quantization.scale[0]
         mask = question.text.port(question, "mask") if mask is None else mask  # no operator in front of the attention reads it
         allowed = np.broadcast_to((mask if mask.dtype == bool else mask > -1)[0], (*q.shape[1:3], mask.shape[-1]))
         group = q.shape[1] // k.shape[1]

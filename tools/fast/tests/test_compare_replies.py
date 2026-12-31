@@ -193,11 +193,13 @@ class Comparison(unittest.TestCase):
             row.update(text="0")
         code, text = command(*first)
         self.assertEqual(code, 3)
+        self.assertEqual(self.compare_pairs(first)[0]["next_sets"], ["sums2", "only2"])
         self.assertIn("--sets sums2,only2", text)
         self.assertIn("compare REFERENCE NEW REFERENCE2 NEW2", text)
         result, text = self.compare_pairs(first, second)
         self.assertEqual(result["word"], "OPEN")
         self.assertIn("Keep the reference", text)
+        self.assertNotIn("next_sets", result)
         self.assertIn(result["next"], text)
         self.assertNotIn("--sets sums2,only2", text)
 

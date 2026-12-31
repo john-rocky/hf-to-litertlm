@@ -21,6 +21,13 @@ def opened(length):
     return length // 256 * 256 or 1 << length.bit_length() - 1
 
 
+def by_itself(length, asked):
+    """The context that a file opens with when nobody names one. For a place holder the runtime takes the length `asked` that the metadata names, or 4,096
+    where they name none, as long as the graph allows it (engine_settings.cc and magic_number_configs_helper.cc of LiteRT-LM). Attention wants a multiple of four."""
+    whole, asked = opened(length), asked or 4096
+    return asked if whole != length and 0 < asked < length and asked % 4 == 0 else whole
+
+
 def before(graph, *kinds):
     """The ids of all tensors from which an operator of these kinds follows."""
     found = set()

@@ -33,7 +33,7 @@ from .check_spread import in_the_coordinates_of_the_file, same_rows
 from .check_stopped import NotFinished
 from .hf_config import TYPES, settled
 from .product_places import BACK, by_place, first_product, stored_by_place
-from .quantize import LEAST_BLOCK_SCALE, as_stored
+from .quantize import LARGEST_BLOCK_SCALE, LEAST_BLOCK_SCALE, as_stored
 
 NORM_MOVE = .1
 
@@ -122,7 +122,8 @@ def compare_with_original(file, folder, threads, by_text=None):
     if file.passes:
         from .pass_checks import compare
         from .read_hf import read_model
-        return compare(file, read_model(folder, file.decoder.slots(), file.passes), threads, by_text)
+        from .check_cache import balanced
+        return compare(file, balanced(file, read_model(folder, file.decoder.slots(), file.passes)), threads, by_text)
     original, extra, passes, groups, tied = _original(Path(folder), file.blocks)
     if file.spread and not extra:
         original = in_the_coordinates_of_the_file(original, tied, groups, file.blocks, passes > 1)
@@ -131,6 +132,9 @@ def compare_with_original(file, folder, threads, by_text=None):
         return Line(False, f"the original has {extra[0]}, and these checks do not know where it belongs")
     if count != own * passes:
         return Line(False, f"the file has {count} layers, and the original has {own}" + (f", which it runs {passes} times" if passes > 1 else ""))
+    if file.kv_scales:
+        from .check_cache import projections
+        projections(file, folder, original, own)
     banks = {layer: source for (layer, part), source in original.items() if part == "expert weights"}
     decoded = None
     if banks:
@@ -382,10 +386,16 @@ def _some_rows(words, m, start, stop, tensor, first, bias, by_text):
         return f"{words} has a scale that is not finite and positive", 0, 0, None
     if m.bits == 4 and m.block and m.raw_scales.dtype != np.dtype("<f2"):
         return f"{words} has INT4 blocks without 16-bit scales", 0, 0, None
+    y = m.floats(start, stop)
+    if hasattr(tensor, "row_factors"):
+        # Check the stored limits, then undo the fold to use the original rounding floor.
+        if scales.min() < LEAST_BLOCK_SCALE or scales.max() > LARGEST_BLOCK_SCALE:
+            return f"{words} has a balanced scale outside the range of the GPU", 0, 0, None
+        factor = tensor.row_factors[first : first + stop - start]
+        x, y, scales = x / factor, y / factor, scales / factor
     if by_text and m.bits == 4:
         if m.block and (scales < LEAST_BLOCK_SCALE).any():
             return f"{words} has a scale below 2^-14, and a GPU raises such a scale", 0, 0, None
-        y = m.floats(start, stop)
         if by_text == "trained":
             if m.block and not np.array_equal(scales, as_stored(scales)):
                 return f"{words} has a scale that a runtime would round", 0, 0, None
@@ -393,7 +403,7 @@ def _some_rows(words, m, start, stop, tensor, first, bias, by_text):
             if ((np.einsum("ij,ij->i", x, y) <= 0) & live).any():
                 return f"{words} has a missing or reversed row", 0, 0, None
         return _rows_by_text(words, m.block, x, y)
-    fault, steps, cut = _plain_rows(words, m.bits, m.block, x, m.floats(start, stop), scales)
+    fault, steps, cut = _plain_rows(words, m.bits, m.block, x, y, scales)
     return fault, steps, cut, None
 
 

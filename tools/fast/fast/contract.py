@@ -93,7 +93,16 @@ def draft_layout(container):
 
 def broken(model):
     """Every condition that a graph of the model breaks."""
+    from .kv_cache import PORTS, scales
+    from .errors import Refused
     found = []
+    try:
+        # A kernel can take byte operands on its own. Check the persistent
+        # cache when a signature takes it from the previous call.
+        if any(n.startswith(PORTS) and t.type == "INT8" for s in model.signature_names for n, t in model.signature(s).inputs.items()):
+            scales(model)
+    except Refused as why:
+        found.append(Break("cache_scale", WRONG, str(why), "cache"))
     for name in model.signature_names:
         net = Net(model.signature(name))
         found += [Break(*b, name) for around in (net.shapes, net.places, net.norms, net.word_tables) for b in around()]
@@ -129,6 +138,10 @@ def oldest_runtime(model, *, cpu=False, runtime=None):
         if runtime and version(runtime) < version(first):
             raise Unusable(f"Files with experts need LiteRT-LM {first} or later. Give a supported version with --runtime.")
         return first
+    from .kv_cache import PORTS
+
+    if "decode" in model.signature_names and any(n.startswith(PORTS) and t.type == "INT8" for n, t in model.signature("decode").inputs.items()):
+        return LONG_STEP
     if cpu:
         return OLDEST_RUNTIME
     found = [o.attributes for name in model.signature_names for o in model.signature(name).graph.operators if o.kind == "odml.short_conv_step"]

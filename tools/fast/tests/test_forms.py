@@ -49,6 +49,13 @@ def changed(at, line_at=0, **new):
 
 
 class Forms(unittest.TestCase):
+    def test_measured_scale_powers(self):
+        entry = next(e for e in forms.load()["forms"] if e["id"] == "activations.fp16")
+        text = " ".join(entry["pitfalls"])
+        self.assertIn("Qwen3.5-9B has 271 such rows and needs k = 17", text)
+        self.assertIn("the matrix products of most models needed k = 1 or 2, those of G9v3-3B k = 5", text)
+        self.assertIn("Where a product needs exactly 32 and has one scale a row, the tool raises only the small row scales", text)
+
     def load(self, entries, release=RELEASE, models=MODELS):
         with tempfile.TemporaryDirectory() as d:
             p = Path(d) / "forms.json"

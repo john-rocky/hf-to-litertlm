@@ -119,7 +119,7 @@ def describe(plan):
         "reasons": plan.reasons,
         "meant_for": {"path": plan.path or ("gpu" if plan.gpu_only else "any"), "runtime": plan.runtime or "any", "oldest_runtime": oldest_runtime(plan.old.container, plan.oldest_runtime)},
         "needs": needs(plan),
-        "graph_checks": {
+        "graph_checks": {"passed": None} if plan.for_check else {
             "what": "decode at both ends of the context and every prompt graph, with random weights, against a plain decoder in 64 bits",
             "largest_difference": {"old_graph": plan.proved_old, "new_graph": plan.proved_new},
             "limit": plan.limit,
@@ -133,7 +133,7 @@ def describe(plan):
     if plan.requested_lengths:
         r["requested_prompt_lengths"] = plan.requested_lengths
         r["proven_on"].pop(prompt_lengths.FORM, None)  # measured sets need not match this list
-    if plan.form["decode"].get("products") == "fp16":
+    if not plan.for_check and plan.form["decode"].get("products") == "fp16":
         r["graph_checks"]["copy_limit"] = COPY_LIMIT
     if plan.old.experts:
         part = next(iter(plan.old.experts.parts["decode"].values()))
@@ -230,6 +230,8 @@ def in_words(r, why=False):
     if c.get("blocks") and "*" not in c["blocks"]:
         heads = "no attention"
     yield f"what      a decoder of {c['layers']} layers, {c['hidden']} wide, {heads}, {c['vocab']} tokens, a cache of {c['cache']}"
+    if c.get("kv_scales"):
+        yield "cache     8-bit keys and values"
     yield from (f"part      {text}" for text in parts_in_words(c))
     if m := r.get("experts"):
         yield "experts   " + experts_in_words(m)

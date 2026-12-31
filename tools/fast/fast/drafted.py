@@ -34,10 +34,13 @@ def width(drafts):
 def write_drafted(config, form, lengths, drafter, drafts, check="one_operator", *, low_scores=False):
     """`check` says how `verify` writes the attention of the language model and of the block. one_operator: all rows at once. pairs: two rows an operator. For three rows and more LiteRT's
     delegate for Metal takes the kernel of a prompt, which reads the whole talk on a few cores of the GPU however few the rows are; for one or two rows it takes the one of a single token."""
-    if not 1 <= drafts <= min(drafter.most, MOST):
-        raise ValueError(f"this draft model writes 1 to {min(drafter.most, MOST)} drafts in a pass, and {drafts} were asked for")
+    limit = drafter.most if drafter.kind == "copy" else min(drafter.most, MOST)
+    if not 1 <= drafts <= limit:
+        raise ValueError(f"this draft model writes 1 to {limit} drafts in a pass, and {drafts} were asked for")
     if check not in CHECKS:
         raise ValueError(f"check: {check!r} is not one of {', '.join(CHECKS)}")
+    if config.kv_scales:
+        raise ValueError("A draft model cannot use an 8-bit key/value cache.")
     prompt, decode = forms_of(form)
     known(config, lengths, decode)
     if "written" in (prompt.cache, decode.cache):
@@ -46,13 +49,17 @@ def write_drafted(config, form, lengths, drafter, drafts, check="one_operator", 
         raise ValueError("a draft model needs graphs that look their tokens up themselves")
     # The last layer can have low scores that a prompt ending at its cache never computed.
     attention = "two_products" if low_scores else prompt.attention
-    if max(drafter.taps) == config.layers - 1:
+    if drafter.taps and max(drafter.taps) == config.layers - 1:
         prompt = replace(prompt, end="logits", attention=attention)
     kind, model = late_class(config), Model()
     if config.linear_heads and config.parts:
         if drafter.kind != "dflash2":
             raise ValueError("dory2 needs a DFlash 2 draft model")
         model.bodies = {}
+    if drafter.kind == "copy":
+        from .copied import Copied, LateCopied
+
+        kind = LateCopied if config.conv_layers else Copied
     if drafter.kind == "look_ahead":
         from .look_ahead import Look
 

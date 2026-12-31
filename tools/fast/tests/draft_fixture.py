@@ -127,10 +127,11 @@ class DraftCase(unittest.TestCase):
         self.assertIs(report["changed"], True)
         self.assertEqual(report["exit"], done.returncode)
         self.assertEqual(set(report["test"]), {"passed", "checks", "complete", "not_run"})
-        self.assertIs(report["test"]["complete"], replies_passed is not None)
-        self.assertEqual(report["test"]["not_run"], ["range", "replies"] if replies_passed is None else [])
         self.assertIs(report["test"]["passed"], replies_passed is not False)
         checks = graphs, numbers, sizes, opens, replies = report["test"]["checks"]
+        missing = [check["name"] for check in checks if check["passed"] is None]
+        self.assertIs(report["test"]["complete"], not missing)
+        self.assertEqual(report["test"]["not_run"], missing)
         self.assertEqual([check["name"] for check in checks], ["graphs", "numbers", "range", "opens", "replies"])
         self.assertIn(opens["passed"], [None] if replies_passed is None else [None, True], opens["sentence"])  # not every machine has a GPU path
         gpu = opens["passed"] and opens.get("software") is False or replies.get("gpu")

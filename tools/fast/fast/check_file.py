@@ -65,6 +65,17 @@ class File:
         if len(decoders) != 1:
             raise Refused(f"{path} has {len(decoders)} graphs with a signature named decode; these checks need exactly one.")
         self.decoder = decoders[0]
+        self.kv_scales = {}
+        from .kv_cache import PORTS
+        prefixes = tuple(name.encode() for name in PORTS)
+        if any(self.decoder.subgraph(n).tensors[p.tensorIndex].type == TYPE.INT8 for n, signature in self.decoder.signatures.items()
+               for ports in (signature.inputs, signature.outputs) for p in ports if p.name.startswith(prefixes)):
+            from .kv_cache import scales
+            from .old_graph import Model
+            from .container import Source
+            self.kv_scales = scales(Model(Source(path), self.decoder.begin))
+            from .metadata import check_cache_ports
+            check_cache_ports(self)
         section = next(s for s in sections if s.beginOffset == self.decoder.begin)
         backends = _item(section, b"backend_constraint").lower()
         note = next((item.value.value for item in section.items or [] if item.key == precision.NOTE.encode()), None)
@@ -141,7 +152,7 @@ class File:
 
 
 def _item(section, key):
-    return next((item.value.value.decode() for item in section.items or [] if item.key == key), "")
+    return next((item.value.value.decode() for item in section.items or [] if item.key == key and isinstance(item.value.value, bytes)), "")
 
 
 def _model_type(section):

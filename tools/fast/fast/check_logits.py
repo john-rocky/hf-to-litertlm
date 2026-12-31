@@ -93,7 +93,7 @@ class Text:
             return value.reshape(shape)
         if not name.startswith("kv_cache_"):
             raise Refused(f"{question.program.graph.file.path}: these checks do not know the input {name}.")
-        value = np.zeros(shape, "f4")
+        value = np.zeros(shape, "i1" if kind == TYPE.INT8 else "f4")
         if name.startswith(RUNNING):
             return matrix(question, name, self.cache[name][min(start, len(self.tokens))]) if start else value
         if name.startswith(HISTORY):
@@ -201,7 +201,10 @@ def _run(question, d, text, threads, on_cache, on_attention, branches):
     before = {name: values[program.inputs[name]] for name in program.outputs if program.cache_writes.get(name) == d}
     try:
         program.check_range = None if question.wrong else range_check(program)
-        made = text.run(program, d, values, threads)
+        if hasattr(text, "writes") and d in program.cache_writes.values() and any(program.graph.name(op) == "odml.cache_update" for op in program.operators[d]):
+            made = program.custom_layer(d, values, threads, compare_cache=lambda *args: text.writes.compare(question, *args))
+        else:
+            made = text.run(program, d, values, threads)
         if branches:
             for i in program.mixtures.keys() & made.keys():
                 branches.output(question, program.mixtures[i], made[i])
@@ -413,7 +416,8 @@ class Comparison:
                 {"graph": q.program.signature, "position": q.start, "tokens": q.count, "largest_difference": max(q.gaps.values())} for q in self.questions
             ],
         }
-        decision = self._judge(limit) if worst >= limit else None
+        bent = max(self.wrong.gaps.values())
+        decision = self._judge(limit) if max(worst, bent) >= limit else None
         if worst < limit:
             line = Line(True, f"{ran}: largest difference {worst:.1e}, a fault begins at {limit:.1g}{lowered}", details)
         elif decision and not decision.fault:
@@ -423,7 +427,6 @@ class Comparison:
             line = Line(False, f"{fault}; the limit is {limit:.1g}{lowered}; the largest difference is {worst:.1e} ({where})", details)
         if self.prompt_fallback:
             line = line._replace(sentence=f"{line.sentence}. {DECODE_READ}")
-        bent = max(self.wrong.gaps.values())
         what = f"with every second row of one matrix 1 % too large (layer {self.layer}, behind the attention) the largest difference is {bent:.1e}"
         details = {"factor": WRONG, "layer": self.layer, "largest_difference": bent, "limit": limit}
         if decision and decision.fault and not decision.control:
@@ -539,7 +542,9 @@ class Comparison:
             return
         rows = known[start:end] if end <= self.size else self.measure[start].rows[name]
         untouched = np.array_equal(before[:start], after[:start]) and np.array_equal(before[end:], after[end:])
-        if untouched:
+        if after.dtype == np.int8:
+            question.gaps[name] = 0. if untouched and np.array_equal(rows, after[start:end]) else np.inf
+        elif untouched:
             question.compare(name, rows, after[start:end], np.abs(known).max())
         else:
             question.gaps[name] = np.inf

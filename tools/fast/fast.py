@@ -14,16 +14,18 @@
 """Faster .litertlm files.
 
     python fast.py look  FILE               what the file is and what would change; writes nothing
+    python fast.py sixteen FILE             check 16-bit activations on a CPU
     python fast.py file  OLD NEW            the faster file, same weights by default
     python fast.py file  --form head.int4 --original PATH OLD NEW   round the original output weights to four bits
     python fast.py file  OLD NEW --form text.original --original MODEL   update the chat settings and tokenizer
     python fast.py model MODEL NEW --bits 8 a file from the original model
     python fast.py tune  OLD NEW --original MODEL   learn whole numbers, scales and norms of a 4-bit file
+    python fast.py choose MODEL NEW         choose a checked 4-bit file by speed, size, reading and right answers
     python fast.py test  OLD NEW            same weights? same answers?
     python fast.py replace OLD NEW OUT      NEW in a form that may take OLD's name: a broken-off download of OLD ends as a whole file (`replace --help` names one exception)
     python fast.py pieces, read, compare    has a file lost a language, or the thread in a text?
     python fast.py ask MODEL REPLIES        count right answers for a file, folder or repository
-    python fast.py draft OLD DRAFTER NEW    OLD with a published draft model inside, so that a pass gives several tokens of a reply
+    python fast.py draft OLD DRAFTER NEW    copy earlier tokens or add a draft model to guess several tokens per pass
 
 Exit code: 0 done, or nothing to do · 1 a check failed or did not finish · 2 a file, an argument or a download can not be used
 3 unsupported model · 4 a fault of this tool
@@ -52,6 +54,8 @@ PACKAGES = {"numpy": "numpy", "flatbuffers": "flatbuffers", "google.protobuf": "
 BEFORE = "reading   the old file. A comparison of the whole graph with a plain decoder can take minutes."
 CAN_NOT = "This tool can not make this file faster; it stays as it is. "
 OTHERS = {
+    "choose": ("fast.arguments", "add_choose_command", "choose a checked 4-bit file"),
+    "sixteen": ("fast.sixteen", "add_command", "check 16-bit activations on a CPU"),
     "model": ("fast.model", "add_model_command", "write a file from the original model"),
     "tune": ("fast.tune", "add_tune_command", "learn whole numbers, scales and norms of a 4-bit file"),
     "test": ("fast.check", "add_test_command", "compare a new file with the old file or the original model"),
@@ -60,7 +64,7 @@ OTHERS = {
     "read": ("fast.reading", "add_read_command", "how likely a file finds pieces of text"),
     "ask": ("fast.asking", "add_ask_command", "ask a model questions and count right answers"),
     "compare": ("fast.beside", "add_compare_command", "lay readings or replies side by side"),
-    "draft": ("fast.drafting", "add_draft_command", "add a draft model. A pass can give several tokens when the language model accepts proposals"),
+    "draft": ("fast.drafting", "add_draft_command", "copy earlier text or add a draft model. A pass can give several tokens when the language model accepts proposals"),
 }
 
 
@@ -112,6 +116,16 @@ def check_decoder(path):
 
 
 def look(a):
+    if not a.form and not a.change and not a.prompt_lengths and not a.file.startswith("https://"):
+        from fast.copy_file import description
+
+        if info := description(a.file):
+            if a.json:
+                print(json.dumps(info, indent=1))
+            else:
+                print(f"drafts    copy, {info['drafts']['for_each_pass']} tokens per pass, context {info['context']:,}")
+                print("          Use ask --drafts to try copying from earlier text." + (" GPU only." if info["gpu_only"] else ""))
+            return DONE
     if not a.json:
         print(reading(a), flush=True)
     plan = plan_of(a, a.file, preview=True)
@@ -187,7 +201,7 @@ def no_change(why, code):
 
 def rewrite(a, report):
     """The work of `file`; what it learns goes into the report at once."""
-    from fast import progress
+    from fast import lift, progress
     from fast.names import gpu_result, test_command
     from fast.new_file import need_runtime
     from fast.next_steps import try_it
@@ -196,7 +210,11 @@ def rewrite(a, report):
     from fast.report import FAST_ALREADY
 
     print(reading(a), flush=True)
-    plan = plan_of(a, a.old)
+    try:
+        plan = plan_of(a, a.old)
+    except lift.TokenRange as error:
+        report["sixteen"] = dict(passed=False, sentence=str(error), details=dict(operator=error.operator))
+        raise
     a.gpu_only = plan.gpu_only
     a.prompt_lengths = a.prompt_lengths or getattr(plan, "requested_lengths", None)  # the note of the new file names them again
     report |= a.change.describe(plan.report()) if a.change else plan.report()
@@ -271,7 +289,7 @@ def rewrite(a, report):
     elif not passed:
         report["why_not"] = report.get("why_not") or why_failed(report)
         test = report.get("test", {})
-        if any(line["name"] == "opens" and line["passed"] is False for line in test.get("checks", [])):
+        if any(line["name"] in ("opens", "sixteen") and line["passed"] is False for line in test.get("checks", [])):
             print(test["verdict"])
     if passed:
         print("speed     not timed", *try_it(a.new, a.old), sep="\n")
@@ -290,10 +308,24 @@ def why_failed(report):
 
 def write_and_test(a, plan, report):
     """True when all checks have passed, False when one failed, None when nothing is wrong so far: only a GPU can tell the rest, or the test was stopped."""
-    from fast import progress
+    from fast import precision, progress
     from fast.new_file import named_by_result, waiting_name
     from fast.origin import of_a_file
     from fast.pack import need_room
+
+    if not a.no_test and (form := precision.requested(a.form)):
+        from fast import sixteen
+        from fast.report import peak_memory
+
+        container = plan.old.container if hasattr(plan, "old") else plan.container
+        started = time.monotonic()
+        line = sixteen.check(container, a.threads, plan, precision.NOTES[form])
+        report["sixteen"] = line._asdict() | dict(seconds=time.monotonic() - started, peak_memory_bytes=peak_memory())
+        print(sixteen.words(line), flush=True)
+        # A range fault rules the file out. For a statistical failure keep a
+        # .failed candidate for the GPU, after all ordinary comparisons.
+        if line.passed is False and ("mean_kl" not in line.details or "failure" in line.details):
+            raise Refused(line.sentence)
 
     size, waiting = plan.output_bytes(), waiting_name(a.new)
     temporary = report["needs"].get("with_test", {}).get("temporary_disk_bytes", max(size, report["input"]["bytes"]))
@@ -304,6 +336,17 @@ def write_and_test(a, plan, report):
     report["input"]["sections_checked_by_sha256"] = a.change.hashes if a.change else plan.hashes_checked
     with named_by_result(a.new, report["output"]):
         passed = report["output"]["passed"] = is_right(a, plan, waiting, report)
+        failed_scores = passed is not False and report.get("sixteen", {}).get("passed") is False
+        if failed_scores:
+            report["why_not"] = report["sixteen"]["sentence"]
+            passed = report["output"]["passed"] = False
+    if failed_scores:
+        path = report["output"]["path"]
+        verdict = f"FAILED    {path} failed the simulated score check. {report['why_not'].rstrip('.')}. Keep the old file."
+        test = report["test"]
+        test["checks"].append({"name": "sixteen", "passed": False, "sentence": report["why_not"]})
+        test.update(passed=False, exit=FAILED, new=path, verdict=verdict)
+        test.pop("needs_gpu", None)
     return passed
 
 
@@ -410,7 +453,10 @@ def arguments():
     add_in_place(p)
     add_original(p)
     p.set_defaults(run=look)
-    p = parsers.add_parser("file", help="write the faster file")
+    p = parsers.add_parser("file", help="write the faster file",
+                           epilog="Run sixteen OLD first to choose --form activations.fp16 or activations.fp16_fp32_accum. "
+                           "Above 4,096 tokens use the latter with LiteRT-LM 0.21.0 or later. A range fault stops the write. "
+                           "If only the simulated token scores fail, the candidate keeps the .failed.litertlm suffix for GPU testing.")
     p.add_argument("old", metavar="OLD", help="the .litertlm file; it stays as it is")
     p.add_argument("new", metavar="NEW", help="the file to write; its name ends with .litertlm, and nothing of that name may be there")
     p.add_argument("--json", metavar="REPORT", help="write a report for programs into this new file")
@@ -488,7 +534,8 @@ def _main():
     try:
         from fast.progress import told
 
-        with told():
+        checking = a.command == "sixteen" or a.command == "file" and not a.no_test and any("activations." in name for name in a.form)
+        with told(interval=25 if checking else None):
             if a.command == "look" and a.form not in ([TEXT], [FORM]):
                 check_decoder(a.file)
             if TEXT in getattr(a, "form", ()):

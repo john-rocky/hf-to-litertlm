@@ -110,6 +110,8 @@ def open_layers(a, report):
             raise Unusable(f"Cannot read {path} ({why}).") from None
         try:
             old = read(path)
+            if old.config.kv_scales:
+                raise Refused("--layers-from cannot reuse layers balanced for an INT8 cache.")
         except (KeyError, IndexError, ValueError, TypeError, AttributeError) as why:
             raise Unusable(f"Cannot read the graph of {path} ({why}).") from None
         if old.section.items.get("model_rounding", "plain") != a.rounding:

@@ -29,6 +29,8 @@ TASKS = (  # (what the reply is, the question, what a right reply holds). Drafts
     ("code", "Write a Python function that returns the n-th Fibonacci number. Only the code, please.", re.compile(r"def ")),
     ("prose", "Describe a morning in a small harbour town in about 100 words.", re.compile(r"\b(harbou?r|sea|boats?|fish\w*)\b", re.I)),
 )
+PASSAGE = "The ferry leaves the east pier at dawn. Bring a blue ticket, a warm coat and a map of the island."
+COPY_TASKS = (TASKS[0], ("a quotation", f"Repeat exactly, with no introduction.\n\n{PASSAGE}", re.compile("east pier")), *TASKS[2:])
 TOKENS = 160  # for one reply
 CONTEXT = 1024
 # Tokens for each pass, where one is a pass without any use of its drafts. MiniCPM5-2B with openbmb/MiniCPM5-2B-DSpark and 4 drafts, these questions:
@@ -45,7 +47,11 @@ def lines(both, path, a):
     yield "graphs", compare_graph(file, both.graph, both.matrices, File(a.old))
     prepared = compare_numbers(file, both.graph, both.matrices)
     yield "numbers", check_draft_source.compare(a.old, file, a.path, prepared) if prepared.passed else prepared
-    yield "range", Line(None, "not asked: --no-test") if a.no_test else check_draft_range.compare(file, both.tokens, both.range, a.threads)
+    if a.drafter == "copy":
+        top = both.range["largest_digit"]
+        yield "range", Line(top <= 2048, f"token digits up to {top} are exact in 16 bits, lookup uses INT32")
+    else:
+        yield "range", Line(None, "not asked: --no-test") if a.no_test else check_draft_range.compare(file, both.tokens, both.range, a.threads)
     yield "opens", Line(None, "not asked: --no-test") if a.no_test else check_opens(a.old, path, a.gpu, reason_not_to_ask(a))
     if file.only_on_a_gpu and not a.gpu:
         if a.no_test or a.no_gpu:
@@ -58,12 +64,15 @@ def lines(both, path, a):
         return
     pending = None
     for backend in ([] if file.only_on_a_gpu else ["cpu"]) + ["gpu"] * bool(a.gpu):
-        progress.step(f"the check replies: the released runtime answers {len(TASKS)} questions twice {'on the GPU' if backend == 'gpu' else 'on this processor'}", progress.BY_SIZE)
+        times = "three times" if a.drafter == "copy" else "twice"
+        where = "on the GPU" if backend == "gpu" else "on this processor"
+        progress.step(f"the check replies: the released runtime answers {len(TASKS)} questions {times} {where}", progress.BY_SIZE)
         try:
+            options = {"copy": True} if a.drafter == "copy" else {}
             if backend == "cpu":
-                line = cpu_replies(file, a.old, a.threads, both.drafts)
+                line = cpu_replies(file, a.old, a.threads, both.drafts, **options)
             else:
-                line = compare_replies(path, backend, a.threads, both.drafts, old=a.old)
+                line = compare_replies(path, backend, a.threads, both.drafts, old=a.old, **options)
         except NotFinished as why:
             line = not_finished(str(why), why.again)
         # The writer stops at the first unfinished check. Ask the GPU before reporting a CPU limitation.
@@ -314,14 +323,15 @@ def int2_unavailable(why):
     return line._replace(details=line.details | {"backend": "cpu", "int2_unavailable": True, "now": NEWER})
 
 
-def cpu_replies(file, old, threads, drafts):
+def cpu_replies(file, old, threads, drafts, *, copy=False):
+    options = {"copy": True} if copy else {}
     from .check_answers import needs_copies
     from .int2 import NOTE, copies, has_int2
 
     try:
         if has_int2(file) and has_int2(File(old)) and needs_copies(old, file.decoder.slots(), threads):
             with copies(old, file.path) as (before, after):
-                result = compare_replies(after, "cpu", threads, drafts, old=before)
+                result = compare_replies(after, "cpu", threads, drafts, old=before, **options)
             sentence = f"{NOTE}. {result.sentence[:1].upper()}{result.sentence[1:]}"
             details = result.details | {"int2_copies": True}
             if not result.passed and result.details.get("finished", True):
@@ -332,7 +342,7 @@ def cpu_replies(file, old, threads, drafts):
         raise
     except (OSError, Unusable, Refused) as why:
         return int2_unavailable(str(why))
-    return compare_replies(file.path, "cpu", threads, drafts, old=old)
+    return compare_replies(file.path, "cpu", threads, drafts, old=old, **options)
 
 
 def scores_behind(old, tokens, first, threads):
@@ -441,13 +451,17 @@ def follow(rows, at, plain, drafted, shown):
     return worst, True, f"{words} (near tie). From there on, the tokens with drafts lie at most {max(below):.3g} below the best"
 
 
-def compare_replies(path, backend, threads, drafts, *, old=None):
-    """Both ways in a process of their own, so that a crash of the runtime is an answer too."""
+def compare_replies(path, backend, threads, drafts, *, old=None, copy=False):
+    """Run each set of replies in its own process so a runtime crash gives an answer too."""
     from .check_answers import _place
 
+    tasks = COPY_TASKS if copy else TASKS
     found, error, adapter = {}, None, None
-    for mode in ("off", "on"):
-        found[mode], error, adapter = retry(ask, path, backend, threads, mode)
+    modes = ("old", "off", "on") if copy else ("off", "on")
+    for mode in modes:
+        source = old if mode == "old" else path
+        setting = "off" if mode == "old" else mode
+        found[mode], error, adapter = retry(ask, source, backend, threads, "copy_" + setting if copy else setting)
         if error:
             break
     place, gpu = _place(backend, adapter)
@@ -455,29 +469,37 @@ def compare_replies(path, backend, threads, drafts, *, old=None):
         mode: [{key: row[key] for key in ("right", "text", "passes", "kept")} for row in rows] if rows else rows
         for mode, rows in found.items()
     }}
+    which = "old" if mode == "old" else "new"
     if isinstance(error, Stopped):
-        return not_finished(*twice(f"the run of the new file on {place}", error))
+        return not_finished(*twice(f"the run of the {which} file on {place}", error))
     if error and backend == "cpu" and "unsupported datatype (int2)" in error.lower():
         return int2_unavailable(error)
     if error:
-        return Line(False, f"with drafts {mode} the runtime does not get through the new file on {place}: {error}", details)
+        return Line(False, f"with drafts {setting} the runtime does not get through the {which} file on {place}: {error}", details)
     off, on = found["off"], found["on"]
-    if not off or not on or len(off) != len(TASKS) or len(on) != len(TASKS):
+    if any(not rows or len(rows) != len(tasks) for rows in found.values()):
         return not_finished("the runtime did not finish all questions")
-    if any(not {"tokens", "prompt", "stop"} <= row.keys() for row in off + on):
+    if any(not {"tokens", "prompt", "stop"} <= row.keys() for rows in found.values() for row in rows):
         return not_finished("the runtime did not give the reply tokens and stop positions")
-    lost = [question for (_, question, _), x, y in zip(TASKS, off, on) if x["right"] and not y["right"]]
+    plain = found.get("old", off)
+    lost = [question for (_, question, _), x, y, z in zip(tasks, plain, off, on) if (x["right"] or y["right"]) and not z["right"]]
     passes, tokens = sum(x["passes"] for x in on), sum(x["kept"] for x in on)
     each = details["tokens_for_each_pass"] = round(tokens / passes, 2) if passes else 0.0
-    equal = sum(x["text"] == y["text"] for x, y in zip(off, on))
-    kinds = ", ".join(f"{x['kept'] / x['passes']:.1f} in {kind}" for (kind, _, _), x in zip(TASKS, on) if x["passes"] and x["kept"] > drafts + 1)
+    equal = sum(x["text"] == y["text"] for x, y in zip(plain, on))
+    kinds = ", ".join(f"{x['kept'] / x['passes']:.1f} in {kind}" for (kind, _, _), x in zip(tasks, on) if x["passes"] and x["kept"] > drafts + 1)
     unit = "token" if each == 1 else "tokens"
-    said = f"on {place} with drafts, {equal} of {len(TASKS)} exact text matches, {each:g} {unit} per speculative pass with {drafts} drafts"
+    comparison = "OLD without drafts and NEW with drafts" if copy else "with drafts"
+    said = f"on {place} {comparison}, {equal} of {len(tasks)} exact text matches, {each:g} {unit} per speculative pass with {drafts} drafts"
     if kinds:
         said += f" ({kinds})"
     passed = True
-    for (kind, _, _), x, y in zip(TASKS, off, on, strict=True):
+    for (kind, _, _), x, y, other in zip(tasks, plain, on, off, strict=True):
         try:
+            if copy:
+                # A step for several tokens rounds in another way than a step for one, so near ties may fall to the other side here too.
+                ok, why = disagreement(old, threads, other, y)
+                if not ok:
+                    return Line(False, f"{said}. The greedy reply or stop changed with copy enabled for {kind}: {why}. Keep OLD.", details)
             ok, why = disagreement(old, threads, x, y)
         except NotFinished as error:
             return not_finished(str(error), error.again)
@@ -490,7 +512,9 @@ def compare_replies(path, backend, threads, drafts, *, old=None):
         return Line(False, f"on {place} the runtime made no pass with drafts, though it was asked to", details)
     if lost:
         return Line(False, f"{said}. Only the reply without drafts matched the expected answer to {lost[0]}", details)
-    if tokens / passes < KEPT:
+    if copy and tokens == passes:
+        return Line(False, f"{said}. No copied token was kept.", details)
+    if not copy and tokens / passes < KEPT:
         return Line(False, f"{said}. Too few tokens per pass. Check the pairing, layers, weights and draft hand-off.", details)
     if not passed:
         return Line(False, said, details)
@@ -547,6 +571,7 @@ def _main(path, backend, threads, mode):
     import litert_lm as lm
 
     from .ask_engine import draft_metrics, message
+    from .given import opened
 
     lm.ExperimentalFlags.enable_debugger = True
 
@@ -554,14 +579,16 @@ def _main(path, backend, threads, mode):
     if backend == "cpu":
         where, more = lm.Backend.CPU(thread_count=int(threads)), {"enable_ynnpack": needs_ynnpack(path)}
     file = File(path)
-    room = min(CONTEXT, file.decoder.slots())
+    room = min(CONTEXT, opened(file.decoder.slots()) if mode.startswith("copy_") else file.decoder.slots())
+    tasks = COPY_TASKS if mode.startswith("copy_") else TASKS
+    mode = mode.removeprefix("copy_")
     drafts = lm.SpeculativeDecodingConfig(mode=getattr(lm.SpeculativeDecodingMode, mode.upper()))
     cache_dir = os.environ.get("FAST_TEST_CACHE")
     with (nullcontext(cache_dir) if cache_dir else tempfile.TemporaryDirectory(prefix="fast-test-")) as cache, lm.Engine(
         path, backend=where, max_num_tokens=room, cache_dir=cache, enable_benchmark=True, speculative_decoding_config=drafts, **more
     ) as engine:
         ends = stop_tokens(file, engine)
-        for _, question, answer in TASKS:
+        for _, question, answer in tasks:
             with engine.create_conversation(sampler_config=lm.SamplerConfig(top_k=1, top_p=1.0, temperature=0.0, seed=1), extra_context={"enable_thinking": False}) as talk:
                 prompt = engine.tokenize(talk.render_message_to_string(message(question)))
                 if engine.bos_token_id is not None and prompt[:1] != [engine.bos_token_id]:

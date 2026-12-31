@@ -515,7 +515,7 @@ def add_ask_command(parsers):
     p.add_argument("--first", type=above_zero, metavar="N", help="ask only the first N questions of each set")
     p.add_argument("--cpu", action="store_true", help="use CPU for packaged files (default GPU). Original weights always use CPU")
     p.add_argument("--drafts", action="store_true",
-                   help="enable the draft model in a packaged file. A model with state beyond its key and value caches needs a GPU")
+                   help="enable copying or the draft model in a packaged file. A model with state beyond its key and value caches needs a GPU")
     p.add_argument("--template", metavar="FILE", help="use this Jinja template. For chats it must accept alternating user and assistant messages")
     add_threads(p, "asking on a CPU")
     p.add_argument("--think", nargs="?", const="on", choices=("on", "off"),

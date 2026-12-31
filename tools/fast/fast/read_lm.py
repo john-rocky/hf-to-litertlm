@@ -60,10 +60,12 @@ class OldFile:
                 self.counted[name] = found
                 call.graph.counted = found
                 linear_counts.share_products(call.graph, found)
+        from .kv_cache import configuration
         if "nemotron_h" in self.section.items:
             from .nemotron_file import load
 
             load(self)
+            self.config = configuration(self.model, self.config)
             return
         branches(self.decode)
         self.roles = Roles(Flow(self.decode, products=self.section.items.get("products") == "fp16"))
@@ -71,7 +73,7 @@ class OldFile:
         if self.roles.conv and not self.roles.linear and not self.roles.mamba:
             self.length, filters = convolutions.weights(self.model, self.roles, self.matrices["head"].shape[1])
             self.matrices.update(filters)
-        self.config = self._config()
+        self.config = configuration(self.model, self._config())
         c = self.config
         self.biases = mamba.constants(self.model, c) if c.mamba_heads else recurrent.constants(self.model, c) if c.linear_heads else {}
         self.experts = None

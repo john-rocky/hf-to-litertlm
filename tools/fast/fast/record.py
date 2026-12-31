@@ -129,6 +129,8 @@ class Config:
     mamba_heads, parallel_attention = 0, False
     expert_layers, shared_layers, blocks = (), (), ()
     mixture = None
+    kv_scales: tuple = field(default=(), kw_only=True)  # (key, value) per layer, empty for other states
+    kv_balance: str = field(default="", kw_only=True)   # powers of two folded into the projections
     activation_note: str | None = field(default=None, kw_only=True)
 
     def __post_init__(self):
@@ -179,6 +181,10 @@ class Config:
 
     def as_dict(self):
         d = asdict(self)
+        if not self.kv_scales:
+            del d["kv_scales"]
+        if not self.kv_balance:
+            del d["kv_balance"]
         if self.activation_note is None or self.blocks:
             del d["activation_note"]
         if self.mixture is None:
@@ -206,6 +212,8 @@ class Config:
         if unknown := set(d) - known:
             raise ValueError(f"unknown fields: {sorted(unknown)}")
         values = {k: tuple(v) if isinstance(v, list) else v for k, v in d.items()}
+        if "kv_scales" in values:
+            values["kv_scales"] = tuple(map(tuple, values["kv_scales"]))
         if values.get("mixture") is not None:
             values["mixture"] = Mixture(**values["mixture"])
         return cls(**values)

@@ -73,13 +73,37 @@ uv run fast.py compare without.replies with.replies
 
 [SMALLER.md](SMALLER.md#before-the-new-file-replaces-another) says what `compare` answers.
 
+## Drafts from the chat itself
+
+With the word `copy` in place of a draft model, the file guesses the next words from what already stands in the chat, and the model checks them. That suits an app that corrects texts, changes code or quotes from a page. It does not suit free talk:
+
+```sh
+uv run fast.py draft OLD.litertlm copy NEW.litertlm
+```
+
+| What the model writes | MiniCPM5-2B, always drafts (times as fast) | `adaptive` | Granite 4.2 8B, always drafts (times as fast) | `adaptive` |
+|---|---|---|---|---|
+| Corrections and changed code, 960 to 1,171 tokens long | 1.91 | 1.91 | 2.61 | 2.61 |
+| Short corrections | 2.05 | 2.05 | 2.71 | 2.71 |
+| Short changes to code | 1.82 | 1.82 | 2.47 | 2.47 |
+| Quotations | 2.20 | 2.20 | 2.93 | 2.93 |
+| JSON from a short text | 0.75 | 0.78 | 1.11 | 0.95 |
+| Small sums | 0.83 | 0.83 | 1.01 | 0.98 |
+| Translations and summaries | 0.69 | 0.76 | 0.91 | 0.93 |
+| Free talk | 0.69 | 0.82 | 0.83 | 0.96 |
+
+GPU of an Apple M5 Max, macOS 27.3.1, LiteRT-LM 0.21.0, December 30, 2026: both models in 4 bits, two runs over 27 questions in English, beside the file without drafts. Thinking was off, and the model took the likeliest token each time. Only the writing of the reply is timed. Two to eight of the 27 replies had other words than the ones without drafts. The memory stayed about the same (2.47 and 2.51 GB for MiniCPM5-2B).
+
+By default the file guesses three tokens a step; `--drafts` changes that. It does not take models with a sliding window or files written with `--kv-cache int8`. In Python, choose the mode as shown above. Compare with `OFF` on your own prompts.
+
 ## When you share the file
 
 Name both models and both licences beside the file: the terms of the draft model hold for the file as well. `draft` prints the licence that the draft model's page names, and writes it into the file's notes. If the page names none, ask its makers first.
 
 ## If something goes wrong
 
-- **`draft` refuses the old file:** it takes files that this tool wrote, and some that others wrote. Run `file` first, and give `draft` the new file. If the refusal names a variable context, as with the MiniCPM5-2B file of the README, let `model` write the file from the original weights.
+- **`draft` refuses the old file:** it takes files that this tool wrote, and some that others wrote. Run `file` first, and give `draft` the new file.
+- **`cache     The draft graph fixes the context at 4,096 tokens.`:** many downloaded files take any length that you ask for, up to a limit. With drafts, prompt and reply share at most the fixed length that this message names.
 - **The new name ends with `.unchecked.litertlm`, or the last line says that no GPU has opened the file:** on the machine with the GPU, run the `test` command with `--gpu` that the tool printed. If it printed none, repeat your command with `--gpu` and a new output name.
 - **A file whose name ends with `.litertlm.part`** is what an interrupted `file` or `draft` left, if no other run is writing it. Delete it, or choose another output name.
 - **Replies got slower:** keep the file without a draft model, or write a new one with fewer drafts: `draft OLD DRAFTER NEW --drafts 2`. Stories and short answers in other languages than English gained nothing in our test.

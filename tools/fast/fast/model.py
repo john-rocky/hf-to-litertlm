@@ -50,6 +50,8 @@ def add_model_command(parsers):
                    help="read and round by text on this device. For cuda add --with torch to uv run. Repeat to resume from NEW.litertlm.layers")
     p.add_argument("--room", type=float, metavar="GB", help="limit device memory for text rounding in decimal GB. Read fewer pieces at once to fit")
     p.add_argument("--torch-cpu", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--kv-cache", choices=("int8",), help="store the conversation's keys and values in 8 bits for long chats or little memory. "
+                   "Reads sample text even with plain rounding. Answers can change. Needs LiteRT-LM 0.21.0 or later")
     p.add_argument("--layers-from", type=Path, metavar="OLD.litertlm",
                    help="reuse layers from a file built by model with the same checkpoint, rounding and calibration tokens. For a folder the checkpoint digest must match")
     p.add_argument("--json", type=Path, metavar="REPORT", help="write a report for programs into this new file")
@@ -78,6 +80,8 @@ def run(a):
     except BaseException as e:
         why, code = (str(e), 3 if isinstance(e, Refused) else 2) if isinstance(e, (Refused, Unusable)) else ("The tool has a fault of its own.", 4)
         report |= interrupted.fields(a) if interrupted.asked(e) else {"why_not": why, "exit": code}
+        if isinstance(e, Unusable):
+            report["form_refused"] = "settings" in clock.parts and "graph" not in clock.parts
         raise
     finally:
         if out:
@@ -115,6 +119,8 @@ def convert(a, report, clock, source=None):
         for role, size in a.scale_overrides.items():
             if not size and a.rounding == "plain":
                 raise Unusable(f"The --scales exception {role}:row requires --rounding text.")
+    if getattr(a, "kv_cache", None) and a.layers_from:
+        raise Refused("Omit --layers-from so --kv-cache int8 can balance the layers before rounding.")
     if getattr(a, "layers_from", None) and passes.is_looped(a.layers_from):
         raise Refused("--layers-from cannot take layers from a dory2 file.")
     if getattr(a, "device", "cpu") != "cpu" or getattr(a, "torch_cpu", False):
@@ -177,6 +183,9 @@ def convert(a, report, clock, source=None):
     progress.step("finding the original model")
     source = source or find_model(a.model)
     settings = read_hf.read_settings(source.folder, a.context, a.passes)
+    if getattr(a, "kv_cache", None):
+        from .kv_balance import eligible
+        eligible(a, settings[0], settings[2])
     if settings[2].parts:
         passes.options(a)
     if a.rounding == "plain":
@@ -210,7 +219,7 @@ def convert(a, report, clock, source=None):
     with open_layers(a, report) as layers:
         if layers:
             clock.stop("layers")
-        pieces = by_text and text_pieces(a, source, plan, report)
+        pieces = (by_text or getattr(a, "kv_cache", None)) and text_pieces(a, source, plan, report)
         if layers and by_text:
             layers.check_text(source.folder, plan, pieces)
         starts = a.long_outputs == 8 and long_outputs.starts(source.folder, plan, read_template(a.template), needed=by_text)
@@ -260,7 +269,9 @@ def check_chat(plan, folder, template, kind):
 
 
 def write_and_test(a, plan, folder, rounding, report, clock):
-    print("proof     the new graph runs with random numbers in place of the weights, against a plain decoder; with a large model this takes minutes", flush=True)
+    if not getattr(a, "kv_cache", None):
+        print("proof     the new graph runs with random numbers in place of the weights, against a plain decoder; "
+              "with a large model this takes minutes", flush=True)
     plan.open_weights(folder, a)
     clock.stop("proof")
     report |= plan.describe(a)
@@ -270,6 +281,14 @@ def write_and_test(a, plan, folder, rounding, report, clock):
     say_next("the weights are rounded and written")
     with ThreadPoolExecutor(a.threads) as pool:
         matrices = rounding.matrices(plan.original, pool, plan.reader) | plan.original.vectors
+        if rounding.balance:
+            progress.step("checking the graph with the measured cache scales")
+            matrices = rounding.balance.apply(matrices)
+            plan.config = rounding.balance.configuration(plan.config)
+            plan.graph = write_graph(plan.config, "published" if plan.config.parts else without_precision(plan.form), plan.lengths)
+            plan.proved = prove_graph(plan.graph, plan.config, plan.stand_ins())
+            report.update(plan.describe(a), kv_cache={"type": "int8", "scales": plan.config.kv_scales})
+            clock.stop("cache and proof")
         report["rounded_by"] = "a text" if rounding.made else "the numbers alone"
         report["rounding"] = a.rounding
         report["scales"] = a.scale_value or ("row" if a.bits != 4 else int(a.scales) if str(a.scales).isdigit() else a.scales)
@@ -413,11 +432,20 @@ class Plan:
         prompt_lengths.check(self.lengths, self.config)
         for name, columns in widths.items() if self.bits == 4 else ():
             check_width(columns, weights_per_scale(self.scales, name) or 32 * (a.rounding == "plain"))  # before the weights are fetched
+        cache_int8 = getattr(a, "kv_cache", None)
+        if cache_int8:
+            from .kv_balance import attention_layers
+
+            layers = set(attention_layers(self.config))
+            self.config = replace(self.config, kv_scales=tuple((.03125, .0625) if i in layers else () for i in range(config.layers)))
+            self.oldest_runtime = "0.21.0"
         try:
             if config.parts:
                 passes.plan(self, a, names, settings)
                 if requested:
                     self.reasons = prompt_lengths.explain(self.reasons, self.lengths)
+                if cache_int8:
+                    self.prove_cache(tied)
                 return
             if config.mixture and a.runtime and forms.version(forms.wanted(a.runtime)) < forms.version(self.oldest_runtime):
                 raise Unusable(f"Give LiteRT-LM {self.oldest_runtime} or later with --runtime for a model with experts.")
@@ -436,11 +464,16 @@ class Plan:
                 self.config = replace(self.config, activation_note=precision.NOTES[form])
                 self.oldest_runtime = max(self.oldest_runtime, precision.oldest_runtime(form), key=forms.version)
                 self.notes.append(f"The file has room for {self.config.cache:,} tokens, so it asks a GPU for sums in 32 bits. In 16 bits, a model can lose what stands far back.")
+            if cache_int8 and self.form["decode"].get("cache") == "written":
+                raise Refused("--kv-cache int8 needs cache.operator. Omit the cache.written form.")
             self.graph = write_graph(self.config, without_precision(self.form), self.lengths)
+            if cache_int8:
+                self.prove_cache(tied)
         except forms.LedgerError as e:
             raise Unusable(str(e)) from None
         except ValueError as e:
-            raise Refused(f"This tool has no form for the model: {e}") from None
+            advice = " Omit --form or choose another form." if a.form else ""
+            raise Refused(f"This tool has no form for the model. {e}.{advice}") from None
         needed = forms.OLDEST_RUNTIME if a.path == "cpu" else contract.oldest_runtime(Model(Source(self.graph)))
         self.oldest_runtime = max(self.oldest_runtime, needed, metadata.runtime_for(self.sections, a.runtime), key=forms.version)
         if a.runtime and forms.version(a.runtime) < forms.version(self.oldest_runtime):
@@ -448,6 +481,27 @@ class Plan:
                 f"On a GPU the new file would need LiteRT-LM {self.oldest_runtime} or later, not {a.runtime}: an older one does not take a "
                 f"convolution over {self.config.conv_length} tokens as one operator."
             )
+
+    def prove_cache(self, tied):
+        """Prove the cache with substitute scales and weights before fetching the checkpoint."""
+        progress.step("checking the graph with stand-in cache scales")
+        c = self.config
+        if c.parts:
+            from .graph import WEIGHT
+
+            decode = Model(Source(self.graph)).signature("decode")
+            shapes = {t.name.removeprefix(WEIGHT): t.shape for t in decode.graph.tensors if t.name.startswith(WEIGHT)}
+            for name, shape in shapes.items():
+                if name.endswith(".fade"):
+                    shapes[name] = (1, c.linear_heads)
+                elif len(shape) != 2:
+                    shapes[name] = (1, math.prod(shape))
+        else:
+            shapes = {name: (1, math.prod(shape)) if len(shape) == 1 or name.endswith(".filter") else shape
+                      for name, shape in read_hf.shapes(c).items() if len(shape) < 3}
+        stand_in = ExpertProofWeights if c.mixture else Weights
+        self.proved = prove_graph(self.graph, c, stand_in(shapes, {"head": "embed"} if tied else None))
+        self.config = replace(c, kv_scales=())
 
     def open_weights(self, folder, a):
         """Finds every weight in its file, and shows with random numbers in their places that the graph computes this decoder."""
@@ -469,13 +523,16 @@ class Plan:
                     continue
                 if name != "back" and name.rpartition(".")[2] not in KEPT + FINE and (name != "embed" or self.table == 4) and (name != "head" or a.output_bits == 4):
                     check_width(w.shape[1], weights_per_scale(self.scales, name))
-        self.proved = prove_graph(self.graph, self.config, self.stand_ins())
+        if not getattr(a, "kv_cache", None):
+            self.proved = prove_graph(self.graph, self.config, self.stand_ins())
 
     def words(self, a):
         """What the new file will be, as lines for a person."""
         c = self.config
         layers = f"{len(c.parts)} layers ({c.layers} visits)" if c.parts else f"{c.layers} layers"
         yield f"what      {self.kind}: {layers}, {c.hidden} wide, {c.vocab} tokens; {a.bits} bits, room for {c.cache} tokens of prompt and answer"
+        if getattr(a, "kv_cache", None):
+            yield "cache     8-bit keys and values, balanced on sample text"
         if a.bits == 4:
             scale = {"row": "32-bit scale a row", "mixed": "32-bit scale a row (gate and up: one 16-bit scale for 32 weights)"}
             scale = scale.get(str(a.scales), f"16-bit scale for {a.scales} weights")

@@ -48,7 +48,7 @@ def write_tiny_file(path, bits=8, seed=0, **sizes):
         (folder / "tokenizer.json").write_text(json.dumps(_tokenizer()))
         (folder / "settings.pbtext").write_text(
             'start_token { token_str: "<s>" }\nstop_tokens { token_ids { ids: 257 } }\n'
-            f'max_num_tokens: {sizes["cache"]}\nllm_model_type {{ generic_model {{}} }}\n'
+            f'max_num_tokens: {sizes.get("asked", sizes["cache"])}\nllm_model_type {{ generic_model {{}} }}\n'
             "jinja_prompt_template: \"{%- for m in messages -%}{{ m['role'] + ': ' }}{%- for c in m['content'] -%}{{ c['text'] }}{%- endfor -%}{{ ' ' }}{%- endfor -%}\"\n"
         )
         builder = litertlm_builder.LitertLmFileBuilder()

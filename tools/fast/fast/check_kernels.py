@@ -16,6 +16,7 @@ from .check_definitions import Disagree, definition
 from .check_file import TYPE, Line
 from .check_logits import Question, Text, _gap
 from .check_run import _Copy, attributes
+from .errors import Refused
 
 LIMIT = 1e-3  # LiteRT allows its own kernels as much in 32 bits
 POSITIONS = 1500  # further back the angles of a body in 32 bits are no longer exact enough for LIMIT
@@ -57,7 +58,10 @@ def _key(program, op):
     name, inputs = program.graph.name(op), []
     for i in op.inputs:
         data = program.constant(program.sub, i)
-        inputs.append((tuple(program.sub.tensors[i].shape), None if data is None or name == "odml.rms_norm" else data.tobytes()))
+        tensor = program.sub.tensors[i]
+        # File has checked every step against the update, ports and body. A reader
+        # uses it as an input, just like the gain of a norm.
+        inputs.append((tuple(tensor.shape), tensor.type, None if data is None or name == "odml.rms_norm" else data.tobytes()))
     body = op.builtinOptions2.decompositionSubgraphIndex if name == "gated_delta_update" else _content(program.graph, op.builtinOptions2)
     return name, str(attributes(op)), tuple(inputs), body
 
@@ -79,11 +83,18 @@ def _content(graph, options):
 def _difference(program, made, op, random, threads):
     """The largest difference between the definition of an operator and its body, as a part of the largest number."""
     name, told, inputs = program.graph.name(op), attributes(op), [int(i) for i in op.inputs]
-    compute = definition(name, told, len(inputs))
+    int8_cache = False
+    if name == WRITE and len(inputs) == 7:
+        int8_cache, int8_values = (program.sub.tensors[i].type == TYPE.INT8 for i in inputs[3:5])
+        if int8_cache != int8_values:
+            raise Refused("An 8-bit cache must store both keys and values in 8 bits.")
+    compute = definition(name, told, len(inputs), int8_cache)
     if "cache_size" in told:  # the runtime replaces this number when it opens the file, and so does the program
         told["cache_size"] = program.resized([told["cache_size"]])[0]
     cache = made.get(inputs[1]) if name in (PRODUCT, ATTENTION) else None
     place = {"slots": program.slots, "written": cache is not None and program.graph.name(cache) == WRITE}
+    if name in (ATTENTION, PRODUCT) and program.sub.tensors[inputs[1]].type == TYPE.INT8:
+        place["steps"] = [program.sub.tensors[i].quantization.scale[0] for i in inputs[1:3 if name == ATTENTION else 2]]
     size = told["epsilon"] ** 0.5 if 0 < told.get("epsilon", 0) < 1 else 4  # numbers so small that the epsilon of a norm counts
     values = {i: _value(program, i, random, size) for i in inputs}
     ways = [{}]
@@ -108,6 +119,10 @@ def _difference(program, made, op, random, threads):
             # behind fewer real tokens than the state holds, its last rows have to stay
             ways = [{inputs[-1]: np.full_like(values[inputs[-1]], real)} for real in sorted({1, min(3, program.count), max(1, program.count // 2), program.count})]
     if name == WRITE:
+        if int8_cache:
+            # Stay off exact half steps. Some CPU kernels break ties away from zero.
+            for i, part in zip(inputs, "kv"):
+                values[i] = (random.integers(-160, 161, values[i].shape).astype("f4") + .25) * told["scale_" + part]
         start = int(random.integers(0, program.slots - program.count + 1))
         values |= dict(zip((inputs[n] for n in TOLD[WRITE]), _expected(program, start)))
         if inputs[5] == inputs[6]:
@@ -116,7 +131,7 @@ def _difference(program, made, op, random, threads):
     for way in ways:
         expected = compute(told | place, *((values | way)[i] for i in inputs))
         out = _run(program, [op], [int(i) for i in op.outputs], values | way, threads)
-        gaps += [_gap(y, x) if x.shape == y.shape else np.inf for x, y in zip(out, expected)]
+        gaps += [(0. if np.array_equal(x, y) else np.inf) if x.dtype == np.int8 else _gap(y, x) if x.shape == y.shape else np.inf for x, y in zip(out, expected)]
     return max(gaps)
 
 
@@ -127,6 +142,8 @@ def _value(program, i, random, size=4):
     if data is not None:
         return data.view({TYPE.FLOAT32: "<f4", TYPE.INT32: "<i4", TYPE.BOOL: "?"}[tensor.type]).reshape(tensor.shape)
     shape = program.resized(tensor.shape)
+    if tensor.type == TYPE.INT8:
+        return random.integers(-32, 33, shape, dtype="i1")
     if tensor.type == TYPE.INT32:  # positions, one behind the other, as far back as they may be: a wrong angle grows with them
         count = int(np.prod(shape))
         return (max(0, min(POSITIONS, program.slots - count)) + np.arange(count)).astype("i4").reshape(shape)

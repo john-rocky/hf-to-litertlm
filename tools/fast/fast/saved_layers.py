@@ -109,7 +109,7 @@ class Saved:
         return made
 
     def remove(self):
-        names = {"source", "state"}
+        names = {"source", "state", *(f"{i}.peaks" for i in range(self.original.config.layers))}
         for k in self.original.weights:
             names.update(k + suffix for suffix in (".codes", ".scales", ".floors", ".sum", ".rows", "_codes", "_scales"))
             if k.endswith(".expert_up"):

@@ -1,6 +1,6 @@
 # A smaller 4-bit file
 
-This makes a smaller 4-bit file from the original model; a `.litertlm` file alone is not enough. Run it in the folder `tools/fast` of the [README](README.md):
+This makes a smaller 4-bit file from the original model; a `.litertlm` file alone is not enough. [`choose`](CHOOSE.md) tries several forms itself. Run it in the folder `tools/fast` of the [README](README.md):
 
 ```sh
 uv run fast.py model openbmb/MiniCPM5-2B smaller.litertlm --bits 4 --rounding text --scales fit
@@ -8,7 +8,7 @@ uv run fast.py model openbmb/MiniCPM5-2B smaller.litertlm --bits 4 --rounding te
 
 The new file has 1.35 GB, the README's `faster.litertlm`, also in 4 bits, 1.54 GB. On the GPU of an Apple M5 Max, the new file replied at 244 tokens a second, `faster.litertlm` at 235, and one without `--scales fit` at 212. All three read the prompt equally fast. These are medians of six launches each, in turn, with LiteRT-LM 0.21.0, 1,024 prompt and 256 reply tokens. [One scale for a whole row](#one-scale-for-a-whole-row) can reply faster still on a Mac; its answers need more care.
 
-The original model, 5 GB, is first downloaded into the Hugging Face cache, so have 10 GB of disk free. On a busy 8-core Linux PC, the rest took 34 minutes and 10 GB of memory with `--no-gpu`. A GPU can do [the rounding](TUNE.md) too.
+The tool downloads the original model, 5 GB, so have 10 GB of disk free. On a busy 8-core Linux PC, the rest took 34 minutes and 10 GB of memory with `--no-gpu`. A GPU can do [the rounding](TUNE.md) too.
 
 For each matrix, the tool looks for 4-bit weights with a small error on a sample text. For about two thirds of the weights, 128 share one scale (step size), not 32; the token table has 4 bits, not 8. In models of the Qwen 3.5 family, the token table and the output matrix keep 8 bits; `--output-bits 8` does the same for any other model. In models with Mamba-2 layers, [a few other matrices](EXPERTS.md#matrices-that-keep-8-bits) can keep 8 bits too.
 

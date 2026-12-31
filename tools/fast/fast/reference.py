@@ -20,7 +20,10 @@ def arrays(x):
 
 def silu(x):
     """Use a stable derivative even where exp(-x) overflows in the plain formula."""
-    return x / (1 + np.exp(-x)) if arrays(x) is np else arrays(x).silu(x)
+    if arrays(x) is not np:
+        return arrays(x).silu(x)
+    with np.errstate(over="ignore"):  # an infinite divisor gives the right 0
+        return x / (1 + np.exp(-x))
 
 
 ACTIVATIONS = {
@@ -180,7 +183,7 @@ def shared_product(x, cache, keys=False):
 
 def decoder(config, weight, h, positions, slots, allowed, keys, values, hidden=-np.inf, outside=None, given=None, between=None, in_32_bits=False, history=None,
             last_only=False, attention=np.float64, ends=None, stand=None, batch=None, behind=None, by_layer=False, between_norm="norm", between_layers=False,
-            stored=True, proof=False, layers=None, carry=None):
+            stored=True, proof=False, layers=None, carry=None, observe=None):
     """Yield each layer's cache updates, including attention keys and values, convolution history, and recurrent state where applicable.
     With a batch, update caches in place and yield logits only for batch.read, possibly zero rows.
     Otherwise yield logits for all input tokens, or just the final ones: last_only=True for one, a number for so many.
@@ -207,10 +210,11 @@ def decoder(config, weight, h, positions, slots, allowed, keys, values, hidden=-
     layers        a range of visits for independent full texts. Yield the hidden state instead of logits. carry holds loop state across visits.
     between_layers  pause before each layer instead of yielding caches that the text reader discards
     behind(layer, h) is called with the hidden state that a layer hands on: a draft model reads some of them
+    observe(layer, k, v) sees the keys and values before rounding and may return the rounded rows to use
     """
     if config.parts:
         from .pass_reference import decoder as looped
-        yield from looped(config, weight, h, slots, allowed, keys, values, hidden, history, last_only, ends, in_32_bits, behind, by_layer, layers, carry)
+        yield from looped(config, weight, h, slots, allowed, keys, values, hidden, history, last_only, ends, in_32_bits, behind, by_layer, layers, carry, observe)
         return
     c, t = config, len(positions)
     epsilon = float(np.float32(c.norm_eps))
@@ -298,6 +302,12 @@ def decoder(config, weight, h, positions, slots, allowed, keys, values, hidden=-
                 q, k = turn(q, *waves), turn(k, *waves)
             if c.qk_norm == "after":
                 q, k = unit(q, p + "qn"), unit(k, p + "kn")
+            rounded = observe(layer, k, v) if observe else None
+            if rounded is not None:
+                k, v = rounded
+            elif c.kv_scales and batch is None:
+                from .kv_cache import rounded_pair
+                k, v = rounded_pair(c.kv_scales[layer], k, v)
             scale = c.unrotated_q_scale or c.q_scale if layer in c.unrotated else c.q_scale
             if batch is not None:
                 a = batch.attend(layer, q * scale, k, v)

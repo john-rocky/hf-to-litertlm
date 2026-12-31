@@ -116,6 +116,17 @@ class Graph:
         self.sub.tensors.append(t)
         return len(self.shapes) - 1
 
+    def cache_scale(self, x, scale):
+        t = self.sub.tensors[x]
+        self.types[x] = t.type = tfl.TensorType.INT8
+        t.quantization = filled(tfl.QuantizationParametersT(), scale=[single(scale)], zeroPoint=[0])
+        return x
+
+    def unpack_cache(self, x):
+        if self.types[x] != tfl.TensorType.INT8:
+            return x
+        return self.op(OP.DEQUANTIZE, [x], self.shapes[x], version=2)
+
     def constant(self, values, shape, type=FLOAT32, shared=True):
         """A constant tensor; an equal one of this graph is used again unless `shared` is False."""
         data = np.asarray(values, NUMPY[type]).tobytes()
@@ -139,9 +150,9 @@ class Graph:
 
     # Operators
 
-    def op(self, code, inputs, shape, type=FLOAT32, options=None):
+    def op(self, code, inputs, shape, type=FLOAT32, options=None, version=None):
         y = self.tensor(shape, type)
-        o = filled(tfl.OperatorT(), opcodeIndex=self.model.code(code), inputs=list(inputs), outputs=[y])
+        o = filled(tfl.OperatorT(), opcodeIndex=self.model.code(code, version), inputs=list(inputs), outputs=[y])
         if options is None and code in DEFAULT_OPTIONS:
             options = DEFAULT_OPTIONS[code]()
         if options is not None:
@@ -155,7 +166,13 @@ class Graph:
         outputs = [self.tensor(s) for s in shapes]
         inner = self.model.graph(f"{name}.body_{len(self.model.schema.subgraphs)}")
         inner.sub.inputs = [inner.tensor(self.shapes[x], self.types[x]) for x in inputs]
+        for x, y in zip(inputs, inner.sub.inputs):
+            if self.types[x] == tfl.TensorType.INT8:
+                inner.sub.tensors[y].quantization = self.sub.tensors[x].quantization
         inner.sub.outputs = list(body(inner, *inner.sub.inputs))
+        for x, y in zip(inner.sub.outputs, outputs):
+            if inner.types[x] == tfl.TensorType.INT8:
+                self.cache_scale(y, inner.sub.tensors[x].quantization.scale[0])
         details = filled(
             tfl.StableHLOCompositeOptionsT(),
             name=name,

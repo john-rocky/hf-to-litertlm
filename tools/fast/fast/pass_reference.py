@@ -57,10 +57,16 @@ def linear(c, weight, fc, x, p, initial, ends, published):
     return ((rows, states[t-1], states[t]) if ends is None else (rows, states)), fc("out", y)
 
 
-def attention(c, fc, x, layer, slots, allowed, keys, values, hidden):
+def attention(c, fc, x, layer, slots, allowed, keys, values, hidden, observe=None):
     xp, shape, d = arrays(x), x.shape[:-1], c.head_dim
     a, b = c.heads*d, c.kv_heads*d
     q, k, v = (u.reshape(*shape, -1, d).swapaxes(-3, -2) for u in xp.split(fc("qkv", x), [a, a+b], axis=-1))
+    rounded = observe(layer, k, v) if observe else None
+    if rounded is not None:
+        k, v = rounded
+    elif c.kv_scales:
+        from .kv_cache import rounded_pair
+        k, v = rounded_pair(c.kv_scales[layer], k, v)
     q = q * c.q_scale
     if keys is None:
         all_k, all_v = k, v
@@ -75,7 +81,8 @@ def attention(c, fc, x, layer, slots, allowed, keys, values, hidden):
     return (k, v), fc("o", y.swapaxes(-3, -2).reshape(*shape, -1))
 
 
-def decoder(c, weight, h, slots, allowed, keys, values, hidden, history, last_only, ends, published, behind=None, by_layer=False, layers=None, carry=None):
+def decoder(c, weight, h, slots, allowed, keys, values, hidden, history, last_only, ends, published, behind=None, by_layer=False, layers=None, carry=None,
+            observe=None):
     xp = arrays(h)
     if xp is not np:
         allowed = xp.torch.as_tensor(allowed, device=h.device)
@@ -104,7 +111,7 @@ def decoder(c, weight, h, slots, allowed, keys, values, hidden, history, last_on
         if part == FF:
             cache, y = (), fc("down", xp.square(xp.maximum(fc("up", x), 0)))
         elif part == FULL:
-            cache, y = attention(c, fc, x, j, slots, allowed, keys, values, hidden)
+            cache, y = attention(c, fc, x, j, slots, allowed, keys, values, hidden, observe)
         else:
             cache, y = linear(c, weight, fc, x, p, history(j), ends, published)
         h = h + (y * weight(p + "gate_gain") if repeated else y)

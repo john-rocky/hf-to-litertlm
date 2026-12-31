@@ -219,7 +219,7 @@ class Reading:
     The matrices `without` a sum are rounded number by number."""
 
     def __init__(self, original, pieces, pool, tell, head=True, together=8, scratch=None, threads=1, head_only=False, without=frozenset()):
-        self.head_only, self.without = head_only, without
+        self.head_only, self.without, self.observe = head_only, without, None
         if head_only:
             scratch = None
         self.original, self.pieces, self.pool, self.tell, self.head, self.together = original, pieces, pool, tell, head, together
@@ -311,7 +311,7 @@ class Reading:
             c = replace(c, mixture=replace(c.mixture, inside=0))
         return decoder(
             c, lambda name: self.weight(name, seen, piece), vectors, places, places, np.tri(n, dtype="?"), lambda layer, q: empty.copy(), lambda layer: empty.copy(),
-            history=before_a_text(c), attention=np.float32, between_layers=bool(c.mixture), stored=False,
+            history=before_a_text(c), attention=np.float32, between_layers=bool(c.mixture), stored=False, observe=self.observe,
             between_norm="between_norm" if "between_norm" in self.original.vectors else "norm",
         )  # fmt: skip
 

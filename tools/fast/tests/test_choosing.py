@@ -1,0 +1,567 @@
+"""Exercise the real journal and decision with small child processes."""
+import argparse
+import errno
+import json
+import os
+import sys
+import tempfile
+import time
+import unittest
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from io import StringIO
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from fast import choose_steps, choosing
+from fast.arguments import add_choose_command, choose_forms
+from fast.errors import Unusable
+from tiny_file import write_tiny_file
+
+CHILD = Path(__file__).with_name("choose_child.py").absolute()
+
+
+class Tests(unittest.TestCase):
+    def setUp(self):
+        parser = argparse.ArgumentParser()
+        add_choose_command(parser.add_subparsers())
+        self.parser = parser
+        self.enterContext(patch.object(choose_steps, "program", return_value=[sys.executable, "-B", "-S", CHILD]))
+        self.enterContext(redirect_stdout(StringIO()))
+        self.start()
+
+    def start(self, case="first"):
+        self.folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.dict(os.environ, CHOOSE_TEST=str(self.folder)))
+        self.model = self.folder / "model"
+        self.model.mkdir()
+        self.weights = self.model / "model.safetensors"
+        self.weights.write_bytes(b"weights")
+        (self.folder / "case").write_text(case)
+        self.best = self.folder / "best.litertlm"
+        self.report = self.folder / "result.json"
+        self.work = self.folder / "work"
+        self.options = ["choose", str(self.model), str(self.best), "--work", str(self.work), "--json", str(self.report)]
+
+    def run_choice(self, *options):
+        a = self.parser.parse_args([*self.options, *map(str, options)])
+        self.assertEqual(choosing.run(a), 0)
+        return json.loads(self.report.read_text())
+
+    def calls(self):
+        return (self.folder / "log").read_text().splitlines()
+
+    def journal(self):
+        return json.loads((self.work / "steps.json").read_text())["steps"]
+
+    def test_int8_cache_in_model_commands(self):
+        self.start("none")
+        self.run_choice("--kv-cache", "int8")
+        builds = [s for s in self.journal() if s["words"][0] == "model"]
+        self.assertEqual([s["key"] for s in builds], ["careful", "row", "down", "fit"])
+        for step in builds:
+            self.assertIn("--kv-cache int8", step["command"])
+            self.assertIn(str(choosing.SAMPLE.absolute()), step["inputs"])
+        with self.assertRaises(Unusable):
+            self.run_choice()
+
+    def test_first(self):
+        found = self.run_choice("--think", "--kinds", "ko,ar")
+        self.assertEqual(found["selected"], "row")
+        self.assertEqual(found["files"][1]["sets"]["sums"]["right"], 998)
+        steps = self.journal()
+        self.assertEqual([s["key"].split("-")[-1] for s in steps[2:8]], ["careful", "row"] * 3)
+        for s in steps:
+            self.assertTrue(s["done"] and s["inputs"] and s["outputs"] and s["tool"] and s["runtime"])
+            if s["key"].startswith("ask"):
+                self.assertIn("--think --tokens 3000", s["command"])
+            if s["key"].startswith("pieces"):
+                self.assertIn("--kinds ko,ar", s["command"])
+        self.assertEqual(self.run_choice("--think", "--kinds", "ko,ar"), found)
+        self.assertEqual(len(self.calls()), len(steps))
+
+    def test_falls_and_next_holds(self):
+        for case, last in [("checks", "row"), ("refused", "row"), ("unsupported", "row"), ("speed", "time-row-3-row"), ("text", "text-row-1"),
+                           ("void", "text-row-1"), ("lost", "questions-row-1"), ("twice", "questions-row-2")]:
+            with self.subTest(case=case):
+                self.start(case)
+                result = self.run_choice()
+                self.assertEqual(result["selected"], "down")
+                calls = self.calls()
+                self.assertEqual(calls[calls.index("down") - 1], last)
+                self.assertEqual(calls.count("ask-careful-1"), 1)
+                self.assertEqual(len(list(self.work.rglob("*.litertlm"))), 2)
+                self.assertEqual(result, self.run_choice())
+                self.assertEqual(calls, self.calls())
+
+    def test_name_through_a_parent_folder(self):
+        self.start("checks")
+        (self.folder / "here").mkdir()
+        new = self.folder / "here" / ".." / "best.litertlm"
+        a = self.parser.parse_args(["choose", str(self.model), str(new), "--json", str(self.report)])
+        self.assertEqual(choosing.run(a), 0)
+        self.assertEqual(json.loads(self.report.read_text())["selected"], "down")
+        self.assertTrue(self.best.is_file())
+        self.assertEqual(len(list((self.folder / "best.litertlm.work").rglob("*.litertlm"))), 2)
+
+    def test_plain_rounding_loses_answers(self):
+        for more, left in ((), 2), (("--keep-all",), 3):
+            self.start("plain")
+            result = self.run_choice(*more)
+            calls, steps = self.calls(), self.journal()
+            self.assertEqual(calls[:4], ["careful", "careful-text", "row", "time-row-1-careful"])
+            self.assertEqual(result["selected"], "row")
+            self.assertEqual({k: result["files"][0][k] for k in ("form", "bytes", "rounding", "plain")},
+                             {"form": "careful", "bytes": 100, "rounding": "text", "plain": "careful lost 28 sums"})
+            self.assertNotIn("--rounding", steps[0]["command"])
+            self.assertIn("--rounding text --scales 32 ", steps[1]["command"])
+            sample = str(choosing.SAMPLE.absolute())
+            self.assertEqual([sample in s["inputs"] for s in steps[:2]], [False, True])
+            self.assertEqual(steps[3]["inputs"], {steps[1]["model"]: result["files"][0]["sha256"]})
+            self.assertEqual(len(list(self.work.rglob("*.litertlm"))), left)
+            self.assertEqual(self.run_choice(*more), result)
+            self.assertEqual(self.calls(), calls)
+
+    def test_no_second_yardstick(self):
+        for case, calls, said in [("plain again", ["careful", "careful-text"], "careful-text lost 28 sums"), ("plain weights", ["careful"], "weights")]:
+            self.start(case)
+            for _ in range(2):
+                with patch("fast.choosing.progress.say") as say:
+                    self.assertEqual(choosing.run(self.parser.parse_args(self.options)), 1)
+                self.assertEqual(say.call_args.args[0], f"The careful file did not pass: {said}")
+                self.assertEqual(self.calls(), calls)
+                self.assertEqual(len(list(self.work.rglob("*.litertlm"))), 1)
+            self.assertFalse(self.best.exists() or self.report.exists())
+
+    def test_stop_around_the_removal(self):
+        for where, name in (choosing.Choice, "discard"), (Path, "unlink"), (choose_steps, "sync_folder"):
+            self.start("plain")
+            if name == "sync_folder":  # the file is gone, the record does not say so yet
+                sync = choose_steps.sync_folder
+                patched = patch.object(where, name, side_effect=lambda f: sync(f) if f == self.work or any(f.glob("*.litertlm")) else self.fail_with_stop())
+            else:
+                patched = patch.object(where, name, side_effect=KeyboardInterrupt)
+            with patched, self.assertRaises(KeyboardInterrupt):
+                self.run_choice()
+            self.assertEqual(self.calls(), ["careful"])
+            self.assertEqual(self.run_choice()["selected"], "row")
+            self.assertEqual(self.calls()[:3], ["careful", "careful-text", "row"])
+            self.assertTrue(self.journal()[0]["removed"])
+
+    def fail_with_stop(self):
+        raise KeyboardInterrupt
+
+    def test_second_yardstick_in_the_estimate(self):
+        seen = []
+
+        def show(cost):
+            whole, name = cost.estimate()[0], cost.careful
+            cost.careful = None
+            seen.append((name, whole - cost.estimate()[0]))
+            cost.careful = name
+
+        self.start("plain")
+        with patch.object(choosing.Cost, "show", show):
+            self.run_choice()
+        waiting = [more for name, more in seen if name == "careful-text"]
+        self.assertGreater(waiting[0], 0)
+        self.assertEqual(waiting[-1], 0)
+        self.assertIsNone(seen[-1][0])
+
+    def test_more(self):
+        for case, label in (("open", "questions"), ("more", "text")):
+            self.start(case)
+            item = self.run_choice()["files"][1]
+            self.assertEqual(item[label + "_history"], ["OPEN", "CLEAR"])
+            self.assertIn(label + "-row-2", self.calls())
+            if case == "open":
+                self.assertIn("--sets sums2,only2", self.journal()[-2]["command"])
+                self.assertEqual(self.journal()[-1]["command"].count(".replies"), 4)
+
+    def test_none(self):
+        self.start("none")
+        self.assertEqual(self.run_choice()["selected"], "careful")
+        self.assertTrue(self.best.read_bytes().startswith(b"careful"))
+        calls = self.calls()
+        self.run_choice()
+        self.assertEqual(self.calls(), calls)
+        self.assertEqual(len(list(self.work.rglob("*.litertlm"))), 1)
+
+    def test_options(self):
+        self.assertEqual(self.run_choice("--first", 1, "--cpu", "--forms", "fit", "--keep-all")["selected"], "careful")
+        self.assertEqual(len(list(self.work.rglob("*.litertlm"))), 2)
+        self.assertIn("--path cpu --no-gpu", self.journal()[1]["command"])
+        self.assertIn("--first 1", self.journal()[-2]["command"])
+        self.start()
+        self.assertEqual(self.run_choice("--hours", ".00001")["selected"], "careful")
+        self.assertEqual(self.calls(), ["careful"])
+
+    def test_trusted(self):
+        old = self.folder / "trusted.litertlm"
+        write_tiny_file(old)
+        with redirect_stdout(StringIO()) as out:
+            result = self.run_choice("--from", old, "--hours", 0, "--cpu")
+        self.assertEqual(result["selected"], "careful")
+        self.assertEqual(self.best.read_bytes(), old.read_bytes())
+        self.assertFalse(self.journal())
+        self.assertRegex(out.getvalue().splitlines()[-1], "Chose the file you gave.*no comparison ran")
+
+    def test_bad_container(self):
+        old = self.folder / "trusted.litertlm"
+        old.write_bytes(b"old")
+        with self.assertRaisesRegex(Unusable, "LiteRT-LM"):
+            self.run_choice("--from", old, "--hours", 0)
+        self.assertFalse(self.best.exists() or self.work.exists())
+
+    def test_trusted_gpu(self):
+        old = self.folder / "trusted.litertlm"
+        write_tiny_file(old)
+        self.assertEqual(self.run_choice("--from", old, "--hours", 0)["selected"], "careful")
+        self.assertEqual(self.best.read_bytes(), old.read_bytes())
+        self.assertEqual(self.calls(), ["time-careful"])
+        self.start("bad time-careful")
+        with self.assertRaisesRegex(Unusable, "GPU.*--cpu.*--from"):
+            self.run_choice("--from", old, "--hours", 0)
+        self.assertFalse(self.best.exists())
+
+    def test_crash(self):
+        self.start("once")
+        self.run_choice()
+        self.assertEqual(self.calls().count("careful"), 2)
+        self.start("crash")
+        for _ in range(2):
+            with self.assertRaisesRegex(Unusable, "twice"):
+                self.run_choice()
+        self.assertEqual(self.calls(), ["careful", "careful"])
+
+    def test_tries_after_stops(self):
+        @contextmanager
+        def child(command, **kwargs):
+            event = next(events)
+            if event == "stop":
+                raise KeyboardInterrupt
+            if event == "gone":
+                raise RuntimeError
+            if event == "full":
+                raise OSError(errno.ENOSPC, "No space left on device")
+            report = Path(command[-1])
+            if event == "report":
+                report.write_text(json.dumps({"exit": 2, "why_not": "No space left on device"}))
+            if event == "partial":
+                report.write_text('{"why_not": "The disk is full')
+            if event == "ok":
+                Path(command[-2]).write_bytes(b"model")
+                report.write_text('{"exit": 0}')
+            free = 0 if event == "little" else 1 << 40
+            yield SimpleNamespace(wait=lambda: disk.configure_mock(return_value=SimpleNamespace(free=free)) or {
+                "ok": 0, "signal": -15, "caught": 143, "crash": -11, "killed": -9, "report": 2}.get(event, 4))
+
+        def run():
+            with choose_steps.working(self.work, {}) as work:
+                return work.step("run", ["model", "MODEL", "OUTPUT"])
+
+        stops = {"stop": KeyboardInterrupt, "gone": RuntimeError, "full": Unusable, "report": Unusable, "partial": Unusable,
+                 "little": Unusable, "signal": Unusable, "caught": Unusable}
+        disk = self.enterContext(patch.object(choose_steps.shutil, "disk_usage"))
+        self.enterContext(redirect_stderr(StringIO()))
+        with patch.object(choose_steps, "_own_process", child), patch.object(choose_steps, "tool", return_value={"sha256": "same"}):
+            for stop, error in stops.items():
+                for failures in (0, 1):
+                    for count in (1, 2, 3):
+                        with self.subTest(stop=stop, failures=failures, count=count):
+                            self.start()
+                            end = ["fault"] * (2 - failures) if count == 2 else ["ok"]
+                            events = iter(["fault"] * failures + [stop] * count + end)
+                            for _ in range(count):
+                                with self.assertRaises(error):
+                                    run()
+                            if end == ["ok"]:
+                                self.assertTrue(run()["done"])
+                            else:
+                                for _ in range(2):
+                                    with self.assertRaisesRegex(Unusable, "twice"):
+                                        run()
+                            attempts = [1] * failures + [1 + failures] * (count + 1) + ([2] if len(end) == 2 else [])
+                            self.assertEqual([s["attempt"] for s in self.journal()], attempts)
+            for end in "crash", "killed":
+                with self.subTest(end=end):
+                    self.start()
+                    events = iter([end, end])
+                    with self.assertRaisesRegex(Unusable, "twice"):
+                        run()
+
+    def test_stop_at_each_step(self):
+        for case in "open", "plain":
+            with self.subTest(case=case):
+                self.stop_at_each_step(case)
+
+    def stop_at_each_step(self, case):
+        self.start(case)
+        expected = self.run_choice()
+        calls = self.calls()
+        self.start(case)
+        actual = choose_steps._own_process
+
+        (self.folder / "resuming").touch()
+
+        @contextmanager
+        def stop(command, **kwargs):
+            step = self.journal()[-1]
+            if not any(s["key"] == step["key"] for s in self.journal()[:-1]):
+                with actual(command, env=os.environ | {"CHOOSE_STOP": "yes"}, **kwargs) as process:
+                    deadline = time.monotonic() + 10
+                    while not (Path(step["folder"]) / "running").exists():
+                        self.assertIsNone(process.poll())
+                        self.assertLess(time.monotonic(), deadline)
+                        time.sleep(.01)
+                    raise KeyboardInterrupt
+            with actual(command, **kwargs) as process:
+                yield process
+
+        with patch.object(choose_steps, "_own_process", stop):
+            for _ in calls:
+                with self.assertRaises(KeyboardInterrupt):
+                    self.run_choice()
+            self.assertEqual(self.run_choice()["selected"], expected["selected"])
+        self.assertEqual(self.calls(), calls)
+        self.assertEqual([s["key"] for s in self.journal() if s["done"]], calls)
+
+    def test_changed_input(self):
+        with patch.object(choosing.Choice, "time_pair", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.run_choice()
+        self.weights.write_bytes(b"other")
+        self.run_choice()
+        self.assertEqual(self.calls()[:4], ["careful", "row"] * 2)
+
+    def test_no_room_or_occupied(self):
+        with patch("fast.choosing.shutil.disk_usage") as disk:
+            disk.return_value.free = 0
+            with self.assertRaisesRegex(Unusable, "free"):
+                self.run_choice()
+        self.best.write_bytes(b"mine")
+        with self.assertRaisesRegex(Unusable, "already"):
+            self.run_choice()
+        self.assertEqual(self.best.read_bytes(), b"mine")
+        self.start()
+        with patch.object(choosing.Choice, "time_pair", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.run_choice()
+        path = Path(self.journal()[-1]["model"])
+        path.write_bytes(b"mine")
+        with self.assertRaisesRegex(Unusable, "changed"):
+            self.run_choice()
+        self.assertEqual(path.read_bytes(), b"mine")
+
+    def test_speed_beyond_noise(self):
+        for case, chosen in [("faster", "row"), ("noise", "down")]:
+            self.start(case)
+            self.assertEqual(self.run_choice()["selected"], chosen)
+
+    def test_failed_benchmark(self):
+        for forms, chosen in (("row,down", "down"), ("row", "careful")):
+            with self.subTest(forms=forms):
+                self.start("bad time-row-2-row")
+                result = self.run_choice("--forms", forms)
+                self.assertEqual(result["selected"], chosen)
+                self.assertIn("benchmark", result["files"][1]["reason"])
+                self.assertEqual(self.calls().count("time-row-2-row"), 2)
+                calls = self.calls()
+                self.assertEqual(self.run_choice("--forms", forms), result)
+                self.assertEqual(self.calls(), calls)
+        self.start("bad time-row-1-careful")
+        for _ in range(2):
+            with self.assertRaisesRegex(Unusable, "careful.*GPU"):
+                self.run_choice()
+        self.assertEqual(self.calls().count("time-row-1-careful"), 2)
+        self.assertFalse(self.best.exists())
+
+    def test_stopped_benchmark(self):
+        self.start("stop timing")
+        for _ in range(3):
+            with self.assertRaisesRegex(Unusable, "stopped from outside"):
+                self.run_choice()
+        (self.folder / "case").write_text("first")
+        self.assertEqual(self.run_choice()["selected"], "row")
+        self.assertEqual(self.calls().count("time-row-1-row"), 4)
+
+    def test_gpu_refused(self):
+        self.start("no gpu")
+        with self.assertRaisesRegex(Unusable, "GPU.*unsupported operators.*--cpu.*--from") as caught:
+            self.run_choice("--hours", 0)
+        path = Path(self.journal()[0]["model"])
+        self.assertTrue(path.is_file())
+        self.assertIn(str(path), str(caught.exception))
+        self.assertFalse(self.best.exists() or self.report.exists())
+        self.assertEqual(self.run_choice("--hours", 0, "--cpu")["selected"], "careful")
+
+    def test_gpu_not_asked(self):
+        self.start("not asked")
+        self.assertEqual(self.run_choice("--hours", 0)["selected"], "careful")
+        self.assertEqual(self.calls(), ["careful", "time-careful"])
+
+    def test_changed_during_copy(self):
+        publish = choose_steps.Work.publish
+
+        def change(work, target, **kwargs):
+            if target == self.best:
+                kwargs["source"].write_bytes(b"changed")
+            publish(work, target, **kwargs)
+
+        with patch.object(choose_steps.Work, "publish", change), self.assertRaisesRegex(Unusable, "changed"):
+            self.run_choice("--hours", 0)
+        self.assertFalse(self.best.exists() or self.report.exists())
+
+    def test_without_links(self):
+        with patch("os.link", side_effect=OSError(errno.EPERM, "No hard links")):
+            result = self.run_choice("--hours", 0)
+            self.assertEqual(self.best.read_bytes(), Path(self.journal()[0]["model"]).read_bytes())
+            self.assertEqual(self.run_choice("--hours", 0), result)
+        self.assertFalse(list(self.folder.glob(".choose-*")))
+
+    def test_cpu_attention_in_guide(self):
+        guide = (CHILD.parents[1] / "CHOOSE.md").read_text(encoding="utf-8")
+        sentence = guide.split("With `--cpu`", 1)[1].split(".")[0]
+        self.assertIn("`fit` first", sentence)
+        self.assertIn("where possible", sentence)
+        self.assertLessEqual(len(sentence.split()), 11)
+
+    def test_resource_is_not_a_refusal(self):
+        self.start("resource")
+        with self.assertRaisesRegex(Unusable, "stopped twice"):
+            self.run_choice()
+        self.assertEqual(self.calls(), ["careful", "row", "row"])
+        self.assertFalse(self.best.exists())
+
+    def test_earlier_decision_and_foreign_file(self):
+        self.start("speed")
+        self.run_choice()
+        removed = Path(self.journal()[1]["removed"])
+        removed.write_bytes(b"someone else's file")
+        with self.assertRaisesRegex(Unusable, "changed"):
+            self.run_choice()
+        self.assertEqual(removed.read_bytes(), b"someone else's file")
+
+    def test_work_folder(self):
+        self.work.mkdir()
+        (self.work / "report.json").write_bytes(b"mine")
+        with self.assertRaisesRegex(Unusable, "empty"):
+            self.run_choice()
+        self.start()
+        with patch.object(choosing.Choice, "time_pair", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.run_choice()
+        with self.assertRaisesRegex(Unusable, "same command"):
+            self.run_choice("--think")
+        (self.work / "steps.json").write_text("{")
+        with self.assertRaisesRegex(Unusable, "Check the record"):
+            self.run_choice()
+
+    def test_forms(self):
+        for names in ("row,row", "a", "row,fit,down,row"):
+            with self.assertRaises(argparse.ArgumentTypeError):
+                choose_forms(names)
+        a = self.parser.parse_args([*self.options, "--forms", "down,fit,row"])
+        self.assertEqual(choosing.recipes(a), ["down", "fit", "row"])
+        self.assertIn("row,down:32", choosing.settings(a, "down"))
+        self.assertIn("attention.rows", choosing.settings(a, "row"))
+        self.assertNotIn("--spread", choosing.settings(a, "fit"))
+        a = self.parser.parse_args([*self.options, "--cpu"])
+        self.assertEqual(choosing.recipes(a)[0], "fit")
+        self.assertNotIn("attention.rows", choosing.settings(a, "row"))
+
+    def test_changed_trusted_file(self):
+        old = self.folder / "trusted.litertlm"
+        write_tiny_file(old)
+        with patch.object(choosing.Choice, "compare", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.run_choice("--from", old)
+        write_tiny_file(old, seed=1)
+        given = old.read_bytes()
+        self.assertEqual(self.run_choice("--from", old)["selected"], "row")
+        self.assertNotIn("careful", self.calls())
+        self.assertEqual(self.calls().count("row"), 1)
+        self.assertEqual(self.calls().count("time-row-1-careful"), 2)
+        self.assertEqual(self.calls().count("time-row-1-row"), 1)
+        self.assertEqual(old.read_bytes(), given)
+
+    @unittest.skipUnless(os.name == "posix", "Only POSIX syncs folders.")
+    def test_sync_before_journal(self):
+        synced = []
+        save = choose_steps.Work.save
+
+        def sync(fd):
+            stat = os.fstat(fd)
+            synced.append([stat.st_dev, stat.st_ino])
+
+        def check(work):
+            if work.data["steps"] and (step := work.data["steps"][-1])["done"]:
+                folder = choose_steps.identity(Path(step["folder"]))
+                self.assertIn(folder, synced)
+                for record in step["outputs"].values():
+                    self.assertIn(record["id"], synced[:synced.index(folder)])
+            save(work)
+
+        with patch("os.fsync", sync), patch.object(choose_steps.Work, "save", check):
+            self.run_choice("--hours", 0)
+
+    def test_missing_output(self):
+        for field in ("report", "model"):
+            with self.subTest(field=field):
+                self.start()
+                result = self.run_choice("--hours", 0)
+                Path(self.journal()[0][field]).unlink()
+                self.assertEqual(self.run_choice("--hours", 0), result)
+                self.assertEqual(self.calls(), ["careful", "careful"])
+        Path(self.journal()[-1]["report"]).unlink()
+        Path(self.journal()[-1]["model"]).write_bytes(b"wrong")
+        with self.assertRaisesRegex(Unusable, "changed"):
+            self.run_choice("--hours", 0)
+
+    def test_dated_replies(self):
+        for case in ("dated", "open", "undated"):
+            with self.subTest(case=case):
+                self.start(case)
+                day = self.folder / "day"
+                day.write_text("2000-01-01")
+                with self.assertRaises(Unusable):
+                    self.run_choice()
+                day.write_text("today")
+                self.assertEqual(self.run_choice()["selected"], "row")
+                asks = [s for s in self.journal() if s["words"][0] == "ask"]
+                self.assertEqual("resumed_from" in asks[-1], case == "undated")
+                self.assertEqual(self.calls().count("ask-careful-1"), 1 if case == "undated" else 2)
+                calls = self.calls()
+                self.run_choice()
+                self.assertEqual(self.calls(), calls)
+
+    def test_download(self):
+        from fast.find_model import Source
+
+        self.start("download")
+        self.weights.rename(self.folder / "fixture")
+        self.options[1] = "owner/model"
+        source = Source(self.model, "owner/model", "pinned", sizes={self.weights.name: 7}, read=[self.weights.name])
+        with patch.object(choosing, "find_model", return_value=source):
+            self.run_choice()
+            self.run_choice()
+        self.assertEqual(self.calls().count("careful"), 1)
+        first = self.journal()[0]
+        self.assertIn("owner/model@pinned", first["command"])
+        self.assertEqual(len(first["inputs"][str(self.weights)]), 64)
+
+    def test_version_change(self):
+        self.run_choice()
+        with patch.object(choose_steps, "tool", return_value={"sha256": "other"}), self.assertRaisesRegex(Unusable, "tool changed"):
+            self.run_choice()
+
+    def test_remaining_after_resume(self):
+        options = ["--forms", "row", "--first", "2"]
+        with patch.object(choosing.Choice, "asking", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.run_choice(*options)
+        a = self.parser.parse_args([*self.options, *options])
+        words = choosing.arguments(a)
+        with choose_steps.working(self.work, words) as work:
+            cost = choosing.Choice(a, work).cost
+            remaining, form = cost.estimate()
+            self.assertAlmostEqual(remaining, 16)
+            self.assertGreater(form, remaining)
+        self.run_choice(*options)
+        with choose_steps.working(self.work, words) as work:
+            self.assertEqual(choosing.Choice(a, work).cost.estimate()[0], 0)

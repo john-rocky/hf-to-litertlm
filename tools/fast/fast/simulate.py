@@ -9,7 +9,7 @@ from copy import copy
 
 import numpy as np
 
-from . import progress
+from . import kv_cache, progress
 from .errors import Refused
 from .graph import erf
 from .half_products import mixed
@@ -72,6 +72,8 @@ def gain(name, count):
 def number_type(tensor):
     if tensor.type in ("FLOAT32", "FLOAT16", "FLOAT64"):
         return np.float64
+    if tensor.type == "INT8":
+        return np.int8
     if tensor.type == "BOOL":
         return np.bool_
     if tensor.type in ("INT32", "INT64"):
@@ -421,6 +423,8 @@ def gelu(o, x):
 
 
 COMPUTE = {
+    "QUANTIZE": lambda o, x: kv_cache.codes(x, kv_cache.scale(o.outputs[0])),
+    "DEQUANTIZE": lambda o, x: x.astype("f8") * kv_cache.scale(o.inputs[0]),
     MOE: mixture,
     "TOPK_V2": top,
     "ONE_HOT": one_hot,

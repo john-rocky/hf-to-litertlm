@@ -128,3 +128,36 @@ def add_model_options(p):
                    help="the model's type as the runtime calls it. With a name other than generic_model, the runtime may let a GPU round the inputs of the matrices with one "
                         "scale a row to 8 bits while it reads a prompt, to save time at the risk of worse answers: time both files on your GPU, and ask both the same "
                         "questions. It then also reads the calls of tools as it does for that family. For Qwen3, Qwen2.5 and MiniCPM5 and models made from them")
+
+
+def choose_forms(text):
+    names = [s.strip() for s in text.split(",")]
+    if len(names) > 3 or len(set(names)) != len(names) or set(names) - {"row", "down", "fit"}:
+        raise argparse.ArgumentTypeError("name up to three different forms from row,down,fit")
+    return names
+
+
+def add_choose_command(parsers):
+    from .choosing import run
+    from .pieces import names
+
+    p = parsers.add_parser("choose", help="choose a checked 4-bit file", description=(
+        "Write a careful 4-bit file, then take the first lighter form worth keeping that clears both comparisons. "
+        "Where plain rounding loses answers, the careful file is rounded again by reading text, which takes longer. "
+        "If none clears, deliver the careful file. Run the same command to continue after a stop. Allow space for the download and three files."))
+    p.add_argument("model", metavar="MODEL", help="original checkpoint folder or owner/model[@REVISION]")
+    p.add_argument("new", type=Path, metavar="NEW", help="a new .litertlm file")
+    p.add_argument("--kv-cache", choices=("int8",), help="store keys and values in 8 bits in every file built by choose. "
+                   "The trusted file given with --from stays as it is. Needs LiteRT-LM 0.21.0 or later")
+    p.add_argument("--from", dest="old", type=Path, metavar="OLD", help="use this trusted .litertlm file as the yardstick and fallback")
+    p.add_argument("--work", type=Path, metavar="FOLDER", help="empty or matching work folder (default NEW.work)")
+    p.add_argument("--forms", type=choose_forms, metavar="LIST", help="try row,down,fit in your order. down uses row,down:32. CPU tries fit first")
+    p.add_argument("--kinds", type=names, metavar="LIST", help="comma-separated kinds for pieces, such as en,fr,python (default as for pieces)")
+    p.add_argument("--cpu", action="store_true", help="write for a CPU and use it throughout, with the same comparisons")
+    add_threads(p, "writing, timing, reading and asking")
+    p.add_argument("--first", type=above_zero, metavar="N", help="ask the first N per set only. A partial run can reject a form but cannot select it")
+    p.add_argument("--think", action="store_true", help="ask with thinking on and room for up to 3000 tokens per answer")
+    p.add_argument("--hours", type=float, metavar="H", help="skip light forms estimated to exceed H hours of work including earlier steps")
+    p.add_argument("--keep-all", action="store_true", help="keep rejected files in the work folder too")
+    p.add_argument("--json", type=Path, metavar="REPORT", help="write the decision, measurements and reasons to a new file")
+    p.set_defaults(run=run)

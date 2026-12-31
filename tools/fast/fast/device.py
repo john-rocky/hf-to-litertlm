@@ -166,6 +166,11 @@ def finish(rounding, original, pool, reader, head_only, tell, saved, together, r
     reading = Reading(source, pieces, pool, tell, a.output_bits == 4, together, saved.path, a.threads, head_only,
                       device=a.device, start=saved.start, state=saved.state, completed=saved.commit, near=few[1])
     reading.counts = saved.counts
+    balance = rounding.balance
+    if balance:
+        balance.restore(saved)
+        reading.observe = balance.observe
+        reading.completed = lambda layer, done: (layer in balance.peaks and saved.write(f"{layer}.peaks", balance.peaks[layer]), saved.commit(layer, done))
     pending, shared = {}, {}
     began = time.monotonic()
     rounding_seconds = factor_seconds = expert_seconds = 0.

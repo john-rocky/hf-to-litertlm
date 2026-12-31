@@ -93,6 +93,7 @@ class Compare(unittest.TestCase):
         """A kind counts as lower only when two sets say so, and one that looked lower is clear when the next set does not. Whatever the order of the
         words, the sets come in theirs."""
         first = a_reading(), a_reading(change=lower_kind(0.05))
+        self.assertEqual(beside.verdict([first])["next_set"], 2)
         for gaps, wanted in (((0.05, 0.05), "BELOW"), ((0.05, 0), "CLEAR"), ((0, 0.05), "OPEN"), ((0, 0.05, 0), "CLEAR"), ((0.05, 0, 0.05), "BELOW")):
             pairs = [(a_reading(seed=n), a_reading(seed=n, change=lower_kind(by))) for n, by in enumerate(gaps, 1)]
             with self.subTest(gaps=gaps):

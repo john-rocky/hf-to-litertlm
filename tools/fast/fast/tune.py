@@ -16,6 +16,7 @@ from . import metadata, new_file, origin, pack, progress, read_hf, read_lm, read
 from .arguments import add_threads
 from .chat_template import TemplateError
 from .check_file import File
+from .container import Container
 from .check_original import checkpoint_lines, compare_prompts, file_chat
 from .check_rounding import compare_with_original
 from .check_template import tokens_of
@@ -53,7 +54,7 @@ REFUSAL = "Tuning does not know this kind of experts or dory2."
 
 def add_tune_command(parsers):
     p = parsers.add_parser("tune", description=__doc__, epilog="Needs torch. To check NEW later, use test MODEL NEW with a local folder.")
-    p.add_argument("old", type=Path, metavar="OLD")
+    p.add_argument("old", type=Path, metavar="OLD", help="a 4-bit file from model before any activation changes by file")
     p.add_argument("new", type=Path, metavar="NEW")
     p.add_argument("--original", dest="model", required=True, metavar="MODEL", help="checkpoint folder or name used by model")
     p.add_argument("--text", type=Path, metavar="FILE", help="JSON list of [question, answer] pairs instead of the sample talks")
@@ -307,6 +308,10 @@ def run(a):
             raise Unusable(f"--{name} needs a positive number.")
     if a.steps is not None and a.steps < 0:
         raise Unusable("--steps cannot be negative.")
+    if a.old.is_file():
+        words = origin.graph_words(Container(a.old).system).split()
+        if words[:1] == ["file"] and any(word.rpartition(":")[2].startswith("activations.") for word in words):
+            raise Refused("Tune the original 4-bit file before changing its activation precision.")
     install = "uv run --with torch fast.py " + shlex.join(sys.argv[1:])
     if importlib.util.find_spec("torch") is None:
         raise Unusable(install)
@@ -321,6 +326,8 @@ def run(a):
     layers = {n: m for n, m in old.matrices.items() if n.partition(".")[0].isdigit() and ".expert_" not in n and not isinstance(m, StoredRow)}
     if not str(old.container.system.get("made_with", "")).startswith("model --bits 4 ") or not layers:
         raise Refused("Tuning takes a 4-bit file written by model.")
+    if old.config.kv_scales:
+        raise Refused("Tuning does not take a file with an 8-bit cache: its scales were measured with the old numbers.")
     # The smallest matrices, such as the gates of linear attention, stand in 32 bits and rest.
     if other := [n for n, m in layers.items() if m.bits not in (4, 32)]:
         layer, _, role = other[0].partition(".")

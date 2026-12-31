@@ -26,6 +26,8 @@ def write_graph(config, form="published", lengths=(1024, 256, 64, 16, 4, 1), fro
         from .forms import pack_dense
         config = pack_dense(config, copying=experts is not None)
     known(config, lengths, decode, front)
+    if config.kv_scales and decode.cache != "operator":
+        raise ValueError("an INT8 cache needs cache.operator")
     if config.parts:
         from .pass_graph import write
         return write(config, lengths)
@@ -34,6 +36,8 @@ def write_graph(config, form="published", lengths=(1024, 256, 64, 16, 4, 1), fro
     if config.expert_layers and config.mixture is None and experts is None:
         raise ValueError("expert layers need a mixture or expert graphs to copy")
     model = Model()
+    if config.kv_balance:
+        model.schema.description = config.kv_balance
     calls = [Call(model.graph(f"prefill_{t}"), config, prompt, t, front) for t in lengths] + [Call(model.graph("decode"), config, decode, front=front)]
     for call in calls:  # all signatures are declared by now, so the bodies of their operators come behind them
         call.experts = experts
@@ -491,6 +495,9 @@ class Call:
             self.starts = self.first_places(written)
         k_cache = self.port(f"kv_cache_k_{layer}", [1, c.kv_heads, c.cache, d])
         v_cache = self.port(f"kv_cache_v_{layer}", [1, c.kv_heads, d, c.cache])
+        if c.kv_scales:
+            for port, step in zip((k_cache, v_cache), c.kv_scales[layer], strict=True):
+                g.cache_scale(port, step)
         if written:
             k, v = g.update(k_cache, k, self.starts[0]), g.update(v_cache, v, self.starts[1])
         else:

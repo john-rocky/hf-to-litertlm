@@ -44,8 +44,8 @@ def checkpoint(folder, tied=False):
     return data
 
 
-def old_file(folder, turned=False, bits=8, form="max", **notes):
-    original = read_hf.read_model(folder, 128)
+def old_file(folder, turned=False, bits=8, form="max", context=128, **notes):
+    original = read_hf.read_model(folder, context)
     items = {"model_type": "tf_lite_prefill_decode"} | notes
     if turned:
         original = spread.turned(original)[0]
@@ -369,6 +369,15 @@ class Command(unittest.TestCase):
                 words = "\n".join(drafting.Both(arguments(old, self.folder, self.folder / "new.litertlm"), find_model(str(self.folder))).words())
                 self.assertEqual("--form activations.fp16" in words, said, words)
                 old.unlink()
+
+    def test_long_context_advice(self):
+        checkpoint(self.folder)
+        old = old_file(self.folder, context=4100, prefer_activation_type="fp32")
+        args = arguments(old, self.folder, self.folder / "new.litertlm")
+        words = "\n".join(drafting.Both(args, find_model(str(self.folder))).words())
+        self.assertIn("slower on many GPUs", words)
+        self.assertIn("--form activations.fp16_fp32_accum --gpu", words)
+        self.assertNotIn("--form activations.fp16 ", words)
 
     def test_turned(self):
         data = checkpoint(self.folder, tied=True)

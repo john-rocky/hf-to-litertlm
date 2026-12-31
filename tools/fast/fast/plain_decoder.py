@@ -19,7 +19,8 @@ def sizes(c, length):
     else:
         running = (c.conv_length - 1) * c.hidden
     attention = c.layers - states
-    return 4 * (2 * attention * c.kv_heads * length * c.head_dim + states * running)
+    width = 1 if c.kv_scales else 4
+    return width * 2 * attention * c.kv_heads * length * c.head_dim + 4 * states * running
 
 
 def groups(c, lengths):
@@ -107,14 +108,19 @@ class Batch:
 
     def attend(self, layer, q, k, v):
         c, first, end, tokens = self.c, self.start, self.end, self.tokens
+        if c.kv_scales:
+            from .kv_cache import codes
+            k, v = (codes(x, step) for x, step in zip((k, v), c.kv_scales[layer]))
         if layer not in self.context:
-            self.context[layer] = np.empty((self.count, 2, c.kv_heads, self.length, c.head_dim), "f4")
+            self.context[layer] = np.empty((self.count, 2, c.kv_heads, self.length, c.head_dim), "i1" if c.kv_scales else "f4")
         cache = self.context[layer]
         found = [y.reshape(c.kv_heads, -1, tokens, c.head_dim).swapaxes(0, 1) for y in (k, v)]
         cache[self.active, :, :, first:end, :] = np.stack(found, axis=1)
         near = layer in c.window_layers
         left = max(0, first - c.window + 1) if near else 0
         keys, values = (cache[self.active, i, :, left:end, :] for i in range(2))
+        if c.kv_scales:
+            keys, values = (x.astype("f4") * step for x, step in zip((keys, values), c.kv_scales[layer]))
         share = c.heads // c.kv_heads
         q = q.reshape(c.kv_heads, share, -1, tokens, c.head_dim).transpose(2, 0, 1, 3, 4)
         q = q.reshape(len(q), c.kv_heads, share * tokens, c.head_dim)

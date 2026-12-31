@@ -149,12 +149,18 @@ def language(file, revision):
     return [json.loads(line) for line in Path(path).read_text(encoding="utf-8").splitlines()]
 
 
-def make(kinds, number):
-    """All pieces of a set, kind by kind."""
-    known, pieces = sources(), []
+def files_of(kinds, known):
+    """The source of each kind, once only."""
     files = {kind: kind if kind in known["files"] else file_of(kind, known) for kind in kinds}
     if twice := [kind for kind, file in files.items() if Counter(files.values())[file] > 1]:
         raise Unusable(f"{' and '.join(twice)} are the same text")
+    return files
+
+
+def make(kinds, number):
+    """All pieces of a set, kind by kind."""
+    known, pieces = sources(), []
+    files = files_of(kinds, known)
     with ThreadPoolExecutor(8) as pool:
         for kind, file in files.items():
             if kind in known["files"]:
@@ -169,6 +175,9 @@ def make(kinds, number):
     return pieces
 
 
+DEFAULT_KINDS = "en,novel,python,c"
+
+
 def names(text):
     return list(dict.fromkeys(x.strip() for x in text.split(",") if x.strip()))
 
@@ -178,7 +187,7 @@ def add_pieces_command(parsers):
 
     p = parsers.add_parser("pieces", help="fetch text for the command read", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("out", metavar="PIECES", help="the JSON file to write")
-    p.add_argument("--kinds", type=names, default=names("en,novel,python,c"), metavar="NAMES", help="names with commas between them: the languages that the model is made for, and novel, python, c, code; default: en,novel,python,c")
+    p.add_argument("--kinds", type=names, default=names(DEFAULT_KINDS), metavar="NAMES", help="names with commas between them: the languages that the model is made for, and novel, python, c, code; default: en,novel,python,c")
     p.add_argument("--set", type=int, choices=range(1, SETS + 1), default=1, dest="number", help="which of the four sets; default 1")
     p.set_defaults(run=_run)
 

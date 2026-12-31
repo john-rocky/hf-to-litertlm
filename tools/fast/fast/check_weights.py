@@ -35,6 +35,8 @@ def compare_weights(old, new, threads, *, checked_embedder=False, related=True):
         if problem := fault(file):
             return problem
     old, new = for_cpu(old), for_cpu(new)
+    if getattr(old, "kv_scales", {}) != getattr(new, "kv_scales", {}):
+        return Line(False, "the files have different types or scales for the keys and values")
 
     named = lambda found: found if related else {name.rpartition("_")[2]: data for name, data in found.items()}
 
@@ -480,6 +482,9 @@ def _refuse_other_matrices(graph, filters):
             for position, i in enumerate(op.inputs if op.inputs is not None else []):
                 tensor = sub.tensors[i]
                 if i >= 0 and tensor.type in (TYPE.INT8, TYPE.INT4, TYPE.INT2) and graph.name(op) not in ("FULLY_CONNECTED", "EMBEDDING_LOOKUP"):
+                    if (tensor.type == TYPE.INT8 and graph.file.kv_scales and graph.stored(tensor) is None and
+                            graph.name(op) in ("odml.cache_update", "odml.sdpa_transposed", "odml.runtime_bmm", "DYNAMIC_UPDATE_SLICE", "SELECT_V2", "DEQUANTIZE")):
+                        continue
                     if (id(op), position) in filters:  # exactly the filters compared above, including the scales
                         continue
                     raise Refused(f"{graph.file.path}: the operator {graph.name(op)} works on quantized numbers; these checks compare products and tables.")

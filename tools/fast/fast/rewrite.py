@@ -65,17 +65,19 @@ def check_linear(decode, switches):
     return True
 
 
-def opened(where, switches=None, before_layers=None):
+def opened(where, switches=None, before_layers=None, *, for_check=False):
     """The old file, read and proved. A damaged graph can break the reader at any place, and is no fault of the tool."""
     progress.step("reading the old file")
     old = None
     try:
         check = before_layers or check_linear
         old = read(where, None if switches is None else lambda decode: check(decode, switches))
+        if for_check:
+            return old
         progress.step("comparing the old graph with a plain decoder")
         old.proved = old.prove()
     except Refused as reason:
-        if not str(where).startswith("https://"):
+        if not for_check and not str(where).startswith("https://"):
             progress.step("checking the old file hashes")
             Container(where).check_hashes()  # a damaged file is no unknown model
         if old is not None and old.config.linear_heads and not isinstance(reason, recurrent.SizeError):
@@ -91,7 +93,8 @@ def opened(where, switches=None, before_layers=None):
 class Rewrite:
     """All that is known about a file, and the graph that would take the place of the old one."""
 
-    def __init__(self, where, switches=(), path=None, runtime=None, anyway=False, preview=False, *, lengths=None):
+    def __init__(self, where, switches=(), path=None, runtime=None, anyway=False, preview=False, *, lengths=None, for_check=False):
+        self.for_check = for_check
         self.preview = preview
         self.requested_lengths = lengths
         self.path, self.runtime, self.asked_for = path, runtime, list(switches)
@@ -111,7 +114,7 @@ class Rewrite:
         def before_layers(decode, names):
             self.automatic_block = check_linear(decode, names)
 
-        self.old = old = opened(where, None if anyway or self.requested_lengths else switches, before_layers)
+        self.old = old = opened(where, None if anyway or self.requested_lengths else switches, before_layers, for_check=self.for_check)
         # Lengths that somebody chose for the old file stay, unless this command asks for others or for the default.
         if not self.requested_lengths and (anyway or not prompt_lengths.named(switches)) and chose_lengths(old.container.system):
             self.requested_lengths = old.lengths
@@ -130,7 +133,7 @@ class Rewrite:
         if contract.opened(old.config.cache) % 4:
             raise Refused(f"The cache has {old.config.cache} slots, and a GPU runs the attention as one operator only for a multiple of 4.")
         self.limit = half_products.LIMIT if "products.fp16" in switches else PASSING if old.passes else LIMIT
-        self.proved_old = old.proved
+        self.proved_old = None if self.for_check else old.proved
         self.form, self.reasons, self.automatic_table = self._form(switches, path, runtime)
         needs_block = self.automatic_block or (old.config.linear_heads and not kinds(old.model)[linear.NAME])
         if needs_block and any(f.get("linear_attention") != "block" for f in self.form.values()):
@@ -167,6 +170,11 @@ class Rewrite:
             )
         self.oldest_runtime = max(self.oldest_runtime, precision.oldest_runtime(self.activation_form), key=forms.version)
         self.notes = precision.notes_for(old.section, Skim(self.new), self.activation_form, rewrite=path != "cpu") if self.activation_form else {}
+        if not self.for_check:
+            self._prove_new(old)
+        self._finish(old)
+
+    def _prove_new(self, old):
         weights, _ = old.stand_ins()
         try:
             self.proved_new = prove_graph(self.graph, old.config, weights, self.limit, old.front, rounded=bool(self.notes) or not precision.fact(old.section))
@@ -176,6 +184,8 @@ class Rewrite:
         except (Refused, Unusable) as e:  # a fault of the writer, and none of the file
             refusal = recurrent.ProofError if old.config.linear_heads else Refused
             raise refusal(f"The graph that this tool would write for this model does not pass its own proof: {e}") from None
+
+    def _finish(self, old):
         progress.step("checking the graph inputs and scales")
         self.before, self.after = kinds(old.model), kinds(self.new)
         self._same_ports()
@@ -302,7 +312,7 @@ class Rewrite:
             found.append(precision.what(self.old.section, self.activation_form))
         if self.old.front:
             found.append(self.old.front.in_words())
-        if self.old.experts:
+        if self.old.experts and not self.for_check:
             count = len(self.old.config.expert_layers)
             found.append(f"The graph keeps the expert weights of {count} layers." if self.routers else
                          f"The router and moe are copied in {count} layers, with the expert weights inside the graph.")
@@ -473,6 +483,8 @@ class Rewrite:
     def write(self, path, origin={}):
         """Writes the new file and returns its size and hash. The old one is compared with its own hashes first: a damaged file must not get new ones."""
         old, container = self.old, self.old.container
+        if self.for_check:
+            raise Refused("The graph has not been proved.")
         progress.step("checking the old file hashes")
         self.hashes_checked = container.check_hashes()
         self._no_other_reader()

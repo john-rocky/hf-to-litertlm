@@ -163,7 +163,7 @@ class Weights:
         return Product(numbers, total)
 
 
-def forward(weights, h, layers=None, carry=None, behind=None):
+def forward(weights, h, layers=None, carry=None, behind=None, observe=None):
     """Full independent pieces, [pieces, tokens, hidden]. Return logits or the hidden state after the requested visits."""
     original, t = weights.original, h.shape[1]
     c = original.config
@@ -177,7 +177,7 @@ def forward(weights, h, layers=None, carry=None, behind=None):
 
     places = np.arange(t)
     for result in decoder(c, weights, h, places, places, np.tri(t, dtype="?"), None, None, history=history, layers=layers, carry=carry, behind=behind,
-                          between_norm="between_norm" if "between_norm" in original.vectors else "norm", stored=False):
+                          between_norm="between_norm" if "between_norm" in original.vectors else "norm", stored=False, observe=observe):
         pass
     return result
 
@@ -204,7 +204,7 @@ class Reading(text_inputs.Reading):
         batch = [self.state[i] for i in indices]
         carry = {key: torch.stack([x[key] for x in batch]).to(self.device) for key in batch[0]}
         h = carry.pop("h")
-        out = forward(self.weights, h, range(layer, layer + int(not last)), carry)
+        out = forward(self.weights, h, range(layer, layer + int(not last)), carry, observe=self.observe)
         if not last:
             if self.behind:
                 self.behind(layer, indices, out)

@@ -241,9 +241,9 @@ def find_decoder(container):
     return models[0]
 
 
-def plan_edits(container, forms=(), head=False, path=None):
+def plan_edits(container, forms=(), head=False, path=None, *, for_check=False):
     """`forms`: names of edits that somebody asks for."""
-    return Plan(container, forms, without=ledger.in_place_without(path), head=head)
+    return Plan(container, forms, without=ledger.in_place_without(path), head=head, for_check=for_check)
 
 
 def edit_claims(edit, skim, found):
@@ -273,12 +273,12 @@ def plan_of_pair(old, new, head=False):
 
 
 class Plan:
-    def __init__(self, container, forms=(), without=(), head=False):
+    def __init__(self, container, forms=(), without=(), head=False, *, for_check=False):
         """`without`: names of edits that are not made by themselves, but only where `forms` has them."""
+        self.for_check = for_check
         activation = precision.requested(forms)
         self.container, self.section = container, find_decoder(container)
-        backends = self.section.items.get("backend_constraint", "").lower()
-        self.only_on_a_gpu = "gpu" in backends and "cpu" not in backends
+        self.only_on_a_gpu = precision.gpu_only(self.section.items.get("backend_constraint"))
         self.skim = Skim(Model(container.source, self.section.begin))
         self.already_lifted = False
         if precision.plain_half(self.section):
@@ -399,7 +399,8 @@ class Plan:
         buffers = sweep(model, before)
         weights = self._weights(model, made)
         graph = written(model, [old.inside[i] if i < len(old.inside) else None for i in buffers])
-        self._prove(model, graph, weights)
+        if not self.for_check or self.lifts:
+            self._prove(model, graph, weights)
         return graph, weights
 
     def _change(self, model):
@@ -465,7 +466,8 @@ class Plan:
             self.lifts = lift.Lifts(graph)
             if not self.lifts.rows:
                 self.lifts = None
-        self.report["proof"] = compare_graphs(self.old, graph, self.claims)
+        if not self.for_check:
+            self.report["proof"] = compare_graphs(self.old, graph, self.claims)
         self.report["bytes_saved"] = saved + self.section.end - self.section.begin - size
 
     def check(self, path, *, checked_embedder=False):

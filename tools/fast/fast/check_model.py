@@ -44,7 +44,8 @@ class AgainstTheOriginal(Comparison):
             program.reference = True
             if not program.routers:
                 boundaries(program, required=True)
-        self.original = original
+        from .check_cache import balanced
+        self.original = balanced(file, original, cache=True)
 
     def run(self):
         logits, control = super().run()
@@ -52,6 +53,8 @@ class AgainstTheOriginal(Comparison):
             for q in [*self.questions, self.wrong]:
                 q.disputes.clear()
             self.orders.clear()
+        if hasattr(self.text, "writes"):
+            logits = logits._replace(details=logits.details | {"cache_rounding_differences": self.text.writes.ties})
         if self.original.config.parts:
             return logits, control
         return logits._replace(details=logits.details | {"angles_of_the_plain_decoder": "32 bits, as in the graph"}), control
@@ -71,7 +74,10 @@ class AgainstTheOriginal(Comparison):
             if c.mixture:
                 numbers.remember = self.branches.remember
                 numbers.orders = self.orders
-            *caches, scores = self._decode(numbers, positions, False)
+            if c.kv_scales:
+                from .check_cache import Writes
+                self.text.writes = Writes(size)
+            *caches, scores = self._decode(numbers, positions, False, observe=self.text.writes.remember if c.kv_scales else None)
         states = {name: x for layer in c.conv_layers
                   for name, x in (zip(c.states(layer), caches[layer]) if c.linear_heads or c.mamba_heads else [(f"kv_cache_c_{layer}", caches[layer])])}
         rows = {}
@@ -81,7 +87,10 @@ class AgainstTheOriginal(Comparison):
             for part, x in zip("kv", pair):
                 name = f"kv_cache_{part}_{layer}"
                 shape = slots_first(np.empty(programs["decode"].port(name)[1], "?"), programs["decode"].slots, name, self.new).shape[1:]
-                rows[name] = x.swapaxes(0, 1).astype("f4").reshape(n, *shape)
+                if c.kv_scales:
+                    from .kv_cache import codes
+                    x = codes(x, c.kv_scales[layer][part == "v"])
+                rows[name] = x.swapaxes(0, 1).astype("i1" if c.kv_scales else "f4", copy=False).reshape(n, *shape)
         self.text.cache = {name: x[:size] for name, x in rows.items()}
         behind = {}
         for name, x in states.items():
@@ -100,7 +109,7 @@ class AgainstTheOriginal(Comparison):
         positions = np.array([*range(size), *([self.last] if self.last >= size else [])])
         return positions, sorted({0, size // 2, size - 1} | ends) + list(range(size, len(positions)))
 
-    def _decode(self, numbers, positions, wide):
+    def _decode(self, numbers, positions, wide, observe=None):
         c, n = numbers.original.config, len(positions)
         tokens = np.take(self.text.tokens, positions, mode="wrap")
         initial = before_a_text(c)
@@ -124,7 +133,7 @@ class AgainstTheOriginal(Comparison):
             ends = numbers.ends if wide else self._ends(n)
         return decoder(c, numbers, copies(h) if wide else h, positions, np.arange(n), np.tri(n, dtype="?"),
                        None if wide else empty, None if wide else empty, in_32_bits=not wide or bool(c.parts),
-                       history=history if wide else initial, ends=ends, stand=positions)
+                       history=history if wide else initial, ends=ends, stand=positions, observe=observe)
 
     def _judge(self, limit):
         immediate = hard_fault(self, limit)
@@ -132,7 +141,7 @@ class AgainstTheOriginal(Comparison):
             return immediate
         positions, _ = self._positions()
         # Only disputed boundaries need a copy of the running state.
-        ends, scores = set(), set()
+        ends, scores, cache_writes = set(), set(), set()
         for q in [*self.questions, self.wrong]:
             end = min(q.start, self.size) + q.count
             for name, gap in q.gaps.items():
@@ -140,12 +149,30 @@ class AgainstTheOriginal(Comparison):
                     ends.add(end)
                 if gap >= limit and name == "scores":
                     scores.add(end - 1)
+                if gap >= limit and name.startswith("before_") and name in q.disputes:
+                    cache_writes.add(name)
         wanted = sorted(scores)
+        before = dict.fromkeys(cache_writes)
+
+        def observe(layer, k, v):
+            from .kv_cache import codes
+
+            fixed = []
+            for name, rows, step in zip((f"kv_cache_k_{layer}", f"kv_cache_v_{layer}"), (k, v),
+                                        numbers.original.config.kv_scales[layer]):
+                raw = "before_" + name
+                if raw in before:
+                    before[raw] = rows.swapaxes(-3, -2)
+                # The graph comparison also feeds the reference bytes to the next layer.
+                value = codes(self.text.writes.raw[name], step).astype("f8") * step
+                fixed.append(np.broadcast_to(value, rows.shape))
+            return fixed
+
         with ThreadPoolExecutor(self.threads) as pool:
             numbers = Wide(self.new, self.original, pool, wanted, cpu=False)
             numbers.orders, numbers.ends = self.orders, ends
-            steps = self._decode(numbers, positions, True)
-            return judge(self, limit, numbers, steps, positions[wanted])
+            steps = self._decode(numbers, positions, True, observe=observe if cache_writes else None)
+            return judge(self, limit, numbers, steps, positions[wanted], before)
 
     def _ends(self, tokens):
         """Behind how many tokens a question begins or ends: there the matrices of the heads are kept."""

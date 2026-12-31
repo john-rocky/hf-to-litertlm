@@ -88,6 +88,8 @@ class Plan(Rewrite):
         passes.options(a, a.form)
         progress.step("checking the old dory2 graph and weights")
         file = File(a.old)
+        if file.kv_scales:
+            raise Refused("This tool has no form for the file with a draft model: it keeps the conversation's keys and values in 8 bits.")
         self.old = Language(file)
         check(file, self.old)
         self.graph_notes = GraphNotes(self.old.model, {"CONVERSION_METADATA"})

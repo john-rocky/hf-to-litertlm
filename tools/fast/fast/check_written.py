@@ -37,6 +37,8 @@ def test(a, path, matrices, chat, original, report, clock, by_text, author=None,
         print(f"look at   {line.sentence}" if name == "look at" else f"{name:9} {word:7} {line.sentence}", flush=True)
         clock.stop(name)
         report["test"]["checks"].append({"name": name, "passed": line.passed, "sentence": line.sentence, "seconds": clock.parts[name]} | line.details)
+        if "cache_clipping" in line.details and "kv_cache" in report:
+            report["kv_cache"]["held_out"] = line.details["cache_clipping"]
         if not line.passed and word != "not run":
             return None if stopped else False  # a run that was stopped says nothing about the file
         if name == "agreement":

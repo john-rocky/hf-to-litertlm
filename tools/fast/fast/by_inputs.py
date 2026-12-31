@@ -384,7 +384,7 @@ def need_room(a, original, pieces, groups, head_only):
 
 
 def rounded_by_inputs(original, pieces, pool, folder, tell, scales="32", table=8, timings=None, threads=1, reader=None, output=4, counts=None, *, head_only=False,
-                      eight=frozenset()):
+                      eight=frozenset(), balance=None):
     """Round the products by their inputs and keep their codes in `folder` until the new file is written. An output matrix of 8 bits is rounded
     number by number, and so are the matrices in `eight`.
 
@@ -462,11 +462,12 @@ def rounded_by_inputs(original, pieces, pool, folder, tell, scales="32", table=8
         return Inputs(total, block, amount, shared, root_file, half=True, minimum=least)
 
     def round_matrices(layer, group, names, total):
+        sources = [weights[name] for name in names]
         root_file = Path(scratch) / f"root.{layer}.{group}" if jobs is not pool else None
         with factor:  # one at a time: it takes several times the memory of the sum
             tell(f"rounding {group} of layer {layer + 1}" if layer is not None else "rounding the matrix that gives the scores")
             inputs = factored(group, names[0], total, root_file)
-        products = list(round_group([weights[name] for name in names], inputs, cores.of(jobs), root_file=root_file))
+        products = list(round_group(sources, inputs, cores.of(jobs), root_file=root_file))
         if root_file is not None:
             root_file.unlink()
         return names, inputs.block, products
@@ -508,6 +509,8 @@ def rounded_by_inputs(original, pieces, pool, folder, tell, scales="32", table=8
         (tempfile.TemporaryFile(dir=folder) if mixture else nullcontext()) as expert_file, workers as jobs, ExitStack() as errors,
     ):  # fmt: skip
         reading = Reading(reader or original, pieces, cores.of(pool), tell, output == 4, max(8, threads), scratch, threads, head_only, eight)
+        if balance:
+            reading.observe = balance.observe
         with closing(whole_sums()) as found, closing(several(found, round_one, AT_ONCE if threads > 1 else 1, stop)) as groups:
             for names, width, products in groups:
                 for name, (codes, scales_found, floors) in zip(names, products, strict=True):

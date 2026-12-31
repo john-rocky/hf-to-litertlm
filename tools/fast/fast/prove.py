@@ -12,7 +12,7 @@ from itertools import islice
 
 import numpy as np
 
-from . import convolutions, progress
+from . import convolutions, kv_cache, progress
 from .errors import Differs, Refused
 from .lengths import settled
 from .reference import decoder
@@ -148,6 +148,8 @@ class Slots:
         """[key heads, slots, width]. The first call for a layer brings q, and sets the size of the key in the slot `low`."""
         c = self.config
         k = cache(f"kv_cache_k_{layer}", (1, c.kv_heads, c.cache, c.head_dim))()[0]
+        if c.kv_scales:
+            return kv_cache.rounded(k, c.kv_scales[layer][0])
         if self.alone is None:
             return k
         if layer not in self.sizes:
@@ -164,7 +166,8 @@ class Slots:
 
     def values(self, layer):
         c = self.config
-        return cache(f"kv_cache_v_{layer}", (1, c.kv_heads, c.head_dim, c.cache))()[0].swapaxes(1, 2)
+        v = cache(f"kv_cache_v_{layer}", (1, c.kv_heads, c.head_dim, c.cache))()[0].swapaxes(1, 2)
+        return kv_cache.rounded(v, c.kv_scales[layer][1]) if c.kv_scales else v
 
     def history(self, layer):
         c = self.config
@@ -192,6 +195,8 @@ class Slots:
         if name.startswith("kv_cache_c_"):
             return lambda: self.history(layer)[None] if tensor.shape[-1] == c.hidden else self.history(layer).T[None]
         shape = settled(tensor.shape, c.kv_heads * c.cache * c.head_dim, tensor.model.unsure)
+        if tensor.type == "INT8":
+            return lambda: kv_cache.codes(cache(name, shape)(), kv_cache.scale(tensor))
         if name.startswith("kv_cache_k_"):
             return lambda: self.keys(layer).reshape(shape)
         return cache(name, shape)
@@ -328,6 +333,8 @@ def prove(signature, config, weights, stand_in, start, kernels=None, limit=LIMIT
         else:
             which, layer = name[len("kv_cache_")], int(name.rsplit("_", 1)[1])
             value = value[0] if which == "k" else value[0].swapaxes(1, 2)
+            if tensor.type == "INT8":
+                value = value.astype("f8") * kv_cache.scale(tensor)
             held = (before.keys if which == "k" else before.values)(layer)
             expected = layers[layer][3] if c.parallel_attention else layers[layer]
             d = difference(value[:, slots], expected[which == "v"])

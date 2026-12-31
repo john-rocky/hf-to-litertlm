@@ -454,7 +454,7 @@ def mixed_layers(c):
 
 
 def window(c):
-    return active_window(c, TYPES[c["model_type"]].window)
+    return active_window(c, DECODERS[c["model_type"]].window)
 
 
 def near_layers(c, cache):

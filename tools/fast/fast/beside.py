@@ -239,7 +239,10 @@ def verdict(pairs, told=(), stronger=False):
     lower, higher = ([i for i, x in pieces if farther(sign * x["units"], x["tokens"], HEAVY)] for sign in (-1, 1))
     chance = by_signs([-1] * len(lower) + [1] * len(higher))
     heavy = {"lower": lower, "higher": higher, "chance": chance, "tail": len(lower) > len(higher) and chance < BY_CHANCE}
-    return {"word": word, "why": why, "sets": sets, "heavy": heavy}
+    result = {"word": word, "why": why, "sets": sets, "heavy": heavy}
+    if word == "OPEN" and once and not own and not asked:
+        result["next_set"] = numbered + 1
+    return result
 
 
 def computed(reading):

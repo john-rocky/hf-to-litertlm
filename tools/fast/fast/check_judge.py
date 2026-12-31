@@ -81,7 +81,7 @@ class Decision:
         return line, control
 
 
-def observations(c, numbers, steps, positions):
+def observations(c, numbers, steps, positions, before):
     """Stop at each cache, router input and mixture before going on to the next layer."""
     for layer in range(c.layers):
         cache = next(steps)
@@ -92,7 +92,11 @@ def observations(c, numbers, steps, positions):
                 yield f"kv_cache_c_{layer}", cache
         else:
             for part, rows in zip("kv", cache):
-                yield f"kv_cache_{part}_{layer}", rows.swapaxes(-3, -2)
+                name = f"kv_cache_{part}_{layer}"
+                raw = "before_" + name
+                if raw in before:
+                    yield raw, before.pop(raw)
+                yield name, rows.swapaxes(-3, -2)
         cache = rows = None
         if layer in c.expert_layers:
             next(steps)
@@ -128,7 +132,8 @@ def distances(question, name, exact, limit, draws=()):
     elif count == 1:
         gaps = np.array([question.gaps[name]])
     else:
-        gaps = np.abs(plain - graph).reshape(count, -1).max(1) / np.float32(scale)
+        row_scale = size if name.startswith("before_") else np.float32(scale)
+        gaps = np.abs(plain - graph).reshape(count, -1).max(1) / row_scale
     indices = np.flatnonzero(gaps >= limit)
     for i in indices:
         at = i if count > 1 else slice(None)
@@ -150,7 +155,7 @@ def distances(question, name, exact, limit, draws=()):
         yield row | {"passed": "reason" not in row}
 
 
-def judge(check, limit, numbers, steps, positions):
+def judge(check, limit, numbers, steps, positions, before=None):
     immediate = hard_fault(check, limit)
     if immediate:
         return immediate
@@ -162,10 +167,16 @@ def judge(check, limit, numbers, steps, positions):
                 decision.control = True
             elif gap >= limit:
                 pending.setdefault(name, []).append(q)
-    for name, values in observations(numbers.original.config, numbers, steps, positions):
+    for name, values in observations(numbers.original.config, numbers, steps, positions, {} if before is None else before):
         for q in pending.pop(name, ()):
             if q.wrong and decision.control:
                 continue
+            if values is None:
+                if q.wrong:
+                    continue
+                decision.hard = True
+                decision.fault = _fault(name.rsplit("_", 1)[-1], q.start, name, q)
+                return decision
             exact = portion(q, name, values, check.size, numbers.original.config.conv_length - 1)
             for row in distances(q, name, exact[0], limit, exact[1:]):
                 (decision.bent if q.wrong else decision.rows).append(row)

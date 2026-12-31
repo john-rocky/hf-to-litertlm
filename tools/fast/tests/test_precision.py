@@ -81,6 +81,11 @@ class Precision(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.source, self.old, self.new, self.wrong = [Path(folder.name) / f"{n}.litertlm" for n in ("source", "old", "new", "wrong")]
 
+    def test_constant_half_rounding_boundary(self):
+        for sign in (-1, 1):
+            self.assertFalse(precision._too_large(np.float32(sign * 65519)))
+            self.assertTrue(precision._too_large(np.float32(sign * 65520)))
+
     def test_existing_token_table_in_half_precision(self):
         generate = tiny_file._random_weights
 
@@ -242,6 +247,13 @@ class Precision(unittest.TestCase):
                 report = json.loads(done.stdout)
                 self.assertEqual(report["checks"][0]["name"], "weights")
                 self.assertEqual(report | check.GPU_PENDING, report)
+
+    def test_variable_context_in_half_precision(self):
+        tiny_file.write_tiny_file(self.source, cache=4099)
+        changed(self.source, self.old, lambda *_: False, True)
+        code, words = fast("file", self.old, self.new, "--form", precision.FORM, "--no-test", "--threads", 1)
+        self.assertEqual(code, 1, words)
+        self.assertTrue(self.new.with_suffix(".unchecked.litertlm").exists(), words)
 
     def test_model_with_a_long_context(self):
         """Behind more than 4,096 tokens a GPU adds up in 32 bits, and only there: the note costs older versions of the runtime."""
@@ -582,10 +594,10 @@ class Precision(unittest.TestCase):
             table = first(model, tiny_file.OP.EMBEDDING_LOOKUP)
             if fault == "tied":
                 product.inputs = np.array([product.inputs[0], table.inputs[1], -1], "<i4")
-            elif fault in ("unbounded", "fifth"):
+            elif fault in ("unbounded", "fifth", "sixth"):
                 t = sub.tensors[product.inputs[1]]
                 t.quantization.scale = t.quantization.scale.copy()
-                t.quantization.scale[2] = 2.0**(-19 if fault == "fifth" else -29)
+                t.quantization.scale[2] = 2.0**(-19 if fault == "fifth" else -20 if fault == "sixth" else -29)
             elif fault == "activation":
                 product.builtinOptions.fusedActivationFunction = 1
             elif fault == "bias":
@@ -595,7 +607,7 @@ class Precision(unittest.TestCase):
                 t.quantization.scale = t.quantization.scale.copy()
                 t.quantization.scale[2] = 40000
 
-        for fault in ("tied", "activation", "bias", "range", "unbounded", "fifth"):
+        for fault in ("tied", "activation", "bias", "range", "unbounded", "fifth", "sixth"):
             with self.subTest(fault):
                 weights_inside(self.source, self.old, unsafe, {precision.NOTE: "fp32"})
                 with self.assertRaises(Refused):

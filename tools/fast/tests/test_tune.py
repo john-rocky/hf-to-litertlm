@@ -506,7 +506,7 @@ class Tune(unittest.TestCase):
         old = read_lm.read(self.folder / "old.litertlm")
         matrices = dict(old.matrices) | {"1.down": mock.Mock(bits=8)}
         a = mock.Mock(room=None, minutes=None, steps=None, old=self.folder / "old.litertlm", new=self.path, model=str(self.folder))
-        with mock.patch.object(tune.read_lm, "read", return_value=mock.Mock(matrices=matrices, container=old.container)):
+        with mock.patch.object(tune.read_lm, "read", return_value=mock.Mock(matrices=matrices, container=old.container, config=old.config)):
             self.assertRaisesRegex(Refused, "1 of its matrices in 8 bits, first of all down of layer 1. .*--long-outputs 4", tune.run, a)
 
     def test_experts(self):

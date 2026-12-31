@@ -115,6 +115,36 @@ class Trials(unittest.TestCase):
 
 
 class Endings(unittest.TestCase):
+    def test_copy_against_old(self):
+        def ask(path, backend, threads, mode):
+            token = 2 if path == "old" else 3
+            row = dict(prompt=[1], tokens=[token], text=str(token), stop=["max_tokens", 1], right=False, passes=1, kept=2)
+            return [row] * len(check_drafts.COPY_TASKS), None, None
+
+        for gap, passed in ((2, False), (0.5, True)):
+            scores = np.array([[0, 0, gap, 0]])
+            with (self.subTest(gap=gap), patch.object(check_drafts, "ask", side_effect=ask) as replies,
+                  patch.object(check_drafts, "scores_behind", return_value=scores) as judge):
+                line = check_drafts.compare_replies("new", "cpu", 1, 3, old="old", copy=True)
+                self.assertIs(line.passed, passed, line.sentence)
+                replies.assert_any_call("old", "cpu", 1, "copy_off")
+                judge.assert_called_with("old", [1, 3], 0, 1)
+                self.assertEqual(set(line.details["replies"]), {"old", "off", "on"})
+
+    def test_copy_on_against_off(self):
+        """The new file may answer otherwise with drafts than without them only where two tokens score about the same."""
+        def ask(path, backend, threads, mode):
+            token = 3 if mode == "copy_on" else 2
+            row = dict(prompt=[1], tokens=[token], text=str(token), stop=["max_tokens", 1], right=False, passes=1, kept=2)
+            return [row] * len(check_drafts.COPY_TASKS), None, None
+
+        for gap, passed in ((2, False), (0.5, True)):
+            with (self.subTest(gap=gap), patch.object(check_drafts, "ask", side_effect=ask),
+                  patch.object(check_drafts, "scores_behind", return_value=np.array([[0, 0, gap, 0]]))):
+                line = check_drafts.compare_replies("new", "cpu", 1, 3, old="old", copy=True)
+                self.assertIs(line.passed, passed, line.sentence)
+                self.assertEqual("changed with copy enabled" in line.sentence, not passed)
+
     def test_vocabulary_before_text(self):
         meta = metadata.LlmMetadata()
         for word in ("ab", "a", "<end>", "ba"):
@@ -480,7 +510,7 @@ class Safety(unittest.TestCase):
             self.assertIsNone(drafting.write_and_test(args, both, report))
         self.assertIsNone(report["test"]["passed"])
         self.assertFalse(report["test"]["complete"])
-        self.assertEqual(report["test"]["not_run"], ["replies"])
+        self.assertEqual(report["test"]["not_run"], ["opens", "replies"])
         self.assertTrue(new.with_suffix(".unchecked.litertlm").exists())
 
     def test_report_name_and_disk_error(self):

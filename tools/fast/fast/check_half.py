@@ -159,6 +159,8 @@ def other_types(graph, sub, op, require):
             require(len(set(inputs)) == 1, f"matching input types for {kind}")
         if kind in ("SLICE", "RESHAPE", "TRANSPOSE", "GATHER"):
             require(all(t == TYPE.INT32 for t in inputs[1:]), f"integer indices for {kind}")
+    elif kind == "QUANTIZE" or kind == "odml.cache_update" and inputs[3:5] == [TYPE.INT8, TYPE.INT8]:
+        expected = TYPE.INT8
     elif kind in ("REDUCE_ANY", "NOT_EQUAL", "EQUAL", "LESS", "GREATER", "LOGICAL_AND"):
         expected = TYPE.BOOL
     else:

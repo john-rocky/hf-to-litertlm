@@ -30,7 +30,7 @@ HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE.parent), str(HERE)]
 from small_front import front_of, width_of  # noqa: E402
 
-from fast import decoder, operators  # noqa: E402
+from fast import decoder, kv_cache, operators  # noqa: E402
 from fast.check_definitions import DEFINITIONS, Disagree, definition  # noqa: E402
 from fast.container import Source  # noqa: E402
 from fast.contract import OTHER, broken  # noqa: E402
@@ -46,6 +46,7 @@ from fast.rewrite import stand_in_by_name  # noqa: E402
 COUNT, JOBS = 390, 4
 LIMIT = 3e-6  # of the largest number: the constants of a graph have 32 bits, those of the plain decoder 64, which made 8e-7 in 750 cases
 SIZES = dict(layers=2, hidden=64, heads=8, kv_heads=2, head_dim=16, ffn=96, vocab=50, cache=40, theta=1e4, norm_eps=1e-5)
+BYTE_CACHE = dict(kv_scales=((.03125, .0625), (.015625, .03125)), kv_balance=kv_cache.DESCRIPTION + "{}")
 STRETCHED = "stretched"  # stands for frequencies that no theta gives; how many there are depends on the head
 WIDE = dict(input_width="wide", decode_input="embeddings")  # how wide depends on the model
 SHORT = "short"  # stands for frequencies that turn only 8 numbers of a head, and so another part of it than the other layers do
@@ -163,7 +164,11 @@ def by_definition(name, stated, slots):
         told = operator.attributes
         if told.get("cache_size") == stated:
             told = told | {"cache_size": slots}
-        return definition(name, told, len(inputs))(told | {"slots": slots, "written": True}, *inputs)
+        place = {"slots": slots, "written": True}
+        if name in (kv_cache.ATTEND, kv_cache.PRODUCT):
+            place["steps"] = [kv_cache.scale(t) for t in operator.inputs if t.type == "INT8"]
+        int8_cache = name == kv_cache.WRITE and all(t.type == "INT8" for t in operator.inputs[3:5])
+        return definition(name, told, len(inputs), int8_cache)(told | place, *inputs)
 
     return kernel
 
@@ -180,10 +185,10 @@ def largest_difference(model, c, weights, kernels):
     return max(*gaps, prove_padded(signature["prefill_8"], signature["decode"], c, weights, stand_in, kernels, LIMIT, front=front)[0])
 
 
-def outcome(case):
+def outcome(case, **settings):
     """How a case ends, and what is said about it: a sentence, or for a proven case the largest difference."""
     try:
-        c = case.config()
+        c = replace(case.config(), **settings)
         graph = decoder.write_graph(c, case.form, (8, 1), front_of(c))
     except ValueError as e:
         return "refused", str(e)
@@ -319,8 +324,15 @@ class Writer(unittest.TestCase):
     def test_every_setting_is_in_the_search(self):
         listed = {name for values in MODELS.values() for settings in values for name in settings}
         # activation_note tells a GPU how to compute. Without experts no operator depends on it.
-        self.assertEqual({f.name for f in fields(Config)}, {*SIZES, *listed, "max_timescale", "activation_note"})
+        self.assertEqual({f.name for f in fields(Config)}, {*SIZES, *listed, *BYTE_CACHE, "max_timescale", "activation_note"})
         self.assertEqual({f.name for f in fields(Form)}, set(CHOICES))
+
+    def test_byte_cache(self):
+        # Keep the original search seeds. Exercise both definitions with fixed steps for two layers.
+        for form in ("published", "max", "products", "rows"):
+            with self.subTest(form=form):
+                end, message = outcome(Case({}, {"form": form}), **BYTE_CACHE)
+                self.assertEqual(end, "proven", message)
 
     def test_what_prompt_and_decode_share(self):
         for part in SHARED:

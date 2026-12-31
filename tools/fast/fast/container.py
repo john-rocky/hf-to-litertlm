@@ -5,6 +5,7 @@ Nothing is loaded as a whole, so a file of many gigabytes, or one behind an http
 import hashlib
 import http.client
 import mmap
+import os
 import re
 import struct
 import time
@@ -43,6 +44,7 @@ class Source:
             return
         try:
             with open(where, "rb") as f:
+                self.stat = os.fstat(f.fileno())
                 self.data = memoryview(mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ))
         except FileNotFoundError:
             raise Unusable(f"there is no file {self.name}{'' if is_file_name(self.name) else TAKES}") from None

@@ -5,7 +5,7 @@ import sys
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from copy import copy
 from dataclasses import replace
 from pathlib import Path
@@ -246,11 +246,10 @@ class Models(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             file, original = example(Path(folder), "nemotron_h", noisy=False)
             check = AgainstTheOriginal(file, original, 1)
-            with patch.object(check_model, "Wide", side_effect=AssertionError):
-                line, control = check.run()
+            line, control = check.run()
             self.assertTrue(line.passed and control.passed)
             self.assertNotIn("judge", line.details)
-            self.assertNotIn("judge", control.details)
+            self.assertFalse(control.details["judge"][-1]["passed"])
             self.assertIn("a fault begins at 0.0001", line.sentence)
 
     def test_router_noise_then_a_fault(self):
@@ -319,6 +318,31 @@ class Models(unittest.TestCase):
 
 
 class Decisions(unittest.TestCase):
+    def test_control_alone_triggers_the_judge(self):
+        program = SimpleNamespace(reference=True, signature="decode", slots=4)
+        q, wrong = Question(program, 0), Question(program, 0, wrong=True)
+        q.compare("scores", np.array([1.], "f4"), np.array([1.], "f4"))
+        wrong.compare("scores", np.array([1.], "f4"), np.array([1. + 2 * LIMIT], "f4"))
+        check = check_logits.Comparison.__new__(check_logits.Comparison)
+        check.old = check.new = "file"
+        check.size = 1
+        check.last, check.exchanged, check.layer = 3, 0, 0
+        check.reach = check.slots = {"file": 4}
+        check.places, check.counts = [(0, "prefill_1")], {"file": {"prefill_1": 1}}
+        check.questions, check.wrong, check.prompt_fallback = [q], wrong, False
+        config = SimpleNamespace(layers=0, conv_length=0)
+        numbers = SimpleNamespace(original=SimpleNamespace(config=config))
+        replay = np.ones((DRAWS + 1, 1, 1))
+        replay[1] += LIMIT
+        with patch.object(check, "_branches", return_value=nullcontext()), patch.object(check, "_read"), patch.object(check, "_compare"), \
+                patch.object(check, "_limit", return_value=(LIMIT, "")), \
+                patch.object(check, "_judge", side_effect=lambda limit: judge(check, limit, numbers, iter([replay]), [0])) as decide:
+            line, control = check.run()
+        self.assertTrue(line.passed)
+        self.assertFalse(control.passed)
+        decide.assert_called_once_with(LIMIT)
+        self.assertTrue(control.details["judge"][0]["passed"])
+
     def test_reversed_ranking(self):
         # The wide logits prefer 2 and 3. The first reading chose 1 and 0.
         scores = np.array([[.2, .3, .9, .8]])

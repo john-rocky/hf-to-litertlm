@@ -52,6 +52,8 @@ def sdpa_transposed(a, q, k, v, mask, _):
         raise Disagree(f"from_cache_update is {a['from_cache_update']}, and its k and v {'do' if a['written'] else 'do not'} come from there")
     if a.get("is_causal") and mask.shape[2] != q.shape[2]:
         raise Disagree("is_causal is set, and its rows are not one a token")
+    if k.dtype == np.int8:
+        k, v = (x.astype("f4") * s for x, s in zip((k, v), a["steps"]))
     group = q.shape[1] // k.shape[1]
     scores = q @ np.repeat(k, group, 1).transpose(0, 1, 3, 2)
     scores = np.where(mask, scores, -1e30) if mask.dtype == bool else scores + mask  # not infinity: a row that fills up a short prompt sees no slot
@@ -67,6 +69,8 @@ def runtime_bmm(a, x, y, _):
         raise Disagree("rhs_cache_update is set, and its cache does not come from there")
     if y.shape[3 if a["is_src"] else 2] != a["slots"]:
         raise Disagree(f"is_src is {bool(a['is_src'])}, and its cache is the other one")
+    if y.dtype == np.int8:
+        y = y.astype("f4") * a["steps"][0]
     return [x @ y.transpose(0, 1, 3, 2)]
 
 
@@ -78,6 +82,8 @@ def cache_update(a, k, v, live, cache_k, cache_v, *_):
     if (a["kv_cache_batch_size"], a["cache_size"], a["head_size"]) != (heads, slots, width):
         raise Disagree("its attributes name another size than its cache has")
     start, tokens, cache_k, cache_v = live.flat[0], k.shape[2], cache_k.copy(), cache_v.copy()
+    if cache_k.dtype == np.int8:
+        k, v = (np.clip(np.rint(x / a["scale_" + p]), -128, 127) for p, x in zip("kv", (k, v)))
     cache_k[:, :, start : start + tokens] = k
     cache_v[..., start : start + tokens] = v.transpose(0, 1, 3, 2)
     return [cache_k, cache_v]
@@ -156,13 +162,17 @@ DEFINITIONS = {
 }
 
 
-def definition(name, attributes, inputs):
+def definition(name, attributes, inputs, int8_cache=False):
     """The definition of an operator, if this test knows all of it."""
     if name not in DEFINITIONS:
         raise Refused(f"the operator {name}: this test does not know what a GPU makes of it.")
     function, count, known = DEFINITIONS[name]
     if inputs not in (count if isinstance(count, tuple) else (count,)):
         raise Refused(f"{name} with {inputs} inputs: this test knows it with {count}.")
+    if name == "odml.cache_update" and int8_cache:
+        if "scale_k" not in attributes or "scale_v" not in attributes:
+            raise Refused("An 8-bit cache needs both scale_k and scale_v.")
+        known += ("scale_k", "scale_v")
     if unknown := sorted(set(attributes) - set(known)):
         raise Refused(f"{name} with the attribute {unknown[0]}: this test does not know what a GPU makes of it.")
     return function

@@ -174,6 +174,18 @@ class Proof(unittest.TestCase):
         with self.assertRaises(Differs):
             prove_drafts(bytes(graph), c, DSPARK, 4, stand_ins(Weights(shapes(c)), DSPARK))
 
+    def test_passing_norm_with_one_gain_a_step_off(self):
+        from fast import forms
+
+        # 16 bits have a number every 32 around the gain. No smaller fault can stand in a file.
+        c = replace(LANGUAGE, passing_norm=True)
+        graph = bytearray(made(c, DSPARK, 4, forms.choose(c, "", 8)[0]))
+        op = next(o for o in Read(Source(bytes(graph))).signature("verify").graph.operators if o.kind == "odml.qkv_norm_rope")
+        np.frombuffer(graph, "<f4", c.head_dim, op.inputs[3].place[0])[0] += 32
+        with self.assertRaises(Differs) as caught:
+            prove_drafts(bytes(graph), c, DSPARK, 4, stand_ins(Weights(shapes(c)), DSPARK))
+        self.assertGreater(caught.exception.difference, 1e-5)
+
     def test_partial_base(self):
         from fast import attributes, decoder
         from fast.errors import Refused
@@ -192,6 +204,21 @@ class Proof(unittest.TestCase):
 
     def test_dspark_with_prompts_of_many_lengths(self):
         self.right(LANGUAGE, DSPARK, 4, "max", "one_operator", (4, 16, 64, 100))
+
+    def test_follow_up_for_each_shortened_prompt(self):
+        seen = {}
+
+        def record(graph, *args, **kwargs):
+            model = graph.model
+            for name in ("prefill_64", "prefill_100", "decode", "verify"):
+                if graph is model.signature(name).graph:
+                    seen.setdefault(model, set()).add(name)
+                    break
+            return run(graph, *args, **kwargs)
+
+        with mock.patch("fast.prove_drafts.run", record):
+            self.right(LANGUAGE, DSPARK, 4, "max", "one_operator", (64, 100))
+        self.assertCountEqual(seen.values(), [{prompt, "decode", "verify"} for prompt in ("prefill_64", "prefill_100")])
 
     def test_dspark_in_pairs_with_a_window(self):
         self.right(LANGUAGE, replace(DSPARK, windows=(9, 0)), 5, "rows", "pairs")

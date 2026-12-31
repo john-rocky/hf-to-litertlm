@@ -18,10 +18,10 @@ class Step:
         self.name, self.part, self.place = name, "", ""
         self.begin, self.next = time.monotonic(), FIRST
 
-    def due(self):
+    def due(self, force=False):
         """The line that has to be said now, or None."""
         seconds = time.monotonic() - self.begin
-        if seconds < self.next:
+        if not force and seconds < self.next:
             return None
         self.next = seconds + EVERY
         where = ", ".join(x for x in (self.part, self.place) if x)
@@ -121,7 +121,7 @@ def paused():
 
 
 @contextmanager
-def told(look_every=1.0):
+def told(look_every=1.0, interval=None):
     """While this runs, the lines are said."""
     global _told, _watcher
     over, _told = threading.Event(), True
@@ -130,9 +130,12 @@ def told(look_every=1.0):
     def watch():
         nonlocal closed
         try:
+            last = time.monotonic()
             while not over.wait(look_every):
-                if _step.name and (line := _step.due()):
+                force = interval is not None and time.monotonic() - last >= interval
+                if _step.name and (line := _step.due(force)):
                     say(line)
+                    last = time.monotonic()
         except BrokenPipeError as error:
             closed = error
 

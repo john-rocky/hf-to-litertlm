@@ -40,11 +40,11 @@ The new Qwen3.5-0.8B file started from the page's file for a CPU. For a GPU, its
 
 ## Which files it takes
 
-`look` tells you for your file. By kind:
+`look` tells you for yours:
 
 - **Text models**, such as MiniCPM5 1B and 2B, Granite 4.2 3B and 8B, G9v3-3B, K2 Horizon 7B and Qwen 3.5.
 - **Most GPU files of LFM2.5 and LFM3, and some models with a sliding window**, such as Phi-3-mini-4k. Few were checked, on a CPU. LFM2.5-VL-450M replied 1.05 times as fast (M4 Max, `--in-place`: the graph is edited, not rebuilt).
-- **Files with 2-bit weights, a mixture of experts or Mamba-2 layers**, such as Ternary-Bonsai-2-2B, MiniCPM5-15B-A2.5B, Qwen3-30B-A3B, Falcon-H1 and Granite 4.0 H. The last two need `--form mamba.step` with `file`. One file of each kind answered on a Mac's GPU. This page has no speeds for them.
+- **Files with 2-bit weights, a mixture of experts or Mamba-2 layers**, such as Ternary-Bonsai-2-2B, MiniCPM5-15B-A2.5B, Qwen3-30B-A3B, Falcon-H1 and Granite 4.0 H. The last two need `--form mamba.step` with `file`. One file of each kind answered on a Mac's GPU; no speeds here.
 - **Models that also take pictures or sound:** only the text part changes. No check uses a picture or a sound: try one.
 - **Little or nothing changes** in files with other layers, such as Gemma 3 and gpt-oss-120b. The large Nemotron 3 and 3.5 models have [a script of their own](../nemotron_h_fast/README.md).
 - **Not taken:** most Gemma 4 files, files compiled for one chip, and files without a text model, such as text-to-speech.
@@ -55,16 +55,16 @@ The new Qwen3.5-0.8B file started from the page's file for a CPU. For a GPU, its
 
 Of models that see or hear, such as Ministral 3, Qwen 3.5, Qwen3-VL, MiniCPM-V 4.7 and MiniCPM-o 5.5, `model` writes the text part alone.
 
-It takes three kinds with [a mixture of experts](EXPERTS.md#which-models-it-takes). For other kinds it says why not. In the new file, prompt and reply share up to 4,096 tokens; `--context` changes that.
+It takes three kinds with [a mixture of experts](EXPERTS.md#which-models-it-takes). For others it says why not. In the new file, prompt and reply share up to 4,096 tokens; `--context` changes that.
 
 ## Before you use the new file
 
 - For an Android phone, add `--path opencl` to the `file` command. For a CPU, add `--path cpu` and time with `--backend cpu`. Time both files on the machine they are for.
-- If a large model runs out of memory on a phone, try `--prompt-lengths 256` with `model` or `file`, before adding a draft model. The new file reads 256 tokens at a time, like the phone file of [SmolSwarm-9B](https://huggingface.co/litert-community/SmolSwarm-9B). A short question takes as long as one of 256 tokens. We did not measure the saving.
+- For long chats, or when a large model runs out of memory on a phone, see [Less memory](MEMORY.md).
 - LiteRT-LM 0.20.0 or later opens most new files. Files with experts need 0.21.0; so do LFM3 files on a GPU, and files from `model` with a context above 4,096. `look` and `file` print the oldest version that opens yours.
 - After a model's thought, LiteRT-LM 0.21.0 can end a message with the error `The new rendered string ...`, even with thinking off. A file from this version of `model` avoids this, or `model` says that it cannot. Otherwise, create the conversation in Python with `filter_channel_content_from_kv_cache=False`, or, if the file has a Hugging Face tokenizer, try `--form text.original --original MODEL`.
 - With some files, LiteRT-LM 0.21.0 stops when a paragraph begins with an emoji: `INTERNAL: Stable text shrunk compared to released.` `look` names this fault, and `file` mends it where it can.
-- Time both files again after a LiteRT-LM update: the new steps were chosen with 0.21.0.
+- After a LiteRT-LM update, time both files again: the steps were chosen with 0.21.0.
 
 `file` compares the weights of both files and then runs both on your CPU. Their scores for the next token have to agree to about one part in ten thousand, and the new file has to do small tasks as well as the old one. A long reply can still take other words at some point. Some files run only on a GPU: the CPU then compares numbers, and only a GPU can answer.
 
@@ -75,20 +75,22 @@ With `--gpu`, `file`, `test` and `draft` also run the check on your GPU. Without
 | | |
 |---|---|
 | `look FILE` | what would change. `FILE` can be an https address, and `--why` gives the reasons |
+| `sixteen FILE` | tries 16-bit numbers on a CPU: ok, failed or cannot tell |
 | `file OLD NEW` | writes the faster file and checks it |
 | `test OLD NEW` | checks a new file again; `OLD` can also be the original model's folder |
 | `model MODEL NEW --bits 4` | writes a file with 4 bits (or 8) from the original model, a folder or its name on Hugging Face: [which models](#from-the-original-model). With `--rounding text`: [smaller](SMALLER.md) |
+| `choose MODEL NEW` | [looks for a smaller 4-bit file](CHOOSE.md) that answers about as well, for hours |
 | `tune OLD NEW --original MODEL` | lets a 4-bit file learn from the original model: [when it lost answers](TUNE.md) |
-| `draft OLD DRAFTER NEW` | puts a draft model into a file: [when it pays](DRAFTS.md) |
+| `draft OLD DRAFTER NEW` | puts a draft model, or `copy`, into a file: [when it pays](DRAFTS.md) |
 | `ask`, `compare` | does a file still answer as many questions right? [How to count](SMALLER.md#before-the-new-file-replaces-another) |
 | `pieces`, `read`, `compare` | has a file lost a language, or the thread in a longer text? [How to look](LANGUAGES.md) |
-| `replace OLD NEW OUT` | when `NEW` takes the name of a published file with the same main graph and chat template: `OUT` is `NEW`, and a broken-off download of `OLD` can go on with it |
+| `replace OLD NEW OUT` | when `NEW` takes the name of a published file with the same main graph and chat template: `OUT` holds `NEW`, laid out so that a broken-off download of `OLD` can go on with it |
 
 Rarely needed options of `file`:
 
 - `--form head.int4 --original MODEL`: the output matrix in 4 bits, made again from the original weights; answers can change.
 - `--form text.original --original MODEL`: the chat template, stop tokens, sampling settings and tokenizer that the author publishes today. Graph and weights stay. `--template FILE` takes another template.
-- `--form activations.fp16 --gpu`: 16-bit floats, for a file that asks for 32-bit ones. Where its answers go wrong, try `--form activations.fp16_fp32_accum --gpu`: sums stay in 32 bits (LiteRT-LM 0.21.0).
+- `--form activations.fp16 --gpu`: 16-bit floats, for a file that asks for 32-bit ones. For more than 4,096 tokens, or if answers go wrong, `--form activations.fp16_fp32_accum --gpu` keeps sums in 32 bits (LiteRT-LM 0.21.0). Both run `sixteen` first.
 
 | Exit code | |
 |---|---|
@@ -98,7 +100,7 @@ Rarely needed options of `file`:
 | 3 | not a model for this tool, or nothing in it that it can change; from `replace`: the new file needs another name. No model is written |
 | 4 | a fault of this tool |
 
-`compare` has its own, for [right answers](SMALLER.md#before-the-new-file-replaces-another) and [languages](LANGUAGES.md). With uv, write `uv run` where a printed command says `python`. `look` and `test` take `--json`; `file`, `model`, `draft`, `compare` and `replace` take it with a file name.
+`compare` has its own, for [right answers](SMALLER.md#before-the-new-file-replaces-another) and [languages](LANGUAGES.md). With uv, write `uv run` where a printed command says `python`. `look`, `sixteen` and `test` take `--json`; `file`, `model`, `choose`, `draft`, `compare` and `replace` take it with a file name.
 
 ## Other pages
 

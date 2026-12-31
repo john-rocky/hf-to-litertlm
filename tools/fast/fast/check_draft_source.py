@@ -13,7 +13,7 @@ from .forms import version
 from .passes import Looped
 from .roles import own_axes
 from .recurrent import token_blocks
-from .given import opened
+from .given import by_itself, opened
 
 # The order of rows in a joined projection. A bias has one number per row.
 PARTS = dict(qkv=("q", "k", "v"), gu=("gate", "up"), qkv_bias=("q_bias", "k_bias", "v_bias"),
@@ -304,7 +304,6 @@ def executor(before, after, graph, original=None):
     require(a.max_history_size == b.max_history_size, "ExecutorMetadata changed max_history_size")
     require(a.attention_mask_settings == b.attention_mask_settings, "ExecutorMetadata changed the attention settings")
     if original is not None and opened(original) != original:
-        require(slots == opened(original), "verify did not use the runtime context length")
         for state in a.state_buffers:
             if state.maximum_sequence_length == original and state.type in (metadata.StateBuffer.TYPE_GLOBAL_KEY_CACHE, metadata.StateBuffer.TYPE_GLOBAL_VALUE_CACHE):
                 state.maximum_sequence_length = slots
@@ -334,6 +333,8 @@ def compare_notes(old, new, path):
     w = int(sub.tensors[g.ports("verify")[0]["tokens"]].shape[-1])
     names = {t.name for t in sub.tensors}
     kind = "look_ahead" if b"look.h" in names else "dflash2" if b"draft.state" in names else "dspark" if b"draft.w1" in names else "dflash"
+    if not any(n.startswith((b"look.", b"draft.")) for n in names):
+        kind = "copy"
     attention = [o for o in sub.operators if g.name(o) == "odml.sdpa_transposed"]
     # With two products the remaining attention may be a single short block, or absent for look-ahead.
     split = len({o.inputs[1] for o in attention}) < len(attention)
@@ -348,12 +349,18 @@ def compare_notes(old, new, path):
 
 def compare_sections(old, new, original=None):
     before, after = old.others(), new.others()
+    variable = original is not None and opened(original) != original
     require(before.keys() == after.keys(), "the tokenizer or metadata sections changed")
+    if variable:
+        asked = next((metadata.LlmMetadata.FromString(data.tobytes()).max_num_tokens for (kind, *_), data in before.items() if kind == "LlmMetadataProto"), 0)
+        require(new.decoder.slots() == by_itself(original, asked), "verify did not use the runtime context length")
     for key, value in before.items():
         kind, a, b = key[0], value.tobytes(), after[key].tobytes()
         if kind == "LlmMetadataProto":
             x, y = (metadata.LlmMetadata.FromString(data) for data in (a, b))
-            # The only permitted LlmMetadata edit is the minimum version for verify.
+            if variable and x.max_num_tokens > new.decoder.slots():
+                x.max_num_tokens = new.decoder.slots()
+            require(x.max_num_tokens == y.max_num_tokens, "Wrong max_num_tokens for the draft graph. Keep OLD and rebuild the file.")
             if not x.min_runtime_version or version(x.min_runtime_version) < version("0.21.0"):
                 x.min_runtime_version = "0.21.0"
             require(x.min_runtime_version == y.min_runtime_version, "wrong min_runtime_version for verify")
@@ -373,7 +380,7 @@ def compare(path, new, backend, prepared):
         old = File(path)
         language = Language(old) if old.passes else read_lm.read(path)
         count = compare_weights(old, new, language)
-        compare_sections(old, new, old.decoder.slots() if repacked(language) else None)
+        compare_sections(old, new, old.decoder.slots())
         drafts, vocab = compare_notes(old, new, backend)
         packed(new, vocab, drafts)
     except (Refused, Unusable, DecodeError, KeyError, IndexError, ValueError) as why:

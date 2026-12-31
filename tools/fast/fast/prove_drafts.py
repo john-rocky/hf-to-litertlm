@@ -36,10 +36,11 @@ FIRST, SECOND = 11, 5  # tokens of the two prompts
 FAR = 300  # so many slots are filled by the plain decoder, one token after the other, to see the end of the cache
 STATES = 3e-6  # the step kernel divides by sqrt(128), the plain decoder uses the stored 32-bit factor
 PASSES = 100 * LIMIT  # a reply is many passes long, and each reads what the ones before have rounded
+LET_THROUGH = 10 * PASSING  # the same for such norms: 42 layers came to 1.1e-7, and one gain that is off by the smallest step of 16 bits to 6e-4
 
 
 def tolerance(c):
-    return STATES if c.linear_heads else PASSING if c.passing_norm else PASSES
+    return STATES if c.linear_heads else LET_THROUGH if c.passing_norm else PASSES
 
 
 def block_rows(d, count):
@@ -51,6 +52,8 @@ def block_rows(d, count):
 def stand_ins(weights, drafter):
     """`weights`, the stand-ins for the language model, with those for the draft model beside them."""
     d, c, found = drafter, drafter.config, copy(weights)
+    if d.kind == "copy":
+        return found
     found.low = found.low | multipliers(d)
     if d.kind == "look_ahead":
         found.shapes, found.made = weights.shapes | look_shapes(c), dict(weights.made)
@@ -192,7 +195,8 @@ class Reply:
             if i in self.history:
                 self.history[i] = made[0][1:], made[-1]
         self.scores.append(made[0])
-        self.taps.append(np.concatenate([found[i][0] for i in self.wanted]))
+        if self.wanted:
+            self.taps.append(np.concatenate([found[i][0] for i in self.wanted]))
 
     def prefix(self):
         """A snapshot for the next prompt. read replaces history entries and writes new KV rows."""
@@ -213,8 +217,9 @@ class Passes:
 
     def __init__(self, model, prompt, config, drafter, drafts, weights, prefixes=None):
         self.model, self.prompt, self.c, self.d, self.drafts, self.weights = model, prompt, config, drafter, drafts, weights
+        self.prefill = model
         self.stand_in, self.w, self.worst = stand_in_by_name(weights), drafts + 1, 0.0
-        self.plainly = None if drafter.kind == "look_ahead" else Plainly(drafter, drafts, weights)
+        self.plainly = None if drafter.kind in ("look_ahead", "copy") else Plainly(drafter, drafts, weights)
         self.random = np.random.default_rng(5)
         self.prefixes = prefixes
         self.caches = {}
@@ -227,7 +232,11 @@ class Passes:
                     if model.unsure.get(shape[axis]) == config.cache:
                         shape[axis] = config.cache
                 self.caches[name] = np.zeros(shape)
-        self.second = FIRST + (6 + self.w * (self.w + 1) // 2 if config.parts else 3 * self.w + 9)  # where the second prompt begins
+        # Leave room for the second prompt, a full verifier block and a plain step after two accepted tokens.
+        if config.parts:
+            self.second = FIRST + 6 + self.w * (self.w + 1) // 2
+        else:
+            self.second = min(FIRST + 3 * self.w + 9, config.cache - SECOND - max(self.w, 3))
         self.compared = False
         self.last = config.cache if config.cache <= FAR else 0
         self.write()
@@ -260,7 +269,8 @@ class Passes:
 
     def call(self, name, tokens, at, real):
         """Runs a graph on `tokens`, of which `real` are no padding, and leaves the caches as it does."""
-        signature, seen, t = self.model.signature(name), {}, len(tokens)
+        reader = self.prefill if name.startswith("prefill_") else self.model
+        signature, seen, t = reader.signature(name), {}, len(tokens)
         places, mask = prove_verify.positions(at, real, t, self.c.cache)
         given = {
             "tokens": np.array(tokens),
@@ -317,6 +327,8 @@ class Passes:
             self.advance(at + 1)
             given, end = [tokens[at]], at + 1
         elif name == "verify":
+            if at + self.w > c.cache:
+                raise Refused("The context is too short to check this many drafts. Choose fewer drafts or a larger context.")
             end, real = at + right + 1, self.w
             self.advance(end)
             others = [int(x) for x in self.random.integers(0, c.vocab, self.drafts - right)]
@@ -324,7 +336,7 @@ class Passes:
                 others[0] = (int(self.reply.scores[end - 1].argmax()) + 1) % c.vocab
             given = tokens[at:end] + others
         else:
-            room = len_of(self.model.signature(name))
+            room = len_of(self.prefill.signature(name))
             real = min(room, (FIRST if at < FIRST else self.second + SECOND) - at)
             end = at + real
             self.advance(end)
@@ -341,7 +353,11 @@ class Passes:
             self.same("The scores", name, at, out["logits"].reshape(-1, c.vocab)[: end - at], np.stack(reply.scores[at:end]))
         if c.parts:
             self.context_rows(name, at, end, out)
-        if self.pairs:
+        if self.d.kind == "copy":
+            from .prove_copy import compare
+
+            compare(self, name, at, end, out)
+        elif self.pairs:
             self.pairs.compare(name, at, end, given, out)
         elif name == "verify" and at + self.w + block_rows(self.d, self.drafts) <= c.cache:
             self.next_drafts(at, end, out)
@@ -389,7 +405,7 @@ class Passes:
         while p < self.second:
             p = self.one("verify", p, min(self.drafts, self.second - p - 1))
         # The cache update writes the padding too. A graph too wide here already ran at zero.
-        if p + len_of(self.model.signature(self.prompt)) <= self.c.cache:
+        if p == self.second and p + len_of(self.prefill.signature(self.prompt)) <= self.c.cache:
             p = self.one(self.prompt, p)
         while p < self.second + SECOND:
             p = self.one("decode", p)
@@ -402,7 +418,9 @@ class Passes:
 
     def begin_with(self, model, prompt):
         """The first prompt once more, in the prompt graph of `model` with this name."""
-        self.model, self.caches = model, {name: np.zeros_like(x) for name, x in self.caches.items()}
+        self.prefill, self.caches = model, {name: np.zeros_like(x) for name, x in self.caches.items()}
+        if self.d.kind != "copy":
+            self.model = model
         self.random = np.random.default_rng(5)
         self.write()
         self.prompt = prompt
@@ -462,6 +480,8 @@ def owners(signature, c, d):
         if op.kind == "EMBEDDING_LOOKUP" and op.inputs[1].name in (WEIGHT + "embed", WEIGHT + "head"):
             lookups += 1
             embedding = d.kind == "look_ahead"
+        if d.kind == "copy" and op.kind == "odml.cache_update" and op.inputs[3] is signature.inputs[f"kv_cache_k_{c.layers}"]:
+            configs[op] = own
         if lookups > 1:
             configs[op] = own
         elif any(t in context or t.name == WEIGHT + "draft.fc" for t in op.inputs if t is not None):
@@ -540,7 +560,8 @@ def prove_drafts(graph, config, drafter, drafts, weights):
             weights.made.update({name: weight(name) for name in weights.shapes if not name.startswith("d")})
         else:
             weights = weights.quiet(c)
-        weights.low.update(multipliers(drafter))
+        if drafter.kind != "copy":
+            weights.low.update(multipliers(drafter))
         for i in c.conv_layers:
             if not c.parts and c.log_rate:
                 weights.made[f"{i}.rate"] = -np.exp(weights(f"{i}.a_log"))
@@ -555,7 +576,8 @@ def prove_drafts(graph, config, drafter, drafts, weights):
         # these prompts only. Keep one initial text, never a graph result.
         worst, compared, prefixes = 0.0, False, {} if len(prompts) > 1 else None
         for n in prompts:
-            sizes = short_cache(c, max(SHORT, n))
+            # Copy needs the full cache because its history slice keeps the original length.
+            sizes = {} if drafter.kind == "copy" else short_cache(c, max(SHORT, n))
             if sizes and sizes[c.cache] < needed:
                 sizes = {}
             # The selector's group numbers look exactly like a list of cache slots.
@@ -588,10 +610,16 @@ def prove_drafts(graph, config, drafter, drafts, weights):
     beside = sizes_beside(drafter, drafts)
     if c.cache in beside or any(isinstance(n, Unsure) for n in sizes.values()):
         sizes = {}  # the length of the cache is another size as well
+    if drafter.kind == "copy" and sizes:
+        sizes[c.cache + 2] = sizes[c.cache] + 2
     models = {n: shortened(source, sizes, n, prompts, c, beside) for n in prompts}
     if any(len_of(model.signature(f"prefill_{n}")) > SHORT for n, model in models.items()):  # one that keeps its length needs the room of the long cache
         sizes, models = {}, dict.fromkeys(prompts, Model(source))
     passes = Passes(models[first], f"prefill_{first}", replace(c, cache=sizes.get(c.cache, c.cache)), drafter, drafts, weights)
+    if drafter.kind == "copy":
+        # A prompt length times its head count can equal the cache length.
+        # The shifted history slices in verify always use the cache length.
+        passes.model = Model(source, sizes=sizes)
     passes.all_of_them()
     for n in prompts:
         if n != first:

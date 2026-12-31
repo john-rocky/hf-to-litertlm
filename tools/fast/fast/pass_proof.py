@@ -65,10 +65,12 @@ def prove(graph, c, weights):
             return previous[key][0].copy() if key in previous else np.zeros(call.inputs[key].shape[1:])
 
         def keys(j, q=None):
-            return cached(f"kv_cache_k_{j}")
+            x = cached(f"kv_cache_k_{j}")
+            return x * c.kv_scales[j][0] if c.kv_scales else x
 
         def values(j):
-            return cached(f"kv_cache_v_{j}").swapaxes(1, 2)
+            x = cached(f"kv_cache_v_{j}").swapaxes(1, 2)
+            return x * c.kv_scales[j][1] if c.kv_scales else x
 
         def history(j):
             return tuple(cached(k) for k in c.states(j))
@@ -104,6 +106,8 @@ def prove(graph, c, weights):
                 if np.any(x[:, start+n:]) or start and not np.array_equal(x[:, :start], prior[:, :start]):
                     raise Refused(f"{name} changes a slot outside the prompt in {key}.")
                 x = x[:, slots]
+                if c.kv_scales:
+                    x = x.astype("f8") * c.kv_scales[int(key.rsplit("_", 1)[1])][values_first]
             gap = difference(x, expected.pop(key))
             if not gap <= 3e-6:
                 raise Differs(f"{name} and the reference differ in {key} by {gap:.2g}.", gap)

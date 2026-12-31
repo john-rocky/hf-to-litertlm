@@ -75,8 +75,13 @@ class Restored:
                 op.inputs[0] = x
             if not intermediate(out):
                 continue
-            require(kind == LOOKUP and len(op.inputs) == 2, "a factor behind an operator other than a lookup")
+            rows = kind == PRODUCT
+            require(rows or kind == LOOKUP and len(op.inputs) == 2, "a factor behind an unknown operator")
             i = int(op.inputs[1])
+            if rows:
+                require(op not in powers.get(i, {}), "two lifts of one product")
+                width = int(sub.tensors[i].shape[0])
+                require(width > 0 and sub.tensors[out].shape[-1] == width, "the width of a product")
             steps, chain = [], []
             while intermediate(out):
                 require(uses[out] == 1 and out not in private and len(steps) < 3, "the use of a lifted result")
@@ -88,14 +93,18 @@ class Restored:
                 scalar = int(step.inputs[1])
                 require(0 <= scalar < len(sub.tensors), "the factor of a lifted result")
                 private.add(scalar)
-                steps.append(self._step(step, sub.tensors[scalar]))
+                steps.append(self._step(step, sub.tensors[scalar], width if rows else None))
                 out = int(step.outputs[0])
             require(0 <= out < len(sub.tensors), "the end of a lifted product")
             for t in chain:
                 same_shape(t, sub.tensors[out])
             require([name for name, _ in steps] in (["MUL"], ["MUL", "MINIMUM", "MUL"]), "the steps behind a lifted matrix")
-            k = sum(-int(np.log2(x)) for name, x in steps if name == "MUL")
-            require((k > 14) == (len(steps) == 3), "the split of the power of two")
+            if rows:
+                require(len(steps) == 1, "the row factors")
+                k = -np.log2(steps[0][1]).astype(int)[:, None]
+            else:
+                k = sum(-int(np.log2(x)) for name, x in steps if name == "MUL")
+                require((k > 14) == (len(steps) == 3), "the split of the power of two")
             powers.setdefault(i, {})[op] = k, steps
             op.outputs = np.array([out], "<i4")
 
@@ -118,8 +127,11 @@ class Restored:
             require(live.any() and LINE <= s[live].min() < 2 * LINE, "the smallest power needed by this matrix")
             largest = float((s.astype("f8") * top).max())
             require(largest <= precision.LARGEST and s.max() <= precision.LARGEST, "the range of 16 bits")
+            if isinstance(k, np.ndarray):
+                require(block is None and k.max() == lift.ROW_POWER and np.all((k == 0) | (live & (s < 2 * LINE))),
+                        "the smallest power needed by each row")
             for power, steps in uses_of_matrix.values():
-                require(power == k, "different factors for one matrix")
+                require(np.array_equal(power, k), "different factors for one matrix")
                 if len(steps) == 3:
                     require(largest * steps[0][1] < steps[1][1] / 2, "a MINIMUM that a value can reach")
             if block is None:
@@ -148,17 +160,23 @@ class Restored:
             links.extend(i for _, _, i in scale_tensors(t))
         require(all(-1 <= i < n for i in links), "another use of an intermediate result")
 
-    def _step(self, step, scalar):
+    def _step(self, step, scalar, width=None):
         name = self.graph.codes[step.opcodeIndex]
         code = self.model.operatorCodes[step.opcodeIndex]
         require(code.version == 1 and not code.customCode and not step.builtinOptions2 and not len(listed(step.customOptions))
                 and not len(listed(step.intermediates)) and not len(listed(step.mutatingVariableInputs)), "the added operator")
         self.codes.add(step.opcodeIndex)
+        shape = list(listed(scalar.shape))
         require(scalar.type == TYPE.FLOAT32 and not (scalar.externalBuffer or scalar.isVariable or scalar.sparsity or scalar.quantization)
-                and all(n == 1 for n in listed(scalar.shape)) and scalar.buffer, "a constant factor")
+                and (shape == [width] if width else all(n == 1 for n in shape)) and scalar.buffer, "a constant factor")
         self.buffers.add(scalar.buffer)
         p = lift.place(self.graph, scalar)
-        require(p and p.count == 4, "a constant factor")
+        require(p and p.count == 4 * (width or 1), "a constant factor")
+        if width:
+            values = np.frombuffer(p.source.read(p.at, p.count), "<f4")
+            require(name == "MUL" and isinstance(step.builtinOptions, tfl.MulOptionsT) and not step.builtinOptions.fusedActivationFunction
+                    and np.all((values >= 2.**-lift.ROW_POWER) & (values <= 1) & (np.frexp(values)[0] == .5)), "the row factors")
+            return name, values
         value = float(np.frombuffer(p.source.read(p.at, 4), "<f4")[0])
         if name == "MUL":
             require(isinstance(step.builtinOptions, tfl.MulOptionsT) and not step.builtinOptions.fusedActivationFunction

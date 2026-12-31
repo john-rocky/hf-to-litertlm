@@ -111,6 +111,10 @@ def check(model, front=None, container=None):
             padding.add(token)
     calls = {name: model.signature(name) for name in model.signature_names}
     copied = {name: last_token(call, padding) | {o for part in branches(call) for o in part.operators} for name, call in calls.items()}
+    for name, call in calls.items():  # an 8-bit cache is rounded inside its operators
+        for o in call.graph.operators:
+            if o.kind in ("odml.cache_update", "odml.sdpa_transposed", "odml.runtime_bmm") and any(t.type == "INT8" for t in o.inputs):
+                copied[name].update(s for s in model.graph(o.body).operators if s.kind in ("QUANTIZE", "DEQUANTIZE"))
     for name, call in calls.items():
         flow = Flow(call)
         if padding is not None:

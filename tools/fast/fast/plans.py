@@ -76,11 +76,13 @@ def plan_for(where, switches=(), path=None, runtime=None, head=False, preview=Fa
     return plan
 
 
-def graph_plan(where, switches, path, runtime, head, preview, in_place, lengths=None):
+def graph_plan(where, switches, path, runtime, head, preview, in_place, lengths=None, *, for_check=False):
     if in_place:
-        return InPlace(where, ASKED, [name.rpartition(":")[2] for name in switches], head, path=path, runtime=runtime)
+        if lengths:
+            raise BadLengths("--prompt-lengths needs a decoder rewrite, so omit --in-place.")
+        return InPlace(where, ASKED, [name.rpartition(":")[2] for name in switches], head, path=path, runtime=runtime, for_check=for_check)
     try:
-        plan = Whole(where, switches, path, runtime, preview=preview, lengths=lengths)
+        plan = Whole(where, switches, path, runtime, preview=preview, lengths=lengths, for_check=for_check)
     except (SizeError, lift.Unsafe):
         raise
     except Refused as why:
@@ -92,19 +94,19 @@ def graph_plan(where, switches, path, runtime, head, preview, in_place, lengths=
         if set(in_place) - forms_in_place():  # a form of the layers was asked for, and that needs the whole model
             raise
         try:
-            return InPlace(where, why, in_place, head, path=path, runtime=runtime)
+            return InPlace(where, why, in_place, head, path=path, runtime=runtime, for_check=for_check)
         except lift.Unsafe:
             raise
         except Refused as also:
             if isinstance(why, ProofError):
                 raise why from None
-            if str(why) == HAS_BLOCK and not switches and (own := finished(where, path, runtime)):
+            if str(why) == HAS_BLOCK and not switches and (own := finished(where, path, runtime, for_check=for_check)):
                 return own
             if not isinstance(why, ByName) and set(in_place) - precision.NOTES.keys() - {BLOCK}:  # say why the requested edit failed
                 raise
             kind = ByName if isinstance(why, ByName) else Refused
             raise kind(str(why) if str(why) == str(also) else f"{why} {also}") from None
-    return plan if switches or plan.automatic_block or plan.old.config.mamba_heads else as_written(plan, where, path, runtime, lengths=lengths)
+    return plan if switches or plan.automatic_block or plan.old.config.mamba_heads else as_written(plan, where, path, runtime, lengths=lengths, for_check=for_check)
 
 
 def as_written(plan, where, path, runtime, **more):
@@ -116,10 +118,11 @@ def as_written(plan, where, path, runtime, **more):
     return plan
 
 
-def finished(where, path, runtime):
+def finished(where, path, runtime, *, for_check=False):
     """The plan for a file that is in the form of this tool already, or None."""
     try:
-        plan = as_written(Whole(where, (), path, runtime, anyway=True), where, path, runtime, anyway=True)
+        plan = as_written(Whole(where, (), path, runtime, anyway=True, for_check=for_check),
+                          where, path, runtime, anyway=True, for_check=for_check)
     except Refused:
         return None
     return plan if plan.stays else None
@@ -225,14 +228,14 @@ class TokenizerOnly(CopySections):
 
 
 class InPlace:
-    def __init__(self, where, why, forms=(), head=False, path=None, runtime=None):
+    def __init__(self, where, why, forms=(), head=False, path=None, runtime=None, *, for_check=False):
         from .inplace import plan_edits
 
         progress.step("planning the edits in place")
         precision.requested(forms, runtime)
         self.why, self.container, self.asked_for = str(why), Container(where), list(forms)
         self.by_name = isinstance(why, ByName)
-        self.plan = plan_edits(self.container, forms, head=head, path=path)
+        self.plan = plan_edits(self.container, forms, head=head, path=path, for_check=for_check)
         if chose_lengths(self.container.system):
             self.requested_lengths = [call.tokens for name, call in self.plan.skim.signatures.items() if name.startswith("prefill_")]
         self.lines = self.plan.lines
@@ -297,6 +300,8 @@ class InPlace:
         return self.container.source.size + PAGE
 
     def write(self, path, origin={}):
+        if self.plan.for_check:
+            raise Refused("The graph has not been proved.")
         progress.step("checking the old file hashes")
         self.hashes_checked = self.container.check_hashes()
         progress.step("writing the new file")

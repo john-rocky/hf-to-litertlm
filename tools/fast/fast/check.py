@@ -122,7 +122,7 @@ def _test(old, new, gpu, threads, tell, checks, change=None, *, output_name=None
     """(exit code, verdict). Every line goes to `tell` and to `checks`."""
     if missing := [package for module, package in NEEDS.items() if importlib.util.find_spec(module) is None]:
         return UNUSABLE, f"The test needs the released runtime: pip install {' '.join(missing)}"
-    from . import precision
+    from . import copy_file, precision
     from .check_advice import advised, for_test
     from .check_file import File, Refused, Unusable
     from .check_opens import NOW, OPENED, ran_on_gpu
@@ -151,7 +151,7 @@ def _test(old, new, gpu, threads, tell, checks, change=None, *, output_name=None
             if message := draft_layout(Container(new)):
                 checks.append({"name": "kernels", "passed": False, "sentence": message, "seconds": 0})
                 return FAILED, message
-        if not change and not answers_only and "verify" in files[-1].decoder.signatures and (from_checkpoint or "verify" not in files[0].decoder.signatures):
+        if not change and not answers_only and "verify" in files[-1].decoder.signatures and (from_checkpoint or "verify" not in files[0].decoder.signatures and not copy_file.description(new)):
             return UNSUPPORTED, (f"{name_in_verdict} has a draft model, and test compares decoders without one. "
                                  "Run draft again on the base file with a new output name to check weights, graphs and replies.")
         begin = time.monotonic()
@@ -166,6 +166,8 @@ def _test(old, new, gpu, threads, tell, checks, change=None, *, output_name=None
         elif answers_only:
             # The writer has already compared every copied section, including the graphs.
             lines, only_a_gpu = functools.partial(_answer_lines, *files), files[1].only_on_a_gpu
+        elif not change and "verify" in files[1].decoder.signatures and copy_file.description(new):
+            lines, only_a_gpu = functools.partial(copy_file.lines, *files), files[1].only_on_a_gpu
         elif not change and any(f.half_products for f in files):
             lines, only_a_gpu = functools.partial(_lines, *files), False
         elif change:
@@ -252,6 +254,9 @@ def _test(old, new, gpu, threads, tell, checks, change=None, *, output_name=None
         return (PASSED if skipped else NEEDS_GPU), verdict
     if only_a_gpu and not ran.get("gpu"):
         return NEEDS_GPU, f"Not finished: CPU checks cannot verify this edit on a GPU. On the target GPU, run {test_command(old, new, change.original if change else None, gpu=True)}"
+    if "old" in ran.get("replies", {}):
+        where = "the GPU" if restricted else "a CPU and the GPU" if ran.get("gpu") else "a CPU"
+        return PASSED, f"Passed on {where}. Compared {old} without drafts against {name_in_verdict} with drafts off and on."
     if restricted:
         return PASSED, f"Passed on the GPU of this machine ({ran['adapter']['name']})."
     if ran.get("gpu"):

@@ -141,6 +141,11 @@ def of_a_file(a, sha256, source=None):
 def of_a_model(a, source):
     """For the command `model`, before its plan settles the scales matrix by matrix."""
     words = ["model", "--bits", a.bits]
+    if getattr(a, "kv_cache", None):
+        words += ["--kv-cache", a.kv_cache]
+        if a.rounding == "plain":
+            from .text_inputs import SAMPLE
+            words.append(f"(sample text, sha256 {digest_of(SAMPLE)[:12]})")
     if a.bits == 4:
         scales = ["--spread"] if a.scales == "spread" else [*(["--spread"] if a.spread else []), "--scales", a.scales]
         words += ["--rounding", a.rounding, *scales, *(["--output-scales", a.output_scales] if a.output_scales else []), "--output-bits", a.output_bits, "--table", a.table]

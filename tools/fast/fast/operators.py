@@ -194,17 +194,28 @@ def qkv_norm_rope(g, row, positions, c, q_scale, rotated, gains):
 # Cache and attention
 
 
+def write_cache(b, old, new, at):
+    steps = b.sub.tensors[old].quantization.scale
+    if not steps:
+        return b.update(old, new, at)
+    codes = b.cache_scale(b.each(OP.QUANTIZE, new), steps[0])
+    return b.cache_scale(b.update(old, codes, at), steps[0])
+
+
 def cache_update(g, k, v, live, k_cache, v_cache, k_at, v_at):
     """Writes k [1, J, T, D] into the cache [1, J, C, D], and v, transposed, into the cache [1, J, D, C]."""
     _, j, slots, d = g.shapes[k_cache]
     one_token = g.shapes[k][2] == 1
 
     def body(b, k, v, live, k_cache, v_cache, k_at, v_at):
-        k = b.update(k_cache, k, k_at)
+        k = write_cache(b, k_cache, k, k_at)
         v = b.reshape(v, [1, j, d, 1]) if one_token else b.transpose(v, [0, 1, 3, 2])
-        return [k, b.update(v_cache, v, v_at)]
+        return [k, write_cache(b, v_cache, v, v_at)]
 
     attributes = {"cache_size": slots, "head_size": d, "is_ring_buffer": False, "kv_cache_batch_size": j}
+    scales = g.sub.tensors[k_cache].quantization.scale
+    if scales:
+        attributes.update(scale_k=scales[0], scale_v=g.sub.tensors[v_cache].quantization.scale[0])
     inputs = [k, v, live, k_cache, v_cache, k_at, v_at]
     return g.composite("odml.cache_update", inputs, [g.shapes[k_cache], g.shapes[v_cache]], attributes, body)
 
@@ -240,6 +251,7 @@ def sdpa(g, q, k, v, mask, live, causal):
     for all heads a GPU would take these rows for the tokens of a prompt."""
 
     def body(b, q, k, v, mask, live):
+        k, v = b.unpack_cache(k), b.unpack_cache(v)
         s, j = b.shapes[q], b.shapes[k][1]
         group = s[1] // j
         q, mask = b.reshape(q, [1, j, group * s[2], s[3]]), mask_rows(b, mask, group)
@@ -254,7 +266,7 @@ def runtime_bmm(g, a, cache, live, values):
     """a times the transposed cache of k, or, with `values`, of v. A kernel stops at the last used slot; the body takes all of them."""
     attributes = {"is_global": True, "is_src": values, "rhs_cache_update": True}
     shape = g.shapes[a][:-1] + [g.shapes[cache][2]]
-    return g.composite("odml.runtime_bmm", [a, cache, live], [shape], attributes, lambda b, a, cache, live: [b.product(a, cache)])[0]
+    return g.composite("odml.runtime_bmm", [a, cache, live], [shape], attributes, lambda b, a, cache, live: [b.product(a, b.unpack_cache(cache))])[0]
 
 
 # Feed-forward

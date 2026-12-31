@@ -126,6 +126,8 @@ def _follow(prompt, decode, c, weights, stand_in, kernels, hidden, limit, in_hal
         found = one(decode, real, tokens, 1, {n: v for n, v in held.items() if n.startswith("kv_cache_")})
     keys = lambda i, q: cache(f"kv_cache_k_{i}", (1, c.kv_heads, c.cache, c.head_dim))()[0]
     values = lambda i: cache(f"kv_cache_v_{i}", (1, c.kv_heads, c.head_dim, c.cache))()[0].swapaxes(1, 2)
+    if c.kv_scales:
+        keys, values = initial.keys, initial.values
     if reference:
         layers, scores = reference
     else:
@@ -148,13 +150,15 @@ def _follow(prompt, decode, c, weights, stand_in, kernels, hidden, limit, in_hal
             for kind, expected in zip("kv", layers[i][3] if c.parallel_attention else layers[i], strict=True):
                 name = f"kv_cache_{kind}_{i}"
                 first = (keys(i, None) if kind == "k" else values(i))[:, :start]
-                first = half(first) if in_half else first
-                if mixed(prompt.graph) and not prompt.graph.model.copy_casts:
+                first = half(first) if in_half and not c.kv_scales else first
+                if not c.kv_scales and mixed(prompt.graph) and not prompt.graph.model.copy_casts:
                     first = first.astype("f4")
                 for outputs, at in ((held, real), (found, count)):
                     state = outputs[name][0]
                     if kind == "v":
                         state = state.swapaxes(1, 2)
+                    if c.kv_scales:
+                        state = state.astype("f8") * c.kv_scales[i][kind == "v"]
                     gap = apart(state[:, start : start + at], expected[:, :at])
                     if not np.array_equal(state[:, :start], first) or not gap <= limit:
                         raise Refused(f"The live slots of {name} are wrong after {at} tokens ({where}, difference {gap:.1e}).")

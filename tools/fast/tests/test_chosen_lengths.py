@@ -5,6 +5,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
@@ -21,11 +22,12 @@ from test_mamba import Mamba
 from test_nemotron import checkpoint
 from test_original import run_model, write_original
 
-from fast import metadata, model, pack, prompt_lengths, read_lm
+from fast import metadata, model, pack, plans, prompt_lengths, read_lm
 from fast.check_agreement import asked
 from fast.check_file import File
 from fast.check_logits import Comparison
 from fast.container import Container
+from fast.errors import Refused
 from fast.passes import needs_ynnpack
 from fast.prompt_graphs import sizes_of, tokens_with
 from fast.report import describe
@@ -277,6 +279,31 @@ class Chosen(Folder):
             text = cli("test", old, self.new, "--no-gpu", "--threads", 1, code=3)
             self.assertIn("test compares decoders without one", text)
             self.assertNotIn("FAILED", text)
+
+    def test_look_at_copy_with_chosen_lengths(self):
+        source = self.folder / "source.litertlm"
+        tiny_file.write_tiny_file(source, cache=64, prompts=(16, 4))
+        cli("file", source, self.old, "--threads", 1, "--no-test")
+        cli("draft", self.old, "copy", self.new, "--drafts", 3, "--threads", 1, "--no-test")
+        self.assertIn("drafts    copy", cli("look", self.new))
+        text = cli("look", self.new, "--prompt-lengths", 12, code=2)
+        self.assertIn("has a draft model already", text)
+        self.assertIn("then run draft", text)
+
+    def test_graph_plan_refuses_in_place_lengths(self):
+        with patch.object(plans, "InPlace") as edit:
+            with self.assertRaisesRegex(prompt_lengths.BadLengths, "omit --in-place"):
+                plans.graph_plan(self.old, [], None, None, False, False, True, [12], for_check=True)
+            edit.assert_not_called()
+
+    def test_already_fast_fallback_stays_check_only(self):
+        found = SimpleNamespace(signs_of_a_switch=[plans.COMPUTED], is_fast=False, looks_like=lambda names: True)
+        finished = SimpleNamespace(is_fast=True, stays=True)
+        with patch.object(plans, "Whole", side_effect=[Refused(plans.HAS_BLOCK), found, finished]) as whole, \
+                patch.object(plans, "InPlace", side_effect=Refused("Nothing to edit.")):
+            plan = plans.graph_plan(self.old, [], None, None, False, False, False, for_check=True)
+        self.assertIs(plan, finished)
+        self.assertEqual([call.kwargs.get("for_check") for call in whole.call_args_list], [True, True, True])
 
     def test_forms_that_copy_graphs(self):
         for what in ("expert routers", "operators in front"):

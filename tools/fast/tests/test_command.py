@@ -333,13 +333,53 @@ class Command(unittest.TestCase):
     def test_help(self):
         self.ends(0, "look", "--help")
         self.ends(0, "REPLIES.part, including after an input or runtime error", "--help")
-        for command in ("look", "file", "model", "test", "ask"):
+        for command in ("look", "file", "model", "test", "ask", "choose"):
             self.ends(0, f"{command} [-h]", command, "--help")
 
     def test_draft_and_reuse_help(self):
         for command, words in ((["--help"], "language model accepts proposals"),
                                (["model", "--help"], "same checkpoint, rounding and calibration tokens")):
             self.assertIn(words, " ".join(self.call(*command).stdout.split()))
+
+    def test_draft_calibration_help(self):
+        help_text = " ".join(self.call("draft", "--help").stdout.split())
+        self.assertIn("uses LiteRT-LM to tokenize samples", help_text)
+        self.assertIn("Copy needs no calibration.", help_text)
+
+    def test_numeric_draft_note(self):
+        from fast.container import Container
+        from fast.pack import write_sections
+
+        old = Container(self.old)
+        path = self.folder / "numeric.litertlm"
+        parts = []
+        for section in old.sections:
+            notes = dict(section.items)
+            if section.model_type.endswith("prefill_decode"):
+                notes["model_drafts"] = ("Int32", 3)
+            parts.append((section.number, notes, lambda s=section: [old.data(s)]))
+        write_sections(path, parts, old.system, old.version)
+        done = self.call("look", path, "--json")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        result = json.loads(done.stdout)
+        self.assertTrue(result["changed"])
+        self.assertNotIn("drafts", result)
+
+    def test_numeric_backend_note(self):
+        import tiny_file
+        from fast.check_file import File
+        from test_inplace import OddDecoder, weights_inside
+
+        source = self.folder / "apart.litertlm"
+        path = self.folder / "backend.litertlm"
+        with mock.patch.object(tiny_file, "_Decoder", OddDecoder):
+            write_tiny_file(source, cache=64, prompts=(16, 4))
+        weights_inside(source, path, notes={"backend_constraint": ("Int32", 3)})
+        with self.subTest("look"):
+            done = self.call("look", path, "--in-place", "--json")
+            self.assertEqual(done.returncode, 0, done.stderr)
+        with self.subTest("copy file reader"):
+            self.assertFalse(File(path).only_on_a_gpu)
 
     def test_the_new_file(self):
         self.assertEqual(self.written.returncode, 0, self.written.stdout + self.written.stderr)

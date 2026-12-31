@@ -81,6 +81,8 @@ def cache(g, k, v, param, kin, vin, pos, drafted=False):
     size = g.shapes[kin][2]
     extra = t - 1 if drafted else 0
 
+    steps = [g.sub.tensors[x].quantization.scale for x in (kin, vin)]
+
     def body(b, k, v, live, ks, vs, pos, _):
         at, z = b.slice(pos, [0], [1]), b.integers([0])
         if extra:
@@ -90,8 +92,8 @@ def cache(g, k, v, param, kin, vin, pos, drafted=False):
             values = b.concat([vs, b.slice(vs, [0]*4, [1, j, d, extra])], 3)
         else:
             keys, values = ks, vs
-        a = b.update(keys, k, b.concat([z, z, at, z], 0))
-        c = b.update(values, b.transpose(v, [0, 1, 3, 2]), b.concat([z, z, z, at], 0))
+        a = ops.write_cache(b, keys, k, b.concat([z, z, at, z], 0))
+        c = ops.write_cache(b, values, b.transpose(v, [0, 1, 3, 2]), b.concat([z, z, z, at], 0))
         if extra:
             a, c = b.slice(a, [0]*4, b.shapes[ks]), b.slice(c, [0]*4, b.shapes[vs])
         if t > 1:
@@ -99,8 +101,15 @@ def cache(g, k, v, param, kin, vin, pos, drafted=False):
             slots = b.constant(np.arange(size), [1, 1, 1, size], INT32) if drafted else b.integers(np.arange(size))
             ok = b.op(OP.LESS, [slots, end], [1, 1, 1, size], BOOL)
             a, c = b.select(b.reshape(ok, [1, 1, size, 1]), a, ks), b.select(ok, c, vs)
+            if steps[0]:
+                b.cache_scale(a, steps[0][0])
+                b.cache_scale(c, steps[1][0])
         return a, c
 
+    if steps[0]:
+        attributes = dict(cache_size=size, head_size=d, is_ring_buffer=False, kv_cache_batch_size=j,
+                          scale_k=steps[0][0], scale_v=steps[1][0])
+        return g.composite("odml.cache_update", [k, v, param, kin, vin, pos, pos], [g.shapes[kin], g.shapes[vin]], attributes, body)
     return shared(g, "odml.cache_update", [k, v, param, kin, vin, pos, pos], [g.shapes[kin], g.shapes[vin]],
                   dict(cache_size=size, head_size=d, is_ring_buffer=False, kv_cache_batch_size=j), body)
 
@@ -221,6 +230,9 @@ def build(model, c, t, draft=None, decode=False):
             vs = port(vn, [1, c.kv_heads, c.head_dim, c.cache])
             # This operator has a rotary base but turns zero pairs.
             q, k, v = ops.qkv_norm_rope(g, fc(x, "qkv"), positions, c, c.q_scale, False, None)
+            if c.kv_scales:
+                g.cache_scale(ks, c.kv_scales[j][0])
+                g.cache_scale(vs, c.kv_scales[j][1])
             kc, vc = cache(g, k, v, param, ks, vs, pos, drafted=bool(draft))
             outs[kn], outs[vn] = kc, vc
             if draft and draft.kind == "verify" and draft.check == "pairs" and t > 2:
@@ -255,6 +267,8 @@ def build(model, c, t, draft=None, decode=False):
 def write(c, lengths):
     model = Model()
     model.bodies = {}
+    if c.kv_balance:
+        model.schema.description = c.kv_balance
     for t in lengths:
         build(model, c, t)
     build(model, c, 1, decode=True)
