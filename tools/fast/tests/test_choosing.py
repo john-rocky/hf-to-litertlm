@@ -138,7 +138,7 @@ class Tests(unittest.TestCase):
             self.start("plain")
             if name == "sync_folder":  # the file is gone, the record does not say so yet
                 sync = choose_steps.sync_folder
-                patched = patch.object(where, name, side_effect=lambda f: sync(f) if f == self.work or any(f.glob("*.litertlm")) else self.fail_with_stop())
+                patched = patch.object(where, name, side_effect=lambda f: sync(f) if f == self.work.resolve() or any(f.glob("*.litertlm")) else self.fail_with_stop())
             else:
                 patched = patch.object(where, name, side_effect=KeyboardInterrupt)
             with patched, self.assertRaises(KeyboardInterrupt):
