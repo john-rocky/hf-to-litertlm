@@ -160,27 +160,56 @@ def some(ends):
 def main(path, threads, length, which=None):
     """`which`: a model with running states reads the text anew for each place; "some" of them, or all the "others"."""
     import litert_lm as lm
+    from .prompt_graphs import Pace, opened, room_for, sizes_of
 
+    sizes, slots = sizes_of(path)
+    room = room_for(sizes, opened(slots) if slots else None, 512)
+    shortest, work = min(sizes.values()), Pace(sizes, room).work
     greedy = lm.SamplerConfig(top_k=1, top_p=1.0, temperature=0.0, seed=1)
     with tempfile.TemporaryDirectory(prefix="fast-test-") as cache, lm.Engine(
-        path, backend=lm.Backend.CPU(thread_count=int(threads)), max_num_tokens=512,
+        path, backend=lm.Backend.CPU(thread_count=int(threads)), max_num_tokens=room,
         cache_dir=cache, enable_ynnpack=needs_ynnpack(path)
     ) as engine:
         tokens = engine.tokenize(TEXT)[: int(length)]
         places, picks, cuts = [], [], pieces(engine.tokenize, engine.detokenize, tokens)
         session = lambda: engine.create_session(apply_prompt_template=False, sampler_config=greedy, max_output_tokens=1)
-        ends = [end for _, end in cuts if engine.tokenize(engine.detokenize(tokens[:end])) == tokens[:end]] if which else []
+        text = lambda a, b: engine.detokenize(tokens[a:b])
+        same = lambda a, b: engine.tokenize(text(a, b)) == tokens[a:b]
+
+        def anew(end):
+            # Even the padding must fit. Leave room for the last call and a possible start token.
+            with session() as own:
+                if max(work(end), work(end + 1)) <= room and same(0, end):
+                    own.run_prefill([text(0, end)])
+                else:
+                    low, high = max(1, end - shortest), min(end - 1, room - shortest - 1)
+                    for at in range(high, low - 1, -1):
+                        if same(0, at) and same(at, end):
+                            own.run_prefill([text(0, at)])
+                            own.run_prefill([text(at, end)])
+                            break
+                    else:  # keep the token boundaries even if no two pieces suffice
+                        for a, b in cuts:
+                            own.run_prefill([text(a, b)])
+                            if b == end:
+                                break
+                return own.run_decode().texts[0]
+
+        ends = [end for _, end in cuts if same(0, end)] if which else []
         first = some(ends)
         for end in first if which == "some" else [end for end in ends if end not in first]:
-            with session() as own:
-                own.run_prefill([engine.detokenize(tokens[:end])])
-                picks.append(own.run_decode().texts[0])
+            picks.append(anew(end))
             places.append(end)
         with session() as base:
+            replay = False
             for start, end in () if which else cuts:
-                base.run_prefill([engine.detokenize(tokens[start:end])])
-                with base.clone() as copy:
-                    picks.append(copy.run_decode().texts[0])
+                if replay or start + 1 + work(end - start) > room:
+                    replay = True
+                    picks.append(anew(end))
+                else:
+                    base.run_prefill([text(start, end)])
+                    with base.clone() as copy:
+                        picks.append(copy.run_decode().texts[0])
                 places.append(end)
         print(json.dumps({"tokens": tokens, "places": places, "picks": picks}))
 

@@ -64,6 +64,10 @@ class Drafter:
     state: int = 1
     norms: int = 1
     head_scale: float = 1.0    # the scores from the output matrix of the file times this are those that it was trained on
+    lifts: object = field(default=None, compare=False)  # factors for the inputs to draft.fc
+    inner: int = 1             # part of the state divisor applied before o and down
+    group: int = second.CHANNELS
+    selector: int = second.RANK
 
     def __post_init__(self):
         # The high digit goes through signed bytes in a short list and through half precision for every vocabulary.
@@ -73,6 +77,8 @@ class Drafter:
             raise Refused(f"The draft model needs a sliding window shorter than its block of {self.block} tokens. Choose a model with a window at least that long.")
         if self.state not in FACTORS or self.norms not in FACTORS or self.norms != 1 and self.kind != "dflash2":
             raise ValueError(f"invalid draft factors for {self.kind}: {self.state}, {self.norms}")
+        if self.inner not in FACTORS or self.state % self.inner or self.inner != 1 and self.kind == "look_ahead":
+            raise ValueError(f"invalid inner factor for {self.kind}: {self.inner} of {self.state}")
 
     @property
     def state_config(self):
@@ -169,13 +175,22 @@ def made(s, layers, kinds, kind, taps, causal, window, short, language, carried)
     rope = layers.get("rope_parameters") or {}
     count, hidden, vocab = (asked(layers, name) for name in ("num_hidden_layers", "hidden_size", "vocab_size"))
     rank = s.get("markov_rank") or 0
+    if (hidden, vocab) != (language.hidden, language.vocab):
+        if language.parts:
+            raise Refused(f"The dory2 decoder needs DFlash 2 with hidden_size {language.hidden} and vocab_size {language.vocab}.")
+        raise Refused(f"This tool has no form for the draft model: hidden_size and vocab_size say it is made for a model with {hidden} numbers a token and {vocab} tokens, "
+                      f"and this one has {language.hidden} and {language.vocab}.")
+    if len(set(taps)) != len(taps) or any(i < 0 or i >= language.layers for i in taps):
+        if language.parts:
+            raise Refused(f"DFlash 2 needs distinct taps from visit 0 to {language.layers - 1} for this dory2 decoder.")
+        raise Refused(f"This tool has no form for the draft model: target_layer_ids or aux_hidden_state_layer_ids says it reads the layers {taps} of a model that has {language.layers}.")
+    if language.parts and s.get("num_target_layers") is None and layers.get("num_target_layers") is None:
+        print(f"look at   The draft model gives no num_target_layers. Check that it was trained for {language.layers} visits.", flush=True)
     for ok, what in (
-        ((hidden, vocab) == (language.hidden, language.vocab), f"hidden_size and vocab_size say it is made for a model with {hidden} numbers a token and {vocab} tokens, and this one has {language.hidden} and {language.vocab}"),
         (layers.get("hidden_act", "silu") == "silu", f"hidden_act says its activation is {layers.get('hidden_act')}"),
         (not layers.get("attention_bias") and not layers.get("mlp_bias"), "attention_bias or mlp_bias gives its matrices biases"),
         (rope.get("rope_type", "default") == "default" and rope.get("partial_rotary_factor", 1.0) == 1.0, f"its positions turn in the way rope_parameters specifies {rope}"),
         (len(kinds) == count and set(kinds) <= {"full_attention", "sliding_attention"}, f"layer_types says its {count} layers are of the kinds {kinds}"),
-        (len(set(taps)) == len(taps) and all(0 <= i < language.layers for i in taps), f"target_layer_ids or aux_hidden_state_layer_ids says it reads the layers {taps} of a model that has {language.layers}"),
         (kind != "dspark" or rank > 0 and s.get("markov_head_type", "vanilla") == "vanilla", f"its scores are shifted in the way {s.get('markov_head_type')}, with the rank {rank}"),
         (language.logit_scale == 1 or short, "it uses the output matrix of a model that multiplies its scores"),
         (head_scale == 1 or short or kind in ("dflash", "dflash2"), "it adds to the scores of an output matrix that carries a factor in this file"),
@@ -192,7 +207,8 @@ def made(s, layers, kinds, kind, taps, causal, window, short, language, carried)
     )  # fmt: skip
     windows = tuple(window if x == "sliding_attention" and window and window < max(language.cache, block) else 0 for x in kinds)
     return Drafter(config, kind, tuple(taps), block, asked(s, "mask_token_id"), rank if kind == "dspark" else 0, tuple(causal), windows, short,
-                   not layers.get("rope_is_neox_style", True), 1 / table_scale, head_scale=1 / head_scale)
+                   not layers.get("rope_is_neox_style", True), 1 / table_scale, head_scale=1 / head_scale,
+                   group=s.get("conv_group_size", second.CHANNELS), selector=s.get("selector_rank", second.RANK))
 
 
 # The weights
@@ -220,6 +236,9 @@ class Checkpoint:
         self.drafter, self.tensors, self.sizes = drafter, read_tensors(Path(folder)), drafter.shapes()
         if drafter.kind == "dflash2":
             self.tensors = second.standard(self.tensors)
+            layers = {int(i) for name in self.tensors if name.startswith("layers.") and (i := name.split(".")[1]).isdigit()}
+            if layers == set(range(len(layers))) and len(layers) != drafter.config.layers:
+                raise Refused(f"The draft settings name {drafter.config.layers} layers. The weights hold {len(layers)}.")
         mine = {tensor(name) for name in self.sizes}
         if left := sorted(x for x in self.tensors if x not in mine and not x.startswith(UNUSED)):
             raise Refused(f"The draft model holds {len(left)} tensors that this tool does not know, such as {left[0]}.")
@@ -275,7 +294,16 @@ def own_table(folder, language):
 
 def same_sizes(source, language):
     """The Source of a named original, unless its settings have other sizes than the language model in OLD. An exporter can cut or add empty rows behind the last token."""
-    settings, _, config = read_language(source.folder)
+    if language.parts:
+        from .read_hf import read_json
+
+        if read_json(source.folder, "config.json").get("model_type") != "dory2":
+            raise Unusable(f"{source.name} is not a dory2 model. Name the right model with --original.")
+        settings, _, config = read_language(source.folder, count=language.passes)
+        if config.order != language.order or config.parts != language.parts:
+            raise Unusable(f"{source.name} does not match the dory2 visits in OLD. Name the right model with --original.")
+    else:
+        settings, _, config = read_language(source.folder)
     for key, size, apart in ("hidden_size", language.hidden, 0), ("vocab_size", language.vocab, language.vocab // 100):
         if type(theirs := settings.get(key)) is int and abs(theirs - size) > apart:
             raise Unusable(f"{source.name} is not the original of OLD: its {key} is {theirs:,}, and OLD has {size:,}. Name the right model with --original.")

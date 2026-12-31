@@ -11,21 +11,21 @@ def scan(k, q, v, take, keep, initial, ends):
         xp = arrays(k)
         repeat = v.shape[-3] // k.shape[-3]
         return xp.scan(xp.repeat(k, repeat, axis=-3), xp.repeat(q, repeat, axis=-2), v, take, keep, initial, ends)
-    t, heads, _, width = v.shape
-    repeat = heads // k.shape[1]
-    k, q = (np.repeat(x, repeat, axis=1) for x in (k, q))
+    t, heads, _, width = v.shape[-4:]
+    repeat = heads // k.shape[-3]
+    k, q = np.repeat(k, repeat, axis=-3), np.repeat(q, repeat, axis=-2)
     state = initial.astype(np.result_type(k, v, initial), copy=True)
-    y = np.empty((t, heads, width), dtype=state.dtype)
+    y = np.empty((*v.shape[:-4], t, heads, width), dtype=state.dtype)
     change = np.empty_like(state)
     saved = {0: initial}
     for i in range(t):
-        state *= keep[i, :, None, None]
+        state *= keep[..., i, :, None, None]
         for j in range(3):
-            key = k[i, :, j]
-            delta = (v[i, :, j] - (key[:, None] @ state)[:, 0]) * take[i, :, j, None]
-            np.multiply(key[:, :, None], delta[:, None, :], out=change)
+            key = k[..., i, :, j, :]
+            delta = (v[..., i, :, j, :] - (key[..., None, :] @ state)[..., 0, :]) * take[..., i, :, j, None]
+            np.multiply(key[..., None], delta[..., None, :], out=change)
             state += change
-        y[i] = (q[i, :, None] @ state)[:, 0]
+        y[..., i, :, :] = (q[..., i, :, None, :] @ state)[..., 0, :]
         if i + 1 in ends:
             saved[i + 1] = state.copy()
     return y, saved
@@ -123,4 +123,4 @@ def decoder(c, weight, h, slots, allowed, keys, values, hidden, history, last_on
     if layers is not None and layers.start < c.layers:
         yield h
         return
-    yield weight("head").times(norm(h[..., -1:, :] if last_only else h, weight("norm"), c.norm_eps))
+    yield weight("head").times(norm(h[..., -int(last_only):, :] if last_only else h, weight("norm"), c.norm_eps))

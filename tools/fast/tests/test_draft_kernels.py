@@ -21,7 +21,7 @@ from fast import check_opens  # noqa: E402
 from fast.graph import Graph, INT32  # noqa: E402
 from tests.draft_fixture import DraftCase, draft, drafter_at, model, original_at  # noqa: E402
 
-DRIVER = "/usr/share/vulkan/icd.d/lvp_icd.json"
+DRIVER = os.environ.get("VK_DRIVER_FILES") or "/usr/share/vulkan/icd.d/lvp_icd.json"
 
 
 class Kernels(DraftCase):

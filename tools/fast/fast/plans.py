@@ -16,8 +16,9 @@ from .forms import version
 from .line_ends import FORM, HOW, WHAT, LineEnds
 from .lists import each_once
 from .old_graph import Model
-from .origin import NAME, graph_words, named_model, new_graph
+from .origin import NAME, chose_lengths, graph_words, named_model, new_graph
 from .pack import GRAPH, PAGE, oldest_runtime, write_sections
+from .prompt_lengths import DORY_DRAFT, BadLengths
 from .recurrent import ByName, ProofError, SizeError
 from .report import describe, in_words, model_type, tool, versions
 from .rewrite import BLOCK, HAS_BLOCK, PRODUCTS, Rewrite, kinds
@@ -27,9 +28,18 @@ COMPUTED = "rotation.computed"  # the angles as the old graph computes them
 ASKED = "the edits in place were asked for with --in-place"
 
 
-def plan_for(where, switches=(), path=None, runtime=None, head=False, preview=False, in_place=False, *, original=None, template=None):
+def draft_advice(container):
+    if any(s.model_type.endswith("mtp_drafter") or "model_drafts" in s.items for s in container.sections):
+        if any("model_passes" in s.items for s in container.sections):
+            return "This dory2 file has a draft model already. " + DORY_DRAFT
+        return "This file has a draft model already. Run file --prompt-lengths N on the base without drafts, then run draft on the new file."
+
+
+def plan_for(where, switches=(), path=None, runtime=None, head=False, preview=False, in_place=False, *, original=None, template=None, lengths=None):
     from .inplace import NothingToEdit
 
+    if lengths and (in_place or TEXT in switches or FORM in switches):
+        raise BadLengths("--prompt-lengths needs a decoder rewrite, so omit --in-place and tokenizer-only forms.")
     if TEXT in switches:
         if len(switches) != 1 or head or in_place or path or runtime:
             raise Unusable(f"Give --form {TEXT} alone with --original MODEL to keep the graph as it is.")
@@ -43,11 +53,13 @@ def plan_for(where, switches=(), path=None, runtime=None, head=False, preview=Fa
             raise Unusable(f"Give --form {FORM} alone to keep the graph as it is.")
         return TokenizerOnly(LineEnds(Container(where), explicit=True), [FORM])
     try:
-        plan = graph_plan(where, switches, path, runtime, head, preview, in_place)
+        plan = graph_plan(where, switches, path, runtime, head, preview, in_place, lengths)
     except Refused as why:
         container = Container(where)
         lines = LineEnds(container)
         notice = f" {lines.reason}" if lines.notice() else ""
+        if lengths and (advice := draft_advice(container)):
+            raise BadLengths(advice) from None
         if message := contract.draft_layout(container):
             refusal = Refused(message + notice)
             refusal.front = ""
@@ -64,14 +76,16 @@ def plan_for(where, switches=(), path=None, runtime=None, head=False, preview=Fa
     return plan
 
 
-def graph_plan(where, switches, path, runtime, head, preview, in_place):
+def graph_plan(where, switches, path, runtime, head, preview, in_place, lengths=None):
     if in_place:
         return InPlace(where, ASKED, [name.rpartition(":")[2] for name in switches], head, path=path, runtime=runtime)
     try:
-        plan = Whole(where, switches, path, runtime, preview=preview)
+        plan = Whole(where, switches, path, runtime, preview=preview, lengths=lengths)
     except (SizeError, lift.Unsafe):
         raise
     except Refused as why:
+        if lengths:
+            raise  # an edit in place would silently keep the old lengths
         in_place = [name.rpartition(":")[2] for name in switches]
         from .inplace import forms_in_place  # here and not above: a model that is understood does not need it
 
@@ -90,13 +104,13 @@ def graph_plan(where, switches, path, runtime, head, preview, in_place):
                 raise
             kind = ByName if isinstance(why, ByName) else Refused
             raise kind(str(why) if str(why) == str(also) else f"{why} {also}") from None
-    return plan if switches or plan.automatic_block or plan.old.config.mamba_heads else as_written(plan, where, path, runtime)
+    return plan if switches or plan.automatic_block or plan.old.config.mamba_heads else as_written(plan, where, path, runtime, lengths=lengths)
 
 
 def as_written(plan, where, path, runtime, **more):
     """This tool may have written the file with a form that only goes in by name. Then the plan with that form, else the same plan."""
     asked_for = plan.signs_of_a_switch
-    if not plan.is_fast and asked_for and plan.looks_like(asked_for):
+    if asked_for and not plan.is_fast and plan.looks_like(asked_for):
         other = Whole(where, asked_for, path, runtime, **more)
         return other if other.is_fast else plan
     return plan
@@ -219,6 +233,8 @@ class InPlace:
         self.why, self.container, self.asked_for = str(why), Container(where), list(forms)
         self.by_name = isinstance(why, ByName)
         self.plan = plan_edits(self.container, forms, head=head, path=path)
+        if chose_lengths(self.container.system):
+            self.requested_lengths = [call.tokens for name, call in self.plan.skim.signatures.items() if name.startswith("prefill_")]
         self.lines = self.plan.lines
         self.needs_gpu = self.plan.needs_gpu
         self.gpu_only = self.plan.only_on_a_gpu

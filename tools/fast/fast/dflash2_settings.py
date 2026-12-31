@@ -18,7 +18,7 @@ OTHER = {
 
 BLOCK = dict(conv_kernel_size=2, conv_group_size=CHANNELS, selector_rank=RANK, selector_top_k=BEST)
 WORDS = set("""
-architectures attention_bias attention_dropout attention_mode auto_map aux_hidden_state_layer_ids block_size bos_token_id checkpoint_format
+input_embedding_scale architectures attention_bias attention_dropout attention_mode auto_map aux_hidden_state_layer_ids block_size bos_token_id checkpoint_format
 draft_vocab_size dtype eos_token_id head_dim hidden_act hidden_size initializer_range intermediate_size is_causal layer_types markov_head_type mask_token_id
 max_position_embeddings max_window_layers mlp_bias model_type norm_eps num_attention_heads num_hidden_layers num_key_value_heads
 num_target_layers pad_token_id prediction_tokens rms_norm_eps rope_is_neox_style rope_parameters rope_theta sample_from_anchor
@@ -70,14 +70,24 @@ def settings(s):
         require("is_causal" not in s and "is_causal" not in layers, "is_causal in a speculators model")
     else:
         require("sliding_window_non_causal" not in s, "sliding_window_non_causal outside a speculators model")
-    for key, value in BLOCK.items():
+    for part in (s, layers):
+        kind = str(part.get("model_type", "")).lower()
+        require(kind not in ("dspark", "dflash"), f"model_type={kind}")
+        if part is s:
+            require(kind not in ("qwen3_5", "qwen3_5_text"), f"model_type={kind}")
+        require(part.get("speculators_model_type", "dflash2") == "dflash2", "another draft type")
+        scale = part.get("input_embedding_scale", 1.0)
+        require(type(scale) in (float, int) and scale == 1, "an input embedding scale other than one")
+    layout = dict(BLOCK, conv_group_size=32, selector_rank=128) if s.get("conv_group_size") == 32 else BLOCK
+    for key, value in layout.items():
         require(s.get(key) == value, f"{key}={s.get(key)!r} instead of {value}")
+        s[key] = value
     if s.get("mask_token_id") is None:
         raise Refused("The draft model gives no mask_token_id. Ask its maker for the mask token and put its number in config.json.")
     c = layers if library else s
     taps = s.get("aux_hidden_state_layer_ids" if library else "target_layer_ids")
     require(isinstance(taps, list) and taps and all(type(i) is int for i in taps), "no usable list of target layers")
-    check_layers(c, library)
+    check_layers(c, library, layout["conv_group_size"])
     block, vocab = s.get("block_size"), c["vocab_size"]
     require(type(block) is int and block >= 2, f"block_size={block!r}")
     require(type(s["mask_token_id"]) is int and 0 <= s["mask_token_id"] < vocab, f"mask_token_id={s['mask_token_id']!r}")
@@ -92,13 +102,13 @@ def settings(s):
     return s
 
 
-def check_layers(c, library):
+def check_layers(c, library, channels):
     for key in ("hidden_size", "vocab_size", "num_hidden_layers", "num_attention_heads", "num_key_value_heads", "head_dim", "intermediate_size"):
         require(type(c.get(key)) is int and c[key] > 0, f"{key}={c.get(key)!r}")
     require(c["num_attention_heads"] % c["num_key_value_heads"] == 0, "unequal groups of query heads")
     width = c["head_dim"]
     require(width >= 8 and width & (width - 1) == 0, f"head_dim={width} outside the powers of two from 8 up")
-    require(c["hidden_size"] % CHANNELS == 0, f"hidden_size outside groups of {CHANNELS}")
+    require(c["hidden_size"] % channels == 0, f"hidden_size outside groups of {channels}")
     eps = c.get("rms_norm_eps")
     require(isinstance(eps, (int, float)) and np.isfinite(eps) and eps > 0, f"rms_norm_eps={eps!r}")
     rope = c.get("rope_parameters") or {}
@@ -129,9 +139,9 @@ def check_proposals(spec, block):
 
 def shapes(d):
     n = d.config.hidden
-    layer = {k: (4 * (n // CHANNELS), n) for k in KERNELS} | {k + "_base": (2, 2, n) for k in KERNELS}
+    layer = {k: (4 * (n // d.group), n) for k in KERNELS} | {k + "_base": (2, 2, n) for k in KERNELS}
     return {f"{i}.{key}": size for i in range(d.config.layers) for key, size in layer.items()} | {
-        "state": (RANK, n), "pred": (d.config.vocab, RANK), "succ": (d.short or d.config.vocab, RANK)}
+        "state": (d.selector, n), "pred": (d.config.vocab, d.selector), "succ": (d.short or d.config.vocab, d.selector)}
 
 
 def standard(tensors):

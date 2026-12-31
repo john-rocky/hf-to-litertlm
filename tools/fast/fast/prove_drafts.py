@@ -58,6 +58,8 @@ def stand_ins(weights, drafter):
     n, keys = c.hidden, c.kv_heads * c.head_dim
     mine = {f"d{name}": shape if len(shape) == 2 else (1, *shape) for name, shape in d.shapes().items() if "." in name and len(shape) <= 2}
     mine |= {"draft.fc": (n, len(d.taps) * n), "draft.context_norm": (1, n), "draft.kv": (2 * c.layers * keys, n), "draft.kn": (1, c.layers * keys), "draft.last_norm": (1, n), "draft.back": (n, n)}
+    if d.lifts is not None:
+        mine["draft.lifts"] = 1, len(d.taps) * n
     if d.rank:
         mine |= {"draft.w1": (c.vocab, d.rank), "draft.w2": (d.short or c.vocab, d.rank), "draft.w1s": (d.short, d.rank)}
     found.shapes, found.made = weights.shapes | mine | ({"draft.head": (d.short, n)} if d.short else {}), dict(weights.made)
@@ -84,7 +86,7 @@ class Plainly:
         y = self.weights(name).times(x)
         layer, _, role = name.partition(".")
         if layer.startswith("d") and layer[1:].isdigit():
-            y = y * self.d.state if role in ("o", "down") else y / self.d.norms
+            y = y * (self.d.state // self.d.inner) if role in ("o", "down") else y / self.d.norms
         return self.see(name, y)
 
     def norm(self, x, name):
@@ -97,6 +99,8 @@ class Plainly:
         return x.reshape(len(x), -1, self.c.head_dim).swapaxes(0, 1)
 
     def context(self, taps):
+        if self.d.lifts is not None:
+            taps = self.see("draft.lifted", taps * self.weights("draft.lifts"))
         y = norm(self.times("draft.fc", taps), self.weights("draft.context_norm"), float(np.float32(self.c.norm_eps / HALF**2)))
         return self.times("draft.kv", self.see("draft.context_norm", y))
 
@@ -170,7 +174,7 @@ class Reply:
     def __init__(self, config, weights, wanted, slots):
         c = self.c = config
         self.weights, self.wanted, self.slots, self.taps, self.scores = weights, wanted, slots, [], []
-        self.keys = {i: np.zeros((c.kv_heads, slots, c.head_dim)) for i in range(c.layers) if i not in c.conv_layers}
+        self.keys = {i: np.zeros((c.kv_heads, slots, c.head_dim)) for i in range(c.layers) if i not in c.conv_layers and (not c.parts or i in c.unrotated)}
         self.values = {i: np.zeros((c.kv_heads, slots, c.head_dim)) for i in self.keys}
         self.history = {i: tuple(x.astype("f8") for x in before_a_text(c)(i)) for i in c.conv_layers}
 
@@ -183,7 +187,7 @@ class Reply:
         allowed = np.arange(live) <= at[:, None]
         h = self.weights("embed").take(np.array([token]))
         steps = decoder(self.c, self.weights, h, at, at, allowed, lambda i, q: self.keys[i][:, :live],
-                        lambda i: self.values[i][:, :live], history=self.history.get, behind=found.__setitem__)
+                        lambda i: self.values[i][:, :live], history=self.history.get, behind=found.__setitem__, in_32_bits=bool(self.c.parts))
         for i, made in enumerate(steps):
             if i in self.history:
                 self.history[i] = made[0][1:], made[-1]
@@ -223,16 +227,16 @@ class Passes:
                     if model.unsure.get(shape[axis]) == config.cache:
                         shape[axis] = config.cache
                 self.caches[name] = np.zeros(shape)
-        self.second = FIRST + 3 * self.w + 9  # where the second prompt begins
+        self.second = FIRST + (6 + self.w * (self.w + 1) // 2 if config.parts else 3 * self.w + 9)  # where the second prompt begins
         self.compared = False
         self.last = config.cache if config.cache <= FAR else 0
         self.write()
 
     def write(self):
         """The reply that all passes are compared with, with a second prompt in it."""
-        draw = lambda count: [int(x) for x in self.random.integers(0, self.c.vocab, count)]
+        draw = lambda count: [int(x) for x in self.random.integers(int(bool(self.c.parts)), self.c.vocab, count)]
         self.reply, self.tokens = Reply(self.c, self.weights, self.d.taps, self.c.cache), draw(FIRST)
-        self.memory = Memory(self.caches)
+        self.memory = Memory(self.caches, looped=bool(self.c.parts))
         self.pairs = Pairs(self) if self.d.kind == "look_ahead" else None
         self.states = {}
 
@@ -246,7 +250,7 @@ class Passes:
                 return
         for p in range(len(self.reply.scores), end):
             if p == len(self.tokens):
-                self.tokens += list(self.random.integers(0, self.c.vocab, SECOND)) if p == self.second else [int(self.reply.scores[-1].argmax())]
+                self.tokens += list(self.random.integers(int(bool(self.c.parts)), self.c.vocab, SECOND)) if p == self.second else [int(self.reply.scores[-1].argmax())]
             progress.part(f"the plain decoder writes token {p + 1}")
             self.reply.read(self.tokens[p])
             self.states[p + 1] = self.reply.history.copy()
@@ -290,6 +294,12 @@ class Passes:
             raise Refused(f"The graph {name} does not compute {sorted(missing)[0]}.")
         for k in self.caches:
             if k.startswith(("kv_cache_k_", "kv_cache_v_")):
+                if self.c.parts and real < t:
+                    def tail(x):
+                        return x[:, :, at+real:] if k.startswith("kv_cache_k_") else x[..., at+real:]
+
+                    if not np.array_equal(tail(seen[k]), tail(self.caches[k])):
+                        raise Differs(f"Padding of {name} changed {k} at position {at+real}.", 1.)
                 self.caches[k] = seen[k]
         return seen
 
@@ -329,11 +339,28 @@ class Passes:
             self.same(f"The keys and values of layer {i}", name, at, np.stack(made), np.stack([reply.keys[i][:, :end], reply.values[i][:, :end]]))
         if name in ("decode", "verify"):
             self.same("The scores", name, at, out["logits"].reshape(-1, c.vocab)[: end - at], np.stack(reply.scores[at:end]))
+        if c.parts:
+            self.context_rows(name, at, end, out)
         if self.pairs:
             self.pairs.compare(name, at, end, given, out)
         elif name == "verify" and at + self.w + block_rows(self.d, self.drafts) <= c.cache:
             self.next_drafts(at, end, out)
         return end
+
+    def context_rows(self, name, at, end, out):
+        """Check the actual draft cache even where the block no longer fits."""
+        c, plain = self.d.config, self.plainly
+        parts = np.split(plain.context(np.stack(self.reply.taps[:end])), 2*c.layers, axis=1)
+        turns = rotations(c, None, np.arange(end))[0]
+        gains = self.weights("draft.kn").reshape(c.layers, c.kv_heads, 1, c.head_dim)
+        for i in range(c.layers):
+            k = turn(norm(plain.heads(parts[i]), 1, plain.epsilon) * gains[i], *turns)
+            v = plain.heads(parts[i + c.layers])
+            for kind, wanted in zip("kv", (k, v)):
+                key = f"kv_cache_{kind}_{self.c.layers + i}"
+                x = out[key][0]
+                made = x if kind == "k" else x.swapaxes(1, 2)
+                self.same(f"The rows of {key}", name, at, made[:, :end], wanted)
 
     def next_drafts(self, at, end, out):
         scores, words = self.plainly(np.stack(self.reply.taps[:end]), int(self.reply.scores[end - 1].argmax()))
@@ -354,7 +381,7 @@ class Passes:
         p = self.one(self.prompt, 0)
         while p <= FIRST:
             p = self.one("decode", p)
-        for right in (min(2, self.drafts), 0, self.drafts):
+        for right in range(self.w) if self.c.parts else (min(2, self.drafts), 0, self.drafts):
             p = self.one("verify", p, right)
         self.one("verify", p, min(3, self.drafts))
         p = self.one("verify", p + 1, 0)  # as if the reply had been cut inside the pass before
@@ -440,10 +467,16 @@ def owners(signature, c, d):
         elif any(t in context or t.name == WEIGHT + "draft.fc" for t in op.inputs if t is not None):
             context.update(op.outputs)
             configs[op] = own
+        if c.parts and op.kind == "odml.swiglu" and op not in configs:
+            configs[op] = replace(c, ffn=c.linear_heads * c.linear_value)  # the only gate of a looped file stands behind a linear read
         if op.kind == "odml.rms_norm":
             gain = op.inputs[1].name
             if gain.endswith(".out_norm") and c.linear_heads:
                 configs[op] = replace(c, norm_eps=c.norm_eps * gated_delta.KEY_WIDTH)
+            elif c.parts and op not in configs and not gain.startswith(WEIGHT):
+                # unit() of pass_graph.py: the queries and keys of a linear layer, or its reads in front of the last matrix.
+                reads = (op.inputs[1].values() == 1).all()
+                configs[op] = replace(c, norm_eps=c.linear_width * c.norm_eps if reads else 1e-6 / c.linear_width)
             elif gain == WEIGHT + "draft.context_norm":
                 configs[op] = replace(own, norm_eps=own.norm_eps / HALF**2)
             elif lookups > 1 and not embedding and gain != WEIGHT + "look.kn":
@@ -461,11 +494,15 @@ def linear_settings(signature, c, drafter):
             expected = recurrent.attributes(c)
             if signature.name == "verify":
                 expected["norm_eps"] = late.RAW[1]
+        elif op.kind == "gated_delta_update":
+            expected = gated_delta.PLAIN if c.parts else None
         elif op.kind == short_conv.NAME:
             expected = recurrent.conv_attributes(c)
             state = op.inputs[1]
             if state.name in queues:
                 expected.update(conv_L_cache=state.shape[1] + 1, use_silu=False)
+            elif c.parts:
+                expected["channels_last"] = True
         else:
             continue
         if op.attributes != expected:
@@ -495,10 +532,17 @@ def prove_drafts(graph, config, drafter, drafts, weights):
     if c.linear_heads:
         for name in full.signature_names:
             linear_settings(full.signature(name), c, drafter)
-        weights = weights.quiet(c)
+        if c.parts:
+            from .pass_proof import stand_ins as looped
+
+            c = replace(c, norm_eps=float(np.float32(c.norm_eps)))
+            weight = looped(weights)
+            weights.made.update({name: weight(name) for name in weights.shapes if not name.startswith("d")})
+        else:
+            weights = weights.quiet(c)
         weights.low.update(multipliers(drafter))
         for i in c.conv_layers:
-            if c.log_rate:
+            if not c.parts and c.log_rate:
                 weights.made[f"{i}.rate"] = -np.exp(weights(f"{i}.a_log"))
         # Each prompt also has rows of length tokens + drafts + 1. Keep the graph's
         # prompt length and shorten only the cache, separately for each prompt.
@@ -514,12 +558,22 @@ def prove_drafts(graph, config, drafter, drafts, weights):
             sizes = short_cache(c, max(SHORT, n))
             if sizes and sizes[c.cache] < needed:
                 sizes = {}
+            # The selector's group numbers look exactly like a list of cache slots.
+            if drafter.kind == "dflash2" and c.cache == min(256, drafter.short or drafter.config.vocab):
+                sizes = {}
+            if c.parts and sizes:
+                # The fallback bodies of cache_update append room for a partial
+                # write. Shorten those temporary arrays by the same amount.
+                for rows in (n, drafts + 1, drafts + 1 + drafter.rows(drafts)):
+                    sizes[c.cache + rows - 1] = sizes[c.cache] + rows - 1
             if drafter.kind == "look_ahead" and sizes:
                 # The scores of the drafts before stand in front of those of the cache, in fours.
                 sizes |= {c.cache + more: sizes[c.cache] + more for more in range(4, drafts + 3, 4)}
             # The draft layer also processes the deferred rows of the preceding pass.
             beside = taken | prompt_sizes(c, n + drafts + 1) | prompt_sizes(c, n)
             sizes = {a: Unsure(b) if a in beside else b for a, b in sizes.items()}
+            if c.parts and any(isinstance(b, Unsure) for b in sizes.values()):
+                sizes = {}  # the bodies of a looped file also hold the length of the cache in constants
             model = Model(source, sizes=sizes)
             name = f"prefill_{n}"
             passes = Passes(model, name, replace(c, cache=sizes.get(c.cache, c.cache)), drafter, drafts, weights, prefixes)

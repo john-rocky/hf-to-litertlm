@@ -44,7 +44,7 @@ The new Qwen3.5-0.8B file started from the page's file for a CPU. For a GPU, its
 
 - **Text models**, such as MiniCPM5 1B and 2B, Granite 4.2 3B and 8B, G9v3-3B, K2 Horizon 7B and Qwen 3.5.
 - **Most GPU files of LFM2.5 and LFM3, and some models with a sliding window**, such as Phi-3-mini-4k. Few were checked, on a CPU. LFM2.5-VL-450M replied 1.05 times as fast (M4 Max, `--in-place`: the graph is edited, not rebuilt).
-- **Files with 2-bit weights, a mixture of experts or Mamba-2 layers**, such as Ternary-Bonsai-2-2B, MiniCPM5-15B-A2.5B, Qwen3-30B-A3B, Falcon-H1 and Granite 4.0 H. The last two need `--form mamba.step` with `file`. One file of each kind answered on a Mac's GPU, and none was timed.
+- **Files with 2-bit weights, a mixture of experts or Mamba-2 layers**, such as Ternary-Bonsai-2-2B, MiniCPM5-15B-A2.5B, Qwen3-30B-A3B, Falcon-H1 and Granite 4.0 H. The last two need `--form mamba.step` with `file`. One file of each kind answered on a Mac's GPU. This page has no speeds for them.
 - **Models that also take pictures or sound:** only the text part changes. No check uses a picture or a sound: try one.
 - **Little or nothing changes** in files with other layers, such as Gemma 3 and gpt-oss-120b. The large Nemotron 3 and 3.5 models have [a script of their own](../nemotron_h_fast/README.md).
 - **Not taken:** most Gemma 4 files, files compiled for one chip, and files without a text model, such as text-to-speech.
@@ -60,10 +60,9 @@ It takes three kinds with [a mixture of experts](EXPERTS.md#which-models-it-take
 ## Before you use the new file
 
 - For an Android phone, add `--path opencl` to the `file` command. For a CPU, add `--path cpu` and time with `--backend cpu`. Time both files on the machine they are for.
+- If a large model runs out of memory on a phone, try `--prompt-lengths 256` with `model` or `file`, before adding a draft model. The new file reads 256 tokens at a time, like the phone file of [SmolSwarm-9B](https://huggingface.co/litert-community/SmolSwarm-9B). A short question takes as long as one of 256 tokens. We did not measure the saving.
 - LiteRT-LM 0.20.0 or later opens most new files. Files with experts need 0.21.0; so do LFM3 files on a GPU, and files from `model` with a context above 4,096. `look` and `file` print the oldest version that opens yours.
 - After a model's thought, LiteRT-LM 0.21.0 can end a message with the error `The new rendered string ...`, even with thinking off. A file from this version of `model` avoids this, or `model` says that it cannot. Otherwise, create the conversation in Python with `filter_channel_content_from_kv_cache=False`, or, if the file has a Hugging Face tokenizer, try `--form text.original --original MODEL`.
-- A file from this version of `model` hands the model later questions, too, in the exact form of the author's chat template. An older file does so after `--form text.original --original MODEL`.
-- Some models, such as llm-jp-4.2-8b-thinking, write headers before thoughts and answers. A file from `model` keeps them out of the text, and needs LiteRT-LM 0.21.0.
 - With some files, LiteRT-LM 0.21.0 stops when a paragraph begins with an emoji: `INTERNAL: Stable text shrunk compared to released.` `look` names this fault, and `file` mends it where it can.
 - Time both files again after a LiteRT-LM update: the new steps were chosen with 0.21.0.
 

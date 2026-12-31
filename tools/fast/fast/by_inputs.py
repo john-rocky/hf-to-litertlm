@@ -38,6 +38,7 @@ FITS = 2  # refit attempts, each kept only if it lowers the error
 BATCH = 4  # blocks whose losses are passed on together to the columns behind them
 ROWS = 512  # rows that a worker takes at once by default
 STEP = 8  # use a matrix product to pass the losses of these columns to the rest
+STRIP = 96  # three panels, also a multiple of the 12 columns of a full BLAS tile
 CLIPS = np.linspace(1.0, 0.3, 29, dtype="f4")
 FACTORS = np.array([0.9, 1.0, 1.1], "f4")
 # Fraction of the mean diagonal added to each diagonal entry of H: at least, at most.
@@ -140,11 +141,27 @@ def try_scales(w, owed, root, scale, step=STEP):
     """Rounds a block, column by column, with every scale. w and owed are [columns, 1, rows], scale [tries, rows].
     `owed` is what the columns before have left in the entries of this block. Returns codes [columns, tries, rows] and the error of each try."""
     n = len(w)
-    left = np.repeat(owed, len(scale), 1)
-    codes, error, codes_error = np.empty_like(left), np.zeros_like(scale), np.empty_like(scale)
+    strip = STRIP if step == 32 and not n % 32 and scale.shape == (3, 512) and owed.dtype == np.float32 else n
+    left = np.empty((n, *scale.shape), owed.dtype)
+    codes = np.empty((n + (12 if strip < n else 0), *scale.shape), owed.dtype)
+    error, codes_error = np.zeros_like(scale), np.empty_like(scale)
     lost = np.empty((min(n, step), *scale.shape), "f4")
     for a in range(0, n, step):
         z = min(a + step, n)
+        if a % strip == 0:
+            # Earlier panels left their errors in the space they no longer need.
+            # Apply their products in the same order to just this strip.
+            end = min(a + strip, n)
+            left[a:end] = owed[a:end]
+            for i in range(0, a, step):
+                # Keep both edges on the original BLAS tile boundaries. Even
+                # inside a tile, a shift can change the order of a dot product.
+                # Only the strip ending at n may use the short final kernel.
+                skip = (a - i - step) % 12
+                stop = end if end == n else end + (a - skip - end) % 12
+                out = codes[a:stop + skip]
+                np.matmul(root[i:i + step, a - skip:stop].T, left[i:i + step].reshape(step, -1), out=out.reshape(len(out), -1))
+                left[a:end] += out[skip:skip + end - a]
         for j in range(a, z):
             q = np.divide(left[j], -root[j, j], out=codes[j])
             q += w[j]
@@ -162,10 +179,14 @@ def try_scales(w, owed, root, scale, step=STEP):
                 part = codes[j + 1 : z]
                 np.multiply(d, root[j, j + 1 : z, None, None], out=part)
                 left[j + 1 : z] += part
-        if z < n:
-            np.matmul(root[a:z, z:].T, lost[: z - a].reshape(z - a, -1), out=codes[z:].reshape(n - z, -1))
-            left[z:] += codes[z:]
-    return codes, error
+        if z < end:
+            # Extend to a full tile here too. Only the first end - z rows count.
+            stop = end if end == n else end + (z - end) % 12
+            np.matmul(root[a:z, z:stop].T, lost.reshape(step, -1), out=codes[z:stop].reshape(stop - z, -1))
+            left[z:end] += codes[z:end]
+        if end < n:
+            left[a:z] = lost
+    return codes[:n], error
 
 
 def round_block(w, owed, root, minimum=LEAST_BLOCK_SCALE):
@@ -190,8 +211,7 @@ def round_block(w, owed, root, minimum=LEAST_BLOCK_SCALE):
 
 def round_rows(w, inputs):
     """codes [rows, columns] as signed bytes and scales [rows, blocks] of some rows of a matrix."""
-    # Keep the same matrix-product shape even for a short job. Otherwise a BLAS remainder
-    # kernel can accumulate a row differently and change a code at a rounding tie.
+    # A short BLAS kernel can change the last bit at a rounding tie.
     parts = []
     for start in range(0, len(w), ROWS):
         x = w[start : start + ROWS]
@@ -219,7 +239,7 @@ def rows_in_order(w, inputs):
         lost = np.empty((len(w), z - a), "f4")
         for i in range(a, z, block):
             here, n = slice(i, i + block), i // block
-            q, s = round_block(w[:, here].T.copy(), owed[:, here].T.copy(), root[here, here], inputs.minimum)
+            q, s = round_block(w[:, here].T, owed[:, here].T.copy(), root[here, here], inputs.minimum)
             codes[:, inputs.order[here]], scales[:, inputs.blocks[n]] = q.T, s
             d = lost[:, i - a : i - a + block] = q.T * s[:, None] - w[:, here]
             owed[:, i + block : z] += d @ root[here, i + block : z]
@@ -245,7 +265,9 @@ def whole_rows(w, inputs):
         best, least = np.where(better, scale, best), np.where(better, loss, least)
     tried = best[None] * FACTORS[:, None]
     tried = np.maximum(as_stored(tried), inputs.minimum) if inputs.half else np.maximum(tried, LEAST_BLOCK_SCALE)
-    codes, error = try_scales(w[:, None], np.zeros_like(w[:, None]), inputs.root, tried, step=32)
+    del d
+    owed = np.broadcast_to(np.float32(0), w[:, None].shape)
+    codes, error = try_scales(w[:, None], owed, inputs.root, tried, step=32)
     choice, rows = error.argmin(0), np.arange(w.shape[1])
     out = np.empty(w.T.shape, "i1")
     out[:, inputs.order] = codes[:, choice, rows].T

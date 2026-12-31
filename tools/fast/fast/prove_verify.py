@@ -62,7 +62,7 @@ def trial(s, c, drafter, weights, at, live, limit, kept=0, prior=None):
             states[name] = np.empty(t.shape)
         else:
             given[name] = given[name].reshape(t.shape)
-    memory = Memory(states)
+    memory = Memory(states, looped=bool(c.parts))
     if prior:
         memory.values = prior.memory.values
     memory.check(s)
@@ -74,7 +74,7 @@ def trial(s, c, drafter, weights, at, live, limit, kept=0, prior=None):
 
     def weight(name):
         matrix = weights(name)
-        if not name.endswith((".channels", ".z", ".b", ".a")):
+        if not name.endswith((".vkq", ".ab") if c.parts else (".channels", ".z", ".b", ".a")):
             return matrix
 
         def times(x):
@@ -117,16 +117,21 @@ def trial(s, c, drafter, weights, at, live, limit, kept=0, prior=None):
             break
         pos_now = pos[start:end]
         steps = decoder(c, weight, weights("embed").take(tokens[start:end]), pos_now, pos_now, mask[start:end],
-                        lambda i, q: current(f"kv_cache_k_{i}"), lambda i: current(f"kv_cache_v_{i}"), history=state.get, proof=True)
+                        lambda i, q: current(f"kv_cache_k_{i}"), lambda i: current(f"kv_cache_v_{i}"), history=state.get, proof=True, in_32_bits=bool(c.parts))
         queue = first + 1
         for i in range(c.layers):
             layer = next(steps)
             if i in c.conv_layers:
-                append(f"kv_cache_c_{queue}", projected[f"{i}.channels"])
-                append(f"kv_cache_c_{queue + 1}", np.concatenate([projected[f"{i}.{r}"] for r in "zba"], -1))
+                if c.parts:
+                    for number, role in enumerate(("vkq", "ab"), queue):
+                        bias = f"{i}.{role}_bias"
+                        append(f"kv_cache_c_{number}", projected[f"{i}.{role}"] + (weights(bias) if bias in weights.shapes else 0))
+                else:
+                    append(f"kv_cache_c_{queue}", projected[f"{i}.channels"])
+                    append(f"kv_cache_c_{queue + 1}", np.concatenate([projected[f"{i}.{r}"] for r in "zba"], -1))
                 queue += 2
                 state[i] = layer[0][end - start:], layer[-1]
-            else:
+            elif layer:
                 for part, value in zip("kv", layer):
                     key = f"kv_cache_{part}_{i}"
                     append(key, value, 1)

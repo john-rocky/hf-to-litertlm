@@ -68,6 +68,14 @@ def without_dust(x):
     return x
 
 
+# The high half of a float gives every possible bfloat16, including both zeros.
+BF16 = without_dust((np.arange(65536, dtype="<u4") << 16).view("<f4"))
+
+
+def from_bfloat16(x):
+    return BF16[x]
+
+
 class Weight:
     """One matrix or row of the checkpoint, or some rows of one. They are read from the disk when they are asked for, as 32 bit numbers.
     `run`: so many rows stand together, and as many of another matrix follow them."""
@@ -96,12 +104,9 @@ class Weight:
         columns = self.shape[-1]
         x = np.fromfile(self.path, self.kind, count * columns, offset=self.offset + start * columns * np.dtype(self.kind).itemsize)
         if self.brain:
-            x = x.astype("<u4")
-            x <<= 16
-            x = x.view("<f4")
+            x = from_bfloat16(x)
         else:
-            x = x.astype("<f4", copy=False)
-        x = without_dust(x)
+            x = without_dust(x.astype("<f4", copy=False))
         return (x if self.factor == 1 else x * self.factor).reshape(count, columns)
 
 
@@ -203,11 +208,16 @@ def weight_files(folder, names=None):
             f"{folder} holds no weights: neither {ONE} nor {INDEX}. A folder needs these files as they lie on Hugging Face: config.json, tokenizer.json, "
             "tokenizer_config.json and all .safetensors files. A name from there works too, such as Qwen/Qwen3-0.6B."
         )
+    if ONE in listed and len(listed) > 1:
+        for name in listed:
+            if name not in names:
+                raise Unusable(f"{INDEX} names {name}, but it is missing.")
     if ONE not in names:
         return listed
-    if other := next((name for name in listed if name != ONE and name in names), None):
-        raise Refused(f"{folder} holds two sets of weights: {ONE}, and the files that {INDEX} names, such as {other}. Name a folder that holds only one of them.")
-    return [ONE]  # many tools write an index beside it that names nothing else
+    others = [name for name in listed if name != ONE and name in names]
+    if others and ONE not in listed:
+        raise Refused(f"{folder} holds two sets of weights: {ONE}, and the files that {INDEX} names, such as {others[0]}. Name a folder that holds only one of them.")
+    return [ONE, *others]  # an index beside it often names nothing else; it can add files, such as model_mtp.safetensors with the draft layer
 
 
 def read_index(folder):

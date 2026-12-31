@@ -226,9 +226,10 @@ class Checks(Folder):
         sums, down = [], expert_inputs.round_down
 
         def misplaced(job):
-            sums.append(job[2])
+            weight, place, block = job
+            sums.append(place)
             if len(sums) == 3:
-                job = (*job[:2], sums[1], job[3])
+                job = weight, sums[1], block
             return down(job)
 
         def products(tag):
@@ -341,7 +342,8 @@ class Inputs(Folder):
         expected = []
         for name, bank in author.weights.items():
             if isinstance(bank, Bank):
-                # Both passes read the matrices in checkpoint order, even if expert numbers run backwards.
+                # The forward pass reads the matrices in checkpoint order, even if expert numbers run backwards.
+                # Rounding starts with the busiest expert.
                 bank.weights = bank.weights[::-1]
                 bank.order.reverse()
                 expected.extend([w.offset for w in reversed(bank.weights)] * 2)
@@ -358,7 +360,9 @@ class Inputs(Folder):
         for bank in author.weights.values():
             if isinstance(bank, Bank):
                 offsets = sorted(w.offset for w in bank.weights)
-                self.assertEqual([offset for offset in seen if offset in offsets], offsets * 2)
+                reads = [offset for offset in seen if offset in offsets]
+                self.assertEqual(reads[:len(offsets)], offsets)
+                self.assertCountEqual(reads[len(offsets):], offsets)
 
     def test_sums_and_shares(self):
         pieces = np.random.default_rng(17).normal(size=(9, 240, H)).astype("f4")

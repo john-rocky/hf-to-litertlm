@@ -49,6 +49,10 @@ def write_drafted(config, form, lengths, drafter, drafts, check="one_operator", 
     if max(drafter.taps) == config.layers - 1:
         prompt = replace(prompt, end="logits", attention=attention)
     kind, model = late_class(config), Model()
+    if config.linear_heads and config.parts:
+        if drafter.kind != "dflash2":
+            raise ValueError("dory2 needs a DFlash 2 draft model")
+        model.bodies = {}
     if drafter.kind == "look_ahead":
         from .look_ahead import Look
 
@@ -64,6 +68,10 @@ def write_drafted(config, form, lengths, drafter, drafts, check="one_operator", 
 
 def late_class(config):
     """A state cannot go back behind a wrong draft."""
+    if config.linear_heads and config.parts:
+        from .pass_drafted import LoopedDrafted
+
+        return LoopedDrafted
     if not config.conv_layers:
         return Drafted
     if not (config.linear_heads or config.mamba_heads):
@@ -95,7 +103,10 @@ class Drafted(Call):
         return h
 
     def build(self):
-        g, h = self.g, self.layers(self.begin())
+        self.complete(self.layers(self.begin()))
+
+    def complete(self, h):
+        g = self.g
         context = self.context(g.concat([self.taps[layer] for layer in self.drafter.taps], 2) if len(self.taps) > 1 else self.taps[self.drafter.taps[0]])
         if self.kind == "prompt":
             return
@@ -146,6 +157,8 @@ class Drafted(Call):
         the rows of the block are there too, because one operator writes both."""
         g, t, c = self.g, self.t, self.drafter.config
         n, j, size = c.layers, c.kv_heads, c.head_dim
+        if self.drafter.lifts is not None:
+            taps = g.multiply(taps, g.weight("draft.lifts", [len(self.drafter.taps) * self.c.hidden]))
         x = self.linear(taps, "draft.fc", c.hidden)
         x = rms_norm(g, x, g.weight("draft.context_norm", [c.hidden]), replace(c, norm_eps=c.norm_eps / HALF**2))
         row, half = self.linear(x, "draft.kv", 2 * n * j * size), n * j * size
@@ -160,10 +173,13 @@ class Drafted(Call):
         c, own = self.c, self.drafter.config
         names = [f"kv_cache_{x}_{c.layers + i}" for x in "kv"]
         caches = self.port(names[0], [1, own.kv_heads, c.cache, own.head_dim]), self.port(names[1], [1, own.kv_heads, own.head_dim, c.cache])
-        made = cache_update(self.g, k, v, live, *caches, *self.starts)
+        made = self.write_cache(k, v, live, *caches)
         for name, x in zip(names, made):
             self.result(name, x)
         return made
+
+    def write_cache(self, k, v, live, ks, vs):
+        return cache_update(self.g, k, v, live, ks, vs, *self.starts)
 
     # Which drafts were right
 
@@ -220,9 +236,12 @@ class Drafted(Call):
             keys, values = self.written(i, *(g.concat([before, own], 2) for before, own in zip(pair, (k, v))), live)
             y = self.in_pairs(q, keys, values, view, live) if isinstance(view, list) else sdpa(g, q, keys, values, view, live, causal=False)
             y = g.reshape(g.transpose(y, [0, 2, 1, 3]), [1, b, c.heads * size])
-            x = g.add(x, behind(self.linear(y, name + "o", n)))
+            x = g.add(x, behind(self.linear(self.scaled(y, 1 / d.inner), name + "o", n)))
             y, behind = dflash2.around(self, rms_norm(g, x, g.weight(name + "post_norm", [n]), state), name + "mlp_conv")
-            y = swiglu(g, self.linear(y, name + "gu", 2 * c.ffn))
+            y = self.linear(y, name + "gu", 2 * c.ffn)
+            if d.inner != 1:  # the half behind the gate, so that their product stays small too
+                y = g.multiply(y, g.constant(np.repeat([1, 1 / d.inner], c.ffn), [1, 1, 2 * c.ffn]))
+            y = swiglu(g, y)
             x = g.add(x, behind(self.linear(y, name + "down", n)))
         x = rms_norm(g, g.slice(x, [0, d.front, 0], [1, self.drafts, n]), g.weight("draft.last_norm", [n]), state)
         if d.kind == "dflash2":
@@ -274,7 +293,7 @@ class Drafted(Call):
             x = g.op(OP.EMBEDDING_LOOKUP, [g.reshape(ids, [used]), g.weight("draft.names", [d.short, 4])], [used, 4])
             row = g.add(g.multiply(g.slice(x, [0, 0], [used, 2]), g.number(SMALL)), g.slice(x, [0, 2], [used, 2]))
         else:
-            digit = g.constant([DIGIT], [], INT32)
+            digit = g.constant([DIGIT], [1, 1] if self.c.parts else [], INT32)
             high = self.whole(OP.DIV, [ids, digit], [1, used], tfl.DivOptionsT())
             low = g.subtract(ids, g.multiply(high, digit))
             row = g.concat([g.reshape(g.cast(x), [1, used, 1]) for x in (high, low)], 2)

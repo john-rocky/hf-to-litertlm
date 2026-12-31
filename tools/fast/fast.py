@@ -83,13 +83,14 @@ def is_here(module):
 def plan_of(a, path, forms=(), preview=False):
     from fast.plans import plan_for
 
+    lengths = getattr(a, "prompt_lengths", None)
     if TEXT in a.form:
         if a.keep_table:
             raise Unusable(f"Remove --keep-table because --form {TEXT} always keeps the token table.")
-        return plan_for(path, a.form, a.path, a.runtime, in_place=a.in_place, original=a.original, template=a.template)
+        return plan_for(path, a.form, a.path, a.runtime, in_place=a.in_place, original=a.original, template=a.template, lengths=lengths)
     if a.change:
-        return plan_for(a.change.reference or path, [*a.form, *forms], a.path, a.runtime, head=True, in_place=a.in_place)
-    return plan_for(path, [*a.form, *forms], a.path, a.runtime, preview=preview, in_place=a.in_place)
+        return plan_for(a.change.reference or path, [*a.form, *forms], a.path, a.runtime, head=True, in_place=a.in_place, lengths=lengths)
+    return plan_for(path, [*a.form, *forms], a.path, a.runtime, preview=preview, in_place=a.in_place, lengths=lengths)
 
 
 def reading(a):
@@ -102,7 +103,10 @@ def check_decoder(path):
     from fast.passes import is_looped
 
     if not path.startswith("https://") and is_looped(path):
-        why = Refused("This tool can reconstruct a dory2 decoder only from its original checkpoint.")
+        from fast.container import Container
+        from fast.plans import draft_advice
+
+        why = Refused(draft_advice(Container(path)) or "This tool can reconstruct a dory2 decoder only from its original checkpoint.")
         why.front = ""
         raise why
 
@@ -126,7 +130,7 @@ def look(a):
         print(f"tokenizer {notice}")
     if report.get("tokenizer"):
         print(f"tokenizer {WHAT} {HOW}")
-    if report.get("config", {}).get("mamba_heads") and not report["config"].get("blocks"):
+    if report.get("config", {}).get("mamba_heads") and not report["config"].get("blocks") and not a.prompt_lengths:
         print("write     use --form mamba.step to request this graph")
     if report["changed"] and report["rewrite"] not in ("tokenizer", "text"):
         print("speed     not known before both files are timed")
@@ -158,6 +162,8 @@ def _file(a, out):
 
     started, report = time.monotonic(), {"command": sys.argv}
     try:
+        if a.form not in ([TEXT], [FORM]):
+            check_decoder(a.old)
         report["exit"] = rewrite(a, report)
     except BrokenPipeError:
         report.update(changed="output" in report, why_not="The output pipe closed.", exit=FAILED)
@@ -192,13 +198,14 @@ def rewrite(a, report):
     print(reading(a), flush=True)
     plan = plan_of(a, a.old)
     a.gpu_only = plan.gpu_only
+    a.prompt_lengths = a.prompt_lengths or getattr(plan, "requested_lengths", None)  # the note of the new file names them again
     report |= a.change.describe(plan.report()) if a.change else plan.report()
     if notice := report.get("tokenizer_notice"):
         print(f"tokenizer {notice}", flush=True)
     progress.step("hashing the old file")
     report["input"] = {"path": a.old, "bytes": os.path.getsize(a.old), "sha256": digest_of(a.old)}
     if not report["changed"]:
-        if TEXT in a.form:
+        if TEXT in a.form or a.prompt_lengths and a.why:
             print(*plan.words(report, a.why), "Nothing was written.", sep="\n")
         else:
             print(f"{report.get('why_not') or FAST_ALREADY} Nothing was written.")
@@ -391,6 +398,7 @@ def is_right(a, plan, path, report):
 
 def arguments():
     from fast.check import add_gpu_options
+    from fast.prompt_lengths import add_to as add_prompt_lengths
 
     parser = argparse.ArgumentParser(prog="fast.py", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parsers = parser.add_subparsers(dest="command", required=True)
@@ -398,6 +406,7 @@ def arguments():
     p.add_argument("file", metavar="FILE", help="a .litertlm file, or its https address")
     p.add_argument("--json", action="store_true", help="print a report for programs")
     add_forms(p, finished=True)
+    add_prompt_lengths(p)
     add_in_place(p)
     add_original(p)
     p.set_defaults(run=look)
@@ -406,6 +415,7 @@ def arguments():
     p.add_argument("new", metavar="NEW", help="the file to write; its name ends with .litertlm, and nothing of that name may be there")
     p.add_argument("--json", metavar="REPORT", help="write a report for programs into this new file")
     add_forms(p, finished=True)
+    add_prompt_lengths(p)
     add_in_place(p)
     add_original(p)
     add_gpu_options(p)
@@ -479,8 +489,8 @@ def _main():
         from fast.progress import told
 
         with told():
-            if a.command in ("look", "file") and a.form not in ([TEXT], [FORM]):
-                check_decoder(a.file if a.command == "look" else a.old)
+            if a.command == "look" and a.form not in ([TEXT], [FORM]):
+                check_decoder(a.file)
             if TEXT in getattr(a, "form", ()):
                 return a.run(a)
             if a.command in ("look", "file") and a.template:

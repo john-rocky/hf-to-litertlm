@@ -13,6 +13,7 @@ from .reading import numbers_of
 from .reference import norm
 
 TARGET = 8192
+MOST = 32768  # half of what 16 bits hold
 PLACES = 24
 PASSES = 3
 ELEMENTS = 1 << 22
@@ -133,12 +134,16 @@ def counts(matrix, divide):
     return total, low
 
 
+def divisor_for(peak):
+    return next((f for f in FACTORS if peak / f < TARGET), FACTORS[-1])
+
+
 def choose(d, matrices, peaks):
     factors, warnings, changes = {}, [], []
     layers = ["look"] if d.kind == "look_ahead" else [f"d{i}" for i in range(d.config.layers)]
     for kind, roles in (("state", STATE), ("norms", NORMS if d.kind == "dflash2" else set())):
         top, name = max(((size, key) for key, size in peaks.items() if key.split(".")[-1] in roles), default=(0, kind))
-        wanted = next((f for f in FACTORS if top / f < TARGET), FACTORS[-1])
+        wanted = divisor_for(top)
         divide = kind == "state"
         found, ceiling = {}, FACTORS[-1]
         readers = ("o", "down") if divide else NORM_READERS if roles else ()
@@ -159,10 +164,24 @@ def choose(d, matrices, peaks):
         else:
             needed = min(fits, default=FACTORS[-1])
             factor = min(max(wanted, needed), max(f for f in FACTORS if f <= ceiling))
-        factors[kind] = factor
-        if factor < wanted:
-            warnings.append(f"{kind} limited to {factor} instead of {wanted} to keep scales normal in 16 bits")
-        if factor > wanted:
+        inner = 1
+        if divide and d.kind != "look_ahead":
+            product = max((size for key, size in peaks.items() if key.endswith(".product")), default=0)
+            if max(top / factor, product) >= MOST:
+                # The product sees only the input divisor. Reserve room for it
+                # in the total divisor before assigning the rest to the matrices.
+                need = divisor_for(product)
+                if product / need <= float(np.finfo("f2").max):
+                    factor = min(factor, FACTORS[-1] // need)
+                inner = min(max(wanted // factor, need), FACTORS[-1] // factor)
+                if inner != 1:
+                    factors["inner"] = inner
+        factors[kind] = factor * inner
+        if factor * inner < wanted:
+            warnings.append(f"{kind} limited to {factor * inner} instead of {wanted} to keep scales normal in 16 bits")
+        if inner != 1:
+            changes.append(f"{name} reached {top:,.6g}, dividing {kind} by {factor * inner:,}, {inner:,} of it in front of the matrices")
+        elif factor > wanted:
             changes.append(f"dividing {kind} by {factor:,} to keep small scales normal in 16 bits")
         elif factor != 1:
             changes.append(f"{name} reached {top:,.6g}, dividing {kind} by {factor:,}")
@@ -182,9 +201,10 @@ def choose(d, matrices, peaks):
     for key, value in peaks.items():
         role = key.split(".")[-1]
         divisor = factors["state"] if role in STATE else factors["norms"] if role in NORMS else 1
+        if role == "product":
+            divisor = factors.get("inner", 1)
         if value / divisor >= TARGET:
             warnings.append(f"{key} still reaches {value / divisor:,.6g} in the sample")
-            break
     if changes or warnings:
         print("range     " + ". ".join(changes + warnings), flush=True)
     report = factors | {"before": peaks, "warnings": warnings, "largest_half": None, "finite": None, "same": None, "drafts": None, "largest_array_bytes": None}

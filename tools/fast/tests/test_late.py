@@ -82,6 +82,12 @@ class Late(unittest.TestCase):
             with self.subTest(slots=slots):
                 prove(replace(BASE, cache=slots, linear_heads=8), replace(DSPARK, config=replace(DSPARK.config, cache=slots)))
 
+    def test_selector_groups_are_not_cache_slots(self):
+        from test_dflash2 import D
+
+        c = replace(BASE, cache=128, vocab=128)
+        prove(c, replace(D, config=replace(D.config, cache=c.cache, vocab=c.vocab)), drafts=5)
+
     def test_both_models(self):
         for d, count, check in ((replace(DFLASH, block=7), 6, "pairs"), (DSPARK, 1, "one_operator")):
             with self.subTest(d.kind):

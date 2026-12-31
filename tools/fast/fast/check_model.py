@@ -17,12 +17,13 @@ import numpy as np
 from .check import tell_lines
 from .check_expert_weights import placement, tables_by_layer
 from .check_file import File, tables
-from .check_logits import Comparison, _gap, slots_first
-from .product_places import product_rows
-from .check_run import look_up, multiply
+from .check_judge import DRAWS, Dispute, hard_fault, judge
+from .check_logits import ROUNDING, Comparison, slots_first
+from .check_run import RUNNING, look_up, multiply
 from .check_ties import Branches, boundaries
 from .expert_inputs import correction
-from .grouped_experts import grouped
+from .grouped_experts import fixed_shares, grouped, with_dense
+from .product_places import product_rows
 from .reference import ACTIVATIONS, before_a_text, decoder
 
 
@@ -47,6 +48,10 @@ class AgainstTheOriginal(Comparison):
 
     def run(self):
         logits, control = super().run()
+        if hasattr(self, "questions"):
+            for q in [*self.questions, self.wrong]:
+                q.disputes.clear()
+            self.orders.clear()
         if self.original.config.parts:
             return logits, control
         return logits._replace(details=logits.details | {"angles_of_the_plain_decoder": "32 bits, as in the graph"}), control
@@ -57,22 +62,16 @@ class AgainstTheOriginal(Comparison):
     def _read(self):
         """The reference reads the text at once, and behind it the token that the graph gets in the last slot. No token sees a later one,
         so that one changes nothing for the others."""
-        c, size, programs = self.original.config, self.size, self.programs[self.new]
-        ends = {at + programs[name].count - 1 for at, name in self.places if "logits" in programs[name].outputs}
-        ends = sorted({0, size // 2, size - 1} | ends)
-        positions = np.array([*range(size), *([self.last] if self.last >= size else [])])
-        tokens, n = np.take(self.text.tokens, positions, mode="wrap"), len(positions)
-        empty = np.zeros((c.kv_heads, n, c.head_dim), "f4")
+        positions, wanted = self._positions()
+        size, n, programs = self.size, len(positions), self.programs[self.new]
+        self.orders = {}
         with ThreadPoolExecutor(self.threads) as pool:
-            # The graph comparison runs both sides with float products, see check_run.
-            numbers = Numbers(self.new, self.original, pool, [*ends, *range(size, n)], cpu=False)
+            numbers = Numbers(self.new, self.original, pool, wanted, cpu=False)
             c = numbers.original.config
             if c.mixture:
                 numbers.remember = self.branches.remember
-            *caches, scores = decoder(
-                c, numbers, numbers.vectors(tokens), positions, np.arange(n), np.tri(n, dtype="?"), lambda layer, q: empty.copy(), lambda layer: empty.copy(), in_32_bits=True,
-                history=before_a_text(c), ends=self._ends(n) if c.linear_heads or c.mamba_heads else None, stand=positions,
-            )
+                numbers.orders = self.orders
+            *caches, scores = self._decode(numbers, positions, False)
         states = {name: x for layer in c.conv_layers
                   for name, x in (zip(c.states(layer), caches[layer]) if c.linear_heads or c.mamba_heads else [(f"kv_cache_c_{layer}", caches[layer])])}
         rows = {}
@@ -92,8 +91,61 @@ class AgainstTheOriginal(Comparison):
             else:  # the rows of the convolution, behind those before the text
                 x, before = x.astype("f4"), c.conv_length - 1
                 self.text.cache[name], behind[name] = x[before : before + size], x[-before:]
-        at_places = zip([*ends, *range(size, n)], scores)
+        at_places = zip(wanted, scores)
         self.measure = {int(positions[at]): Measure(row, {name: x[at : at + 1] for name, x in rows.items()} | (behind if at == n - 1 else {})) for at, row in at_places}
+
+    def _positions(self):
+        size, programs = self.size, self.programs[self.new]
+        ends = {at + programs[name].count - 1 for at, name in self.places if "logits" in programs[name].outputs}
+        positions = np.array([*range(size), *([self.last] if self.last >= size else [])])
+        return positions, sorted({0, size // 2, size - 1} | ends) + list(range(size, len(positions)))
+
+    def _decode(self, numbers, positions, wide):
+        c, n = numbers.original.config, len(positions)
+        tokens = np.take(self.text.tokens, positions, mode="wrap")
+        initial = before_a_text(c)
+
+        def copies(x):
+            return np.broadcast_to(x.astype("f8"), (DRAWS + 1, *x.shape))
+
+        def history(layer):
+            state = initial(layer)
+            if isinstance(state, tuple):
+                return tuple(copies(a) for a in state)
+            return copies(state)
+
+        def empty(*args):
+            return np.zeros((c.kv_heads, n, c.head_dim), "f4")
+
+        # Looped layers use the published decay formula at both precisions.
+        h = numbers.vectors(tokens)
+        ends = None
+        if c.linear_heads or c.mamba_heads:
+            ends = numbers.ends if wide else self._ends(n)
+        return decoder(c, numbers, copies(h) if wide else h, positions, np.arange(n), np.tri(n, dtype="?"),
+                       None if wide else empty, None if wide else empty, in_32_bits=not wide or bool(c.parts),
+                       history=history if wide else initial, ends=ends, stand=positions)
+
+    def _judge(self, limit):
+        immediate = hard_fault(self, limit)
+        if immediate:
+            return immediate
+        positions, _ = self._positions()
+        # Only disputed boundaries need a copy of the running state.
+        ends, scores = set(), set()
+        for q in [*self.questions, self.wrong]:
+            end = min(q.start, self.size) + q.count
+            for name, gap in q.gaps.items():
+                if gap >= limit and name.startswith(RUNNING):
+                    ends.add(end)
+                if gap >= limit and name == "scores":
+                    scores.add(end - 1)
+        wanted = sorted(scores)
+        with ThreadPoolExecutor(self.threads) as pool:
+            numbers = Wide(self.new, self.original, pool, wanted, cpu=False)
+            numbers.orders, numbers.ends = self.orders, ends
+            steps = self._decode(numbers, positions, True)
+            return judge(self, limit, numbers, steps, positions[wanted])
 
     def _ends(self, tokens):
         """Behind how many tokens a question begins or ends: there the matrices of the heads are kept."""
@@ -109,10 +161,20 @@ class ReferenceBranches(Branches):
         for side, values in (("input", x), ("output", result)):
             self.rows(question, layer, side, values[None])
 
+    def input(self, question, layer, value):
+        old = super().input(question, layer, value)
+        name = f"router_{layer}"
+        gap = question.gaps[name]
+        if gap > ROUNDING and np.isfinite(gap):
+            # Only rows that could cross the final limit need to survive this product.
+            keep = np.flatnonzero(question.router_gaps[name] > ROUNDING)
+            question.disputes[name] = Dispute(old[0, keep], value[0, keep], np.abs(old).max(), keep)
+        return old
+
     def output(self, question, layer, value):
         old = self.rows(question, layer, "output", value)
         new, old = (rows[:, :question.filled] for rows in (value, old))
-        question.gaps[f"mixture_{layer}"] = _gap(old, new) if old.any() or new.any() else 0.
+        question.compare(f"mixture_{layer}", old[0], new[0])
 
 
 def cpu_inputs(x):
@@ -137,7 +199,7 @@ class Numbers:
         self.original, self.pool, self.wanted = original, pool, wanted
         self.parts = {name: (stack, first, rows) for name, stack, first, rows in product_rows(file.decoder, original, original.config)}
         self.input, self.products = None, {}
-        self.remember = None
+        self.remember = self.orders = None
 
     def vectors(self, tokens):
         return look_up(self.table, tokens)
@@ -159,8 +221,12 @@ class Numbers:
         tables = self.experts[int(layer)]
         bias = correction(self.original, layer) if c.blocks else tables["up"].bias
         gate = self(layer + ".shared_gate").times(x) if tables["up"].gated else None
+
+        def remember(order):
+            self.orders[int(layer)] = order.copy()
+
         result = grouped(x, scores, c.mixture, ACTIVATIONS[c.activation], lambda part, e: tables[part].floats(e),
-                         self.pool, bias, stored=True, shared_gate=gate, exact=bool(c.blocks))
+                         self.pool, bias, stored=True, shared_gate=gate, exact=bool(c.blocks), remember=remember if self.orders is not None else None)
         if c.blocks:
             for table in tables.values():
                 table.release(self.file)
@@ -190,13 +256,120 @@ class Part:
         self.only = numbers.wanted if name == "head" else None  # the reference asks for the scores behind every token
 
     def times(self, x):
-        x, found, begin = x if self.only is None else x[self.only], [], 0
+        x, found, begin = x if self.only is None else x[..., self.only, :], [], 0
         for m in self.stack:
             low, high = max(self.first, begin), min(self.first + self.rows, begin + m.rows)
             if low < high:
-                found.append(self.numbers.product(m, x, self.router)[:, low - begin : high - begin])
+                found.append(self.piece(m, x, low - begin, high - begin))
             begin += m.rows
-        return np.concatenate(found, -1)
+        return found[0] if len(found) == 1 and x.ndim == 3 else np.concatenate(found, -1)
+
+    def piece(self, m, x, low, high):
+        return self.numbers.product(m, x, self.router)[:, low:high]
+
+
+def wide_product(x, rows, read, pool=None, random=None):
+    """Widen one block for all readings. The first reading has no added error."""
+    result = np.empty((*x.shape[:-1], rows), "f8")
+    n = x.shape[-1]
+    inputs = x.reshape(-1, n)
+    if random is not None:
+        squares = np.square(x[0])
+
+    def block(job):
+        start, rng = job
+        stop = min(start + 256, rows)
+        weights = read(start, stop).astype("f8")
+        y = result[..., start:stop]
+        np.matmul(inputs, weights.T, out=y.reshape(-1, stop - start))
+        if rng is not None:
+            # Estimate the sum of squared partial sums in random order.
+            # The squared terms retain the scale even when the dot product vanishes.
+            energy = squares @ np.square(weights, out=weights).T
+            variance = ((n + 1) * (2 * np.square(y[0]) + energy) / 6 + energy) / 3
+            noise = rng.standard_normal(y[1:].shape)
+            noise *= 2**-24 * np.sqrt(variance)
+            y[1:] += noise
+
+    starts = range(0, rows, 256)
+    jobs = zip(starts, random.spawn(len(starts)) if random is not None else [None] * len(starts))
+    if pool is None:
+        for job in jobs:
+            block(job)
+    else:
+        list(pool.map(block, jobs))
+    return result
+
+
+class WidePart(Part):
+    def piece(self, m, x, low, high):
+        y = wide_product(x, high - low, lambda a, b: m.floats(low + a, low + b), self.numbers.pool, self.numbers.random)
+        if m.bias is not None:
+            y += m.bias[low:high].reshape(-1)
+        return y
+
+
+class Wide(Numbers):
+    """Use the same rounded weights and the expert indices saved by the first reading."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.random = np.random.default_rng(0)
+
+    def __call__(self, name):
+        if name in self.parts:
+            return WidePart(self, name)
+        value = super().__call__(name)
+        return value.astype("f8") if isinstance(value, np.ndarray) else value
+
+    def mixture(self, layer, x):
+        # The decoder pauses before calling the experts. A router fault can stop it here.
+        self.layer, self.router, self.result = layer, x, None
+        return self.finish
+
+    def finish(self):
+        if self.result is None:
+            self.result = self._mix(self.layer, self.router)
+            self.router = None
+            return self.result
+        # The decoder takes the result after the comparison.
+        result, self.result = self.result, None
+        return result
+
+    def _mix(self, layer, x):
+        c = self.original.config
+        tables, m = self.experts[int(layer)], c.mixture
+        order = self.orders[int(layer)]
+        scores = self(layer + ".expert_router").times(x)
+        bias = correction(self.original, layer) if c.blocks else tables["up"].bias
+        shares = [fixed_shares(row, order, m, bias, bool(c.blocks)) for row in scores]
+        if m.inside:
+            gates = self(layer + ".shared_gate").times(x) if tables["up"].gated else [None] * len(x)
+            parts = [with_dense(order, s, m, g) for s, g in zip(shares, gates)]
+            order, shares = parts[0][0], [s for _, s in parts]
+        shares = np.stack(shares)
+
+        def selected(expert, random):
+            def product(part, inputs):
+                table = tables[part]
+                return wide_product(inputs, table.rows, lambda a, b: table.floats(expert, a, b), random=random)
+
+            tokens, places = np.nonzero(order == expert)
+            inputs = np.ascontiguousarray(x[:, tokens])
+            up, gate = product("up", inputs), product("gate", inputs)
+            if m.gate:
+                hidden = ACTIVATIONS[c.activation](gate) * up
+            else:
+                hidden = ACTIVATIONS["gelu_tanh"](gate) * up * m.square.weight
+            return tokens, product("down", hidden) * shares[:, tokens, places, None]
+
+        result = np.zeros_like(x)
+        experts = np.unique(order)
+        for tokens, values in self.pool.map(selected, experts, self.random.spawn(len(experts))):
+            result[:, tokens] += values
+        for table in tables.values():
+            table.release(self.file)
+        return result
 
 
 def with_file_vectors(original, path):

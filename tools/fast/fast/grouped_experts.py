@@ -71,6 +71,27 @@ def choice(scores, mixture, bias=None, stored=False, *, exact=False):
         runtime, actual = _runtime(logits, correction, k)
         changed = _agree(scores, correction, ranked, order, actual)
         scores[changed], order[changed] = runtime[changed], actual[changed]
+    return order, fractions(scores, order, mixture, stored, exact)
+
+
+def fixed_shares(logits, order, mixture, bias, exact):
+    """Use the same router arithmetic in both readings. Only the first reading decides the indices."""
+    if exact:
+        picked, shares = choice(logits, mixture, bias, stored=True, exact=True)
+    else:
+        picked, shares = choice(logits, mixture, bias, stored=True)
+    changed = (picked != order).any(axis=1)
+    if changed.any():
+        scores = logits[changed]
+        if mixture.shares == "sigmoid":
+            with np.errstate(over="ignore"):
+                scores = 1 / (1 + np.exp(-scores))
+        shares[changed] = fractions(scores, order[changed], mixture, True, exact)
+    return shares
+
+
+def fractions(scores, order, mixture, stored, exact):
+    """Shares for fixed expert indices. Sigmoid scores already include the sigmoid."""
     top = np.take_along_axis(scores, order, axis=-1)
     if mixture.shares == "sigmoid":
         shares = top
@@ -83,7 +104,7 @@ def choice(scores, mixture, bias=None, stored=False, *, exact=False):
         whole = scores if mixture.shares == "all" else top
         largest = whole.max(axis=-1, keepdims=True)
         shares = np.exp(top - largest) / np.exp(whole - largest).sum(axis=-1, keepdims=True)
-    return order, shares
+    return shares
 
 
 def with_dense(order, shares, mixture, gate):
@@ -96,9 +117,11 @@ def with_dense(order, shares, mixture, gate):
     return np.concatenate((order, ids), axis=1), np.concatenate((shares, extra), axis=1)
 
 
-def grouped(x, scores, mixture, activation, matrix, pool, bias=None, stored=False, shared_gate=None, *, exact=False):
+def grouped(x, scores, mixture, activation, matrix, pool, bias=None, stored=False, shared_gate=None, *, exact=False, remember=None):
     """matrix(part, expert) gives one expert's matrix in output-row order."""
     order, shares = choice(scores, mixture, bias, stored, exact=True) if exact else choice(scores, mixture, bias, stored)
+    if remember is not None:
+        remember(order)
     if mixture.inside:
         order, shares = with_dense(order, shares, mixture, shared_gate)
 

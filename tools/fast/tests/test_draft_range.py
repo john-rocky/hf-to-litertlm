@@ -41,6 +41,17 @@ class Graphs(unittest.TestCase):
                 graph, _ = proved(C, replace(D, state=state, norms=norms))
                 self.assertEqual(contract.broken(Model(Source(graph))), [])
 
+    def test_proof_with_a_part_in_front(self):
+        for c, d in (C, D), (LANGUAGE, DSPARK), (LANGUAGE, DFLASH):
+            with self.subTest(kind=d.kind):
+                graph, _ = proved(c, replace(d, state=1024, inner=16, norms=16 if d.kind == "dflash2" else 1))
+                self.assertEqual(contract.broken(Model(Source(graph))), [])
+        for wrong in dict(state=16, inner=64), dict(state=16, inner=3):
+            with self.assertRaises(ValueError):
+                replace(D, **wrong)
+        with self.assertRaises(ValueError):
+            replace(layer(LOOK, False), state=64, inner=4)
+
     def test_faults(self):
         d = replace(D, state=4096, norms=256)
         from fast import dflash2
@@ -120,7 +131,7 @@ class Models(Folder):
         pack.write_file(str(path), graph, old.matrices | added, [], items=items)
         return File(path), graph
 
-    def trial(self, settings):
+    def trial(self, settings, tiny=False):
         old, tokens, taps = self.language(settings is None)
         d, added = self.draft(old, settings)
         if d.taps == (1,):
@@ -131,10 +142,14 @@ class Models(Folder):
         for name, matrix in added.items():
             if name.endswith((".o", ".down")):
                 values = self.random.uniform(-280000, 280000, matrix.shape).astype("f4")
+                if tiny:  # a tenth of the rows allows the scales a divisor of 4 and no more
+                    count = -(-len(values) // 10)
+                    values[:count] *= 5 * 7 * 2**-14 / np.abs(values[:count]).max()
                 added[name] = quantize.Rounded(Rows(name, values), 4, self.pool, matrix.block, "error")
         chosen, small, _, report = draft_range.prepare(old, d, 4, added, data)
         self.assertGreater(max(x for k, x in report["before"].items() if k.endswith(".output")), 200000)
         self.assertGreater(chosen.state, 1)
+        self.assertEqual(chosen.inner, chosen.state // 4 if tiny else 1)
         self.assertFalse(report["warnings"])
         peak = max(report["before"].values())
         self.assertLess(peak / chosen.state, draft_range.TARGET)
@@ -148,7 +163,7 @@ class Models(Folder):
         line = check_draft_range.compare(bad, tokens, forced)
         self.assertFalse(line.passed)
         self.assertIn("non-finite", line.sentence)
-        if d.kind == "dspark":
+        if d.kind == "dspark" and not tiny:
             wrong = small | {"d0.o": drafter_weights.Scaled(small["d0.o"], 1 / chosen.state)}
             damaged, _ = self.file(old, chosen, wrong, "twice")
             line = check_drafts.compare_numbers(damaged, graph, old.matrices | small)
@@ -178,6 +193,15 @@ class Models(Folder):
         with patch.object(check_draft_range, "_open", side_effect=Unusable("unavailable")):
             self.assertFalse(check_draft_range.compare(file, tokens, report).details["finished"])
 
+    def test_dspark_in_front(self):
+        self.trial(SPARK, tiny=True)
+
+    def test_dflash_in_front(self):
+        self.trial(FLASH, tiny=True)
+
+    def test_second_in_front(self):
+        self.trial(SMALL, tiny=True)
+
     def test_dspark(self):
         self.trial(SPARK)
 
@@ -200,6 +224,47 @@ class Models(Folder):
         small = drafter_weights.scaled(d, matrices)["d0.o"]
         self.assertEqual(small.codes(0, 2), matrix.codes(0, 2))
         np.testing.assert_array_equal(np.frombuffer(small.scales(0, 2), "<f2"), np.finfo("f2").tiny)
+
+    def test_large_product(self):
+        weight = Rows("o", np.full((2, 32), 7 * 2**-14 * 64, "f4"))
+        matrices = dict.fromkeys(drafter_weights.multipliers(DSPARK), quantize.Rounded(weight, 4, self.pool, 32, "error"))
+        for peaks, state, inner, warned in (
+            ({"d0.output": 4.4e6, "d0.product": 48105}, 1024, 16, False),
+            ({"d0.output": 4.4e6, "d0.product": 9}, 1024, 16, False),
+            ({"d0.output": 4.4e6, "d0.product": 0}, 1024, 16, False),
+            ({"d0.output": 400000, "d0.product": 9000}, 64, 1, True),
+            ({"d0.output": 400000, "d0.product": 48105}, 1024, 16, False),
+            ({"d0.output": 1e6, "d0.product": 9000}, 64, 1, True),
+            ({"d0.output": 4e8, "d0.product": 9000}, 4096, 64, True),
+            ({"d0.output": 400000, "d0.product": 4e8}, 4096, 64, True),
+        ):
+            with self.subTest(peaks):
+                d, report = draft_range.choose(DSPARK, matrices, peaks)
+                self.assertEqual((d.state, d.inner, "inner" in report, bool(report["warnings"])), (state, inner, inner != 1, warned), report["warnings"])
+                if peaks["d0.product"] == 9000 and inner == 1:
+                    self.assertIn("d0.product still reaches 9,000 in the sample", report["warnings"])
+
+    def test_share_divisor(self):
+        weight = Rows("o", np.ones((2, 32), "f4") * 7)
+        m = quantize.Rounded(weight, 4, self.pool, 32, "error")
+        for model in (DSPARK, DFLASH, D):
+            with self.subTest(kind=model.kind):
+                matrices = dict.fromkeys(drafter_weights.multipliers(model), m)
+                d, report = draft_range.choose(model, matrices, {"d0.output": 1e7, "d0.product": 100000})
+                self.assertEqual((d.state, d.inner, report["warnings"]), (4096, 16, []))
+                d, report = draft_range.choose(model, matrices, {"d0.output": 400000, "d0.product": 8191})
+                self.assertEqual((d.state, d.inner, report["warnings"]), (64, 1, []))
+
+    def test_lifted_peak(self):
+        old, tokens, taps = self.language(False)
+        d, added = self.draft(old, SMALL)
+        lifts = np.full(taps.shape[1], 8., "f4")
+        added["draft.lifts"] = drafter_weights.Numbers(lifts)
+        taps[0, 0] = 9000
+        peaks = draft_range.measure(old, replace(d, lifts=lifts), 4, added, tokens, taps)
+        self.assertEqual(peaks["draft.lifted"], 72000)
+        _, report = draft_range.choose(d, added, peaks)
+        self.assertIn("draft.lifted still reaches 72,000 in the sample", report["warnings"])
 
     def test_round_again(self):
         floor = 2**-14

@@ -93,6 +93,8 @@ def prompt_sizes(c, tokens):
         blocks = (tokens + width - 1) // width
         found.update((tokens + 1, tokens + c.conv_length - 2, tokens + c.conv_length - 1,
                       tokens * c.linear_heads, tokens * c.linear_keys, width, blocks, blocks * width))
+        if c.parts:
+            found.update((3 * tokens, 4 * tokens * c.linear_keys, 3 * tokens * c.linear_keys, 4 * tokens * c.linear_heads))
         if c.basis:
             found.update(tokens * n // c.basis for n in (c.hidden, c.ffn, c.heads * c.head_dim, c.linear_heads * c.linear_value))
     return found

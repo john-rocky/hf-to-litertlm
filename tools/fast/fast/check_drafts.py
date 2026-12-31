@@ -21,6 +21,7 @@ from .check_stopped import NotFinished, Stopped, guarded, not_finished, raise_ow
 from .errors import Refused, Unusable
 from .graph import WEIGHT, tfl
 from .pack import STORED, Weight
+from .passes import needs_ynnpack
 
 TASKS = (  # (what the reply is, the question, what a right reply holds). Drafts are often right in a list, and seldom in prose
     ("a word", "What is the capital of Italy? Answer with one word.", re.compile(r"\b(rome|roma)\b", re.I)),
@@ -86,6 +87,21 @@ def same(a, b):
     if isinstance(a, (list, tuple)):
         return isinstance(b, (list, tuple)) and len(a) == len(b) and all(map(same, a, b))
     return type(a) is type(b) and all(same(x, getattr(b, name)) for name, x in vars(a).items())
+
+
+def check_looped(file, language):
+    """Check all visits and CPU bodies before reusing the decoder weights."""
+    from .pass_graph import write
+
+    graph = write(language.config, language.lengths)
+    if where := difference(tfl.ModelT.InitFromPackedBuf(graph, 0), file.decoder.model, language.matrices):
+        raise Refused(f"The dory2 decoder differs from the expected graph because {where}.")
+    expected = language.matrices.copy()
+    for visit, first in check_draft_source.shared_weights(language.config):
+        expected[visit] = expected[first]
+    line = compare_numbers(file, graph, expected)
+    if not line.passed:
+        raise Refused(line.sentence)
 
 
 def compare_graph(file, proved, matrices=None, old=None):
@@ -163,15 +179,20 @@ def difference(graph, model, matrices=None):
             return f"{name} lacks a tensor"
         if any(i not in links.values() and not t.name.decode().endswith(SCALES) for i, t in enumerate(b.tensors) if i >= len(a.tensors)):
             return f"{name} has a tensor more"
+        if any(t.isVariable for t in b.tensors[len(a.tensors):]):
+            return f"{name} has a variable in place of a weight"
         for i, (x, y) in enumerate(zip(a.tensors, b.tensors)):
             weight = x.name.startswith(WEIGHT.encode())
+            if x.isVariable != y.isVariable:
+                return f"the variable flag of {y.name.decode()} in {name} differs"
             if i in links:
                 half = b.tensors[links[i]]
                 if (y.name != x.name[len(WEIGHT):] + b"_as_32_bits" or y.type != STORED[32] or y.buffer or y.externalBuffer
                         or not same(x.shape, y.shape) or half.type != STORED[16] or half.isVariable):
                     return f"{name} widens {x.name.decode()} incorrectly"
                 y = half
-            if not same(x.shape, y.shape) or not weight and (x.type != y.type or not same(graph.buffers[x.buffer].data, model.buffers[y.buffer].data)):
+            if not same(x.shape, y.shape) or not weight and (x.type != y.type or x.externalBuffer != y.externalBuffer
+                    or not same(graph.buffers[x.buffer], model.buffers[y.buffer])):
                 return f"the tensor {y.name.decode()} of {name} is another one"
             if weight and y.name != x.name[len(WEIGHT) :]:
                 return f"{name} reads {y.name.decode()} in the place of {x.name[len(WEIGHT):].decode()}"
@@ -209,7 +230,7 @@ def compare_numbers(file, proved, matrices):
                     block, scales, zeros = check_draft_source.layout(found, b, y)
                 except Refused as why:
                     return Line(False, str(why))
-                place = (found.place(y), y.type, tuple(y.shape), block, zeros is None, *scaling(found, b, y))
+                place = (location(found, y), y.type, tuple(y.shape), block, zeros is None, *scaling(found, b, y))
                 if (name, place) not in checked:
                     if count := below_floor(found, y, scales):
                         unit = ("block" if block else "row") + ("s" if count != 1 else "")
@@ -225,18 +246,36 @@ def compare_numbers(file, proved, matrices):
     return Line(True, ". ".join([sentence, *notices]), {"weights": len(names)})
 
 
+def location(graph, tensor):
+    place = graph.place(tensor)
+    return (*place, graph.external[tensor.externalBuffer].length) if tensor.externalBuffer else place
+
+
 def scaling(graph, sub, tensor):
     """What tells the scales of two tensors apart."""
     q = tensor.quantization
     if q is None or q.details is None:
         return (None if q is None or q.scale is None else np.asarray(q.scale).tobytes(),)
-    return graph.place(sub.tensors[q.details.scales]), sub.tensors[q.details.scales].type
+    return location(graph, sub.tensors[q.details.scales]), sub.tensors[q.details.scales].type
 
 
 def wrong(graph, sub, tensor, w):
     """What is wrong with a stored weight, or None."""
     stored, at = graph.stored(tensor), 0
-    if w.name.endswith(".filter") and 5 in tensor.shape[1:-1] and stored is not None:
+    if w.name.endswith((".fade", ".filter")):
+        if tensor.type != STORED[32] or stored is None or stored.size != 4 * math.prod(map(int, tensor.shape)):
+            return "each element needs one 32-bit float"
+        if not np.isfinite(stored.view("<f4")).all():
+            return "a value is not finite"
+    if w.name.endswith(".fade"):
+        values = np.frombuffer(w.parts[0].codes(0, 1), "<f4")
+        if not stored.size or stored.size % (12 * values.size):
+            return "a row of fades is incomplete"
+        steps = stored.view("<u4").reshape(-1, values.size, 3)
+        if not (values > 0).all() or steps[:, :, 1:].any() or not (steps[:, :, 0] == values.view("<u4")).all():
+            return "each head needs its positive fade on the first step and zero on the other two"
+        return None
+    if w.name.endswith(".filter") and 5 in tensor.shape[1:-1]:
         # A four-row history gives the four taps a leading row of zeros.
         pad = 4 * tensor.shape[-1]
         if np.any(stored[:pad]):
@@ -302,12 +341,13 @@ def scores_behind(old, tokens, first, threads):
     from concurrent.futures import ThreadPoolExecutor
 
     from .draft_range import Product
+    from .pass_file import Language
     from .read_lm import read
     from .reading import numbers_of
     from .reference import before_a_text, decoder
     from .stored import StoredFilter, StoredRow
 
-    language = read(old)
+    language = Language(File(old)) if needs_ynnpack(old) else read(old)
     c, n = language.config, len(tokens)
     if any(not 0 <= t < c.vocab for t in tokens):
         raise NotFinished("The trace contains a token outside the vocabulary. Check the tokenizer.")
@@ -319,7 +359,7 @@ def scores_behind(old, tokens, first, threads):
             if isinstance(m, StoredFilter):
                 channels = np.frombuffer(m.scales(0, 1), "<f4")
                 return (np.frombuffer(m.codes(0, 1), "i1").reshape(4, -1) * channels).ravel()
-            if isinstance(m, StoredRow):
+            if isinstance(m, StoredRow) or name.endswith(".fade"):
                 return numbers_of(m, 0, 1)[0]
             if name in ("cos", "sin"):
                 return numbers_of(m, 0, n)
@@ -512,7 +552,7 @@ def _main(path, backend, threads, mode):
 
     where, more = lm.Backend.GPU(), {}
     if backend == "cpu":
-        where, more = lm.Backend.CPU(thread_count=int(threads)), {"enable_ynnpack": False}
+        where, more = lm.Backend.CPU(thread_count=int(threads)), {"enable_ynnpack": needs_ynnpack(path)}
     file = File(path)
     room = min(CONTEXT, file.decoder.slots())
     drafts = lm.SpeculativeDecodingConfig(mode=getattr(lm.SpeculativeDecodingMode, mode.upper()))

@@ -144,14 +144,27 @@ def linear(c, weight, x, p, initial, epsilon, ends=None, proof=False):
         y, states = arrays(x).scan(k.unsqueeze(-2), q, v.unsqueeze(-2), take.unsqueeze(-1), keep, state, bounds)
         found = (rows, states[t - 1], states[t]) if ends is None else (rows, states)
         return found, linear_out(c, weight, p, y, projected, epsilon)
+    # Independent readings share the projections. Each has its own recurrent state.
+    if x.ndim == 3:
+        scans = [_linear_scan(update, row, s, ends) for row, s in zip(zip(*inputs), state)]
+        y = np.stack([a for a, _ in scans])
+        states = {i: np.stack([saved[i] for _, saved in scans]) for i in scans[0][1]}
+    else:
+        y, states = _linear_scan(update, inputs, state, ends)
+    t = x.shape[-2]
+    found = (rows, states[t - 1], states[t]) if ends is None else (rows, states)
+    return found, linear_out(c, weight, p, y, projected, epsilon)
+
+
+def _linear_scan(update, inputs, state, ends):
     # Keep both ends for the proof of a short prompt followed by one token.
+    t = len(inputs[0])
     at, results, states = 0, [], {0: state}
-    for end in sorted({len(x) - 1, len(x), *(ends or ())} - {0}):
+    for end in sorted({t - 1, t, *(ends or ())} - {0}):
         y, state = update(*(z[at:end] for z in inputs), state)
         at, states[end] = end, state
         results.append(y)
-    found = (rows, states[len(x) - 1], states[len(x)]) if ends is None else (rows, states)
-    return found, linear_out(c, weight, p, np.concatenate(results), projected, epsilon)
+    return np.concatenate(results), states
 
 
 def shared_product(x, cache, keys=False):
@@ -266,7 +279,7 @@ def decoder(config, weight, h, positions, slots, allowed, keys, values, hidden=-
                 if not between_layers:
                     yield rows
                 if xp is np:
-                    y = np.stack([(w * rows[i : i + c.conv_length]).sum(0) for i in range(t)])
+                    y = np.stack([(w * rows[..., i : i + c.conv_length, :]).sum(-2) for i in range(t)], axis=-2)
                 else:
                     y = (rows.unfold(-2, c.conv_length, 1) * w.T).sum(-1)
             else:
@@ -296,17 +309,24 @@ def decoder(config, weight, h, positions, slots, allowed, keys, values, hidden=-
                 else:
                     all_k, all_v = keys(layer, q * scale), values(layer)
                     all_k[..., slots, :], all_v[..., slots, :] = k, v
-                scores = shared_product(q * scale, all_k, keys=True)
-                if layer not in c.window_layers:
-                    scores = xp.where(allowed, scores, hidden)
-                elif c.position_window:
-                    scores = xp.where(near & ((stand <= positions[:, None]) if xp is np else allowed), scores, hidden)
-                elif outside is None:
-                    scores = xp.where(allowed & near, scores, hidden)
+                def attend(queries, keys, values):
+                    scores = shared_product(queries * scale, keys, keys=True)
+                    if layer not in c.window_layers:
+                        scores = xp.where(allowed, scores, hidden)
+                    elif c.position_window:
+                        scores = xp.where(near & ((stand <= positions[:, None]) if xp is np else allowed), scores, hidden)
+                    elif outside is None:
+                        scores = xp.where(allowed & near, scores, hidden)
+                    else:
+                        scores = xp.where(allowed, scores, hidden) + xp.where(near, 0.0, outside)
+                    scores = xp.exp(scores - xp.amax(scores, -1, keepdims=True))
+                    return shared_product(scores / scores.sum(-1, keepdims=True), values)
+
+                # Keep only one square array of scores at a time across readings.
+                if xp is np and q.ndim == 4:
+                    a = np.stack([attend(*reading) for reading in zip(q, all_k, all_v)])
                 else:
-                    scores = xp.where(allowed, scores, hidden) + xp.where(near, 0.0, outside)
-                scores = xp.exp(scores - xp.amax(scores, -1, keepdims=True))
-                a = shared_product(scores / scores.sum(-1, keepdims=True), all_v)
+                    a = attend(q, all_k, all_v)
             if c.head_gates:
                 a = a / (1 + xp.exp(-weight(p + "head_gate").times(x))).swapaxes(-2, -1)[..., None]
             a = a.swapaxes(-3, -2).reshape(*h.shape[:-1], -1)
@@ -317,7 +337,7 @@ def decoder(config, weight, h, positions, slots, allowed, keys, values, hidden=-
                 a = a + other
         h = h + (stream(a, p + "attn_post_norm") if c.norms_behind or c.extra_norms else a)
         # Many pieces can wait together for experts. Release the attention and recurrent arrays first.
-        states = other = rows = left = right = gate = y = scores = all_k = all_v = q = k = v = a = None
+        states = other = rows = left = right = gate = y = all_k = all_v = q = k = v = a = None
         if c.blocks:
             x = None
             if behind:

@@ -6,12 +6,14 @@ from .errors import Differs, Refused
 
 
 class Memory:
-    def __init__(self, caches):
+    def __init__(self, caches, looped=False):
         self.values = {}
         for name, x in caches.items():
             if not name.startswith(("kv_cache_k_", "kv_cache_v_")):
                 x.fill(np.nan)
         self.kernels = {gated_delta.NAME: self.step, short_conv.NAME: self.step}
+        if looped:
+            self.kernels["gated_delta_update"] = self.step
 
     def check(self, signature):
         """Even a read whose result never reaches a score is illegal."""
@@ -20,7 +22,7 @@ class Memory:
         for op in signature.graph.operators:
             for i, x in enumerate(op.inputs):
                 if x in states:
-                    if (op.kind, i) not in ((gated_delta.NAME, 5), (short_conv.NAME, 1)):
+                    if op.kind not in self.kernels or i != (1 if op.kind == short_conv.NAME else 5):
                         raise Refused(f"{op.kind} reads the unbound state input {x.name}.")
                     result = op.outputs[1]
                     scratch = any(t is result and name.startswith("w_prime_") for name, t in signature.outputs.items())
@@ -37,8 +39,13 @@ class Memory:
             scratch = result.name.startswith("out_w_prime_")
             self.values[result.name] = np.full(result.shape, 1000.0 if scratch else 0.0, dtype=inputs[i].dtype)
         inputs[i] = self.values[result.name]
-        kernel = short_conv.kernel if i == 1 else gated_delta.kernel
-        y, new = kernel(op.attributes, *inputs)
+        if op.kind == "gated_delta_update":
+            y, new = gated_delta.custom_update(op, *inputs)
+        elif i == 1:
+            kinds, _ = short_conv.sizes(short_conv.attributes(op.attributes), op.inputs, op.outputs)
+            y, new = short_conv.kernel(op.attributes, **dict(zip(kinds, inputs)))
+        else:
+            y, new = gated_delta.kernel(op.attributes, *inputs)
         self.values[result.name] = new
         return y, new
 

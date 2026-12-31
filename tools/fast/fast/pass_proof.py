@@ -15,10 +15,7 @@ from .prove import difference
 from .simulate import StandIn, random, run
 
 
-def prove(graph, c, weights):
-    model = Model(Source(graph))
-    c = replace(c, norm_eps=float(np.float32(c.norm_eps)), q_scale=float(np.float32(c.q_scale)))
-    worst = 0.
+def stand_ins(weights):
     made = {}
 
     def weight(name):
@@ -32,6 +29,15 @@ def prove(graph, c, weights):
                 center = float(role.endswith("norm") or role in ("fade", "gate_gain", "control"))
                 made[name] = center + .2 * random(name, cols)
         return made[name]
+
+    return weight
+
+
+def prove(graph, c, weights):
+    model = Model(Source(graph))
+    c = replace(c, norm_eps=float(np.float32(c.norm_eps)), q_scale=float(np.float32(c.q_scale)))
+    worst = 0.
+    weight = stand_ins(weights)
 
     def stand(tensor):
         if tensor.name.startswith(WEIGHT):
@@ -77,7 +83,7 @@ def prove(graph, c, weights):
             elif state:
                 cn, sn = c.states(j)
                 expected[cn], expected[sn] = state[0][-3:].copy(), state[2]
-        if t == 1:
+        if name == "decode":
             expected["logits"] = next(steps)
         ports = {v: k for k, v in call.outputs.items()}
         after = {}
@@ -102,7 +108,7 @@ def prove(graph, c, weights):
             if not gap <= 3e-6:
                 raise Differs(f"{name} and the reference differ in {key} by {gap:.2g}.", gap)
             worst = max(worst, gap)
-            if n < t:
+            if n < t or t == 1 and name != "decode":
                 after[key] = data
 
         run(call.graph, [arrays[p] for p in call.graph.inputs], stand, watch=check, keep=False)
@@ -113,9 +119,13 @@ def prove(graph, c, weights):
     lengths = [n for n in model.signature_names if n != "decode"]
     for name in lengths:
         trial(name, 0, model.signature(name).inputs["input_pos"].shape[0], {})
-    short = min(lengths, key=lambda n: model.signature(n).inputs["input_pos"].shape[0])
-    count = min(2, model.signature(short).inputs["input_pos"].shape[0] - 1)
+    size = lambda name: model.signature(name).inputs["input_pos"].shape[0]
+    short = min((name for name in lengths if size(name) > 1), key=size, default=lengths[0])
+    count = max(1, min(2, size(short) - 1))
     # A short continuation must keep the tail of this visit's previous convolution.
     previous = trial(short, 0, 1, {})
-    trial("decode", count + 1, 1, trial(short, 1, count, previous))
+    if size(short) < c.cache:
+        trial("decode", count + 1, 1, trial(short, 1, count, previous))
+    else:
+        trial("decode", 1, 1, previous)
     return worst

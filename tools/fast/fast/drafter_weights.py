@@ -4,6 +4,7 @@ A draft model reads the hidden state of the language model and shares its token 
 state of the draft model is spread by the same R:
 
     draft.fc                 reads the results of some layers of the language model side by side, each of them spread. It makes a row in the draft model's own coordinates
+    draft.lifts              multiplies the taps by the factors taken out of draft.fc
     draft.kv                 the keys and values of all its layers for a token of the text, out of that row: first the keys of all layers, then the values
     q, k, v, gate, up        W' = W diag(gain / mean) R, as in the language model itself; the norms in front of them keep one number, the mean
     o, down                  W' = R^T W
@@ -14,6 +15,7 @@ state of the draft model is spread by the same R:
 A draft that is wrong costs time and changes no word of a reply, so 4 bits by the numbers alone are enough here. What stands in the way of all drafts has 8 bits.
 """
 from copy import copy
+from dataclasses import replace
 
 import numpy as np
 
@@ -28,6 +30,7 @@ HALF = 16  # draft.fc holds 1/16 of its numbers: its sums can come close to 65,5
 DIGIT = 512  # the graphs hand a token on as two numbers, token // 512 and token % 512, which 16 bits hold exactly
 SMALL = 32  # and a table of 8 bits holds each of these as two again
 NORM_READERS = ("q", "k", "v", "gate", "up", *KERNELS)
+APART = 8  # largest ratio of layer weights that can share a scale
 
 
 class Numbers(Matrix):
@@ -64,12 +67,13 @@ class Whole(Matrix):
 class Taps(spread.Part):
     """draft.fc: each row stands for some results of the language model side by side."""
 
-    def __init__(self, weight, groups, width, turned):
+    def __init__(self, weight, groups, width, turned, lifts=None):
         super().__init__(weight, groups)
-        self.width, self.turned = width, turned
+        self.width, self.turned, self.lifts = width, turned, lifts
 
     def rows(self, start, count):
         x = self.weight.rows(start, count) / np.float32(HALF)
+        x = x if self.lifts is None else x / self.lifts
         return spread.spread(x.reshape(-1, self.width), self.groups).reshape(x.shape) if self.turned else x
 
 
@@ -101,6 +105,27 @@ class Listed:
         return self.numbers[start : start + count]
 
 
+def with_lifts(checkpoint, turned):
+    """Balance the columns of draft.fc before rounding each row to one scale.
+    A spread mixes the columns of a layer, so they must share one factor."""
+    d = checkpoint.drafter
+    weight, width = checkpoint("fc"), d.config.hidden
+    rows, step = weight.shape[0], max(1, RUN // weight.shape[1])
+    squares = sum(np.square(weight.rows(at, min(step, rows - at)), dtype="f8").sum(0) for at in range(0, rows, step))
+    size = np.sqrt(squares / rows).reshape(-1, width)
+    layers = np.sqrt(np.square(size).mean(1))
+    active = layers[layers > 0]
+    if not np.isfinite(layers).all():
+        raise Refused("The tap projection needs finite weights.")
+    if not active.size or active.max() <= APART * active.min():
+        return d
+    size = np.broadcast_to(layers[:, None], size.shape) if turned else np.maximum(size, layers[:, None] / 64)
+    half = np.finfo("f2")
+    lifts = np.clip(8 * size, float(half.tiny), float(half.max))
+    lifts[layers == 0] = 1
+    return replace(d, lifts=lifts.astype("f4").ravel())
+
+
 def by_mean(checkpoint, name):
     """(the gain of a norm divided by the mean of its sizes, that mean)"""
     x = checkpoint.row(name)
@@ -119,7 +144,9 @@ def matrices(checkpoint, pool, groups=1, turned=False, last_gain=None):
     fine = lambda w: Rounded(w, 8, pool, least=LEAST_BLOCK_SCALE)
     reads = lambda name, gain, about=groups: spread.Reads(checkpoint(name), about, gain, turned)
     writes = lambda name: spread.Writes(checkpoint(name), groups) if turned else checkpoint(name)
-    found["draft.fc"] = fine(Taps(checkpoint("fc"), groups, c.hidden, turned))
+    found["draft.fc"] = fine(Taps(checkpoint("fc"), groups, c.hidden, turned, d.lifts))
+    if d.lifts is not None:
+        found["draft.lifts"] = Numbers(d.lifts)
     gain, mean = by_mean(checkpoint, "context_norm")
     found["draft.context_norm"] = Numbers(np.full(c.hidden, mean))
     found["draft.kv"] = fine(Below([checkpoint(f"{i}.{role}") for role in "kv" for i in range(c.layers)], gain))
@@ -164,7 +191,7 @@ def multipliers(d):
     """Only the projections added to a residual carry the state divisor."""
     if d.kind == "look_ahead":
         return {"look." + role: 1 / d.state for role in ("o", "down")}
-    roles = dict(o=1 / d.state, down=1 / d.state)
+    roles = dict(o=d.inner / d.state, down=d.inner / d.state)
     if d.kind == "dflash2":
         roles.update(in_norm=1 / d.norms, post_norm=1 / d.norms)
         roles.update(dict.fromkeys(NORM_READERS, d.norms))

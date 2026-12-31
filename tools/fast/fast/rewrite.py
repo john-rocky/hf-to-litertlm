@@ -12,7 +12,7 @@ from .inplace import unread_scores
 from .line_ends import LineEnds
 from .lists import each_once
 from .old_graph import OUTSIDE, GraphNotes, Model
-from .origin import new_graph
+from .origin import chose_lengths, new_graph
 from .pack import ALIGN, PAGE, RUN, file_parts, write_sections
 from .prove import LIMIT, PASSING
 from .prove_new import prove_graph, stand_in_by_name  # noqa: F401
@@ -25,7 +25,7 @@ from .weight_map import by_matrix, whole_map
 ONE_OPERATOR = "attention.one_operator"
 PRODUCTS = "attention.two_products"  # hides a slot by itself, whatever the scores are
 BLOCK = "linear_attention.block"
-COUNTED = 2048  # above this a sum of ones in 16 bits is no longer exact
+COUNTED = prompt_lengths.COUNTED
 WITH_BLOCK = f"This model has linear attention: --form {BLOCK} writes its whole decoder anew where it can."
 HAS_BLOCK = f"The linear attention of this file is one operator already. To write the other layers anew as well, use --form {BLOCK}, and time both files."
 
@@ -91,8 +91,9 @@ def opened(where, switches=None, before_layers=None):
 class Rewrite:
     """All that is known about a file, and the graph that would take the place of the old one."""
 
-    def __init__(self, where, switches=(), path=None, runtime=None, anyway=False, preview=False):
+    def __init__(self, where, switches=(), path=None, runtime=None, anyway=False, preview=False, *, lengths=None):
         self.preview = preview
+        self.requested_lengths = lengths
         self.path, self.runtime, self.asked_for = path, runtime, list(switches)
         self.automatic_block, self.activation_form = False, precision.requested(switches, runtime)
         try:
@@ -110,14 +111,17 @@ class Rewrite:
         def before_layers(decode, names):
             self.automatic_block = check_linear(decode, names)
 
-        self.old = old = opened(where, None if anyway else switches, before_layers)
+        self.old = old = opened(where, None if anyway or self.requested_lengths else switches, before_layers)
+        # Lengths that somebody chose for the old file stay, unless this command asks for others or for the default.
+        if not self.requested_lengths and (anyway or not prompt_lengths.named(switches)) and chose_lengths(old.container.system):
+            self.requested_lengths = old.lengths
+        if self.requested_lengths:
+            prompt_lengths.check(self.requested_lengths, old.config, old)
         self.graph_notes = GraphNotes(old.model, {"CONVERSION_METADATA"})  # the others are what an exporter noted about its own graph
         progress.step("planning the new graph")
         self.lines = LineEnds(old.container)
         if self.activation_form == precision.ACCUM and precision.plain_half(old.section) and lift.already_lifted(old.model):
             raise Refused("The decoder already has its small scales raised.")
-        if self.preview and old.config.mamba_heads and not switches:
-            switches = ["mamba.step"]
         self.kept = forms.kept_forms(old)
         switches = [*self.kept, *switches]
         self.gpu_only = "products.fp16" in switches or precision.gpu_only(old.section.items.get("backend_constraint"))
@@ -143,19 +147,17 @@ class Rewrite:
             if old.front and old.front.reads_vectors:
                 raise Refused("Operators in front of the layers read the input `embeddings`, so the graph can not look the vectors up by itself.")
             old.matrices["embed"] = self.automatic_table or for_a_graph(table_of(old.container, old.config), old.matrices["head"], self.half)
-        self.lengths = prompt_lengths.lengths_for(old.lengths, old.config.cache) if "prompt" in self.form["prompt"] else old.lengths
-        self.reasons += prompt_lengths.why_no_longer(old.lengths, self.lengths)
-        if old.config.conv_layers and not old.config.blocks and max(self.lengths) > COUNTED:
-            raise Refused(f"The state of a convolution goes by the number of real tokens in a prompt, and a GPU that computes in 16 bits only counts up to {COUNTED:,} of them. This file has a prompt graph of {max(self.lengths):,}.")
-        if old.experts and self.lengths != old.lengths:
-            raise Refused("Each prompt graph needs its original expert router. Omit --form prompt.lengths to keep the original prompt graphs.")
-        if old.front and self.lengths != old.lengths:
-            raise Refused("Operators in front of the layers of this model are copied from each prompt graph of the old file, so this tool can not write one for another number of tokens.")
+        if self.requested_lengths:
+            self.lengths = self.requested_lengths
+            self.reasons = prompt_lengths.explain(self.reasons, self.lengths)
+        else:
+            self.lengths = prompt_lengths.defaults(old, self.form, self.reasons, COUNTED)
         try:
             self.graph = write_graph(old.config, self._graph_form(), self.lengths, old.front, old.experts)
         except ValueError as e:
             raise Refused(f"This tool has no form for the model: {e}") from None
         self.new = Model(Source(self.graph))
+        self.signatures = prompt_lengths.signatures(self.new, self.lengths)
         self.oldest_runtime = contract.oldest_runtime(self.new, cpu=path == "cpu", runtime=runtime)
         if runtime and forms.version(runtime) < forms.version(self.oldest_runtime):
             refusal = recurrent.ProofError if self.automatic_block else Unusable
@@ -169,8 +171,8 @@ class Rewrite:
         try:
             self.proved_new = prove_graph(self.graph, old.config, weights, self.limit, old.front, rounded=bool(self.notes) or not precision.fact(old.section))
             if old.experts:
-                self.routers = old.experts.compare(self.new, Tables(Source(self.graph), 0, len(self.graph)), named=True, short=self.form["decode"].get("steps") == "short")
-            self.copied = old.front.compare(self.new, Tables(Source(self.graph), 0, len(self.graph))) if old.front else {}
+                self.routers = old.experts.compare(self.new, Tables(Source(self.graph), 0, len(self.graph)), named=True, short=self.form["decode"].get("steps") == "short", names=self.signatures)
+            self.copied = old.front.compare(self.new, Tables(Source(self.graph), 0, len(self.graph)), self.signatures) if old.front else {}
         except (Refused, Unusable) as e:  # a fault of the writer, and none of the file
             refusal = recurrent.ProofError if old.config.linear_heads else Refused
             raise refusal(f"The graph that this tool would write for this model does not pass its own proof: {e}") from None
@@ -186,11 +188,13 @@ class Rewrite:
             self._table_fits_16_bits()
 
     def _form(self, switches, path, runtime):
+        if self.old.config.mamba_heads and mamba.FORM not in switches and (self.requested_lengths or self.preview and not self.asked_for):
+            switches = [*switches, mamba.FORM]
         switches = mamba.switches_for(self.old.config, switches)
         stays = path == "cpu" and all(contract.WHOLE_ATTENTION & set(kinds(self.old.model, name)) for name in self.old.model.signature_names)
         if stays:  # and with it the CPU library that the runtime takes for the old file
             switches = [ONE_OPERATOR, *switches]
-        copied = (self.old.front or self.old.experts) and not prompt_lengths.named(switches)  # its prompt graphs can not get other lengths
+        copied = (self.old.front or self.old.experts) and not self.requested_lengths and not prompt_lengths.named(switches)
         without = [prompt_lengths.FORM] if copied else []
         table, input_reason = None, None
         try:
@@ -202,7 +206,8 @@ class Rewrite:
                     without.append(embedder.FORM)
             if self.old.experts and any(name.rpartition(":")[2] == "experts.with_dense" for name in switches):
                 forms.pack_dense(self.old.config, copying=True)
-            form, reasons = forms.choose(self.old.config, "", self.bits, path, runtime, switches, ledger=ledger, without=without)
+            form, reasons = forms.choose(self.old.config, "", self.bits, path, runtime, switches, ledger=ledger, without=without,
+                                          exact_lengths=bool(self.requested_lengths))
         except forms.LedgerError as e:
             refusal = recurrent.ProofError if self.automatic_block and isinstance(e, forms.Unavailable) else Unusable
             raise refusal(str(e)) from None
@@ -336,14 +341,15 @@ class Rewrite:
 
     def _same_ports(self):
         """The caches and the inputs must stay as they were: the notes in the file, and other graphs, speak of them."""
-        for name in self.old.model.signature_names:
-            old, new = self.old.model.signature(name), self.new.signature(name)
-            asked = self.takes_tokens_now("decode" if name == "decode" else "prompt")
+        for before, after in prompt_lengths.pairs(self.old.lengths, self.lengths):
+            old, new = self.old.model.signature(before), self.new.signature(after)
+            asked = self.takes_tokens_now("decode" if before == "decode" else "prompt")
             for port, tensor in old.inputs.items():
                 if port == "embeddings" and asked and "tokens" in new.inputs:
                     continue
                 other = new.inputs.get(port)
-                same = other is not None and other.shape == tensor.shape and (port == "mask" or other.type == tensor.type)
+                shape = prompt_lengths.resized(port, tensor.shape, before, after)
+                same = other is not None and other.shape == shape and (port == "mask" or other.type == tensor.type)
                 if port.startswith(("kv_cache_c_", "kv_cache_lc_")) and other is not None:
                     same = other.type == tensor.type and other.shape in (tensor.shape, (1, tensor.shape[2], tensor.shape[1]))
                 if self.old.config.mamba_heads and port.startswith(("kv_cache_mc_", "kv_cache_mr_")):
@@ -367,14 +373,16 @@ class Rewrite:
     @property
     def is_fast(self):
         """The old graphs have the input port and the operators that the new ones would have, and the same notes."""
-        return self.automatic_table is None and not self.notes and all(
-            kinds(self.old.model, name) == kinds(self.new, name) for name in self.old.model.signature_names
-        )
+        if self.automatic_table is not None or self.notes:
+            return False
+        if set(self.old.lengths) - set(self.lengths):
+            return self.looks_like([*self.kept, *self.asked_for])
+        return all(kinds(self.old.model, name) == kinds(self.new, name) for name in self.old.model.signature_names)
 
     @property
     def stays(self):
         """Nothing is left to do: the old graphs are fast, and none is added."""
-        return self.is_fast and self.lengths == self.old.lengths and not any(
+        return self.lengths == self.old.lengths and self.is_fast and not any(
             m.block and m.block == m.shape[1] for m in self.old.matrices.values()
         )
 
@@ -409,7 +417,7 @@ class Rewrite:
         if old["odml.sdpa_transposed"] > self.after["odml.sdpa_transposed"]:
             out += [inside(text.split(": ", 1)[1].rsplit(" (", 1)[0]) for text in self.reasons if text.startswith("attention.") and "decode" in self._places(text)]
         prompt = f"prefill_{min(self.old.lengths)}"
-        if "logits" in self.old.model.signature(prompt).outputs and "logits" not in self.new.signature(prompt).outputs:
+        if "logits" in self.old.model.signature(prompt).outputs and "logits" not in self.new.signature(f"prefill_{min(self.lengths)}").outputs:
             out.append("the prompt computes scores that nobody reads")
         added = [n for n in self.lengths if n not in self.old.lengths]
         if any(n < min(self.old.lengths) for n in added):
@@ -543,12 +551,13 @@ class Rewrite:
             proof = compare_graphs(self.plain, Restored(graph).tables(), {})
             return {"same": True, "lifted": True, "lists_in_a_place_of_their_own": count} | proof
         new = read(path)
+        prompt_lengths.signatures(new.model, self.lengths)
         new.model.check_constants(self.new)
         count = each_once(new.model.table)
         if self.old.front:
-            self.old.front.compare(new.model, open_graph(new.container, new.section))
+            self.old.front.compare(new.model, open_graph(new.container, new.section), self.signatures)
         if self.old.experts:
-            self.old.experts.compare(new.model, new.experts.tables, proven=self.routers)
+            self.old.experts.compare(new.model, new.experts.tables, proven=self.routers, names=self.signatures)
         before, after = weights_hash(self.old.matrices), weights_hash(new.matrices)
         return {"before": before, "after": after, "same": before == after, "lists_in_a_place_of_their_own": count}
 

@@ -31,7 +31,12 @@ def delta(g, inputs):
     _, h, t, v_width = g.shapes[inputs[2]]
     _, keys, _, width = g.shapes[inputs[0]]
 
-    def body(b, q, k, v, beta, decay, s):
+    def body(b, q, k, v, beta, decay, s, *length):
+        if length:
+            # The GPU stops at valid_len and writes zero reads for the tail.
+            live = b.cast(b.op(OP.LESS, [b.integers(range(t)), length[0]], [t], BOOL))
+            beta, decay = [b.multiply(x, live) for x in (beta, decay)]
+            q = b.multiply(q, b.reshape(live, [1, 1, t, 1]))
         q, k = [b.gather(x, b.integers(np.repeat(np.arange(keys), h // keys)), 1) for x in (q, k)]
         beta, keep = [b.reshape(x, [1, h, t, 1]) for x in (beta, b.each(OP.EXP, decay))]
 
@@ -71,17 +76,28 @@ def convolution(g, x, state, taps, count):
     return shared(g, "odml.short_conv_step", ins, [[1, t, d], [1, 3, d]], dict(channels_last=True, conv_L_cache=4, is_gated=False, use_silu=True), body)
 
 
-def cache(g, k, v, param, kin, vin, pos):
+def cache(g, k, v, param, kin, vin, pos, drafted=False):
     _, j, t, d = g.shapes[k]
     size = g.shapes[kin][2]
+    extra = t - 1 if drafted else 0
 
     def body(b, k, v, live, ks, vs, pos, _):
         at, z = b.slice(pos, [0], [1]), b.integers([0])
-        a = b.update(ks, k, b.concat([z, z, at, z], 0))
-        c = b.update(vs, b.transpose(v, [0, 1, 3, 2]), b.concat([z, z, z, at], 0))
+        if extra:
+            # Otherwise DYNAMIC_UPDATE_SLICE shifts the write backwards when
+            # padding or the draft block runs out of room.
+            keys = b.concat([ks, b.slice(ks, [0]*4, [1, j, extra, d])], 2)
+            values = b.concat([vs, b.slice(vs, [0]*4, [1, j, d, extra])], 3)
+        else:
+            keys, values = ks, vs
+        a = b.update(keys, k, b.concat([z, z, at, z], 0))
+        c = b.update(values, b.transpose(v, [0, 1, 3, 2]), b.concat([z, z, z, at], 0))
+        if extra:
+            a, c = b.slice(a, [0]*4, b.shapes[ks]), b.slice(c, [0]*4, b.shapes[vs])
         if t > 1:
             end = b.slice(live, [0, 0, 0, 1], [1, 1, 1, 1])
-            ok = b.op(OP.LESS, [b.integers(np.arange(size)), end], [1, 1, 1, size], BOOL)
+            slots = b.constant(np.arange(size), [1, 1, 1, size], INT32) if drafted else b.integers(np.arange(size))
+            ok = b.op(OP.LESS, [slots, end], [1, 1, 1, size], BOOL)
             a, c = b.select(b.reshape(ok, [1, 1, size, 1]), a, ks), b.select(ok, c, vs)
         return a, c
 
@@ -114,13 +130,7 @@ def linear(g, c, x, p, fc, port, outs, count, valid, j):
     ab = rs(fc(x, "ab"), [1, t*h, 4])
     b = g.each(OP.LOGISTIC, g.slice(ab, [0, 0, 1], [1, t*h, 3]))
     a = g.slice(ab, [0, 0, 0], [1, t*h, 1])
-    # In half precision log(sigmoid(a)) can reach -inf and log(1+y) can lose y.
-    # This rational approximation keeps small changes, and only the first step fades.
-    far = g.each(OP.EXP, g.each(OP.NEG, g.each(OP.ABS, a)))
-    top = g.multiply(far, g.add(far, g.number(8.8756)))
-    bottom = g.add(g.multiply(far, g.number(5.3719)), g.number(8.8756))
-    near = g.op(OP.DIV, [top, bottom], g.shapes[a])
-    a = g.subtract(g.op(OP.MINIMUM, [a, g.number(0)], g.shapes[a]), near)
+    a = log_gate(g, a)
     a = g.op(OP.MUL, [a, g.weight(p + "fade", [1, t*h, 3])], [1, t*h, 3])
     if t > 1:
         a, b = [rs(g.transpose(rs(g.multiply(rs(r, [1, t, 3*h]), valid), [1, t, h, 3]), [0, 2, 1, 3]), [1, h, 3*t]) for r in (a, b)]
@@ -129,15 +139,32 @@ def linear(g, c, x, p, fc, port, outs, count, valid, j):
         y = g.slice(y, [0, 0, 2, 0], [1, h, 1, w])
     else:
         y = g.transpose(g.gather(y, g.integers(np.arange(2, t*3, 3)), 2), [0, 2, 1, 3])
+    return finish(g, c, x, p, fc, y)
+
+
+def log_gate(g, a):
+    # In half precision log(sigmoid(a)) can reach -inf and log(1+y) can lose y.
+    # This rational approximation keeps small changes, and only the first step fades.
+    far = g.each(OP.EXP, g.each(OP.NEG, g.each(OP.ABS, a)))
+    top = g.multiply(far, g.add(far, g.number(8.8756)))
+    bottom = g.add(g.multiply(far, g.number(5.3719)), g.number(8.8756))
+    near = g.op(OP.DIV, [top, bottom], g.shapes[a])
+    return g.subtract(g.op(OP.MINIMUM, [a, g.number(0)], g.shapes[a]), near)
+
+
+def finish(g, c, x, p, fc, y):
+    t, h, k, d, w = g.shapes[x][1], c.linear_heads, c.linear_keys, c.linear_width, c.linear_value
+    rs = g.reshape
     y = ops.swiglu(g, g.concat([fc(x, "z"), rs(y, [1, t, h*w])], 2))
     # Unit queries multiply the read by sqrt(d), hence the factor d on epsilon.
     y = unit(g, rs(y, [1, t*k, h*w//k]), 1, d*c.norm_eps)
     return fc(g.multiply(rs(y, [1, t, h*w]), g.weight(p + "out_norm", [h*w])), "out")
 
 
-def build(model, c, t):
-    g = model.graph("decode" if t == 1 else f"prefill_{t}")
-    ins, outs, d = {}, {}, c.hidden
+def build(model, c, t, draft=None, decode=False):
+    g = draft.g if draft else model.graph("decode" if decode else f"prefill_{t}")
+    ins, outs = (draft.inputs, draft.outputs) if draft else ({}, {})
+    d = c.hidden
 
     def port(name, shape, kind=FLOAT32):
         ins[name] = g.tensor(shape, kind, name)
@@ -149,13 +176,19 @@ def build(model, c, t):
     h = rs(g.op(OP.EMBEDDING_LOOKUP, [rs(ids, [t]), g.weight("embed", [c.vocab, d])], [t, d]), [1, t, d])
     positions = rs(pos, [1, t])
     count = valid = None
-    if t > 1:
-        valid = g.cast(g.op(OP.NOT_EQUAL, [ids, g.integers([0])], [1, t], BOOL))
+    prompt = draft.kind == "prompt" if draft else t > 1
+    if prompt and t > 1:
+        zero = g.constant([0], [1, 1], INT32) if draft else g.integers([0])
+        valid = g.cast(g.op(OP.NOT_EQUAL, [ids, zero], [1, t], BOOL))
         count = g.cast(g.op(OP.SUM, [valid, g.integers([1])], [1], options=tfl.ReducerOptionsT()), INT32)
-        valid = rs(valid, [1, t, 1])
+        if not draft:
+            valid = rs(valid, [1, t, 1])
+    if draft:
+        draft.input_pos, draft.mask, draft.live, draft.positions = pos, mask, param, positions
+        draft.prepare(count, valid)
     for j, i in enumerate(c.order):
         part, p = c.parts[i], f"{j}."
-        if t > 1 and j == c.layers - 1 and part == FF and c.last:
+        if prompt and j == c.layers - 1 and part == FF and c.last and (not draft or j not in draft.drafter.taps):
             break
         first, last, _ = projections(c, part)
         widths = {role: sum(group.values()) for role, group in first.items()} | {last: d, "reduce": c.rank, "expand": d, "update": d}
@@ -188,19 +221,30 @@ def build(model, c, t):
             vs = port(vn, [1, c.kv_heads, c.head_dim, c.cache])
             # This operator has a rotary base but turns zero pairs.
             q, k, v = ops.qkv_norm_rope(g, fc(x, "qkv"), positions, c, c.q_scale, False, None)
-            kc, vc = cache(g, k, v, param, ks, vs, pos)
+            kc, vc = cache(g, k, v, param, ks, vs, pos, drafted=bool(draft))
             outs[kn], outs[vn] = kc, vc
-            y = ops.sdpa(g, q, kc, vc, mask, param, True)
+            if draft and draft.kind == "verify" and draft.check == "pairs" and t > 2:
+                y = draft.in_pairs(q, kc, vc, draft.masks, param)
+            else:
+                y = ops.sdpa(g, q, kc, vc, mask, param, True)
             if t > 1:
                 y = g.transpose(y, [0, 2, 1, 3])
             y = fc(rs(y, [1, t, c.heads*c.head_dim]), "o")
+        elif draft:
+            y = draft.state_layer(j, x, fc)
         else:
             y = linear(g, c, x, p, fc, port, outs, count, valid, j)
         h = add(h, mul(y, row("gate_gain")) if repeated else y)
+        if draft:
+            draft.passed(j, h)
         if c.ends(j):
             beta = g.each(OP.LOGISTIC, fc(u, "update"))
             state = h = add(state, mul(mul(beta, row("step")), g.subtract(h, state)))
-    if t == 1:
+    if draft:
+        for name, value in outs.items():
+            draft.result(name, value)
+        return h
+    if decode:
         x = ops.rms_norm(g, h, g.weight("norm", [d]), c)
         outs["logits"] = g.linear(x, g.weight("head", [c.vocab, d]))
     for name, value in outs.items():
@@ -211,12 +255,13 @@ def build(model, c, t):
 def write(c, lengths):
     model = Model()
     model.bodies = {}
-    for t in (*lengths, 1):
+    for t in lengths:
         build(model, c, t)
+    build(model, c, 1, decode=True)
     return model.serialize()
 
 
 def fades(x, shape):
     y = np.zeros(shape, x.dtype)
-    y[0, :, 0] = np.tile(x, shape[1] // x.size)
+    y.reshape(-1, 3)[:, 0] = np.tile(x, shape[1] // x.size)
     return y

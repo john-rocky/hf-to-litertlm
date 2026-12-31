@@ -4,7 +4,6 @@ from copy import copy
 
 import numpy as np
 
-from .dflash2_settings import RANK
 from .errors import Differs
 
 
@@ -13,7 +12,7 @@ def fixed_sizes(d, drafts):
     vocab = d.short or d.config.vocab
     groups = min(256, vocab)
     pad = -vocab % groups
-    return {vocab, RANK, pad, vocab + pad, (vocab + pad) // groups, d.config.hidden // 4, *(i * groups for i in range(1, drafts + 1))}
+    return {vocab, d.selector, pad, vocab + pad, (vocab + pad) // groups, 4 * (d.config.hidden // d.group), *(i * groups for i in range(1, drafts + 1))}
 
 
 def stand_ins(found, d):
@@ -23,7 +22,7 @@ def stand_ins(found, d):
     if d.short:
         pred = found("draft.pred")
         listed = copy(pred)
-        listed.shape, listed.rows = (d.short, RANK), pred.rows[found.ids]
+        listed.shape, listed.rows = (d.short, d.selector), pred.rows[found.ids]
         found.made["draft.listed"] = listed
 
 
@@ -31,7 +30,7 @@ def around(plain, x, name):
     if plain.d.kind != "dflash2":
         return x, lambda y: y
     delta = plain.times(name, x).reshape(len(x), 2, 2, -1)
-    kernel = plain.d.bases[name] + np.repeat(delta, 16, axis=-1)
+    kernel = plain.d.bases[name] + np.repeat(delta, plain.d.group, axis=-1)
 
     plain.see(name + ".kernel", kernel)
 

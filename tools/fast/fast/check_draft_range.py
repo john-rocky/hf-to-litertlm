@@ -33,12 +33,12 @@ def belonging(graph):
 
 
 class Trial:
-    def __init__(self, model, half, pool):
+    def __init__(self, model, half, pool, looped=False):
         self.pool = pool
         self.model, self.half = model, half
         self.largest, self.bytes, self.finite = 0., 0, True
         self.caches = {k: np.zeros(t.shape, "f4") for k, t in model.signature("verify").inputs.items() if k.startswith("kv_cache_")}
-        self.memory = Memory(self.caches)
+        self.memory = Memory(self.caches, looped=looped)
 
     def count(self, x):
         self.bytes = max(self.bytes, x.nbytes)
@@ -105,11 +105,11 @@ def compare(file, tokens, report, threads=1):
         if not prompt:
             return not_finished("The sample or cache has no room for a prompt and three passes. Try a shorter prompt graph.", again=False)
         with ThreadPoolExecutor(threads) as pool, np.errstate(over="ignore", invalid="ignore", divide="ignore"):
-            full = Trial(model, False, pool)
+            full = Trial(model, False, pool, bool(file.passes))
             words = full.read(tokens, prompt, width)
             size = full.bytes
             del full
-            half = Trial(model, True, pool)
+            half = Trial(model, True, pool, bool(file.passes))
             guesses = half.read(tokens, prompt, width)
         same, total = int(np.count_nonzero(words == guesses)), len(words)
     except (MemoryError, RuntimeError, OSError) as why:

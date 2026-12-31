@@ -2,7 +2,7 @@
 
 import numpy as np
 
-from .dflash2_settings import BEST, CHANNELS, RANK
+from .dflash2_settings import BEST
 from .graph import BOOL, INT32, OP, tfl
 from .operators import HIDDEN_16
 
@@ -35,18 +35,19 @@ def around(call, x, name):
         return x, lambda y: y
     g, base = call.g, call.drafter.bases[name]
     _, count, n = g.shapes[x]
-    width = 4 * (n // CHANNELS)
+    group = call.drafter.group
+    width = 4 * (n // group)
     own = g.reshape(call.linear(x, name, width), [1, count, width, 1])
-    # The fixed column of the kernel projection has the same multiplier as the learned
-    # columns. Its implicit input is a constant, so scale that input too.
+    # Dory adds the fixed kernel directly. Other decoders scale its constant input with the learned columns.
     factor = call.drafter.norms
-    fixed = call.scaled(g.constant(base * factor, [1, 1, width, CHANNELS]), 1 / factor)
-    both = g.op(OP.ADD, [own, fixed], [1, count, width, CHANNELS])
+    shape = [1, 1, width, group]
+    fixed = g.constant(base, shape) if call.c.parts else call.scaled(g.constant(base * factor, shape), 1 / factor)
+    both = g.op(OP.ADD, [own, fixed], [1, count, width, group])
     kernel = g.reshape(both, [1, count, 4, n])
     return mix(g, x, kernel, 0), lambda y: mix(g, y, kernel, 1)
 
 
-def candidates(call, scores):
+def candidates(call, scores, looped=False):
     """The winner of each group, its score and whether it stands among the first sixteen. The earlier group wins a tie."""
     g, (_, count, vocab) = call.g, call.g.shapes[scores]
     groups = min(GROUPS, vocab)
@@ -57,7 +58,9 @@ def candidates(call, scores):
     rows = g.reshape(scores, [1, count, (vocab + groups - 1) // groups, groups])
     best = g.op(OP.REDUCE_MAX, [rows, g.integers([2])], shape, options=tfl.ReducerOptionsT())
     numbers = g.constant(range(groups), [1, 1, groups], INT32)  # with every axis of the result (Graph.whole_on_a_gpu)
-    ids = g.add(g.multiply(call.largest(rows, 2), g.constant([groups], [], INT32)), numbers)
+    winners = call.largest(rows, 2)
+    stride = g.constant([groups], [1, 1, 1] if looped else [], INT32)
+    ids = g.add(g.multiply(winners, stride), numbers)
     g.sub.tensors[ids].name = "group winners"
 
     column, row = g.reshape(best, [*shape, 1]), g.reshape(best, [1, count, 1, groups])
@@ -77,16 +80,17 @@ def choose(call, anchor, x):
     head = call.linear(x, "draft.turn", d.config.hidden) if d.back and not d.short else x
     # A factor that the output matrix carries must come out before the fit is added.
     scores = call.linear(x, "draft.head", vocab) if d.short else call.linear(call.scaled(head, d.head_scale), "head", vocab)
-    ids, best, allowed = candidates(call, scores)
+    ids, best, allowed = candidates(call, scores, looped=bool(call.c.parts))
     groups = g.shapes[best][-1]
-    lookup = lambda name, rows, at, size: g.op(OP.EMBEDDING_LOOKUP, [at, g.weight("draft." + name, [rows, RANK])], [size, RANK])
-    after = g.reshape(lookup("succ", vocab, ids, count * groups), [count, groups, RANK])
-    state = call.linear(x, "draft.state", RANK)
+    rank = d.selector
+    lookup = lambda name, rows, at, size: g.op(OP.EMBEDDING_LOOKUP, [at, g.weight("draft." + name, [rows, rank])], [size, rank])
+    after = g.reshape(lookup("succ", vocab, ids, count * groups), [count, groups, rank])
+    state = call.linear(x, "draft.state", rank)
     words, word = [], anchor
     for i in range(count):
         row = lambda values: values if count == 1 else g.slice(values, [0, i, 0], [1, 1, g.shapes[values][-1]])
         before = lookup("listed" if i and d.short else "pred", vocab if i else d.config.vocab, word, 1)
-        following = after if count == 1 else g.slice(after, [i, 0, 0], [1, groups, RANK])
+        following = after if count == 1 else g.slice(after, [i, 0, 0], [1, groups, rank])
         fit = g.product(g.multiply(row(state), before), following)
         total = g.add(row(best), fit)
         g.sub.tensors[total].name = f"fit {i}"

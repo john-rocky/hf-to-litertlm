@@ -484,6 +484,34 @@ class Settings(Folder):
         index.write_text("[]")
         self.assertRaisesRegex(Unusable, "which file holds which tensor", read_model, self.folder)
 
+    def test_indexed_main_file(self):
+        main, side, extra = "model.safetensors", "head.safetensors", "extra.safetensors"
+        weights = tensors("llama")
+        head = weights.pop("lm_head.weight")
+        write_original(self.folder, "llama", weights)
+        index = self.folder / "model.safetensors.index.json"
+        files = dict.fromkeys(weights, main) | {"lm_head.weight": side}
+        index.write_text(json.dumps({"weight_map": files}))
+
+        def missing(name):
+            names = {p.name: p.stat().st_size for p in self.folder.iterdir()}
+            for listing in (None, names):
+                with self.subTest(missing=name, remote=listing is not None):
+                    self.assertRaisesRegex(Unusable, name, weight_files, self.folder, listing)
+
+        missing(side)
+        write_original(self.folder, "llama", {"lm_head.weight": head}, side)
+        self.assertEqual(weight_files(self.folder), [main, side])
+        self.assertEqual(weight_files(self.folder, [index.name, main, side]), [main, side])
+        model = read_model(self.folder)
+        np.testing.assert_array_equal(model.weights["head"].rows(0, VOCAB), head)
+        np.testing.assert_array_equal(model.weights["embed"].rows(0, VOCAB), weights["model.embed_tokens.weight"])
+        index.write_text(json.dumps({"weight_map": files | {"extra": extra}}))
+        missing(extra)
+        index.write_text(json.dumps({"weight_map": files}))
+        (self.folder / main).unlink()
+        missing(main)
+
     def test_a_file_that_was_cut_off(self):
         path = write_original(self.folder, "llama") / "model.safetensors"
         path.write_bytes(path.read_bytes()[:-1])

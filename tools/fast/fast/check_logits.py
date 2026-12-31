@@ -13,6 +13,7 @@ import numpy as np
 
 from .check_file import TYPE, Line, Refused, tables
 from .check_half import check_product, range_check
+from .check_judge import Dispute, first_fault as _first_fault
 from .check_limits import NEAR, Limits, prompt_kernels
 from .check_run import HISTORY, RUNNING, Program, look_up, multiply
 from .check_text import ordinary_tokens
@@ -44,6 +45,16 @@ class Question:
         self.filled = count if filled is None else filled
         self.values, self.answers, self.rows, self.gaps, self.router_gaps = {}, {}, {}, {}, {}
         self.text, self.keep_answers = text, keep_answers
+        self.disputes = {}
+
+    def compare(self, name, plain, graph, size=None):
+        # The control can lower the limit as far as ROUNDING.
+        gap = self.gaps[name] = _gap(plain, graph, size)
+        if gap > ROUNDING and np.isfinite(gap) and getattr(self.program, "reference", False):
+            # A view of one new row can keep a whole cache alive.
+            if name.startswith(("kv_cache_k_", "kv_cache_v_")):
+                graph = graph.copy()
+            self.disputes[name] = Dispute(plain, graph, size)
 
     def __str__(self):
         what = f"{self.program.signature} " + ("from the start" if self.start == 0 else f"at position {self.start:,}")
@@ -402,20 +413,29 @@ class Comparison:
                 {"graph": q.program.signature, "position": q.start, "tokens": q.count, "largest_difference": max(q.gaps.values())} for q in self.questions
             ],
         }
+        decision = self._judge(limit) if worst >= limit else None
         if worst < limit:
             line = Line(True, f"{ran}: largest difference {worst:.1e}, a fault begins at {limit:.1g}{lowered}", details)
+        elif decision and not decision.fault:
+            line = Line(True, f"{ran}: largest difference {worst:.1e}", details)
         else:
-            line = Line(False, f"{_first_fault(self.questions, limit)}; the limit is {limit:.1g}{lowered}; the largest difference is {worst:.1e} ({where})", details)
+            fault = decision.fault if decision else _first_fault(self.questions, limit)
+            line = Line(False, f"{fault}; the limit is {limit:.1g}{lowered}; the largest difference is {worst:.1e} ({where})", details)
         if self.prompt_fallback:
             line = line._replace(sentence=f"{line.sentence}. {DECODE_READ}")
         bent = max(self.wrong.gaps.values())
         what = f"with every second row of one matrix 1 % too large (layer {self.layer}, behind the attention) the largest difference is {bent:.1e}"
         details = {"factor": WRONG, "layer": self.layer, "largest_difference": bent, "limit": limit}
-        if bent > limit:
+        if decision and decision.fault and not decision.control:
+            control = Line(False, "not run")
+        elif bent > limit and (not decision or decision.control):
             control = Line(True, f"{what}, and the test refuses that", details)
         else:
             control = Line(False, f"{what}: the test does not notice it, so the line above proves nothing", details)
-        return line, control
+        return decision.report(line, control) if decision else (line, control)
+
+    def _judge(self, limit):
+        return None
 
     def _branches(self):
         return Branches(self.size) if self.programs[self.new]["decode"].routers else nullcontext()
@@ -501,7 +521,7 @@ class Comparison:
         for question in [*self.questions, self.wrong]:
             if "logits" in question.answers:
                 measure = self.measure[question.start + question.count - 1]
-                question.gaps["scores"] = _gap(measure.answers["logits"], question.answers["logits"])
+                question.compare("scores", measure.answers["logits"], question.answers["logits"])
 
     def _measure(self, question, name, before, after):
         """The new rows of a cache must be those of the old file, and the graph must leave all other rows alone."""
@@ -509,17 +529,20 @@ class Comparison:
         known = self.text.cache[name]
         if name.startswith(RUNNING):
             expected = known[end] if end <= self.size else self.measure[start].rows[name]
-            question.gaps[name] = _gap(expected, after)
+            question.compare(name, expected, after)
             return
         if name.startswith(HISTORY):
             expected = np.concatenate([before, known[start:end]])[-len(before) :] if end <= self.size else self.measure[start].rows[name]
             if name.startswith("kv_cache_mc_"):
                 expected = expected[-len(after):]
-            question.gaps[name] = _gap(expected, after, np.abs(known).max())
+            question.compare(name, expected, after, np.abs(known).max())
             return
         rows = known[start:end] if end <= self.size else self.measure[start].rows[name]
         untouched = np.array_equal(before[:start], after[:start]) and np.array_equal(before[end:], after[end:])
-        question.gaps[name] = _gap(rows, after[start:end], np.abs(known).max()) if untouched else np.inf
+        if untouched:
+            question.compare(name, rows, after[start:end], np.abs(known).max())
+        else:
+            question.gaps[name] = np.inf
 
 
 def _keep_rows(question, name, after, text):
@@ -571,23 +594,3 @@ def _gap(a, b, size=None):
         return np.inf
     gap = float(np.abs(a - b).max() / (np.abs(a).max() if size is None else size))
     return gap if np.isfinite(gap) else np.inf
-
-
-def _first_fault(questions, limit):
-    """The first layer in which a difference shows, over all questions: later layers only pass it on."""
-    faults = []
-    for question in questions:
-        for name, gap in question.gaps.items():
-            if gap >= limit:
-                layer = int(name.rsplit("_", 1)[1]) if name != "scores" else 1 << 20
-                if name in question.router_gaps:
-                    token = question.start + int((question.router_gaps[name] >= limit).argmax())
-                    faults.append((layer, token, name, str(question)))
-                else:
-                    faults.append((layer, np.inf, name, str(question)))
-    layer, token, name, question = min(faults)
-    if name.startswith("router_"):
-        return f"{question}: the router input differs in layer {layer} at token {token}"
-    if name.startswith("mixture_"):
-        return f"{question}: the expert result differs in layer {layer}"
-    return f"{question}: " + ("the scores differ" if name == "scores" else f"the cache differs from layer {layer} on")

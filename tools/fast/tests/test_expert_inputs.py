@@ -1,8 +1,12 @@
 """Round small expert checkpoints and compare the file with a token-by-token calculation and with the released CPU runtime."""
 import hashlib
 import json
+import os
+import subprocess
+import sys
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from threading import get_ident
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -78,6 +82,34 @@ def independently(x, weights, e, block):
 
     front = prepare(own, common)
     return [by_inputs.round_rows(w.astype("f4"), h) for w, h in ((gate, front), (up, front), (down, prepare(behind, prior)))]
+
+
+def in_strips(function, *args, **kwargs):
+    with patch.object(np, "matmul", wraps=np.matmul) as products:
+        result = function(*args, **kwargs)
+    # A full pass has at most one product per panel. Each new strip reuses earlier panels.
+    assert products.call_count > 544 // 32, "No extra products for later strips"
+    return result
+
+
+def row_panels():
+    rng = np.random.default_rng(97)
+    x = rng.standard_normal((150, 544), dtype="f4")
+    inputs = by_inputs.Inputs(x.T @ x, 0, .2, half=True)
+    w = rng.standard_normal((133, 544), dtype="f4")
+    with patch.object(by_inputs, "STRIP", 544):
+        expected = by_inputs.whole_rows(np.pad(w, ((0, 512 - len(w)), (0, 0))), inputs)
+    for got, full in zip(in_strips(by_inputs.round_rows, w, inputs), expected, strict=True):
+        assert got.tobytes() == full[:len(w)].tobytes()
+
+    # A change to the costs can break a tie even when today's winner is the same.
+    w = rng.standard_normal((544, 1, 512), dtype="f4")
+    scales = rng.uniform(.1, .4, (3, 512)).astype("f4")
+    args = w, np.zeros_like(w), inputs.root, scales
+    with patch.object(by_inputs, "STRIP", 544):
+        expected = by_inputs.try_scales(*args, step=32)
+    for got, full in zip(in_strips(by_inputs.try_scales, *args, step=32), expected, strict=True):
+        assert got.tobytes() == full.tobytes()
 
 
 class Experts(Folder):
@@ -185,6 +217,34 @@ class Experts(Folder):
             self.assertEqual(self.write("together", threads=1).read_bytes(), expected)
         with patch.object(by_inputs, "PROCESS_ROWS", 1):
             self.assertEqual(self.write("processes", threads=2).read_bytes(), expected)
+
+    def test_mixture_bytes(self):
+        checkpoint(self.folder, fused=False, whole=True, sharded=True, dtype="BF16")
+        self.pieces = self.pieces[:, :32]
+        file = Container(self.write("mixture"))
+        found = {s.kind: hashlib.sha256(file.data(s)).hexdigest() for s in file.sections if s.kind.startswith("TFLite")}
+        self.assertEqual(found, {"TFLiteModel": "31ace1765014de11808cfeccbd61a3b9fb2b6365353b1165f2132011b4a00e98",
+                                 "TFLiteWeights": "2eb2ad98f351761e676b3d85b7c27f6fc34e56abe70884bc2e2e9bf53fc7f8e8"})
+
+    def test_separate_up_and_down(self):
+        from tests.test_nemotron_experts import make
+
+        make(self.folder, "ME*-")
+        self.pieces = self.pieces[:2, :32]
+        expected = self.write("one").read_bytes()
+        with patch.object(by_inputs, "PROCESS_ROWS", 1):
+            self.assertEqual(self.write("processes", threads=2).read_bytes(), expected)
+
+    def test_row_panels(self):
+        # The command keeps the matrix library to one thread. With two, its blocks begin at other rows on some processors, and the last bits differ.
+        done = subprocess.run([sys.executable, "-B", "-c", "from tests.test_expert_inputs import row_panels; row_panels()"], cwd=Path(__file__).parents[1],
+                              env=os.environ | dict.fromkeys(("OPENBLAS_NUM_THREADS", "VECLIB_MAXIMUM_THREADS"), "1"), capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+
+    def test_all_bfloat16_patterns(self):
+        bits = np.arange(65536, dtype="<u2")
+        full = (bits.astype("<u4") << 16).view("<f4")
+        self.assertEqual(read_hf.from_bfloat16(bits).tobytes(), read_hf.without_dust(full).tobytes())
 
     def test_silent_and_unchosen(self):
         def silent(w):

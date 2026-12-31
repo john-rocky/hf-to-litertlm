@@ -45,6 +45,10 @@ def graph_words(system):
     return system.get(GRAPH, system.get("made_with", ""))
 
 
+def chose_lengths(system):
+    return "--prompt-lengths" in graph_words(system).split()
+
+
 def new_graph(system, origin):
     kept = {k: v for k, v in system.items() if k != GRAPH}
     if origin and (named := named_model(system)):
@@ -168,4 +172,7 @@ def of_a_model(a, source):
 
 def choices(a):
     """The words that both commands know."""
-    return [word for name in a.form for word in ("--form", name)] + [word for name in ("path", "runtime") if getattr(a, name) for word in (f"--{name}", getattr(a, name))]
+    words = [word for name in a.form for word in ("--form", name)]
+    if lengths := getattr(a, "prompt_lengths", None):
+        words += ["--prompt-lengths", ",".join(map(str, lengths))]
+    return words + [word for name in ("path", "runtime") if getattr(a, name) for word in (f"--{name}", getattr(a, name))]

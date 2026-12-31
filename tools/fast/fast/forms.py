@@ -391,7 +391,7 @@ def not_timed(taken, defaults, path, models):
             yield f"not timed on {path} for the {place} so far: {', '.join(bare)}"
 
 
-def choose(config, kind, bits, path=None, runtime=None, switches=(), ledger=None, without=()):
+def choose(config, kind, bits, path=None, runtime=None, switches=(), ledger=None, without=(), *, exact_lengths=False):
     """Returns {"decode": {part: name}, "prompt": {part: name}} and lines for a person: the reason for each chosen form, what was left for a
     form that was asked for, and what has not been timed yet.
 
@@ -422,6 +422,8 @@ def choose(config, kind, bits, path=None, runtime=None, switches=(), ledger=None
         )
     if ("decode", "products") in taken and any(part == "activations" for _, part in taken):
         raise LedgerError("products.fp16 needs 32-bit activations. Omit the activation form.")
+    if exact_lengths:
+        taken.pop(("prompt", "prompt"), None)
     apart = config.activation != "silu"
     width = next((n for n in (config.ffn, getattr(config, "shared_width", 0)) if n % 4), None)
     if width and any(name.rpartition(":")[2] == "feed_forward.joined" for name in switches):

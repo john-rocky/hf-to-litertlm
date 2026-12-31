@@ -154,20 +154,40 @@ def rounded_step(x):
 
 
 def plain(c, weight, x, name, initial, epsilon, ends=None, in_32_bits=False):
-    from .reference import ACTIVATIONS, arrays, norm
+    from .reference import arrays
 
-    xp, shape = arrays(x), x.shape[:-1]
-
+    xp = arrays(x)
     w = lambda key: weight(name + key)
     previous, matrix = initial
-    h, d, s = c.mamba_heads, c.mamba_width, c.state_size
     if c.blocks:
         z, channels, time = (w(key).times(x) for key in ("z", "channels", "dt"))
     else:
-        z, channels, time = xp.split(w("mamba").times(x), [h*d, h*d + c.channels], axis=-1)
+        width = c.mamba_heads * c.mamba_width
+        z, channels, time = xp.split(w("mamba").times(x), [width, width + c.channels], axis=-1)
     rows = xp.concatenate((previous, channels), axis=-2)
-    taps = w("filter").reshape(4, -1)
     start = previous.shape[-2] - 3
+    if xp is np and x.ndim == 3:
+        # Expand the grouped heads for only one reading at a time.
+        saved = {}
+        output = np.empty_like(z)
+        for i in range(len(x)):
+            states, output[i] = _scan(c, w, z[i], rows[i], time[i], start, matrix[i], epsilon, ends, in_32_bits)
+            for end, value in states.items():
+                if end not in saved:
+                    saved[end] = np.empty((len(x), *value.shape), value.dtype)
+                saved[end][i] = value
+    else:
+        saved, output = _scan(c, w, z, rows, time, start, matrix, epsilon, ends, in_32_bits)
+    t = x.shape[-2]
+    return ((rows, saved[t-1], saved[t]) if ends is None else (rows, saved)), output
+
+
+def _scan(c, w, z, rows, time, start, matrix, epsilon, ends, in_32_bits):
+    from .reference import ACTIVATIONS, arrays, norm
+
+    xp, shape = arrays(z), z.shape[:-1]
+    h, d, s = c.mamba_heads, c.mamba_width, c.state_size
+    taps = w("filter").reshape(4, -1)
     mixed = sum(rows[..., start+j:start+j+shape[-1], :] * tap for j, tap in enumerate(taps))
     silu = ACTIVATIONS["silu"]
     u, b, query = xp.split(silu(mixed + w("conv_bias")), [h*d, h*d + c.groups*s], axis=-1)
@@ -180,16 +200,16 @@ def plain(c, weight, x, name, initial, epsilon, ends=None, in_32_bits=False):
     if xp is not np:
         t = shape[-1]
         read, states = xp.selective(dt, rate, u, b, query, matrix, {t - 1, t} if ends is None else ends)
-        y, before, matrix = y + read, states.get(t - 1), states.get(t)
+        y = y + read
     else:
+        if ends is None:
+            ends = {len(z) - 1, len(z)}
         states = {0: matrix}
         for j in range(shape[-1]):
             step = dt[j]
-            before = matrix
-            matrix = np.exp(step * rate)[..., None, None] * before + b[j, :, :, None] * (step[..., None] * u[j])[..., None, :]
-            if ends is not None and j + 1 in ends:
+            matrix = np.exp(step * rate)[..., None, None] * matrix + b[j, :, :, None] * (step[..., None] * u[j])[..., None, :]
+            if j + 1 in ends:
                 states[j + 1] = matrix
             y[j] += np.einsum("hsd,hs->hd", matrix, query[j])
     y = y.reshape(z.shape) * silu(z)
-    history = (rows, before, matrix) if ends is None else (rows, states)
-    return history, norm(y, w("out_norm"), epsilon, c.groups if c.blocks else 1) if c.mamba_norm else y
+    return states, norm(y, w("out_norm"), epsilon, c.groups if c.blocks else 1) if c.mamba_norm else y

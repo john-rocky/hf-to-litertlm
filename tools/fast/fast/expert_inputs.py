@@ -75,12 +75,18 @@ class Layer:
 
         def front(job):
             e, w, other = job
-            out = np.empty((len(self.selected[e][0]), len(w)), "f4")
+            count = len(self.selected[e][0])
+            if not count:
+                return np.empty((0, len(w)), "f4")
+            if count > size:
+                out = np.empty((count, len(w)), "f4")
             for part in runs(e):
                 x = self.x[self.selected[e][0][part]]
                 g = act(x @ w.T)
                 if other is not None:
                     g *= x @ other.T
+                if count <= size:
+                    return g
                 out[part] = g
             return out
 
@@ -120,13 +126,15 @@ class Layer:
                     pass
         else:
             active.update(products(up, front))
+        # Down needs only the activations. Drop the input mapping before filling the answers.
+        self.x = None
         # Usually the answers come in number order. A checkpoint in another order must give exactly the same sums.
         answers = in_turn(pool, behind, jobs(), threads)
         if down.order != sorted(down.order):
             answers = in_order(answers, self.path and self.path.parent)
         for e, start, values in answers:
             self.result[self.selected[e][0][start:start + len(values)]] += values
-        self.x = self.result = None
+        self.result = None
 
 
 def in_turn(pool, work, jobs, room):
@@ -154,16 +162,22 @@ def in_order(answers, folder):
 
 
 def mixed(own, common, shares):
-    """Give the two sums the same trace per token before mixing. Either sum can be silent, even for a chosen expert."""
+    """Reuse the private sum. The common sum can belong to many workers."""
     mass = np.square(shares).sum()
     if not mass:
         return common
-    if not own.trace():
+    energy = own.trace()
+    if not energy:
         return own
-    if not common.trace():
+    prior = common.trace()
+    if not prior:
         return own / mass
-    n, c = len(shares), own.trace() / common.trace()
-    return (n * own / mass + PRIOR * (c / mass) * common) / (n + PRIOR)
+    n, c = len(shares), energy / prior
+    own *= n
+    own /= mass
+    own += PRIOR * (c / mass) * common
+    own /= n + PRIOR
+    return own
 
 
 def statistics(x, common, gate, up, activation, tokens, shares):
@@ -174,22 +188,26 @@ def statistics(x, common, gate, up, activation, tokens, shares):
             return act(rows @ up.T)
         return act(rows @ gate.T) * (rows @ up.T)
 
-    sample = np.linspace(0, len(x) - 1, min(len(x), SAMPLE), dtype=np.intp)
+    sample = slice(None) if len(x) <= SAMPLE else np.linspace(0, len(x) - 1, SAMPLE, dtype=np.intp)
     g = hidden(x[sample])
     prior = g.T @ g
     if not len(tokens):
         return common, prior
-    own, down = np.zeros_like(common, subok=False), np.zeros_like(prior)
+    same = len(x) <= SAMPLE and len(tokens) == len(x) and np.array_equal(tokens, np.arange(len(x)))
     # Even if every token chose this expert, only a short run has to fit in one worker.
     for start in range(0, len(tokens), RUN):
         part = slice(start, start + RUN)
         rows, scale = x[tokens[part]], shares[part, None]
-        g = hidden(rows)
+        if not same or len(tokens) > RUN:
+            g = hidden(rows)
         # Even for squared ReLU, use just the share. The derivative 2 relu(u) would need a separate sum for every row.
         rows *= scale
         g *= scale
-        own += rows.T @ rows
-        down += g.T @ g
+        if start:
+            own += rows.T @ rows
+            down += g.T @ g
+        else:
+            own, down = rows.T @ rows, g.T @ g
     return mixed(own, common, shares), mixed(down, prior, shares)
 
 
@@ -245,15 +263,21 @@ def round_expert(job):
 
 
 def round_up(job):
-    w, name, tokens, shares, path, common_path, shared, block = job
+    weight, sums, block, tokens, shares, path, common_path, shared = job
+    w = read(weight)
     inputs, behind = inputs_for(path, common_path, shared, "relu2", block, None, w, tokens, shares)
-    codes, scales = pack(w, inputs, name, block, True)
-    return SQUARE.split(codes, scales), behind
+    behind.tofile(sums)
+    del behind
+    return SQUARE.split(*pack(w, inputs, weight.name, block, True))
 
 
 def round_down(job):
-    w, name, behind, block = job
-    return pack(w, factor(behind, block), name, block), None
+    weight, sums, block = job
+    width = weight.shape[1]
+    behind = np.memmap(sums, "f4", "r", shape=(width, width))
+    inputs = factor(behind, block)
+    del behind
+    return pack(read(weight), inputs, weight.name, block)
 
 
 def arrays_for(bank, name, pieces, block, count, dual=False):
@@ -274,32 +298,32 @@ def arrays_for(bank, name, pieces, block, count, dual=False):
     return arrays, stride
 
 
+def busiest_first(layer, bank):
+    """Keep checkpoint order for equal loads. Each result still goes to its own slot."""
+    return sorted(bank.order, key=lambda e: -len(layer.selected[e][0]))
+
+
 def without_gate(layer, path, shared, block, pool, threads, file, pieces, tell):
     """Finish up before reading down. Only the sums for down have to wait between the two passes."""
     saved = {}
-    with tempfile.TemporaryFile(dir=path.parent) as sums:
-        offsets = {}
+    # Send the locations through the pool. Each worker reads its own weights and sums.
+    with tempfile.TemporaryDirectory(dir=path.parent) as folder:
         for name, bank, work in zip(layer.names, layer.banks, (round_up, round_down), strict=True):
             front = work is round_up
-            width = bank.each[1]
+            order = busiest_first(layer, bank) if front else bank.order
             arrays, stride = arrays_for(bank, name, pieces, block, layer.mixture.inside, front)
 
             def jobs():
-                for e in bank.order:
-                    weight = bank.weights[e]
+                for e in order:
+                    job = bank.weights[e], Path(folder) / str(e), block
                     if front:
-                        yield read(weight), weight.name, *layer.selected[e], layer.path, path, shared, block
-                    else:
-                        sums.seek(offsets[e])
-                        yield read(weight), weight.name, np.fromfile(sums, "f4", width * width).reshape(width, width), block
+                        job += (*layer.selected[e], layer.path, path, shared)
+                    yield job
 
-            for done, (e, (result, behind)) in enumerate(zip(bank.order, in_turn(pool, work, jobs(), threads), strict=True), 1):
+            for done, (e, result) in enumerate(zip(order, in_turn(pool, work, jobs(), 2 * threads), strict=True), 1):
                 tell(f"{'up' if front else 'down'}, {done} of {len(bank.order)} done")
                 for data, part in zip(arrays.values(), result, strict=True):
                     data[e::stride] = part
-                if front:
-                    offsets[e] = sums.tell()
-                    behind.tofile(sums)
             for index, (key, data) in enumerate(arrays.items()):
                 saved[key] = bank, index, file.tell(), data.shape, data.dtype
                 data.tofile(file)
@@ -336,7 +360,7 @@ def with_gate(layer, path, shared, block, pool, threads, file, pieces, tell):
     for name, bank in zip(layer.names, layer.banks, strict=True):
         pair, stride = arrays_for(bank, name, pieces, block, layer.mixture.inside)
         arrays.append(tuple(pair.values()))
-    order = layer.banks[0].order
+    order = busiest_first(layer, layer.banks[0])
     jobs = (([b.weights[e] for b in layer.banks], *layer.selected[e], layer.path, path, shared, layer.activation, block) for e in order)
     for done, (e, result) in enumerate(zip(order, in_turn(pool, round_expert, jobs, 2 * threads), strict=True), 1):
         tell(f"{done} of {len(order)} done")

@@ -5,6 +5,7 @@ Divide before a product so its result never grows. Only a lookup has a known bou
 """
 import copy
 from collections import Counter, defaultdict
+from contextlib import contextmanager
 from functools import cached_property
 from math import frexp
 from types import SimpleNamespace
@@ -15,6 +16,7 @@ from litert_lm_builder import tflite_schema_py_generated as tfl
 from . import precision
 from .errors import Refused
 from .fields import Graph, open_graph
+from .old_graph import Model
 from .regraph import Pieces, listed, read_tables, written
 
 TYPE, OP = tfl.TensorType, tfl.BuiltinOperator
@@ -328,6 +330,19 @@ class Lifts:
 def already_lifted(model):
     """Whether the graph holds factors or scales written by a previous lift."""
     return any(t.text(3).startswith(PREFIX.decode()) for g in model._subgraphs for t in g.tables(0))
+
+
+@contextmanager
+def named_as_the_reason(container):
+    """The command draft reads a decoder without factors. Where it fails on one that has them, it says so and names the way that works."""
+    try:
+        yield
+    except Refused:
+        decoder = next((s for s in container.sections if s.kind == "TFLiteModel" and str(s.model_type).endswith("prefill_decode")), None)
+        if decoder is None or not already_lifted(Model(container.source, decoder.begin)):
+            raise
+        raise Refused("The command file raised the small scales of OLD for 16-bit floats, and draft cannot read such a file. "
+                      "Write the language model from its original with the command model, then run draft on that file.") from None
 
 
 def inspect(container, decoder):

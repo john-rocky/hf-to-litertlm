@@ -134,8 +134,13 @@ def _test(old, new, gpu, threads, tell, checks, change=None, *, output_name=None
     try:
         from_checkpoint = change is None and Path(old).is_dir()
         files = (File(new),) if from_checkpoint else (File(change.reference if change else old), File(new))
-        if not from_checkpoint and not answers_only and any(file.passes for file in files):
-            return UNSUPPORTED, "Use test CHECKPOINT FILE to check a dory2 decoder against its original weights."
+        if not answers_only and any(file.passes for file in files):
+            if any("verify" in file.decoder.signatures for file in files):
+                from .prompt_lengths import DORY_DRAFT
+
+                return UNSUPPORTED, "The test command cannot check a dory2 file with drafts. " + DORY_DRAFT
+            if not from_checkpoint:
+                return UNSUPPORTED, "Use test CHECKPOINT FILE to check a dory2 decoder against its original weights."
         for file in files:
             if fault := file.mamba_fault():
                 return FAILED, fault
@@ -146,6 +151,9 @@ def _test(old, new, gpu, threads, tell, checks, change=None, *, output_name=None
             if message := draft_layout(Container(new)):
                 checks.append({"name": "kernels", "passed": False, "sentence": message, "seconds": 0})
                 return FAILED, message
+        if not change and not answers_only and "verify" in files[-1].decoder.signatures and (from_checkpoint or "verify" not in files[0].decoder.signatures):
+            return UNSUPPORTED, (f"{name_in_verdict} has a draft model, and test compares decoders without one. "
+                                 "Run draft again on the base file with a new output name to check weights, graphs and replies.")
         begin = time.monotonic()
         try:
             changed_precision = not from_checkpoint and precision.changed_form(files[0].activation_note, files[1].activation_note) is not None

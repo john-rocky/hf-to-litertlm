@@ -13,7 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 
-from . import __version__, blocks, contract, forms, hf_config, interrupted, long_outputs, metadata, pack, passes, precision, progress, read_hf, spread
+from . import __version__, blocks, contract, forms, hf_config, interrupted, long_outputs, metadata, pack, passes, precision, progress, prompt_lengths, read_hf, spread
 from .arguments import add_forms, add_model_options, add_threads
 from .check import NO_GPU, NO_SUMS
 from .check_template import check_template
@@ -57,6 +57,7 @@ def add_model_command(parsers):
     p.add_argument("--no-gpu", action="store_true", help=NO_GPU)
     p.add_argument("--no-sums", action="store_true", help=NO_SUMS)
     add_forms(p)
+    prompt_lengths.add_to(p)
     add_threads(p)
     add_loops(p)
     p.set_defaults(run=run)
@@ -407,15 +408,22 @@ class Plan:
             raise Refused(f"--type {a.type} is the name of another family: config.json calls this model {self.kind}. Leave --type out.")
         self.sections, notes, self.chat = metadata.describe(folder, self.config, read_template(a.template), a.type)
         self.notes = hf_config.notes(settings, whole) + notes
-        c, self.lengths = self.config, [t for t in LENGTHS if t < self.config.cache]
+        requested = getattr(a, "prompt_lengths", None)
+        self.lengths = requested or [t for t in LENGTHS if t < self.config.cache and prompt_lengths.fits(t, self.config)] or [min(LENGTHS)]
+        prompt_lengths.check(self.lengths, self.config)
         for name, columns in widths.items() if self.bits == 4 else ():
             check_width(columns, weights_per_scale(self.scales, name) or 32 * (a.rounding == "plain"))  # before the weights are fetched
         try:
             if config.parts:
-                return passes.plan(self, a, names, settings)
+                passes.plan(self, a, names, settings)
+                if requested:
+                    self.reasons = prompt_lengths.explain(self.reasons, self.lengths)
+                return
             if config.mixture and a.runtime and forms.version(forms.wanted(a.runtime)) < forms.version(self.oldest_runtime):
                 raise Unusable(f"Give LiteRT-LM {self.oldest_runtime} or later with --runtime for a model with experts.")
-            self.form, self.reasons = forms.choose(self.config, self.kind, a.bits, a.path, a.runtime, [*a.form, *names])
+            self.form, self.reasons = forms.choose(self.config, self.kind, a.bits, a.path, a.runtime, [*a.form, *names], exact_lengths=bool(requested))
+            if requested:
+                self.reasons = prompt_lengths.explain(self.reasons, self.lengths)
             if self.kind == "minicpm5_moe" and any("activations" in parts for parts in self.form.values()):
                 raise Refused("Omit the activation form to keep the MiniCPM5 router in 32 bits.")
             if config.blocks and any("activations" in parts for parts in self.form.values()):
@@ -443,6 +451,8 @@ class Plan:
 
     def open_weights(self, folder, a):
         """Finds every weight in its file, and shows with random numbers in their places that the graph computes this decoder."""
+        if getattr(a, "prompt_lengths", None):
+            prompt_lengths.signatures(Model(Source(self.graph)), a.prompt_lengths)
         progress.step("reading the checkpoint")
         self.original, self.author, self.reader = read_hf.read_model(folder, self.config.cache, a.passes), None, None
         if getattr(a, "device", "cpu") != "cpu" or getattr(a, "torch_cpu", False):
@@ -481,6 +491,8 @@ class Plan:
             yield f"rounding  {a.rounding} with one {scale} and {table}{end}"
         if c.mixture:
             yield "experts   " + experts_in_words(self.expert_details())
+        if getattr(a, "prompt_lengths", None):
+            yield f"prompts   graphs of {', '.join(map(str, self.lengths))} tokens"
         if a.type != metadata.TYPES[0]:
             yield (f"type      the file calls its model {a.type}, so the runtime reads the calls of tools as it does for that family"
                    + ("" if self.chat.calls else "; this chat template offers none"))

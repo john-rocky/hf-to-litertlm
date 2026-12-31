@@ -8,7 +8,7 @@ import test_original as original
 import test_short_proof as short
 import test_writer as writer
 from fast.decoder import write_graph
-from fast.hf_config import to_config
+from fast.hf_config import settled, to_config
 from fast.record import MambaConfig
 
 
@@ -20,7 +20,7 @@ def show(name, data):
 def graphs():
     for kind, t in original.TYPES.items():
         settings = original.BASE | dict(model_type=kind, architectures=[t.name]) | original.OWN.get(kind, {})
-        c = to_config(settings, 256)
+        c = to_config(settled(settings), 256)
         show(kind, write_graph(c, "max", (8, 1)))
     for parallel in (True, False):
         c = MambaConfig(**(writer.SIZES | dict(layers=2 if parallel else 3)), conv_layers=(0, 1),

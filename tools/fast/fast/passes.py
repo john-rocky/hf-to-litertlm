@@ -59,7 +59,7 @@ def settings(c, context, asked):
     names = {**common, **SIZES, "head_dim": "head_dim"}
     known = set(names.values()) | set(KEYS.split()) | set(
         "architectures model_type dtype torch_dtype transformers_version bos_token_id eos_token_id pad_token_id tie_word_embeddings "
-        "hidden_act max_position_embeddings layer_types rope_theta".split()
+        "hidden_act max_position_embeddings layer_types rope_theta initializer_range recurrent_kv_cache_mode".split()
     )
     if extra := sorted(set(c) - known):
         raise Refused(f"config.json holds {extra[0]}, which this tool does not know.")
@@ -67,6 +67,8 @@ def settings(c, context, asked):
     for key, value in fixed.items():
         if type(c.get(key)) is not type(value) or c[key] != value:
             raise Refused(f"This decoder needs {key} set to {value} in config.json.")
+    if (mode := c.get("recurrent_kv_cache_mode", "per_loop")) != "per_loop":
+        raise Refused(f"config.json names the recurrent_kv_cache_mode {mode!r}. This tool writes only models that keep a cache for each pass (per_loop).")
     for key in (*names.values(), "n_recurrent_loops", "max_position_embeddings"):
         x = needed(c, key)
         if key == "rms_norm_eps":
@@ -106,7 +108,7 @@ RUNTIME = "0.21.0"
 def options(args, names=()):
     from .forms import VERSION, version
 
-    if args.layers_from:
+    if getattr(args, "layers_from", None):
         raise Refused("--layers-from cannot reuse layers for dory2 because each pass has its own gains.")
     if args.form or names:
         raise Refused("The dory2 decoder has a fixed graph, so omit --form.")
@@ -122,7 +124,8 @@ def plan(own, args, names, settings):
     c = own.config
     own.notes.append(f"Using {c.passes} passes through the middle layers (config.json says {settings['n_recurrent_loops']}, "
                      f"change with --passes 1 to {c.budget}).")
-    own.notes.append("Its prompt graphs know an empty place by the token 0. A prompt that holds this token can get another reply.")
+    if max(own.lengths) > 1:
+        own.notes.append("Its prompt graphs know an empty place by the token 0. A prompt that holds this token can get another reply.")
     own.form = {part: {"decoder": "looped"} for part in ("decode", "prompt")}
     own.reasons = ["The one-part layers use the published graph with three gated delta steps."]
     own.graph = write_graph(own.config, lengths=own.lengths)

@@ -9,7 +9,7 @@ uv run fast.py model nvidia/Nemotron-Labs-Cascade-3-30B-A3B cascade3.litertlm --
 uvx litert-lm@0.21.0 run cascade3.litertlm --backend gpu --prompt "What is the capital of France?"
 ```
 
-This downloads 63 GB and writes a file of 15.9 GB. Keep 115 GB of disk free. With `--bits 4 --rounding text` alone, it took seven hours with 12 threads of a busy Linux server, and 29 GB of memory. Without `--rounding text`, our run with this model ended with a failed check.
+This downloads 63 GB and writes a file of 15.9 GB. Keep 115 GB of disk free. With `--bits 4 --rounding text` alone, an earlier version of the tool took seven hours with 12 threads of a busy Linux server, and 29 GB of memory.
 
 ## How it compares
 
@@ -37,6 +37,8 @@ By the type that `config.json` names:
 For any other kind, `model` says why it cannot take it. `--spread` and `draft` do not take models with experts yet.
 
 Prompt and reply share up to 4,096 tokens (4,032 with Cascade-3 and MiniCPM5) unless you give `--context`. The new Cascade-3 file in the table has 8,192. Without `mamba_input.joined`, its replies were 1% slower with 8,192 than with 4,160, 3.5% with 16,448 and 8% with 32,768.
+
+`--prompt-lengths` sets how many tokens of a prompt the new file reads at once. For a file with experts, `file` can only choose among the lengths that the file already has. `model` can write others that fit the context.
 
 ## Matrices that keep 8 bits
 

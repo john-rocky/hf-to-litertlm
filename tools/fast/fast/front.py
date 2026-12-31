@@ -270,13 +270,14 @@ class Front:
         """`ports`: {name of an input of the new graph `g`: number of its tensor}"""
         return Copy(self.handed[name], self.tables, g, ports)
 
-    def compare(self, model, tables):
+    def compare(self, model, tables, names=None):
         """Finds every operator of these in the new graph, read anew from its bytes (`model` and `tables` are its two readers): of the same kind, version and
         options, with outputs of the same size and type, and on inputs of which the same is true, back to the ports and the constants. What the
         layers get has to be made by them, too: the proof runs the new graph at a few positions, and a change at another one would not show.
         Returns {name of a graph: number of operators}."""
         found = {}
-        for name, handed in self.handed.items():
+        for name in names or self.handed:
+            handed = self.handed[name]
             old, new = (Fingerprints(t, name) for t in (self.tables, tables))
             own, there = {id(o) for o in self._copied(handed)}, set(new.of_operators.values())
             wanted = [o.at for o in handed.signature.graph.operators if id(o) in own]

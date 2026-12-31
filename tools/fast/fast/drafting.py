@@ -5,6 +5,7 @@
 OLD      A supported text decoder from model or file with token inputs, a packaged HF tokenizer
          and a Jinja chat template. Verification can require unpacking or converting state weights.
 DRAFTER  DSpark, DFlash or DFlash 2. A compatible Qwen 3.5 checkpoint can supply a look-ahead layer.
+         Dory 2.0 needs DFlash 2 with taps numbered by visit, counting from zero.
 
 The language model checks each proposal. Accepted proposals can save passes.
 The samples cannot guarantee identical replies or a speedup.
@@ -22,7 +23,7 @@ from pathlib import Path
 import numpy as np
 from google.protobuf.message import DecodeError
 
-from . import draft_range, draft_settings, empty_places, interrupted, look_ahead_weights, metadata, origin, precision, progress, prove_hand_out, small_table, spread
+from . import check_drafts, dflash2_settings, draft_range, draft_settings, empty_places, interrupted, lift, look_ahead_weights, metadata, origin, precision, progress, prove_hand_out, small_table, spread
 from .arguments import above_zero, add_forms, add_threads, form_name
 from .check_draft_source import repacked
 from .container import KIND_NAMES, Container
@@ -31,7 +32,7 @@ from .dflash2_settings import with_kernels
 from .draft_caches import with_caches
 from .drafted import MOST, write_drafted
 from .drafter import Checkpoint, configured, head_factor, own_table, same_sizes
-from .drafter_weights import Numbers, matrices
+from .drafter_weights import Numbers, matrices, with_lifts
 from .errors import Differs, Refused, Unusable
 from .find_model import find_model
 from .forms import version
@@ -117,10 +118,13 @@ def run(a):
 def draft(a, report):
     """The work of the command; what it learns goes into the report at once. Returns the exit code."""
     sections = Container(a.old).sections
-    if any("model_passes" in section.items for section in sections):
-        raise Refused("The draft command cannot add a draft model to a dory2 file.")
     if any("E" in section.items.get("nemotron_h", "") for section in sections):
         raise Refused("This tool cannot add a draft model to Nemotron-H with experts.")
+    if any("model_passes" in s.items for s in sections):
+        if any(s.model_type == DRAFTER or "model_drafts" in s.items for s in sections):
+            raise Refused("The dory2 file already holds a draft model.")
+        if Path(a.drafter).is_absolute() and not Path(a.drafter).is_dir():
+            raise Refused("Give a DFlash 2 checkpoint folder or OWNER/MODEL for dory2.")
     progress.step("finding the draft model")
     source = find_model(a.drafter, small=["config.json", INDEX, "tokenizer*.json", "special_tokens_map.json", "chat_template.jinja"])
     print(f"drafter   {source.in_words()}", flush=True)
@@ -138,7 +142,7 @@ def draft(a, report):
     passed = write_and_test(a, both, report)
     print("written   {path}, {bytes} bytes, sha256 {sha256}".format(**report["output"]))
     if passed:
-        print("\n".join(next_lines(a.new, both.gpu_only)))
+        print("\n".join(next_lines(a.new, both.gpu_only, bool(both.plan.old.config.parts))))
     if missing := report["test"]["not_run"]:
         print(f"incomplete  No complete result for {', '.join(missing)}.")
     if passed and a.path != "cpu" and not opened_on_gpu(report["test"]["checks"]):
@@ -156,8 +160,6 @@ def language_name(system):
 
 
 def write_and_test(a, both, report):
-    from . import check_drafts
-
     waiting = waiting_name(a.new)
     with ThreadPoolExecutor(a.threads) as pool:
         result = both.read_weights(pool)
@@ -195,11 +197,13 @@ def write_and_test(a, both, report):
     return passed
 
 
-def next_lines(new, gpu_only=False):
+def next_lines(new, gpu_only=False, looped=False):
     """What the reader does now with the file."""
-    gpu = " --backend gpu" if gpu_only else ""
+    gpu = " --backend gpu" if gpu_only or looped else ""
     yield f'talk to it  {runtime()} run {quoted(new)}{gpu} --speculative-decoding adaptive --prompt "Hello"'
     backend = "backend=litert_lm.Backend.GPU(), " if gpu_only else ""
+    if looped and not gpu_only:
+        backend = "enable_ynnpack=True, "
     yield f"in Python   litert_lm.Engine(..., {backend}speculative_decoding_config=litert_lm.SpeculativeDecodingConfig(mode=litert_lm.SpeculativeDecodingMode.ADAPTIVE))"
     yield "            ADAPTIVE is meant to draft only while that is measured to be faster, ON drafts for every token. Free prose or a high temperature can make both slower. Time your own prompts"
     yield "share it    name both models and both licences beside the file. The terms of the draft model hold for it as well"
@@ -241,13 +245,15 @@ class Both:
         if not metadata.LlmMetadata.FromString(bytes(old.container.data(sections["LlmMetadataProto"]))).jinja_prompt_template:
             raise Refused("Calibration needs a Jinja chat template in OLD.")
         self.turned = old.section.items.get("model_spread") == spread.KIND
-        self.asked = None  # the original of the language model, where something is taken from it
-        self.gpu_only = bool(c.linear_heads) or plan.gpu_only
+        self.asked = None
+        self.gpu_only = bool(c.linear_heads and not c.parts) or plan.gpu_only
         progress.step("reading the draft checkpoint")
         settings = draft_settings.load(source.folder)
         kind = settings.get("model_type")
+        if c.parts and not dflash2_settings.recognized(settings):
+            raise Refused("The dory2 decoder needs a DFlash 2 draft model.")
         self.look = None
-        if kind in ("qwen3_5", look_ahead_weights.TYPE):
+        if not c.parts and kind in ("qwen3_5", look_ahead_weights.TYPE) and not dflash2_settings.recognized(settings):
             self.look = look_ahead_weights.Checkpoint(source, old, self._say)
             factor = self._table_factor(self.look.table, None)
             self.drafter = replace(self.look.drafter, table_scale=1 / factor)
@@ -265,7 +271,10 @@ class Both:
             self.drafter = base if factor == 1 else configured(settings, c, factor, carried or 1.0)
         second = self.drafter.kind == "dflash2"
         if second:
-            self.drafter = with_kernels(Checkpoint(source.folder, self.drafter))
+            checkpoint = Checkpoint(source.folder, self.drafter)
+            if c.parts:
+                checkpoint.drafter = with_lifts(checkpoint, self.turned)
+            self.drafter = with_kernels(checkpoint)
         if self.turned and (second or not self.drafter.short):
             self.drafter = self.drafter.with_a_last_matrix()
         self.last_gain = self._last_gain()
@@ -279,8 +288,6 @@ class Both:
         except ValueError as e:
             raise Refused(f"This tool has no form for this model with a draft model: {e}.") from None
         self.worst, self.matrices = None, None
-
-    # The language model
 
     def _plan(self):
         """Prove the base before adding draft state and fixing the verifier length."""
@@ -296,10 +303,16 @@ class Both:
                 masks = executor.llm_executor_metadata.attention_mask_settings
                 if masks.attention_mask_type not in (0, 1) or masks.local_attention_mask_type not in (0, 1):
                     raise Refused("The verifier needs causal attention. Choose a language model that uses causal attention.")
-        plan = Language(a.old, a.form or (), a.path, a.runtime, anyway=True)
+        if any("model_passes" in s.items for s in container.sections):
+            from .pass_file import Plan
+
+            plan = Plan(a, check_drafts.check_looped)
+            self.original_cache = plan.old.config.cache
+            return plan
+        with lift.named_as_the_reason(container):
+            plan = Language(a.old, a.form or (), a.path, a.runtime, anyway=True)
         old, c = plan.old, plan.old.config
-        regroup = not old.experts and repacked(old)
-        self.original_cache = c.cache
+        regroup, self.original_cache = not old.experts and repacked(old), c.cache
         if regroup and opened(c.cache) != c.cache and not c.tables and max(plan.lengths) <= opened(c.cache):
             # The verifier stores a row of slot numbers. Freeze the runtime default before making that row.
             old.config = c = replace(c, cache=opened(c.cache))
@@ -329,8 +342,6 @@ class Both:
         plan.oldest_runtime = max(plan.oldest_runtime, RUNTIME, key=version)
         return plan
 
-    # What the two models have in common
-
     def _original(self):
         """The Source of the language model as its author published it, or None where nobody names one."""
         if self.asked is None:
@@ -342,10 +353,14 @@ class Both:
     def _factor(self, mask):
         """The rows of the token table in the file are those of its author times this. A draft model with a table of its own shows it; else the settings of the original say it."""
         c = self.plan.old.config
+        if c.parts and self.a.author:
+            self._original()
         self.source.get_weights(self._say)
         progress.step("reading the draft checkpoint")
         own = own_table(self.source.folder, c)
         if own is None:
+            if c.parts:
+                return 1.0
             original = self._original()
             settings = read_language(original.folder)[0] if original else {}
             if settings.get("model_type") in TYPES:
@@ -413,7 +428,7 @@ class Both:
     def _last_gain(self):
         """The gain of the language model's last norm divided by its mean before spreading."""
         c = self.plan.old.config
-        if not self.drafter.back or self.drafter.short or (c.back_at_head and not self.look):
+        if c.parts or not self.drafter.back or self.drafter.short or (c.back_at_head and not self.look):
             return None
         original = self._original()
         if original is None:
@@ -446,8 +461,6 @@ class Both:
         progress.step("downloading the draft weights")
         print(f"download  {text}", flush=True)
 
-    # The new file
-
     def prove(self):
         progress.step("comparing the graphs with the draft model with a plain decoder and a plain draft model", "a minute or a few")
         old = self.plan.old
@@ -462,7 +475,8 @@ class Both:
         progress.step("reading the draft weights")
         old = self.plan.old
         # Both the step kernel and the ordinary convolution in verify take float taps.
-        for i in old.config.conv_layers:
+        linear = () if old.config.parts else old.config.conv_layers
+        for i in linear:
             name = f"{i}.filter"
             if isinstance(old.matrices[name], StoredFilter):
                 old.matrices[name] = Numbers(old.matrices[name].floats())
@@ -472,7 +486,7 @@ class Both:
             result = small_table.fit(old, self.drafter, found, pool, sample_states)
         else:
             found = matrices(Checkpoint(self.source.folder, self.drafter), pool, old.config.norm_groups, self.turned, self.last_gain)
-        for i in old.config.conv_layers:
+        for i in linear:
             if old.config.log_rate:
                 found[f"{i}.rate"] = Numbers(-np.exp(numbers_of(old.matrices[f"{i}.a_log"], 0, 1)))
             else:
@@ -536,12 +550,13 @@ class Both:
     def words(self, why=False):
         d, c = self.drafter, self.plan.old.config
         taps = ", ".join(map(str, d.taps))
+        source = "visit" if c.parts else "layer"
         if self.look:
             yield f"drafts    One look-ahead layer (look_ahead) reads the final state and proposes {self.drafts} tokens per pass."
         else:
             kind = {"dflash": "DFlash", "dflash2": "DFlash 2", "dspark": "DSpark"}[d.kind]
             layers = "layer" if d.config.layers == 1 else "layers"
-            yield (f"drafts    {kind} ({d.kind}) uses {d.config.layers} draft {layers} and reads decoder layer outputs {taps}, counting from zero. "
+            yield (f"drafts    {kind} ({d.kind}) uses {d.config.layers} draft {layers} and reads decoder {source} outputs {taps}, counting from zero. "
                    f"It proposes {self.drafts} tokens per pass.")
         if d.short:
             yield f"          it knows {d.short:,} of the {c.vocab:,} tokens, and drafts no other"

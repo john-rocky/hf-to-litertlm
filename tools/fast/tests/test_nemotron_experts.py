@@ -3,6 +3,7 @@ import json
 import math
 import subprocess
 import sys
+import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
@@ -67,6 +68,43 @@ def make(folder, pattern=PATTERN, shards=1, groups=2):
     data.write_text(json.dumps(tokenizer))
     (folder / "text.json").write_text(json.dumps([[" ".join(words[i] for i in rng.integers(0, 125, 510)), "word1"] for _ in range(25)]))
     return weights
+
+
+def inventory(c):
+    names = {}
+    sizes = read_hf.shapes(c)
+    for name, shape in sizes.items():
+        for e in range(shape[0] if len(shape) == 3 else 1):
+            key, _, size, _ = read_hf.place(name, sizes, read_hf.DECODERS["nemotron_h"], e)
+            names[key] = ("F32" if name.endswith("expert_bias") else "BF16", list(size))
+    return names
+
+
+def expected_inventory(c):
+    hidden, heads = c.hidden, c.mamba_heads
+    width = heads * c.mamba_width
+    channels = width + 2 * c.groups * c.state_size
+    q, k = c.heads * c.head_dim, c.kv_heads * c.head_dim
+    shapes = {"backbone.embeddings.weight": [c.vocab, hidden], "backbone.norm_f.weight": [hidden], "lm_head.weight": [c.vocab, hidden]}
+    for i, block in enumerate(c.blocks):
+        prefix = f"backbone.layers.{i}."
+        shapes[prefix + "norm.weight"] = [hidden]
+        if block == "M":
+            parts = {"in_proj.weight": [width + channels + heads, hidden], "conv1d.weight": [channels, 1, 4], "conv1d.bias": [channels],
+                     "A_log": [heads], "dt_bias": [heads], "D": [heads], "norm.weight": [width], "out_proj.weight": [hidden, width]}
+        elif block == "*":
+            parts = {"q_proj.weight": [q, hidden], "k_proj.weight": [k, hidden], "v_proj.weight": [k, hidden], "o_proj.weight": [hidden, q]}
+        elif block == "E":
+            m = c.mixture
+            parts = {"gate.weight": [m.experts, hidden], "gate.e_score_correction_bias": [m.experts]}
+            for e in range(m.experts + 1):
+                group, size = (f"experts.{e}", m.width) if e < m.experts else ("shared_experts", c.shared_width)
+                parts[group + ".up_proj.weight"] = [size, hidden]
+                parts[group + ".down_proj.weight"] = [hidden, size]
+        else:
+            parts = {"up_proj.weight": [c.ffn, hidden], "down_proj.weight": [hidden, c.ffn]}
+        shapes.update({prefix + "mixer." + name: size for name, size in parts.items()})
+    return {name: ("F32" if name.endswith("e_score_correction_bias") else "BF16", size) for name, size in shapes.items()}
 
 
 def proof(c, form="max", lengths=(64, 16, 1)):
@@ -278,6 +316,13 @@ class Models(Folder):
                 for n in (1, 16, 64, len(ids)):
                     actual = original_scores(original, ids[:n])
                     np.testing.assert_allclose(actual, expected[:n], atol=2e-7, rtol=1e-7)
+
+    def test_small_inventory(self):
+        weights = make(self.folder)
+        c = to_config(json.loads((self.folder / "config.json").read_text()))
+        found = inventory(c)
+        self.assertEqual(found, expected_inventory(c))
+        self.assertEqual({name: shape for name, (_, shape) in found.items()}, {k: list(w.shape) for k, w in weights.items()})
 
     def test_refusals(self):
         for change in (dict(n_shared_experts=2), dict(n_group=2), dict(n_routed_experts=7), dict(norm_topk_prob=False),

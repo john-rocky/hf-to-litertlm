@@ -1,4 +1,5 @@
 """Compare the two files on disk without consulting the prepared weights."""
+import math
 from dataclasses import dataclass
 
 import numpy as np
@@ -9,6 +10,7 @@ from .check_file import BITS, TYPE, File, Line, tfl
 from .container import Container
 from .errors import Refused, Unusable
 from .forms import version
+from .passes import Looped
 from .roles import own_axes
 from .recurrent import token_blocks
 from .given import opened
@@ -85,13 +87,18 @@ def floats(values):
 def filter_rows(t, codes, scales):
     # The singleton spatial axis may precede or follow time. The oldest of five taps is padding.
     width = int(t.shape[-1])
+    require(t.type in (TYPE.INT8, TYPE.FLOAT32) and codes.size * 8 == math.prod(map(int, t.shape)) * BITS[t.type],
+            "wrong filter type or size")
+    require(tuple(t.shape[1:-1]) in ((4,), (4, 1), (1, 4), (5,), (5, 1), (1, 5)) and t.shape[0] == 1, "wrong filter shape")
     if t.type == TYPE.INT8:
+        require(codes.size == 4 * width, "expected four signed filter taps")
         taps = codes.view('i1').reshape(4, width) * scales
     else:
         require(t.type == TYPE.FLOAT32, "unexpected filter type")
         taps = codes.view('<f4').reshape(-1, width)
+    require(np.isfinite(taps).all(), "a filter tap is not finite")
     if len(taps) == 5:
-        require(not np.any(taps[0]), "the first filter tap is not zero")
+        require(not np.any(taps[0].view('u1')), "the first filter tap is not zero")
         taps = taps[1:]
     require(len(taps) == 4, "expected four filter taps")
     return floats(taps)
@@ -105,6 +112,8 @@ def weights(file, sizes):
             name = t.name.decode()
             layer, _, role = name.rpartition(".")
             parts = [f"{layer}.{part}" for part in PARTS[role]] if role in PARTS and layer.isdigit() else [name]
+            if file.passes:
+                parts = [name]
             if parts[0] not in sizes or name.endswith("_scales"):
                 continue
             block, scales, zeros = layout(g, sub, t)
@@ -116,6 +125,16 @@ def weights(file, sizes):
                 continue
             seen.add(key)
             bits = BITS[t.type]
+            if role == "fade":
+                require(t.type == TYPE.FLOAT32 and codes.size == 4 * math.prod(map(int, t.shape)),
+                        f"{name} needs one 32-bit float per element")
+                length = sizes[name][1]
+                require(codes.size and codes.size % (12 * length) == 0 and t.shape[-1] == 3, f"{name} lacks a complete row")
+                steps = codes.view("<f4").reshape(-1, 3)
+                first = steps[:length, 0]
+                require(np.isfinite(first).all() and (first > 0).all(), f"{name} needs positive finite values")
+                require(not steps[:, 1:].view("u1").any() and np.all(steps[:, 0].reshape(-1, length) == first), f"{name} changed across steps")
+                codes = first.copy().view("u1")
             if block and block == t.shape[1]:
                 # A row scale holds the same value, widened exactly to 32 bits.
                 block, scales = 0, scales.astype("<f4").ravel()
@@ -128,7 +147,10 @@ def weights(file, sizes):
                 end = offset + rows * cols * bits // 8
                 count = cols // block if block else 1
                 if role == "filter":
+                    require(not file.passes or t.type == TYPE.FLOAT32 and tuple(t.shape) == (1, 4, cols // 4),
+                            f"{name} needs four rows of 32-bit floats")
                     row = filter_rows(t, codes, scales)
+                    require(row.codes.size == 4 * rows * cols, f"{name} changed size")
                     end = codes.size
                 else:
                     row = Rows(bits, block, codes[offset:end], None if scales is None else scales[start * count:stop * count],
@@ -214,14 +236,35 @@ def compare_pieces(before, after, name, pieces):
         offset += length
 
 
+def shared_weights(c):
+    """Names tied to the first visit. The loop gives each visit its own gains and shifts."""
+    from .condition import projections
+    from .passes import LINEAR
+
+    for j in range(c.first + c.middle, c.layers - c.last):
+        i = c.order[j]
+        first, last, _ = projections(c, c.parts[i])
+        roles = [*first, last, "reduce", "expand"]
+        if c.parts[i] == LINEAR:
+            roles.extend(("ab_bias", "filter", "fade", "out_norm"))
+        if c.ends(j):
+            roles.extend(("update", "update_bias"))
+        for role in roles:
+            yield f"{j}.{role}", f"{i}.{role}"
+
+
 def compare_weights(old, new, language):
     sizes = {k: v.shape for k, v in language.matrices.items()}
-    for i in language.config.conv_layers:
+    linear = () if isinstance(language.config, Looped) else language.config.conv_layers
+    for i in linear:
         for role in ("a_log", "rate"):
             sizes[f"{i}.{role}"] = (1, language.config.linear_heads)
     before = by_role(old, language) if repacked(language) else weights(old, sizes)
     after = weights(new, sizes)
-    for i in language.config.conv_layers:
+    if isinstance(language.config, Looped):
+        for visit, first in shared_weights(language.config):
+            before[first].compare(before[visit], visit)
+    for i in linear:
         log, rate = f"{i}.a_log", f"{i}.rate"
         if language.config.log_rate:
             expected = floats(-np.exp(before[log].codes.view('<f4')))
@@ -239,12 +282,13 @@ def compare_weights(old, new, language):
     return len(sizes)
 
 
-def added_buffer(buf, shape, slots, reference):
+def check_buffer(buf, shape, slots, reference):
     name = buf.decode_input_name
     expected = metadata.StateBuffer(prefill_input_name=name, prefill_output_name=name, decode_input_name=name, decode_output_name=name)
-    if name.startswith("kv_cache_c_"):
+    role = name.removeprefix("kv_cache_").partition("_")[0]
+    if role in ("c", "lc", "mc", "r", "lr", "mr"):
         expected.type = metadata.StateBuffer.TYPE_LINEAR_ATTENTION
-        fits = len(shape) == 3
+        fits = len(shape) == (3 if role.endswith("c") else 4)
     else:
         key = name.startswith("kv_cache_k_")
         expected.type = metadata.StateBuffer.TYPE_GLOBAL_KEY_CACHE if key else metadata.StateBuffer.TYPE_GLOBAL_VALUE_CACHE
@@ -274,10 +318,10 @@ def executor(before, after, graph, original=None):
             wanted = {port for port in ports if port.startswith("kv_cache_")}
             require(len(names) == len(set(names)) and set(names) == wanted, f"ExecutorMetadata {field} has duplicate, missing or unknown ports in {signature}")
             require(all(buf.decode_input_name == name for buf, name in zip(b.state_buffers, names)), f"ExecutorMetadata {field} connects different caches")
-            for buf in b.state_buffers[n:]:
+            for buf in b.state_buffers:
                 name = buf.decode_input_name
                 shape = tuple(graph.subgraph(signature).tensors[ports[name]].shape)
-                added_buffer(buf, shape, slots, shapes.setdefault(name, shape))
+                check_buffer(buf, shape, slots, shapes.setdefault(name, shape))
 
 
 def notes(file):
@@ -324,7 +368,10 @@ def compare(path, new, backend, prepared):
     from .prove_hand_out import packed
 
     try:
-        old, language = File(path), read_lm.read(path)
+        from .pass_file import Language
+
+        old = File(path)
+        language = Language(old) if old.passes else read_lm.read(path)
         count = compare_weights(old, new, language)
         compare_sections(old, new, old.decoder.slots() if repacked(language) else None)
         drafts, vocab = compare_notes(old, new, backend)

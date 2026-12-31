@@ -476,9 +476,10 @@ class Experts:
             direction = router.columns / np.repeat(blocks, len(router.columns) // len(blocks))[:, None]
             gate.base.columns = direction  # one dot product, broadcast over the coefficients
 
-    def compare(self, model, tables, named=False, short=False, proven=None):
+    def compare(self, model, tables, named=False, short=False, proven=None, names=None):
         replacements = {}
-        for name, parts in self.parts.items():
+        for name in names or self.parts:
+            parts = self.parts[name]
             found = branches(model.signature(name))
             # A prompt that stops at the cache has no use for the last feed-forward part.
             expected = list(parts.items())

@@ -44,6 +44,13 @@ class Visits(Folder):
         graph = write_graph(c, lengths=[128, 1024])
         self.assertEqual({name: digest(lines) for name, lines in descriptions(graph)}, PUBLISHED)
 
+    def test_cache_of_a_pass(self):
+        more = SETTINGS | dict(initializer_range=.0162, recurrent_kv_cache_mode="per_loop")
+        self.assertEqual(to_config(more), to_config(SETTINGS))
+        for mode in ("last_loop", "other", None, 1, ["per_loop"]):
+            with self.subTest(mode=mode), self.assertRaisesRegex(Refused, "a cache for each pass"):
+                to_config(more | dict(recurrent_kv_cache_mode=mode))
+
     def test_scores(self):
         # The author's PyTorch equations with the sizes and stack boundaries of this fixture.
         scores = [

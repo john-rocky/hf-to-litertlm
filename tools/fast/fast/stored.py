@@ -134,8 +134,12 @@ class StoredFade(Stored):
 
     def __init__(self, graph, tensor):
         self.tensor, (self.at, size, self.section) = tensor, tensor.place
+        if tensor.type != "FLOAT32" or tensor.shape[-1] != 3:
+            raise Refused(f"{tensor.name} needs three 32-bit floats per head.")
         steps = tensor.values().reshape(-1, 3)
-        if steps[:, 1:].any():
+        if not np.isfinite(steps).all() or not (steps[:, 0] > 0).all():
+            raise Refused(f"{tensor.name} needs a positive finite fade for each head.")
+        if steps[:, 1:].view("u1").any():
             raise Refused("A head must fade only on the first of its three writes.")
         self.numbers = steps[:, 0].copy()
         self.runs, self.shape = ((0, size // 4),), (1, len(steps))

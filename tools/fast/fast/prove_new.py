@@ -6,6 +6,7 @@ import numpy as np
 
 from . import accounted, half_products, progress
 from .container import Source
+from .errors import Refused
 from .graph import WEIGHT
 from .old_graph import Model
 from .operators import PASS
@@ -30,9 +31,15 @@ def stand_in_by_name(weights):
             return weights(name)  # a row for every position, also where the proof has a short cache
         if role == "a_log" and name not in weights.shapes:
             return np.log(-weights(f"{layer}.rate")).astype("f4").astype("f8")
+        if role == "fade":
+            from .pass_graph import fades
+
+            return fades(weights(name), tensor.shape)
         if role == "filter" and 5 in tensor.shape[1:-1]:
             return np.pad(weights(name), (tensor.shape[-1], 0)).reshape(tensor.shape)
-        parts = [weights(f"{layer}.{n}") for n in JOINED[role]] if role in JOINED else [weights(name)]
+        if role in JOINED and name in weights.shapes and any(f"{layer}.{n}" in weights.shapes for n in JOINED[role]):
+            raise Refused(f"The graph has both joined and separate weights for {name}.")
+        parts = [weights(f"{layer}.{n}") for n in JOINED[role]] if role in JOINED and name not in weights.shapes else [weights(name)]
         if isinstance(parts[0], np.ndarray):
             return np.concatenate(parts).reshape(tensor.shape)
         return parts[0] if len(parts) == 1 else Stacked([(m, 0, m.shape[0]) for m in parts])

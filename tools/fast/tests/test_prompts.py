@@ -117,7 +117,7 @@ import runpy
 from unittest.mock import patch, Mock
 from fast import check_original as check
 data = check.metadata.LlmMetadata(jinja_prompt_template="{% if %}").SerializeToString()
-file = Mock(only_on_a_gpu=False, passes=None, spread=False, mamba_fault=lambda: None, sections=[(check.KIND.LlmMetadataProto, {}, 0, len(data))], bytes=data)
+file = Mock(only_on_a_gpu=False, passes=None, spread=False, mamba_fault=lambda: None, decoder=Mock(signatures={}), sections=[(check.KIND.LlmMetadataProto, {}, 0, len(data))], bytes=data)
 with patch("fast.check_file.File", return_value=file), patch.object(check.read_hf, "read_model") as read:
     read.return_value.config.vocab = 256
     with patch.object(check.metadata, "Tokenizer", return_value=Mock(special={})):

@@ -130,6 +130,9 @@ def describe(plan):
         "facts": plan.facts(),
         "not_known": "the speed: time both files on your GPU",
     }
+    if plan.requested_lengths:
+        r["requested_prompt_lengths"] = plan.requested_lengths
+        r["proven_on"].pop(prompt_lengths.FORM, None)  # measured sets need not match this list
     if plan.form["decode"].get("products") == "fp16":
         r["graph_checks"]["copy_limit"] = COPY_LIMIT
     if plan.old.experts:
@@ -248,10 +251,12 @@ def in_words(r, why=False):
     before, after = ((r["operators"][k], r["matrix_products"][k]) for k in ("before", "after"))
     line = f"operators {before[0]} for one token, {before[1]} of them with a matrix"
     yield f"{line}; in the new file {after[0]} and {after[1]}" if r["changed"] else f"{line}; {FAST_ALREADY[0].lower()}{FAST_ALREADY[1:-1]}"
-    if r["new_prompt_lengths"] != r["prompt_lengths"] or prompt_lengths.named(r["asked_for"]):
-        yield f"prompt    {prompt_lengths.in_words(r['prompt_lengths'], r['new_prompt_lengths'])}"
-    if r["changed"]:
+    explicit = "requested_prompt_lengths" in r
+    if explicit or r["new_prompt_lengths"] != r["prompt_lengths"] or prompt_lengths.named(r["asked_for"]):
+        yield f"prompt    {prompt_lengths.in_words(r['prompt_lengths'], r['new_prompt_lengths'], explicit)}"
+    if r["changed"] or explicit and why:
         yield from form_in_words(r["form"], r["reasons"], why)
+    if r["changed"]:
         yield f"runtime   LiteRT-LM {r['meant_for']['oldest_runtime']} or later opens the new file"
     if not r["keeps_its_length"]:
         yield f"length    the new file can not be made longer than {c['cache']} with --allow_context_length_expansion; the old one can"
