@@ -46,21 +46,30 @@ convert the model honestly, so you can start without reading further.
 python scripts/convert.py <org>/<model>              # -> out/<model>/ bundle + convert_report.json
 python scripts/convert.py <org>/<model> --int4       # proven int4 recipe (blockwise-32 OCTAV)
 python scripts/convert.py <org>/<model> --gate-script my_gate.py   # task-specific models
-python scripts/convert.py <org>/<model> --check      # entry check only, exits 0/2, nothing downloaded
+python scripts/convert.py <org>/<model> --check      # entry check only, exits 0/2, no weights downloaded
 ```
 
 One run does five things:
 
 - **Entry check.** Gated, remote-code, and pre-quantized repos — and pre-port Zamba2
   serializations no modern stack can load — are refused with a structured JSON reason
-  before anything downloads. A repo that declares `auto_map` for a model_type transformers
+  before any weights download. A repo that declares `auto_map` for a model_type transformers
   now registers natively is *not* remote-code: the pinned library implementation loads and
-  the repo's Python is never imported, so it converts (measured on Nemotron-3-Nano-4B).
+  the repo's Python is never imported (measured on Nemotron-3-Nano-4B).
   A remote-code family for which this repo carries a static writer converts through it
   (`scripts/remote_code.py`; today `klm`, MinimaLabs/KLM-1.6-Chat → `klm_work/`, and
   `raon1_nano`, KRAFTON/Raon-1-nano → `raon_work/`): the writer
   reads the repo's config, tokenizer and safetensors, never its Python, and is pinned to the
   repo code it was written from and checked against; a repo whose code differs is refused.
+  Without `--task`, a non-adapter repo that no dedicated route or recipe takes is also refused
+  before any weights download if its root `config.json` shows that it cannot load as a text
+  model. That is the case when the file has no `model_type`, or one that transformers does not
+  know or has no causal-LM class for, unless this converter or litert-torch has its own code
+  for the model (add `--check` to find out). If the check cannot decide, for example when
+  `config.json` has a `configuration_files` key, it refuses nothing and gives the reason in
+  `convert_report.json` under `decisions`. `--task text` skips this check. The check cannot
+  tell what a model is for, so an embedding model or a speech decoder whose type has a
+  causal-LM class is still accepted as a text model.
 - **Adapter merge.** A LoRA/PEFT repo is merged into its base first (subprocess-isolated);
   the adapter's own tokenizer, chat template, and generation config win over the base's.
 - **Export.** Stock litert-torch defaults for dense models; pinned family recipes for the

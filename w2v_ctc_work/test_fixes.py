@@ -77,7 +77,11 @@ def test_existing_dispatch(tmp_path, case):
             pytest.raises(SystemExit) as stopped:
         convert.main()
     report = json.loads((tmp_path / "convert_report.json").read_text())
-    assert stopped.value.code == 0 and report["status"] == "accepted", report
+    if case in ("conformer", "mixed", "relative"):
+        assert stopped.value.code == 2 and report["status"] == "refused", report
+        assert report["refusal"]["reason"] == "no_causal_lm"
+    else:
+        assert stopped.value.code == 0 and report["status"] == "accepted", report
     assert report["decisions"]["task"] == task
     assert report["decisions"].get("route") != "wav2vec2_ctc"
     if case == "adapter":

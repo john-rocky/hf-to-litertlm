@@ -46,7 +46,7 @@ adaptation for the runtime). It adds only:
      pre-quantized weights); never convert on a guess. "Remote-code" means
      auto_map for a model_type transformers does NOT register: when it does
      register one, the repo's Python is a back-compat shim that never loads
-     (measured 2026-08-25 on Nemotron-3-Nano-4B) and the model converts.
+     (measured 2026-08-25 on Nemotron-3-Nano-4B).
      Adapter (LoRA/PEFT)
      repos are no longer refused: the adapter is merged into its base
      (peft merge_and_unload, measured 2026-08-24 bitwise == W + (a/r)*BA)
@@ -116,9 +116,10 @@ Exit codes: 0 = converted and gate passed, 1 = converted but gate (or check) fai
 Every run writes <out>/convert_report.json with the decisions taken.
 """
 import argparse
-from contextlib import ExitStack, contextmanager, nullcontext, suppress
+from contextlib import ExitStack, contextmanager, nullcontext, redirect_stdout, suppress
 import datetime
 import hashlib
+import io
 import json
 import os
 import re
@@ -264,6 +265,129 @@ def native_model_type(model_type):
     UNREGISTERED model_type actually requires executing the repo's code."""
     from transformers.models.auto.configuration_auto import CONFIG_MAPPING_NAMES
     return model_type in CONFIG_MAPPING_NAMES
+
+
+def causal_model_types():
+    """Read the installed literal table without importing the modeling stack."""
+    import ast
+    import importlib.util
+
+    if "transformers.models.auto.modeling_auto" not in sys.modules:
+        try:
+            root = Path(importlib.util.find_spec("transformers").origin).parent
+            source = (root / "models/auto/modeling_auto.py").read_text(encoding="utf-8")
+            for node in ast.parse(source).body:
+                match node:
+                    case ast.Assign(targets=[ast.Name(id="MODEL_FOR_CAUSAL_LM_MAPPING_NAMES")],
+                                    value=ast.Call(func=ast.Name(id="OrderedDict"), args=[pairs])):
+                        return dict(ast.literal_eval(pairs))
+        except Exception:
+            pass  # Fall back to the public mapping for other installation layouts.
+    from transformers.models.auto.modeling_auto import MODEL_FOR_CAUSAL_LM_MAPPING_NAMES
+    return MODEL_FOR_CAUSAL_LM_MAPPING_NAMES
+
+
+def has_exporter_extension(model, cfg):
+    """Check registered types, then checkpoint metadata, as in export.py:368-413."""
+    # Imported before the redirect, because its progress output looks for color support on stdout at import.
+    import litert_torch  # noqa: F401
+
+    # Transformers prints [ERROR] lines about its own docstrings to stdout on this first import.
+    with redirect_stdout(io.StringIO()):
+        from litert_torch.generative.export_hf.model_ext.extension import (
+            get_model_extension, infer_model_type_from_extensions, text_config_dict,
+        )
+
+    for candidate in (cfg.get("model_type"), text_config_dict(cfg).get("model_type")):
+        if candidate and get_model_extension(candidate) is not None:
+            return True
+
+    # export.py:96-101. With no root model_index.json, text_to_image uses the root config too.
+    for task in (None, "text_to_image", "text_to_speech", "any_to_any"):
+        inferred = infer_model_type_from_extensions(model, task=task, config_dict=dict(cfg))
+        if inferred:
+            return get_model_extension(inferred) is not None
+    return False
+
+
+def check_text_loader(report, cfg, info):
+    """Refuse automatic text dispatch only when the root config rules out a loader."""
+    decisions = report["decisions"]
+    mt = cfg.get("model_type")
+    if "model_type" in cfg and not isinstance(mt, str):
+        decisions["loader_check_skipped"] = "model_type is not a string"
+        return
+    if (mt in HYBRID_STOCK or mt in HYBRID_RECIPE or mt in HYBRID_EXEC_RETROFIT
+            or mt in ("qwen3_5_moe", "qwen3_5_moe_text", "qwen3_vl")):
+        return
+    if "configuration_files" in cfg:
+        decisions["loader_check_skipped"] = "configuration_files"
+        return
+    # export.py:307-329,393-399 can match text_to_image using a separate model_index.json.
+    try:
+        siblings = info.siblings
+        names = [s.rfilename for s in siblings] if isinstance(siblings, (list, tuple)) else None
+    except Exception:
+        names = None
+    if names is None or not all(isinstance(name, str) and name for name in names):
+        decisions["loader_check_skipped"] = "file listing unavailable"
+        return
+    if "model_index.json" in names:
+        decisions["loader_check_skipped"] = "model_index.json"
+        return
+    if mt:
+        try:
+            if mt in causal_model_types():
+                return
+        except Exception as exc:
+            decisions["loader_check_skipped"] = type(exc).__name__
+            return
+    try:
+        if has_exporter_extension(report["model"], cfg):
+            return
+    except Exception as exc:
+        decisions["exporter_lookup_unavailable"] = dict(model_type=mt, exception=type(exc).__name__)
+        return
+
+    try:
+        known = mt and native_model_type(mt)
+        tag = getattr(info, "pipeline_tag", None)
+    except Exception as exc:
+        decisions["loader_check_skipped"] = type(exc).__name__
+        return
+    if not isinstance(tag, str):
+        tag = None
+    hint = None
+    if tag == "automatic-speech-recognition":
+        hint = "see README.md for the speech recognition models that this converter takes"
+    elif tag in ("text-to-speech", "text-to-audio"):
+        hint = "see README.md for the speech synthesis models that this converter takes"
+    elif tag in ("feature-extraction", "sentence-similarity"):
+        hint = "for supported text encoders run python scripts/convert_encoder.py <repo> --out <dir> in a checkout"
+    elif tag == "time-series-forecasting":
+        hint = "choose amazon/chronos-3-base or amazon/chronos-3-large, the two checkpoints that --task forecast converts"
+    elif tag == "image-classification":
+        hint = "choose pixai-labs/pixai-tagger-v1.0, the checkpoint that --task image-tagger converts"
+    note = f" (Hub task is {tag})" if hint else ""
+    hint = hint or "in a checkout see 'From the original model' in tools/fast/README.md for the model types that tools/fast can convert; if it does not take yours, choose a checkpoint with a model_type supported by AutoModelForCausalLM"
+    if not mt:
+        reason, detail = "no_model_type", "config.json has no model_type"
+        if "model_type" in cfg:
+            detail = "config.json has an empty model_type"
+        elif "pretrained_cfg" in cfg:
+            detail += ". Its pretrained_cfg identifies a timm image model (timm_wrapper)"
+    elif not known:
+        reason = "unknown_model_type"
+        detail = f"installed Transformers does not recognize model_type {mt!r}{note}"
+    else:
+        reason = "no_causal_lm"
+        detail = f"Transformers has no AutoModelForCausalLM for model_type {mt!r}{note}"
+        inner = cfg.get("text_config")
+        if mt == "mistral3" and isinstance(inner, dict) and inner.get("model_type") == "ministral3":
+            hint = ("use --curated in a checkout for the indexed recipe (converts the language decoder only)"
+                    if decisions.get("curated_recipe") else
+                    "in a checkout run python scripts/extract_ministral3_text.py <snapshot> <out>, then export <out> as REPRODUCE.md shows for ministral3-3b")
+    refuse(report, reason, detail, hint + ". --task text skips this check")
 
 
 def repo_only_class(cfg, files):
@@ -2915,6 +3039,7 @@ def convert_model(sources):
                          "(default: the first by name), or the gate's speaker of a CustomVoice "
                          "checkpoint")
     args = ap.parse_args()
+    automatic_task = args.task is None
     if args.image_size is not None and (args.task not in (None, "vlm") or args.curated):
         ap.error("--image-size is available for the Qwen3.5 image-text route only")
     if args.parakeet_window is not None and (
@@ -3505,6 +3630,9 @@ def convert_model(sources):
     if args.finer_int8_lock and not stock_lock:
         ap.error("--finer-int8-lock requires a stock text export")
     report["decisions"]["lock"] = True
+
+    if automatic_task and not is_adapter and not remote:
+        check_text_loader(report, cfg, info)
 
     if args.check:
         report["status"] = "accepted"

@@ -119,7 +119,7 @@ def test_dispatch(tmp_path, source, case, code, capsys):
 
 
 @pytest.mark.parametrize("case,code,reads", [
-    ("versions", 0, 1), ("nested", 2, 0), ("limited", 2, 2), ("typed", 0, 0),
+    ("versions", 2, 1), ("nested", 2, 0), ("limited", 2, 2), ("typed", 0, 0),
 ])
 def test_unrelated_dispatch(tmp_path, capsys, case, code, reads):
     files = ["config.json", "model.safetensors", "other.onnx"]
