@@ -69,7 +69,8 @@ class Scores(Folder):
             branches.writing = False
             x[0, 0, :len(values)] = values
             score = (x @ m.floats(row, row + 1).T).item()
-            self.assertAlmostEqual(score, .0078125 if joined else weights[2], places=8)
+            # Libraries add in different orders, so 2**-24 can be lost here.
+            self.assertAlmostEqual(score, .0078125 if joined else weights[2], places=6)
             q.values[router.source] = q.values[gate.source] = x
             _multiply([(q, p) for p in ([router] if joined else [gate, router])], pool, None, branches)
         self.assertLess(q.gaps["router_0"], 1e-6)

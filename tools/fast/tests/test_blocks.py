@@ -104,8 +104,9 @@ class BlocksTest(unittest.TestCase):
                     run_model(*args)
                 words = str(refused.exception).split("Try ")[1].rstrip(".").split()
                 self.assertEqual(words, ["--rounding", "text", "--scales", choice, "--output-scales", "row"])
-                # Stop just after the second size check, before building the large graph.
-                with mock.patch("fast.model.metadata.describe", side_effect=StopIteration), self.assertRaises(StopIteration):
+                # Stop just after the second size check, before building the large graph. This machine's memory plays no part.
+                with (mock.patch("fast.parallel.available", return_value=None),
+                      mock.patch("fast.model.metadata.describe", side_effect=StopIteration), self.assertRaises(StopIteration)):
                     run_model(*args, *words)
             write_original(folder, "llama", vocab_size=600000000)
             with self.assertRaisesRegex(Refused, "Choose a smaller model"):
