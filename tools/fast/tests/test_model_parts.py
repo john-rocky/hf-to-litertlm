@@ -15,7 +15,7 @@ import numpy as np
 
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE.parent), str(HERE)]
-from tiny_file import write_tiny_file  # noqa: E402
+from tiny_file import _Graph, write_tiny_file  # noqa: E402
 
 from fast import decoder, operators, read_lm, report, rewrite  # noqa: E402
 from fast.container import Source  # noqa: E402
@@ -167,8 +167,8 @@ class Writer(unittest.TestCase):
 
             with self.subTest(cache=cache), mock.patch.object(read_lm, "prove", watched):
                 self.assertLess(proof(write_graph(c, "products", (8, 64, 300)), c), 1e-11)
-                self.assertEqual(slots.count(cache), 1)  # one token at the end of the long cache
-                self.assertLess(sorted(slots)[-2], 400)
+                self.assertEqual(slots.count(cache), 2)  # one token where the window leaves slot zero, one at the end of the long cache
+                self.assertLess(sorted(slots)[-3], 400)
 
     def test_a_window_that_real_scores_can_break(self):
         """Many exporters only take 10,000 from the scores outside a window. Some heads have real scores below that."""
@@ -258,6 +258,23 @@ class Reader(unittest.TestCase):
                 np.testing.assert_allclose(again.old.config.frequencies, c.frequencies, rtol=1e-7)  # read back from a table, to the last digit or the one beside it
                 self.assertEqual(replace(again.old.config, frequencies=c.frequencies), c)
                 self.assertEqual((again.old.hides, again.before), (None, again.after))
+
+    def test_scale_after_down(self):
+        product = _Graph.product
+
+        def scaled(g, x, name):
+            y = product(g, x, name)
+            return g.mul(y, g.floats(.22, [])) if name.endswith(".down") else y
+
+        with mock.patch.object(_Graph, "product", scaled):
+            old = read(self.old())
+        self.assertLess(old.prove(), 1e-11)
+        c, weights = old.config, old.stand_ins()[0]
+        self.assertEqual(c.down_scale, float(np.float32(.22)))
+        self.assertEqual(Config.from_dict(c.as_dict()), c)
+        self.assertLess(rewrite.prove_graph(write_graph(c, "max", old.lengths), c, weights), 1e-11)
+        with self.assertRaisesRegex(Refused, "keys of layer 1"):
+            rewrite.prove_graph(write_graph(replace(c, down_scale=1.), "max", old.lengths), c, weights)
 
     def test_an_operator_for_each_rotation(self):
         """Some exporters turn the heads with odml.rope in every layer, and each operator names the base of its own layer. A GPU goes by that base, a CPU

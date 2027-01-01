@@ -5,8 +5,9 @@ from dataclasses import dataclass
 import numpy as np
 from google.protobuf.message import DecodeError
 
-from . import metadata, read_lm
+from . import embedder, metadata, read_lm, table_lift
 from .check_file import BITS, TYPE, File, Line, tfl
+from .check_text import TOKENIZERS
 from .container import Container
 from .errors import Refused, Unusable
 from .forms import version
@@ -18,6 +19,144 @@ from .given import by_itself, opened
 # The order of rows in a joined projection. A bias has one number per row.
 PARTS = dict(qkv=("q", "k", "v"), gu=("gate", "up"), qkv_bias=("q_bias", "k_bias", "v_bias"),
              zba=("z", "b", "a"), ba=("b", "a"))
+PARTS.update({name + "_control": (name + "_forget", name + "_gain") for name in ("q", "k", "v", "mlp")})
+PARTS.update(query_parts=("q", "rel", "sink", "gate_attn"), attention_parts=("q", "rel", "sink", "gate_attn", "k", "v"))
+
+
+GPU_REQUIRED = "This decoder needs a GPU for drafts. Omit --path cpu or use OLD on the CPU."
+VECTOR_PROMPTS = "Pictures and sound need vector prompts. Copy and drafts for models with experts need a text-only file."
+
+
+def needs_vectors(container):
+    """Media can be declared by a helper graph or by the chat settings."""
+    for section in container.sections:
+        if any(word in section.model_type for word in ("vision", "image", "audio")):
+            return True
+        if section.kind == "LlmMetadataProto":
+            try:
+                generic = metadata.LlmMetadata.FromString(bytes(container.data(section))).llm_model_type.generic_model
+            except DecodeError:
+                raise Unusable("Could not read the settings in OLD. Check the file and try again.") from None
+            if generic.image_enabled or generic.audio_enabled:
+                return True
+    return False
+
+
+def check_request(a, runtime):
+    """Reject incompatible options and file headers before fetching a checkpoint."""
+    from pathlib import Path
+
+    from . import passes, precision
+    from .check_conditions import check_input
+    from .forms import VERSION
+    from .hand_out import DRAFTER
+
+    if getattr(a, "gpu", False) and a.no_test:
+        raise Unusable("Remove --no-test to check the replies with --gpu.")
+    if getattr(a, "mask_token", None) is not None and a.drafter in ("copy", "auto"):
+        raise Unusable(f"Omit --mask-token for {a.drafter}. Give a specific draft checkpoint to supply its mask.")
+    container = Container(a.old)
+    a.texture_notice = check_input(container, getattr(a, "path", None))
+    sections = container.sections
+    if sum(s.kind in TOKENIZERS for s in sections) > 1:
+        raise Refused("OLD holds more than one tokenizer. Write it again with the one that belongs to this model.")
+    inkling = any("inkling2_loop" in s.items for s in sections)
+    if getattr(a, "inkling_embedding_norm", False) and not inkling:
+        raise Refused("Use --inkling-embedding-norm only with an Inkling target.")
+    if inkling and a.drafter == "copy":
+        raise Refused("Give a DFlash 2 draft model for Inkling instead of copy.")
+    if any("E" in s.items.get("nemotron_h", "") for s in sections):
+        raise Refused("This tool cannot add a draft model to Nemotron-H with experts.")
+    looped = any("model_passes" in s.items for s in sections)
+    if looped:
+        if any(s.model_type == DRAFTER or "model_drafts" in s.items for s in sections):
+            raise Refused("The dory2 file already holds a draft model.")
+        if a.drafter == "copy":
+            raise Refused("Copy cannot use a dory2 file. Give a DFlash 2 checkpoint folder or OWNER/MODEL.")
+        passes.options(a, a.form)
+        if Path(a.drafter).is_absolute() and not Path(a.drafter).is_dir():
+            raise Refused("Give a DFlash 2 checkpoint folder or OWNER/MODEL for dory2.")
+    target = getattr(a, "runtime", None)
+    if target and not VERSION.fullmatch(target):
+        raise Unusable("Give --runtime a release number.")
+    if target and version(target) < version(runtime):
+        raise Unusable(f"A file with a draft model needs LiteRT-LM {runtime} or later, not {target}.")
+    if precision.requested(getattr(a, "form", ())):
+        raise Unusable("Set the activation precision with file first. Use its output as OLD and omit the activation form.")
+    base_history(container)
+    check_ports(container, a.drafter, cpu=not looped and getattr(a, "path", None) == "cpu")
+    return container
+
+
+def check_ports(container, drafter=None, *, cpu=False):
+    """Check the prompt ports before finding a drafter or proving either graph."""
+    from .drafted import check_inputs
+    from .kinds import unrolled
+    from .kv_cache import PORTS
+    from .old_graph import Model
+    from .skim import MOE, Skim
+
+    for section in container.sections:
+        if section.kind != "TFLiteModel" or section.model_type and not section.model_type.endswith("prefill_decode"):
+            continue
+        model = Model(container.source, section.begin)
+        if "decode" in model.signature_names and "verify" not in model.signature_names:
+            calls = Skim(model).signatures
+            decode = calls["decode"]
+            if any(name.startswith(PORTS) and decode.graph.kind(t) == TYPE.INT8 for name, t in decode.inputs):
+                if drafter == "copy":
+                    raise Refused("Copy cannot use a file that keeps keys and values in 8 bits.")
+                raise Refused("This tool has no form for the file with a draft model: it keeps the conversation's keys and values in 8 bits.")
+            ports = dict(decode.inputs)
+            if kind := unrolled(ports, (t.text(3) or "" for t in decode.graph._tensors)):
+                raise Refused(f"This tool cannot restore the {kind} state after a wrong draft. Use the base file without drafts.")
+            experts = MOE in model.codes and any(op.code == MOE for op in decode.graph.operators)
+            vectors = any(name.startswith("prefill_") and "embeddings" in dict(call.inputs) for name, call in calls.items())
+            token_prompts = (drafter == "copy" or experts) and ("embeddings" in ports or vectors)
+            if token_prompts and needs_vectors(container):
+                raise Refused(VECTOR_PROMPTS)
+            if drafter == "copy" and experts and vectors:
+                check_inputs(experts, vectors)  # a trained draft model would be refused too
+            if drafter == "copy" and experts:
+                raise Refused("This tool has no form for the file with a draft model: it has layers with experts. Use a trained draft model instead of copy.")
+            if token_prompts:
+                lookup = any(s.kind == "TFLiteModel" and s.model_type == embedder.EMBEDDER for s in container.sections)
+                if not lookup and drafter == "copy" and vectors:
+                    raise Refused("This tool has no form for the file with a draft model: copy needs token prompts. Use a text-only base file.")
+                if not lookup:
+                    check_inputs(experts, vectors)
+            if "inkling2_loop" in section.items or not any(k.startswith("kv_cache_c_") for k in ports):
+                continue
+            if cpu:
+                raise Unusable(GPU_REQUIRED)
+            if drafter and drafter not in ("copy", "auto") and MOE in model.codes and not any(k.startswith("kv_cache_r_") for k in ports):
+                from .draft_settings import check_lfm_source
+                check_lfm_source(container.system, drafter)
+
+
+def base_history(container):
+    """The rollback limit and the context that the settings name (0 where they name none). verify needs a causal prefix."""
+    from .hand_out import DRAFTER
+
+    history = asked = 0
+    for s in container.sections:
+        if s.model_type == DRAFTER or "model_drafts" in s.items:
+            raise Refused("The file holds a draft model already. Take the file that it was made from.")
+        if s.kind == "LlmMetadataProto":
+            try:
+                asked = metadata.LlmMetadata.FromString(bytes(container.data(s))).max_num_tokens
+            except DecodeError:
+                raise Unusable("Could not read the settings in OLD. Check the file and try again.") from None
+        if s.kind == "ExecutorMetadataProto":
+            try:
+                executor = metadata.ExecutorMetadata.FromString(bytes(container.data(s)))
+            except DecodeError:
+                raise Unusable("Could not read the attention settings in OLD. Check the file and try again.") from None
+            history = executor.llm_executor_metadata.max_history_size
+            masks = executor.llm_executor_metadata.attention_mask_settings
+            if masks.attention_mask_type not in (0, 1) or masks.local_attention_mask_type not in (0, 1):
+                raise Refused("The verifier needs causal attention. Choose a language model that uses causal attention.")
+    return history, asked
 
 
 def require(ok, reason):
@@ -28,6 +167,15 @@ def require(ok, reason):
 def layout(g, sub, t, *, channel_filter=False):
     """Validate each use, even if its data buffer was compared earlier."""
     name, q = g.label(t), t.quantization
+    if ".expert_" in name and name.endswith("_codes"):
+        d = q.details if q else None
+        require(isinstance(d, tfl.BlockwiseQuantizationT) and d.zeroPoints == -1 and q.scale is None and q.zeroPoint is None
+                and 0 <= d.scales < len(sub.tensors) and d.blockSize > 0 and not q.quantizedDimension
+                and tuple(d.blockShape) == (1, 1, 1, d.blockSize), f"{name} has invalid expert scales")
+        scale = sub.tensors[d.scales]
+        require(len(t.shape) == 4 and tuple(scale.shape) == (*t.shape[:3], t.shape[-1] // d.blockSize)
+                and scale.type == TYPE.FLOAT16 and not scale.isVariable, f"{name} has the wrong expert scale shape")
+        return 0, None, None  # The scales have their own weight and byte comparison.
     axis = 3 if (channel_filter or name.endswith(".filter")) and t.type == TYPE.INT8 else 0
     if q is None:
         require(t.type in (TYPE.FLOAT32, TYPE.FLOAT16), f"{name} has no scales")
@@ -109,13 +257,15 @@ def weights(file, sizes):
     g, found, seen = file.decoder, {}, set()
     for sub in g.model.subgraphs:
         for t in sub.tensors:
-            name = t.name.decode()
+            name = t.name.decode().removeprefix("weight:")
             layer, _, role = name.rpartition(".")
             parts = [f"{layer}.{part}" for part in PARTS[role]] if role in PARTS and layer.isdigit() else [name]
             if file.passes:
                 parts = [name]
-            if parts[0] not in sizes or name.endswith("_scales"):
+            if parts[0] not in sizes or name.endswith("_scales") and ".expert_" not in name:
                 continue
+            if name == "embed":
+                require(tuple(t.shape) == sizes[name], "embed changed shape")
             block, scales, zeros = layout(g, sub, t)
             codes = g.stored(t)
             require(codes is not None, f"{name} has no stored numbers")
@@ -125,6 +275,9 @@ def weights(file, sizes):
                 continue
             seen.add(key)
             bits = BITS[t.type]
+            if role == "shared_gate" and t.shape[0] == 4:
+                require(not np.any(codes[codes.size // 4:]), "the extra rows of the gate must be zero")
+                codes = codes[:codes.size // 4]
             if role == "fade":
                 require(t.type == TYPE.FLOAT32 and codes.size == 4 * math.prod(map(int, t.shape)),
                         f"{name} needs one 32-bit float per element")
@@ -146,7 +299,8 @@ def weights(file, sizes):
                 stop = start + rows
                 end = offset + rows * cols * bits // 8
                 count = cols // block if block else 1
-                if role == "filter":
+                # A short convolution keeps all its float taps. Only linear attention can pad or quantize them.
+                if role == "filter" and f"{layer}.abc" not in sizes:
                     require(not file.passes or t.type == TYPE.FLOAT32 and tuple(t.shape) == (1, 4, cols // 4),
                             f"{name} needs four rows of 32-bit floats")
                     row = filter_rows(t, codes, scales)
@@ -253,13 +407,43 @@ def shared_weights(c):
             yield f"{j}.{role}", f"{i}.{role}"
 
 
+def compare_table(old, after, shape, power=0):
+    """Locate the original table independently, including unnamed and inline buffers."""
+    graphs = [g for g in old.helpers if g.model_type.lower() == embedder.EMBEDDER]
+    require(len(graphs) == 1 and graphs[0].signatures, "expected one token embedder in OLD")
+    graph, = graphs
+    for name in graph.signatures:
+        sub = graph.subgraph(name)
+        used = {i for op in sub.operators for i in op.inputs if i >= 0}
+        tables = [t for i, t in enumerate(sub.tensors) if i in used and t.shape is not None and tuple(t.shape) == shape and graph.stored(t) is not None]
+        require(len({graph.place(t) for t in tables}) == 1, f"expected one token table in {name}")
+        for table in tables:
+            block, scales, zeros = layout(graph, sub, table)
+            bits = BITS[table.type]
+            if block == shape[1]:
+                block, scales = 0, scales.astype("<f4").ravel()
+                if bits != 2:
+                    zeros = np.zeros(shape[0], "<i8")
+            if power:
+                scales = table_lift.raised(scales, power)
+            Rows(bits, block, graph.stored(table), scales, zeros).compare(after, "embed")
+
+
 def compare_weights(old, new, language):
+    if language.config.token_lift:
+        require(new.processor_table is not None and new.processor_table.lookup_power == language.config.token_lift[0],
+                "verify must undo the same token lift as decode")
     sizes = {k: v.shape for k, v in language.matrices.items()}
-    linear = () if isinstance(language.config, Looped) else language.config.conv_layers
+    linear = language.config.conv_layers if language.config.linear_heads and not isinstance(language.config, Looped) else ()
     for i in linear:
         for role in ("a_log", "rate"):
             sizes[f"{i}.{role}"] = (1, language.config.linear_heads)
-    before = by_role(old, language) if repacked(language) else weights(old, sizes)
+    c = language.config
+    moved = getattr(c, "decode_input", None) == "embeddings"
+    moved_prompts = getattr(c, "prefill_input", None) == "embeddings" and all("embeddings" not in new.decoder.ports(n)[0] for n in new.decoder.signatures)
+    before = by_role(old, language) if repacked(language) or moved and not c.expert_layers else weights(old, sizes)
+    if moved:
+        sizes["embed"] = c.vocab, c.hidden
     after = weights(new, sizes)
     if isinstance(language.config, Looped):
         for visit, first in shared_weights(language.config):
@@ -274,6 +458,12 @@ def compare_weights(old, new, language):
             before.setdefault(log, expected).compare(expected, log)
     for name in sizes:
         require(name in after, f"missing language weight {name}")
+        if name == "embed" and (moved or moved_prompts):
+            # Reading processor_table checks every reciprocal against the retained embedder.
+            power = new.processor_table.lookup_power if moved and new.processor_table is not None else 0
+            compare_table(old, after[name], sizes[name], power)
+            if moved:
+                continue
         if pieces := getattr(language.matrices.get(name), "pieces", None):
             compare_pieces(before, after[name], name, pieces)
         else:
@@ -298,6 +488,11 @@ def check_buffer(buf, shape, slots, reference):
     require(fits and shape == reference and buf == expected, f"ExecutorMetadata describes {name} differently from the graph. Keep OLD and report this mismatch.")
 
 
+def check_blocks(caches, old_ports):
+    for name in old_ports:
+        require(name not in caches.blocks, f"The verifier writes a draft block into OLD's {name}.")
+
+
 def executor(before, after, graph, original=None):
     a, b = (metadata.ExecutorMetadata.FromString(x).llm_executor_metadata for x in (own_axes(before), after))
     n, slots = len(a.state_buffers), graph.slots()
@@ -308,6 +503,8 @@ def executor(before, after, graph, original=None):
             if state.maximum_sequence_length == original and state.type in (metadata.StateBuffer.TYPE_GLOBAL_KEY_CACHE, metadata.StateBuffer.TYPE_GLOBAL_VALUE_CACHE):
                 state.maximum_sequence_length = slots
     require(list(a.state_buffers) == b.state_buffers[:n], "ExecutorMetadata changed OLD's state buffers or their order")
+    caches = graph.cache_layout
+    check_blocks(caches, (buf.decode_input_name for buf in a.state_buffers))
     shapes = {}
     for signature in graph.signatures:
         prefix = "prefill" if signature.startswith("prefill_") else "decode"
@@ -320,7 +517,8 @@ def executor(before, after, graph, original=None):
             for buf in b.state_buffers:
                 name = buf.decode_input_name
                 shape = tuple(graph.subgraph(signature).tensors[ports[name]].shape)
-                check_buffer(buf, shape, slots, shapes.setdefault(name, shape))
+                length = caches.lengths.get(name, slots)
+                check_buffer(buf, shape, length, shapes.setdefault(name, shape))
 
 
 def notes(file):
@@ -329,6 +527,7 @@ def notes(file):
 
 def compare_notes(old, new, path):
     g, items = new.decoder, notes(new)
+    require(old.activation_note == new.activation_note, "the GPU activation precision differs from OLD")
     sub = g.subgraph("verify")
     w = int(sub.tensors[g.ports("verify")[0]["tokens"]].shape[-1])
     names = {t.name for t in sub.tensors}
@@ -341,16 +540,29 @@ def compare_notes(old, new, path):
     paired = all(sub.tensors[o.inputs[0]].shape[-2] <= 2 for o in attention) and (split or path == "metal")
     method = "pairs" if paired else "one_operator"
     require(items.get("model_drafts") == f"{kind} {w - 1} {method}", "model_drafts disagrees with verify")
-    state = any(k.startswith(("kv_cache_r_", "kv_cache_lr_")) for k in g.ports("verify")[0])
-    backend = "gpu" if state else notes(old).get("backend_constraint")
+    state = any(k.startswith(("kv_cache_r_", "kv_cache_lr_")) or not new.passes and k.startswith("kv_cache_c_") for k in g.ports("verify")[0])
+    backend = "gpu" if state and "inkling2_loop" not in items else notes(old).get("backend_constraint")
     require(items.get("backend_constraint") == backend, "backend_constraint disagrees with the decoder")
-    return w - 1, int(sub.tensors[g.ports("verify")[1]["logits"]].shape[-1])
+    # Independently of the reader of the proof, which leaves the filling out.
+    words, decode, verify = (scores_a_row(x, name) for x, name in ((old.decoder, "decode"), (g, "decode"), (g, "verify")))
+    require(decode == verify == (words + 3) // 4 * 4, f"decode and verify need {(words + 3) // 4 * 4} scores a row for {words} words")
+    return w - 1, verify
+
+
+def scores_a_row(g, name):
+    ports = g.ports(name)[1]
+    require("logits" in ports, f"{name} gives no scores")
+    shape = g.subgraph(name).tensors[ports["logits"]].shape
+    require(shape is not None and len(shape), f"the scores of {name} have no row")
+    return int(shape[-1])
 
 
 def compare_sections(old, new, original=None):
     before, after = old.others(), new.others()
     variable = original is not None and opened(original) != original
     require(before.keys() == after.keys(), "the tokenizer or metadata sections changed")
+    if not any(key[0] == "ExecutorMetadataProto" for key in before):
+        check_blocks(new.decoder.cache_layout, old.decoder.ports("decode")[0])
     if variable:
         asked = next((metadata.LlmMetadata.FromString(data.tobytes()).max_num_tokens for (kind, *_), data in before.items() if kind == "LlmMetadataProto"), 0)
         require(new.decoder.slots() == by_itself(original, asked), "verify did not use the runtime context length")
@@ -378,13 +590,26 @@ def compare(path, new, backend, prepared):
         from .pass_file import Language
 
         old = File(path)
-        language = Language(old) if old.passes else read_lm.read(path)
+        if "inkling2_loop" in notes(old):
+            from .inkling_draft_file import Language as InklingLanguage
+            language = InklingLanguage(old)
+        else:
+            language = Language(old) if old.passes else read_lm.read(path, for_draft=True)
+        # Compare the actual raised scales as well. Regrouping projections must
+        # not cost the target an extra division on the input to a product.
         count = compare_weights(old, new, language)
+        details, extra = prepared.details, ""
+        if language.config.expert_layers:
+            from .draft_experts import memory
+            added = memory(old, new)
+            details = details | added
+            extra = (f" Added {added['added_file_bytes']:,} bytes in the file and {added['added_state_bytes']:,} in caches. "
+                     f"Verify adds {added['verify_scratch_bytes']:,} bytes of scratch state and {added['extra_output_bytes']:,} of output.")
         compare_sections(old, new, old.decoder.slots())
         drafts, vocab = compare_notes(old, new, backend)
-        packed(new, vocab, drafts)
+        packed(new, vocab, drafts, old)
     except (Refused, Unusable, DecodeError, KeyError, IndexError, ValueError) as why:
         return Line(False, f"file comparison failed. {why}")
     bindings = "executor buffers and history" if any(kind == "ExecutorMetadataProto" for kind, _ in old.others()) else "implicit caches (no executor notes)"
-    return Line(True, f"{prepared.sentence}. Compared {count} language weights with OLD by name, including codes, scales, zero points, axes and blocks. "
-                f"Checked tokenizer, LlmMetadata, {bindings}, model_drafts, minimum runtime, backend_constraint and the two small models that hand out the drafts.", prepared.details)
+    return Line(True, f"{prepared.sentence}. Compared {count} language weights with OLD, including codes, scales, zero points, axes and blocks. "
+                f"Checked tokenizer, LlmMetadata, {bindings}, model_drafts, minimum runtime, backend_constraint and the two small models that hand out the drafts.{extra}", details)

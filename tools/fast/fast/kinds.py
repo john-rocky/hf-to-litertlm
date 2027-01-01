@@ -34,6 +34,22 @@ def no_decoder(sections):
     return Refused(f"The file has no decoder that litert-lm would open: its models are {section_names(models)}, for another program, such as one for speech.")
 
 
+def unrolled(ports, tensors):
+    """Recognize the separate recurrent layouts by both state ports and projections."""
+    if not any(name.startswith("kv_cache_r_") for name in ports):
+        return None
+    names = set(tensors)
+    if {"bigram", "trigram"} <= names:
+        return "Kestrel" if "factor0" in names else "KLM"
+    for name in names:
+        layer, _, role = name.partition(".")
+        if f"kv_cache_r_{layer}" in ports:
+            if role == "beta_bias":
+                return "TinyNX"
+            if role == "forget" and f"{layer}.output_gate" in names:
+                return "Bailing"
+
+
 def check_notes(sections):
     """Raises Refused where the runtime has no notes about the model: it does not open such a file, so a new one could not be tested."""
     if not any(s.kind == "LlmMetadataProto" for s in sections):

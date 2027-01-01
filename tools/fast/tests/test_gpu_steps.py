@@ -15,7 +15,7 @@ HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE.parent), str(HERE)]
 import gpu_steps
 import test_nemotron_experts as fixture
-from fast import decoder, forms, metadata, model, moe_layer, pack, read_hf, read_lm, text_inputs
+from fast import accounted, decoder, forms, metadata, model, moe_layer, pack, read_hf, read_lm, text_inputs
 from fast.check_expert_weights import tables_by_layer
 from fast.check_experts import is_moe
 from fast.check_file import File
@@ -111,8 +111,11 @@ class Graphs(unittest.TestCase):
                 inputs[0] = op(g, OP.MUL, [inputs[0], g.integers([0])], [1], INT32)
             return op(g, kind, inputs, *args, **kw)
 
-        with patch.object(Graph, "op", wrong), self.assertRaises(Differs):
-            fixture.proof(*choose(config(3, 2), (TOKENS,)))
+        with patch.object(Graph, "op", wrong):
+            with self.assertRaisesRegex(Refused, "outside the token lookup"):
+                fixture.proof(*choose(config(3, 2), (TOKENS,)))
+            with patch.object(accounted, "_token_numbers"), self.assertRaises(Differs):  # the numbers show it too
+                fixture.proof(*choose(config(3, 2), (TOKENS,)))
 
     def test_router_faults(self):
         write = moe_layer.write

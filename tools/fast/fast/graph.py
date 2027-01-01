@@ -150,9 +150,28 @@ class Graph:
 
     # Operators
 
+    def literal_shape(self, x, shape):
+        """Share the bytes without changing the shape at other uses."""
+        y = self.tensor(shape, self.types[x])
+        self.sub.tensors[y].buffer = self.sub.tensors[x].buffer
+        return y
+
     def op(self, code, inputs, shape, type=FLOAT32, options=None, version=None):
+        inputs = list(inputs)
+        # The GPU broadcasts two constants only when both have the rank of the result.
+        if code in ARITHMETIC and all(x >= 0 and self.sub.tensors[x].buffer for x in inputs):
+            for i, x in enumerate(inputs):
+                missing = len(shape) - len(self.shapes[x])
+                if missing > 0:
+                    inputs[i] = self.literal_shape(x, [1] * missing + self.shapes[x])
+        if code == OP.SELECT_V2:
+            for i in (1, 2):
+                x = inputs[i]
+                dims = self.shapes[x]
+                if self.sub.tensors[x].buffer and len(dims) > 1 and math.prod(dims) == 1 and dims != list(shape):
+                    inputs[i] = self.literal_shape(x, [])
         y = self.tensor(shape, type)
-        o = filled(tfl.OperatorT(), opcodeIndex=self.model.code(code, version), inputs=list(inputs), outputs=[y])
+        o = filled(tfl.OperatorT(), opcodeIndex=self.model.code(code, version), inputs=inputs, outputs=[y])
         if options is None and code in DEFAULT_OPTIONS:
             options = DEFAULT_OPTIONS[code]()
         if options is not None:
@@ -245,11 +264,11 @@ class Graph:
 
 
 def encoded(attributes):
-    """Composite attributes in the FlexBuffers format. A Python bool, int or float decides the stored type."""
+    """Composite attributes in the FlexBuffers format. The Python type decides the stored type."""
     b = flexbuffers.Builder()
     with b.Map():
         for name, value in attributes.items():
-            {bool: b.Bool, int: b.Int, float: b.Float}[type(value)](name, value)
+            {bool: b.Bool, int: b.Int, float: b.Float, str: b.String}[type(value)](name, value)
     return bytes(b.Finish())
 
 

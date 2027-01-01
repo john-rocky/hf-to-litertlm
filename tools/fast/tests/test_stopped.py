@@ -33,6 +33,14 @@ class Stopped(unittest.TestCase):
     def setUp(self):
         self.gone = subprocess.CompletedProcess([], 1, "", GONE)
 
+    def test_a_machine_without_a_gpu(self):
+        """A driver that computes on the CPU says nothing about a GPU, in `test` as when the file is opened."""
+        from fast.check_stopped import reason
+        line = "I0000 environment.cc:565] Selected adapter: {}, arch=a, vendor=x, backend=Vulkan, adapterType={}\nMax buffer size for this GPU is 1 byte"
+        said = reason(1, line.format("llvmpipe (LLVM 20.1.2, 256 bits)", "CPU / Software"), "", gpu=True)
+        self.assertIn("found no GPU here and tried llvmpipe (LLVM 20.1.2, 256 bits)", said)
+        self.assertIn("this machine's GPU", reason(1, line.format("Apple M4 Max", "Integrated GPU"), "", gpu=True))
+
     def test_words(self):
         self.assertTrue(was_stopped(1, GONE))
         self.assertFalse(was_stopped(0, GONE))
@@ -228,10 +236,12 @@ class Stopped(unittest.TestCase):
                 line = check_answers.cpu_answers(mock.Mock(), mock.Mock(), 512, 1)
             self.assertFalse(line.details["finished"])
             self.assertIn(words, line.sentence)
-            with (mock.patch.object(check_original, "File", return_value=mock.Mock(mamba_fault=lambda: "")),
+            with (mock.patch.object(check_original, "File", return_value=mock.Mock(mamba_fault=lambda: "", **{"decoder.subgraph.return_value.tensors": [], "decoder.signatures": []})),
+                  mock.patch.object(check_original.cpu_budget, "checking", return_value=nullcontext(1)),
                   mock.patch.object(check_original, "compare_with_original", side_effect=error)):
                 original = mock.MagicMock()
-                _, line = next(check_original.ends_told(check_original.checks("file", None, original, 1)))
+                original.config.hybrid = original.config.inkling = None
+                _, line = next(check_original.ends_told(check_original.checks("file", mock.Mock(), original, 1)))
             self.assertFalse(line.details["finished"])
             self.assertIn(words, line.sentence)
 
@@ -498,6 +508,17 @@ class FromOutside(unittest.TestCase):
         self.assertEqual((found["exit"], found["why_not"]), (128 + number, "The tool was stopped from outside."))
         report.unlink()
         return text, found, sorted(path.name for path in self.folder.iterdir())
+
+    def test_while_an_object_is_cleared_away(self):
+        """Python drops an exception there. The stop must still end the command."""
+        text = ("import signal, sys, time\nfrom fast import interrupted\n"
+                "class Gone:\n    def __del__(self):\n        signal.raise_signal(int(sys.argv[1]))\n        time.sleep(0.01)\n"
+                "interrupted.listen()\nx = Gone()\ndel x\nfor _ in range(500):\n    time.sleep(0.01)\nprint('it went on')\n")
+        for number in SIGNALS:
+            with self.subTest(signal=number.name):
+                own = lambda: [signal.signal(s, signal.SIG_DFL if s != signal.SIGINT else signal.default_int_handler) for s in SIGNALS]
+                done = subprocess.run([sys.executable, "-B", "-c", text, str(int(number))], cwd=HERE.parent, capture_output=True, text=True, preexec_fn=own)
+                self.assertEqual((done.returncode, done.stdout, done.stderr), (128 + number, "", ""))
 
     def test_during_the_test(self):
         """Nothing is known about the new file then, so it is not called NEW.failed."""

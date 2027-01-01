@@ -227,9 +227,9 @@ def no_choice(g, make):
     g.graph.operators.remove(g.first(OP.SELECT_V2))
 
 
-def add_port(g, name):
+def add_port(g, name, dtype=TYPE.BOOL):
     port = tfl.TensorMapT()
-    port.name, port.tensorIndex = name.encode(), g.tensor(MASK, TYPE.BOOL)
+    port.name, port.tensorIndex = name.encode(), g.tensor(MASK, dtype)
     g.signature.inputs.append(port)
     g.graph.inputs = [*g.graph.inputs, port.tensorIndex]
     return port.tensorIndex
@@ -377,22 +377,27 @@ right("an attention right behind the cache needs no word", lambda g: g.tell(ATTE
 right("a product right behind the cache needs no word", lambda g: g.tell(PRODUCT, rhs_cache_update=None), "products")
 case("a cache in another order", {"cache_order": REFUSED, "cache_readers": WRONG}, lambda g: through(
     g, PRODUCT, 1, OP.MUL, g.tensor([1], values=[1]), KEYS), "products")
-case("the cache as it was, multiplied", {"cache_order": REFUSED, "cache_readers": WRONG}, lambda g: g.give(
+case("the cache as it was, multiplied", {"cache_order": REFUSED, "cache_readers": WRONG, "states": REFUSED}, lambda g: g.give(
     PRODUCT, g.first(PRODUCT).inputs[0], g.add(g.first(PRODUCT), OP.MUL, [g.port("kv_cache_k_0"), g.tensor([1], values=[1])], KEYS, TYPE.FLOAT32),
     old_range(g)), "products")
 case("an ordinary product with the cache", {"cache_readers": REFUSED, "every_output_read": OTHER}, lambda g: behind(
     g, 0, lambda o, x, s: g.add(o, OP.BATCH_MATMUL, g.first(PRODUCT).inputs[:2], s, TYPE.FLOAT32)), "products")
 right("a result that nobody reads", lambda g: g.add(g.first(PRODUCT), OP.NEG, [g.first(PRODUCT).inputs[1]], KEYS, TYPE.FLOAT32), "products")
 right("a cache that keeps its shape", lambda g: through(g, PRODUCT, 1, OP.RESHAPE, KEYS, KEYS), "products")
+case("a state changed in place without the port of the live slots", {"states": REFUSED, "live_range": UNREAD}, lambda g: g.port("param_tensor", "live_slots"))
+case("ordinary recurrent state beside an in-place cache", {"states": REFUSED}, lambda g: g.add(
+    g.graph.operators[-1], OP.MUL, [add_port(g, "kv_cache_r_3", TYPE.FLOAT32), g.tensor([], values=[2])],
+    MASK, TYPE.FLOAT32, tfl.BuiltinOptions.MulOptions, tfl.MulOptionsT()))
 right("a cache only read", lambda g: g.give(PRODUCT, g.first(PRODUCT).inputs[0], g.port("kv_cache_k_0", "kv_cache_k_9"), old_range(g)), "products")
 case("a product that does not know the cache", {"cache_order": REFUSED},
      lambda g: (g.connect(PRODUCT, 1, g.port("kv_cache_k_0")), g.tell(PRODUCT, rhs_cache_update=None)), "products")
-right("a cache in 8 bits", lambda g: (eight_bits(g, ATTENTION, 1), eight_bits(g, ATTENTION, 2), g.tell(ATTENTION, from_cache_update=False)))
+# Only the readers of these two are in 8 bits. test_kv_cache.py holds whole caches in 8 bits against the same conditions.
+case("a cache that only its reader takes in 8 bits", {"cache_scale": WRONG}, lambda g: (eight_bits(g, ATTENTION, 1), eight_bits(g, ATTENTION, 2), g.tell(ATTENTION, from_cache_update=False)))
 right("a product in 8 bits", lambda g: (g.connect(PRODUCT, 1, g.port("kv_cache_k_0")), g.tell(PRODUCT, rhs_cache_update=None, scale=0.5)), "products")
 case("a window under is_causal", {"causal_mask": WRONG}, lambda g: under(g, OP.LOGICAL_AND, TYPE.BOOL))
 right("a window of numbers under is_causal", lambda g: under(g, OP.ADD, TYPE.FLOAT32))
 right("a window for one token without the slots in use", lambda g: (under(g, OP.LOGICAL_AND, TYPE.BOOL), without_range(g)))
-right("a window over a cache of 8 bits", lambda g: (under(g, OP.LOGICAL_AND, TYPE.BOOL), eight_bits(g, ATTENTION, 1), eight_bits(g, ATTENTION, 2)))
+case("a window over a cache that only its reader takes in 8 bits", {"cache_scale": WRONG}, lambda g: (under(g, OP.LOGICAL_AND, TYPE.BOOL), eight_bits(g, ATTENTION, 1), eight_bits(g, ATTENTION, 2)))
 case("a causal prompt without the slots in use", {"causal_mask": WRONG}, without_range, signature="prefill_4")
 right("such a prompt with wide heads", without_range, signature="prefill_4", head_dim=256)
 right("such a prompt that reads its mask", lambda g: (without_range(g), g.tell(ATTENTION, is_causal=False)), signature="prefill_4")
@@ -431,11 +436,31 @@ case("a reshape of a constant", {"constant_inputs": REFUSED},
      lambda g: reshaped(g, g.graph.operators[-1], g.tensor([1], values=[1]), [1, 1]))
 right("a sum of two constants", lambda g: g.add(g.graph.operators[-1], OP.ADD, [g.tensor([1], values=[1]), g.tensor([1], values=[2])],
                                                 [1], TYPE.FLOAT32, tfl.BuiltinOptions.AddOptions, tfl.AddOptionsT()))
+case("a product of a constant and a number without axes", {"constant_inputs": REFUSED},
+     lambda g: g.add(g.graph.operators[-1], OP.MUL, [g.tensor([1, 2], values=[1, 1]), g.tensor([], values=[2])],
+                     [1, 2], TYPE.FLOAT32, tfl.BuiltinOptions.MulOptions, tfl.MulOptionsT()))
+right("a constant times a number with matching rank",
+      lambda g: g.add(g.graph.operators[-1], OP.MUL, [g.tensor([1, 1, 2], values=[1, 1]), g.tensor([1, 1, 1], values=[2])],
+                      [1, 1, 2], TYPE.FLOAT32, tfl.BuiltinOptions.MulOptions, tfl.MulOptionsT()))
 right("two constants joined", lambda g: g.add(g.graph.operators[-1], OP.CONCATENATION, [g.tensor([1], values=[1]), g.tensor([1], values=[2])],
                                               [2], TYPE.FLOAT32, tfl.BuiltinOptions.ConcatenationOptions, tfl.ConcatenationOptionsT()))
 case("a product with a computed number without dimensions", {"scalar_arithmetic": REFUSED}, lambda g: with_scalar(g, OP.MUL, "MulOptions"))
 case("a sum with a computed number without dimensions", {"scalar_arithmetic": REFUSED}, lambda g: with_scalar(g, OP.ADD, "AddOptions"))
 right("a choice with a computed number without dimensions as the second value", scalar_choice)
+
+
+def choice(g, shape, reverse=False):
+    pair = [g.tensor(shape, values=np.ones(shape)), g.tensor([1, 2, 4], values=np.ones(8))]
+    condition = g.tensor([1, 2, 1], TYPE.BOOL, [True, False])
+    g.add(g.graph.operators[-1], OP.SELECT_V2, [condition, *(pair[::-1] if reverse else pair)],
+          [1, 2, 4], TYPE.FLOAT32, tfl.BuiltinOptions.SelectV2Options, tfl.SelectV2OptionsT())
+
+case("a repeated vector", {"select_shape": REFUSED}, lambda g: choice(g, [4]))
+case("a repeated marker row", {"select_shape": REFUSED}, lambda g: choice(g, [1, 1, 4]))
+case("a repeated zero with axes", {"select_shape": REFUSED}, lambda g: choice(g, [1, 1, 1], True))
+right("a scalar choice", lambda g: choice(g, []))
+right("a choice with one axis of one", lambda g: choice(g, [1]))
+right("a repeated condition over two complete values", lambda g: choice(g, [1, 2, 4]))
 
 
 def beside(g, shape, number=OP.ADD, type=TYPE.INT32, result=None):
@@ -458,6 +483,18 @@ case("a number less itself", {"same_input": REFUSED}, lambda g: g.add(
     g.graph.operators[-1], OP.SUB, [g.port("input_pos")] * 2, [1], TYPE.INT32, tfl.BuiltinOptions.SubOptions, tfl.SubOptionsT()))
 right("a number times itself", lambda g: g.add(
     g.graph.operators[-1], OP.MUL, [g.port("input_pos")] * 2, [1], TYPE.INT32, tfl.BuiltinOptions.MulOptions, tfl.MulOptionsT()))
+def widened(g):
+    """Rows of a table of the file in 16 bits, which a DEQUANTIZE makes 32 bits of."""
+    table = g.add(g.graph.operators[-1], OP.DEQUANTIZE, [g.tensor([4096, 1], TYPE.FLOAT16, np.zeros((4096, 1)))], [4096, 1], FLOAT32)
+    g.add(g.graph.operators[-1], OP.GATHER, [table, g.port("input_pos")], [1, 1], FLOAT32)
+
+
+right("rows of a table in FLOAT16", widened)
+case("a computed table", {"computed_table": REFUSED}, lambda g: g.add(
+    g.graph.operators[-1], OP.EMBEDDING_LOOKUP, [g.tensor([1], INT32, [0]), add_port(g, "pixels", FLOAT32)], MASK, FLOAT32))
+case("a fixed selection matrix on the left", {"left_matrix": REFUSED}, lambda g: g.add(
+    g.graph.operators[-1], OP.BATCH_MATMUL, [g.tensor([1, 1, 1, 1], FLOAT32, [1]), add_port(g, "pixels", FLOAT32)], MASK, FLOAT32))
+
 case("a table of words in 16 bits", {"word_table": REFUSED}, lambda g: g.add(
     g.graph.operators[-1], OP.EMBEDDING_LOOKUP, [g.port("input_pos"), g.tensor([48, 8], TYPE.FLOAT16, np.zeros(384))], [1, 8], TYPE.FLOAT32))
 
@@ -471,6 +508,17 @@ def block_matrix(g, columns):
     q.details.scales = g.tensor([4, columns // 32], TYPE.FLOAT16, np.ones(4 * (columns // 32)))
 
 
+def residual(g, left):
+    a = g.tensor([1, 64], values=np.ones(64))
+    b = g.first(NORM).outputs[0]
+    options = tfl.BatchMatMulOptionsT()
+    options.adjY = True
+    g.add(g.graph.operators[-1], OP.BATCH_MATMUL, [a, b] if left else [b, a], [1, 1, 1], TYPE.FLOAT32,
+          tfl.BuiltinOptions.BatchMatMulOptions, options)
+
+
+case("a fixed query times computed blocks", {"left_matrix": REFUSED}, lambda g: residual(g, True))
+right("computed blocks times a fixed query", lambda g: residual(g, False))
 case("a single block per row", {"one_block": REFUSED}, lambda g: block_matrix(g, 32))
 right("two blocks per row", lambda g: block_matrix(g, 64))
 case("a number without a shape", {"written_shape": UNREAD}, lose_a_shape)
@@ -500,10 +548,39 @@ case("a table for the usual length", {"table_rows": UNREAD}, lambda g: shorten_t
 
 
 class Contract(unittest.TestCase):
+    def test_choice_of_integer_zero(self):
+        g, shape = ModelMaker().graph("main"), [1, 1, 1, 8]
+        zero = g.constant([0], [1]*4, INT32)
+        g.select(g.tensor(shape, TYPE.BOOL), g.constant(range(8), shape, INT32), zero)
+        self.assertEqual(g.shapes[g.sub.operators[-1].inputs[2]], [])
+
+    def test_constant_product_keeps_shared_scalar(self):
+        g = ModelMaker().graph("main")
+        x = g.tensor([1, 1, 8], name="x")
+        two, row = g.number(2), g.constant(range(8), [1, 1, 8])
+        a, b = g.multiply(row, two), g.multiply(x, two)
+        g.model.signature(g, {"x": x}, {"y": g.add(a, b)})
+        graph = Model(Source(g.model.serialize())).signature("main").graph
+        product, scaled, _ = graph.operators
+        self.assertEqual(product.inputs[1].shape, (1, 1, 1))
+        self.assertEqual(scaled.inputs[1].shape, ())
+        self.assertEqual(product.inputs[1].values().item(), 2)
+        self.assertEqual(product.inputs[1].place, scaled.inputs[1].place)
+
     def test_one_block_names_the_matrix(self):
         g = Graph()
         block_matrix(g, 32)
         self.assertTrue(any(b.check == "one_block" and "single_block_weight" in b.text for b in g.breaks()))
+
+    def test_long_draft_texture(self):
+        from dataclasses import replace
+        from tests.test_drafted import DFLASH, LANGUAGE, made
+
+        draft = replace(DFLASH, config=replace(DFLASH.config, kv_heads=2))
+        model = lambda n: Model(Source(made(replace(LANGUAGE, cache=n), draft, prompts=(8,))))
+        notes = lambda n: [f.text for f in contract.gpu_inputs([(model(n), "")]) if f.check == "texture"]
+        self.assertFalse(notes(8192))
+        self.assertIn(" x 65540 texture", notes(131072)[0])
 
     def test_batch_of_a_shorter_list(self):
         for result in ([1, 3, 4], [1, 1, 3, 4]):
@@ -549,7 +626,7 @@ class Contract(unittest.TestCase):
 
     def test_every_condition_has_a_case(self):
         names = set(re.findall(r'yield "(\w+)"', inspect.getsource(contract)))
-        self.assertEqual(names, {check for found, *_ in CASES.values() for check in found})
+        self.assertEqual(names - {"texture"} | {"cache_scale"}, {check for found, *_ in CASES.values() for check in found})  # kv_cache.py checks the scales of a cache, and test_textures.py has the tall products
 
 
 if __name__ == "__main__":

@@ -10,6 +10,8 @@ For this model it took 7.5 hours on a shared NVIDIA A100 (LiteRT-LM 0.21.0, Dece
 
 It needs the original model, by its name on Hugging Face or as a folder, and room for that download, two files and one in the making. It says how much disk, memory and time it expects as it goes.
 
+It takes models and files for text alone. Give the new file, and the report of `--json`, names that do not exist yet.
+
 ## What it does
 
 1. It writes a careful 4-bit file and checks it. This file is the yardstick. When plain rounding loses answers, as with this model, it writes the file again with rounding by text, which takes longer.
@@ -33,7 +35,7 @@ Try three forms at most for one model, even across runs. With more, the winner l
 | `--first 2` | asks only the first questions of each set. That can show a loss, but it cannot qualify a smaller file |
 | `--kv-cache int8` | stores what the model remembers of the chat in 8 bits, in every file that it writes, but not in the one from `--from`: [what that saves and costs](MEMORY.md) |
 | `--keep-all` | keeps the files that were dropped |
-| `--json report.json` | writes the decision, all measurements and the reasons into a file |
+| `--json report.json` | writes the decision, the measurements and the reasons into a file |
 
 ## If it stops
 

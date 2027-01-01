@@ -29,8 +29,8 @@ from tests.test_original import write_original
 class Graphs(unittest.TestCase):
     def test_graph_bytes(self):
         for c, d, digest in (
-            (LANGUAGE, DSPARK, "994a7e7497be3f6578aef4de5ac3c396118f524c8869d0aa42fc91fe8d22e522"),
-            (LANGUAGE, DFLASH, "d41483fcbd4da291571120121ae23c06e30b568b05a25d5a1cefc6a6fa00d8ac"),
+            (LANGUAGE, DSPARK, "1e7732c995895b3d3041f6d70837f9c246e3cfe74ca7e2f401ab298e1b5c08eb"),
+            (LANGUAGE, DFLASH, "1d344a8de8236d89b38f19004f68df5ad0d2c463f28112681c6466509606ed44"),
             (LOOK, layer(LOOK, False), "d807dd6cabf93339d8e2ea15667231452067fba5ad37f0df23e11b4d418d6930"),
         ):
             self.assertEqual(hashlib.sha256(made(c, d)).hexdigest(), digest)
@@ -157,6 +157,10 @@ class Models(Folder):
         file, graph = self.file(old, chosen, small, "safe")
         line = check_draft_range.compare(file, tokens, report)
         self.assertTrue(line.passed, line)
+        if d.kind == "dflash2":
+            self.assertGreater(report["sample_state_sum"], 65504)
+            self.assertGreater(report["largest_norm_sum"], 65504)
+            self.assertIn("need 32 bits", line.sentence)
         self.assertEqual(report["same"], report["drafts"])
         bad, _ = self.file(old, d, added, "large")
         forced = report | dict(state=1, norms=1)

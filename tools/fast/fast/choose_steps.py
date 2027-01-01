@@ -20,7 +20,7 @@ from . import __version__, interrupted, progress
 from .check import _own_process
 from .errors import Unusable
 from .names import failed_name, waiting_name
-from .pack import give_name
+from .publish import is_still, staging_directory
 from .report import tool
 
 FAST = Path(__file__).resolve().parents[1] / "fast.py"
@@ -109,7 +109,8 @@ class Work:
         header = {"format": 1, "arguments": arguments, "machine": machine, **self.versions}
         if self.path.is_symlink():
             raise Unusable(f"Give a work folder without a link at {self.path}.")
-        if self.path.exists():
+        self.record = self.path.lstat() if self.path.exists() else None
+        if self.record:
             self.data = read_json(self.path)
             if self.data.get("gpu_refused") and arguments.get("cpu") and not self.data["published"]:
                 if self.data["run"] == header | {"arguments": arguments | {"cpu": False}}:
@@ -140,10 +141,18 @@ class Work:
     def save(self):
         if hasattr(self, "started"):
             self.data["seconds"] = self.elapsed()
-        with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=self.folder, prefix=".journal-", delete=False) as out:
-            json.dump(self.data, out, indent=1)
-            flush(out)
-        os.replace(out.name, self.path)
+        with staging_directory(self.path, prefix=".journal-") as (folder, install):
+            temporary = Path(folder) / "record"
+            with temporary.open("x", encoding="utf-8") as out:
+                json.dump(self.data, out, indent=1)
+                flush(out)
+            if self.record is None:
+                install(temporary)
+            elif is_still(self.record, self.path):
+                os.replace(temporary, self.path)
+            else:
+                raise Unusable(f"The record in {self.folder} changed during this run. Check it before continuing.")
+        self.record = self.path.lstat()
         sync_folder(self.folder)
 
     def elapsed(self):
@@ -218,21 +227,21 @@ class Work:
             if source and self.digest(target) != expected or report and read_json(target) != report:
                 raise Unusable(f"The inputs changed after {target} was delivered, so choose a new result name.")
             return
-        with tempfile.NamedTemporaryFile(dir=target.parent, prefix=".choose-", delete_on_close=False) as out:
-            temporary = Path(out.name)
-            if source:
-                with source.open("rb") as given:
-                    shutil.copyfileobj(given, out, 1024 * 1024)
-            else:
-                out.write(json.dumps(report, indent=1).encode())
-            flush(out)
-            out.close()
+        with staging_directory(target, prefix=".choose-") as (folder, install):
+            temporary = Path(folder) / "copy"
+            with temporary.open("xb") as out:
+                if source:
+                    with source.open("rb") as given:
+                        shutil.copyfileobj(given, out, 1024 * 1024)
+                else:
+                    out.write(json.dumps(report, indent=1).encode())
+                flush(out)
             digest = self.digest(temporary)
             if source and (digest != expected or self.digest(source) != expected):
                 raise Unusable(f"The copy of {source} changed before it was complete. Check the file and repeat the command.")
             self.data["published"][str(target)] = {"id": identity(temporary), "sha256": digest}
             self.save()
-            give_name(temporary, target)
+            install(temporary)
             sync_folder(target.parent)
 
     def step(self, key, words, inputs=(), output="report.json"):
@@ -395,7 +404,17 @@ def finished(kind, code, data, entry, model):
         return bool(data.get("why_not")) and data.get("form_refused", True)
     if code == 3:
         return True
-    test = data.get("test", {})
+    test = data.get("test")
+    coverage = data.get("coverage", {})
+    if not isinstance(test, dict) or not isinstance(test.get("passed"), bool) or not test.get("finished", True):
+        return False
+    if not isinstance(coverage, dict) or coverage.get("status") == "unfinished":
+        return False
+    checks = test.get("checks", [])
+    if not isinstance(checks, list) or not all(isinstance(c, dict) and c.get("finished", True) for c in checks):
+        return False
     if code == 1:
-        return all(check.get("finished", True) for check in test.get("checks", []))
-    return code == 0 and str(model) in entry["outputs"] and test.get("passed", True)
+        return True
+    return (code == 0 and str(model) in entry["outputs"] and test["passed"]
+            and coverage.get("status", "passed") == "passed"
+            and all(c.get("passed") is True or c.get("status") in ("not run", "inconclusive") for c in checks))

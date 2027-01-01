@@ -6,7 +6,6 @@ and undo the change on the output. Check the intermediate in the walk.
 """
 import copy
 from collections import Counter, defaultdict
-from contextlib import contextmanager
 from functools import cached_property
 from math import frexp
 from types import SimpleNamespace
@@ -17,7 +16,6 @@ from litert_lm_builder import tflite_schema_py_generated as tfl
 from . import precision
 from .errors import Refused
 from .fields import Graph, open_graph
-from .old_graph import Model
 from .regraph import Pieces, listed, read_tables, written
 
 TYPE, OP = tfl.TensorType, tfl.BuiltinOperator
@@ -139,14 +137,24 @@ def readers(graph, sub, i):
         found.append((name, op))
     if not found or i in listed(sub.inputs) or i in listed(sub.outputs):
         raise Unsafe("A matrix with small scales is a port of its graph or has no reader.")
+    # The look-ahead layer reads candidates from the very head that scored
+    # the verifier tokens. Both uses must undo the product's lift.
     if len({name for name, _ in found}) != 1:
-        raise Unsafe("Two kinds of operators read the same matrix with small scales.")
+        if not (sub.name == b"verify" and sub.tensors[i].name == b"head" and found[0][0] == PRODUCT
+                and any(t.name == b"look.h" for t in sub.tensors)):
+            raise Unsafe("Two kinds of operators read the same matrix with small scales.")
+        for kind, op in found:
+            if kind == LOOKUP:
+                ids, out = sub.tensors[op.inputs[0]], sub.tensors[op.outputs[0]]
+                if len(op.inputs) != 2 or ids.type != TYPE.INT32 or list(out.shape) != [*ids.shape, sub.tensors[i].shape[1]]:
+                    raise Unsafe("The look-ahead layer cannot select one output row per token.")
     return found
 
 
 class Lifts:
-    def __init__(self, graph):
+    def __init__(self, graph, *, measure_lookup=None):
         self.graph, self.model = graph, read_tables(graph)
+        self.measure_lookup, self.least = measure_lookup, None
         self.changes, self.added = {}, defaultdict(Counter)
         seen, self.rows = {}, 0
         self.blocks, self.by_row, self.factors = {}, {}, {}
@@ -180,16 +188,21 @@ class Lifts:
             else:
                 result = self._power(t, s, block, sub, i)
                 seen[p] = layout, s, result
+            if p.at == self.measure_lookup and self.least is not None:
+                if readers(graph, sub, i)[0][0] != LOOKUP:
+                    raise Unsafe("The token buffer has a reader other than the lookup.")
             if result is None:
                 continue
             k, raised, factors = result
-            for kind, op in readers(graph, sub, i):
-                if shared.setdefault(p, kind) != kind:
-                    raise Unsafe("Two kinds of operators read the same stored matrix with small scales.")
+            uses = readers(graph, sub, i)
+            if shared.setdefault(p, uses[0][0]) != uses[0][0]:
+                raise Unsafe("Two kinds of operators read the same stored matrix with small scales.")
+            for kind, op in uses:
                 if kind == PRODUCT and k > MAX_PRODUCT_POWER:
                     out = sub.tensors[op.outputs[0]]
                     if block or k != ROW_POWER or not len(listed(out.shape)) or out.shape[-1] != len(s):
                         raise Unsafe(f"A matrix product needs a factor of 2^{k} and cannot divide its result by row.")
+                if factors is not None:
                     self.factors[op] = factors
                 self.changes[op] = k
             if block is None:
@@ -207,6 +220,10 @@ class Lifts:
             return None
         self.rows += int(low.any(1).sum())
         least = float(s[rows][low].min())
+        if place(self.graph, t).at == self.measure_lookup:
+            # The processor graph stays intact. The decoder checks and packs this table itself.
+            self.least = least
+            return None
         # frexp gives an exponent one above the power of the leading bit, even just below a power of two.
         k = -13 - frexp(least)[1]
         if not least or k > 28:
@@ -280,8 +297,10 @@ class Lifts:
                 continue
             line, factors, inputs = [], {}, {}
 
-            def step(source, target, value):
+            def step(source, target, value, ids=None):
                 data = np.asarray(value, "<f4")
+                if ids is not None:
+                    data = data[:, None]
                 key = data.shape, data.tobytes()
                 minimum = not data.ndim and value == REACH
                 if key not in cells:
@@ -291,8 +310,19 @@ class Lifts:
                     t.name, t.buffer, t.hasRank, t.shape = PREFIX + b"factor_%d" % cells[key], cells[key], True, np.array(data.shape, "<i4")
                     factors[key] = len(sub.tensors)
                     sub.tensors.append(t)
+                factor = factors[key]
+                if ids is not None:
+                    # Select one reciprocal per candidate, without copying the output matrix.
+                    pick = tfl.OperatorT()
+                    pick.opcodeIndex = self._code(OP.EMBEDDING_LOOKUP)
+                    pick.inputs = np.array([ids, factor], "<i4")
+                    factor = intermediate(source)
+                    sub.tensors[factor].shape = np.array([*sub.tensors[ids].shape, 1], "<i4")
+                    pick.outputs = np.array([factor], "<i4")
+                    line.append(pick)
+                    self.added[sub][LOOKUP] += 1
                 op = tfl.OperatorT()
-                op.inputs, op.outputs = np.array([source, factors[key]], "<i4"), np.array([target], "<i4")
+                op.inputs, op.outputs = np.array([source, factor], "<i4"), np.array([target], "<i4")
                 op.opcodeIndex = self._code(OP.MINIMUM if minimum else OP.MUL)
                 options = "MaximumMinimumOptions" if minimum else "MulOptions"
                 op.builtinOptionsType, op.builtinOptions = getattr(tfl.BuiltinOptions, options), getattr(tfl, options + "T")()
@@ -316,7 +346,8 @@ class Lifts:
                     out = int(op.outputs[0])
                     here = intermediate(out)
                     op.outputs = np.array([here], "<i4")
-                    step(here, out, self.factors[op])
+                    ids = op.inputs[0] if self.graph.codes[op.opcodeIndex] == LOOKUP else None
+                    step(here, out, self.factors[op], ids)
                 elif self.graph.codes[op.opcodeIndex] == PRODUCT:
                     x = int(op.inputs[0])
                     if (x, k) not in inputs:
@@ -362,17 +393,9 @@ def already_lifted(model):
     return any(t.text(3).startswith(PREFIX.decode()) for g in model._subgraphs for t in g.tables(0))
 
 
-@contextmanager
-def named_as_the_reason(container):
-    """The command draft reads a decoder without factors. Where it fails on one that has them, it says so and names the way that works."""
-    try:
-        yield
-    except Refused:
-        decoder = next((s for s in container.sections if s.kind == "TFLiteModel" and str(s.model_type).endswith("prefill_decode")), None)
-        if decoder is None or not already_lifted(Model(container.source, decoder.begin)):
-            raise
-        raise Refused("The command file raised the small scales of OLD for 16-bit floats, and draft cannot read such a file. "
-                      "Write the language model from its original with the command model, then run draft on that file.") from None
+def draft_fact(section):
+    sums = " with 32-bit sums" if section.items.get(precision.NOTE) == precision.NOTES[precision.ACCUM] else ""
+    return f"Draft restores the original scales and raises small ones with matching factors in the combined graph, keeping 16-bit activations{sums}."
 
 
 def inspect(container, decoder):

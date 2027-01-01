@@ -69,3 +69,14 @@ BEHIND_MARK = """\
 BEHIND_ANSWER = "{%%- set cut_at = %s -%%}{%%- set messages = messages + [dict(role='user', content=%s)] -%%}"
 CALL_NAME = "((messages | last).tool_calls[0].function | default((messages | last).tool_calls[0])).name"
 BEHIND_CALL = "{%%- set cut_at = %s -%%}{%%- set messages = messages + [dict(role='tool', name=" + CALL_NAME + ", content=%s)] -%%}"
+
+
+def keep_media(template):
+    """Some authors accept both text and lists. Keep the whole list when it carries a picture."""
+    words = FRONT[FRONT.index("{%- set words ="):]
+    media = words.replace("emitted=false", "emitted=false, media=false")
+    media = media.replace("{%- elif part.type == 'tool_response' -%}", """{%- elif part.type in ['image', 'image_url', 'video', 'audio'] -%}
+                {%- set words.media = true -%}
+            {%- elif part.type == 'tool_response' -%}""")
+    media = media.replace("content=words.text", "content=(message.content if words.media else words.text)")
+    return template.replace(words, media, 1)

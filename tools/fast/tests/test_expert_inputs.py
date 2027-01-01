@@ -223,7 +223,7 @@ class Experts(Folder):
         self.pieces = self.pieces[:, :32]
         file = Container(self.write("mixture"))
         found = {s.kind: hashlib.sha256(file.data(s)).hexdigest() for s in file.sections if s.kind.startswith("TFLite")}
-        self.assertEqual(found, {"TFLiteModel": "31ace1765014de11808cfeccbd61a3b9fb2b6365353b1165f2132011b4a00e98",
+        self.assertEqual(found, {"TFLiteModel": "8260713e60d0673e899c5d039a606ee956aa2e7ab1d7d38d9cab5cde19df9de8",
                                  "TFLiteWeights": "2eb2ad98f351761e676b3d85b7c27f6fc34e56abe70884bc2e2e9bf53fc7f8e8"})
 
     def test_separate_up_and_down(self):

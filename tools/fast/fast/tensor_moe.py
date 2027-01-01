@@ -2,7 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
-import torch
+from .optional_torch import torch
 
 from .reference import ACTIVATIONS
 
@@ -22,7 +22,7 @@ def route(scores, mixture, bias):
     top = scores.gather(1, order)
     if mixture.shares == "sigmoid":
         if mixture.total:
-            top = top / (top.sum(1, keepdim=True) + 1e-20) * mixture.total
+            top = top / (top.sum(1, keepdim=True) + mixture.epsilon) * mixture.total
     elif mixture.shares == "all":
         top = scores.softmax(1).gather(1, order)
     else:

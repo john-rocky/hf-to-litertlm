@@ -5,21 +5,19 @@ stopped after n bytes and goes on with OUT has the first n bytes of OLD: up to t
 as OLD, whole each time. If the header of OLD declares room for the second table, one changed byte leads to it. If it does not, the end of the header
 has to move as well, and a download that stopped between these two numbers, after 26 to 33 bytes, does not open. The command speaks of OLD alone, not
 of files that had the name before it."""
-import json
 import os
 import struct
 import time
-from contextlib import nullcontext
-from tempfile import TemporaryDirectory
 
 import flatbuffers
 from litert_lm_builder import litertlm_header_schema_py_generated as schema
 
-from . import interrupted
+from . import gate, interrupted
 from .container import HEADER_AT, KIND, NUMBERS, VALUES, Container, Section, Source, Table, is_file_name, notes
 from .errors import Refused, Unusable
-from .new_file import check_names, open_new
-from .pack import PAGE, RUN, digest_of, give_name, need_room, pair
+from .new_file import check_names, report_path, save_report
+from .pack import PAGE, RUN, digest_of, need_room, pair
+from .publish import staging_directory
 
 ABOUT = """Lay NEW out so that it can take the name of OLD: a download of OLD that broke off and goes on with OUT ends as a whole file, OLD or NEW.
 Where the header of OLD has no room, there is one exception, and the command names it: a download that broke off after 26 to 33 bytes does not open.
@@ -268,6 +266,10 @@ def stops(old, out):
 
 def write_replacement(a, report):
     old, new = File(a.old), File(a.new)
+    for file in old, new:
+        for section in file.sections:
+            if main_graph(section):
+                gate.validate(file, section)
     if old.version[0] != new.version[0]:
         refuse("The first version number differs.")
     if old.end > PAGE:
@@ -281,13 +283,15 @@ def write_replacement(a, report):
         print(f"Checked SHA-256 sums for {checked} of {len(new.sections)} sections of NEW.")
     need_room(a.out, size)
     try:
-        with TemporaryDirectory(dir=os.path.dirname(a.out) or ".") as folder:
+        with staging_directory(a.out) as (folder, install):
             path = os.path.join(folder, "out.litertlm")
             with open(path, "wb") as file:
                 write_layout(file, front, old, new, table, appended, size)
+                file.flush()
+                os.fsync(file.fileno())
             cuts = check_written(path, old, new, table, left, size, start)
             digest = digest_of(path)
-            give_name(path, a.out)
+            install(path)
     except OSError as e:
         raise Unusable(f"{a.out} can not be written: {e.strerror}") from None
     return describe(a, report, old, new, table, appended, size, cuts, digest)
@@ -321,21 +325,24 @@ def describe(a, report, old, new, table, appended, size, cuts, digest):
 def replace(a):
     check_names(a.out, a.json)
     report, start = {"command": "replace", "changed": False, "exit": 4}, time.monotonic()
-    with open_new(a.json, a.out) if a.json else nullcontext() as log:
-        try:
-            report["exit"] = write_replacement(a, report)
-        except CheckFailed as e:
-            report.update(exit=1, why_not=str(e))
-            print(f"FAILED    {e}")
-        except (Refused, Unusable) as e:
-            report.update(exit=3 if isinstance(e, Refused) else 2, why_not=str(e))
-            raise
-        except BaseException as e:
-            if interrupted.asked(e):
-                report.update(exit=interrupted.exit_code(), why_not="The tool was stopped from outside.")
-            raise
-        finally:
-            if log is not None:
-                report["seconds"] = round(time.monotonic() - start, 1)
-                json.dump(report, log, indent=1)
+    log = report_path(a.json, a.out) if a.json else None
+    try:
+        report["exit"] = write_replacement(a, report)
+    except CheckFailed as e:
+        report.update(exit=1, why_not=str(e))
+        print(f"FAILED    {e}")
+    except (Refused, Unusable) as e:
+        report.update(exit=3 if isinstance(e, Refused) else 2, why_not=str(e))
+        raise
+    except BaseException as e:
+        if interrupted.asked(e):
+            report.update(exit=interrupted.exit_code(), why_not="The tool was stopped from outside.")
+        raise
+    finally:
+        if report["exit"] in (0, 1):
+            from .coverage import finish
+            finish(report, a, report["exit"] == 0)
+        if log is not None:
+            report["seconds"] = round(time.monotonic() - start, 1)
+            save_report(log, report)
     return report["exit"]

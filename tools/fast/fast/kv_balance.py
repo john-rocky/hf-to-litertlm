@@ -24,6 +24,12 @@ from .text_inputs import Reading
 def eligible(a, settings, c):
     from . import forms, hf_config
 
+    if c.expert_layers or c.mixture:
+        raise Refused("--kv-cache int8 cannot balance layers with experts. Use the default cache.")
+    if c.latent or c.query_rank or c.heads_per_layer or c.sinks:
+        raise Refused("--kv-cache int8 needs ordinary attention with separate keys and values and a fixed head count.")
+    if getattr(c, "hybrid", None) or c.mamba_heads:
+        raise Refused("--kv-cache int8 does not support this state layout. Use the default cache.")
     kind = hf_config.DECODERS[settings["model_type"]]
     uses_window = not kind.near or "sliding_attention" in (settings.get("layer_types") or ())
     if c.window or uses_window and hf_config.window(settings):
@@ -210,3 +216,30 @@ def sample(talks):
                        "Give more sample text with --rounding text --text FILE, or omit --kv-cache int8.")
     count = min(6, (len(tokens) - 1) // (LONG - 1))
     return [[tokens[0], *tokens[i:i+LONG-1]] for i in np.linspace(1, len(tokens)-LONG+1, count, dtype=int)]
+
+
+def stand_ins(c, graph, tied):
+    """Shapes for the graph trial before fetching the weights."""
+    import math
+
+    from . import read_hf
+    from .container import Source
+    from .old_graph import Model
+    from .prove import Weights
+    from .prove_new import ExpertWeights
+
+    if c.parts:
+        from .graph import WEIGHT
+
+        decode = Model(Source(graph)).signature("decode")
+        shapes = {t.name.removeprefix(WEIGHT): t.shape for t in decode.graph.tensors if t.name.startswith(WEIGHT)}
+        for name, shape in shapes.items():
+            if name.endswith(".fade"):
+                shapes[name] = (1, c.linear_heads)
+            elif len(shape) != 2:
+                shapes[name] = (1, math.prod(shape))
+    else:
+        shapes = {name: (1, math.prod(shape)) if len(shape) == 1 or name.endswith(".filter") else shape
+                  for name, shape in read_hf.shapes(c).items() if len(shape) < 3}
+    stand_in = ExpertWeights if c.mixture else Weights
+    return stand_in(shapes, {"head": "embed"} if tied else None)

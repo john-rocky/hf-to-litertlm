@@ -249,12 +249,12 @@ class Tests(unittest.TestCase):
                 report.write_text(json.dumps({"exit": 2, "why_not": "No space left on device"}))
             if event == "partial":
                 report.write_text('{"why_not": "The disk is full')
-            if event == "ok":
+            if event in ("ok", "no verdict"):
                 Path(command[-2]).write_bytes(b"model")
-                report.write_text('{"exit": 0}')
+                report.write_text('{"exit": 0, "test": {"passed": true}}' if event == "ok" else '{"exit": 0}')
             free = 0 if event == "little" else 1 << 40
             yield SimpleNamespace(wait=lambda: disk.configure_mock(return_value=SimpleNamespace(free=free)) or {
-                "ok": 0, "signal": -15, "caught": 143, "crash": -11, "killed": -9, "report": 2}.get(event, 4))
+                "ok": 0, "no verdict": 0, "signal": -15, "caught": 143, "crash": -11, "killed": -9, "report": 2}.get(event, 4))
 
         def run():
             with choose_steps.working(self.work, {}) as work:
@@ -283,7 +283,7 @@ class Tests(unittest.TestCase):
                                         run()
                             attempts = [1] * failures + [1 + failures] * (count + 1) + ([2] if len(end) == 2 else [])
                             self.assertEqual([s["attempt"] for s in self.journal()], attempts)
-            for end in "crash", "killed":
+            for end in "crash", "killed", "no verdict":
                 with self.subTest(end=end):
                     self.start()
                     events = iter([end, end])

@@ -5,7 +5,7 @@ import math
 
 import numpy as np
 
-from . import check_definitions, lift, precision, progress, simulate
+from . import check_definitions, lift, precision, progress, simulate, table_lift
 from .container import Container, Source
 from .errors import Refused, Unusable
 from .inplace import find_decoder
@@ -175,7 +175,7 @@ class Scan:
                 self.note("decay", "risk", "test for EXP overflow and try the fused block", exp[inputs[4]])
             if kind == "RSQRT" and inputs[0] in small:
                 self.note("epsilon", "risk", "check the norm before changing precision", op, value=small[inputs[0]])
-            if kind == "MUL" and any(t and t.name.startswith(lift.PREFIX.decode() + "factor_") for t in inputs):
+            if kind == "MUL" and any(t and t.name.startswith((lift.PREFIX.decode() + "factor_", table_lift.PREFIX)) for t in inputs):
                 self.note("scales", "lift present", "verify the factors with the file checks", op)
             numbers = []
             for t in inputs:
@@ -215,6 +215,9 @@ class Scan:
 
 
 def report(container):
+    from .pictures import text_only
+
+    text_only(container, "sixteen")
     c = copy.copy(container)
     c.source = budget = Budget(container.source)
     scan = Scan(budget)
@@ -232,6 +235,7 @@ def report(container):
     return dict(graph_only=True, signature="decode", activation=section.items.get(precision.NOTE, "fp16"),
                 findings=list(scan.found.values()), incomplete=sorted(scan.skipped),
                 rows_read=scan.rows, range_bytes=budget.bytes(),
+                coverage=dict(graph="decode", rows_read=scan.rows, positions={}, runtime_replies=False),
                 next="Run sixteen on a local copy to measure KL and check the proposed graph.")
 
 

@@ -6,12 +6,11 @@ check that has failed makes it NEW.failed.
 import os
 import signal
 import sys
-from contextlib import contextmanager
+import threading
 
 from .arguments import TEXT
-from .names import test_command, waiting_name
+from .names import failed_name, test_command, waiting_name
 
-_reserving = False
 _signal = None  # the number of the signal that has asked for the end
 
 
@@ -22,26 +21,21 @@ def listen():
         number = getattr(signal, name, None)
         if number is not None and signal.getsignal(number) is not signal.SIG_IGN:
             signal.signal(number, _stop)
+            sys.unraisablehook = _lost
 
 
 def _stop(number, _):
     global _signal
     _signal = number
-    if not _reserving:
-        sys.exit(exit_code())
+    sys.exit(exit_code())
 
 
-@contextmanager
-def reserving():
-    """An exclusive open can create the name before Python can record that it belongs to us."""
-    global _reserving
-    _reserving = True
-    try:
-        yield
-    finally:
-        _reserving = False
-        if _signal is not None:
-            sys.exit(exit_code())
+def _lost(what):
+    """Python drops an exception that comes while it clears an object away, and the command would go on. So the stop is asked for once more."""
+    if _signal is not None and what.exc_type is SystemExit:
+        threading.Timer(0.05, signal.raise_signal, (_signal,)).start()
+    else:
+        sys.__unraisablehook__(what)
 
 
 def asked(error):
@@ -58,7 +52,7 @@ def exit_code():
 
 def fields(a):
     """What the report for programs says. The folder is asked, for the stop may come before the report knows of the new file."""
-    written = os.path.exists(waiting_name(a.new)) or os.path.exists(a.new)
+    written = any(map(os.path.exists, (waiting_name(a.new), failed_name(a.new), a.new)))
     left = {"changed": written, "why_not": "The tool was stopped from outside.", "exit": exit_code()}
     return left if written else left | {"rewrite": "none"}
 
@@ -67,10 +61,14 @@ def sentence(a):
     """What the user reads. `a`: the arguments of the command."""
     if a.command == "ask" and os.path.exists(a.replies + ".part"):
         return f"Stopped. Run the same command with the original name {a.replies}. It resumes from {a.replies}.part and skips saved errors."
-    if a.command not in ("file", "model", "draft") or os.path.exists(a.new):
+    if a.command not in ("file", "model", "draft") or a.new is None or os.path.exists(a.new):
         return "Stopped."
     waiting = waiting_name(a.new)
+    if os.path.exists(failed := failed_name(a.new)):
+        return f"Stopped. {failed} did not pass its checks. Remove it before you start again."
     if not os.path.exists(waiting):
+        if os.path.exists(f"{waiting}.part"):
+            return "Stopped. A .part file remains. Choose another output name or check that no writer is using it before removing it."
         if a.command == "model" and os.path.isfile(f"{a.new}.layers/state"):
             extra = " Give --json a new name." if getattr(a, "json", None) else ""
             return f"Stopped. Repeat the command to resume from {a.new}.layers.{extra}"

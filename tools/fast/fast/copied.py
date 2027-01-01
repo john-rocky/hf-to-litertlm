@@ -6,6 +6,7 @@ a second prompt and plain steps between speculative runs work the same way.
 
 import numpy as np
 
+from . import whole_groups
 from .drafted import Drafted, MOST, width
 from .drafter import Drafter
 from .drafter_weights import DIGIT
@@ -17,6 +18,10 @@ DEFAULT = 3
 
 
 def lookup(config):
+    if config.expert_layers:
+        raise ValueError("it has layers with experts. Use a trained draft model instead of copy")
+    if config.prefill_input != "tokens" or config.places:
+        raise ValueError("copy needs token prompts. Use a text-only base file")
     if config.window:
         raise ValueError("copy needs the full conversation and cannot use a sliding window")
     if config.vocab > 2049 * DIGIT:
@@ -44,7 +49,7 @@ class Copied(Drafted):
             last = g.add(g.slice(self.input_pos, [0], [1]), kept)
             ids, length = self.search(history, last, anchor)
             self.result("activations", self.digits(ids))
-        self.result("logits", scores)
+        self.result("logits", whole_groups.fill(g, scores))
 
     def right(self, best):
         # A caller of VerifyDraft may give fewer drafts than the graph holds.
@@ -67,7 +72,7 @@ class Copied(Drafted):
         key = g.concat([*digits, zero, zero], 3)
         keys, _ = self.written(0, key, g.concat([zero] * 4, 3), self.live)
         if self.kind == "verify":
-            rows = g.reshape(keys, [1, c.cache, 4])
+            rows = g.reshape(keys, [1, g.shapes[keys][2], 4])
             return [g.slice(rows, [0, 0, i], [1, c.cache, 1]) for i in (0, 1)]
 
     def search(self, history, last, anchor):

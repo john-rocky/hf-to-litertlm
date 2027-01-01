@@ -347,7 +347,7 @@ def _worker_rows(stream, path, stamp, pending):
         raise
 
 
-def ask(path, out, sets=DEFAULTS, first=None, cpu=False, threads=8, think=None, tokens=None, template=None, drafts=False):
+def ask(path, out, sets=DEFAULTS, first=None, cpu=False, threads=8, think=None, tokens=None, template=None, drafts=False, report=None):
     """Ask the selected questions and give the file its name when all replies are in it."""
     if os.path.basename(out) == "":
         raise Unusable("Give ask a file name for the replies. Leave off the final slash.")
@@ -493,6 +493,9 @@ def ask(path, out, sets=DEFAULTS, first=None, cpu=False, threads=8, think=None, 
             if len(rows) == len(plan):
                 if not ended:
                     _save(stream, {"asked": len(rows)})
+                if report is not None:
+                    from .coverage import asked
+                    report["coverage"] = asked(header, rows)
                 return rows
 
 
@@ -507,6 +510,7 @@ def add_ask_command(parsers):
         "Review disagreements. " + BROKEN_WORDS))
     p.add_argument("file", metavar="MODEL", help="a .litertlm file, a model folder, or a name on Hugging Face")
     p.add_argument("replies", metavar="REPLIES", help="a new output name")
+    p.add_argument("--json", metavar="REPORT", help="save a separate summary of the replies")
     p.add_argument("--sets", default=",".join(DEFAULTS), help=(
         f"Default sets are {','.join(DEFAULTS)}. Sums and only repeat 1,000 calculations (250 per kind). "
         "Use --sets sums2,only2 for the next 1,000. Copies uses 57 prompts at 19 lengths. Problems downloads GSM8K for 300 questions. "
@@ -528,6 +532,18 @@ def add_ask_command(parsers):
 def _run(a):
     from .next_steps import quoted
 
+    from .new_file import save_report
+
+    out = getattr(a, "json", None)
+    if out:
+        names = [a.replies, a.replies + ".part", a.replies + ".part.lock"]
+        if os.path.lexists(out) or os.path.realpath(out) in set(map(os.path.realpath, names)):
+            raise Unusable("Choose a new report name separate from the replies.")
+        try:
+            with tempfile.TemporaryDirectory(dir=os.path.dirname(out) or "."):
+                pass
+        except OSError as error:
+            raise Unusable(f"{out} cannot be written ({error}).") from None
     sets = names_of(a.sets)
     sizes = {name: min(SIZES[name], a.first or SIZES[name]) for name in sets}
     counts = ", ".join(f"{name} {count}" for name, count in sizes.items())
@@ -539,7 +555,8 @@ def _run(a):
     limits = ", ".join(caps[:-1]) + " and " + caps[-1] if rest else str(low)
     print(f"questions {sum(sizes.values())} ({counts}), requested token cap {limits}", flush=True)
     think = {"on": True, "off": False}.get(a.think, a.think)
-    rows = ask(a.file, a.replies, sets, a.first, a.cpu, a.threads, think, a.tokens, a.template, a.drafts)
+    report = {}
+    rows = ask(a.file, a.replies, sets, a.first, a.cpu, a.threads, think, a.tokens, a.template, a.drafts, report)
     print(BROKEN_WORDS)
     for name in sets:
         found = [row for row in rows if row["set"] == name]
@@ -553,6 +570,10 @@ def _run(a):
                     f"{replies} {saved} tokens.")
         print(f"{name:<9} {sum(row['right'] for row in found)} of {len(found)} right, "
               f"{sum(row['cut'] for row in found)} cut, {sum(row['broken'] for row in found)} broken{rate}")
+    if out:
+        save_report(out, report, a.replies)
+    if report:
+        print(*report["coverage"]["lines"], sep="\n")
     print(f"written   {a.replies}")
     print(f"compare   python fast.py compare REFERENCE {quoted(a.replies)}")
     return 0

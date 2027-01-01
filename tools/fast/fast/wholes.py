@@ -12,6 +12,7 @@ class Whole:
     begin: dict            # {how the names of the decoder's weights begin: how they begin in a model that is nothing but a decoder}
     others: tuple          # what the names of the other parts begin with
     note: str
+    decoder: str = ""      # where only this text_config has been checked
     flat: bool = False     # its config.json has the decoder's settings beside the others, not in text_config, and names its type in text_model_type
 
 
@@ -21,12 +22,40 @@ VISION = "image_token_id video_token_id vision_config vision_end_token_id vision
 PROJECTOR = "downsample_factor image_token_id projector_bias projector_hidden_act projector_hidden_size vision_config"
 SLICES = "downsample_mode image_token_id insert_layer_id video_token_id vision_config"
 WHOLES = {
+    "inkling2_loop": Whole(
+        "Inkling2LoopForConditionalGeneration", "vision_config audio_config mtp_config quantization_config",
+        {"model.llm.": ""}, ("model.visual.", "model.audio.", "model.mtp."),
+        "This file holds text only. Pictures, sound and the author's separate prediction model are left out.", "inkling2_loop_text",
+    ),
+    "granite_docling": Whole(
+        "GraniteDoclingForConditionalGeneration",
+        "density_router_hidden_size density_router_loss_weight density_router_threshold image_token_id vision_config",
+        {"model.text_model.": "model.", "lm_head.": "lm_head."},
+        ("model.vision_model.", "model.density_router.", "mtp."),
+        TEXT_ONLY + " Docling uses the checkpoint's output matrix when present, even if the settings say it shares the token table.",
+        "granite_docling_text",
+    ),
+    "llava_onevision2_5": Whole(
+        "LlavaOnevision2_5ForConditionalGeneration", VISION, INSIDE, ("model.visual.",), TEXT_ONLY, "qwen3_5_text",
+    ),
+    "paddleocr_vl": Whole(
+        "PaddleOCRVLForConditionalGeneration", VISION, INSIDE, ("visual.", "mlp_AR.", "model.projector."), TEXT_ONLY, "paddleocr_vl_text",
+    ),
     "mistral3": Whole(
         "Mistral3ForConditionalGeneration",
         "image_token_index multimodal_projector_bias projector_hidden_act spatial_merge_size vision_config vision_feature_layer",
         {"language_model.": ""},
         ("vision_tower.", "multi_modal_projector."),
         TEXT_ONLY,
+    ),
+    # Its config.json says mistral3 too. The class tells the two apart (kind_of).
+    "lighton_ocr": Whole(
+        "LightOnOCRForConditionalGeneration",
+        "image_token_id multimodal_projector_bias projector_hidden_act spatial_merge_size vision_config vision_feature_layer",
+        {"model.language_model.": "model.", "language_model.": ""},
+        ("vision_encoder.", "vision_projection."),
+        TEXT_ONLY,
+        "qwen3",
     ),
     "qwen3_5": Whole(
         "Qwen3_5ForConditionalGeneration",
@@ -77,8 +106,36 @@ WHOLES = {
     ),
 }
 
+
+
+def kind_of(c):
+    """The name of a model of several parts in WHOLES."""
+    kind = c.get("model_type")
+    return "lighton_ocr" if kind == "mistral3" and c.get("architectures") == [WHOLES["lighton_ocr"].name] else kind
+
+
 # The auto_map entries that name known model classes.
 OWN_CODE = {
+    "llava_onevision2_5": {
+        "AutoConfig": "configuration_llava_onevision2_5.LlavaOnevision2_5Config",
+        "AutoModel": "modeling_llava_onevision2_5.LlavaOnevision2_5ForConditionalGeneration",
+        "AutoModelForCausalLM": "modeling_llava_onevision2_5.LlavaOnevision2_5ForConditionalGeneration",
+        "AutoModelForImageTextToText": "modeling_llava_onevision2_5.LlavaOnevision2_5ForConditionalGeneration",
+        "AutoProcessor": "processing_llava_onevision2_5.LlavaOnevision2_5Processor",
+        "AutoVideoProcessor": "video_processing_llava_onevision2_5.LlavaOnevision2_5VideoProcessor",
+    },
+    "paddleocr_vl": {
+        "AutoConfig": "configuration_paddleocr_vl.PaddleOCRVLConfig",
+        "AutoModel": "modeling_paddleocr_vl.PaddleOCRVLForConditionalGeneration",
+        "AutoModelForCausalLM": "modeling_paddleocr_vl.PaddleOCRVLForConditionalGeneration",
+        "AutoModelForImageTextToText": "modeling_paddleocr_vl.PaddleOCRVLForConditionalGeneration",
+    },
+    "bailing_hybrid": {
+        "AutoConfig": "configuration_bailing_moe_v3.BailingMoeV3Config",
+        "AutoModel": "modeling_bailing_moe_v3.BailingMoeV3Model",
+        "AutoModelForCausalLM": "modeling_bailing_moe_v3.BailingMoeV3ForCausalLM",
+    },
+
     "relic": {"AutoModelForCausalLM": "modeling_relic.RelicForCausalLM"},
     "phi3": {"AutoConfig": "configuration_phi3.Phi3Config", "AutoModelForCausalLM": "modeling_phi3.Phi3ForCausalLM"},
     "k2_horizon": {

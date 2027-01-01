@@ -13,7 +13,7 @@ from unittest import mock
 import numpy as np
 
 sys.path[:0] = [str(Path(__file__).resolve().parent.parent), str(Path(__file__).resolve().parent)]
-from fast import blocks, forms, padded, simulate, spread, text_inputs  # noqa: E402
+from fast import blocks, check_rounding, forms, padded, simulate, spread, text_inputs  # noqa: E402
 from fast.check_agreement import Matrix, next_scores  # noqa: E402
 from fast.check_file import File, tables  # noqa: E402
 from fast.check_rounding import compare_with_original  # noqa: E402
@@ -21,6 +21,7 @@ from fast.product_places import stored_by_place  # noqa: E402
 from fast.container import Container  # noqa: E402
 from fast.decoder import Call, write_graph  # noqa: E402
 from fast.errors import Refused, Unusable  # noqa: E402
+from tests.corrected_model import CLASSES as CORRECTED
 from fast.hf_config import TYPES, WHOLES  # noqa: E402
 from fast.metadata import ExecutorMetadata, StateBuffer  # noqa: E402
 from fast.pack import oldest_runtime  # noqa: E402
@@ -347,7 +348,8 @@ class Parts(Folder):
 
     def test_the_language_part_of_every_whole(self):
         inside = {"qwen3_5": "qwen3_5_text", "qwen3_5_moe": "qwen3_5_moe_text", "qwen3_vl": "qwen3_vl_text", "minicpmv4_7": "qwen3_5_text", "minicpm_ocr": "qwen3_5_text", "minicpmo": "qwen3_5_moe_text", "lfm2_vl": "lfm2", "lfm3_vl": "lfm3", "mistral3": "ministral3"}
-        self.assertEqual(set(inside), set(WHOLES))
+        inside.update(granite_docling="granite_docling_text", paddleocr_vl="paddleocr_vl_text", llava_onevision2_5="qwen3_5_text", lighton_ocr="qwen3")
+        self.assertEqual(set(inside) | {"inkling2_loop"}, set(WHOLES))
         for whole, kind in inside.items():
             with self.subTest(whole=whole):
                 found = read_model(self.write(whole, kind))
@@ -358,6 +360,18 @@ class Parts(Folder):
                 np.testing.assert_array_equal(scores, next_scores(alone, TOKENS, 1))
                 self.assertRaisesRegex(Refused, "does not have", read_model, self.write(whole, kind, more=("another_part.",)))
                 self.assertRaisesRegex(Refused, "another_size", read_model, self.write(whole, kind, another_size=3))
+
+    def test_inkling_language_part(self):
+        from inkling_fixture import checkpoint, settings
+
+        weights = checkpoint(self.folder)
+        whole = read_model(self.folder)
+        expected = next_scores(whole, TOKENS, 1)
+        write_original(self.folder, "llama", weights)
+        (self.folder / "config.json").write_text(json.dumps(settings()["text_config"]))
+        alone = read_model(self.folder)
+        self.assertEqual(whole.config, alone.config)
+        np.testing.assert_array_equal(expected, next_scores(alone, TOKENS, 1))
 
     def test_output_matrix_without_rotations(self):
         from fast.find_model import Source
@@ -375,6 +389,25 @@ class Parts(Folder):
         found = read_head(source, expected.shape)
         np.testing.assert_array_equal(found.rows(0, len(expected)), expected)
         self.assertRaisesRegex(Refused, "rope_parameters", read_settings, self.folder)
+
+    def test_settings_of_all_parts_in_one_object(self):
+        """MiniCPM-o keeps the decoder's settings beside those of its eyes, ears and voice. The check reads them on its own."""
+        for kind in ("qwen3_5_text", "qwen3_5_moe_text"):
+            with self.subTest(kind=kind):
+                folder = self.write("minicpmo", kind)
+                found, extra, *_ = check_rounding._original(folder)
+                self.assertEqual(extra, [])
+                (self.folder / kind).mkdir()
+                alone = check_rounding._original(write_original(self.folder / kind, kind))[0]
+                self.assertEqual(found.keys(), alone.keys())
+                for key in found:
+                    if key[1] != "expert weights":
+                        np.testing.assert_array_equal(found[key].data, alone[key].data)
+        self.assertRaisesRegex(Refused, "begin with another_part", check_rounding._original, self.write("minicpmo", kind, more=("another_part.",)))
+        for wrong in (None, "llama"):
+            folder = self.write("minicpmo", kind, text_model_type=wrong)
+            self.assertRaises(Refused, read_model, folder)
+            self.assertRaisesRegex(Refused, "text_model_type", check_rounding._original, folder)
 
     def test_a_setting_that_stands_outside_once_more(self):
         """Xiaomi-OCR-0 writes the base of its rotation beside text_config too, where it stands in rope_parameters."""
@@ -406,7 +439,7 @@ class Scales(Folder):
 
     def test_which_models_can_be_spread(self):
         found = {kind for kind in TYPES if not spread.fits(read_settings(write_original(self.folder, kind))[2])}
-        self.assertEqual(set(TYPES) - found, {"dory2", "olmo2", "olmo3", "lfm3", "qwen3_5_moe_text", "minicpm5_moe"})
+        self.assertEqual(set(TYPES) - found, {"dory2", "olmo2", "olmo3", "lfm3", "lfm2_moe", "qwen3_5_moe_text", "minicpm5_moe", "qwen3_next", "qwen3_moe", "mixtral", "olmoe", "qwen2_moe", "laguna", "glm4_moe_lite", "deepseek_v3", "mistral4", "flint", "bailing_hybrid", *CORRECTED})
 
 
 class TheOutputMatrix(Folder):
@@ -508,13 +541,14 @@ class States(Folder):
         np.testing.assert_allclose(here, there, atol=1e-5)
 
     def test_the_runtime_is_told_about_every_state(self):
-        for kind, states in (("lfm2", {0: "c", 2: "c", 3: "c"}), ("lfm3", {0: "c", 3: "c"}), ("qwen3_5_text", {0: "cr", 1: "cr", 2: "cr"}), ("qwen3", {})):
+        for kind, states in (("lfm2", {0: "c", 2: "c", 3: "c"}), ("lfm2_moe", {0: "c", 1: "c", 3: "c"}),
+                             ("lfm3", {0: "c", 3: "c"}), ("qwen3_5_text", {0: "cr", 1: "cr", 2: "cr"}), ("qwen3", {})):
             with self.subTest(kind=kind):
                 new = self.folder / f"{kind}.litertlm"
                 code, told = run_model(write_original(self.folder, kind), new, "--bits", "8", "--context", "256")
                 self.assertEqual(code, 0, told)
                 c = Container(new)
-                self.assertEqual(oldest_runtime(c, "0.0.1"), "0.21.0" if kind == "lfm3" else "0.20.0")
+                self.assertEqual(oldest_runtime(c, "0.0.1"), "0.21.0" if kind in ("lfm3", "lfm2_moe") else "0.20.0")
                 notes = ExecutorMetadata.FromString(bytes(c.data(next(s for s in c.sections if s.kind == "ExecutorMetadataProto")))).llm_executor_metadata
                 self.assertEqual(notes.max_history_size, 0 if states else 256)
                 wanted = {f"kv_cache_{part}_{i}": StateBuffer.TYPE_LINEAR_ATTENTION for i, parts in states.items() for part in parts}

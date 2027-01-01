@@ -170,6 +170,17 @@ FAULTS = {  # an edit that is wrong, and what the proof has to say
 
 
 class LayersThatCount(unittest.TestCase):
+    def test_accounted(self):
+        from fast import accounted
+
+        for form, spelling in FORMS.items():
+            with self.subTest(form):
+                source = Container(self.file(form, spelling))
+                decoder = find_decoder(source)
+                model = Model(source.source, decoder.begin, lambda group: source.weights_of(decoder.model_type))
+                model.counted = {name: linear_counts.layers(model.signature(name)) for name in model.signature_names}
+                accounted.check(model)
+
     @classmethod
     def setUpClass(cls):
         cls.folder = tempfile.TemporaryDirectory()

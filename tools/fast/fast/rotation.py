@@ -178,7 +178,7 @@ def computed_row(flow, factors, head_dim):
     steps = flow.backward(factors)[0]
     inputs = {x for s in steps if s.kind in ("COS", "SIN") for x in s.inputs}
     fixed = [x for x in flow.backward(inputs)[2] if x in flow.fixed and flow.tensors[x].type == "FLOAT32" and 1 < flow.size(x) <= head_dim // 2]
-    rows = {tuple(flow.values(x).reshape(-1).tolist()) for x in fixed}
+    rows = {tuple(flow.values(x).reshape(-1).tolist()) for x in fixed if flow.values(x).any()}  # a row of zeros turns nothing
     if len(rows) != 1:
         raise Refused("The rotation of the heads does not come from one row of frequencies, which is the only kind this tool knows.")
     row = rows.pop()
@@ -289,3 +289,16 @@ def in_config(layers, head_dim):
         if len(kinds) > 1:
             out["frequency_layers"] = tuple(who)
     return out if turned == head_dim else {**out, "turned": turned}
+
+
+def waves_of_slots(c, front):
+    """Cosine and sine for every slot of the cache, [C, n / 2]: a GPU takes the last row, without a word, for a position behind the end of
+    a table. A cache length that is a prime only holds the place of the length that a user asks for. The runtime then puts that one
+    into every shape where the prime stands, but leaves the bytes of a constant as they are; so there is one row more, and another
+    number of rows than the cache has."""
+    if c.given_rotation:
+        return front.table
+    angle = np.outer(np.arange(c.cache + c.cache % 2), np.float32(c.frequencies).astype("f8"))
+    if not c.exact_angles:
+        angle = angle.astype("f4").astype("f8")  # rounded as the runtime rounds it
+    return np.cos(angle) * c.rope_gain, np.sin(angle) * c.rope_gain

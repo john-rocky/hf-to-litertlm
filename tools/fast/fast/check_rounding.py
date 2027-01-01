@@ -20,22 +20,25 @@ The table, head and biases keep the checks of the original rounding. Every secti
 Whether the graph itself is right is not seen here."""
 import json
 import re
-import struct
+from copy import copy
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
 
-from . import check_expert_weights, check_nemotron, mixtures
-from .check_file import TYPE, Line, Refused, layers, tables
+from . import bailing, bailing_file, check_expert_weights, check_nemotron, mixtures, check_checkpoint
+from .check_sources import NUMBERS, Tensor, mapped_tensor, delta_projections
+from .check_fp8 import CheckedScales
+from .check_gains import compare_gains as _compare_gains
+from .check_file import Line, Refused, layers, tables
 from .check_spread import in_the_coordinates_of_the_file, same_rows
 from .check_stopped import NotFinished
+from .check_one_block import one_block, plain_rows, text_bounds
 from .hf_config import TYPES, settled
 from .product_places import BACK, by_place, first_product, stored_by_place
 from .quantize import LARGEST_BLOCK_SCALE, LEAST_BLOCK_SCALE, as_stored
-
-NORM_MOVE = .1
 
 HALF = 0.5 + 1e-3  # of a step; the rest is for the rounding of x / scale itself
 WORSE = 1.01  # a block of 4 bits may be off by so much more than with the plain scale
@@ -48,6 +51,7 @@ NOTHING = 1e-9  # two directions that lie nearer than this are one
 
 STEPS = {"o": 1, "gate": 2, "up": 2, "down": 3}  # products behind the cache of a layer; the q, k and v of the next layer are the fourth
 PARTS = {  # how the tensors of a layer end, and what they are; two names for one thing come from different types of models
+    "self_attn.g_proj": "head gate", "mlp.experts.e_score_correction_bias": "expert bias",
     "self_attn.q_proj": "q", "self_attn.k_proj": "k", "self_attn.v_proj": "v", "self_attn.qkv_proj": "q k v", "self_attn.o_proj": "o",
     "mlp.gate_proj": "gate", "mlp.up_proj": "up", "mlp.gate_up_proj": "gate up", "mlp.down_proj": "down",
     "mlp.shared_expert.gate_proj": "gate", "mlp.shared_expert.up_proj": "up", "mlp.shared_expert.down_proj": "down",
@@ -55,6 +59,7 @@ PARTS = {  # how the tensors of a layer end, and what they are; two names for on
     "mlp.shared_experts.gate_proj": "gate", "mlp.shared_experts.up_proj": "up", "mlp.shared_experts.down_proj": "down",
     "mlp.shared_expert_gate": "shared_gate", "mlp.gate": "expert_router",
     "shared_mlp.input_linear": "gate up", "shared_mlp.output_linear": "down",
+    "self_attn.sinks": "sinks",
     "self_attn.q_norm": "qn", "self_attn.k_norm": "kn", "self_attn.query_layernorm": "qn", "self_attn.key_layernorm": "kn",
     "input_layernorm": "first norm", "post_attention_layernorm": "second norm", "post_feedforward_layernorm": "third norm",
     "linear_attn.in_proj_qkv": "channels", "linear_attn.in_proj_z": "z", "linear_attn.in_proj_b": "b", "linear_attn.in_proj_a": "a", "linear_attn.out_proj": "o",
@@ -64,36 +69,13 @@ PARTS = {  # how the tensors of a layer end, and what they are; two names for on
     "operator_norm": "first norm", "post_operator_norm": "norm behind the first part", "ffn_norm": "second norm", "post_ffn_norm": "third norm",
 }  # fmt: skip
 NOT_THE_DECODER = (  # what may stand beside it in a checkpoint; the file has none of it
-    "visual.", "vision_tower.", "multi_modal_projector.", "merger.", "mtp.", "vpm.", "resampler.", "apm.", "audio_projection_layer.", "tts.",
+    "vision_encoder.", "vision_projection.", "visual.", "vision_tower.", "multi_modal_projector.", "merger.", "mtp.", "vpm.", "resampler.", "apm.", "audio_projection_layer.", "tts.",
 )
-FROM_ONE = "qwen3_5_text", "qwen3_5_moe_text"  # gains are stored as the excess over one
+FROM_ONE = "qwen3_5_text", "qwen3_5_moe_text", "qwen3_next"  # gains are stored as the excess over one
 GATE_IN_Q = (*FROM_ONE, "minicpm5_moe")
 FROM_ONE_NORMS = "first norm", "second norm", "qn", "kn", "last norm"
 ENDS = {"embed_tokens.weight": "table", "norm.weight": "last norm", "embedding_norm.weight": "last norm", "lm_head.weight": "head"}
-NUMBERS = {"BF16": "<u2", "F16": "<f2", "F32": "<f4"}
 ANSWER = "channel_gate ", "head gate ", "z "  # what of the last layer only the answer needs: a prompt graph that ends with the states has no such product
-
-
-class Tensor:
-    """A tensor of the original, times the factor that the weights of the file carry for it. `more`: what is added to its numbers."""
-
-    def __init__(self, data, kind, shape, factor, more=0.0):
-        self.data, self.brain, self.factor, self.more = data.view(NUMBERS[kind]).reshape(shape[0], -1), kind == "BF16", np.float32(factor), np.float32(more)
-
-    def floats(self, start, stop):
-        x = self.data[start:stop]
-        x = (np.ascontiguousarray(x).astype("<u4") << 16).view("<f4") if self.brain else x.astype("<f4")
-        x[np.abs(x) < np.finfo("f4").tiny] = 0  # a GPU does the same, and a CPU is slow with such numbers
-        x = x if self.factor == 1 else x * self.factor
-        return x + self.more if self.more else x
-
-    def cut(self, run):
-        """Two tensors: the rows that take turns in this one, `run` of the first and then `run` of the second."""
-        rows = self.data.reshape(-1, 2, run, self.data.shape[1])
-        parts = [Tensor.__new__(Tensor) for _ in range(2)]
-        for n, part in enumerate(parts):
-            part.__dict__ = self.__dict__ | {"data": rows[:, n].reshape(-1, self.data.shape[1])}
-        return parts
 
 
 def compare_with_original(file, folder, threads, by_text=None):
@@ -117,14 +99,22 @@ def compare_with_original(file, folder, threads, by_text=None):
                 check_trained(file.path, digest)
         except (Unusable, Refused) as why:
             return Line(False, str(why))
-    file = for_cpu(file)
+    from .check_lift import without_lift
+
+    try:
+        file = without_lift(for_cpu(file))
+    except Refused as why:
+        return Line(False, str(why))
     by_text = file.rounding == "text" if by_text is None else by_text
     if file.passes:
         from .pass_checks import compare
         from .read_hf import read_model
         from .check_cache import balanced
         return compare(file, balanced(file, read_model(folder, file.decoder.slots(), file.passes)), threads, by_text)
-    original, extra, passes, groups, tied = _original(Path(folder), file.blocks)
+    try:
+        original, extra, passes, groups, tied = _original(Path(folder), file.blocks)
+    except Refused as why:
+        return Line(False, str(why))
     if file.spread and not extra:
         original = in_the_coordinates_of_the_file(original, tied, groups, file.blocks, passes > 1)
     count, own = layers(file.decoder), len({layer for layer, _ in original if layer is not None})
@@ -136,11 +126,17 @@ def compare_with_original(file, folder, threads, by_text=None):
         from .check_cache import projections
         projections(file, folder, original, own)
     banks = {layer: source for (layer, part), source in original.items() if part == "expert weights"}
-    decoded = None
+    rank_steps, decoded = set(), None
     if banks:
         try:
-            decoded = check_expert_weights.tables_by_layer(file.decoder, "decode")
+            mixture = next(iter(banks.values())).mixture
+            if mixture.bias and not mixture.gate and not any(b.bias is not None and b.bias.any() for b in banks.values()):
+                mixture = replace(mixture, bias=False)
+            decoded = check_expert_weights.tables_by_layer(file.decoder, "decode", rebuild=True, mixture=mixture)
+            for parts in decoded.values():
+                rank_steps.update(getattr(parts["up"], "rank_steps", ()))
             for i, bank in banks.items():
+                bank.with_gate = i in decoded and decoded[i]["up"].with_gate
                 if i in decoded and (pieces := decoded[i]["up"].inside):
                     bank.append_dense(original, i, pieces)
         except Refused as why:
@@ -148,7 +144,10 @@ def compare_with_original(file, folder, threads, by_text=None):
     between = range(own - 1, count - 1, own) if file.spread and passes > 1 else ()
     wanted, gains = by_place(original, count, own, file.blocks, bool(file.spread and tied), between)
     last_input = first_product(count - 1, between)
-    stored = {signature: stored_by_place(file.decoder, signature) for signature in file.decoder.signatures}
+    try:
+        stored = {signature: stored_by_place(file.decoder, signature) for signature in file.decoder.signatures}
+    except Refused as why:
+        return Line(False, str(why))
     jobs, wrong, compared = [], [], set()
     if between:
         # The reference uses a single correction for every pass, including the head when tied.
@@ -167,8 +166,10 @@ def compare_with_original(file, folder, threads, by_text=None):
                 parts = wanted[place]
                 if file.blocks and signature != "decode" and sum(m.rows for m in stack) < sum(len(t.data) for _, t, _ in parts):
                     parts = [p for p in parts if not p[0].startswith(("z ", "q "))]
+                elif signature != "decode" and any(p[0].startswith("kva ") for p in parts) and "logits" not in file.decoder.ports(signature)[1] and place[0] == count - 1:
+                    parts = [p for p in parts if p[0].startswith("kva ")]
                 elif signature != "decode" and place == last_input and sum(m.rows for m in stack) < sum(len(t.data) for _, t, _ in parts):
-                    parts = [p for p in parts if not p[0].startswith(ANSWER)]
+                    parts = [p for p in parts if p[0].startswith("kv ")] if (0, "kv") in original else [p for p in parts if not p[0].startswith(ANSWER)]
                     # A cache-only prompt with separate projections stops after k and v.
                     # Require the exact pair from decode, whose q is checked too.
                     full = stored["decode"].get(place, [])
@@ -176,14 +177,22 @@ def compare_with_original(file, folder, threads, by_text=None):
                             and [words.split()[0] for words, *_ in parts] == ["q", "k", "v"]
                             and len(full) == 3 and [m.identity for m in stack] == [m.identity for m in full[1:]]):
                         parts = parts[1:]
+                if place[1] == 2 and (bank := banks.get((place[0] - 1) % own)) and bank.with_gate:
+                    # selection checks the three filling rows separately in every signature.
+                    router = copy(stack[-1])
+                    router.rows -= 3
+                    stack = [*stack[:-1], router]
                 learned = trained and place not in ((count, 4), (count, 5))
                 jobs.append((signature, parts, stack, "trained" if learned else by_text))
         faults = (check_nemotron.compare_gains(file.decoder, signature, gains) if file.blocks else
-                  _compare_gains(file.decoder, signature, gains, signature == "decode", bool(file.spread), groups, last_input, trained))
+                  _compare_gains(file.decoder, signature, gains, signature == "decode", bool(file.spread), groups, last_input, trained, rank_steps))
         wrong += [f"{signature}, {fault}" for fault in faults]
     last = next(reversed(wanted))
     heads = {m.identity for places in stored.values() for m in places.get(last, [])}
-    lookups = tables(file)
+    try:
+        lookups = tables(file)
+    except Refused as why:
+        return Line(False, str(why))
     shared = all(m.identity in heads for m in lookups)
     if len({m.bits for m in lookups}) != 1:
         wrong.append("the graphs have token tables with different numbers of bits")
@@ -261,10 +270,31 @@ def _original(folder, blocks=()):
     """The original tensors, any unknown names, the number of passes through the layers, over how many groups of channels the norms run,
     and whether the tables are tied."""
     outer = json.loads((folder / "config.json").read_text(encoding="utf-8"))
-    settings = settled(outer.get("text_config", outer))
+    inner = outer.get("text_config", outer)
+    if isinstance(inner, dict) and inner.get("model_type") == "nemotron_h":
+        return check_nemotron.original(folder, settled(inner), blocks)
+    text = check_checkpoint.decoder(outer)
+    if text.get("model_type") in check_checkpoint.KINDS:
+        c, tensors, banks = check_checkpoint.read(folder, outer, 1, text)  # Shapes need only one position.
+        mapped = {}
+        found = {(i, part): mapped_tensor(mapped, entry) for i, _, part, _, entry in tensors}
+        for (_, part), tensor in found.items():
+            if part == "filter":
+                tensor.data = tensor.data.T
+        if c.latent:
+            check_checkpoint.check_latent.fold(c, found, banks)
+        elif c.mixture and c.mixture.bias:
+            for i, bank in banks.items():
+                bank.bias = found[i, "expert bias"].floats(0, c.mixture.experts).ravel()
+                if not np.isfinite(bank.bias).all():
+                    raise Refused(f"Give layer {i} one finite e_score_correction_bias per expert.")
+        found.update({(i, "expert weights"): source for i, source in banks.items()})
+        tied = check_checkpoint.tied(outer)
+        if tied:
+            found[None, "head"] = found[None, "table"]
+        return found, [], 1, 1, tied
+    settings = settled(text)
     model_type = settings.get("text_model_type", settings.get("model_type"))
-    if model_type == "nemotron_h":
-        return check_nemotron.original(folder, settings, blocks)
     tie = "tie_word_embeddings"
     said = {s[tie] for s in (outer, settings) if s.get(tie) is not None}
     if len(said) > 1:
@@ -275,14 +305,29 @@ def _original(folder, blocks=()):
     found, extra, mapped = {}, [], {}
     ungated = settings.get("mlp_hidden_act", settings.get("hidden_act")) == "relu2"
     banks = {i: check_expert_weights.Sources(settings) for i in range(settings["num_hidden_layers"])} if model_type == "qwen3_5_moe_text" and not ungated else {}
-    if model_type == "minicpm5_moe":
-        banks = {i: check_expert_weights.Sources(settings) for i in mixtures.sparse_layers(settings)}
-    for name, entry in _tensors(folder).items():
+    if model_type == "qwen3_next":
+        sparse, _ = check_checkpoint.routing(settings, settings["num_hidden_layers"])
+        banks = {i: check_expert_weights.Sources(settings) for i in sparse}
+    if model_type == "flint":
+        from .flint import sparse_layers
+        banks = {i: check_expert_weights.Sources(settings) for i in sparse_layers(settings)}
+    if model_type in ("minicpm5_moe", bailing.KIND):
+        mixture = bailing.fields(settings)[1]["mixture"] if model_type == bailing.KIND else None
+        banks = {i: check_expert_weights.Sources(settings, mixture=mixture) for i in mixtures.sparse_layers(settings)}
+    for name, entry in check_checkpoint.tensors_of(folder, outer, text).items():
         path, offset, kind, shape = entry
+        if model_type == bailing.KIND:
+            name = bailing.canonical(name)
         short = re.sub(r"^(model\.|language_model\.|llm\.)+", "", name)
+        if model_type == "granite_docling_text":
+            if short.startswith(("vision_model.", "density_router.")):
+                continue
+            short = short.removeprefix("text_model.")
+        if model_type in ("paddleocr_vl", "paddleocr_vl_text") and short.startswith(("mlp_AR.", "projector.")):
+            continue
         if name.endswith("rotary_emb.inv_freq") or short.startswith(NOT_THE_DECODER):
             continue
-        expert = re.fullmatch(r"layers\.(\d+)\.mlp\.experts\.(.+)", short)
+        expert = re.fullmatch(r"layers\.(0|[1-9][0-9]*)\.mlp\.experts\.(.+)", short)
         if expert:
             i = int(expert[1])
             if ungated and i not in banks:
@@ -291,8 +336,13 @@ def _original(folder, blocks=()):
             if bank is None or not bank.add(name, expert[2], entry):
                 extra.append(name)
             continue
-        layer = re.fullmatch(r"layers\.(\d+)\.(.+?)(?:\.(weight|bias))?", short)
+        layer = re.fullmatch(r"layers\.(0|[1-9][0-9]*)\.(.+?)(?:\.(weight|bias))?", short)
+        if model_type == "qwen3_next" and layer and layer[2] in ("linear_attn.in_proj_qkvz", "linear_attn.in_proj_ba") and layer[3] == "weight":
+            delta_projections(found, int(layer[1]), layer[2], mapped_tensor(mapped, entry), settings)
+            continue
         key = (int(layer[1]), PARTS.get(layer[2])) if layer else (None, ENDS.get(short))
+        if model_type == bailing.KIND:
+            key = key[0], bailing_file.part(layer, settings, key[1])
         if model_type == "lfm3" and layer and layer[2] == "self_attn.g_proj":
             key = key[0], "head gate"
         if ungated and layer and (layer[2] in ("mlp.gate.e_score_correction_bias", "mlp.e_score_correction_bias") or layer[2] == "mlp.gate" and layer[3] == "bias"):
@@ -301,18 +351,17 @@ def _original(folder, blocks=()):
             key = key[0], f"{key[1]} bias"
         if key[1] == "head gate" and key in found:
             raise Refused(f"Layer {key[0]} has two attention gates. Use a checkpoint with one gate per layer.")
-        if key[1] is None or kind not in NUMBERS or key in found:
+        if key[1] is None or key in found or (kind not in NUMBERS and not isinstance(kind, CheckedScales)):
             extra.append(name)
             continue
-        if path not in mapped:
-            mapped[path] = np.memmap(path, "u1", "r")
-        stop = offset + int(np.prod(shape)) * np.dtype(NUMBERS[kind]).itemsize
-        data = mapped[path][offset:stop]
-        found[key] = Tensor(data, kind, shape, factors.get(key[1], 1.0), float(model_type in FROM_ONE and key[1] in FROM_ONE_NORMS))
+        found[key] = mapped_tensor(mapped, entry, factors.get(key[1], 1.0), float(model_type in FROM_ONE and key[1] in FROM_ONE_NORMS))
         if key[1] == "filter":  # stored channel by channel; the file has the channels of the oldest token first
             found[key].data = found[key].data.T
         if key[1] == "q" and model_type in GATE_IN_Q:
             found[key], found[key[0], "channel_gate"] = found[key].cut(shape[0] // (2 * settings["num_attention_heads"]))
+    if model_type == bailing.KIND:
+        bailing_file.vectors(found, settings)
+        bailing_file.fold(found, settings)
     for i, part in found:
         if part in ("expert_router", "expert bias") and i not in banks:
             extra.append(f"an expert router without experts in layer {i}")
@@ -322,29 +371,12 @@ def _original(folder, blocks=()):
             found[i, "expert weights"] = bank
     kind = TYPES.get(model_type)
     tied = bool(next(iter(said), settings.get(tie, kind and kind.tied))) or (None, "head") not in found  # null means no
+    if model_type == "granite_docling_text" and (None, "head") in found:
+        tied = False
     if tied and (None, "table") in found:
         found[None, "head"] = Tensor.__new__(Tensor)
         found[None, "head"].__dict__ = found[None, "table"].__dict__ | {"factor": np.float32(factors["head"])}
     return found, extra, settings.get("num_loops") or 1, settings.get("layernorm_num_groups") or 1, tied
-
-
-def _tensors(folder):
-    """{name: (file, byte offset, type, shape)} of all safetensors files that belong to the model."""
-    index = folder / "model.safetensors.index.json"
-    one = folder / "model.safetensors"
-    files = [one] if one.is_file() else [folder / name for name in sorted(set(json.loads(index.read_text())["weight_map"].values()))]
-    found = {}
-    for path in files:
-        with path.open("rb") as file:
-            size = struct.unpack("<Q", file.read(8))[0]
-            header = json.loads(file.read(size))
-        for name, x in header.items():
-            if name != "__metadata__":
-                if name in found:
-                    raise Refused(f"The original has {name} in more than one shard.")
-                begin, _ = x["data_offsets"]
-                found[name] = path, 8 + size + begin, x["dtype"], x["shape"] or [1]
-    return found
 
 
 def _compare(signature, parts, stack, pool, by_text):
@@ -402,7 +434,7 @@ def _some_rows(words, m, start, stop, tensor, first, bias, by_text):
             live = np.abs(x).max(1) >= LEAST_BLOCK_SCALE
             if ((np.einsum("ij,ij->i", x, y) <= 0) & live).any():
                 return f"{words} has a missing or reversed row", 0, 0, None
-        return _rows_by_text(words, m.block, x, y)
+        return _rows_by_text(m.block, x, y, scales)
     fault, steps, cut = _plain_rows(words, m.bits, m.block, x, y, scales)
     return fault, steps, cut, None
 
@@ -425,6 +457,7 @@ def lost_row(table, expert, read, energies=None, text_scales=None):
 
 def _plain_rows(words, bits, block, x, y, scales, minimum=None):
     """Apply the same rounding limits to ordinary matrices and expert rows."""
+    single = bits == 4 and one_block(block, x.shape[1])
     x, y = (z.reshape(*scales.shape, -1) for z in (x, y))
     with np.errstate(over="ignore", invalid="ignore"):
         steps, codes = (x - y) / scales[:, :, None], np.rint(y / scales[:, :, None])
@@ -434,6 +467,10 @@ def _plain_rows(words, bits, block, x, y, scales, minimum=None):
     furthest = float(np.abs(np.where(cut, 0, steps)).max())
     if not furthest <= HALF:
         return f"{words} is not the original's: a number is {furthest:.2f} steps of its scale away (allowed: half a step)", furthest, 0
+    if single:
+        if not plain_rows(x[:, 0], y[:, 0], scales, block, minimum):
+            return f"{words} is not the original's: check the code or scale of a single block row", furthest, 0
+        return None, furthest, int(cut.sum())
     # Half a step says little where the steps are too large: with a scale that is far too coarse even zeros are "half a step" away.
     most = 7 if bits == 4 else 127
     plain = np.maximum(np.abs(x).max(2) / np.float32(most), LEAST_BLOCK_SCALE if minimum is None else minimum)
@@ -493,70 +530,30 @@ def plain(x, block, back=False, minimum=None):
     return other.reshape(x.shape), scales
 
 
-def text_ratios(block, x, y, minimum=None, mean_energy=None, *, experts=True):
+def text_ratios(block, x, y, minimum=None, mean_energy=None, *, experts=True, stored=None):
     """Expert rows can have just one live column. Ordinary matrices also have long outliers that the text deliberately clips."""
+    if stored is not None:
+        minimum, silent, wrong = text_bounds(block, x, y, stored, minimum if minimum is not None else LEAST_BLOCK_SCALE)
     with np.errstate(over="ignore"):
         other, scales = plain(x, block, minimum=minimum)
     error, allowed = (np.einsum("ij,ij->i", d, d) for d in (np.subtract(z, x, dtype="f8") for z in (y, other)))
-    if not experts:
-        allowed = np.maximum(allowed, np.square(scales, dtype="f8").sum(1) * (block or x.shape[1]) / 12)
-        return np.divide(error, allowed, out=np.full_like(error, np.inf), where=np.isfinite(allowed))
     noise = np.square(scales, dtype="f8") / 12
-    loss = np.square(x.reshape(len(x), scales.shape[1], -1), dtype="f8")
-    if mean_energy is None:
-        mean_energy = loss.sum() / len(x)
-    np.minimum(loss, noise[:, :, None], out=loss)
-    allowed = np.maximum(np.maximum(allowed, loss.sum((1, 2))), .001 * mean_energy)
+    if not experts:
+        allowed = np.maximum(allowed, noise.sum(1) * (block or x.shape[1]))
+    else:
+        loss = np.square(x.reshape(len(x), scales.shape[1], -1), dtype="f8")
+        if mean_energy is None:
+            mean_energy = loss.sum() / len(x)
+        np.minimum(loss, noise[:, :, None], out=loss)
+        allowed = np.maximum(np.maximum(allowed, loss.sum((1, 2))), .001 * mean_energy)
+    if stored is not None:
+        allowed[silent] = np.square(x[silent], dtype="f8").sum(1)
+        error[wrong] = np.inf
     # An entirely silent matrix must stay silent.
     return np.divide(error, allowed, out=np.where(error == 0, 0., np.inf), where=(allowed > 0) & np.isfinite(allowed))
 
 
-def _rows_by_text(words, block, x, y):
+def _rows_by_text(block, x, y, scales):
     """The last result is what _whole_matrix wants of these rows."""
-    times = text_ratios(block, x, y, experts=False)
+    times = text_ratios(block, x, y, experts=False, stored=scales)
     return None, float(times.max()), 0, (times, np.flatnonzero(~(times <= LOOK)))
-
-
-def _compare_gains(graph, signature, gains, all_of_them, spread, groups, last_input, trained=False):
-    """What is wrong with the vectors that a graph multiplies by. Those of one place are compared in the order of the graph. `spread`: every gain
-    of the hidden state is one number for all channels. `groups`: its norms run over so many groups of channels, each beside a row of ones."""
-    sub, (inputs, _) = graph.subgraph(signature), graph.ports(signature)
-    here = {tensor: (int(name.rsplit("_", 1)[1]) + 1, 0) for name, tensor in inputs.items() if name.startswith("kv_cache")}
-    sizes, found = {t.data.size for _, _, t in gains.values()}, defaultdict(list)
-    rows = [(place, t.floats(0, len(t.data)).ravel()) for place, _, t in gains.values()]
-    if any(not np.isfinite(x).all() for _, x in rows):
-        raise NotFinished("A gain in the original is not finite. Replace the damaged checkpoint and try again.")
-    equal, ones, wrong = {(place, float(x[0])) for place, x in rows if np.all(x == x[0])}, np.ones(max(sizes) // groups, "f4"), []
-    for op in sub.operators:
-        place, name = max((here[i] for i in op.inputs if i in here), default=(0, 0)), graph.name(op)
-        stored = [i for i in op.inputs if i >= 0 and i not in here and sub.tensors[i].type == TYPE.FLOAT32 and graph.stored(sub.tensors[i]) is not None]
-        sure = spread and name == "odml.rms_norm"  # what stands beside the state there is its gain, whatever the numbers are
-        if name == "FULLY_CONNECTED":
-            place = place[0], place[1] + 1
-        elif check_expert_weights.is_moe(graph, op):
-            place = place[0], 3
-        elif name != "EMBEDDING_LOOKUP":
-            values = [graph.constant(sub.tensors[i]).ravel() for i in stored]
-            if sure and groups > 1 and not all(np.array_equal(x, ones) for x in values):
-                wrong.append(f"a norm of layer {place[0]} does not run over {groups} groups of channels with nothing but ones beside it")
-            # a row of equal numbers is a scale of the graph's own, unless the original has such a gain in this place
-            found[place] += [x for x in values if x.size in sizes and (sure or not np.all(x == x[0]) or (place, float(x[0])) in equal)]
-        here.update({i: place for i in op.outputs})
-    def matches(tensor, value):
-        x = tensor.floats(0, len(tensor.data)).ravel()
-        if not trained:
-            return np.array_equal(x, value)
-        return x.shape == value.shape and np.all(np.abs(x - value) <= NORM_MOVE * np.abs(x).mean())
-
-    last = max(layer for (layer, _), *_ in gains.values())
-    for place in {place for place, *_ in gains.values()}:
-        wanted, there = [(words, t) for at, words, t in gains.values() if at == place], found.get(place, [])
-        if not all_of_them and len(there) < len(wanted):  # a prompt graph leaves out what only its end needs
-            if spread:  # there the query of the last layer and all behind it
-                wanted = [w for w in wanted if not (place[0] == last or place == last_input and "gain qn" in w[0])]
-            else:
-                wanted = [w for w in wanted if any(matches(w[1], x) for x in there)]
-        for n, (words, tensor) in enumerate(wanted):
-            if n >= len(there) or not matches(tensor, there[n]):
-                wrong.append(f"{words} is not the original's")
-    return wrong

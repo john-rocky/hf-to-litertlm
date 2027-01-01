@@ -41,6 +41,9 @@ def qkv_norm_rope(a, x, positions, q_gain, k_gain):
 
 def swiglu(a, x):
     gate, up = x[..., : a["gate_size"]], x[..., a["gate_size"] :]
+    if a.get("activation") == "gelu_tanh":
+        t = np.sqrt(2 / np.pi) * gate * (1 + .044715 * gate * gate)
+        return [.5 * gate * (1 + np.tanh(t)) * up]
     return [gate / (1 + np.exp(-gate)) * up]
 
 
@@ -173,6 +176,8 @@ def definition(name, attributes, inputs, int8_cache=False):
         if "scale_k" not in attributes or "scale_v" not in attributes:
             raise Refused("An 8-bit cache needs both scale_k and scale_v.")
         known += ("scale_k", "scale_v")
+    if name == "odml.swiglu" and attributes.get("activation") == "gelu_tanh":
+        known += ("activation",)
     if unknown := sorted(set(attributes) - set(known)):
         raise Refused(f"{name} with the attribute {unknown[0]}: this test does not know what a GPU makes of it.")
     return function

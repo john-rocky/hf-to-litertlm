@@ -6,6 +6,7 @@ import json
 import sys
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 HERE = Path(__file__).resolve().parent
@@ -22,7 +23,7 @@ from fast import decoder, forms  # noqa: E402
 from fast.container import Container  # noqa: E402
 from fast.errors import Refused  # noqa: E402
 from fast.plans import plan_for  # noqa: E402
-from fast.prompt_lengths import FORM, LENGTHS, LONGEST_ADDED, lacking, lengths_for  # noqa: E402
+from fast.prompt_lengths import FORM, LENGTHS, LONGEST_ADDED, PICTURES, lacking, lengths_for, of_a_new_file  # noqa: E402
 from fast.rewrite import Rewrite  # noqa: E402
 
 ALL = list(LENGTHS)  # with another default only the class Lengths has other numbers
@@ -62,6 +63,14 @@ class Lengths(unittest.TestCase):
                 new = lengths_for(old, cache)
                 self.assertEqual((sorted(new), new), (sorted(old + more), sorted(new, reverse=True) if more else old))
                 self.assertEqual((lacking(old, cache), lacking(new, cache), lengths_for(new, cache)), (more, [], new))
+
+    def test_a_new_file(self):
+        """One more length for a file whose prompts bring pictures, as long as its cache has room for it."""
+        for given, more in ("tokens", []), ("embeddings", [PICTURES]):
+            for cache in 4096, 1024, 512, 100:
+                with self.subTest(given, cache=cache):
+                    found = of_a_new_file(SimpleNamespace(prefill_input=given, cache=cache, conv_layers=(), blocks=(), parts=(), heads=4))
+                    self.assertEqual(found, sorted((n for n in ALL + more if n < cache), reverse=True))
 
     def test_the_ranges(self):
         """They lie side by side from 9 tokens on, and each has its own length in it."""

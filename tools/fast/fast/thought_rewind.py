@@ -38,13 +38,12 @@ def output_loop(body):
     return found
 
 
-def without_thoughts(front, body, ways, marks=None, always=False, repair_if="true"):
+def without_thoughts(front, body, ways, marks=None, always=False, repair_if="true", *, replay=False):
     """Clear reasoning in the content pass. Where needed, restore an empty thought at the start of the author's rendered turn."""
     turns = "{%- for message in messages -%}\n"
     if turns not in front:
         return None
-    direct = condition(ways)
-    setup = "{%- set fast_direct = " + direct + " -%}\n"
+    setup = "" if replay and always else "{%- set fast_direct = " + condition(ways) + " -%}\n"
     setup += "{%- set fast = namespace(turn=0, seen=[]) -%}\n"
     keep = """{%- if message.role == 'user' -%}
         {%- set fast.turn = fast.turn + 1 -%}
@@ -53,11 +52,18 @@ def without_thoughts(front, body, ways, marks=None, always=False, repair_if="tru
         {%- set message = dict(message, reasoning_content='', fast_thought=true) -%}
     {%- endif -%}
     """
-    keep = keep.replace("ACTIVE", "true" if always else "fast_direct").replace("THOUGHT", THOUGHT)
+    active, thought = "true" if always else "fast_direct", THOUGHT
+    if replay:
+        # A later switch must not put back a thought taken out on this turn.
+        if not always:
+            active = "('prompt_end' in message.channels if message.channels else fast_direct)"
+        if marks and marks[2]:
+            thought = "(" + THOUGHT + " or (message.channels and 'prompt_end' in message.channels))"
     if repair_if != "true":
-        keep = keep.replace("and " + THOUGHT, "and (" + repair_if + ") and " + THOUGHT)
+        active += " and (" + repair_if + ")"
+    keep = keep.replace("ACTIVE", active).replace("THOUGHT", thought)
     front = setup + front.replace(turns, turns + "    " + keep, 1)  # before other lines empty the thought
-    if not marks:
+    if not marks or (replay and not marks[2]):
         return front + body
     loop = output_loop(body)
     if not loop:
@@ -72,7 +78,8 @@ def without_thoughts(front, body, ways, marks=None, always=False, repair_if="tru
        and fast_piece.startswith(HEADER) and not fast_piece.startswith(FULL) -%}
     {{- FULL + fast_piece[SIZE:] -}}
 {%- else -%}{{- fast_piece -}}{%- endif -%}"""
-    when = "ITEM.fast_thought and (fast_direct or ITEM.tool_calls)"
+    # A tool result can still need the empty thought in front of the call.
+    when = "ITEM.fast_thought and ITEM.tool_calls" if replay else "ITEM.fast_thought and (fast_direct or ITEM.tool_calls)"
     if every:
         when += " or (ITEM.tool_calls and fast.turn in fast.seen)"
     after = after.replace("WHEN", when).replace("SIZE", str(len(header)))
@@ -89,25 +96,35 @@ def empty_thought(prompt, marks):
     return opened + rest if opened and closed and not thought.strip() and not after.strip() else None
 
 
-def prefix(earlier, begun, marks):
+def prefix(earlier, begun, marks, prompt_end=None):
     if not begun.startswith(earlier):
         return None
     turn = begun[len(earlier):]
+    # GetOpenChannelName searches the entire new text. With an empty end,
+    # even a quoted start leaves a channel open until generation begins.
+    if prompt_end and prompt_end in turn:
+        return earlier
     return earlier if turn.rfind(marks[0]) > turn.rfind(marks[1]) else begun
 
 
-def rewind_failure(cases, marks, write, error_type):
+def rewind_failure(cases, marks, write, error_type, prompt_end=None):
     """Predict the first incompatible prefix, missing probe or rendering error."""
     for what, messages, answer, follow, context, shown in cases:
         history, earlier = [*messages, answer], messages[:-1]
         try:
             old = write(earlier, False, context) if any(m["role"] != "system" for m in earlier) else ""
-            begun = prefix(old, write(messages, True, context), marks)
+            prompt = write(messages, True, context)
+            begun = prefix(old, prompt, marks, prompt_end)
             completed = write(history, False, context)
             if begun is None or not completed.startswith(begun) or shown not in completed[len(begun):]:
                 return f"{what}, when the answer is read again"
-            # A named final channel must refill just its header and the original answer.
-            if "channels" in answer and "tool_calls" not in answer and completed != begun + shown:
+            if "prompt_end" in answer.get("channels", {}):
+                if not prompt_end or not prompt[len(old):].endswith(prompt_end):
+                    return f"{what}, when the prompt should open prompt_end"
+                block = empty_thought(prompt_end, marks)
+                if not block or completed != prompt.removesuffix(block) + shown:
+                    return f"{what}, when the empty thought should disappear"
+            elif "channels" in answer and "tool_calls" not in answer and completed != begun + shown:
                 return f"{what}, when the answer is read again"
             if not write([*history, follow], True, context).startswith(completed):
                 return f"{what}, when the talk goes on"

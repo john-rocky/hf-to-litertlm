@@ -1,4 +1,4 @@
-"""Refuse layers with state and language matrices with 16-bit numbers."""
+"""Draft once with short convolutions. Refuse language matrices with 16-bit numbers."""
 
 import unittest
 from unittest.mock import patch
@@ -14,14 +14,14 @@ class DraftState(DraftCase):
         super().setUpClass()
         cls.drafter = drafter_at(cls.folder, "drafter")
 
-    def test_layers_with_state_are_refused(self):
-        for kind, why in (
-            ("lfm2", "the language model has convolution-only layers that cannot go back behind a wrong draft"),
-        ):
-            with self.subTest(kind=kind):
-                original = original_at(self.work, kind, kind)
-                old = self.build(original, f"{kind}.litertlm", "--bits", 8, context=68)
-                self.refused(f"This tool has no form for the file with a draft model: {why}.", old=old, drafter=self.drafter)
+    def test_short_convolutions(self):
+        original = original_at(self.work, "lfm2", "lfm2")
+        old = self.build(original, "lfm2.litertlm", "--bits", 8, context=68)
+        new, report, _ = self.write(old, self.drafter, "--no-test")
+        self.assertEqual(report["meant_for"]["path"], "gpu")
+        self.assertEqual([x["passed"] for x in report["test"]["checks"]], [True, True, None, None, None])
+        once = new.rename(self.work / "once.litertlm")
+        self.refused("The file holds a draft model already. Take the file that it was made from.", old=once)
 
     def test_sixteen_bit_matrices_are_refused(self):
         old = self.work / "half.litertlm"

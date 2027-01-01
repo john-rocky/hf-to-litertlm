@@ -34,6 +34,7 @@ MODEL = {
     "layers": (PLAIN, 3),
     "hidden": (PLAIN, 64),
     "heads": (PLAIN, 8),
+    "heads_per_layer": (PLAIN, (4, 6)),
     "kv_heads": (PLAIN, 4),
     "kv_scales": (PLAIN, ((0.125, 0.25), (0.25, 0.5))),
     "head_dim": (PLAIN, 24),
@@ -51,6 +52,7 @@ MODEL = {
     "qk_norm": (PLAIN, "before"),
     "qkv_bias": (PLAIN, True),
     "head_gates": (PLAIN, True),
+    "head_activation": (replace(PLAIN, head_gates=True), "softplus"),
     "window": (replace(PLAIN, window=3, window_layers=(1,)), 2),
     "window_layers": (replace(PLAIN, window=3, window_layers=(1,)), (0,)),
     "activation": (PLAIN, "gelu"),
@@ -62,6 +64,7 @@ MODEL = {
     "back": (PLAIN, True),
     "embed_scale": (PLAIN, 12.0),
     "logit_scale": (PLAIN, 0.1),
+    "down_scale": (PLAIN, 0.22),
     "tables": (PLAIN, True),
     "given_rotation": (PLAIN, True),
     "vectors_between": (WIDE, (0,)),
@@ -81,6 +84,7 @@ WRITING = {
     "mean_by_sum": (PLAIN, True),
     "passing_norm": (PLAIN, True),
     "input_width": (VECTORS, WIDE.input_width),
+    "token_lift": (PLAIN, (3, False)),
 }
 FOLLOW = {"theta": {"max_timescale": 0.0}, "head_dim": {"q_scale": 0.0}}  # 0 = these are to follow the changed field
 
@@ -109,8 +113,10 @@ def alike(a, b):
 
 class Fields(unittest.TestCase):
     def test_every_field_is_listed_here(self):
-        # activation_note tells a GPU how to compute. Without experts no operator depends on it.
-        self.assertEqual({f.name for f in fields(Config)}, {*MODEL, *WRITING, "activation_note"})
+        # activation_note tells a GPU how to compute. Without experts no operator depends on it. Compressed attention has one KV head:
+        # test_latent_logits covers its applicable forms. test_places proves the graphs that are told where a picture's tokens stand:
+        # their prompts take more numbers than `numbers` makes.
+        self.assertEqual({f.name for f in fields(Config)}, {*MODEL, *WRITING, "activation_note", "latent", "places"})
 
     def test_the_graph_changes(self):
         for name, (config, value) in (MODEL | WRITING).items():

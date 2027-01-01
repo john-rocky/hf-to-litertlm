@@ -154,6 +154,6 @@ def load(old):
     old.roles = SimpleNamespace(first=first, rows=rows)
     old.experts = old.front = None
     if c.mixture:
-        old.experts = Experts(old.model, open_graph(old.container, old.section), c)
+        old.experts = Experts(old.model, open_graph(old.container, old.section), c, branches(old.decode))
         old.matrices.update(old.experts.matrices)
     old.passes = old.in_pieces = old.is_wide = False

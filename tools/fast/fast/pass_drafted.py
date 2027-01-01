@@ -11,9 +11,9 @@ class LoopedDrafted(LateDrafted):
         self.complete(pass_graph.build(self.g.model, self.c, self.t, self))
 
     def write_cache(self, k, v, live, ks, vs):
-        return pass_graph.cache(self.g, k, v, live, ks, vs, self.input_pos, drafted=True)
+        return pass_graph.cache(self.g, k, v, live, ks, vs, self.input_pos)
 
-    def prepare(self, count, valid):
+    def prepare(self, count):
         """All visits see the same cut. Move today's rows right behind the accepted prefix."""
         g, t, w = self.g, self.t, self.drafts + 1
         self.names = iter(queues(self.c, self.drafter.config.layers))
@@ -22,19 +22,13 @@ class LoopedDrafted(LateDrafted):
         if self.checking and self.check == "pairs" and t > 2:
             self.masks = self.two_by_two(self.mask)
         self.end = n if self.checking else g.add(n, count if count is not None else g.integers([1]))
-        # Convolution advances by the count. The matrix skips each zero in place.
-        stop = self.end if valid is None else g.add(n, g.integers([t]))
-        self.length = g.multiply(stop, g.integers([3]))
+        self.length = g.multiply(self.end, g.integers([3]))
         # The unused tail can repeat the last token. Neither state takes it.
         places = g.integers(range(w + t))
         offset = g.subtract(g.integers([w]), n)
         after = g.op(OP.GREATER_EQUAL, [places, n], [w + t], BOOL)
         move = g.multiply(g.cast(after, INT32), offset)
         self.order = self.whole(OP.MINIMUM, [g.add(places, move), g.integers([w + t - 1])], [w + t])
-        self.valid = None
-        if valid is not None:
-            mask = g.concat([g.constant(np.ones(w), [1, w]), valid], 1)
-            self.valid = g.reshape(g.gather(mask, self.order, 1), [1, 1, w + t, 1])
         if self.checking:
             self.current = g.add(g.integers(range(3*t)), self.length)
             # Expand shared heads only for the one batched product. These
@@ -58,7 +52,7 @@ class LoopedDrafted(LateDrafted):
         matrix = self.port(sn, [1, c.linear_heads, c.linear_width, c.linear_value])
         rows = self.delayed(fc(x, "vkq"))
         u, self.outputs[cn] = pass_graph.convolution(g, rows, history, g.weight(p + "filter", [1, 4, c.channels]), self.end)
-        inputs, kq = steps(g, c, p, u, self.delayed(fc(x, "ab")), self.valid)
+        inputs, kq = steps(g, c, p, u, self.delayed(fc(x, "ab")))
         y, self.outputs[sn] = pass_graph.delta(g, [*inputs, matrix, self.length])
         if self.checking:
             y = self.ask(j, inputs, kq, matrix, self.outputs[sn])
@@ -94,7 +88,7 @@ class LoopedDrafted(LateDrafted):
         return g.add(base, g.gather(y, g.integers(range(2, 3*t, 3)), 2))
 
 
-def steps(g, c, p, u, ab, valid):
+def steps(g, c, p, u, ab):
     """Even decode can have several rows. Split and reorder keys with one
     gather per operand. Transpose the four gates together, before splitting."""
     t, h, k, d, w = g.shapes[u][1], c.linear_heads, c.linear_keys, c.linear_width, c.linear_value
@@ -108,6 +102,4 @@ def steps(g, c, p, u, ab, valid):
     b = g.each(OP.LOGISTIC, g.slice(ab, [0, 0, 0, 1], [1, h, t, 3]))
     a = pass_graph.log_gate(g, g.slice(ab, [0]*4, [1, h, t, 1]))
     a = g.op(OP.MUL, [a, g.weight(p + "fade", [1, h, 1, 3])], [1, h, t, 3])
-    if valid is not None:
-        a, b = g.multiply(a, valid), g.multiply(b, valid)
     return [q, key, v, g.reshape(b, [1, h, 3*t]), g.reshape(a, [1, h, 3*t])], kq

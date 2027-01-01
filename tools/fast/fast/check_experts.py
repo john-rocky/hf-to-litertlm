@@ -7,14 +7,12 @@ import numpy as np
 from flatbuffers import flexbuffers
 from litert_lm_builder import tflite_schema_py_generated as tfl
 
-from .check_file import TYPE, Refused
+from .check_choice import Choice
+from .check_file import TYPE, Refused, dense_gates, is_moe
+from .gate import Edges
 from .moe import options, unpack
 from .reference import ACTIVATIONS
 from .squared_relu import recover, routed
-
-
-def is_moe(graph, op):
-    return graph.model.operatorCodes[op.opcodeIndex].customCode == b"moe"
 
 
 def router(graph, sub, op, made):
@@ -23,22 +21,30 @@ def router(graph, sub, op, made):
     A shared dense branch can have the very same source. Follow the choice of
     weights and indices back to the router's own product."""
     source, weights, indices = op.inputs[:3]
-    todo, seen, products = [weights, indices], {source}, []
-    joined = made.get(indices)
-    if joined and graph.name(joined) == "CONCATENATION":
+    todo = [weights, indices]
+    edges = Edges(made, graph, sub)
+    if joined := edges.maker(indices, "CONCATENATION"):
         # Only the router supplies TOPK. The dense gate is another projection of the same input.
         todo = [joined.inputs[0]]
-    while todo:
-        i = todo.pop()
-        if i in seen or i not in made:
-            continue
-        seen.add(i)
-        step = made[i]
-        if graph.name(step) == "FULLY_CONNECTED":
-            products.append(step)
-        else:
-            todo.extend(step.inputs)
-    return products[0] if len(products) == 1 and products[0].inputs[0] == source else None
+    products = list(edges.projections(source, todo))
+    return products[0] if len(products) == 1 and edges.source(products[0].inputs[0]) == edges.source(source) else None
+
+
+def selection(graph, sub, op, made, attrs, product):
+    ids = op.inputs[2]
+    if joined := Edges(made, graph, sub).maker(ids, "CONCATENATION"):
+        ids = joined.inputs[0]
+    k = int(sub.tensors[ids].shape[-1])
+    n = attrs["num_experts"] - (attrs["num_active_experts"] - k)
+    choice = Choice(made, ids, n, graph, sub)
+    choice.cut = None
+    if product is not None and sub.tensors[product.inputs[1]].shape[0] == n + 4:
+        choice.cut = choice.gate(product, sub.operators)
+        matrix = graph.matrix(sub, product)
+        if (matrix.bits != 8 or matrix.block or matrix.bias is not None or matrix.scales.shape != (n + 4, 1)
+                or matrix.codes[-3:].any() or not np.all(matrix.scales[-3:] == 1)):
+            raise Refused("Give the joined router one INT8 scale per row and three zero rows with scale one.")
+    return choice
 
 
 def scaling(graph, sub, codes, scales):
@@ -101,8 +107,9 @@ def operands(graph, sub, op, made):
 
 
 def router_bias(graph, sub, top, made, count):
-    """Only the scores feeding TOPK carry the correction."""
-    rank = made.get(router_source(graph, sub, top.inputs[0], made)) if top and graph.name(top) == "TOPK_V2" else None
+    """Only the scores feeding the choice carry the correction."""
+    scores = top.scores if isinstance(top, Choice) else top.inputs[0] if top and graph.name(top) == "TOPK_V2" else None
+    rank = made.get(router_source(graph, sub, scores, made)) if scores is not None else None
     if not rank or graph.name(rank) != "ADD":
         if getattr(graph.file, "blocks", ""):
             raise Refused("Add the expert correction before the choice.")
@@ -147,12 +154,13 @@ def fingerprints(graph, checked):
 
     The rows of a router have to keep their order in every graph: a text can
     miss two experts that changed places, because it needs neither of them."""
-    from .check_expert_weights import routing
+    from .check_routing import scheduled_routing
 
     known, result = {}, {}
     for name in graph.signatures:
         sub = graph.subgraph(name)
         made = {i: op for op in sub.operators for i in op.outputs}
+        dense_gates(graph, sub)
         layers = []
         for op in sub.operators:
             if not is_moe(graph, op):
@@ -164,15 +172,24 @@ def fingerprints(graph, checked):
                 if key not in known:
                     known[key] = hashlib.sha256(data).digest()
                 fields.append((data.shape, data.dtype, known[key]))
-            fields += [scaling(graph, sub, op.inputs[i], op.inputs[4] if i == 5 and op.inputs[3] == op.inputs[5] else op.inputs[i + 1])
-                       for i in (3, 5, 7)]
+            # Squared ReLU uses one code tensor twice. It can link only the first scale table.
+            tied = op.inputs[3] == op.inputs[5]
+            if tied and tensors[1].shape != tensors[3].shape:
+                raise Refused("Use the same block size for both scale tables of shared expert codes.")
+            fields += [scaling(graph, sub, *op.inputs[i:i + 2]) for i in ((3, 3, 7) if tied else (3, 5, 7))]
+            fields.append(tied)
+            scheduled, bias = bool(getattr(graph.file, "blocks", "")), None
             if (product := router(graph, sub, op, made)) is not None:
+                choice = None if scheduled else selection(graph, sub, op, made, attrs, product)
+                if choice and choice.correction is not None:
+                    bias = graph.constant(sub.tensors[choice.correction])
                 m = graph.matrix(sub, product)
                 fields += [None if x is None else hashlib.sha256(np.ascontiguousarray(x)).digest() for x in (m.codes, m.scales, m.bias)]
-            top, inside, gated = routing(graph, sub, op, made, attrs)
-            bias = router_bias(graph, sub, top, made, attrs["num_experts"] - inside)
-            fields.append(None if bias is None else hashlib.sha256(bias).digest())
-            if getattr(graph.file, "blocks", ""):
+            if scheduled:
+                top, inside, gated = scheduled_routing(graph, sub, op, made, attrs)
+                bias = router_bias(graph, sub, top, made, attrs["num_experts"] - inside)
+            fields.append(None if bias is None else bias.tobytes())
+            if scheduled:
                 total, square = scheduled_factor(graph, sub, op, made, tensors, inside)
                 fields[6] = inside, gated, total, square
                 graph.file.release(*tensors)

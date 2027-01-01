@@ -246,7 +246,7 @@ class Numbers(Folder):
         path = self.folder / "apart.litertlm"
         # The command line and the hash of the tool in the header change with every edit.
         with patch("fast.model.of_a_model", return_value={}):
-            code, text = run_model(self.folder, path, "--threads", 2, "--bits", 4, "--context", 256)
+            code, text = run_model(self.folder, path, "--threads", 2, "--bits", 4, "--context", 256, "--form", "gate.one_row")
         self.assertEqual(code, 0, text)
         # The shared matrices with one block of 32 weights a row hold one 32-bit scale a row. The first page holds the notes, which can grow.
         self.assertEqual(hashlib.sha256(path.read_bytes()[16384:]).hexdigest(), "b0310e4bdb97e81a342bb684b4422b9415add9434090de98e72039d53c0dc144")

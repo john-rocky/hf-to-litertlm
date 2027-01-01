@@ -5,6 +5,7 @@ import numpy as np
 
 from .check_stopped import NotFinished
 from .errors import Refused
+from . import expert_bias
 
 
 def places(blocks, back, packed=()):
@@ -28,14 +29,15 @@ def places(blocks, back, packed=()):
 
 
 def original(folder, settings, blocks):
-    from .check_rounding import NUMBERS, Tensor, _tensors
+    from .check_checkpoint import tensors_of
+    from .check_sources import NUMBERS, Tensor
     from .check_expert_weights import Sources
-    from .nemotron import schedule
+    from .nemotron import look_ahead, schedule
     from .mixtures import read
 
     if schedule(settings) != tuple(blocks):
         raise Refused("The block schedule differs from the original. Check config.json.")
-    source, found, mapped = _tensors(folder), {}, {}
+    source, found, mapped = tensors_of(folder, everything=True), {}, {}
 
     def take(name):
         if name.startswith("backbone."):
@@ -99,7 +101,7 @@ def original(folder, settings, blocks):
         for key, rows in zip(("z", "channels", "dt"), np.split(projection.data, [end, -len(rate.data)])):
             part = found[i, key] = copy(projection)
             part.data = rows
-    return found, list(source), 1, 1, tied
+    return found, [name for name in source if not look_ahead(settings, name)], 1, 1, tied
 
 
 def gains(original, blocks):
@@ -137,7 +139,7 @@ def compare_gains(graph, signature, wanted):
                 values = weight.floats(0, len(weight.data)).ravel()
                 if not np.isfinite(values).all():
                     raise NotFinished(f"{name} in the original is not finite. Replace the damaged checkpoint and try again.")
-                if not np.array_equal(stored, values):
+                if not (expert_bias.same(stored, values) if name.endswith(".expert_bias") else np.array_equal(stored, values)):
                     yield f"{name} differs from the original"
     if signature == "decode" and (missing := wanted.keys() - seen):
         yield f"the graph lacks {min(missing)}"

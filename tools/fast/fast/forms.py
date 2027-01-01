@@ -25,6 +25,7 @@ An entry of the ledger, under "forms":
                    heads_per_key_head   [lowest, highest]
                    cache_places         [lowest, highest], how many tokens the cache of the file has room for; a timing says nothing about it
                    dense_pieces         [lowest, highest], how many expert widths make up the dense part
+                   min_expert_gib       minimum GiB of expert codes, excluding scales
                    bits                 [4, 8]
                    paths                "webgpu", "metal", "opencl", "cpu"
                    runtime              [first version, first version that no longer holds, or null]
@@ -37,6 +38,7 @@ An entry of the ledger, under "forms":
 """
 import json
 import re
+from dataclasses import replace
 from datetime import date
 from pathlib import Path
 
@@ -44,7 +46,7 @@ LEDGER = Path(__file__).with_name("forms.json")
 KEYS = ("id", "where", "does", "status", "applies", "why", "evidence", "pitfalls", "proofs")
 LINE = ("changes", "timed", "model", "bits", "device", "path", "runtime", "before", "after", "unit", "mark", "recounted", "source_kind", "source", "date")
 RANGES = ("heads_per_key_head", "cache_places", "dense_pieces")
-LIMITS = (*RANGES, "bits", "paths", "runtime")
+LIMITS = (*RANGES, "bits", "paths", "runtime", "min_expert_gib")
 PLACES = {"decode": ("decode",), "prompt": ("prompt",), "both": ("decode", "prompt")}
 WRITABLE = ("default", "switch")
 PATHS, UNITS, MARKS = ("webgpu", "metal", "opencl", "cpu"), ("tok/s", "ms"), ("read", "calculated", "measured")
@@ -93,19 +95,20 @@ def holds_at(limits, runtime):
 
 def inside(limits, key, number):
     low, high = limits.get(key, (number, number))
-    return low <= number <= high
+    return key not in limits or number is not None and low <= number <= high
 
 
 def within(limits, heads_per_key_head, bits, runtime):
     """Does a model, or a timing, lie inside the limits of an entry? The path and the cache are compared elsewhere."""
-    return inside(limits, "heads_per_key_head", heads_per_key_head) and bits in limits.get("bits", [bits]) and holds_at(limits, runtime)
+    heads = "heads_per_key_head" not in limits or heads_per_key_head is not None and inside(limits, "heads_per_key_head", heads_per_key_head)
+    return heads and bits in limits.get("bits", [bits]) and holds_at(limits, runtime)
 
 
 def timings(entry, path, models):
     """The measured lines on one GPU path that speak for an entry: this form was among the changes, the part of the work was timed that the
     form changes, and the model lies inside the limits."""
     return [x for x in entry["evidence"] if x["mark"] == "measured" and x["path"] == path and entry["id"] in x["changes"]
-            and x["timed"] in PLACES[entry["where"]] and within(entry["applies"], models[x["model"]]["heads_per_key_head"], x["bits"], x["runtime"])]
+            and x["timed"] in PLACES[entry["where"]] and within(entry["applies"], models[x["model"]].get("heads_per_key_head"), x["bits"], x["runtime"])]
 
 
 def apart(a, b):
@@ -114,6 +117,8 @@ def apart(a, b):
         if key not in a or key not in b:
             continue
         x, y = a[key], b[key]
+        if key == "min_expert_gib":
+            continue
         if key in RANGES:
             if x[1] < y[0] or y[1] < x[0]:
                 return True
@@ -191,6 +196,9 @@ def check(ledger):
                 raise LedgerError(f"{name}: list the proofs for this model part.")
         if unknown := set(e["applies"]) - set(LIMITS):
             raise LedgerError(f"{name}: unknown limits {sorted(unknown)}")
+        minimum = e["applies"].get("min_expert_gib", 1)
+        if type(minimum) is not int or minimum <= 0:
+            raise LedgerError(f"{name}: give a positive whole number for min_expert_gib.")
         if wrong := [k for k in RANGES if k in e["applies"] and not is_range(e["applies"][k])]:
             raise LedgerError(f"{name}: {wrong[0]} is written as [lowest, highest]")
         if any((name, e["where"], e["status"]) == (x["id"], x["where"], x["status"]) and not apart(e["applies"], x["applies"]) for x in seen):
@@ -254,22 +262,54 @@ def dense_pieces(config):
 
 
 def pack_dense(config, copying=False):
-    """A rewrite can reuse packed tables. Splitting a dense matrix needs the original rows."""
-    from dataclasses import replace
-
+    """Copied expert graphs can hide the table width. Splitting the dense matrix needs the original rows."""
     count = dense_pieces(config)
-    if copying and config.expert_layers and (not count or count != config.mixture.inside):
-        raise LedgerError("experts.with_dense needs the original weights. Run python fast.py model MODEL NEW --form experts.with_dense.")
+    unknown = config.expert_layers and not config.mixture and set(config.expert_layers) <= set(config.shared_layers)
+    if copying and (unknown or 1 <= count <= 4 and count != config.mixture.inside):
+        raise LedgerError("experts.with_dense needs the original weights. Run python fast.py model MODEL NEW --form experts.with_dense --bits 4.")
     if not 1 <= count <= 4:
-        raise LedgerError("Build the expert tables from the checkpoint with one to four shared pieces.")
+        raise LedgerError("Use experts.with_dense only when every expert layer has a dense part as wide as one to four whole experts.")
     return replace(config, mixture=replace(config.mixture, inside=count))
 
 
-def fits(entry, config, bits, paths, runtime):
+def expert_bytes(config):
+    m = getattr(config, "mixture", None)
+    if not m:
+        return getattr(config, "expert_bytes", 0)
+    return (m.experts + m.inside) * (3 if m.gate else 2) * m.width * config.hidden * m.bits * len(config.expert_layers) // 8
+
+
+def table_layout(config, switches):
+    # The writer places dense pieces in the tables only after the forms are chosen.
+    if "experts.with_dense" in switches and getattr(config, "mixture", None) and any(s.rpartition(":")[2] == "experts.awake" for s in switches):
+        return replace(config, mixture=replace(config.mixture, inside=dense_pieces(config)))
+    return config
+
+
+def model_layout(config, form):
+    """The graph and rounding must agree on which weights share a table."""
+    if not config.linear_heads and any("linear_attention" in parts for parts in form.values()):
+        raise LedgerError("Use linear_attention.block only with recurrent linear attention layers.")
+    if not config.mamba_heads and any("mamba" in parts for parts in form.values()):
+        raise LedgerError("Use mamba.step only with a Mamba model.")
+    if form["decode"].get("experts") == "with_dense":
+        config = replace(config, mixture=replace(config.mixture, inside=dense_pieces(config)))
+    if form["decode"].get("gates") == "joined":
+        config = replace(config, gate_groups=("zba",))
+    return config
+
+
+def ratios(config):
+    return {h // config.kv_heads for h in getattr(config, "heads_per_layer", ()) or (config.heads,)}
+
+
+def fits(entry, config, bits, paths, runtime, *, groups=None):
     a = entry["applies"]
+    if "min_expert_gib" in a and expert_bytes(config) < a["min_expert_gib"] << 30:
+        return False
     if "dense_pieces" in a and not inside(a, "dense_pieces", dense_pieces(config)):
         return False
-    return within(a, config.heads // config.kv_heads, bits, runtime) and inside(a, "cache_places", config.cache) and set(paths) <= set(a.get("paths", PATHS))
+    return all(within(a, group, bits, runtime) for group in groups or ratios(config)) and inside(a, "cache_places", config.cache) and set(paths) <= set(a.get("paths", PATHS))
 
 
 def why_not(entry, config):
@@ -311,8 +351,7 @@ def timing_of(entry, bits, paths, models):
 
 
 def asked_for(name, entries, config, bits, paths, runtime):
-    """{(place, part): entry} for a name given by the user, "attention.rows", or "prompt:attention.rows" for one place only. Where the name has
-    two entries for one place, the one meant for this model counts. A form that is a default elsewhere may be asked for anywhere."""
+    """Map (place, part) to the requested entry for this model. A default elsewhere may be asked for anywhere."""
     place, _, bare = name.rpartition(":")
     if place not in ("", *PLACES["both"]):
         raise LedgerError(f"{name}: in front of the name of a form stands decode: or prompt: or nothing")
@@ -325,7 +364,17 @@ def asked_for(name, entries, config, bits, paths, runtime):
     found = sorted((e for e in found if place in ("", *PLACES[e["where"]])), key=lambda e: fits(e, config, bits, paths, runtime))
     if not found:
         raise LedgerError(f"{bare} is not a form of the {place}")
-    if bare == "products.fp16":
+    if bare.startswith("flint_") and not getattr(config, "sinks", False):
+        raise LedgerError(f"Use {bare} only with learned attention sinks.")
+    if bare == "flint_router.unit" and not (config.mixture and config.mixture.total == 1):
+        raise LedgerError("Use flint_router.unit with the original weights and shares that sum to one.")
+    if bare.startswith(("kimi.", "kimi_")) and not getattr(config, "query_rank", 0):
+        raise LedgerError(f"Use {bare} only for channel-wise decay with grouped routing.")
+    if bare == "kimi_cache.split" and (place or config.kv_rank % 4):
+        raise LedgerError("Use kimi_cache.split for prompt and decode together with a latent width divisible by four.")
+    if bare in ("kimi_unit.rms", "kimi_heads.rms") and config.linear_value & (config.linear_value - 1):
+        raise LedgerError(f"Use {bare} with a power of two for the head width.")
+    if bare in ("products.fp16", "kimi_products.fp16"):
         if "cpu" in paths:
             raise LedgerError("products.fp16 needs a GPU, so omit --path cpu.")
         from .half_products import refusal
@@ -333,7 +382,7 @@ def asked_for(name, entries, config, bits, paths, runtime):
         if reason := refusal(config):
             raise LedgerError(reason)
         if place:
-            raise LedgerError("Use products.fp16 for prompt and decode together.")
+            raise LedgerError(f"Use {bare} for prompt and decode together.")
     if bare == "steps.short" and not getattr(config, "blocks", ()):
         raise LedgerError("steps.short is for Nemotron-H only.")
     if bare == "mamba_input.joined":
@@ -341,6 +390,34 @@ def asked_for(name, entries, config, bits, paths, runtime):
             raise LedgerError("mamba_input.joined needs a Nemotron-H model with a Mamba layer.")
         if place:
             raise LedgerError("Use mamba_input.joined for prompt and decode together. They share the matrix.")
+    if getattr(config, "latent", None) and bare in ("attention.rows", "rotation.fused", "projection.joined"):
+        raise LedgerError(f"{bare} needs separate keys and values or multiple key heads.")
+    if bare == "experts.by_rank":
+        if not config.expert_layers:
+            raise LedgerError("Use experts.by_rank on a model with experts.")
+        if config.mixture and (why := rank_limit(config.mixture.experts, config.mixture.chosen)):
+            raise LedgerError(why)
+    if bare.startswith("gate.") and not getattr(config, "gated_shared", ()) and not (bare == "gate.one_row" and config.shared_layers):
+        raise LedgerError(f"Use {bare} only with a scalar gate on a shared part.")
+    if bare.startswith("gate.") and place:
+        raise LedgerError(f"Ask for {bare} in all graphs because they share the dense gate.")
+    if bare == "gates.joined":
+        if place:
+            raise LedgerError("Ask for gates.joined in all graphs because they share the gate matrix.")
+        if not config.linear_heads:
+            raise LedgerError("Use gates.joined only on a model with recurrent linear attention layers.")
+        if config.z_gain or config.basis:
+            raise LedgerError("Leave out gates.joined because z reads a different input from b and a.")
+    if bare == "router.with_gate":
+        if place:
+            raise LedgerError("Ask for router.with_gate in all graphs because they share the router table.")
+        if not getattr(config, "mixture", None):
+            raise LedgerError("Use router.with_gate with model and the original weights of a gated dense part.")
+        if not config.expert_layers or not set(config.expert_layers) <= set(config.gated_shared) & set(config.shared_layers):
+            raise LedgerError("Use router.with_gate only when each expert layer has a gated dense part.")
+    if bare == "experts.awake" and not any(fits(e, config, bits, paths, runtime) for e in found):
+        minimum = found[0]["applies"]["min_expert_gib"]
+        raise LedgerError(f"Use experts.awake with at least {minimum} GiB of expert tables because on smaller models the prompt graph ends before macOS releases the weights.")
     if bare == "experts.with_dense" and not any(fits(e, config, bits, paths, runtime) for e in found):
         if not getattr(config, "expert_layers", ()):
             raise LedgerError("This model has no experts.")
@@ -355,6 +432,7 @@ def asked_for(name, entries, config, bits, paths, runtime):
 
 def outside_limits(names, config, bits, path=None, runtime=None):
     """The ids of the forms that were asked for by name although this model does not lie inside their limits."""
+    config = table_layout(config, names)
     ledger = load()
     release = ledger["release"]
     paths, runtime = [path] if path else release["must_gain"], runtime or release["runtime"]
@@ -367,15 +445,33 @@ def proven_on(form, config, bits):
     ledger, out = load(), {}
     for place, parts in form.items():
         for part, name in parts.items():
-            lines = out.setdefault(f"{part}.{name}", set())
+            lines = out.setdefault(identifier(part, name), set())
             for e in ledger["forms"]:
-                if e["id"] == f"{part}.{name}" and place in PLACES[e["where"]] and inside(e["applies"], "heads_per_key_head", config.heads // config.kv_heads):
+                if e["id"] == identifier(part, name) and place in PLACES[e["where"]] and all(inside(e["applies"], "heads_per_key_head", group) for group in ratios(config)):
                     lines |= {(path, x["runtime"]) for path in PATHS for x in timings(e, path, ledger["models"]) if x["timed"] == place}
     return {name: [list(x) for x in sorted(lines)] for name, lines in sorted(out.items())}
 
 
+def rank_limit(n, k):
+    if k < 8:
+        return "Choose at least eight experts for experts.by_rank because TOPK takes at most two rounds below eight."
+    if n > 1024:
+        return "Use experts.by_rank with at most 1,024 experts because it compares every pair of scores."
+
+
+# Three choices that do not depend on each other: where the dense part stands, how the experts are chosen, and whether their tables stay in use.
+PART_OF = {"experts.by_rank": "choice", "experts.awake": "awake"}
+
+
+def identifier(part, name):
+    if part == "attention" and isinstance(name, (tuple, list)):
+        return "attention.by_layer"
+    return next((i for i, p in PART_OF.items() if p == part), f"{part}.{name}")
+
+
 def parts_of(entry):
-    return {(place, entry["id"].split(".")[0]): entry for place in PLACES[entry["where"]]}
+    part = PART_OF.get(entry["id"], entry["id"].split(".")[0])
+    return {(place, part): entry for place in PLACES[entry["where"]]}
 
 
 def not_timed(taken, defaults, path, models):
@@ -391,26 +487,72 @@ def not_timed(taken, defaults, path, models):
             yield f"not timed on {path} for the {place} so far: {', '.join(bare)}"
 
 
+def precision_limit(config, switches):
+    """The same constraints apply to a new graph and to a rewrite."""
+    parts = {name.rpartition(":")[2].partition(".")[0] for name in switches}
+    if "activations" in parts and getattr(config, "sinks", False):
+        return "The Flint router needs 32-bit activations."
+    if parts & {"activations", "products"}:
+        if getattr(config, "hybrid", None):
+            return "Small hybrids need 32-bit activations and products."
+        if "activations" in parts and getattr(config, "query_rank", 0):
+            return "Bailing needs 32-bit activations for its router and recurrent state."
+
+
 def choose(config, kind, bits, path=None, runtime=None, switches=(), ledger=None, without=(), *, exact_lengths=False):
     """Returns {"decode": {part: name}, "prompt": {part: name}} and lines for a person: the reason for each chosen form, what was left for a
     form that was asked for, and what has not been timed yet.
 
-    A switch is an id; it replaces the default of its part, with "prompt:" or "decode:" in front of it in one place only. Without a path and
-    a runtime the form is chosen for those in the head of the ledger. For a CPU the attention is two products in every graph: one joined attention
+    A switch replaces a default, with "prompt:" or "decode:" for one place only. For a CPU the attention is two products in every graph: one joined attention
     operator anywhere in a file moves the whole decoder to another CPU library of the runtime, and this tool holds no timing of it.
-    The name of the model type, `kind`, plays no part: only what the model
-    looks like does. `without` holds the ids of forms that this file can not have.
-    """
+    `without` holds the ids of forms that this file can not have."""
+    config = table_layout(config, switches)
     ledger = load() if ledger is None else ledger
     release, entries, models = ledger["release"], [e for e in ledger["forms"] if e["id"] != NORM and e["id"] not in without], ledger["models"]
     paths, runtime = [path] if path else release["must_gain"], wanted(runtime) if runtime else release["runtime"]
     absent = set() if config.linear_heads else {"linear_attention"}  # parts that no layer of this model has: nobody chooses a form for them
+    if not getattr(config, "gated_shared", ()) or "router.with_gate" in switches:
+        absent.add("gate")
+    for switch in switches:
+        name = switch.rpartition(":")[2]
+        if getattr(config, "query_rank", 0) and name in {"linear_attention.block", "gates.joined", "rotation.fused", "projection.joined",
+                                                         "experts.by_rank", "prompt.lengths", "gate.one_row"}:
+            raise LedgerError(f"Omit --form {switch} for Bailing because it uses separate latent projections and grouped routing.")
+        if getattr(config, "hybrid", None) and name in {"gates.joined", "linear_attention.block", "end.cache", "prompt.lengths"}:
+            raise LedgerError(f"Omit --form {switch} for {config.hybrid} because it uses 16-token recurrent calls with logits.")
+    if any(s.rpartition(":")[2] in ("kimi_prompt.long", "kimi_scan.tiles", "kimi_decay.factored", "kimi_state.scale") for s in switches):
+        switches = [*switches, "kimi.block"]
+    if reason := precision_limit(config, switches):
+        raise LedgerError(reason)
     defaults = {}  # {(place, part): entry}; the rules of `check` leave at most one for each
     for e in entries:
         if e["status"] == "default" and fits(e, config, bits, paths, runtime):
             defaults |= {key: e for key in parts_of(e) if key[1] not in absent}
+    decode = "decode", "attention"
+    if len(ratios(config)) > 1 and decode not in defaults:
+        choices = {}
+        for h in set(config.heads_per_layer):
+            for e in entries:
+                if e["status"] == "default" and decode in parts_of(e) and fits(e, config, bits, paths, runtime, groups=(h // config.kv_heads,)):
+                    choices[h] = e
+        if choices.keys() == set(config.heads_per_layer):
+            layers = tuple(choices[h]["id"].split(".")[1] for h in config.heads_per_layer)
+            why = " ".join(f"For {h // config.kv_heads} query heads per key head use {choices[h]['id']}." for h in sorted(choices))
+            if len(set(layers)) == 1:
+                defaults[decode] = choices[config.heads] | dict(why=why)
+            else:
+                defaults[decode] = dict(id="attention.by_layer", where="decode", layers=layers, why=why, evidence=[])
     if path == "cpu":
         defaults |= asked_for(ON_A_CPU, entries, config, bits, paths, runtime)
+    if getattr(config, "latent", None):
+        absent.add("projection")
+        # The two projections have different inputs and the rotation acts on their tails.
+        defaults |= asked_for("rotation.operator", entries, config, bits, paths, runtime)
+        for place in PLACES["both"]:
+            defaults.pop((place, "projection"), None)
+    sinks = getattr(config, "sinks", False)
+    if sinks:
+        defaults |= asked_for("attention.two_products", entries, config, bits, paths, runtime)
     taken = dict(defaults)
     for name in switches:
         if name != NORM:  # the writer already gives each RMS norm one operator
@@ -420,8 +562,12 @@ def choose(config, kind, bits, path=None, runtime=None, switches=(), ledger=None
         raise Unavailable(
             f"no form of {part} is the default for the {place} on {', '.join(paths)} with {runtime}: name one of {', '.join(names)}"
         )
-    if ("decode", "products") in taken and any(part == "activations" for _, part in taken):
+    if sinks and any(e["id"] != "attention.two_products" for (_, part), e in taken.items() if part == "attention"):
+        raise LedgerError("Learned attention sinks require attention.two_products.")
+    if any(("decode", x) in taken for x in ("products", "kimi_products")) and any(part == "activations" for _, part in taken):
         raise LedgerError("products.fp16 needs 32-bit activations. Omit the activation form.")
+    if "gate" in absent:
+        taken = {key: e for key, e in taken.items() if key[1] != "gate"}
     if exact_lengths:
         taken.pop(("prompt", "prompt"), None)
     apart = config.activation != "silu"
@@ -430,12 +576,15 @@ def choose(config, kind, bits, path=None, runtime=None, switches=(), ledger=None
         raise LedgerError(f"feed_forward.joined needs a width divisible by 4. This model has width {width}. Omit that form to keep the matrices separate.")
     if apart or width or getattr(config, "blocks", ()):
         taken = {key: e for key, e in taken.items() if key[1] != "feed_forward"}
-    form = {place: {part: e["id"].split(".")[1] for (at, part), e in taken.items() if at == place} for place in PLACES["both"]}
+    form = {place: {part: e.get("layers", e["id"].split(".")[1]) for (at, part), e in taken.items() if at == place} for place in PLACES["both"]}
 
     def once(found):
         return list({(id(new), id(old)): (new, old) for new, old in found}.values())
 
-    reasons = [f"{e['id']}: {e['why']}{timing_of(e, bits, paths, models)}" for e, _ in once((e, e) for e in taken.values())]
+    reasons = [f"{e['id']}: {e['why']}{timing_of(e, bits, paths, models)}" for e, _ in once((e, e) for e in taken.values())
+               if not (sinks and e["id"] == "attention.two_products")]
+    if sinks:
+        reasons.append("attention.two_products lets each head add a learned score before softmax. This use has no GPU timing.")
     if path == "cpu" and {parts.get("attention") for parts in form.values()} == {"two_products"}:
         reasons.append(f"{ON_A_CPU} for a CPU: one joined attention operator anywhere in a file moves the whole decoder to another CPU library; this tool holds no timing there")
     for new, old in once((e, defaults[key]) for key, e in taken.items() if key in defaults and defaults[key]["id"] != e["id"]):

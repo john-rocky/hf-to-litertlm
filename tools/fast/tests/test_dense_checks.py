@@ -141,8 +141,10 @@ class Dense(Folder):
             if how == "plain":
                 for part in ("gate", "up", "down"):
                     at = events.index("1.expert_" + part, start, end)
-                    self.assertEqual(events[at + 1], (0, N + 3, "experts done"))
-                    self.assertIn((N + 3, N + 3, "experts done"), events[at + 2:end])
+                    first, total, unit = events[at + 1]
+                    self.assertEqual((first, total % (N + 3), unit), (0, 0, "rows done"))  # the same number of rows for each expert and dense piece
+                    self.assertGreater(total, 0)
+                    self.assertIn((total, total, "rows done"), events[at + 2:end])
             file = File(path)
             read_lm.read(path).prove()
             chat = metadata.describe(self.folder, author.config)[2]

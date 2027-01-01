@@ -17,6 +17,13 @@ def table_of(signature):
     return looked_up(flow, hidden_values(flow)[1])
 
 
+def end_of_table(signature, cache):
+    """Return the number of rotation rows when the table ends before the cache."""
+    tables = table_of(signature)
+    rows = len(tables.cosine) if tables else cache
+    return rows if rows < cache else None
+
+
 def worked_out(signature, rows):
     """The Tables of a graph that finds its angle in pieces, for the positions 0 to rows - 1; None for every other graph. Comparisons tell the pieces
     apart, so no position speaks for another one: each of them is run."""

@@ -27,7 +27,9 @@ def gpu_notice(old, new, original=None, *, mixed=False, tested=True):
 
 def gpu_result(report, old, passed, original=None):
     """Give the retry command with the name the writer actually left on disk."""
-    mixed = report.get("form", {}).get("decode", {}).get("products") == "fp16"
+    from .half_products import requested
+
+    mixed = requested(report.get("form", {}).get("decode", {}))
     checks = report.get("test", {}).get("checks", [])
     tested = any(c["name"] == "answers" and c["passed"] for c in checks)
     why = gpu_notice(old, report["output"]["path"], original, mixed=mixed, tested=tested)

@@ -127,7 +127,9 @@ class Masked(unittest.TestCase):
 
     def test_no_token_named(self):
         self.write("undeclared")
-        self.assertIn("leaves out the token 257, and the file names no padding token", " ".join(plan_for(self.old).report()["facts"]))
+        said = " ".join(plan_for(self.old).report()["facts"])
+        self.assertIn("treats token 257 as padding", said)
+        self.assertIn("names no padding token", said)
 
     def test_other_masks_by_token(self):
         """The proof draws its tokens at random, so it would hardly meet the one that such a graph treats in another way."""
@@ -171,10 +173,11 @@ class Masked(unittest.TestCase):
         self.write("undeclared")
         result = draft(self.old.parent, self.old, model, new.with_name("undeclared.litertlm"), "--no-test")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("look at   The linear attention of this file leaves out the token 257, and the file names no padding token", result.stdout)
+        self.assertIn("look at   The old linear attention graph treats token 257 as padding", result.stdout)
+        self.assertIn("names no padding token", result.stdout)
 
     def test_faults(self):
-        for fault, reason in (("declared", "padding token"), ("pad", "padding token"), ("short", "count real tokens"), ("unmasked", "two states"),
+        for fault, reason in (("declared", "pad_token 256, but the graph masks token 257"), ("pad", "padding token"), ("short", "count real tokens"), ("unmasked", "two states"),
                               ("mode", "token-by-token"), ("sign", "minus the exponential")):
             with self.subTest(fault=fault):
                 self.write(fault)

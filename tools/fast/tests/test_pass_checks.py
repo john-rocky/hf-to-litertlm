@@ -25,11 +25,10 @@ from fast.check_file import File, TYPE
 from fast.condition import Row
 from fast.errors import Refused, Unusable
 from fast.find_model import find_model
-from fast.pass_file import Language
+from fast.pass_file import Language, Plan
 from fast.prove import Weights
-from fast.prove_drafts import linear_settings
 from fast.prove_new import stand_in_by_name
-from fast.prove_states import Memory
+from fast.prove_states import Memory, settings as linear_settings
 
 
 class Stored(unittest.TestCase):
@@ -50,6 +49,14 @@ class Stored(unittest.TestCase):
         cls.language = Language(cls.file)
         cls.weights = cls.language.matrices
         cls.sizes = {k: v.shape for k, v in cls.language.matrices.items()}
+
+    def test_draft_packaging_preserves_the_base_weights(self):
+        args = SimpleNamespace(old=self.old, form=[], runtime=None)
+        plan = Plan(args, checks.check_looped)
+        plan.graph = self.graph
+        path = self.folder / "repacked.litertlm"
+        pack.write_sections(path, plan._parts())
+        self.assertTrue(checks.compare_numbers(File(path), self.graph, self.weights).passed)
 
     def test_decision_rows(self):
         tokens = [4, 5, 7, 9]
@@ -119,6 +126,8 @@ class Stored(unittest.TestCase):
 
     def test_buffers(self):
         g = self.file.decoder
+        good = metadata.caches(self.c).SerializeToString()
+        source.executor(good, good, g)
         for name, field, value in (("kv_cache_mc_1", "maximum_sequence_length", 7),
                                    ("kv_cache_mr_1", "type", metadata.StateBuffer.TYPE_GLOBAL_KEY_CACHE),
                                    ("kv_cache_k_2", "maximum_sequence_length", 7),
@@ -177,6 +186,16 @@ class Stored(unittest.TestCase):
         for group, rank in ((16., 256.), (32., 128.)):
             d = drafter.configured(SMALL | dict(conv_group_size=group, selector_rank=rank), LANGUAGE)
             self.assertTrue(all(type(n) is int for shape in d.shapes().values() for n in shape))
+
+    def test_nested_layout_sizes_must_match_exactly(self):
+        sizes = dict(conv_group_size=16.0, selector_rank=256.0)
+        settings = {k: v for k, v in SMALL.items() if k not in sizes}
+        d = drafter.configured(settings | dict(dflash_config=sizes), LANGUAGE)
+        self.assertTrue(all(type(n) is int for shape in d.shapes().values() for n in shape))
+        for key in sizes:
+            for value in (True, str(sizes[key]), sizes[key] + 0.01):
+                with self.subTest(key=key, value=value), self.assertRaises(Refused):
+                    drafter.configured(settings | dict(dflash_config=sizes | {key: value}), LANGUAGE)
 
     def test_conflicting_kinds(self):
         for kind in ("dspark", "dflash", "qwen3_5"):

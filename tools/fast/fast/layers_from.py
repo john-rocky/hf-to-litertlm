@@ -16,6 +16,7 @@ from .expert_weights import Bank
 from .layers_tables import take_tables
 from .quantize import LEAST_BLOCK_SCALE, signed_codes
 from .read_lm import read
+from .stored import FirstRows
 from .text_inputs import in_pieces, most_pieces, sample_talks
 
 KEYS = "--device", "--bits", "--rounding", "--spread", "--scales", "--text", "--loops"
@@ -289,6 +290,11 @@ class Layers:
         matrices = old.matrices.copy()
         if original.config.mixture:
             square = take_tables(old, original, wanted, matrices)
+            for i in original.config.gated_shared:
+                # With router.with_gate the dense gate stands behind the routed rows in 8 bits. The checkpoint still has all its digits.
+                router, gate = matrices.get(f"{i}.expert_router"), f"{i}.shared_gate"
+                if router is not None and gate not in matrices and router.shape[0] == original.config.mixture.experts + 4:
+                    matrices.update({f"{i}.expert_router": FirstRows(router, original.config.mixture.experts), gate: wanted[gate]})
         made, anew = {}, 0
         for name, want in wanted.items():
             if name in ("head", "embed", "back"):

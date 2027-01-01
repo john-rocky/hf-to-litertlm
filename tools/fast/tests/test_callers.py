@@ -36,7 +36,7 @@ CASES = (
     ("head already INT4", 3, False, ABSENT, ABSENT, ABSENT,                  False, ABSENT),
     ("failed check",     1, True,  True,   False,  "new.failed.litertlm",    True,  "The new file does not hold the weights of the old one."),
     ("unchecked",        1, True,  True,   True,   "new.unchecked.litertlm", True,  "GPU verification is incomplete."),
-    ("tool fault",       4, True,  False,  ABSENT, "new.failed.litertlm",    True,  "The tool has a fault of its own."),
+    ("tool fault",       4, True,  True,   ABSENT, "new.failed.litertlm",    True,  "The tool has a fault of its own."),
 )
 
 # Only the weight check is given a stand-in. The child still runs the script and writes its own report.

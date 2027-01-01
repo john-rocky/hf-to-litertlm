@@ -10,7 +10,7 @@ from itertools import product
 
 import jinja2.meta
 
-from . import reply_channels
+from . import inkling_chat, reply_channels
 from .errors import Refused
 from .reply_channels import SWITCHES, marks_of_thought
 from .template_render import TemplateError, compiled, in_words_of_the_runtime, none_is_no_list, parts, render, with_first_space, without_marks
@@ -78,15 +78,15 @@ def complete_turns(template, special):
 class Chat:
     """The author's template and the one for the file, with what can be seen from the prompts that they write."""
 
-    def __init__(self, template, special, kind="generic_model"):
+    def __init__(self, template, special, kind="generic_model", *, content=list, front=FRONT, past="prompt"):
         template = re.sub("\r\n?", "\n", template)  # as the library reads it; the runtime would write the \r
         self.author, self.special, self.start = template, special, special.get("bos_token", "")
-        self.media = []
+        self.media, self.content = [], content
         self.as_parts = needs_parts(template, special)
         env = compiled(template).environment
         names = jinja2.meta.find_undeclared_variables(env.parse(without_marks(template)))
         self.wants_thoughts = self.refuses([USER, ASSISTANT]) and not self.refuses([USER, ASSISTANT | NO_THOUGHT])
-        self.front = "" if self.as_parts else FRONT
+        self.front = "" if self.as_parts else front
         if self.wants_thoughts:
             self.front = self.with_lines(NO_THOUGHTS)
         # A switch of another name. Those that only decide which earlier thoughts stay do not change the prompt for a first question.
@@ -107,6 +107,10 @@ class Chat:
             self.begins = all(text.startswith(self.start) for *_, text in self.cases(starts, every=True))
         starts_again = self.begins and self.start_comes_again()
         self.named = reply_channels.find(self, USER, names)
+        self.multipart = not self.named and inkling_chat.matches(self, USER)
+        if self.multipart:
+            self.named = inkling_chat.Parts()
+            self.front = inkling_chat.FRONT
         if self.named:
             self.thought, self.text_content = self.named.default
             self.contexts = self.named.contexts
@@ -118,12 +122,21 @@ class Chat:
             self.thought = marks_of_thought(template, thinking)
         self.prompt_marks = self.thought, self.text_content
         self.reply_marks = self.mark_warning = None
+        self.prompt_end = self.repair = None
         named = "".join(f"{{%- set {k} = {json.dumps(v, ensure_ascii=False)} -%}}\n" for k, v in special.items() if k in template and (k != "bos_token" or starts_again or not self.begins))
         front = named + (NO_START if self.begins and not starts_again else "") + (ANSWER_AT_ONCE if self.left_open else "")
         body = re.sub(r"tojson\(\s*ensure_ascii\s*=\s*[Ff]alse\s*\)", "tojson", in_words_of_the_runtime(with_first_space(without_marks(template))))
         if starts_again:
             body = CUT_START % (body.removesuffix("\n"), len(self.start))
         self.answer_end = self.opening([USER, ASSISTANT], ANSWER) or ""
+        # A part can end inside a reply. Only the following EOS ends generation.
+        pair = re.fullmatch(r"(<[^<>]+>)(<[^<>]+>)", self.answer_end)
+        if pair and self.multipart:
+            after_thought = self.opening([USER, SAID], SAID["reasoning_content"])
+            if after_thought and after_thought.startswith(pair[1]) and ANSWER in after_thought:
+                self.answer_end = pair[2]
+        if self.multipart:
+            body = inkling_chat.runtime(body)
         self.calls = find_form(self.written_call, kind) if re.search(r"\btools\b", template) else None
         self.template = self.for_the_runtime(front, body)
         if self.calls and (self.difference(self.tool_cases()) or self.stops_behind([USER], call(FIRST), RESULT) or self.stops_behind([USER, call(FIRST), RESULT], ASSISTANT, AGAIN)):
@@ -154,7 +167,15 @@ class Chat:
         if self.stops or self.second_question_fails():
             # A failed repair must not leave half a rewrite or a synthetic question behind.
             self.template = original_template
+            self.repair = None
             self.thinking_off_stops = self.direct_stop()
+        if past == "author":
+            from .past import author_past
+
+            if candidate := author_past(self):
+                self.template, self.prompt_end, self.thought = candidate
+                self.prompt_marks = self.thought, self.text_content
+                self.thinking_off_stops = self.thinking_on_stops = self.stops = None
         self.end_at_the_mark()
         self.forgets = loses_thought(self, self.contexts, parts, A_THOUGHT["reasoning_content"])
 
@@ -212,11 +233,11 @@ class Chat:
         """Render the source with normalized input and defaults."""
         if self.wants_thoughts:
             messages = [NO_THOUGHT | m if m["role"] == "assistant" else m for m in messages]
-        return render(self.author, parts(messages) if self.as_parts else messages, **{"add_generation_prompt": True, **NONE, **self.special, **context})
+        return render(self.author, self.content(parts(messages) if self.as_parts else messages), **{"add_generation_prompt": True, **NONE, **self.special, **context})
 
     def refuses(self, messages, **context):
         try:
-            render(self.author, parts(messages) if self.as_parts else messages, **{**NONE, **self.special, **context})
+            render(self.author, self.content(parts(messages) if self.as_parts else messages), **{**NONE, **self.special, **context})
         except TemplateError:
             return True
         return False
@@ -431,8 +452,13 @@ class Chat:
                       ("the answer of a tool", [USER, call(FIRST), RESULT], SAID, AGAIN, tools, ANSWER),
                       ("the answer of a tool after a thought", [USER, CALLED, RESULT], SAID, AGAIN, tools, ANSWER)]
         if self.text_content:
-            return [(what, talk, answer | {"channels": {"thought": answer["reasoning_content"]}}, follow, given,
-                     shown if "tool_calls" in answer else self.named.answer_header(given) + shown) for what, talk, answer, follow, given, shown in talks]
+            def expected(answer, given, shown):
+                if self.multipart:
+                    return self.named.completed(answer)
+                return shown if "tool_calls" in answer else self.named.answer_header(given) + shown
+
+            return [(what, talk, answer | {"channels": {"thought": answer["reasoning_content"]}}, follow, given, expected(answer, given, shown))
+                    for what, talk, answer, follow, given, shown in talks]
         return talks
 
     def cases_read_again(self, context):
@@ -457,11 +483,16 @@ class Chat:
         def write(messages, ask, context):
             return render(self.template, parts(messages), add_generation_prompt=ask, **context)
 
-        return rewind_failure(cases, self.thought, write, TemplateError)
+        return rewind_failure(cases, self.thought, write, TemplateError, self.prompt_end)
 
     def read_again(self):
         """Selected histories that passed the Python checks."""
-        return [case for x in self.contexts for case in self.cases_read_again(x) if not self.first_stop([case])]
+        cases = [case for x in self.contexts for case in self.cases_read_again(x) if not self.first_stop([case])]
+        if self.prompt_end:
+            from .past import plain_replies
+
+            cases.extend(plain_replies(self))
+        return cases
 
     def excluded(self, selected):
         return [case[0] for x in self.contexts for case in self.histories(x) if case not in selected]
@@ -504,6 +535,7 @@ class Chat:
             if always and on:
                 continue
             best, self.thinking_off_stops, self.thinking_on_stops = self.template, None, on
+            self.repair = self.front or PARTS, plain.removeprefix(self.front), self.direct, marks, always, self.repair_if
             if not on:
                 break
         self.template = best
@@ -541,7 +573,7 @@ class Chat:
             given = flags | mode | ({"tools": [TOOL]} if self.calls else {})
             write = lambda messages, ask: render(self.template, parts(messages), add_generation_prompt=ask, **given)
             try:
-                begun = prefix(write(talk, False), write([*talk, message], True), self.thought)
+                begun = prefix(write(talk, False), write([*talk, message], True), self.thought, self.prompt_end)
                 whole = write([*talk, message, answer], False)
                 shown = NAME if "tool_calls" in answer else ANSWER
                 if begun is None or not whole.startswith(begun) or shown not in whole[len(begun):]:

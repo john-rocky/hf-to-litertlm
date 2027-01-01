@@ -36,10 +36,11 @@ TEXT = f"{FEWEST} to {PIECES} pieces of {LONG} tokens"
 DAY = datetime(2026, 12, 26)  # some chat templates write today's date; the text has one fixed day instead, so that a command writes the same file on any day
 
 GROUPS = {  # which matrices get the same input; a layer has those that its kind needs
-    "q": "qkv", "k": "qkv", "v": "qkv", "channel_gate": "qkv", "abc": "abc", "channels": "channels", "z": "channels", "o": "o", "gate": "gate up", "up": "gate up", "down": "down",
+    "qa": "qkv", "kv": "qkv", "q": "qkv", "k": "qkv", "v": "qkv", "channel_gate": "qkv", "abc": "abc", "channels": "channels", "z": "channels", "o": "o", "gate": "gate up", "up": "gate up", "down": "down",
     "dt": "channels", "head": "head",
+    "kva": "qkv", "qb": "qb", "forget": "qkv", "output_gate": "qkv",
 }  # fmt: skip
-WATCH = {"q", "abc", "channels", "o", "gate", "down", "head"}  # of each group, the one that is asked first
+WATCH = {"qa", "qb", "q", "abc", "channels", "o", "gate", "down", "head"}  # of each group, the one that is asked first
 FIRST = 32  # the first input counts as this many ordinary tokens
 LARGE = 3.0  # clip the other inputs at this multiple of the usual size
 RUN = 512  # columns of the sum that are added at once
@@ -48,7 +49,10 @@ FRONT = 600  # after a template first adds more characters than this, use a shor
 
 def projection_groups(original):
     if not getattr(original, "config", None) or not original.config.parts:
-        return GROUPS, WATCH
+        c = getattr(original, "config", None)
+        query = {"q": "query"} if getattr(c, "latent", None) and c.latent.query else {}
+        gates = dict.fromkeys(("b", "a"), GROUPS["z"]) if getattr(c, "gate_groups", ()) == ("zba",) else {}
+        return GROUPS | query | gates, WATCH
     # The three input projections of a linear layer all see the same rows.
     first = "qkv vkq out o up down reduce expand update head".split()
     return {name: name for name in first} | {"ab": "vkq", "z": "vkq"}, set(first)
@@ -109,6 +113,8 @@ def chosen(talks, most=None):
 
 
 def most_pieces(config):
+    if getattr(config, "sinks", False) or getattr(config, "query_rank", 0):
+        return MOST
     return MANY if config.mixture else MOST
 
 
@@ -201,11 +207,14 @@ class Sum:
 class Watched:
     """A matrix of the original as reference.decoder wants it. It tells the sum of its group what it is multiplied with."""
 
-    def __init__(self, numbers, group, seen):
+    def __init__(self, numbers, group, seen, capture=None):
+        self.capture = capture
         self.numbers, self.group, self.seen = numbers, group, seen
 
     def times(self, x):
         x = np.asarray(x, "f4")
+        if self.capture:
+            self.capture(x)
         if self.group:
             self.seen.append((self.group, x))
         # Nothing reads the scores while gathering the inputs to the head.
@@ -215,11 +224,14 @@ class Watched:
 class Reading:
     """`original` is a read_hf.Original, `pieces` are lists of tokens. Gives (layer or None, group, sum) as soon as a sum is whole, that of the
     output matrix only with `head`. So many pieces are read `together`; the sums do not depend on that.
-    With `scratch`, also give the experts' inputs and common sum. The rounding gives back a place in `room` when it removes those inputs.
+    For a routed layer without a dense path or with calibrated expert rows, give the two sums over selected expert inputs weighted by their shares.
+    With `scratch`, give the individual experts' inputs and common sum instead. The rounding gives back a place in `room` when it removes those inputs.
     The matrices `without` a sum are rounded number by number."""
 
-    def __init__(self, original, pieces, pool, tell, head=True, together=8, scratch=None, threads=1, head_only=False, without=frozenset()):
-        self.head_only, self.without, self.observe = head_only, without, None
+    def __init__(self, original, pieces, pool, tell, head=True, together=8, scratch=None, threads=1, head_only=False, without=frozenset(), routed=False):
+        self.capture = None
+        self.head_only, self.without, self.routed = head_only, without, routed
+        self.observe = None
         if head_only:
             scratch = None
         self.original, self.pieces, self.pool, self.tell, self.head, self.together = original, pieces, pool, tell, head, together
@@ -229,6 +241,18 @@ class Reading:
         self.groups, self.watch = projection_groups(original)
         self.here, self.sums, self.lock = {}, {}, Lock()
         self.forward_seconds, self.sum_seconds, self.ended = 0., 0., 0.
+
+    def routed_sums(self, layer):
+        """Collect the inputs of gate/up and down before the layer releases them, in expert order."""
+        front = self.sums[layer, "expert gate up"] = Sum(self.original.config.hidden)
+        down = self.sums[layer, "expert down"] = Sum(self.original.config.mixture.width)
+
+        def observe(x, hidden, shares):
+            for total, rows in ((front, x * shares), (down, hidden * shares)):
+                for start in range(0, rows.shape[1], RUN):
+                    total.add_columns([rows], start)
+
+        return observe
 
     def __iter__(self):
         c = self.original.config
@@ -290,7 +314,9 @@ class Reading:
                 if not advance_all():  # every piece waits at the extra yield
                     return
                 began = time.monotonic()
-                self.experts.answer(self.pool, self.threads)
+                collect_routed = self.routed or layer - 1 not in c.shared_layers
+                observe = self.routed_sums(layer - 1) if not self.scratch and collect_routed else None
+                self.experts.answer(self.pool, self.threads, observe)
                 self.expert_seconds += time.monotonic() - began
                 self.counts.extend(len(tokens) for tokens, _ in self.experts.selected)
             if not advance_all():
@@ -325,11 +351,13 @@ class Reading:
             if name not in self.here:
                 w = self.original.weights[name]
                 layer, _, role = name.rpartition(".")
-                key = (int(layer) if layer else None, self.groups.get(role))
+                latent = getattr(self.original.config, "latent", None)
+                group = "query" if role == "q" and latent and latent.query else self.groups.get(role)
+                key = (int(layer) if layer else None, group)
                 watch = role in self.watch or role == "up" and layer + ".gate" not in self.original.weights
                 watch = self.head if role == "head" else watch and not self.head_only and name not in self.without
                 group = self.sums.setdefault(key, Sum(w.shape[1])) if watch else None
                 if role == "expert_router" and self.scratch:
                     group = self.sums.setdefault((int(layer), "experts"), Sum(w.shape[1]))
                 self.here[name] = (None if role == "head" else np.ascontiguousarray(finite_rows(w, 0, w.shape[0]))), group
-            return Watched(*self.here[name], seen)
+            return Watched(*self.here[name], seen, self.capture if name == "head" and piece == 0 else None)

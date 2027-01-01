@@ -24,9 +24,10 @@ import re
 import subprocess
 import sys
 import tempfile
+from contextlib import nullcontext
 from pathlib import Path
 
-from . import chat_template, metadata, progress, read_hf, spread
+from . import cpu_budget, awake, chat_template, check_checkpoint, check_memory, metadata, progress, spread
 from .check import run_lines
 from .check_advice import advised
 from .check_agreement import compare_agreement
@@ -39,34 +40,59 @@ from .check_spread import same_model
 from .check_stopped import CONTEXT, Limit, NotFinished, not_finished, resource_issue, run_checked
 from .check_sums import four_bits
 from .check_texts import reading_work, readings
-from .container import Container
 from .errors import Unusable
 from .thought_rewind import outcome
 
 
-def checks(path, chat, original, threads, by_text=False, author=None, *, no_sums=False, tuned=False):
+def checks(path, chat, original, threads, by_text=False, author=None, *, no_sums=False, tuned=False, expected=None, file=None, options=(), prior=None):
     """Yields (name, Line). `original` is the read_hf.Original that the file was made from. `by_text`: see check_rounding.py. `author`: the author's own
     model, where `original` has its hidden state spread."""
-    with spread.Writes.in_use():
+    from . import tiles
+    lengths, mixed, sums = [], False, False
+    if not tiles.current.get().workers:
+        file = file or File(path)
+        graph = file.decoder
+        mixed, sums = file.half_products, not no_sums and four_bits(file)
+        lengths = [int(graph.subgraph(key).tensors[ports["input_pos"]].shape[-1])
+                   for key in graph.signatures if key != "decode" and "input_pos" in (ports := graph.ports(key)[0])]
+    cache = getattr(file, "kv_scales", ())
+    with cpu_budget.checking(original.config, lengths, threads, by_text, sums, mixed, kv_cache=cache) as threads, spread.Writes.in_use():
+        if chat is None:
+            # Use the template in the file, which may have been supplied with --template.
+            tokenizer = metadata.Tokenizer(original.folder, original.config.vocab)
+            chat = file_chat(file, tokenizer.special, original.config.vocab)
+            del tokenizer
         if author:
             yield "spread", same_model(author, original, threads)
-        for name, line in _lines(path, chat, original, threads, by_text, no_sums, tuned):
-            yield name, advised(name, line, model=True)
+        for name, line in _lines(path, chat, original, threads, by_text, no_sums, tuned, expected, file, prior):
+            yield name, advised(name, line, model=True, options=options)
 
 
 def stored_chat(content, special, round_trip=None):
     """Probe complete turns without the history wrapper. Keep the wrapper for prompt checks."""
-    from .reply_channels import decoded_marks
+    from .reply_channels import decoded_marks, stored_prompt_end
 
     template = content.jinja_prompt_template
     chat = chat_template.complete_turns(template, special)
     if not chat.text_content:
         if content.HasField("text_content_config"):
             raise Refused("The stored template does not identify its named reply headers.")
-        return chat_template.Chat(template, special) if chat.author != template else chat
+        chat = chat_template.Chat(template, special) if chat.author != template else chat
+        if start := stored_prompt_end(content):
+            chat.prompt_end, chat.template = start, template
+            if not chat.thought:
+                chat.thought = next(((c.start, c.end) for c in content.channels if c.channel_name == "thought"), None)
+                if not chat.thought:
+                    raise Refused("The file does not identify the thought marks in prompt_end.")
+                chat.prompt_marks = chat.thought, None
+        return chat
     chat.template = template
     if round_trip is not None:
         chat.reply_marks = decoded_marks(chat, round_trip)
+        if chat.reply_marks is None:
+            if content.channels or content.HasField("text_content_config"):
+                raise Refused("The tokenizer does not preserve the stored reply headers.")
+            return chat
         (start, end), (final, close) = chat.reply_marks
         channel = next((c for c in content.channels if c.channel_name == "thought"), None)
         if channel is None and content.channels:
@@ -109,13 +135,20 @@ def checkpoint_lines(folder, file, gpu, threads, *, no_gpu=False, no_sums=False,
     """Run the same checks as the model command, using an original checkpoint on disk."""
 
     tuned = tuned or file.tuned
-    original, author = read_hf.read_model(folder, file.decoder.slots(), file.passes), None
+    original, author = check_checkpoint.original(folder, file.decoder.slots(), file.passes), None
     if file.spread:
         original, author = spread.turned(original)[0], original
-    # Use the template in the file, which may have been supplied with --template.
-    tokenizer = metadata.Tokenizer(folder, original.config.vocab)
-    chat = file_chat(file, tokenizer.special, original.config.vocab)
-    yield from ends_told(checks(file.path, chat, original, threads, file.rounding == "text", author, no_sums=no_sums, tuned=tuned))
+    for name, line in ends_told(checks(file.path, None, original, threads, file.rounding == "text", author, no_sums=no_sums, tuned=tuned, file=file)):
+        if "runtime_bytes" in line.details:
+            what = "hybrid agreement or answers" if name == "agreement" else "answers"
+            if not no_gpu:
+                what += " or the GPU check"
+            yield name, check_memory.stopped(line.details, folder, file.path, what, gpu=gpu or file.only_on_a_gpu)
+            return
+        yield name, line
+    if not no_gpu and (space := check_memory.shortage(file)):
+        yield "opens", check_memory.stopped(space, folder, file.path, "the GPU check", gpu=True)
+        return
     line = opens_alone(file.path, no_gpu, asked=gpu)
     yield "opens", line
     if not gpu or not line.passed:
@@ -125,20 +158,49 @@ def checkpoint_lines(folder, file, gpu, threads, *, no_gpu=False, no_sums=False,
     yield "answers", judge_answers(file.path, threads, "gpu")
 
 
-def _lines(path, chat, original, threads, by_text, no_sums=True, tuned=False):
-    from .check_half import cpu_path
+def _lines(path, chat, original, threads, by_text, no_sums=True, tuned=False, expected=None, file=None, prior=None):
+    from .check_half import cpu_path, for_cpu
 
     folder = original.folder
     try:
         progress.step("the check weights")
-        file = File(path)
+        file = file or File(path)
         if fault := file.mamba_fault():
             yield "graph", Line(False, fault)
+            return
+        if getattr(original.config, "inkling", False):
+            if space := check_memory.shortage(file):
+                yield "agreement", check_memory.stopped(space, folder, path, "agreement or answers")
+                return
+            from .check_conditions import compare_conditions
+
+            kernels = compare_conditions(None, file)
+            if kernels is not None:
+                yield "kernels", kernels
+                if not kernels.passed:
+                    return
+            yield from _read(path, chat, original, threads, False, file, False, expected=expected)
+            yield "answers", judge_answers(path, threads)
+            return
+        if getattr(original.config, "hybrid", None):
+            from .hybrid_proof import check
+
+            for name, line in check(path, original, threads):
+                yield name, line
+                if not line.passed:
+                    return
+            space = check_memory.shortage(file)
+            yield from _read(path, chat, original, threads, False, file, False, expected=expected, plain_file=file if space else None)
+            if space:
+                yield "agreement", check_memory.stopped(space, folder, path, "hybrid agreement or answers")
+            else:
+                yield "answers", judge_answers(path, threads)
             return
         weights = compare_with_original(file, folder, threads, by_text)
         yield "weights", weights
         if warning := weights.details.get("floor_warning"):
             yield "look at", Line(True, warning)
+        yield from file.decoder.awake_lines()
         # Short texts and vocabulary entries can still overflow after logits.
         remaining, words = [], ["tuned"] if tuned else []
         for name, line in run_lines("fast.check_model", Path(path).absolute(), folder.resolve(), original.config.cache, threads, *words):
@@ -148,19 +210,36 @@ def _lines(path, chat, original, threads, by_text, no_sums=True, tuned=False):
             yield name, line
             if line.passed is False:
                 return
-        if file.only_on_a_gpu and not file.half_products:
+        space = check_memory.shortage(file)
+        if file.only_on_a_gpu and not file.half_products and not space:
             yield "answers", Line(None, "only a GPU may run this file", {"backend": "cpu"})
             return
         sums = not no_sums and four_bits(file)
-        with cpu_path(file) as cpu:
-            for name, line in _read(cpu, chat, original, threads, by_text, file, sums, tuned):
+        # A half-product file only needs a disk copy for the released CPU runtime.
+        with nullcontext(path) if space else cpu_path(file) as cpu:
+            plain_file = for_cpu(file) if space else None
+            for name, line in _read(cpu, chat, original, threads, by_text, file, sums, tuned, getattr(file, "kimi_products", ""),
+                                    expected=expected, plain_file=plain_file, prior=prior):
+                if file.half_products and name != "look at":
+                    line = line._replace(details=line.details | {"half_copies": ["new"]})
                 yield name, line
-                if file.half_products and line.passed is False:
+                if (file.half_products or space) and line.passed is False:
                     return
             # An overflowing layer can hide the deliberate error in the control trial.
             yield from remaining
+            if space:
+                yield "answers", check_memory.stopped(space, folder, path, "answers", gpu=file.only_on_a_gpu)
+                return
             progress.step("the check answers: the released runtime answers on this CPU", progress.BY_SIZE)
-            yield "answers", judge_answers(cpu, threads)
+            line = judge_answers(cpu, threads)
+            if file.half_products:
+                line = line._replace(details=line.details | {"half_copies": ["new"]})
+            yield "answers", line
+    except MemoryError:
+        raise NotFinished("this computer ran out of free memory during the checks. Try fewer --threads or a larger computer") from None
+    except awake.Fault as error:
+        yield "awake", Line(False, str(error))
+        return
     except OSError as error:
         if not (issue := resource_issue(error)):
             raise
@@ -169,30 +248,52 @@ def _lines(path, chat, original, threads, by_text, no_sums=True, tuned=False):
         yield "graph", Line(False, f"these checks do not understand the file: {error}")
 
 
-def _read(path, chat, original, threads, by_text, file, sums, tuned=False):
+def _read(path, chat, original, threads, by_text, file, sums, tuned=False, kimi="", *, expected=None, plain_file=None, prior=None):
+    progress.step("the check prompts")
+    try:
+        with check_memory.text_model(path, original.config, expected, bool(plain_file)) as tokenizer:
+            for name, line in _reading(path, chat, original, threads, by_text, file, sums, tuned, kimi, tokenizer, plain_file, prior):
+                if plain_file and name != "look at":
+                    line = check_memory.plain(line, name == "prompts")
+                yield name, line
+    except check_memory.WrongSettings as why:
+        yield "prompts", Line(False, str(why))
+
+
+def _reading(path, chat, original, threads, by_text, file, sums, tuned, kimi, tokenizer, plain_file, prior=None):
     from .check_product_range import Ranges
 
-    progress.step("the check prompts")
     if chat.text_content and chat.template != chat.author:
         file_chat(File(path), chat.special, original.config.vocab)
-    again = chat.read_again()
-    yield "prompts", compare_prompts(path, chat.cases(), again, chat.thought, chat.excluded(again))
-    progress.step("the check agreement: the original model reads a text on this CPU", progress.BY_SIZE)
+    again, cases = chat.read_again(), list(chat.cases())
+    if not cases:
+        raise Refused("The chat template cannot write any of the test prompts.")
+    yield "prompts", compare_prompts(tokenizer, cases, again, chat.thought, chat.excluded(again))
+    if plain_file and getattr(original.config, "hybrid", None):
+        return  # the hybrid reference expands all matrices at once
     if file.kv_scales:
         from .check_cache import balanced
         original = balanced(file, original)
     m = original.config.mixture
     square = m and not m.gate
-    products = Products(File(path), original, activation_only=not by_text) if by_text or square else None
+    if plain_file:
+        from .check_products import TOKENS
+
+        what = "agreement and products" if by_text or square else "agreement"
+        progress.step(f"the check {what}: the plain decoder reads the original and the file layer by layer")
+        check_memory.estimate(original, threads, TOKENS, what, products=by_text or square)
+    else:
+        progress.step("the check agreement: the original model reads a text on this CPU", progress.BY_SIZE)
+    products = Products(plain_file or File(path), original, activation_only=not by_text) if by_text or square else None
     ranges = None
     if file.half_products:
         from .check_expert_weights import placement, tables_by_layer
 
-        config = products.config if products else placement(original.config, tables_by_layer(File(path).decoder, "decode"))
-        ranges = Ranges(original, products, config)
-    agreement = compare_agreement(path, original, threads, ranges or products)
+        config = products.config if products else placement(original.config, tables_by_layer((plain_file or File(path)).decoder, "decode"))
+        ranges = Ranges(original, products, config, kimi=kimi)
+    agreement = compare_agreement(tokenizer, original, threads, ranges or products, plain_file=plain_file, prior=prior)
     if ranges:
-        ranges.read(File(path), threads)
+        ranges.read(plain_file or File(path), threads, tuned=tuned)
         line = ranges.line()
         if not by_text or not agreement.passed or not line.passed:
             yield from range_lines(line)
@@ -212,11 +313,12 @@ def _read(path, chat, original, threads, by_text, file, sums, tuned=False):
     texts = by_text or bool(file.kv_scales)  # an 8-bit cache can cut keys and values off, whatever rounded the weights
     if texts or sums:
         what = "texts and sums" if texts and sums else "texts" if texts else "sums"
-        progress.step(f"the check {what}: one pass per reader for {reading_work(texts, sums)}", progress.BY_SIZE)
+        progress.step(f"the check {what}: each reader checks {reading_work(texts, sums)} in batches", "" if plain_file else progress.BY_SIZE)
         if not by_text:  # what the lines above needed can hold less than all matrices
-            products, ranges = Products(File(path), original), None
+            products, ranges = Products(plain_file or File(path), original), None
         try:
-            for name, line in readings(path, original, products, threads, texts, sums, ranges=ranges, tuned=tuned):
+            for name, line in readings(path, original, products, threads, texts, sums, ranges=ranges, tuned=tuned,
+                                       tokenizer=tokenizer if plain_file else None):
                 if ranges and name == "texts":
                     yield from range_lines(ranges.line())
                 yield name, line
@@ -245,6 +347,8 @@ def compare_prompts(path, cases, again=(), marks=None, excluded=()):
             return Line(False, f"for {p['case']} the released runtime writes {p['runtime'][:200]!r}, and the author's template {p['author'][:200]!r}", details)
 
     fits = len(cases) - written.count(None)
+    if cases and not fits:
+        return Line(False, "the file has no room for any test prompt", details)
     text = f"the released runtime matched {fits} of {len(cases)} normalized prompts"
     if fits < len(cases):
         text += f". Skipped {len(cases) - fits} for lack of room"
@@ -268,7 +372,7 @@ def judge_answers(path, threads, backend="cpu"):
     if slowly := too_slow(*slow):
         details["too_slow"] = [*slow[0], *slow[1]]
     place, gpu = _place(backend, adapter)
-    details |= {"gpu": True, "adapter": adapter} if gpu else {}
+    details.update(backend=backend, adapter=adapter, gpu=gpu, single_file=True)
     if not found:
         return Line(True, "not asked: the file has no room for any of the small tasks", details | {"shown": False})
     line = f"{sum(right for *_, right in found)} of {len(found)} small tasks are right on {place.rstrip(',')}" + (f"; {not_reached(missing)}" if missing else "")
@@ -312,7 +416,7 @@ def error_line(text):
 def main(path):
     import litert_lm as lm
 
-    from .check_template import prompt_writer, runtime_stop
+    from .check_template import prompt_writer, runtime_stop, stored_template
 
     data = json.load(sys.stdin)
     prompts, second_question = [], True
@@ -331,9 +435,7 @@ def main(path):
             second_question = bool(no_room(error))
         stop, short = None, []
         if data["again"]:
-            box = Container(path)
-            template = metadata.LlmMetadata.FromString(bytes(box.data(next(s for s in box.sections if s.kind == "LlmMetadataProto")))).jinja_prompt_template
-            stop, short = runtime_stop(engine, lm, data["again"], data["marks"], template)
+            stop, short = runtime_stop(engine, lm, data["again"], data["marks"], *stored_template(path))
     print(json.dumps([prompts, second_question, stop, short]))
 
 

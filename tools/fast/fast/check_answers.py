@@ -181,6 +181,7 @@ def _compare_answers(old, new, slots, backend, threads, old_on_cpu, both, change
     mine_scores = chances[1] if chances else None
     if also and not _valid_scores(mine_scores):
         return Line(False, NO_SCORES, details)
+    details.update(old_backend=None, asked_new=len(mine), right_new=len(mine) - len(wrong))
     if not wrong and not also and not message and not both:
         return Line(True, everything + silent, details)
     tasks = dict(zip((n for n in ALL if n not in left and n not in slow), mine))
@@ -188,23 +189,29 @@ def _compare_answers(old, new, slots, backend, threads, old_on_cpu, both, change
     old_graphs = [x for x in graphs["asked"] if THROUGH + x[0] in wrong]
     if both or changed:
         again, old_graphs = "".join(n for n in ALL if n not in slow), graphs["asked"]
-    theirs, error, _ = _ask(old, context, reference, threads, again + also, old_graphs)
+    theirs, error, old_adapter = _ask(old, context, reference, threads, again + also, old_graphs)
     kernel_failed = reference == "gpu" and error and error.startswith(KERNEL_FAILURE)
     if kernel_failed and gpu_only:
         return not_finished("The GPU could not compile a kernel of the old file. Try another GPU")
     if kernel_failed:
         old_on_cpu, reference = True, "cpu"
-        theirs, error, _ = _ask(old, context, reference, threads, again + also, old_graphs)
-    if old_on_cpu:
-        details["old_backend"] = reference
+        theirs, error, old_adapter = _ask(old, context, reference, threads, again + also, old_graphs)
+    details["old_attempt"] = reference
+    if not error:
+        details.update(old_backend=reference, old_adapter=old_adapter)
+        if old_on_cpu:
+            details["cpu_reference"] = "old GPU kernel failed" if kernel_failed else "old graph needs a CPU"
     if isinstance(error, Stopped):
-        return not_finished(*twice(f"{line}; the run of the old file", error))
+        stopped = not_finished(*twice(f"{line}; the run of the old file", error))
+        return stopped._replace(details=details | stopped.details)
     if error:
         if reference == "cpu":
             return Line(False, f"{line}, and the old file cannot be asked on a CPU: {error}", details | {"now": NEWER})
         return Line(False, f"{line}, and the old file does not run: {error}", details | {"now": NEWER})
     old_result = theirs.pop(GRAPHS, {})
     old_counts = theirs.pop(COUNTS, {})
+    if old_result.get("not_reached"):
+        details["old_graphs_not_called"] = old_result["not_reached"]
     no_room, no_time = ([tasks[n] for n in theirs.pop(kind, []) if n in tasks] for kind in (TOO_LONG, TOO_SLOW))
     no_time.extend(THROUGH + graph for graph in old_result.get(TOO_SLOW, []))
     prompts = theirs.pop(NUMBERS, {})
@@ -220,7 +227,7 @@ def _compare_answers(old, new, slots, backend, threads, old_on_cpu, both, change
         copied.pop(NUMBERS, None)
         theirs.update(copied)
     if omitted := no_room + no_time:
-        details["old_left_out"] = omitted
+        details.update(old_left_out=omitted, old_no_room=no_room, old_too_slow=no_time)
         details["tasks"] = [entry for entry in details["tasks"] if entry["task"] not in omitted]
         for task in omitted:
             mine.pop(task)
@@ -234,6 +241,9 @@ def _compare_answers(old, new, slots, backend, threads, old_on_cpu, both, change
     for entry in details["tasks"]:
         if entry["task"] in old_counts:
             entry["old_tokens"] = old_counts[entry["task"]]
+        key = entry["task"]
+        if key in theirs:
+            entry["old_right"], entry["old"] = theirs[key]
     if missing := set(wrong) - theirs.keys():
         return Line(False, f"{line}. The old file did not answer {', '.join(sorted(missing))}.", details)
     alike, same = silent, theirs.pop(TEMPLATE, None)
@@ -249,6 +259,7 @@ def _compare_answers(old, new, slots, backend, threads, old_on_cpu, both, change
     if also:
         old_scores = theirs.pop("chances")[1]
         different_lengths = len(mine_scores) != len(old_scores)
+        details["score_tokens"] = {"new": len(mine_scores), "old": len(old_scores)}
         if changed:
             if different_lengths:
                 found = Line(True, OTHER_PIECES)
@@ -259,8 +270,6 @@ def _compare_answers(old, new, slots, backend, threads, old_on_cpu, both, change
                 found = Line(True, f"mean absolute difference in log scores {apart:.6g} over {len(mine_scores)} tokens", {"apart": apart})
             if set(theirs) != set(mine):
                 return Line(False, "the files did not answer the same tasks", details)
-            for task in details["tasks"]:
-                task["old_right"], task["old"] = theirs[task["task"]]
             before = sum(t["old_right"] for t in details["tasks"])
             details.update(old_right=before, new_right=len(mine) - len(wrong))
             alike += f", the old file gets {before} right"
@@ -274,9 +283,6 @@ def _compare_answers(old, new, slots, backend, threads, old_on_cpu, both, change
         alike += f". {found.sentence[0].upper()}{found.sentence[1:]}"
     if not wrong:
         return Line(True, everything + alike, details)
-    for task in details["tasks"]:
-        if task["task"] in theirs:
-            task["old"] = theirs[task["task"]][1]
     lost = [task for task in wrong if theirs[task][0]]
     if lost:
         old_right = {task: f"the old file gets this one right: {task} (the new one says {mine[task][1][:60]!r})" for task in lost}

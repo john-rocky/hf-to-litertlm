@@ -31,7 +31,7 @@ class Rows(unittest.TestCase):
 
         x = np.array([[7.53125] + [2.578125] * 8 + [0] * 23], "f4") * SQUARE.minimum
         q, s = np.empty((1, 16), "i1"), np.empty((1, 1), "f2")
-        Tables(SimpleNamespace(bits=4, block=32), None, 1).round_expert("up", x, q, s, True)
+        Tables(SimpleNamespace(bits=4, block=32), None, 1).round_expert("up", x, q, s, 32, True)
         for codes, scales in ((q, s), expert_inputs.pack(x, None, "up", 32, True)):
             steps = scales.astype("f4")
             y = np.stack(((codes << 4) >> 4, codes >> 4), axis=2).reshape(x.shape) * steps

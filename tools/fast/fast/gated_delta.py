@@ -127,12 +127,12 @@ def _update(q, k, v, take, keep, s, out):
     change = np.empty_like(s, dtype=np.result_type(k, v, take, s))
     # Find the empty rows for the whole group at once. The decisions still
     # apply to one token at a time, including a partly masked group of heads.
-    fade = (keep != 1).any(axis=1)
+    fade = (keep != 1).any(axis=tuple(range(1, keep.ndim)))
     write = take.any(axis=1)
     read = q.any(axis=(1, 2))
     for t in range(len(q)):
         if fade[t]:
-            s *= keep[t][:, None, None]
+            s *= keep[t].reshape(len(s), -1, 1)
         if write[t]:
             new = (v[t] - (k[t][:, None] @ s)[:, 0]) * take[t][:, None]
             # One outer product per head, without a reduction or a change in rounding.
@@ -148,7 +148,7 @@ def custom_update(o, q, k, v, take, decay, state, count=None):
     rows = tokens if count is None else int(np.clip(count.reshape(-1)[0], 0, tokens))
     turned = [np.repeat(x[0], heads // x.shape[1], axis=0).swapaxes(0, 1)[:rows] for x in (q, k, v)]
     gates = [x.reshape(heads, tokens).T[:rows] for x in (take, np.exp(decay))]
-    y = np.zeros((tokens, heads, v.shape[3]))
+    y = np.zeros((tokens, heads, v.shape[3]), dtype=v.dtype)
     if rows:
         y[:rows], state = (lambda y, s: (y, s[None]))(*update(*turned, *gates, state[0]))
     return [y.swapaxes(0, 1)[None], state]

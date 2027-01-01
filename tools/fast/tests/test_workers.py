@@ -205,8 +205,9 @@ print(parallel.prompts([2, 5, 7], lambda n, part: n, 5), len(calls), flush=True)
 
     def test_workers_and_memory(self):
         """Each worker holds arrays of its own: there are fewer of them where little memory is left, and the report counts them all."""
-        c = mock.Mock(channels=6144)
-        with mock.patch.object(parallel, "cores", return_value=8), mock.patch.object(parallel, "available") as available:
+        c = mock.Mock(channels=6144, cache=4096)
+        with mock.patch.object(parallel, "cores", return_value=8), mock.patch.object(parallel, "available") as available, \
+                mock.patch("fast.lengths.short_cache", return_value={4096: 64}):
             for free, count in ((None, 8), (64e9, 8), (4e9, 3), (1e9, 1)):
                 available.return_value = free
                 self.assertEqual(parallel.workers(c, 1024), count)

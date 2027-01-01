@@ -42,8 +42,8 @@ def together(walks):
     from .sixteen_product import project
 
     first = walks[0]
-    if first.feedback or first.n > min(32, 524288 // first.slots):
-        return [w.run() for w in walks]
+    if first.feedback or first.n > min(32, first.batch, 524288 // first.slots):
+        return [w.run(w.batch) for w in walks]
     progress.step("checking operator groups together")
     for w in walks:
         w.used = min(w.slots, (int(w.pos.max()) // 128 + 1) * 128)
@@ -76,15 +76,19 @@ def together(walks):
             results[i] = result
 
 
-def trials(call, container, threads, pieces, selected=GROUPS, coarse=True):
+def trials(call, container, threads, pieces, selected=GROUPS, coarse=True, memory=None):
     """The difference is relative to the baseline on the same tokens, in nats."""
+    from . import sixteen_memory
+
     partitions = groups(call)
-    with ThreadPoolExecutor(threads) as pool, np.errstate(all="ignore"):
+    memory = memory or sixteen_memory.plan(call, pieces, threads, 1 + sum(bool(partitions.get(g)) for g in selected))
+    with ThreadPoolExecutor(memory["threads"]) as pool, np.errstate(all="ignore"):
         walks = {}
         for name in ("baseline", *selected):
             walk = Walk(call, pieces, pool, container, coarse)
             walk.widen = partitions.get(name, set())
             walk.ablation = name
+            walk.batch = memory["text_tokens"]
             if name == "baseline" or walk.widen:
                 walks[name] = walk
         measured = dict(zip(walks, together(list(walks.values())), strict=True))
@@ -119,17 +123,20 @@ def run(args):
     call = decode_call(decoder(container))
     precision.check_cache(call)
     pieces = sample_positions(container, call.inputs["mask"].shape[-1])
+    from . import sixteen_memory
+
+    memory = sixteen_memory.plan(call, pieces, args.threads, 1 + sum(bool(v) for v in groups(call).values()))
     report = {}
     if not args.json:
         print("Mean KL and reduction from baseline, in nats, for fp16 and fp16_fp32_accum")
-    for group, row in trials(call, container, args.threads, pieces):
+    for group, row in trials(call, container, args.threads, pieces, memory=memory):
         report[group] = row
         if not args.json:
             fields = [f"{row[m]['mean_kl']:.6g} ({row[m]['removed']:+.6g})" for m in MODES[1:] if m in row]
             print(f"{group:12}", "  ".join(fields) or row.get("reason", "no matching operators"), flush=True)
     advice = "Check changes on the target GPU. These effects overlap and cannot be added."
     if args.json:
-        print(json.dumps(dict(trials=report, next=advice), allow_nan=False))
+        print(json.dumps(dict(trials=report, next=advice, **sixteen_memory.measured(memory, pieces)), allow_nan=False))
     else:
         print("next     ", advice)
     return 0

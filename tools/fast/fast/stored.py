@@ -22,7 +22,14 @@ class Stored(Matrix):
     @property
     def identity(self):
         """Two weights with the same identity are the same numbers in the file."""
-        return self.at, self.runs, self.shape
+        return self.at, self.runs, self.shape, self.bits, self.block, self.scale_bits, getattr(self, "scales_at", None)
+
+    def same_binding(self, other):
+        """Signatures may store separate copies of the scales for shared codes."""
+        if (self.at, self.runs, self.shape, self.bits, self.block, self.scale_bits) != (
+                other.at, other.runs, other.shape, other.bits, other.block, other.scale_bits):
+            return False
+        return not self.scale_bits or self.scales(0, self.shape[0]) == other.scales(0, other.shape[0])
 
     def _pieces(self, at, size, start, count):
         """`count` rows of `size` bytes from the row `start` on, as they lie in the file."""
@@ -147,6 +154,9 @@ class StoredFade(Stored):
     def floats(self):
         return self.numbers
 
+    def codes(self, start, count):
+        return self.numbers.astype("<f4").tobytes() if count else b""
+
 
 class StoredRow(Stored):
     """A row of 32-bit numbers: the gain of a norm or a bias. `runs` counts its numbers, as if each were a row."""
@@ -186,6 +196,27 @@ def row_parts(flow, steps):
     if join.operator.option(0) not in (-1, len(flow.tensors[join.outputs[0]].shape) - 1) or join.operator.option(1, "b"):
         return
     return tuple(by_output[x] for x in join.inputs)
+
+
+class FirstRows(Matrix):
+    """The first rows of a stored matrix as a matrix of their own."""
+
+    def __init__(self, stored, count):
+        self.stored, self.shape = stored, (count, stored.shape[1])
+        self.bits, self.block, self.scale_bits = stored.bits, stored.block, stored.scale_bits
+        self.identity = stored.identity, count
+
+    def _check(self, start, count):
+        if start < 0 or count < 0 or start + count > self.shape[0]:
+            raise IndexError("rows outside the matrix")
+
+    def codes(self, start, count):
+        self._check(start, count)
+        return self.stored.codes(start, count)
+
+    def scales(self, start, count):
+        self._check(start, count)
+        return self.stored.scales(start, count)
 
 
 class JoinedRows(Matrix):

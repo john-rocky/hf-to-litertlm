@@ -467,5 +467,5 @@ class ComparisonTests(unittest.TestCase):
         logits, control = Comparison(File(old), File(new), 2).run()
         self.assertRegex(logits.sentence, r"^prompt graphs of 16, 8, 4 tokens from the start and behind others, single tokens up to the last slot 31: "
                          r"largest difference \d\.\de[+-]\d\d, a fault begins at 0\.0001$")
-        self.assertRegex(control.sentence, r"^with every second row of one matrix 1 % too large \(layer 0, behind the attention\) the largest "
+        self.assertRegex(control.sentence, r"^the test must notice a wrong copy: with every second row of one matrix 1 % too large \(layer 0, behind the attention\) the largest "
                          r"difference is \d\.\de-03, and the test refuses that$")

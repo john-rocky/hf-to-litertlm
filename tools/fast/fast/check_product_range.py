@@ -6,21 +6,34 @@ import numpy as np
 
 from .check_activation import LIMIT, energy, relative
 from .check_file import Line
-from .half_products import ROLES
+from .half_products import KIMI, ROLES
 from .precision import LARGEST
 from .reference import ACTIVATIONS
 
 
 class Ranges:
-    def __init__(self, original, products=None, config=None):
+    def __init__(self, original, products=None, config=None, *, kimi=""):
         """`config`: the original's, with the shared part of its experts where the file has it."""
+        self.roles = set() if kimi == "only" else set(ROLES)
+        if kimi:
+            self.roles.update(KIMI)
         self.original, self.products = original, products
         self.config = products.config if products else config or original.config
         self.square = bool(self.config.blocks) or self.config.activation == "relu2"
         self.maxima, self.lock = {}, Lock()
         self.coverage, self.losses = {}, {}
         self.pending = []
+        self.isolated = None
         self.tokens = 0
+
+    def reuse(self, other):
+        """Take only the matching passage measurements. Isolated probes still read the file."""
+        if (self.products or self.original is not other.original or self.config != other.config
+                or self.roles != other.roles or other.pending):
+            return False
+        self.maxima, self.coverage = other.maxima, other.coverage
+        self.losses, self.tokens = other.losses, other.tokens
+        return True
 
     def record(self, kind, **values):
         for stage, value in values.items():
@@ -34,7 +47,7 @@ class Ranges:
             with self.lock:
                 self.tokens += len(x)
         layer, _, role = name.rpartition(".")
-        if not layer or role not in ROLES:
+        if not layer or role not in self.roles:
             return
         i = int(layer)
         if role in ("gate", "up", "down"):
@@ -52,7 +65,7 @@ class Ranges:
         if name != "head" or not start:
             self.matrix(name, x, y)
         layer, _, role = name.rpartition(".")
-        if layer and role == "down":
+        if layer and role == "down" and role in self.roles:
             kind = "shared" if int(layer) in self.config.shared_layers else "dense"
             self.small(int(layer), kind, x, weights, y)
         if self.products:
@@ -61,9 +74,10 @@ class Ranges:
     def experts(self, layer, x, scores, pool):
         from .check_products import expert_answer
 
+        ranges = None if self.roles == KIMI else self
         if self.products:
-            return self.products.experts(layer, x, scores, pool, ranges=self)
-        return expert_answer(self.original, layer, x, scores, pool, ranges=self)[0]
+            return self.products.experts(layer, x, scores, pool, ranges=ranges)
+        return expert_answer(self.original, layer, x, scores, pool, ranges=ranges)[0]
 
     def up(self, x, u, gate=None, kind="routed"):
         if self.config.mixture.gate:
@@ -126,8 +140,14 @@ class Ranges:
                 # A routed expert can receive at most the entire share.
                 self.down("routed", x, y, m.total or 1.)
 
-    def read(self, file, threads):
-        """Agreement can skip a short text. Only then start a reading here."""
+    def read(self, file, threads, *, tuned=False):
+        """Read isolated tokens even when agreement already measured the passage."""
+        from .check_isolated import examine
+        from .check_model import with_file_vectors
+
+        if self.isolated is None:
+            original = with_file_vectors(self.original, file.path) if tuned else self.original
+            self.isolated = examine(file, original, self.roles, threads)
         if self.maxima:
             return
         from .check_agreement import next_scores
@@ -143,7 +163,7 @@ class Ranges:
         tokens = [*vocabulary.beginning, *passage][:min(TOKENS, self.config.cache)]
         if len(tokens) < 16:
             tokens = np.resize(tokens or [0], 16).tolist()
-        next_scores(self.original, tokens, threads, self)
+        next_scores(self.original, tokens, threads, self, picks=True)
 
     def line(self):
         while self.pending:
@@ -161,13 +181,37 @@ class Ranges:
         details = dict(limit=LARGEST, largest=finite(top), warning=warning,
                        maxima={k: {s: finite(v) for s, v in row.items()} for k, row in self.maxima.items()})
         text = ", ".join(f"{k} {v:,.5g}" for k, v in sorted(peaks.items()))
+        advice = "rebuild without --form products.fp16"
+        if self.roles == KIMI:
+            advice = "rebuild without --form kimi_products.fp16"
+        elif self.roles & KIMI:
+            advice += " and --form kimi_products.fp16"
         if not safe:
-            details["now"] = "rebuild without --form products.fp16"
+            details["now"] = advice
             text = f"{worst} exceeds the FLOAT16 range. " + text
         elif warning:
             text = f"Warning, {worst} reaches a quarter of the limit or more. Other inputs may overflow. " + text
         details["tokens"] = self.tokens
         text += f" on {self.tokens:,} tokens, limit {LARGEST:,.0f}"
+        if self.isolated:
+            sample = details["isolated"] = self.isolated
+            peak = sample["largest"] if sample["largest"] is not None else np.inf
+            text += (f". Checked all {sample['vocabulary']:,} embeddings and the first {sample['all_through']} layers"
+                     f" on every token alone, all {sample['layers']} layers on {sample['full']:,} tokens")
+            text += f". Stored peak {peak:,.6g} at token {sample['token']} in {sample['product']}"
+            if sample["bounds"]:
+                text += (f". In exact arithmetic the row bounds cover {sample['below']} of {len(sample['bounds'])} expert sums"
+                         " for any input")
+            if self.roles != KIMI and (left := len(self.config.expert_layers) - sample["below"]):
+                text += f". Safety is unknown for {left} expert sums. For 32-bit products, {advice}"
+            text += ". Other inputs and GPU rounding can still overflow"
+            if peak > LARGEST:
+                safe = False
+                details["now"] = advice
+                text = f"Token {sample['token']} alone exceeds the FLOAT16 range in {sample['product']}. " + text
+            elif peak >= LARGEST / 4:
+                details["warning"] = True
+                text += ". Warning, the stored peak reaches a quarter of the limit or more"
         if self.coverage:
             details["experts"] = self.coverage
             reached, tried, total = (sum(row[k] for row in self.coverage.values()) for k in ("reached", "tried", "total"))
@@ -200,6 +244,6 @@ class Ranges:
                     details.setdefault("small_products", []).append(message + ".")
             if failures:
                 safe = False
-                details["now"] = "rebuild without --form products.fp16"
+                details["now"] = advice
                 text = ". ".join([*failures, text])
         return Line(safe, text, details)

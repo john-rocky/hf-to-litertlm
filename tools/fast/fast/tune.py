@@ -4,10 +4,10 @@ import hashlib
 import importlib.util
 import json
 import math
+import os
 import random
 import shlex
 import sys
-import tempfile
 import time
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -23,6 +23,7 @@ from .check_template import tokens_of
 from .errors import Refused, Unusable
 from .find_model import find_model
 from .given import opened
+from .publish import staging_directory
 from .report import peak_memory
 from .stored import StoredRow
 
@@ -63,6 +64,7 @@ def add_tune_command(parsers):
     duration = p.add_mutually_exclusive_group()
     duration.add_argument("--minutes", type=float, help="approximate time for training alone, converted to steps by timing the first one")
     duration.add_argument("--steps", type=int, help="fixed steps per group for repeatable runs, zero for the proof alone")
+    p.add_argument("--json", metavar="REPORT", help="save the checks of the tuned file in a new report")
     p.add_argument("--no-save", action="store_true", help="keep no state beside NEW. This needs far less disk, but a stop loses the training")
     p.add_argument("--no-test", action="store_true", help="write NEW behind the check of its numbers, without the checks that run its graphs. Run test later")
     add_threads(p, "tuning and checks")
@@ -71,6 +73,8 @@ def add_tune_command(parsers):
 
 def check_type(folder):
     _, _, c = read_hf.read_settings(folder)
+    if c.sinks or c.query_rank or getattr(c, "hybrid", None):
+        raise Refused("Tuning does not support learned sinks, grouped routing or small hybrids.")
     if c.parts or c.mixture and not c.mixture.gate:
         raise Refused(REFUSAL)
 
@@ -163,6 +167,11 @@ def own_text(path, teacher, stops, batch, front, own, asked, longer, options, st
         found = json.loads(kept.read_text())
     except (OSError, ValueError):
         found = {}
+    ours = isinstance(found, dict) and "wanted" in found or kept.is_file() and kept.read_bytes().startswith(b'{"wanted"')  # a kill can cut it short
+    # The state of a stopped run fits these very texts only. Another file of that name is not this tool's to replace.
+    if kept.is_symlink() or kept.exists() and not ours or os.path.lexists(path) and found.get("wanted") != wanted:
+        raise Unusable(f"{path} or {kept} is there already and does not belong to this run. Use the same inputs, settings and device, with as much free memory "
+                       "as at the start, or another NEW.")
     if found.get("wanted") != wanted:
         found = dict(wanted=wanted)
     parts = {"written": ("the original writes texts", lambda: teacher.written(front, length, own)),
@@ -282,23 +291,37 @@ def publish(a, source, old, digest, result):
     if name := origin.named_model(old.container.system):
         notes[origin.NAME] = "@".join(filter(None, name))
     progress.step("writing and checking every byte")
-    with tempfile.TemporaryDirectory(dir=a.new.parent, prefix=".tune-") as folder:
+    with staging_directory(a.new, ".tune-") as (folder, install):
         path = Path(folder) / a.new.name
         output = tune_file.write(path, old, changes, notes)
         tune_file.verify(path, old, changes, notes)
         print("numbers   every graph has the tuned codes, scales and norms", flush=True)
         del result, changes
+        from .coverage import finish
+        checks = []
+        report = {"rewrite": "tune", "test": {"checks": checks}}
+
+        def conclude(passed):
+            report["exit"] = 0 if passed else 1
+            report["test"]["passed"] = passed
+            finish(report, a, passed)
+            if getattr(a, "json", None):
+                new_file.save_report(a.json, report)
+            return report["exit"]
+
         for name, line in checkpoint_lines(source.folder, File(path), False, a.threads, tuned=True):
+            checks.append({"name": name, "passed": line.passed, "sentence": line.sentence} | line.details)
             status = "FAILED" if not line.passed else "ok" if line.details.get("shown", True) else "--"
             print(f"{name:9} {status}  {line.sentence}", flush=True)
             if not line.passed:
-                return 1
+                return conclude(False if line.details.get("finished", True) else None)
             if a.no_test and name == "weights":
                 print("test      not asked: --no-test", flush=True)
                 break
-        pack.give_name(path, a.new)
+        install(path)
+        report["output"] = output | {"path": str(a.new)}
     print(f"written   {a.new}, {output['bytes']} bytes, sha256 {output['sha256']}")
-    return 0
+    return conclude(True)
 
 
 def run(a):
@@ -315,7 +338,11 @@ def run(a):
     install = "uv run --with torch fast.py " + shlex.join(sys.argv[1:])
     if importlib.util.find_spec("torch") is None:
         raise Unusable(install)
-    new_file.check_names(a.new)
+    new_file.check_names(a.new, a.json)
+    if a.json:
+        new_file.report_path(a.json, a.new)
+        if Path(a.json).resolve() in (Path(f"{a.new}.tune").resolve(), Path(f"{a.new}.tune.json").resolve()):
+            raise Unusable("Choose a report name separate from the training state.")
     new_file.need_runtime()
     source = find_model(a.model)
     check_type(source.folder)
@@ -352,6 +379,6 @@ def run(a):
         engine.torch.cuda.empty_cache()
     status = publish(a, source, old, digest, result) if result else int(a.steps != 0)
     if result is None or status == 0:
-        for used in (path, Path(f"{path}.json")):
+        for used in () if a.no_save and os.path.lexists(path) else (path, Path(f"{path}.json")):  # --no-save made no state: that one is another run's
             used.unlink(missing_ok=True)
     return status

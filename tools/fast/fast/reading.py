@@ -49,15 +49,20 @@ def as_scores(values):
 
 def bits_of(path):
     """How many bits a weight of the decoder takes in the mean, its scales not counted, or None when the graph can not be read."""
-    from .check_file import BITS, File
+    from .check_file import BITS, File, is_moe
+    from .gate import Fault
 
     try:
-        graph, seen = File(path).decoder, {}
-        for tensor in graph.subgraph("decode").tensors:
+        graph, seen = File(path, check_gates=True).decoder, {}
+        sub = graph.subgraph("decode")
+        experts = {i for op in sub.operators if is_moe(graph, op) for i in op.inputs[3:9:2]}
+        for i, tensor in enumerate(sub.tensors):
             size = math.prod(map(int, tensor.shape)) if tensor.shape is not None else 0
-            if size >= 1024 and len(tensor.shape) == 2 and tensor.type in BITS and graph.stored(tensor) is not None:
+            if (i in experts or size >= 1024 and len(tensor.shape) == 2) and tensor.type in BITS and graph.stored(tensor) is not None:
                 seen[graph.place(tensor)] = size, BITS[tensor.type]
         return round(sum(n * bits for n, bits in seen.values()) / sum(n for n, _ in seen.values()), 2) if seen else None
+    except Fault:
+        raise
     except Exception:  # a graph of a kind that this tool does not know is read by the runtime all the same
         return None
 
@@ -195,28 +200,83 @@ def numbers_of(m, start, count, least=0):
     return (whole.reshape(count, scales.shape[1], -1) * scales[:, :, None]).reshape(count, -1)
 
 
+class PlainRefused(Unusable):
+    """The file needs a feature the plain reader does not support."""
+
+
 def of_the_file(path):
     """(what the plain decoder has to know, the rows of a matrix by its name, the vectors of tokens by their numbers), all out of the file. Its
     graph is shown to compute this decoder first; a file that this tool can not read is refused."""
     from types import SimpleNamespace
 
-    from .check_file import File, tables
+    from .check_expert_weights import tables_by_layer
+    from .check_file import File, tables, is_moe
     from .check_run import look_up
     from .rewrite import opened
-    from .stored import StoredMatrix, StoredRow
+    from .stored import StoredFilter, StoredMatrix, StoredRow
 
+    old = fault = None
     try:
         old = opened(path)
     except Refused as why:
-        raise Unusable(f"--plain reads the numbers of files that this tool knows, and not of {path}: {why}") from None
-    c = old.config
-    if old.front is not None or c.given_rotation:
+        fault = why
+    if old and (old.front is not None or old.config.given_rotation):
         raise Unusable("--plain cannot run the operators before the layers in this file. Run read without --plain.")
-    if c.linear_heads or c.mamba_heads or old.experts or not all(isinstance(m, (StoredMatrix, StoredRow)) for m in old.matrices.values()):
-        raise Unusable("--plain knows models of attention and feed-forward layers alone")
+    file = File(path)
+    try:  # what is wrong with a router says more than what the reader of whole files says
+        experts = any(is_moe(file.decoder, op) for op in file.decoder.subgraph("decode").operators)
+        routing = old.experts.routing if old and old.experts else None
+        banks = tables_by_layer(file.decoder, "decode", rebuild=True, mixture=routing) if experts else {}
+    except Refused as why:
+        raise PlainRefused(str(why)) from None
+    if fault:
+        raise PlainRefused(f"--plain reads the numbers of files that this tool knows, and not of {path}: {fault}")
+    c = old.config
+    if c.mamba_heads or not all(isinstance(m, (StoredMatrix, StoredRow)) for m in old.matrices.values()):
+        raise PlainRefused("Use --cpu to read this graph with the runtime.")
+
     vectors = {name: m for name, m in old.matrices.items() if isinstance(m, StoredRow)}
-    table = tables(File(path))[0]
-    return SimpleNamespace(config=c, vectors=vectors), lambda name: numbers_of(old.matrices[name], 0, old.matrices[name].shape[0]), lambda tokens: look_up(table, np.array(tokens))
+    for name, m in old.matrices.items():
+        if isinstance(m, StoredFilter):
+            vectors[name] = SimpleNamespace(codes=lambda start, count, m=m: m.floats().tobytes())
+    table = tables(file)[0]
+    reader = SimpleNamespace(config=c, vectors=vectors, only_on_a_gpu=file.only_on_a_gpu)
+    if old.experts:
+        reader.expert_answer = stored_experts(old, banks)
+
+    def rows(name):
+        layer, _, role = name.rpartition(".")
+        if role == "shared_gate" and old.experts and (part := old.experts.parts["decode"][int(layer)]).with_gate:
+            return numbers_of(old.matrices[layer + ".expert_router"], part.n, 1)
+        m = old.matrices[name]
+        return numbers_of(m, 0, m.shape[0])
+
+    rows.head = lambda start, n: numbers_of(old.matrices["head"], start, n)
+    return reader, rows, lambda tokens: look_up(table, np.array(tokens))
+
+
+def stored_experts(old, banks):
+    """Use only the router layouts whose normalization can be read from the graph without a checkpoint."""
+    from .grouped_experts import grouped
+    from .reference import ACTIVATIONS
+
+    parts = old.experts.parts["decode"]
+    mixtures = {}
+    for layer, part in parts.items():
+        if not np.all(part.moe.inputs[-1].values() == 1) or "gate_codes" not in part.weights:
+            raise PlainRefused(f"Use --cpu to read the expert layout in layer {layer + 1}.")
+        mixtures[layer] = banks[layer]["up"].mixture
+
+    def answer(layer, x, scores, pool):
+        m, part = mixtures[layer], parts[layer]
+        gate = None
+        if m.inside and layer in old.config.gated_shared:
+            gate = scores[:, m.experts] if part.with_gate else x @ numbers_of(old.matrices[f"{layer}.shared_gate"], 0, 1).T
+        bias = banks[layer]["up"].bias if m.bias else None
+        return grouped(x, scores[:, :m.experts], m, ACTIVATIONS[part.moe.attributes["activation"]],
+                       lambda name, e: banks[layer][name].floats(e), pool, bias=bias, shared_gate=gate)
+
+    return answer
 
 
 def of_the_original(folder, slots, passes=None):
@@ -224,7 +284,34 @@ def of_the_original(folder, slots, passes=None):
 
     original = read_model(folder, slots, passes)
     whole = lambda name: original.weights[name].rows(0, original.weights[name].shape[0])
+    if not getattr(original.config, "hybrid", None):
+        whole.head = original.weights["head"].rows
     return original, whole, lambda tokens: np.concatenate([original.weights["embed"].rows(t, 1) for t in tokens])
+
+
+def of_both(file, folder, slots):
+    """The numbers of the file in the decoder that the settings of the original describe. A file does not say all of them, such as how a router makes its shares."""
+    from . import spread
+    from .check_file import tables
+    from .check_model import with_file_vectors
+    from .check_products import Products
+    from .check_run import look_up
+    from .read_hf import read_model
+
+    original = read_model(folder, slots, file.passes)
+    if getattr(original.config, "hybrid", None):
+        from .hybrid_proof import opened, stored, unpack
+
+        bound = stored(opened(file.path), original.weights | original.vectors)
+        return original, lambda name: unpack(bound[name]), None
+    if file.spread:
+        original, _ = spread.turned(original)
+    original = with_file_vectors(original, file.path)
+    products = Products(file, original)
+    table = tables(file)[0]
+    rows = lambda name: products.rows(name, 0, original.weights[name].shape[0])
+    rows.head = lambda start, n: products.rows("head", start, n)
+    return original, rows, lambda tokens: look_up(table, np.array(tokens)), products
 
 
 def identity(source):
@@ -234,9 +321,9 @@ def identity(source):
     return source.revision or hashlib.sha256(" ".join(digest_of(source.folder / name) for name in ["config.json", *source.read]).encode()).hexdigest()
 
 
-def read_plainly(path, pieces, model=None, threads=8, front=""):
-    """The same by the plain decoder of this tool, in 32-bit floats: the numbers that the file holds, or with `model` those of that original. Of the
-    runtime only the tokenizer is asked. All pieces pass a layer together, so one layer is in memory at a time."""
+def read_plainly(path, pieces, model=None, threads=8, front="", numbers=False):
+    """The same by the plain decoder of this tool, in 32-bit floats: the numbers that the file holds, or with `model` those of that original.
+    With `numbers` too the original gives the settings, and the file the numbers of its matrices. Of the runtime only the tokenizer is asked. All pieces pass a layer together, so one layer is in memory at a time."""
     from concurrent.futures import ThreadPoolExecutor
 
     from .check_file import File
@@ -245,6 +332,7 @@ def read_plainly(path, pieces, model=None, threads=8, front=""):
     from .find_model import find_model
     from .pieces import digest
 
+    products = None
     if not model and is_looped(path):
         raise Refused("To read dory2 with the plain decoder, use --original MODEL instead of --plain.")
     stamp = model_stamp(path)
@@ -262,14 +350,28 @@ def read_plainly(path, pieces, model=None, threads=8, front=""):
     if model:
         source = find_model(model)
         source.get_weights(lambda text: progress.step(f"downloading {text}"))
+    if model and not numbers:
         about = {"file": source.in_words(), "bytes": None, "sha256": identity(source), "bits": None}
         decoder, rows, vectors = of_the_original(source.folder, room, file.passes)
     else:
         about = {"file": Path(path).name, "bytes": stamp[0], "sha256": model_digest(path, stamp), "bits": bits_of(path)}
-        decoder, rows, vectors = of_the_file(path)
+        decoder, rows, vectors, *more = of_both(file, source.folder, room) if model else of_the_file(path)
+        products = more[0] if more else None
     progress.step(f"the plain decoder reads {len(pieces)} pieces", progress.BY_SIZE)
-    with ThreadPoolExecutor(threads) as pool:
-        scores = chances(decoder, rows, vectors, [before + rest for _, before, rest in cut], pool, progress.part)
+    texts = [before + rest for _, before, rest in cut]
+    if getattr(decoder.config, "hybrid", None):
+        from . import hybrid_reference as hybrid
+
+        weights = {k: rows(k) for k in decoder.weights | decoder.vectors} if numbers else hybrid.numbers(decoder)
+        keys = hybrid.keys_of(decoder)
+        scores = []
+        for tokens in texts:
+            logits = hybrid.decode(decoder.config, weights, tokens, keys)[0][:-1]
+            logits -= logits.max(1, keepdims=True)
+            scores.append((logits[np.arange(len(logits)), tokens[1:]] - np.log(np.exp(logits).sum(1))).tolist())
+    else:
+        with ThreadPoolExecutor(threads) as pool:
+            scores = chances(decoder, rows, vectors, texts, pool, progress.part, products)
     unchanged(path, stamp)
     about = {"format": FORMAT} | about | {"runtime": f"the plain decoder of fast.py {__version__}", "backend": "plain", "floats": "fp32", "gpu": None, "pieces_sha256": digest(pieces), "in_front": front}
     return with_pieces(about, pieces, {p["id"]: (of_tokens(before), of_tokens(rest), as_scores(s[len(before) - 1 :])) for p, (_, before, rest), s in zip(pieces, cut, scores, strict=True)})
@@ -287,7 +389,7 @@ def add_read_command(parsers):
     p.add_argument("--cpu", action="store_true", help="read on a CPU. The runtime rounds what goes into a matrix product to 8 bits there, so lay it only beside another reading on a CPU")
     p.add_argument("--fp32", action="store_true", help="ask for 32-bit floats whatever the file says, for both files: does a loss change with them? Such a reading clears no file")
     p.add_argument("--plain", action="store_true", help="compute with the plain decoder of this tool instead of the runtime, in 32-bit floats, for a file that this tool can read. Needs no GPU, takes long for a large model, and says what the numbers of the file are worth, not what a GPU makes of them")
-    p.add_argument("--original", metavar="MODEL", dest="author", help="read the author's own weights with the plain decoder: a folder, or a name on Hugging Face. FILE, a file of the same model, gives the tokenizer")
+    p.add_argument("--original", metavar="MODEL", dest="author", help="read the author's own weights with the plain decoder: a folder, or a name on Hugging Face. FILE, a file of the same model, gives the tokenizer. With --plain it reads the numbers of FILE instead and takes only the settings of MODEL: so --plain reads every kind of file that model writes")
     p.add_argument("--front", default="", metavar="TEXT", help="text right in front of every piece, such as the beginning of a chat")
     add_threads(p, "reading on a CPU")
     p.set_defaults(run=_run)
@@ -305,13 +407,25 @@ def _run(a):
     pieces, number = load(a.pieces)
     if not os.path.isfile(a.file) or not a.file.endswith(".litertlm"):
         raise Unusable(f"{a.file} is no .litertlm file")
+    if plain or a.cpu:
+        from .container import Container
+        from .pictures import drafted
+
+        if notes := drafted(Container(a.file)):
+            if plain:
+                raise Unusable("For a plain reading, use the picture file from before draft.")
+            if notes.get("backend_constraint") == "gpu":
+                raise Unusable("This file requires a GPU. Run read without --cpu.")
     with whole_or_none(a.out) as out:
         if plain:
-            reading = read_plainly(a.file, pieces, a.author, a.threads, a.front)
+            reading = read_plainly(a.file, pieces, a.author, a.threads, a.front, a.plain)
         else:
             progress.step(f"the released runtime reads {len(pieces)} pieces", progress.BY_SIZE)
             reading = read(a.file, pieces, a.cpu, a.fp32, a.threads, a.front)
+        from .coverage import readings
+        reading["coverage"] = readings([reading], len(pieces), "read")
         json.dump({"set": number} | reading, out)
+    print(*reading["coverage"]["lines"], sep="\n")
     by = {}
     for p in reading["pieces"]:
         by.setdefault(p["kind"], []).extend(p["scores"])

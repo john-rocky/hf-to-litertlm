@@ -9,44 +9,83 @@ the draft model write the next drafts behind that one. They leave the graph in t
 that output: it hands it to the small model, which gives the drafts out one by one.
 
 What the draft model needs of the text are keys and values that come from the results of some layers of the language model. So every graph of the file writes them, a prompt too, into caches
-of their own behind those of the language model. The rows of the block go into the same caches, behind the rows of the pass, and the next pass writes over them.
+of their own behind those of the language model. These caches have room for the block even after the last verifier row. The next pass writes over the block.
 """
 from dataclasses import replace
 
 import numpy as np
 
-from . import dflash2
+from . import dflash2, places, spark_draft, whole_groups
 from .decoder import Call, known
+from .draft_caches import scratch
 from .drafter_weights import DIGIT, HALF, SMALL
+from .errors import Refused
 from .graph import BOOL, INT32, OP, Model, filled, tfl
-from .operators import cache_update, heads_first, live_range, qkv_norm_rope, rms_norm, rope, sdpa, swiglu
+from .operators import cache_update, cut, heads_first, qkv_norm_rope, rms_norm, rope, sdpa, swiglu, turn
 from .parts import forms_of
+from .precision import LARGEST
 
 CHECKS = "one_operator", "pairs"
-MOST = 6  # one operator for the state of a convolution keeps 7 rows at most
+MOST = 6
 
 
-def width(drafts):
-    """How many numbers a row of `activations` has: two for each draft, filled up to a power of two."""
+def short_experts(c):
+    return bool(c.expert_layers and c.conv_layers and not (c.linear_heads or c.mamba_heads))
+
+
+def maximum(c, drafter):
+    if drafter.kind == "copy":
+        return drafter.most
+    if getattr(c, "inkling", False):
+        return min(drafter.most, 7)
+    if drafter.spark:
+        return min(drafter.most, spark_draft.MAX_PROPOSALS)
+    if short_experts(c) and drafter.kind == "look_ahead":
+        from .draft_settings import LFM_DRAFT
+        raise Refused(LFM_DRAFT)
+    return min(drafter.most, 8 if short_experts(c) else MOST)
+
+
+def check_inputs(experts, vectors):
+    if experts and vectors:
+        raise Refused("Drafts for expert layers require token prompts. Use the base file for pictures or sound, or build a text-only file with model first.")
+
+
+def width(drafts, config=None):
+    """The runtime copies as many activations as there are numbers in a token vector."""
+    if config and config.prefill_input == "embeddings":
+        return places.width(config)
     return 1 << (2 * drafts - 1).bit_length()
 
 
-def write_drafted(config, form, lengths, drafter, drafts, check="one_operator", *, low_scores=False):
+def write_drafted(config, form, lengths, drafter, drafts, check="one_operator", *, low_scores=False, experts=None):
     """`check` says how `verify` writes the attention of the language model and of the block. one_operator: all rows at once. pairs: two rows an operator. For three rows and more LiteRT's
     delegate for Metal takes the kernel of a prompt, which reads the whole talk on a few cores of the GPU however few the rows are; for one or two rows it takes the one of a single token."""
-    limit = drafter.most if drafter.kind == "copy" else min(drafter.most, MOST)
+    check_inputs(config.expert_layers, config.prefill_input == "embeddings")
+    limit = maximum(config, drafter)
     if not 1 <= drafts <= limit:
         raise ValueError(f"this draft model writes 1 to {limit} drafts in a pass, and {drafts} were asked for")
     if check not in CHECKS:
         raise ValueError(f"check: {check!r} is not one of {', '.join(CHECKS)}")
     if config.kv_scales:
         raise ValueError("A draft model cannot use an 8-bit key/value cache.")
+    if getattr(config, "inkling", False):
+        from .inkling_drafted import Draft, write
+        if not isinstance(drafter, Draft) or low_scores or experts:
+            raise Refused("Use the Inkling DFlash 2 draft model with the original target projections.")
+        return write(config, lengths, drafter, drafts, check)
     prompt, decode = forms_of(form)
+    if experts:
+        part = next(iter(experts.parts["decode"].values()))
+        router = "with_gate" if part.with_gate else "apart"
+        prompt, decode = replace(prompt, router=router), replace(decode, router=router)
     known(config, lengths, decode)
     if "written" in (prompt.cache, decode.cache):
         raise ValueError("a draft model needs the operator for the cache")
-    if "embeddings" in (config.prefill_input, config.decode_input):
+    if config.decode_input == "embeddings":
         raise ValueError("a draft model needs graphs that look their tokens up themselves")
+    if config.prefill_input == "embeddings":
+        prompt = replace(prompt, input="embeddings")
     # The last layer can have low scores that a prompt ending at its cache never computed.
     attention = "two_products" if low_scores else prompt.attention
     if drafter.taps and max(drafter.taps) == config.layers - 1:
@@ -66,8 +105,12 @@ def write_drafted(config, form, lengths, drafter, drafts, check="one_operator", 
         kind = Look
     calls = [kind(model.graph(f"prefill_{t}"), config, prompt, "prompt", t, drafter, drafts, check) for t in lengths]
     calls += [kind(model.graph("decode"), config, decode, "decode", 1, drafter, drafts, check)]
-    calls += [kind(model.graph("verify"), config, replace(prompt, end="logits", attention=attention), "verify", drafts + 1, drafter, drafts, check)]
+    verify = replace(prompt, end="logits", attention=attention, input="tokens")
+    if config.places:
+        verify = replace(verify, rotation="fused")
+    calls += [kind(model.graph("verify"), config, verify, "verify", drafts + 1, drafter, drafts, check)]
     for call in calls:
+        call.experts, call.banks = None, experts
         call.build()
         model.signature(call.g, call.inputs, call.outputs)
     return model.serialize()
@@ -81,9 +124,7 @@ def late_class(config):
         return LoopedDrafted
     if not config.conv_layers:
         return Drafted
-    if not (config.linear_heads or config.mamba_heads):
-        raise ValueError("the language model has convolution-only layers whose state cannot go back behind a wrong draft")
-    if config.mamba_heads or config.extra_norms or config.expert_layers:
+    if config.mamba_heads or (config.linear_heads and config.extra_norms):
         raise ValueError("a draft model beside layers of this kind is not known here yet")
     from .late import LateDrafted
 
@@ -98,6 +139,20 @@ class Drafted(Call):
     def __init__(self, graph, config, form, kind, tokens, drafter, drafts, check):
         super().__init__(graph, config, form, None if kind == "decode" else tokens)
         self.kind, self.drafter, self.drafts, self.check, self.taps = kind, drafter, drafts, check, {}
+        self.padded_cache = kind == "prompt" and (config.prefill_input == "embeddings" or bool(config.conv_layers and not config.linear_heads))
+
+    def layers(self, h):
+        result = super().layers(h)
+        if self.form.products == "fp16":
+            from .half_products import insert_casts
+            insert_casts(self.g, self.c)
+        return result
+
+    def routed(self, layer, x, name):
+        if self.banks:
+            from .draft_experts import routed
+            return routed(self, layer, x)
+        return super().routed(layer, x, name)
 
     def passed(self, layer, h):
         if layer in self.drafter.taps:
@@ -105,7 +160,7 @@ class Drafted(Call):
 
     def begin(self):
         h = super().begin()
-        if self.form.rotation == "written":
+        if self.form.rotation == "written" and not self.c.places:
             self.positions = self.g.reshape(self.input_pos, [1, self.t])
         return h
 
@@ -113,8 +168,11 @@ class Drafted(Call):
         self.complete(self.layers(self.begin()))
 
     def complete(self, h):
-        g = self.g
-        context = self.context(g.concat([self.taps[layer] for layer in self.drafter.taps], 2) if len(self.taps) > 1 else self.taps[self.drafter.taps[0]])
+        g, d = self.g, self.drafter
+        taps = [self.taps[layer] for layer in d.taps]
+        if d.spark:
+            taps = [rms_norm(g, x, g.weight(f"draft.fc_norm.{i}", [d.config.hidden]), d.config) for i, x in enumerate(taps)]
+        context = self.context(g.concat(taps, 2) if len(taps) > 1 else taps[0])
         if self.kind == "prompt":
             return
         scores = self.scores(h, all_rows=True)
@@ -124,13 +182,21 @@ class Drafted(Call):
             anchor, kept = self.judged(scores)
             self.settle(kept)
             self.result("activations", self.digits(self.block(anchor, kept, context)))
-        self.result("logits", scores)
+        self.result("logits", whole_groups.fill(g, scores))
 
     def empty_drafts(self):
         """Decode has no drafts. The runtime still wants a computed output."""
-        g, wide = self.g, width(self.drafts)
-        at = g.cast(g.reshape(self.input_pos, [1, 1, 1]))
-        self.result("activations", g.op(OP.MUL, [at, g.constant(np.zeros(wide), [wide])], [1, 1, wide]))
+        g, wide = self.g, width(self.drafts, self.c)
+        if self.c.cache <= LARGEST or getattr(self.c, "inkling", False):
+            # Inkling commits at most nine rows even when the position exceeds FP16.
+            rows = self.commit if getattr(self.c, "inkling", False) else self.input_pos
+            at = g.cast(g.reshape(rows, [1, 1, 1]))
+            self.result("activations", g.op(OP.MUL, [at, g.constant(np.zeros(wide), [wide])], [1, 1, wide]))
+            return
+        # A late position can become infinity in half precision. Make the zero in INT32.
+        at = g.reshape(self.input_pos, [1, 1, 1])
+        zeros = g.constant(np.zeros(wide), [1, 1, wide], INT32)
+        self.result("activations", g.cast(self.whole(OP.MUL, [at, zeros], [1, 1, wide])))
 
     def settle(self, kept):
         """What a model with states has to do with the number of right drafts: nothing here."""
@@ -168,25 +234,34 @@ class Drafted(Call):
             taps = g.multiply(taps, g.weight("draft.lifts", [len(self.drafter.taps) * self.c.hidden]))
         x = self.linear(taps, "draft.fc", c.hidden)
         x = rms_norm(g, x, g.weight("draft.context_norm", [c.hidden]), replace(c, norm_eps=c.norm_eps / HALF**2))
-        row, half = self.linear(x, "draft.kv", 2 * n * j * size), n * j * size
+        row, half = self.linear(x, "draft.kv", 2 * n * j * size, c.qkv_bias), n * j * size
         k, v = (heads_first(g, g.slice(row, [0, 0, at], [1, t, half]), size) for at in (0, half))
-        k = g.multiply(rms_norm(g, k, g.constant(np.ones(size), [size]), c), g.weight("draft.kn", [1, n * j, 1, size]))  # the heads of all layers at once
-        k = rope(g, k, self.positions, c)
+        if not self.drafter.spark:
+            k = g.multiply(rms_norm(g, k, g.constant(np.ones(size), [size]), c), g.weight("draft.kn", [1, n * j, 1, size]))  # the heads of all layers at once
+        # The block drafter counts rows in its own sequence.
+        at = g.reshape(self.input_pos, [1, t]) if self.c.places else self.positions
+        k = self.draft_turn(k, at) if c.frequencies else rope(g, k, at, c)
         parts = [[g.slice(x, [0, i * j, 0, 0], [1, j, t, size]) for x in (k, v)] for i in range(n)]
         return parts if self.kind == "verify" else [self.written(i, *part, self.live) for i, part in enumerate(parts)]
+
+    def draft_turn(self, x, at):
+        """YaRN needs explicit angles. A fused rotary kernel only knows a base."""
+        c = self.drafter.config
+        return self.scaled(turn(self.g, x, at, c), c.rope_gain)
 
     def written(self, i, k, v, live):
         """The caches of layer i of the draft model with these rows in them, from the first token of the pass on."""
         c, own = self.c, self.drafter.config
-        names = [f"kv_cache_{x}_{c.layers + i}" for x in "kv"]
-        caches = self.port(names[0], [1, own.kv_heads, c.cache, own.head_dim]), self.port(names[1], [1, own.kv_heads, own.head_dim, c.cache])
+        slots = c.cache + scratch(self.drafter.rows(self.drafts))
+        names = [f"kv_cache_{x}_{c.draft_start + i}" for x in "kv"]
+        caches = self.port(names[0], [1, own.kv_heads, slots, own.head_dim]), self.port(names[1], [1, own.kv_heads, own.head_dim, slots])
         made = self.write_cache(k, v, live, *caches)
         for name, x in zip(names, made):
             self.result(name, x)
         return made
 
     def write_cache(self, k, v, live, ks, vs):
-        return cache_update(self.g, k, v, live, ks, vs, *self.starts)
+        return cache_update(self.g, k, v, live, ks, vs, *self.starts, padded=self.padded_cache)
 
     # Which drafts were right
 
@@ -227,58 +302,77 @@ class Drafted(Call):
         """The next drafts [1, drafts], as numbers in the list of tokens that the draft model knows."""
         g, d, c = self.g, self.drafter, self.drafter.config
         n, b, size = c.hidden, d.rows(self.drafts), c.head_dim
-        first = self.plus(g.slice(self.input_pos, [0], [1]), kept, [1])
+        start = g.slice(self.input_pos, [0], [1])
+        first = self.plus(start, kept, [1])
         at = g.reshape(self.plus(first, g.integers(range(1, b + 1)), [b]), [1, b])  # the positions behind the last right draft
-        views, live = self.views(b, first, kept)
+        views, live = self.views(b, start, first)
         ids = g.concat([anchor, g.integers([d.mask] * (b - 1))], 0) if b > 1 else anchor
-        x = g.op(OP.EMBEDDING_LOOKUP, [ids, g.weight("embed", [c.vocab, n])], [b, n])
+        x = g.op(OP.EMBEDDING_LOOKUP, [ids, g.weight("draft.embed", [c.vocab, n])], [b, n]) if d.spark else self.token_rows(ids, b)
         x = g.reshape(x, [1, b, n])
         x, state = dflash2.begin(self, x) if d.kind == "dflash2" else (self.scaled(x, d.table_scale / d.state), d.state_config)
         for i, pair in enumerate(context):
             name, view = f"d{i}.", views[d.causal[i], d.windows[i]]
             y, behind = dflash2.around(self, rms_norm(g, x, g.weight(name + "in_norm", [n]), state), name + "attention_conv")
-            row = self.linear(y, name + "qkv", c.joined)
-            q, k, v = qkv_norm_rope(g, row, at, c, c.q_scale, True, [g.weight(name + s, [size]) for s in ("qn", "kn")])
+            row = self.linear(y, name + "qkv", c.joined, c.qkv_bias)
+            if d.spark:
+                # The actual projected lengths of Q and K matter. Neither
+                # the context keys nor these block heads have a head norm.
+                q, k, v = (heads_first(g, part, size) for part in cut(g, row, c))
+                q, k = rope(g, q, at, c), rope(g, k, at, c)
+                gate = g.each(OP.LOGISTIC, self.linear(y, name + "head_gate", c.heads))
+            else:
+                q, k, v = qkv_norm_rope(g, row, at, c, c.q_scale, not c.frequencies, [g.weight(name + s, [size]) for s in ("qn", "kn")])
+            if c.frequencies:
+                q, k = self.draft_turn(q, at), self.draft_turn(k, at)
             q = self.scaled(q, c.q_scale)
             keys, values = self.written(i, *(g.concat([before, own], 2) for before, own in zip(pair, (k, v))), live)
             y = self.in_pairs(q, keys, values, view, live) if isinstance(view, list) else sdpa(g, q, keys, values, view, live, causal=False)
-            y = g.reshape(g.transpose(y, [0, 2, 1, 3]), [1, b, c.heads * size])
-            x = g.add(x, behind(self.linear(self.scaled(y, 1 / d.inner), name + "o", n)))
+            y = g.transpose(y, [0, 2, 1, 3])
+            if d.spark:
+                y = g.multiply(y, g.reshape(gate, [1, b, c.heads, 1]))
+            y = g.reshape(y, [1, b, c.heads * size])
+            x = g.add(x, behind(self.linear(self.scaled(y, 1 / d.inner), name + "o", n, c.qkv_bias)))
             y, behind = dflash2.around(self, rms_norm(g, x, g.weight(name + "post_norm", [n]), state), name + "mlp_conv")
             y = self.linear(y, name + "gu", 2 * c.ffn)
             if d.inner != 1:  # the half behind the gate, so that their product stays small too
                 y = g.multiply(y, g.constant(np.repeat([1, 1 / d.inner], c.ffn), [1, 1, 2 * c.ffn]))
-            y = swiglu(g, y)
+            y = swiglu(g, y, gelu=True) if d.spark else swiglu(g, y)
             x = g.add(x, behind(self.linear(y, name + "down", n)))
         x = rms_norm(g, g.slice(x, [0, d.front, 0], [1, self.drafts, n]), g.weight("draft.last_norm", [n]), state)
         if d.kind == "dflash2":
             return dflash2.choose(self, anchor, x)
         if d.back:
             x = g.add(x, self.linear(x, "draft.back", n))
-        scores = self.linear(x, "draft.head" if d.short else "head", d.short or c.vocab)
+        scores = self.linear(x, "draft.head" if d.own_head else "head", d.short or c.vocab)
         return self.shifted(anchor, scores) if d.rank else self.largest(scores, 2)
 
-    def views(self, b, first, kept):
+    def views(self, b, start, first):
         """({(causal, window): the mask of the block's rows [1, 1, B, C], or its pieces}, the range of the caches that is in use then). A row of the block sees the reply up to the last right
         draft, and the block, or the part of it in front of the row. The rows of wrong drafts between the two stay hidden."""
-        g, c, d, w = self.g, self.c, self.drafter, self.t
-        flags = lambda code, x, y: g.op(code, [x, y], [1, 1, b, c.cache], BOOL)
-        slots = g.constant(np.arange(c.cache), [1, 1, 1, c.cache], INT32)
-        at = g.reshape(self.plus(g.slice(self.input_pos, [0], [1]), g.integers([w - 1]), [1]), [1, 1, 1, 1])  # the slot of the last row of the pass
+        g, d, w = self.g, self.drafter, self.t
+        length = self.c.cache + scratch(b)
+        flags = lambda code, x, y: g.op(code, [x, y], [1, 1, b, length], BOOL)
+        slots = g.constant(np.arange(length), [1, 1, 1, length], INT32)
+        at = g.reshape(self.plus(start, g.integers([w - 1]), [1]), [1, 1, 1, 1])  # the slot of the last row of the pass
         column = lambda numbers: self.plus(at, g.constant(numbers, [1, 1, b, 1], INT32), [1, 1, b, 1])
         behind = lambda causal: column(np.arange(1, b + 1) if causal else np.full(b, b))
         own = {causal: flags(OP.LOGICAL_AND, flags(OP.GREATER, slots, column(np.zeros(b))), flags(OP.LESS_EQUAL, slots, behind(causal))) for causal in sorted(set(d.causal))}
-        seen = {0: self.picked(self.mask, self.plus(kept, g.integers([0] * b), [b]), 2)}  # the row of the last right draft: the reply so far, and no more
+        # The verifier has a causal mask. Build its accepted prefix once across the wider cache.
+        seen = {0: g.op(OP.LESS_EQUAL, [slots, g.reshape(first, [1, 1, 1, 1])], [1, 1, 1, length], BOOL)}
         for far in sorted(set(d.windows) - {0}):
-            oldest = g.reshape(self.plus(first, g.integers([1 - far + i for i in range(b)]), [b]), [1, 1, b, 1])
+            # first is the last context slot. Spark keeps exactly far
+            # context rows for every query, plus the entire separate block.
+            offsets = [-far] * b if d.spark else [1 - far + i for i in range(b)]
+            oldest = g.reshape(self.plus(first, g.integers(offsets), [b]), [1, 1, b, 1])
             seen[far] = flags(OP.LOGICAL_AND, seen[0], flags(OP.GREATER, slots, oldest))
         found = {(causal, far): flags(OP.LOGICAL_OR, seen[far], own[causal]) for causal, far in sorted(set(zip(d.causal, d.windows)))}
         if self.check == "pairs" and b > 2:
             found = {key: self.two_by_two(mask) for key, mask in found.items()}
-        # The two products take the runtime's range directly. The draft attention also needs the count of new rows.
-        live = live_range(g, self.live) if self.form.attention == "two_products" else self.live
-        more = self.plus(live, g.constant([0, b, b, b, 0, 0, 0], [1, 1, 1, 7], INT32), [1, 1, 1, 7])
-        return found, self.whole(OP.MINIMUM, [more, g.constant([c.cache], [1, 1, 1, 1], INT32)], [1, 1, 1, 7])
+        # The runtime gives zero in the count field. Most target graphs have
+        # already filled it. Dory and the two products use the runtime input directly.
+        count = w + b if self.live == self.inputs["param_tensor"] else b
+        more = g.constant([0, b, b, count, 0, 0, 0], [1, 1, 1, 7], INT32)
+        return found, self.plus(self.live, more, [1, 1, 1, 7])
 
     def shifted(self, anchor, scores):
         """DSpark chooses one draft after the other: each of them shifts the scores of the next."""
@@ -295,7 +389,7 @@ class Drafted(Call):
 
     def digits(self, ids):
         """The drafts as two numbers each, the same for every row of the pass, with zeros behind them: [1, W, width]."""
-        g, d, used, wide = self.g, self.drafter, self.drafts, width(self.drafts)
+        g, d, used, wide = self.g, self.drafter, self.drafts, width(self.drafts, self.c)
         if d.short:  # from the short list to the tokens
             x = g.op(OP.EMBEDDING_LOOKUP, [g.reshape(ids, [used]), g.weight("draft.names", [d.short, 4])], [used, 4])
             row = g.add(g.multiply(g.slice(x, [0, 0], [used, 2]), g.number(SMALL)), g.slice(x, [0, 2], [used, 2]))

@@ -99,9 +99,12 @@ class SpelledOut(OddDecoder):
         return g.reshape(x, *[g.shapes[x][i] for i in order]) if self.t == 1 else g.transpose(x, *order)
 
     def linear(self, x, n):
+        conv = self.g.mul(self.g.product(x, f"{n}.conv"), self.real_tokens(1, self.t, 1))
+        return self.after_conv(x, n, conv)
+
+    def after_conv(self, x, n, conv):
         g, t, w = self.g, self.t, self.model.weights
         one = lambda code, y: g.add(code, [y], g.shapes[y])
-        conv = g.mul(g.product(x, f"{n}.conv"), self.real_tokens(1, t, 1))
         b = one(OP.LOGISTIC, self.small(x, f"{n}.b"))
         q, k, v = (g.slice(conv, [0, 0, sum(WIDTHS[:i])], [1, t, WIDTHS[i]]) for i in self.how("cuts", (0, 1, 2)))
         q, k, v = g.reshape(q, 1, t, 1, KEY), g.reshape(k, 1, t, 1, KEY), g.reshape(v, 1, t, HEADS, VALUE)

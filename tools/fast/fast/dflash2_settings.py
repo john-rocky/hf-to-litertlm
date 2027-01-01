@@ -4,7 +4,7 @@ from dataclasses import replace
 
 import numpy as np
 
-from . import draft_settings
+from . import draft_parent, draft_settings
 from .errors import Refused, Unusable
 
 CHANNELS, RANK, BEST = 16, 256, 16
@@ -24,12 +24,12 @@ max_position_embeddings max_window_layers mlp_bias model_type norm_eps num_atten
 num_target_layers pad_token_id prediction_tokens rms_norm_eps rope_is_neox_style rope_parameters rope_theta sample_from_anchor
 sliding_window sliding_window_non_causal speculators_config speculators_model_type speculators_version target_hidden_size target_layer_ids
 target_model target_vocab_size tie_word_embeddings torch_dtype trained_context_length transformers_version use_cache use_sliding_window verified_anchor_tokens vocab_size
-""".split()) | BLOCK.keys()
+""".split()) | BLOCK.keys() | draft_parent.DIGESTS | {"target_revision", "base_model_name_or_path"}
 
 
 def require(ok, what):
     if not ok:
-        raise Refused(f"This tool cannot read DFlash 2 with {what}.")
+        raise Refused(f"This tool cannot read DFlash 2 with {what}. Choose a matching DFlash 2 checkpoint with standard settings.")
 
 
 def fields(s, names):
@@ -45,6 +45,43 @@ def recognized(s):
     return any("dflash2" in str(s.get(key)).lower() for key in ("architectures", "model_type", "speculators_model_type"))
 
 
+def optional(s):
+    """Some exporters spell out disabled options. Reject any change in their effect."""
+    for key in ("use_gemma_norm", "attention_sink_bias", "has_embed_tokens", "has_lm_head"):
+        require(s.get(key, False) is False, f"{key} other than false")
+    if "has_lm_head" in s:
+        require(s.get("draft_vocab_size") in (None, s.get("vocab_size")), "has_lm_head=false with a short vocabulary")
+    for alias, key, kind in (("causal", "is_causal", bool), ("swa_window_size", "sliding_window", int)):
+        if alias in s:
+            require(type(s[alias]) is kind and type(s.get(key)) is kind and s[alias] == s[key],
+                    f"{alias} without matching {key}")
+    if "tap_shift" in s:
+        require(type(s["tap_shift"]) is int and s["tap_shift"] == 0, "tap_shift other than zero")
+    for key in ("attention_value_scale", "projector_type", "final_logit_softcapping", "quantization_config"):
+        if s.get(key) is not None:
+            raise Refused(f"DFlash 2 sets {key}={s[key]!r}. Choose a checkpoint trained without {key}.")
+    for key in ("output_multiplier", "partial_rotary_factor"):
+        value = s.get(key, 1)
+        require(type(value) in (float, int) and value == 1, f"{key}={value!r} instead of one")
+    if "is_neox_style" in s:
+        require(type(s["is_neox_style"]) is bool and s["is_neox_style"] is s.get("rope_is_neox_style", True),
+                "is_neox_style inconsistent with rope_is_neox_style")
+    if "mask_token" in s:
+        require(isinstance(s["mask_token"], str) and s["mask_token"], "an empty or invalid mask_token")
+    if "specforge_artifact" in s:
+        info = s["specforge_artifact"]
+        fields(info, {"format", "version", "converter_version", "sglang_commit"})
+        require(info.get("format") == "sglang" and all(type(info.get(k)) is int and info[k] > 0 for k in ("version", "converter_version"))
+                and isinstance(info.get("sglang_commit"), str), "an invalid specforge_artifact")
+
+
+OPTIONS = set("""
+use_gemma_norm attention_sink_bias has_embed_tokens attention_value_scale projector_type final_logit_softcapping
+output_multiplier partial_rotary_factor is_neox_style mask_token specforge_artifact quantization_config
+dynamic_size tap_shift causal swa_window_size has_lm_head
+""".split())
+
+
 def settings(s):
     """Bring the words about a block together, keeping the library's layer numbers for drafter.known."""
     s = s.copy()
@@ -58,14 +95,23 @@ def settings(s):
     library = draft_settings.library(s)
     kind = s.get("speculators_model_type")
     require(isinstance(layers, dict) and (kind == "dflash2" if library else kind is None), f"speculators_model_type={kind!r}")
-    fields(s, WORDS | {"transformer_layer_config"})
+    if not library:
+        if "target_feature_sources" in s:
+            raise Refused("DFlash 2 needs target_layer_ids alone. Choose a checkpoint without extra target_feature_sources.")
+        if "feature_tap_mode" in s:
+            raise Refused(f"Unknown feature_tap_mode={s['feature_tap_mode']!r}. Choose a draft that reads layer outputs directly.")
+        if "ora" in s:
+            raise Refused("The ora settings require a separate mask embedding and kept positions. Choose standard DFlash 2.")
+        optional(s)
+    fields(s, WORDS | ({"transformer_layer_config"} if library else OPTIONS))
     fields(layers, WORDS - BLOCK.keys())
     if library:
         layers = s["transformer_layer_config"] = layers.copy()
         if "rope_is_neox_style" in s:
             require(layers.get("rope_is_neox_style", s["rope_is_neox_style"]) == s["rope_is_neox_style"], "two values for rope_is_neox_style")
             layers["rope_is_neox_style"] = s["rope_is_neox_style"]
-        require(s.get("sample_from_anchor") is False, f"sample_from_anchor={s.get('sample_from_anchor')!r}")
+        if s.get("sample_from_anchor") is not False:
+            raise Refused("DFlash 2 reserves the anchor row. Choose a checkpoint trained with sample_from_anchor=false.")
         require(s.get("target_hidden_size") in (None, layers.get("hidden_size")), "a different target_hidden_size")
         require("is_causal" not in s and "is_causal" not in layers, "is_causal in a speculators model")
     else:
@@ -77,22 +123,31 @@ def settings(s):
             require(kind not in ("qwen3_5", "qwen3_5_text"), f"model_type={kind}")
         require(part.get("speculators_model_type", "dflash2") == "dflash2", "another draft type")
         scale = part.get("input_embedding_scale", 1.0)
-        require(type(scale) in (float, int) and scale == 1, "an input embedding scale other than one")
+        require(type(scale) in (float, int) and scale == 1, "input_embedding_scale other than one")
     layout = dict(BLOCK, conv_group_size=32, selector_rank=128) if s.get("conv_group_size") == 32 else BLOCK
+    if layout is BLOCK and not library and s.get("architectures") == ["DFlash2DraftModel"]:
+        if s.get("selector_rank") == 32:
+            layout = dict(BLOCK, selector_rank=32)
+        elif (s.get("selector_rank"), s.get("selector_top_k")) == (128, 32):
+            layout = dict(BLOCK, selector_rank=128, selector_top_k=32)
     for key, value in layout.items():
-        require(s.get(key) == value, f"{key}={s.get(key)!r} instead of {value}")
+        require(type(s.get(key)) in (int, float) and s[key] == value, f"{key}={s.get(key)!r} instead of {value}")  # some makers write 16.0
         s[key] = value
     if s.get("mask_token_id") is None:
-        raise Refused("The draft model gives no mask_token_id. Ask its maker for the mask token and put its number in config.json.")
+        raise Refused(draft_settings.NO_MASK)
     c = layers if library else s
-    taps = s.get("aux_hidden_state_layer_ids" if library else "target_layer_ids")
-    require(isinstance(taps, list) and taps and all(type(i) is int for i in taps), "no usable list of target layers")
+    key = "aux_hidden_state_layer_ids" if library else "target_layer_ids"
+    taps = s.get(key)
+    require(isinstance(taps, list) and taps and all(type(i) is int for i in taps), f"no usable list for {key}")
     check_layers(c, library, layout["conv_group_size"])
+    if "dynamic_size" in s:
+        width = 4 * (c["hidden_size"] // s["conv_group_size"])
+        require(type(s["dynamic_size"]) is int and s["dynamic_size"] == width, f"dynamic_size different from the kernel projection width {width}")
     block, vocab = s.get("block_size"), c["vocab_size"]
     require(type(block) is int and block >= 2, f"block_size={block!r}")
     require(type(s["mask_token_id"]) is int and 0 <= s["mask_token_id"] < vocab, f"mask_token_id={s['mask_token_id']!r}")
     known = vocab if s.get("draft_vocab_size") is None else s["draft_vocab_size"]
-    require(type(known) is int and BEST <= known <= vocab, f"draft_vocab_size={known!r}")
+    require(type(known) is int and s["selector_top_k"] <= known <= vocab, f"draft_vocab_size={known!r}")
     for key, value in dict(attention_mode="gqa", markov_head_type="vanilla", verified_anchor_tokens=1, prediction_tokens=block - 1, sample_from_anchor=False).items():
         require(s.get(key, value) == value, f"{key}={s.get(key)!r}")
     for key in ("rope_is_neox_style", "is_causal", "use_sliding_window", "sliding_window_non_causal"):
@@ -110,13 +165,13 @@ def check_layers(c, library, channels):
     require(width >= 8 and width & (width - 1) == 0, f"head_dim={width} outside the powers of two from 8 up")
     require(c["hidden_size"] % channels == 0, f"hidden_size outside groups of {channels}")
     eps = c.get("rms_norm_eps")
-    require(isinstance(eps, (int, float)) and np.isfinite(eps) and eps > 0, f"rms_norm_eps={eps!r}")
+    require(draft_settings.positive_float(eps), f"rms_norm_eps={eps!r}")
     rope = c.get("rope_parameters") or {}
     fields(rope, {"rope_type", "rope_theta", "partial_rotary_factor"})
     if c.get("rope_theta") is not None:
         require(rope.get("rope_theta", c["rope_theta"]) == c["rope_theta"], "two values for rope_theta")
     theta = rope.get("rope_theta", c.get("rope_theta"))
-    require(isinstance(theta, (int, float)) and np.isfinite(theta) and theta > 0, f"rope_theta={theta!r}")
+    require(draft_settings.positive_float(theta), f"rope_theta={theta!r}")
     if c.get("layer_types") is not None:
         kinds = c["layer_types"]
         require(isinstance(kinds, list) and len(kinds) == c["num_hidden_layers"] and all(isinstance(k, str) for k in kinds), "an invalid layer_types list")
@@ -126,15 +181,13 @@ def check_layers(c, library, channels):
 
 
 def check_proposals(spec, block):
-    fields(spec, {"algorithm", "default_proposal_method", "proposal_methods", "verifier"})
-    require(spec.get("algorithm") == "dflash2" and spec.get("default_proposal_method") == "greedy", "another proposal method")
-    fields(spec.get("verifier", {}), {"architectures", "name_or_path"})
-    methods = spec.get("proposal_methods", [])
-    require(isinstance(methods, list), "an invalid list of proposal_methods")
-    for method in methods:
-        fields(method, {"proposal_type", "accept_tolerance", "speculative_tokens", "verifier_accept_k"})
-        require(method.get("speculative_tokens") == block - 1, "a proposal length inconsistent with block_size")
-        require(method.get("proposal_type") == "greedy" and method.get("accept_tolerance") == 0 and method.get("verifier_accept_k") == 1, "another proposal rule")
+    draft_settings.proposals(spec, "dflash2")
+    for key in ("algorithm", "default_proposal_method"):
+        require(key in spec, f"no {key}")
+    for method in spec.get("proposal_methods", []):
+        require(method.get("speculative_tokens") == block - 1, "speculative_tokens inconsistent with block_size")
+        for key in ("proposal_type", "accept_tolerance", "verifier_accept_k"):
+            require(key in method, f"no {key}")
 
 
 def shapes(d):

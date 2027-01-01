@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 import numpy as np
 
-from . import contract
+from . import contract, places
 from .errors import Refused
 from .flow import Flow
 from .graph import frequencies
@@ -77,17 +77,30 @@ def wanted(o, c):
         # The body always supplies a number. Only the attribute reaches the kernel.
         if not isinstance(a.get("epsilon"), float):
             raise Refused("The operator odml.rms_norm needs a floating point epsilon.")
-        say("epsilon", lambda x: 0 < x and np.float32(x) == np.float32(c.norm_eps), c.norm_eps)
+        eps = 1e-6 if getattr(c, "latent", None) and o.inputs[1].name.endswith((".qn", ".kn")) else c.norm_eps
+        if getattr(c, "query_rank", 0):
+            shape = o.inputs[0].shape
+            prompt_head = (len(shape) == 4 and shape[0] == 1 and shape[1] > 1 and shape[2:] == (c.linear_heads, c.linear_value)
+                           and o.inputs[1].name == "kimi_head_gain" and o.inputs[1].place)
+            if prompt_head or shape == (1, 2 * c.linear_heads, 1, c.linear_value):
+                # Kimi heads use a sum of squares. An RMS kernel takes the mean.
+                eps /= c.linear_value
+        say("epsilon", lambda x: 0 < x and np.float32(x) == np.float32(eps), eps)
     elif o.kind == "odml.rope":
         rotation()
     elif o.kind == "odml.qkv_norm_rope":
         rotation()
         heads, kv = c.heads, c.kv_heads
+        if c.heads_per_layer and len(o.inputs) == 4:
+            heads, rest = divmod(o.inputs[0].shape[-1], c.head_dim)
+            heads -= 2 * kv
+            if rest or heads not in c.heads_per_layer or o.outputs[0].shape[1] != heads:
+                raise Refused("The joined projection and its query heads disagree.")
         if len(o.inputs) == 3 and len(o.outputs) == 1:
             # A separate q or k projection uses the query slot of the kernel.
             # There are no additional key or value rows in this call.
             shape = o.outputs[0].shape
-            if (len(shape) != 4 or shape[1] not in (c.heads, c.kv_heads) or shape[-1] != c.head_dim
+            if (len(shape) != 4 or shape[1] not in (c.heads, c.kv_heads, *c.heads_per_layer) or shape[-1] != c.head_dim
                     or o.inputs[0].shape != (1, shape[2], shape[1] * c.head_dim) or o.inputs[2].shape != (c.head_dim,)
                     or c.qk_norm != "before"):
                 raise Refused(f"A single rotated projection needs query or key heads of width {c.head_dim}. Use output shape [batch, heads, tokens, width], input shape [1, tokens, heads * width], a gain of that width, and normalization before rotation.")
@@ -102,10 +115,11 @@ def wanted(o, c):
         width = o.outputs[0].shape[-1]
         equal("gate_size", width if c.shared_layers and width == c.shared_width else c.ffn)
     elif o.kind == "odml.cache_update":
-        for name, value in (("cache_size", c.cache), ("head_size", c.head_dim), ("kv_cache_batch_size", c.kv_heads), ("is_ring_buffer", False)):
+        heads, width = places.cache_heads(o.inputs[3], c)
+        for name, value in (("cache_size", c.cache), ("head_size", width), ("kv_cache_batch_size", heads), ("is_ring_buffer", False)):
             equal(name, value)
     elif o.kind == "odml.runtime_bmm":
-        equal("is_src", o.inputs[1].shape == (1, c.kv_heads, c.head_dim, c.cache))
+        equal("is_src", o.inputs[1].shape == (1, *places.cache_heads(o.inputs[1], c), c.cache))
     elif o.kind == "odml.sdpa_transposed":
         equal("k_ts_idx", 2)
         equal("v_ts_idx", 3)

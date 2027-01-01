@@ -10,9 +10,11 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+import numpy as np
+
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from fast import chat_template, check_agreement, check_original, metadata  # noqa: E402
+from fast import chat_template, check_agreement, check_original, metadata, read_hf  # noqa: E402
 from fast.check_file import Line  # noqa: E402
 from fast.check_original import compare_prompts, error_line, judge_answers, no_room  # noqa: E402
 from fast.check_template import check_template  # noqa: E402
@@ -114,11 +116,12 @@ class Runtime(Folder):
         self.assertIn("Expected an expression", model.stderr + model.stdout)
         code = """
 import runpy
+from contextlib import nullcontext
 from unittest.mock import patch, Mock
 from fast import check_original as check
 data = check.metadata.LlmMetadata(jinja_prompt_template="{% if %}").SerializeToString()
-file = Mock(only_on_a_gpu=False, passes=None, spread=False, mamba_fault=lambda: None, decoder=Mock(signatures={}), sections=[(check.KIND.LlmMetadataProto, {}, 0, len(data))], bytes=data)
-with patch("fast.check_file.File", return_value=file), patch.object(check.read_hf, "read_model") as read:
+file = Mock(only_on_a_gpu=False, passes=None, spread=False, mamba_fault=lambda: None, decoder=Mock(signatures={}, subgraph=Mock(return_value=Mock(tensors=[]))), sections=[(check.KIND.LlmMetadataProto, {}, 0, len(data))], bytes=data)
+with patch("fast.check_file.File", return_value=file), patch.object(check.check_checkpoint, "original") as read, patch.object(check.cpu_budget, "checking", return_value=nullcontext(1)):
     read.return_value.config.vocab = 256
     with patch.object(check.metadata, "Tokenizer", return_value=Mock(special={})):
         runpy.run_path("fast.py", run_name="__main__")
@@ -134,7 +137,7 @@ with patch("fast.check_file.File", return_value=file), patch.object(check.read_h
         write_original(self.folder, "llama")
         config = read_settings(self.folder)[2]
         chat = chat_template.Chat(BROKEN, {})
-        original = check_original.read_hf.read_model(self.folder)
+        original = read_hf.read_model(self.folder)
         with (small_model(self.folder, config, BROKEN) as path,
               mock.patch.object(check_original, "compare_with_original", return_value=Line(True, "")),
               mock.patch.object(check_original, "run_lines", return_value=[])):
@@ -181,6 +184,21 @@ with patch("fast.check_file.File", return_value=file), patch.object(check.read_h
         self.assertIn("Next-token agreement was skipped. The passage has too few token-preserving split points (2 found, 30 needed).", line.sentence)
         self.assertFalse(line.details["shown"])
 
+    def test_added_tokens_count_by_their_text_or_by_none(self):
+        words = {10: "<place>", 11: " lamp"}
+        vocabulary = SimpleNamespace(beginning=[], special={"<place>": 10}, text=words.get)
+        places, scores = [*range(24, 56)], np.zeros((216, 12), "f4")
+        for place in places:
+            scores[place - 1, 10 + place % 2] = 1
+        original = mock.Mock(config=mock.Mock(cache=4096, conv_layers=(), inkling=False))
+        for marks, word, same in (("<place>", "lamp", 32), ("", "lamp", 32), ("<other>", "lamp", 16), ("", "", 16), ("<place>", "<place>", 16)):
+            found = {"tokens": [5] * 216, "places": places, "picks": [word if place % 2 else marks for place in places]}
+            with self.subTest(marks=marks, word=word), mock.patch.multiple(
+                check_agreement, asked=mock.Mock(return_value=found), File=mock.Mock(), Vocabulary=mock.Mock(return_value=vocabulary),
+                next_scores=mock.Mock(return_value=scores.argmax(1)),
+            ):
+                self.assertEqual(check_agreement.compare_agreement("file", original, 1).details["same"], same)
+
     def test_a_tokenizer_that_begins_every_text_as_a_word(self):
         def tokenize(text):
             return [x for word in text.split() for x in ("_" + word[:3], word[3:]) if x]
@@ -208,6 +226,94 @@ with patch("fast.check_file.File", return_value=file), patch.object(check.read_h
         self.assertEqual(error_line("Traceback\nRuntimeError: no such thing\nINFO: [a.cc:43] closed\n"), "RuntimeError: no such thing")
         self.assertEqual(error_line("W0000 1\nstopped\n  ^^^^\n"), "stopped")
         self.assertEqual(error_line(""), "no message")
+
+
+class Past(unittest.TestCase):
+    def test_stored_thought_marks(self):
+        from test_past import GEMMA
+
+        chat = chat_template.Chat(GEMMA, {}, past="author")
+        meta = metadata.LlmMetadata(jinja_prompt_template=chat.template)
+        with mock.patch("fast.metadata.importlib.util.find_spec", return_value=None):
+            metadata.set_thinking(meta, chat, [], 256, b"")
+        stored = check_original.stored_chat(meta, {})
+        self.assertEqual(stored.thought, ("<|channel>thought\n", "<channel|>"))
+        self.assertEqual(stored.prompt_end, chat.prompt_end)
+        self.assertIsNone(stored.first_stop(stored.read_again()))
+
+    def test_three_turns_with_both_settings(self):
+        from test_past import Session
+        from test_thought_rewind import KEEPS, LITERAL, MENDED, PARTS_ONLY, SINCE_MARKED, SOMETIMES_MARKED, TRIMMED, UNTIL_ASKED_MARKED
+
+        sources = MENDED | {"parts": PARTS, "lines": LINES, "last": TEMPLATE, "strict parts": PARTS_ONLY, "until": UNTIL_ASKED_MARKED,
+                            "keep": KEEPS, "literal": LITERAL, "trim": TRIMMED}
+        for name, source in sources.items():
+            for choice in ("prompt", "author"):
+                with self.subTest(name=name, choice=choice):
+                    chat = chat_template.Chat(source, {}, past=choice)
+                    self.assertEqual(bool(chat.prompt_end), choice == "author" and source in (SINCE_MARKED, SOMETIMES_MARKED, TRIMMED))
+                    for mode in chat_template.SWITCHES:
+                        session = Session(self, chat)
+                        for question in (chat_template.USER, chat_template.AGAIN, chat_template.USER):
+                            session.turn(question, chat_template.ASSISTANT, mode)
+
+    def test_channel_in_the_metadata(self):
+        from test_past import QWEN35, START
+
+        chat = chat_template.Chat(QWEN35, {}, past="author")
+        meta = metadata.LlmMetadata()
+        with mock.patch("fast.metadata.importlib.util.find_spec", return_value=None):
+            metadata.set_thinking(meta, chat, [], 256, b"")
+        thought, extra = metadata.LlmMetadata.FromString(meta.SerializeToString()).channels
+        self.assertEqual((thought.channel_name, thought.start, thought.end, thought.is_reasoning_channel), ("thought", *chat.thought, True))
+        self.assertEqual((extra.channel_name, extra.start, extra.end, extra.is_reasoning_channel), ("prompt_end", START, "", False))
+
+    def test_metadata_only(self):
+        import tempfile
+        from fast import pack
+        from fast.container import Container, KIND
+        from test_past import SIMPLE, START
+        from tests.test_text_original import about, run
+
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        old, new, report = folder / "old.litertlm", folder / "new.litertlm", folder / "report.json"
+        meta = metadata.LlmMetadata(jinja_prompt_template=SIMPLE, max_num_tokens=512)
+        meta.stop_tokens.add().token_ids.ids.append(7)
+        meta.llm_model_type.generic_model.SetInParent()
+        sections = [(KIND.LlmMetadataProto, {"one": "two"}, lambda: [meta.SerializeToString()]),
+                    (KIND.TFLiteModel, {"model_type": "test"}, lambda: [b"untouched"]),
+                    (KIND.HF_Tokenizer_Zlib, {}, lambda: [b"unchanged"])]
+        pack.write_sections(old, sections, {"made_with": "old"}, keep_notes=[1])
+        before = old.read_bytes()
+        result = run("file", old, new, "--past", "author", "--json", report)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("prompt_end", result.stdout)
+        self.assertTrue(json.loads(report.read_text())["test"]["metadata_only"])
+        self.assertEqual(old.read_bytes(), before)
+        a, b = Container(old), Container(new)
+        self.assertEqual(b.check_hashes(), 2)
+        self.assertEqual(b.system["made_with"], "old")
+        for x, y in zip(a.sections[1:], b.sections[1:], strict=True):
+            self.assertEqual((x.number, x.items, a.data(x)), (y.number, y.items, b.data(y)))
+        fresh = about(b)
+        self.assertEqual(fresh.channels[0].start, START)
+        self.assertEqual(fresh.min_runtime_version, "0.21.0")
+        self.assertEqual(json.loads(report.read_text())["meant_for"]["oldest_runtime"], "0.21.0")
+        fresh.ClearField("min_runtime_version")
+        fresh.ClearField("channels")
+        fresh.jinja_prompt_template = SIMPLE
+        self.assertEqual(fresh, meta)
+        again = folder / "again.litertlm"
+        self.assertEqual(run("file", new, again, "--past", "author").returncode, 3)
+        self.assertEqual(run("file", old, again, "--past", "author", "--in-place").returncode, 2)
+        self.assertFalse(again.exists())
+        for part in ("image", "audio"):
+            media = folder / f"{part}.litertlm"
+            setattr(meta.llm_model_type.generic_model, part + "_enabled", True)
+            pack.write_sections(media, sections)
+            self.assertEqual(run("file", media, again, "--past", "author").returncode, 3)
+            self.assertFalse(again.exists())
+            meta.llm_model_type.generic_model.ClearField(part + "_enabled")
 
 
 class Media(unittest.TestCase):
@@ -291,7 +397,7 @@ class Template(unittest.TestCase):
         weights = tensors("llama")
         write_original(folder, "llama", weights, name=shard)
         (folder / "model.safetensors.index.json").write_text(json.dumps({"weight_map": dict.fromkeys(weights, shard)}))
-        original = check_original.read_hf.read_model(folder)
+        original = read_hf.read_model(folder)
         with (mock.patch.object(check_original, "File") as file, mock.patch.object(check_original, "compare_with_original") as compare,
               mock.patch.object(check_original, "run_lines", return_value=[("graph", None)]) as run):
             file.return_value.mamba_fault.return_value = None

@@ -12,7 +12,7 @@ import zlib
 from litert_lm_builder.runtime.proto.executor_metadata_pb2 import ExecutorMetadata, StateBuffer
 from litert_lm_builder.runtime.proto.llm_metadata_pb2 import LlmMetadata
 
-from . import chat_template, line_ends, reply_channels
+from . import ocr, chat_template, line_ends, reply_channels
 from .errors import Refused, Unusable
 from .forms import version
 from .read_hf import read_json
@@ -195,7 +195,7 @@ def stop_tokens(folder, generation, tokenizer, chat, notes, own=None):
     return list(dict.fromkeys(ids))
 
 
-def set_sampling(meta, generation, notes, rows):
+def set_sampling(meta, generation, notes, rows, *, output=None):
     """The author's own settings. Without them the runtime takes the most likely token every time."""
     if lost := [k for k, nothing in NOT_CARRIED.items() if generation.get(k) not in (None, nothing)]:
         values = ", ".join(f"{k} = {generation[k]}" for k in lost)
@@ -207,6 +207,10 @@ def set_sampling(meta, generation, notes, rows):
     s = meta.sampler_params
     s.type, s.temperature = s.TOP_P, float(generation.get("temperature") or 1.0)
     s.p = float(generation.get("top_p") or 1.0)
+    if output and (generation.get("top_k") or 0) <= 0:
+        s.k = output
+        notes.append(f"Inkling samples from all {output:,} output tokens without a top-k cutoff.")
+        return
     k = 50 if generation.get("top_k") is None else int(generation["top_k"])
     s.k = k if k > 0 else min(rows, 4096)
     if k <= 0:
@@ -221,12 +225,21 @@ def set_thinking(meta, chat, notes, vocab, tokenizer):
             raise Refused("Reply channels need the generic model type. Leave --type out.")
         if importlib.util.find_spec("litert_lm") is not None:
             chat.reply_marks = reply_channels.decoded_marks(chat, lambda rows: reply_texts(vocab, tokenizer, rows))
+            if chat.reply_marks is None:
+                notes.append(chat.mark_warning)
+                return
         elif chat.text_content:
-            notes.append("The file omits reply marks because litert-lm is not installed to check them.")
+            notes.append("Without litert-lm to check the markers, thoughts and answers appear together in the reply." if chat.multipart else
+                         "The file omits reply marks because litert-lm is not installed to check them.")
             return
         (start, end), content = chat.reply_marks or chat.prompt_marks
         meta.channels.add(channel_name="thought", start=start, end=end, is_reasoning_channel=True)
         meta.supports_thinking = True
+        if chat.prompt_end:
+            from .past import COST, add_channel
+
+            add_channel(meta, chat.prompt_end)
+            notes.append(COST)
         if content:
             meta.text_content_config.start, meta.text_content_config.end = content
             meta.min_runtime_version = "0.21.0"
@@ -248,10 +261,13 @@ def set_thinking(meta, chat, notes, vocab, tokenizer):
 
 
 def runtime_for(sections, runtime):
-    """The first version of LiteRT-LM that hides the reply headers of this model, "0" where it writes none. `runtime` is the version that a user has."""
+    """The runtime required by the chat metadata, or "0" if it sets no minimum."""
     data = next((data for kind, _, data in sections if kind == "LlmMetadataProto"), b"")
-    needed = LlmMetadata.FromString(data).min_runtime_version or "0"
+    meta = LlmMetadata.FromString(data)
+    needed = meta.min_runtime_version or "0"
     if runtime and version(runtime) < version(needed):
+        if any(c.channel_name == "prompt_end" for c in meta.channels):
+            raise Unusable(f"--past author targets LiteRT-LM {needed} or later. Use --past prompt for {runtime}.")
         raise Unusable(f"This model writes headers into its replies. LiteRT-LM {needed} or later hides them, and {runtime} does not. Use a later version.")
     return needed
 
@@ -336,6 +352,9 @@ def without_tools(sections, notes):
 def caches(config):
     """The keys and values that the runtime carries from one call to the next, and along which axis they grow. The states of a layer with linear
     attention or a convolution do not grow, and an earlier one can not be had again: so the notes say that there is no history."""
+    if getattr(config, "inkling", False):
+        from .inkling_file import states
+        return states(config)
     # StateBuffer describes the axes only. The graph ports carry the type and scale.
     meta = ExecutorMetadata()
     meta.llm_executor_metadata.max_history_size = 0 if config.conv_layers and not config.parts else config.cache
@@ -349,13 +368,11 @@ def caches(config):
                 meta.llm_executor_metadata.state_buffers.add(
                     prefill_input_name=port, prefill_output_name=port, decode_input_name=port, decode_output_name=port, type=StateBuffer.TYPE_LINEAR_ATTENTION
                 )
-            continue
-        for name, axis, kind in (("k", 2, StateBuffer.TYPE_GLOBAL_KEY_CACHE), ("v", 3, StateBuffer.TYPE_GLOBAL_VALUE_CACHE)):
-            port = f"kv_cache_{name}_{i}"
-            meta.llm_executor_metadata.state_buffers.add(
-                prefill_input_name=port, prefill_output_name=port, decode_input_name=port, decode_output_name=port,
-                type=kind, sequence_axis=axis, maximum_sequence_length=config.cache,
-            )  # fmt: skip
+            if not config.parallel_attention:
+                continue
+        cache_of(meta, i, config)
+    if config.place_ports:  # the extra cache for positions or the answer window
+        cache_of(meta, config.layers, config)
     return meta
 
 
@@ -364,6 +381,7 @@ def check_cache_ports(file):
     from google.protobuf.message import DecodeError
     from .errors import Refused
 
+    lengths = file.decoder.cache_layout.lengths
     sections = [v for (kind, _), v in file.others().items() if kind == "ExecutorMetadataProto"]
     if not sections:  # LiteRT-LM can also use the names alone.
         return
@@ -378,32 +396,52 @@ def check_cache_ports(file):
         if not name.startswith(("kv_cache_k_", "kv_cache_v_")):
             continue
         if (expected.pop(name, None) != (state.sequence_axis, state.type)
-                or state.maximum_sequence_length != file.decoder.slots()
+                or state.maximum_sequence_length != lengths.get(name)
                 or not name == state.decode_output_name == state.prefill_input_name == state.prefill_output_name):
             raise Refused(f"The cache metadata for {name} disagrees with the graph.")
     if expected or len(sections) != 1:
         raise Refused("The metadata must describe each INT8 cache once.")
 
 
-def describe(folder, config, template=None, kind=TYPES[0]):
+def cache_of(meta, i, config):
+    for name, axis, kind in (("k", 2, StateBuffer.TYPE_GLOBAL_KEY_CACHE), ("v", 3, StateBuffer.TYPE_GLOBAL_VALUE_CACHE)):
+        port = f"kv_cache_{name}_{i}"
+        meta.llm_executor_metadata.state_buffers.add(
+            prefill_input_name=port, prefill_output_name=port, decode_input_name=port, decode_output_name=port,
+            type=kind, sequence_axis=axis, maximum_sequence_length=config.cache,
+        )  # fmt: skip
+
+
+def describe(folder, config, template=None, kind=TYPES[0], media=None, *, past="prompt"):
     notes, generation = [], optional(folder, "generation_config.json")
     tokenizer = Tokenizer(folder, config.vocab)
+    if optional(folder, "config.json").get("model_type") in ocr.KINDS:
+        template = template or ocr.PLAIN
+        for word in tokenizer.read["added_tokens"]:
+            if word["content"] in ocr.MARKS:
+                word["special"] = False
+        tokenizer.data = json.dumps(tokenizer.read, ensure_ascii=False).encode()
     if tokenizer.line_reason == line_ends.BOUNDARIES:
         notes.append(tokenizer.line_reason)
     if tokenizer.new:
         notes.append(f"tokenizer.json lacks {len(tokenizer.new)} tokens that tokenizer_config.json names, such as {tokenizer.new[0]}. The file has them behind the others, where the transformers library puts them too.")
     try:
-        chat = chat_template.Chat(template or chat_template.read(folder), tokenizer.special, kind)
+        given = {"front": media.front()} if media else {}
+        chat = chat_template.Chat(template or chat_template.read(folder), tokenizer.special, kind, past=past, **given)
         meta = LlmMetadata(max_num_tokens=config.cache)
         getattr(meta.llm_model_type, kind).SetInParent()
         describe_chat(chat, tokenizer, meta, notes)
+        if past == "author" and not chat.prompt_end:
+            notes.append("The template checks did not identify a removable empty thought. Keeping --past prompt.")
     except chat_template.TemplateError as e:
         raise Refused(f"The chat template can not write a simple question ({e}). Give another one with --template FILE.") from None
     for i in stop_tokens(folder, generation, tokenizer, chat, notes):
         meta.stop_tokens.add().token_ids.ids.append(i)
+    if media:
+        media.describe(meta, chat, tokenizer)
     data = tokenizer.section()
     set_thinking(meta, chat, notes, config.vocab, data)
-    set_sampling(meta, generation, notes, config.vocab)
+    set_sampling(meta, generation, notes, config.vocab, output=config.output if getattr(config, "inkling", False) else None)
     sections = [
         ("LlmMetadataProto", {}, meta.SerializeToString(deterministic=True)),
         ("ExecutorMetadataProto", {}, caches(config).SerializeToString(deterministic=True)),

@@ -3,7 +3,7 @@ import time
 from dataclasses import replace
 
 import numpy as np
-import torch
+from .optional_torch import torch
 
 from . import expert_inputs, tensor_moe, text_inputs
 from .errors import Unusable
@@ -64,10 +64,13 @@ class Sum:
 
 
 class Product:
-    def __init__(self, numbers, total):
+    def __init__(self, numbers, total, capture=None):
+        self.capture = capture
         self.numbers, self.total = numbers, total
 
     def times(self, x):
+        if self.capture:
+            self.capture(x[0].detach())
         if self.total is not None:
             self.total.add(x.detach())
         return x @ self.numbers.T if self.numbers is not None else x[..., :0]
@@ -160,7 +163,7 @@ class Weights:
             if total not in self.sums:
                 self.sums[total] = Sum(self.original.weights[name].shape[1], self.device)
             total = self.sums[total]
-        return Product(numbers, total)
+        return Product(numbers, total, getattr(self, "capture", None) if role == "head" else None)
 
 
 def forward(weights, h, layers=None, carry=None, behind=None, observe=None):
@@ -204,6 +207,7 @@ class Reading(text_inputs.Reading):
         batch = [self.state[i] for i in indices]
         carry = {key: torch.stack([x[key] for x in batch]).to(self.device) for key in batch[0]}
         h = carry.pop("h")
+        self.weights.capture = self.capture if last and indices[0] == 0 else None
         out = forward(self.weights, h, range(layer, layer + int(not last)), carry, observe=self.observe)
         if not last:
             if self.behind:

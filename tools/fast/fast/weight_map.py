@@ -12,6 +12,7 @@ import re
 
 import numpy as np
 
+from .errors import Refused
 from .old_graph import BITS, OUTSIDE, Model
 from .stored import BLOCKWISE, JoinedRows, StoredRow
 
@@ -58,6 +59,8 @@ def by_matrix(old, new):
     for name in sorted(old):
         after = stored(new[name])
         for what, places in stored(old[name]).items():
+            if what == "scales" and old[name].scale_bits != new[name].scale_bits:
+                continue  # Widened scales are no longer a copied byte range.
             key = str((places, after[what]))
             if key in entries:  # a table and a head that are one matrix
                 entries[key]["names"].append(name)
@@ -163,3 +166,35 @@ def whole_map(old, new, entries, section):
     held = lambda at, end: any(a <= at and end <= b for a, b in covered)
     rest = [{"name": t.name, "bytes": count, "input": [at, count]} for at, (count, t) in sorted(constants(opened(old, section)).items()) if not held(at, at + count)]
     return {"sections": sections, "weights": entries, "not_carried": rest}
+
+
+def no_other_reader(old, kept, gone):
+    """The weights change their order, and sometimes the values in the cache too, so no other graph of the file may read them."""
+    own = old.section
+    exchanged = any(old.model.signature(name).graph.ports for name in old.model.signature_names)
+    replaced = {s.model_type for s in old.container.sections if s.begin in gone}
+    for s in kept:
+        if s.kind == "TFLiteModel":
+            other_model = Model(old.container.source, s.begin)
+            if (exchanged or old.config.conv_layers) and any(port.startswith("kv_cache_") for name in other_model.signature_names for port in other_model.signature(name).inputs):
+                raise Refused(f"Another graph of the file, {s.model_type or 'without a name'}, reads the cache, and the new file would keep the values in another order.")
+            for group in other_model.table.tables(8):
+                name, _, other = group.text(0).partition(":")
+                if name == OUTSIDE and (other.lower() or s.model_type) in replaced:
+                    which = "decoder" if (other.lower() or s.model_type) == own.model_type else "token embedder"
+                    raise Refused(f"Another graph of the file, {s.model_type or 'without a name'}, reads the weights of the {which}.")
+
+
+def named_rows(path, names):
+    from .container import Container
+    from .read_lm import OldFile
+
+    container = Container(path)
+    file = OldFile.__new__(OldFile)
+    file.container = container
+    _, model = file._decoder()
+    graph = model.signature("decode").graph
+    rows = {t.name: StoredRow(graph, t) for t in graph.tensors if t.name in names}
+    if missing := set(names) - set(rows):
+        raise Refused(f"The file holds no row with the name {min(missing)}. Only a file of this tool has these names.")
+    return rows

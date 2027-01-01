@@ -1,6 +1,5 @@
 """Short and full proofs of generated decoders with sliding attention. No checkpoint or download."""
 import sys
-import time
 import unittest
 from contextlib import nullcontext
 from dataclasses import replace
@@ -153,17 +152,13 @@ class ShortWindow(unittest.TestCase):
                         self.assertEqual(shared_product(q, k, keys=True).tobytes(), scores.tobytes())
                         self.assertEqual(shared_product(scores, v).tobytes(), (scores @ np.repeat(v, share, axis=0)).tobytes())
 
-    def test_small_time(self):
-        self.timed(replace(small("relic", 41), cache=2048))
-
-    def timed(self, c):
+    def test_long_prompts(self):
+        c = replace(small("relic", 41), cache=2048)
         form = rewrite.without_precision(forms.choose(c, "relic", 4)[0])
         graph = write_graph(c, form, (1024, 256, 64, 16))
-        start = time.perf_counter()
         difference = rewrite.prove_graph(graph, c, weights(c))
         self.assertTrue(np.isfinite(difference))
         self.assertLess(difference, LIMIT)
-        print(f"Relic, 4 bits, {c.layers} layers, {time.perf_counter() - start:.2f} s, difference {difference:.2e}")
 
 
 if __name__ == "__main__":

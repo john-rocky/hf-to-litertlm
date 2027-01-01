@@ -4,8 +4,7 @@ A low score only counts when a token sees no better one, and the first tokens of
 line "logits" a file reads
 - a conversation as its own template writes it, with a system message and without
 - every special token of its vocabulary alone, through all layers
-- every entry of its vocabulary alone, in the first layer. There the score that a token gives itself depends on nothing else, and at
-  any place of any text its best score is at least this one
+- every entry alone, up to the first attention. A bound on the two norms can cover the whole vocabulary at once.
 - more random tokens, through all layers, when the keys have a bias. A query that points against the bias gets a low score from every
   key, and then no other token helps, wherever it stands. Qwen2.5 1.5B does that to the marks of every conversation.
 
@@ -20,15 +19,14 @@ from .chat_template import TemplateError, parts, render
 from .check_experts import compute, is_moe, release
 from .check_half import range_check
 from .check_file import Line, Refused
-from .check_limits import NEAR, Limits, compare_limits, prompt_kernels
+from .check_limits import NEAR, Limits, attention_mask, compare_limits, prompt_kernels
 from .check_logits import DECODE_READ, Broken, Question, Text, _finish, _keep_rows, _multiply, _run, _vectors, ask, read_decode
 from .check_run import Program, attributes
-from .check_text import Vocabulary
+from .check_text import Vocabulary, first_special
 from .gated_delta import KEY_WIDTH
 
 QUESTIONS = "What is the capital of France?", "Name three old songs!"  # what both prompts have in common stands in every conversation
 SYSTEM = "You are a helpful assistant."
-SPECIAL = 1024  # so many special tokens at most; some models have thousands without a use, and the first layer sees them all
 MORE = 4  # so many prompts of random tokens more for a model whose keys have a bias
 
 
@@ -201,6 +199,10 @@ def _alone(a, mixed, gates, gain, heads):
 class Beginning(Program):
     """The part of a graph that leads to the queries, the keys and the mask of its first attention."""
 
+    def __init__(self, graph, signature, slots=None, angles=None):
+        self.angles = angles
+        super().__init__(graph, signature, slots)
+
     def _sort(self):
         super()._sort()
         last = min(d for d in self.attentions if self.attentions[d])
@@ -208,6 +210,10 @@ class Beginning(Program):
         wanted, self.outputs = {int(attention[0].inputs[n]) for n in (0, 1, 3)}, {}
         self.layer = next(int(n.rsplit("_", 1)[1]) for n, i in self.graph.ports(self.signature)[1].items() if i == attention[0].inputs[1])
         self.attentions = {d: [attention] if d == last else [] for d in range(last + 1)}
+        if self.angles:
+            self.outputs = dict(zip(("cos", "sin"), self.angles, strict=True))
+            wanted = set(self.angles)
+            self.attentions[last] = []
         self.products[last] = []
         for d in range(last, -1, -1):
             self.products[d] = [p for p in self.products[d] if p.target in wanted]
@@ -257,7 +263,7 @@ def low_scores(comparison, alone=False):
     def read(file, limits, decode=None):
         programs = [comparison.programs[file][name] for name in sorted(comparison.counts[file], key=comparison.counts[file].get)]
         programs = [program for program in programs if any(program.attentions.values()) and not getattr(file, "kv_scales", None)]
-        return read_short_texts(programs, vocabulary, comparison.rows, limits, comparison.threads, decode) if programs else ""
+        return read_short_texts(programs, vocabulary, comparison.rows, limits, comparison.threads, decode, alone=alone) if programs else ""
 
     try:
         what = read(comparison.new, new)
@@ -280,15 +286,15 @@ def low_scores(comparison, alone=False):
                 raise Refused(f"the old file itself gives an error, {error}") from error
             fallback = True
     line = compare_limits(old, new, vocabulary.word, what)
-    return line._replace(sentence=f"{line.sentence}. {DECODE_READ}") if fallback else line
+    return line._replace(sentence=f"{line.sentence}. {DECODE_READ}", details=line.details | {"prompt_fallback": True}) if fallback else line
 
 
-def read_short_texts(programs, vocabulary, rows, limits, threads, decode=None):
+def read_short_texts(programs, vocabulary, rows, limits, threads, decode=None, *, alone=False):
     """Lets the prompt graphs of a file read them, the shortest one that has room; `limits` gets every score. `programs` begins with the
     shortest. Returns words for what was read."""
     program = programs[-1]
     prompts, common = conversations(program.graph.file, vocabulary)
-    names = sorted(vocabulary.special, key=lambda name: "unused" in name or "reserved" in name)[:SPECIAL]
+    names = first_special(vocabulary.special)
     special = sorted({vocabulary.special[name] for name in names if vocabulary.special[name] < rows})
     texts = [("conversation", prompt[: program.count]) for prompt in prompts] + [("special", [token]) for token in special]
     beginning = Beginning(program.graph, program.signature, program.slots)
@@ -313,12 +319,15 @@ def read_short_texts(programs, vocabulary, rows, limits, threads, decode=None):
 
         limits.reads = reads
         ask([Question(fits, 0, fits.count)], text, threads, on_cache=lambda *_: None, on_attention=limits.look)
+    bound = None
     if decode is None:
-        _read_vocabulary(beginning, rows, limits, threads)
+        bound = _read_vocabulary(beginning, rows, limits, threads, alone=alone)
     elif any(decode.attentions.values()):
         _read_vocabulary(Beginning(decode.graph, decode.signature, decode.slots), rows, limits, threads, prompt_kernels([program]))
     what = [f"{len(prompts)} conversations" if prompts else "no conversation (the file has no template that these checks can read)"]
     what += [f"{len(special):,} special tokens", f"all {rows:,} entries of the vocabulary alone"]
+    if bound is not None:
+        what[-1] += f" (scores bounded below by {np.floor(bound):,.0f})"
     if biased:
         what.append(f"{MORE * program.count:,} more random tokens, because the keys have a bias: it can sink all scores of a token at once")
     return ", ".join(what)
@@ -346,10 +355,10 @@ def own_scores(program, tokens, threads):
     lowest = []
 
     def look(question, op, causal, values, pool):
-        q, k, mask = (values.get(int(op.inputs[n])) for n in (0, 1, 3))
+        q, k = (values[int(i)] for i in op.inputs[:2])
         if k.dtype == np.int8:
             k = k.astype("f4") * question.program.sub.tensors[op.inputs[1]].quantization.scale[0]
-        mask = question.text.port(question, "mask") if mask is None else mask  # no operator in front of the attention reads it
+        mask = attention_mask(op, values) if op.inputs[3] in values else question.text.port(question, "mask")
         allowed = np.broadcast_to((mask if mask.dtype == bool else mask > -1)[0], (*q.shape[1:3], mask.shape[-1]))
         group = q.shape[1] // k.shape[1]
         heads = [np.einsum("rn,rn->r", q[0, h], k[0, h // group, allowed[h].argmax(1)]) for h in range(q.shape[1])]
@@ -386,7 +395,7 @@ def _advance(program, questions, threads, pool, look):
         ops = program.operators[d]
         start = 0
         for at, op in enumerate(ops):
-            if not is_moe(program.graph, op):
+            if not is_moe(program.graph, op) or hasattr(program.sub, "execution") and op.outputs[0] not in program.mixtures:
                 continue
             keep = set(program.gives(d)) | {p.source for p in program.products[d]} | {i for o in ops[at + 1:] for i in o.inputs}
             ends = keep | set(op.inputs[:3])
@@ -460,15 +469,61 @@ def _together(program, batches, threads, look):
                 compute(program, op, have, threads, output=result)
 
 
-def _read_vocabulary(program, rows, limits, threads, prompt=None):
-    scores = own_scores(program, np.arange(rows), threads)
+def _zero_angles(program, rows, threads, angles):
+    """Check all the position lookups. Each word stands alone at zero."""
+    from .check_score_bound import same_positions
+
+    part = Beginning(program.graph, program.signature, program.slots, angles)
+    if part.independent:
+        return False
+    for d in range(program.depths):
+        if any(not p.table for p in part.products[d]):
+            return False
+        if {p.target for p in program.products[d] if p.table} != {p.target for p in part.products[d]}:
+            return False
+        for op in program.operators[d]:
+            if program.graph.name(op) in ("GATHER", "GATHER_ND") and op not in part.operators[d]:
+                return False
+    if not same_positions(part, rows):
+        return False
+    question = Question(part, 0, part.count)
+    ask([question], Packed(np.arange(part.count)[:, None], part.count), threads)
+    return np.all(question.answers["cos"] == 1) and np.all(question.answers["sin"] == 0)
+
+
+def _safe_bound(program, rows, kernels, threads):
+    from .check_score_bound import Unknown, isolated
+    from .errors import Unusable
+
+    try:
+        if found := isolated(program):
+            bound, *angles = found
+            if all(bound > limit + NEAR for (_, limit, _), _ in kernels) and _zero_angles(program, rows, threads, angles):
+                return bound
+    except (Unknown, Broken, Refused, Unusable, KeyError, ValueError, IndexError, TypeError, AttributeError):
+        pass
+    return None
+
+
+def _read_vocabulary(program, rows, limits, threads, prompt=None, *, alone=False):
     kernels = limits.kernels(program, program.attentions[program.depths - 1][0]) + (prompt or {}).get(program.layer, [])
+    covered = _safe_bound(program, rows, kernels, threads) if alone and rows > program.count and kernels else None
+    # Keep one full batch to exercise the packed graph and record observed scores.
+    scores = own_scores(program, np.arange(program.count if covered is not None else rows), threads)
+    if covered is not None:
+        if not np.all(scores >= covered):
+            scores = own_scores(program, np.arange(rows), threads)
+            covered = None
+        else:
+            limits.vocabulary_bound = covered
     for (path, limit, cuts), part in kernels:
         entries = int((scores < limit + (0 if cuts else NEAR)).sum())
         limits.lowest[path, part] = min(limits.lowest.get((path, part), 0.0), float(scores.min()))
         if entries:
             fault = {"path": path, "part": part, "layer": program.layer, "lowest_score": float(scores.min()), "limit": limit}
             limits.faults[path, part, "vocabulary"] = fault | {"entries": entries, "text": "vocabulary", "token": int(scores.argmin())}
+
+    return covered
 
 
 def conversations(file, vocabulary):

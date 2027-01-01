@@ -186,6 +186,8 @@ class Visits(Folder):
         self.assertEqual(set(file.decoder.signatures), {"prefill_64", "prefill_16", "decode", "verify"})
         self.check_operators(file.decoder)
         data = json.loads(report.read_text())
+        self.assertEqual([(row["name"], row["passed"]) for row in data["test"]["checks"][:2]],
+                         [("graphs", True), ("numbers", True)])
         self.assertEqual(data["drafts"]["for_each_pass"], 5)
         sample = small_table.sample(Language(File(old)), 1)[0]
         for tokens in (sample, np.arange(1, 64)):
@@ -195,7 +197,7 @@ class Visits(Folder):
             self.assertLess(measured["largest_half"], check_draft_range.LIMIT)
             self.assertEqual(measured["drafts"], 15)
             # A random drafter can miss the precision target on other inputs.
-            self.assertEqual(check.passed, measured["same"] >= 14, check)
+            self.assertEqual(check.passed, measured["mean_tv"] <= 0.1, check)
             if tokens is sample:
                 self.assertTrue(check.passed, check)
         return old, folder, new

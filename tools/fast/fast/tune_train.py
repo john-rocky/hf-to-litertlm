@@ -8,7 +8,7 @@ import tempfile
 import time
 from contextlib import contextmanager
 
-import torch
+from .optional_torch import no_grad, torch
 
 from .errors import Unusable
 
@@ -60,7 +60,7 @@ class Save:
             print("Run the same command to continue.", flush=True)
             raise KeyboardInterrupt
 
-    @torch.no_grad()
+    @no_grad
     def restore(self, student):
         if not self.path or not self.path.exists():
             return

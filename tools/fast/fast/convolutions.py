@@ -22,7 +22,7 @@ def history(c, value):
 def ports(signature, c):
     """Every graph takes and gives the same states, and a composite takes exactly the inputs that the kernel reads."""
     parts = ("c",) if not c.linear_heads else (c.state_prefix + "c", c.state_prefix + "r")
-    wanted = {f"kv_cache_{part}_{i}" for i in range(c.layers) for part in (parts if i in c.conv_layers else "kv")}
+    wanted = {f"kv_cache_{part}_{i}" for i in range(c.layers) for part in (parts if i in c.conv_layers else "kv")} | {*c.place_ports}
     for side in signature.inputs, signature.outputs:
         if {n for n in side if n.startswith("kv_cache_")} != wanted:
             raise Refused(f"The states of {signature.name} are not those of the decoder.")

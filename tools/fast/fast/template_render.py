@@ -14,12 +14,16 @@ from .errors import TemplateError, Unusable
 @lru_cache(maxsize=32)
 def compiled(template):
     """Compile for the local Jinja checks."""
+    from .inkling_chat import has_headers
 
     def stop(message):
         raise TemplateError(message)
 
     env = jinja2.sandbox.ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True, extensions=[jinja2.ext.loopcontrols])
-    env.filters["tojson"] = lambda x, ensure_ascii=False, indent=None, **kw: json.dumps(x, ensure_ascii=ensure_ascii, indent=indent)
+    if has_headers(template):
+        env.filters["tojson"] = lambda x, ensure_ascii=False, indent=None, **kw: json.dumps(x, ensure_ascii=ensure_ascii, indent=indent, **kw)
+    else:
+        env.filters["tojson"] = lambda x, ensure_ascii=False, indent=None, **kw: json.dumps(x, ensure_ascii=ensure_ascii, indent=indent)
     # Two filters that only the runtime has; templates of published files use them.
     env.filters["lstrip"], env.filters["rstrip"] = (lambda text, letters=None: str(text).lstrip(letters)), (lambda text, letters=None: str(text).rstrip(letters))
     env.globals.update(raise_exception=stop, strftime_now=lambda form: datetime.now().strftime(form))
@@ -33,7 +37,9 @@ def render(template, messages, **context):
     """Render a prompt for the local checks."""
     try:
         return compiled(template).render(messages=messages, **context)
-    except (jinja2.TemplateError, TypeError) as e:
+    except (MemoryError, TemplateError):
+        raise
+    except Exception as e:  # A template expression can also raise an ordinary Python exception.
         raise TemplateError(str(e)) from None
 
 

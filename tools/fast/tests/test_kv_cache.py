@@ -363,6 +363,36 @@ class Command(unittest.TestCase):
                     if kind == TYPE.FLOAT32:
                         self.assertEqual(str(caught.exception), f"odml.cache_update with the attribute {keys[0]}: this test does not know what a GPU makes of it.")
 
+    def test_variable_context(self):
+        from fast.cache_layout import layout, slots_first
+        from fast.check_run import Program
+
+        write_original(self.folder, "llama")
+        # A prime on disk stands for the context supplied by the runtime.
+        with (mock.patch("fast.hf_config.choose_context", return_value=1031),
+              mock.patch("fast.model_rounding.tokens_of", return_value=[[1, *range(2, 90)]] * 6)):
+            code, told = run_model(self.folder, self.path, "--bits", 8, "--threads", 1, "--kv-cache", "int8")
+        self.assertEqual(code, 0, told)
+        file = File(self.path)
+        program = Program(file.decoder, "decode", 512)
+        self.assertEqual(set(file.decoder.cache_layout.lengths.values()), {1031})
+        for name in file.decoder.cache_layout.lengths:
+            self.assertEqual(program.capacities[program.outputs[name]], 512)
+            cache = np.empty(program.port(name)[1], "i1")
+            self.assertEqual(len(slots_first(cache, program.slots, name, file)), 512)
+        value = program.sub.tensors[program.outputs["kv_cache_v_0"]]
+        value.shape = value.shape.copy()
+        value.shape[3] = 512
+        with self.assertRaisesRegex(Refused, "kv_cache_v_0"):
+            layout(file.decoder)
+
+    def test_verify_without_tokens(self):
+        from fast.cache_layout import layout
+        graph = SimpleNamespace(signatures={"verify": 0}, slots=lambda: 16, ports=lambda _: ({"words": 0}, {}),
+                                subgraph=lambda _: SimpleNamespace(tensors=[SimpleNamespace(shape=(1, 4))], operators=[]))
+        with self.assertRaisesRegex(Refused, "named tokens"):
+            layout(graph)
+
     def test_plain_and_text(self):
         for kind, rounding in (("qwen3", "plain"), ("llama", "text"), ("qwen2", "plain"), ("lfm2", "plain"), ("qwen3_5_text", "plain"), ("dory2", "plain")):
             with self.subTest(kind=kind), mock.patch.multiple(text_inputs, LONG=32, PIECES=8, FEWEST=4):
@@ -378,11 +408,15 @@ class Command(unittest.TestCase):
                 old = read(path) if kind != "dory2" else read_model(folder, 256)
                 c = old.config
                 self.assertEqual(set(file.kv_scales), set(kv_balance.attention_layers(c)))
+                lengths = {f"kv_cache_{part}_{i}": 256 for i in file.kv_scales for part in "kv"}
+                self.assertEqual(file.decoder.cache_layout.lengths, lengths)
                 if not c.parts:
                     self.assertTrue(c.kv_scales)
                 result = compare_with_original(file, folder, 1)
                 self.assertTrue(result.passed, result.sentence)
                 check = AgainstTheOriginal(file, read_model(folder, 256), 1)
+                for program in check.programs[file].values():
+                    self.assertEqual(program.capacities, {program.outputs[k]: n for k, n in lengths.items()})
                 kernels = compare_kernels(check.programs[file].values(), 1)
                 self.assertTrue(kernels.passed, kernels.sentence)
                 for line in check.run():

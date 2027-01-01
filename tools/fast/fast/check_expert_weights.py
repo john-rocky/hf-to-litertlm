@@ -10,16 +10,18 @@ from functools import partial
 import numpy as np
 from litert_lm_builder import tflite_schema_py_generated as tfl
 
-from . import check_floors
-from .check_experts import constants, is_moe, router, router_bias, router_source, scheduled_factor
-from .check_file import TYPE, Refused, Unusable, _in_order
+from . import check_floors, fp8, tiles
+from .check_experts import constants, is_moe, router, router_bias, scheduled_factor
+from .check_file import Refused, _in_order, dense_gates
+from .check_routing import UnsupportedRouter, routing, scheduled_routing
 from .quantize import LEAST_BLOCK_SCALE
 from .record import scheduled_layers
+from .refetch import damaged
 from .squared_relu import Folded, recover
 
 PARTS = "gate", "up", "down"
 FUSED = {"up_proj": ("up",), "gate_up_proj": ("gate", "up"), "down_proj": ("down",)}
-SEPARATE = re.compile(r"(\d+)\.(gate|up|down)_proj\.weight")
+SEPARATE = re.compile(r"(0|[1-9][0-9]*)\.(gate|up|down)_proj\.weight")
 # Times the error of plain rounding. Rounding with a text usually stays within a few times of it. A valid clipped row can reach far more
 # where nearly all the input is in one column, so the limits leave room for that. An erased live column or two swapped ones go beyond them.
 ROW_LIMIT = 128.0
@@ -33,17 +35,18 @@ NEARER = 0.5  # a similar row of the original is evidence only at less than half
 class Sources:
     """The locations of the expert matrices of one checkpoint layer."""
 
-    def __init__(self, settings, gate=True):
-        self.n = settings.get("num_experts") or settings.get("n_routed_experts") or settings.get("num_local_experts")
-        if not self.n or not settings.get("moe_intermediate_size"):
-            raise Refused("Give the number and width of the experts in config.json.")
-        h, f = settings["hidden_size"], settings["moe_intermediate_size"]
-        self.bias, self.inside, self.gated = None, 0, False
+    def __init__(self, settings, gate=True, mixture=None):
+        from .mixtures import read
+
+        self.mixture, self.layout = mixture or read(settings), None
+        self.n = self.mixture.experts
+        h, f = settings["hidden_size"], self.mixture.width
+        self.bias, self.inside, self.gated, self.with_gate = None, 0, False, False
         self.sizes = {"gate": (f, h), "up": (f, h), "down": (h, f)}
         self.parts = {part: {} for part in (PARTS if gate else PARTS[1:])}
 
     def add(self, name, suffix, entry):
-        from .check_rounding import NUMBERS
+        from .check_sources import NUMBERS
 
         path, offset, kind, shape = entry
         separate = SEPARATE.fullmatch(suffix)
@@ -55,11 +58,15 @@ class Sources:
             return False
         if any(part not in self.parts for part in parts) or suffix == "up_proj" and "gate" in self.parts:
             return False
+        layout = "individual" if separate else "joined"
+        if self.layout and layout != self.layout:
+            raise Refused(f"The original mixes joined and individual experts at {name}.")
+        self.layout = layout
         rows, columns = self.sizes[parts[0]]
         wanted = (rows, columns) if separate else (self.n, rows * len(parts), columns)
-        if tuple(shape) != wanted or kind not in NUMBERS:
+        if tuple(shape) != wanted or kind not in NUMBERS and not isinstance(kind, fp8.Scales):
             raise Refused(f"The original has {name} with the wrong shape or number type.")
-        size = rows * columns * np.dtype(NUMBERS[kind]).itemsize
+        size = rows * columns * np.dtype(fp8.dtype(kind, NUMBERS)).itemsize
         for expert in experts:
             for i, part in enumerate(parts):
                 if expert in self.parts[part]:
@@ -108,17 +115,19 @@ class CheckpointMatrix:
     def __init__(self, path, start, kind, rows, columns):
         self.path, self.start, self.kind, self.shape = path, start, kind, (rows, columns)
 
-    def read(self, files):
-        from .check_rounding import NUMBERS, Tensor
+    def read(self, files, row=None):
+        from .check_sources import NUMBERS, Tensor
 
         file = files[self.path]
-        dtype = np.dtype(NUMBERS[self.kind])
-        size = self.shape[0] * self.shape[1] * dtype.itemsize
-        file.seek(self.start)
+        dtype = np.dtype(fp8.dtype(self.kind, NUMBERS))
+        rows = self.shape[0] if row is None else 1
+        size = rows * self.shape[1] * dtype.itemsize
+        start = self.start + (row or 0) * self.shape[1] * dtype.itemsize
+        file.seek(start)
         data = file.read(size)
         if len(data) != size:
-            raise Unusable(f"Copy {self.path.name} again because it ends inside an expert matrix.")
-        return Tensor(np.frombuffer(data, dtype), self.kind, self.shape, 1)
+            raise damaged(self.path.name, "ends inside an expert matrix")
+        return Tensor(np.frombuffer(data, dtype), self.kind, (rows, self.shape[1]), 1, offset=start)
 
 
 class Table:
@@ -127,6 +136,7 @@ class Table:
     shared = False
     common = False
     bias = None
+    with_gate = False
 
     @property
     def minimum(self):
@@ -168,7 +178,7 @@ class Table:
     def warm(self):
         # The file stores rows first. Fault in the pages in order before workers read the strided expert columns.
         for data in (self.codes, self.scales):
-            if data.nbytes >= 1 << 20:
+            if 1 << 20 <= data.nbytes <= tiles.current.get().bytes:
                 np.bitwise_xor.reduce(data.view("u1").reshape(-1)[::mmap.PAGESIZE])
 
     def release(self, file):
@@ -192,70 +202,27 @@ class Table:
         return (codes.reshape(len(codes), scales.shape[-1], -1) * scales[:, :, None]).reshape(len(codes), self.width)
 
 
-def top_choice(graph, sub, chosen, made):
-    chosen = router_source(graph, sub, chosen, made)
-    top = made.get(chosen)
-    if top and graph.name(top) == "SLICE":
-        source, start, size = (sub.tensors[i] for i in top.inputs)
-        shape = tuple(sub.tensors[chosen].shape)
-        if (len(shape) != 3 or tuple(source.shape) != (*shape[:2], shape[2] + (-shape[2] % 4))
-                or graph.stored(start) is None or not np.array_equal(graph.constant(start), [0, 0, 0])
-                or graph.stored(size) is None or not np.array_equal(graph.constant(size), shape)):
-            raise Refused("Keep the first routed indices of each token.")
-        top = made.get(chosen := top.inputs[0])
-    if top and graph.name(top) == "TOPK_V2" and chosen != top.outputs[1]:
-        raise Refused("Use the indices of TOPK for expert numbers.")
-    return top
+def tables_by_layer(graph, signature, *, rebuild=None, mixture=None):
+    """Read the tables and check appended rows. A decoder reconstruction also stands for every prompt.
+    Pass False for a layout read when the arithmetic is checked separately.
+    """
+    found = _tables(graph, signature, rebuild, mixture)
+    if rebuild and signature == "decode":
+        for name in graph.signatures:
+            if name != signature:
+                _tables(graph, name, True, mixture, found)
+    return found
 
 
-def routing(graph, sub, op, made, attrs):
-    """Return TOPK and the number of pieces appended to its choices."""
-    top = made.get(op.inputs[2])
-    if not top or graph.name(top) != "CONCATENATION":
-        return top_choice(graph, sub, op.inputs[2], made), 0, False
-    join = made.get(op.inputs[1])
-    if (len(top.inputs) != 2 or not join or graph.name(join) != "CONCATENATION" or len(join.inputs) < 2
-            or any(o.builtinOptions.axis not in (2, -1) or o.builtinOptions.fusedActivationFunction for o in (top, join))):
-        raise Refused("Append the dense numbers and shares after the choices along the last axis.")
-    chosen, pieces = top.inputs
-    top = top_choice(graph, sub, chosen, made)
-    ids = sub.tensors[pieces]
-    shape = tuple(sub.tensors[chosen].shape)
-    k = attrs["num_active_experts"]
-    count = int(k - shape[-1]) if len(shape) == 3 else 0
-    n = attrs["num_experts"] - count
-    product = router(graph, sub, op, made)
-    if (not top or graph.name(top) != "TOPK_V2" or not 1 <= count <= 4 or count >= k
-            or product is None or tuple(sub.tensors[product.inputs[1]].shape) != (n, attrs["model_dim"])
-            or tuple(sub.tensors[top.inputs[0]].shape) != (*shape[:-1], n) or tuple(sub.tensors[join.inputs[0]].shape) != shape
-            or any(tuple(sub.tensors[i].shape) != (*shape[:-1], k) for i in op.inputs[1:3])):
-        raise Refused("Keep the router at its original width and append one to four dense pieces after TOPK.")
-    if (pieces in made or ids.type != TYPE.INT32 or tuple(ids.shape) != (*shape[:-1], count) or graph.stored(ids) is None
-            or not np.all(graph.constant(ids).reshape(-1, count) == np.arange(n, n + count))):
-        raise Refused("Number the dense pieces in order after the routed experts for every token.")
-    extra = join.inputs[1:]
-    t = sub.tensors[extra[0]]
-    sigmoid = made.get(extra[0])
-    if sigmoid is None:
-        valid = len(extra) == 1 and tuple(t.shape) == tuple(ids.shape) and graph.stored(t) is not None and np.all(graph.constant(t) == 1)
-    else:
-        gate = made.get(sigmoid.inputs[0])
-        valid = (len(extra) == count and all(i == extra[0] for i in extra) and tuple(t.shape) == (*shape[:-1], 1)
-                 and graph.name(sigmoid) == "LOGISTIC" and gate is not None and graph.name(gate) == "FULLY_CONNECTED"
-                 and gate.inputs[0] == op.inputs[0] and tuple(sub.tensors[gate.inputs[1]].shape) == (1, attrs["model_dim"])
-                 and sub.tensors[gate.inputs[1]].type == TYPE.FLOAT32 and graph.stored(sub.tensors[gate.inputs[1]]) is not None
-                 and not getattr(gate.builtinOptions, "fusedActivationFunction", 0) and all(i < 0 for i in gate.inputs[2:]))
-    if not valid or t.type != TYPE.FLOAT32:
-        raise Refused("Give every dense piece the sigmoid of its layer's gate or one when there is no gate.")
-    return top, count, sigmoid is not None
+def _tables(graph, signature, rebuild, mixture, decoded=None):
+    from .check_router import prove
 
-
-def tables_by_layer(graph, signature):
-    """The expert constants in the order of the moe inputs, after their layer's cache and products."""
-    _, places = _in_order(graph, signature)
     sub, found = graph.subgraph(signature), {}
     scheduled = scheduled_layers(graph.file.blocks, "logits" in graph.ports(signature)[1]) if getattr(graph.file, "blocks", "") else None
+    paths = dense_gates(graph, sub)
+    _, places = _in_order(graph, signature, paths)
     made = {i: op for op in sub.operators for i in op.outputs}
+    gates = {path.steps[-1].outputs[0]: path.moe.inputs[0] for path in paths.values() if path.inside}
     for op in sub.operators:
         if not is_moe(graph, op):
             continue
@@ -281,13 +248,28 @@ def tables_by_layer(graph, signature):
         found[layer] = {part: Table(graph, sub, op, codes, scales, i, bits)
                         for part, i, codes, scales in zip(PARTS, (3, 5, 7), arrays[:6:2], arrays[1:6:2], strict=True)}
         up = found[layer]["up"]
-        top, up.inside, up.gated = routing(graph, sub, op, made, attrs)
-        if scheduled:
-            up.total, up.square = scheduled_factor(graph, sub, op, made, arrays, up.inside)
-        elif shared:
-            up.square = recover(arrays[1], arrays[3], factor)
         up.shared = shared
-        up.bias = router_bias(graph, sub, top, made, up.n - up.inside)
+        if scheduled is not None:
+            top, up.inside, up.gated = scheduled_routing(graph, sub, op, made, attrs)
+            up.total, up.square = scheduled_factor(graph, sub, op, made, arrays, up.inside)
+            up.bias = router_bias(graph, sub, top, made, up.n - up.inside)
+            continue
+        if shared:
+            up.square = recover(arrays[1], arrays[3], factor)
+        product = router(graph, sub, op, made)
+        try:
+            choice, up.inside, up.gated = routing(graph, sub, op, made, attrs, gates, product)
+            up.with_gate, up.rank_steps = choice.cut is not None, choice.steps
+            if choice.correction is not None:
+                up.bias = graph.constant(sub.tensors[choice.correction])
+            # Only the original's settings tell how the shares are made where a correction ranks the experts.
+            if rebuild or rebuild is None and up.inside and not up.shared and choice.correction is None:
+                m = decoded[layer]["up"].mixture if decoded is not None else mixture
+                up.mixture = prove(graph, sub, made, op, product, choice, attrs, up, m, layer)
+                up.shares = up.mixture.shares
+        except (Refused, ValueError, RuntimeError, KeyError, IndexError) as why:
+            reason = str(why).splitlines()[0].rstrip(".") if str(why) else "unknown operation"
+            raise UnsupportedRouter(f"Cannot reproduce the router in layer {layer + 1} of {signature} because {reason}.") from None
     if scheduled is not None and len(found) != len(scheduled):
         raise Refused("Use one expert operator per scheduled E block.")
     return found
@@ -334,10 +316,15 @@ def compare(graph, sources, count, own, pool, threads, statistics=None, decoded=
     """Compare each distinct use in graph order, reading the checkpoint once per expert matrix."""
     if not sources:
         return [], []
+    if decoded is None:
+        decoded = tables_by_layer(graph, "decode")
+    from . import bias_proof, expert_bias
+
+    bias_proof.checkpoint(graph.file, decoded, sources, own)
     jobs = defaultdict(dict)
     square = None
     for signature in sorted(graph.signatures, key=lambda s: s != "decode"):
-        tables = decoded if signature == "decode" and decoded is not None else tables_by_layer(graph, signature)
+        tables = decoded if signature == "decode" else tables_by_layer(graph, signature, rebuild=False)
         end = count if signature == "decode" or "logits" in graph.ports(signature)[1] else count - 1
         expected = {i for i in range(end) if i % own in sources}
         if getattr(graph.file, "blocks", ""):
@@ -346,12 +333,15 @@ def compare(graph, sources, count, own, pool, threads, statistics=None, decoded=
             return [f"{signature} has different expert layers than the original"], []
         for layer, parts in tables.items():
             bank = sources[layer % own]
+            if layer not in decoded or any(t.block != decoded[layer][name].block for name, t in parts.items()):
+                return [f"Use the expert scales of decode in layer {layer + 1} of {signature}."], []
             up = parts["up"]
             if getattr(graph.file, "blocks", "") and not up.matches_total(bank.total):
                 return [f"{signature} has a different or repeated routing factor in layer {layer}"], []
-            if (up.inside, up.gated) != (bank.inside, bank.gated):
+            if (up.inside, up.gated, up.with_gate) != (bank.inside, bank.gated, bank.with_gate):
                 return [f"{signature} needs the same dense pieces and gate as layer {layer} of decode"], []
-            if not np.array_equal(up.bias, bank.bias) and not (up.bias is None and bank.bias is not None and not bank.bias.any() and not graph.file.blocks):
+            omitted = up.bias is None and bank.bias is not None and not bank.bias.any() and not graph.file.blocks
+            if not np.array_equal(up.bias, decoded[layer]["up"].bias) or not (omitted or expert_bias.same(up.bias, bank.bias)):
                 return [f"{signature}: the expert bias of layer {layer} is not the original's"], []
             if "gate" not in bank.parts:
                 gate = parts["gate"]
@@ -445,26 +435,20 @@ def _compare_expert(part, tables, expert, source):
             result[2] += cuts
             result[3] += x.size
     for result, (signature, layer, table) in zip(results, tables):
-        if not result[0] and (fault := lost_row(table, expert, source.floats)):
+        if fault := lost_row(table, expert, source.floats):  # this says more than a fault of its numbers
             result[0] = f"{signature}: expert {expert} {part} of layer {layer} {fault}"
     return results
 
 
 def _text_part(file, files, readings, part, tables, pool, threads, statistics):
-    """One read in file order. Keep this part in 16 bits for the few rows that need a comparison across experts."""
+    """Only reread the suspect rows across experts."""
     experts = in_order(readings)
     rows, width = readings[0].shape
-    kept = [None] * len(experts)
     faults, results = [], []
     for _, _, table in tables:
         table.warm()
 
     def check(e, source):
-        if source.data.dtype.itemsize == 4:
-            # Keep the leading bits of F32 too. Allow for the omitted bits in the distance below.
-            kept[e] = (source.data.view("<u4") >> 16).astype("<u2")
-        else:
-            kept[e] = source.data
         x = source.floats(0, rows)
         return [_text_matrix(x, table, e) for _, _, table in tables]
 
@@ -487,9 +471,8 @@ def _text_part(file, files, readings, part, tables, pool, threads, statistics):
             by_row = defaultdict(list)
             for e, row in far:
                 by_row[row].append(e)
-            check_row = partial(_other_experts, table, kept, readings)
-            for fault in pool.map(check_row, by_row.items()):
-                if fault:
+            for row, suspects in by_row.items():
+                if fault := _other_experts(table, files, readings, row, suspects):
                     faults.append(f"{signature}: expert {part} of layer {layer} {fault}")
         table.release(file)
     return results, faults
@@ -512,7 +495,7 @@ def _text_matrix(x, table, e):
         stop = min(len(x), start + ROWS)
         own = x[start:stop]
         y = table.floats(e, start, stop)
-        times[start:stop] = text_ratios(table.block, own, y, table.minimum, mean_energy)
+        times[start:stop] = text_ratios(table.block, own, y, table.minimum, mean_energy, stored=scales[start:stop])
         if stretched is None:
             wrong = _stretched(own, y, scales[start:stop])
             if wrong is not None:
@@ -572,19 +555,27 @@ def _nearer(y, x, rows, truncated=None):
         return rows[i], other
 
 
-def _other_experts(table, kept, readings, item):
-    row, experts = item
-    x = np.empty((len(kept), table.width), "f4")
-    for e, data in enumerate(kept):
-        if data.dtype == np.dtype("<u2"):
-            x[e].view("<u4")[:] = data[row].astype("<u4") << 16
-        else:
-            x[e] = data[row]
-    y = np.concatenate([table.floats(e, row, row + 1) for e in experts])
-    truncated = np.array([readings[e].kind == "F32" for e in range(len(kept))])
-    if fault := _nearer(y, x, experts, truncated):
-        e, other = fault
-        return f"has row {row} of expert {e} nearer to expert {other} of the original than to its own"
+def _other_experts(table, files, readings, row, suspects):
+    def read(e):
+        source = readings[e]
+        if isinstance(source, DensePiece):
+            return source.piece.floats(row, row + 1)[0]
+        return source.read(files, row).floats(0, 1)[0]
+
+    step = min(128, tiles.current.get().rows(table.width))
+    for start in range(0, len(suspects), step):
+        group = suspects[start:start + step]
+        y = np.stack([table.floats(e, row, row + 1)[0] for e in group])
+        own = [read(e) for e in group]
+        for first in range(0, len(readings), step):
+            others = list(range(first, min(first + step, len(readings))))
+            x = np.stack(own + [read(e) for e in others])
+            # Retain the old allowance for the low half of a 32-bit checkpoint.
+            truncated = np.array([readings[e].kind == "F32" for e in group + others])
+            x.view("<u4")[truncated] &= np.uint32(0xffff0000)
+            if fault := _nearer(y, x, list(range(len(group))), truncated):
+                i, j = fault
+                return f"has row {row} of expert {group[i]} nearer to expert {(group + others)[j]} of the original than to its own"
 
 
 def summary(statistics):

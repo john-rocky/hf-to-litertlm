@@ -25,7 +25,13 @@ def reach(fuel, use_per_hour, speed):
 With 30 litres, 4.5 litres per hour and this speed the answer is 80 km. That is enough for the island and back, so the crew may have
 stayed there because of the storm. In the end the phone rang, and a tired voice said that they were safe, wet and very hungry.
 """
+TOKENIZERS = "HF_Tokenizer_Zlib", "SP_Tokenizer"
 SPACES = {"\u2581": {" ": "\u2581"}, "\u0120": {" ": "\u0120", "\n": "\u010a"}}  # how vocabularies spell a space and a new line
+
+
+def first_special(names):
+    """Prioritize useful markers when a tokenizer reserves thousands of entries."""
+    return sorted(names, key=lambda name: "unused" in name or "reserved" in name)[:1024]
 
 
 def ordinary_tokens(file, count):
@@ -39,9 +45,10 @@ class Vocabulary:
     """The entries of the tokenizer in a file. `numbers` holds {how an entry is written: its number}, and `special` those that stand for
     themselves, such as the mark in front of a question. Both are empty when the tokenizer is of a kind that is not known here."""
 
-    def __init__(self, file):
+    def __init__(self, file=None, *, sections=None):
         self.numbers, self.special, start = {}, {}, None
-        for (kind, _), data in file.others().items():
+        entries = file.others().items() if sections is None else (((kind, i), memoryview(data)) for i, (kind, _, data) in enumerate(sections))
+        for (kind, _), data in entries:
             if kind == "HF_Tokenizer_Zlib":  # eight bytes for the size in front
                 whole = json.loads(zlib.decompress(data[8:].tobytes()))
                 entries = whole["model"]["vocab"]
@@ -97,32 +104,46 @@ class Vocabulary:
         return bytes(letters.get(c, 63) for c in written).decode(errors="replace")
 
 
-def _pieces(data):
-    """(text, whether it is a special one) for the entries of a SentencePiece model: field 1 of the message, again and again. In each of
-    them the text is field 1, a score field 2, and the kind field 3: 3 for control, 4 for defined by the user."""
+def _fields(data):
+    """(field, kind, value) for every field of a protobuf message. The kind is 0 for a number, 2 for bytes with a length, 1 and 5 for 8 and 4 bytes.
+    A damaged message is a ValueError."""
     at = 0
 
     def number():
         nonlocal at
-        value, shift = 0, 0
-        while True:
+        value = shift = 0
+        while at < len(data) and shift < 70:
             byte = data[at]
             at, value, shift = at + 1, value | (byte & 127) << shift, shift + 7
             if byte < 128:
                 return value
+        raise ValueError("damaged number")
 
-    while at < len(data) and data[at] == 10:
-        at += 1
-        size = number()
-        end, at = at + size, at + 1
-        size = number()
-        text, at, kind = data[at : at + size].decode(), at + size, 1
-        while at < end:
-            field = data[at]
-            at += 1
-            if field == 24:
-                kind = number()
-            else:
-                at += 4  # the score, a 32-bit float
-        yield text, kind in (3, 4)
-        at = end
+    while at < len(data):
+        field, wire = divmod(number(), 8)
+        if not field or wire not in (0, 1, 2, 5):
+            raise ValueError("damaged field")
+        if wire == 0:
+            yield field, 0, number()
+            continue
+        size = number() if wire == 2 else {1: 8, 5: 4}[wire]
+        if at + size > len(data):
+            raise ValueError("a field is cut off")
+        yield field, wire, data[at : at + size]
+        at += size
+
+
+def _pieces(data):
+    """(text, whether it is a special one) for the entries of a SentencePiece model: field 1 of the message, wherever it stands. In each of
+    them the text is field 1, a score field 2, and the kind field 3: 3 for control, 4 for defined by the user."""
+    for field, wire, entry in _fields(data):
+        if field != 1:
+            continue
+        if wire != 2:
+            raise ValueError("damaged entry")
+        own = {}
+        for number, wire, value in _fields(entry):
+            if wire != {1: 2, 3: 0}.get(number, wire):
+                raise ValueError("damaged entry")
+            own[number] = value
+        yield own.get(1, b"").decode(), own.get(3) in (3, 4)

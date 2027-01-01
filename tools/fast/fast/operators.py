@@ -10,7 +10,7 @@ import math
 
 import numpy as np
 
-from .graph import BOOL, OP, filled, frequencies, single, tfl
+from .graph import BOOL, INT32, OP, filled, frequencies, single, tfl
 from .rotation import partial
 
 # `odml.qkv_norm_rope` always puts a norm on q and k: x * gain / sqrt(mean(x^2) + epsilon). With epsilon = PASS^2, far above any
@@ -64,13 +64,13 @@ def unit(g, x, epsilon, keep=False, by_sum=False):
     return g.multiply(x, g.each(OP.RSQRT, mean if keep else g.reshape(mean, short)))
 
 
-def layer_norm(g, x, gain, epsilon):
+def layer_norm(g, x, gain, epsilon, epsilon_shape=()):
     """A norm that takes the mean away first: y * gain / sqrt(mean(y^2) + epsilon) with y = x - mean(x), over the last axis. It needs no operator of its
     own: a GPU finds these eight in this order and makes one kernel of all but the gain, with its sums in 32 bits, see `norms` in contract.py."""
     s = g.shapes[x]
     mean = lambda y: g.op(OP.MEAN, [y, g.integers([len(s) - 1])], s[:-1] + [1], options=filled(tfl.ReducerOptionsT(), keepDims=True))
     y = g.subtract(x, mean(x))
-    root = g.each(OP.RSQRT, g.add(mean(g.multiply(y, y)), g.number(epsilon)))
+    root = g.each(OP.RSQRT, g.add(mean(g.multiply(y, y)), g.number(epsilon, epsilon_shape)))
     return g.multiply(g.multiply(y, root), gain)
 
 
@@ -202,12 +202,46 @@ def write_cache(b, old, new, at):
     return b.cache_scale(b.update(old, codes, at), steps[0])
 
 
-def cache_update(g, k, v, live, k_cache, v_cache, k_at, v_at):
+def padded_bytes(b, old, new, at, live, axis):
+    """Keep the original slot numbers when the last prompt runs past the cache."""
+    shape = b.shapes[old]
+    step = b.sub.tensors[old].quantization.scale[0]
+    extra = shape.copy()
+    extra[axis] = b.shapes[new][axis] - 1
+    tail = b.cache_scale(b.slice(old, [0] * 4, extra), step)
+    room = b.cache_scale(b.concat([old, tail], axis), step)
+    written = write_cache(b, room, new, at)
+    prefix = b.cache_scale(b.slice(written, [0] * 4, shape), step)
+    mask = [1] * 4
+    mask[axis] = shape[axis]
+    end = b.slice(live, [0, 0, 0, 1], [1] * 4)
+    slots = b.constant(np.arange(shape[axis]), mask, INT32)
+    valid = b.op(OP.LESS, [slots, end], mask, BOOL)
+    return b.cache_scale(b.select(valid, prefix, old), step)
+
+
+def cache_update(g, k, v, live, k_cache, v_cache, k_at, v_at, *, padded=False):
     """Writes k [1, J, T, D] into the cache [1, J, C, D], and v, transposed, into the cache [1, J, D, C]."""
     _, j, slots, d = g.shapes[k_cache]
     one_token = g.shapes[k][2] == 1
 
     def body(b, k, v, live, k_cache, v_cache, k_at, v_at):
+        if padded and not one_token:
+            if scales:
+                return (padded_bytes(b, k_cache, k, k_at, live, 2),
+                        padded_bytes(b, v_cache, b.transpose(v, [0, 1, 3, 2]), v_at, live, 3))
+            # DYNAMIC_UPDATE_SLICE shifts a padded write backwards when the
+            # padding crosses the cache end. Replace only the live slots.
+            start = b.slice(k_at, [2], [1])
+            end = b.slice(b.reshape(live, [7]), [1], [1])
+            index = b.integers(range(slots))
+            inside = b.op(OP.LOGICAL_AND, [b.op(OP.GREATER_EQUAL, [index, start], [slots], BOOL),
+                                           b.op(OP.LESS, [index, end], [slots], BOOL)], [slots], BOOL)
+            rows = b.op(OP.MAXIMUM, [b.subtract(index, start), b.integers([0])], [slots], INT32)
+            rows = b.op(OP.MINIMUM, [rows, b.integers([b.shapes[k][2] - 1])], [slots], INT32)
+            keys, values = (b.gather(x, rows, 2) for x in (k, v))
+            return (b.select(b.reshape(inside, [1, 1, slots, 1]), keys, k_cache),
+                    b.select(b.reshape(inside, [1, 1, 1, slots]), b.transpose(values, [0, 1, 3, 2]), v_cache))
         k = write_cache(b, k_cache, k, k_at)
         v = b.reshape(v, [1, j, d, 1]) if one_token else b.transpose(v, [0, 1, 3, 2])
         return [k, write_cache(b, v_cache, v, v_at)]
@@ -279,13 +313,18 @@ def activated(g, gate, kind):
     return g.multiply(gate, g.each(OP.LOGISTIC, gate))
 
 
-def swiglu(g, x):
-    """gate * sigmoid(gate) * up, for the joined row [1, T, 2 W] that holds gate, then up."""
+def swiglu(g, x, *, gelu=False):
+    """SiLU or tanh GELU times up, from one joined row [1, T, 2 W]."""
     *front, both = g.shapes[x]
     shape = [*front, both // 2]
 
     def body(b, x):
         gate, up = b.slice(x, [0, 0, 0], shape), b.slice(x, [0, 0, both // 2], shape)
+        if gelu:
+            return [b.multiply(b.each(OP.GELU, gate, filled(tfl.GeluOptionsT(), approximate=True)), up)]
         return [b.multiply(b.multiply(gate, b.each(OP.LOGISTIC, gate)), up)]
 
-    return g.composite("odml.swiglu", [x], [shape], {"gate_size": both // 2}, body)[0]
+    attributes = {"gate_size": both // 2}
+    if gelu:
+        attributes["activation"] = "gelu_tanh"
+    return g.composite("odml.swiglu", [x], [shape], attributes, body)[0]

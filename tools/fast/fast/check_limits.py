@@ -17,12 +17,63 @@ import math
 
 import numpy as np
 
-from .check_file import Line
+from .check_file import Line, TYPE
 
 LIMIT = 1e-4  # a larger difference, as a part of the largest number in v, is a fault
 NEAR = 25  # a score that is higher than the limit by so much leaves no weight for the hidden slots
 METAL, OTHERS = "Metal", "WebGPU and OpenCL"
 HIDE_METAL, HIDE_OTHERS, CUT_METAL = -10000 * math.log(2), -10000.0, -9000.0
+
+
+def attention_mask(op, values):
+    """Four-input decode compares each cache slot with the live end in param_tensor."""
+    mask = values[int(op.inputs[3])]
+    if len(op.inputs) == 4 and mask.dtype == np.int32:
+        return np.arange(values[int(op.inputs[1])].shape[2]) < mask[..., 2:3]
+    return mask
+
+
+def retained(program):
+    """Trace attention through its layout changes to the slice before the output matrix."""
+    sub, graph = program.sub, program.graph
+    outputs = set(program.outputs.values()).union(getattr(sub, "outputs", ()))
+    live = outputs.copy()
+    for step in reversed(sub.operators):
+        if live.intersection(step.outputs):
+            live.update(step.inputs)
+
+    source, widths, full = {}, {}, set()
+    for step in sub.operators:
+        if not live.intersection(step.outputs):
+            continue
+        kind = graph.name(step)
+        if kind == "odml.sdpa_transposed":
+            source[step.outputs[0]] = step.outputs[0]
+        for position, tensor in enumerate(step.inputs):
+            if tensor not in source:
+                continue
+            attention = source[tensor]
+            if not position and kind == "RESHAPE":
+                source[step.outputs[0]] = attention
+                continue
+            if not position and kind == "TRANSPOSE":
+                order = sub.tensors[step.inputs[1]]
+                shape = sub.tensors[tensor].shape
+                if (shape[-1] % sub.tensors[attention].shape[-1] == 0 and graph.stored(order) is not None
+                        and graph.constant(order)[-1] == len(shape) - 1):
+                    source[step.outputs[0]] = attention
+                    continue
+            if not position and kind == "SLICE":
+                shape = tuple(sub.tensors[tensor].shape)
+                if (len(shape) == 4 and shape[-1] == sub.tensors[attention].shape[-1]
+                        and all(graph.stored(sub.tensors[i]) is not None for i in step.inputs[1:3])):
+                    start, size = (graph.constant(sub.tensors[i]) for i in step.inputs[1:3])
+                    if not start.any() and tuple(size[:-1]) == shape[:-1] and 0 < size[-1] < shape[-1]:
+                        widths[attention] = max(widths.get(attention, 0), int(size[-1]))
+                        continue
+            full.add(attention)
+    full.update(source[t] for t in outputs if t in source)
+    return {t: width for t, width in widths.items() if t not in full}
 
 
 class Limits:
@@ -32,6 +83,7 @@ class Limits:
     def __init__(self, reads, decode):
         """`reads(position)` gives (the kind of text, the token) there. `decode`: the program of the graph for one token."""
         self.reads, self.lowest, self.faults = reads, {}, {}
+        self.widths = {}
         shapes = {(decode.sub.tensors[op.inputs[0]].shape[2], causal) for ops in decode.attentions.values() for op, causal in ops}
         self.decode = {kernel for rows, causal in shapes for kernel in _kernels(rows, causal)}
 
@@ -46,7 +98,7 @@ class Limits:
 
     def look(self, question, op, causal, values, pool, prompt=None, reads=None):
         """`op` is an odml.sdpa_transposed that has just run, and `values` hold its inputs and results."""
-        q, k, v, mask = (values[int(i)] for i in op.inputs[:4])
+        q, k, v = (values[int(i)] for i in op.inputs[:3])
         if k.dtype == np.int8:
             # Quantized attention uses the products path, without the float Flash kernels.
             return
@@ -58,8 +110,15 @@ class Limits:
             kernels += prompt.get(layer, [])
         if not kernels:
             return
+        signature = question.program.signature
+        if signature not in self.widths:
+            self.widths[signature] = retained(question.program)
+        v = v[:, :, :self.widths[signature].get(op.outputs[0])]
         end = question.start + question.count
+        if signature == "verify" and (block := question.program.blocks.get(op.inputs[1])):
+            end = min(k.shape[2], question.start + question.program.count + block)
         heads, group = k.shape[1], q.shape[1] // k.shape[1]
+        mask = attention_mask(op, values)
         allowed = mask[..., :end] if mask.dtype == bool else mask[..., :end] > -1
         allowed = np.broadcast_to(allowed[0], (*q.shape[1:3], end))
 
@@ -96,7 +155,10 @@ class Limits:
             shares = np.exp(np.where(allowed, scores, limit) - np.maximum(best, limit))
         total = shares.sum(1, keepdims=True)
         change = np.divide(shares, total, out=np.zeros_like(shares), where=total > 0) - right / right.sum(1, keepdims=True)
-        gaps = np.abs(change @ v.T).max(1) / np.abs(v).max()
+        peak = np.abs(v).max()
+        if peak == 0:
+            return float(best.min()), []
+        gaps = np.abs(change @ v.T).max(1) / peak
         return float(best.min()), [(int(rows[n]), float(best[n, 0]), float(gaps[n])) for n in np.flatnonzero(gaps >= LIMIT)]
 
 
@@ -138,9 +200,15 @@ def compare_limits(old, new, word=str, read=""):
     news = [fault for (path, part, _), fault in new.faults.items() if (path, part) not in known]
     both = [fault for (path, part, _), fault in new.faults.items() if (path, part) in known]
     details = {"lowest_score": lowest, "limit": LIMIT, "read": read, "faults": news, "faults_of_both_files": both}
+    if both:
+        matched = {(f["path"], f["part"]) for f in both}
+        details["matching_old_faults"] = [f for (path, part, _), f in old.faults.items() if (path, part) in matched]
+    if hasattr(new, "vocabulary_bound"):
+        details["vocabulary_lower_bound"] = new.vocabulary_bound
     if not new.faults:
         limits = f"on {METAL} {HIDE_METAL:,.0f}, on {OTHERS} {HIDE_OTHERS:,.0f}"
-        text = f"no score of an attention is so low that a GPU takes it for a hidden one: the lowest is {lowest:,.0f}, the limit {limits}"
+        observed = "lowest measured" if hasattr(new, "vocabulary_bound") else "lowest"
+        text = f"no score of an attention is so low that a GPU takes it for a hidden one: the {observed} is {lowest:,.0f}, the limit {limits}"
         return Line(True, text + (f"; read: {read}" if read else ""), details)
     text = min((fault["text"] for fault in news or both), key=list(WHERE).index)
     told = [fault for fault in news or both if fault["text"] == text]
@@ -152,3 +220,15 @@ def compare_limits(old, new, word=str, read=""):
     if news:
         return Line(False, f"right on a CPU, but a GPU would answer differently {where}: {why}", details)
     return Line(True, f"a GPU answers differently from a CPU {where}, but with the old file as well: {why}", details)
+
+
+def hides_with(graph):
+    """The highest number with which an operator of the file hides a slot, when a true score can be as low, or None. The largest models have scores of -11,000."""
+    found = []
+    for sub in graph.model.subgraphs:
+        for op in sub.operators:
+            for i in op.inputs[1:] if graph.name(op) in ("SELECT", "SELECT_V2") else ():
+                numbers = graph.stored(sub.tensors[i]) if sub.tensors[i].type == TYPE.FLOAT32 else None
+                if numbers is not None and len(numbers) == 4:
+                    found.append(float(numbers.view("<f4")[0]))
+    return max((n for n in found if -65504 < n <= -1000), default=None)

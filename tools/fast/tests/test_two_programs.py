@@ -176,7 +176,7 @@ class LeftOut(unittest.TestCase):
             (states, one, (3, 6), (1, 1)), (whole, one, (3, 4), (0, 1)), (fresh, two, (2, 4), (1, 1)), (halves, one, (5, 6), (0, 2)), (serial[:1], (), (), None),
         ):  # fmt: skip
             ports = {"tokens": 0, **dict(zip(names, (10, 11))), "kv_cache_note": 12}, dict(zip(names, ends))
-            graph = SimpleNamespace(subgraph=lambda _, o=operators: SimpleNamespace(operators=o), ports=lambda _, p=ports: p,
+            graph = SimpleNamespace(subgraph=lambda _, o=operators: SimpleNamespace(operators=o), ports=lambda _, p=ports: p, counter=lambda _: set(),
                                     name=lambda o: o.name, source=lambda _, i: i, stored=lambda _: b"", repeated=lambda _: set(), matrix=lambda _, o: o)
             with self.subTest(wanted=wanted), mock.patch.object(check_file, "changes_of_basis", return_value={}):
                 self.assertEqual(check_file.last_for_the_caches(graph, "decode"), wanted)

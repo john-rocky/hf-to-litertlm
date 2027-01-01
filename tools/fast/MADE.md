@@ -1,6 +1,6 @@
 # How each fast file was made
 
-These `.litertlm` files on Hugging Face were written to run fast on a GPU. Each line says what a file was made from and with which steps, so that you can check a file, or do the same with a model of your own. A file marked "in the page's history" has left its page; the link opens the last state of the page that holds it.
+Each line says what a `.litertlm` file on Hugging Face was made from, and how to make it again. The files were written to run fast on a GPU. A file marked "in the page's history" has left its page; the link opens the last state of the page that holds it.
 
 ## Files that `fast.py file` wrote
 
@@ -66,7 +66,7 @@ On Linux, `python3 ../../lfm_work/rebuild_v0200.py NAME` makes a file of this ta
 
 ## Files that are older than this tool
 
-They were exported in other ways, and they hold the rounded weights of a plain file on the same page. `uv run made/make_again.py NAME` makes a new file from that plain file with today's tool and fetches the published one. Then it compares the matrices of the two, codes and scales, and lets the released runtime read four short texts with both files on a processor. The new file has today's graph, so its bytes are others. The log probability of a token differs by 0.09 to 0.25 in the mean of a file (by 0.00 in one of them), and by 0.34 at most in the mean of the text where the two lie farthest apart. For `VisionPsy2-850M-VL_int8_gpu_composite_v0200` this gap comes from how exactly the numbers are computed, not from the weights. On an Apple M4 Max it averaged 0.12 on the processor; on the GPU, in the 32-bit floats both files ask for, all 250 tokens agreed to within 0.00002.
+They were exported in other ways, and they hold the rounded weights of a plain file on the same page. `uv run made/make_again.py NAME` makes a new file from that plain file with today's tool and fetches the published one. Then it compares the matrices of the two, codes and scales, and lets LiteRT-LM read four short texts with both files on a processor. The new file has today's graph, so its bytes are others. The log probability of a token differs by 0.09 to 0.25 in the mean of a file (by 0.00 in one of them), and by 0.34 at most in the mean of the text where the two lie farthest apart. For `VisionPsy2-850M-VL_int8_gpu_composite_v0200` this gap comes from how exactly the numbers are computed, not from the weights. On an Apple M4 Max it averaged 0.12 on the processor; on the GPU, in the 32-bit floats both files ask for, all 250 tokens agreed to within 0.00002.
 
 A dash in the last column means that all numbers that were compared are the same. The rows of a matrix can stand in another order, and settings in the header can differ; the program prints both. It also says where it did not compare the filters and biases of the prompt graphs. Vectors, such as those of the norms, are not compared: only the four texts read them, and a small fault in one of them can pass.
 
@@ -106,6 +106,19 @@ A dash in the last column means that all numbers that were compared are the same
 | [Qwen3.5-9B_mixed_int4_gpu_composite_v0200](https://huggingface.co/litert-community/Qwen3.5-9B) `921388ae` | `Qwen3.5-9B_mixed_int4` | - | - |
 | [VisionPsy2-850M-VL_int8_gpu_composite_v0190](https://huggingface.co/mlboydaisuke/VisionPsy2-850M-LiteRT-LM) `9ce68558` | `VisionPsy2-850M-VL_int8` | - | - |
 | [VisionPsy2-850M-VL_int8_gpu_composite_v0200](https://huggingface.co/mlboydaisuke/VisionPsy2-850M-LiteRT-LM) `48761859` | `VisionPsy2-850M-VL_int8` | - | - |
+
+## Files that name their own steps
+
+The tool writes its command into the header of the new file, next to the revision of the weights and a sum over its own code. `litert-lm-peek` prints these notes. The six files below carry them. We have not made these files a second time to compare the bytes.
+
+| File | Made from the weights | Commands of `fast.py` | Tool |
+|---|---|---|---|
+| [Qwen3.5-2B_int8_gpu_lookahead_v0210](https://huggingface.co/litert-community/Qwen3.5-2B) `e7b0ca5a` | Qwen/Qwen3.5-2B, revision 15852e8c1636 | `model MODEL BASE --bits 8`, then `draft BASE MODEL NEW --drafts 3` | 16e048e |
+| [SmolSwarm-9B_int4_gpu_32k](https://huggingface.co/litert-community/SmolSwarm-9B) `97d2d5ad` | HuggingFaceSwarms/SmolSwarm-9B, revision 55ca9d12254c | `model MODEL BASE --bits 4 --rounding text --spread --scales row --output-bits 4 --table 4 --loops avx --context 32768 --template tests/qwen35.jinja --form attention.rows`, then `draft BASE Qwen/Qwen3.5-9B NEW --drafts 3 --original MODEL` | a828d0a |
+| [SmolSwarm-9B_int4_gpu_4k](https://huggingface.co/litert-community/SmolSwarm-9B) `3af39a5d` | HuggingFaceSwarms/SmolSwarm-9B, revision 55ca9d12254c | the same with `--context 4096`, and one line of `fast/prompt_lengths.py` changed to `LENGTHS = {256: range(1, 1 << 31)}` | a828d0a with that change |
+| [G9v3-3B_int4_light_v0200](https://huggingface.co/litert-community/G9v3-3B) `f8a5ffac` | ai9stars/G9v3-3B, revision d9553445ff92 | `model MODEL A --bits 4 --rounding text --spread --scales row --output-bits 4 --table 4 --device cuda --room 14 --form attention.rows`, then `tune` with 300 steps, then `file B NEW --form text.original --original MODEL` | no commit noted |
+| [Nemotron-Labs-Cascade-3-30B-A3B_int4_gpu_8k_v0210](https://huggingface.co/litert-community/Nemotron-Labs-Cascade-3-30B-A3B) `9bec2e81` | nvidia/Nemotron-Labs-Cascade-3-30B-A3B, revision 382ac0c782af | `model MODEL NEW --bits 4 --rounding text --scales fit --output-bits 4 --table 4 --long-outputs 8 --loops avx --context 8192 --form products.fp16 --form steps.short --form mamba_input.joined` | 16e048e |
+| [MiniCPM5-15B-A2.5B_int4_gpu_8k](https://huggingface.co/mlboydaisuke/MiniCPM5-15B-A2.5B-GPU-LiteRT) `24e8c204` | openbmb/MiniCPM5-15B-A2.5B, revision 060a32668a23 | `model MODEL NEW --bits 4 --rounding text --scales fit,q:32,o:32,up:32,down:32 --output-bits 4 --table 4 --loops avx --context 8192 --text fast/sample_text_ko_ar.json --form attention.one_operator --form products.fp16` | 16e048e |
 
 ## Files made in another way
 

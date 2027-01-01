@@ -1,8 +1,10 @@
-"""Small files with a four-row history and the recurrence written out one token at a time."""
+"""Small Mamba files with plain operators or composite updates."""
+import json
 import sys
 import tempfile
 import unittest
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from unittest import mock
 
@@ -12,7 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import tiny_file
 from tiny_file import OP, TYPE
 
-from fast import mamba, mamba_lengths, precision
+from fast import decoder, mamba, mamba_lengths, mamba_step, pass_graph, precision
 from fast.check_file import File
 from fast.check_kernels import compare_kernels
 from fast.check_logits import Comparison
@@ -57,7 +59,7 @@ class Mamba(tiny_file._Decoder):
                 real = g.add(OP.GREATER, [g.slice(row, [0, 1], [1, t-1]), g.slice(row, [0, 0], [1, t-1])], [1, t-1], TYPE.BOOL)
             else:
                 size = [1, t]
-                real = g.add(OP.NOT_EQUAL, [x, g.ints(0)], size, TYPE.BOOL)
+                real = g.add(OP.NOT_EQUAL, [x, g.ints(self.s.get("pad", 0))], size, TYPE.BOOL)
             real = g.add(OP.CAST, [real], size, options="CastOptions", inDataType=TYPE.BOOL, outDataType=TYPE.FLOAT32)
             real = g.concat([g.floats(1, [1, 1]), real], 1) if outside else real
             total = g.add(OP.SUM, [real, g.ints(1)], [1], options="ReducerOptions")
@@ -78,6 +80,9 @@ class Mamba(tiny_file._Decoder):
             if self.s.get("scaled"):
                 gate = g.mul(gate, g.floats(.375, []))
             y = g.product(g.mul(self.silu(gate), g.product(y, p+"up")), p+"down")
+            if signature == "decode" and self.s.get("extra_flag") and not i:
+                flag = g.add(OP.NOT_EQUAL, [self.inputs["tokens"], g.ints(65)], [1, 1], TYPE.BOOL)
+                y = g.mul(y, g.reshape(g.add(OP.CAST, [flag], [1, 1]), 1, 1, 1))
             if self.s.get("scaled"):
                 y = g.mul(y, g.floats(.25, []))
             x = g.plus(x, y)
@@ -210,17 +215,306 @@ class Mamba(tiny_file._Decoder):
         return g.reshape(g.plus(y, direct), 1, t, W), out
 
 
+sdpa = decoder.sdpa
+
+
+def prefix(g, q, k, v, mask, live, causal, field=2):
+    shape = g.shapes[q]
+    if shape[2] != 1:
+        return sdpa(g, q, k, v, mask, live, causal)
+    h, j, slots = shape[1], *g.shapes[k][1:3]
+
+    def body(b, query, keys, values, params):
+        last = b.slice(params, [0, 0, 0, field], [1] * 4)
+        size = [1, 1, 1, slots]
+        allowed = b.op(OP.LESS, [b.constant(np.arange(slots), size, TYPE.INT32), last], size, TYPE.BOOL)
+        scores = b.product(b.reshape(query, [1, j, h // j, shape[-1]]), keys)
+        prob = b.softmax(b.select(allowed, b.reshape(scores, [1, h, 1, slots]), b.number(-1e30)))
+        return [b.reshape(b.product(b.reshape(prob, [1, j, h // j, slots]), values), shape)]
+
+    attrs = dict(from_cache_update=True, is_causal=False, k_ts_idx=2, v_ts_idx=3)
+    return g.composite("odml.sdpa_transposed", [q, k, v, live], [shape], attrs, body)[0]
+
+
+def delta_body(g, name, inputs, shapes, attributes, body, shared=pass_graph.shared):
+    def separate_state(b, *args):
+        y, state = body(b, *args)
+        # As in delta_block.update, LiteRT needs a final write after the last read.
+        return y, b.add(state, b.number(0))
+
+    return shared(g, name, inputs, shapes, attributes, separate_state)
+
+
+def falcon_layer(call, index, x, last, decode_pad=None, prompt_pad=0):
+    """The old graph counts token flags and transposes dt before making both gates."""
+    from fast.graph import tfl
+
+    g, t, name = call.g, call.t, f"{index}."
+    if index == 0:
+        g.model.bodies = getattr(g.model, "bodies", {})
+        call.real = (None, None)
+        if t > 1 or call.decode and decode_pad is not None:
+            pad = decode_pad if call.decode else prompt_pad
+            flag = g.op(OP.NOT_EQUAL, [call.inputs["tokens"], g.constant(pad, np.shape(pad), TYPE.INT32)], [1, t], TYPE.BOOL)
+            real = g.cast(flag)
+            call.real = g.reshape(real, [1, t, 1]), None
+        if t > 1:
+            keep = tfl.ReducerOptionsT()
+            keep.keepDims = True
+            total = g.op(OP.SUM, [real, g.integers([1])], [1, 1], options=keep)
+            call.real = call.real[0], g.cast(g.reshape(total, [1]), TYPE.INT32)
+    mask, count = call.real
+    row = call.linear(x, name + "shared", W + C + H + call.c.joined)
+    z, channels, time, call.qkv = mamba_step.split(g, row, [W, C, H, call.c.joined])
+    conv, state = call.c.states(index)
+    mixed, new = mamba_step.convolve(g, channels, call.port(conv, [1, 3, C]), name, count)
+    call.result(conv, new)
+    u, k, q = mamba_step.split(g, mixed, [W, S, S])
+    time = g.add(time, g.weight(name + "dt_bias", [H]))
+    dt = g.each(OP.LOG, g.add(g.each(OP.EXP, time), g.number(1)))
+    step = g.transpose(g.multiply(dt, mask) if mask is not None else dt, [0, 2, 1])
+    up, down = mamba_step.scales(g)
+    fade = g.multiply(step, g.weight(name + "rate", [1, H, 1]))
+    take = g.multiply(step, down)
+    q, k = (g.reshape(a, [1, 1, t, S]) for a in (q, k))
+    values = g.transpose(g.reshape(u, [1, t, H, P]), [0, 2, 1, 3])
+    previous = call.port(state, [1, H, S, P])
+    with mock.patch.object(pass_graph, "shared", delta_body):
+        y, new = pass_graph.delta(g, [q, k, g.multiply(values, up), take, fade, previous])
+    call.result(state, new)
+    if not last:
+        y = g.add(y, g.multiply(values, g.weight(name + "skip", [1, H, 1, 1])))
+        y = g.reshape(g.transpose(y, [0, 2, 1, 3]), [1, t, W])
+        y = g.multiply(y, mamba_step.activated(g, z, "silu"))
+        return mamba_step.rms_norm(g, y, g.weight(name + "out_norm", [W]), call.c)
+
+
 class TestMamba(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.old, self.new = (Path(folder.name) / f"{n}.litertlm" for n in ("old", "new"))
 
-    def write(self, fault="", parallel=False, gain=True, **more):
+    def write(self, fault="", parallel=False, gain=True, cache=64, **more):
         with mock.patch.object(tiny_file, "_Decoder", Mamba):
             t = 19 if more.get("chunks") else 5
-            tiny_file.write_tiny_file(self.old, layers=2 if parallel else 3, hidden=N, cache=64, prompts=(t, 2, 1),
+            tiny_file.write_tiny_file(self.old, layers=2 if parallel else 3, hidden=N, cache=cache, prompts=(t, 2, 1),
                                       damage=f"prefill_{t}", fault=fault, parallel=parallel, gain=gain, **more)
+
+    def shared(self, overlap=0, clamp=False, rest=False):
+        product = tiny_file._Graph.product
+        start = W + C + H
+
+        def together(g, x, name):
+            if name.endswith(".joined"):
+                p = name.split(".")[0] + "."
+                weights = g.model.weights
+                parts = [weights[p + key] for key in ("joined", "q", "k", "v")]
+                weights[name] = tuple(np.concatenate(a) for a in zip(*parts))
+                row = product(g, x, name)
+                shape = g.shapes[row]
+                tail = g.slice(row, [0, 0, start - overlap], [*shape[:2], shape[2] - start])
+                if rest:
+                    g.sub.operators[-1].inputs[2] = g.ints(*shape[:2], -1)
+                g.pieces = {}
+                at = 0
+                for key, (codes, _) in zip("qkv", parts[1:]):
+                    g.pieces[p + key] = g.slice(tail, [0, 0, at], [*shape[:2], len(codes)])
+                    at += len(codes)
+                return row
+            if name in getattr(g, "pieces", {}):
+                y = g.pieces[name]
+                if clamp and name.endswith(".q"):
+                    shape = g.shapes[y]
+                    y = g.add(OP.MINIMUM, [y, g.floats(80, [])], shape)
+                    y = g.add(OP.LOG, [g.add(OP.EXP, [y], shape)], shape)
+                return y
+            return product(g, x, name)
+
+        with mock.patch.object(tiny_file._Graph, "product", together):
+            self.write(parallel=True, bits=8)
+
+    def test_shared_projection(self):
+        self.shared()
+        start = W + C + H
+        plan = Rewrite(self.old, [mamba.FORM])
+        self.assertEqual(plan.old.matrices["0.mamba"].shape, (start, N))
+        self.assertEqual(plan.old.matrices["0.q"].runs[0][0], start)
+        plan.write(self.new)
+        self.assertTrue(plan.compare(self.new)["same"])
+        self.assertLess(read(self.new).prove(), 1e-11)
+        self.shared(overlap=1)
+        with self.assertRaises(Refused):
+            read(self.old)
+
+    def test_state_buffers(self):
+        from fast.check_conditions import compare_conditions
+        from fast.metadata import ExecutorMetadata
+
+        self.shared()
+        plan = Rewrite(self.old, [mamba.FORM])
+        plan.write(self.new)
+        file = File(self.new)
+        data, = [v for (k, _), v in file.others().items() if k == "ExecutorMetadataProto"]
+        buffers = ExecutorMetadata.FromString(data.tobytes()).llm_executor_metadata.state_buffers
+        names = {n for n in file.decoder.ports("decode")[0] if n.startswith("kv_cache_")}
+        self.assertEqual({b.decode_input_name for b in buffers}, names)
+        with mock.patch.object(file, "others", return_value={}):
+            self.assertIn("Mamba states", compare_conditions(None, file).sentence)
+
+    def test_shared_clamp(self):
+        self.shared(clamp=True)
+        with self.assertRaisesRegex(Refused, "operator MINIMUM"):
+            read(self.old).prove()
+
+    def test_shared_rest(self):
+        self.shared(rest=True)
+        self.assertLess(read(self.old).prove(), 1e-11)
+        self.shared(rest=True, overlap=1)
+        with self.assertRaises(Refused):
+            read(self.old)
+
+    def test_token_mask(self):
+        from fast.container import Source
+        from fast.old_graph import Model
+
+        model = tiny_file._Model({})
+        g = tiny_file._Graph(model, "prefill_4")
+        tokens = g.input([1, 4], TYPE.INT32)
+        zero = g.tensor([], TYPE.INT32, data=bytes(4))
+        flags = g.add(OP.NOT_EQUAL, [tokens, zero], [1, 4], TYPE.BOOL)
+        real = g.add(OP.CAST, [flags], [1, 4])
+        total = g.add(OP.SUM, [real, g.ints(1)], [1, 1])
+        count = g.add(OP.CAST, [g.reshape(total, 1)], [1], TYPE.INT32)
+        mask = g.reshape(real, 1, 4, 1)
+        dt = g.mul(g.input([1, 4, H]), mask)
+        gate = g.mul(g.transpose(dt, 0, 2, 1), g.floats(1, []))
+        g.sign("prefill_4", {"tokens": tokens}, {"gate": gate, "count": count})
+        call = Model(Source(model.serialize())).signature("prefill_4")
+        makers = {x: o for o in call.graph.operators for x in o.outputs}
+        update = mock.Mock(kind="gated_delta_update", inputs=[None] * 3 + [call.outputs["gate"]] * 2)
+        mamba.check_mask(call, makers, call.outputs["count"], update)
+        makers[call.graph.tensors[mask]].inputs[0] = call.graph.tensors[flags]
+        with self.assertRaisesRegex(Refused, "same token mask"):
+            mamba.check_mask(call, makers, call.outputs["count"], update)
+
+    def falcon(self, decode_pad=None, extra=None, prompt_pad=0, cache=64):
+        from fast import pack
+
+        linear = decoder.Call.linear
+
+        def product(call, x, name, *args, **kwargs):
+            if name.endswith(".qkv"):
+                return call.qkv
+            y = linear(call, x, name, *args, **kwargs)
+            if extra is not None and not call.decode and name == "0.down":
+                g = call.g
+                flag = g.op(OP.NOT_EQUAL, [call.inputs["tokens"], g.integers([extra])], [1, call.t], TYPE.BOOL)
+                return g.multiply(y, g.reshape(g.cast(flag), [1, call.t, 1]))
+            return y
+
+        self.write(parallel=True, bits=8, cache=cache)
+        plan = Rewrite(self.old, [mamba.FORM, "attention.one_operator"], lengths=(16, 5, 2, 1))
+        c = plan.old.config
+        with (mock.patch.object(mamba_step, "layer", partial(falcon_layer, decode_pad=decode_pad, prompt_pad=prompt_pad)),
+              mock.patch.object(decoder.Call, "linear", product), mock.patch.object(decoder, "sdpa", prefix),
+              mock.patch.object(decoder, "live_range", lambda g, live: live)):
+            plan.graph = decoder.write_graph(c, plan._graph_form(), plan.lengths)
+        with mock.patch.dict(pack.JOINED, shared=("mamba", "q", "k", "v")):
+            pack.write_sections(self.new, plan._parts())
+        self.new.replace(self.old)
+
+    def test_falcon_file(self):
+        from test_command_forms import cli
+
+        self.falcon(cache=256)
+        report = self.new.with_suffix(".json")
+        text = cli("file", self.old, self.new, "--form", mamba.FORM, "--no-gpu", "--threads", 1, "--json", report)
+        self.assertTrue(self.new.is_file(), text)
+        checks = {line["name"]: line for line in json.loads(report.read_text())["test"]["checks"]}
+        for check in ("weights", "kernels", "logits", "control", "limits", "answers"):
+            self.assertTrue(checks[check]["passed"], text)
+        answers = checks["answers"]
+        self.assertEqual(answers["backend"], "cpu")
+        self.assertEqual(answers["left_out"], [])
+        self.assertGreaterEqual(answers["asked_new"], 7)
+        self.assertIn("live end", text)
+
+    def test_falcon_token_numbers(self):
+        for change in (dict(decode_pad=65), dict(extra=65), dict(extra=0)):
+            with self.subTest(change=change):
+                self.falcon(**change)
+                with self.assertRaisesRegex(Refused, "token"):
+                    read(self.old).prove()
+
+    def test_padding_vector(self):
+        self.falcon(prompt_pad=[0])
+        self.assertLess(read(self.old).prove(), 1e-11)
+
+    def test_one_token_gates(self):
+        self.falcon(decode_pad=0)
+        old = read(self.old)
+        old.prove()
+        call = old.decode
+        update = next(o for o in call.graph.operators if o.kind == "gated_delta_update")
+        makers = {t: o for o in call.graph.operators for t in o.outputs}
+        update.inputs[4] = makers[update.inputs[4]].inputs[0]
+        with self.assertRaisesRegex(Refused, "mask"):
+            mamba.ports(call, old.config)
+
+    def test_zero_inside_prompt(self):
+        from fast.simulate import random, run
+
+        self.falcon()
+        plan = Rewrite(self.old, [mamba.FORM])
+        plan.write(self.new)
+        new = read(self.new)
+
+        def state(file, middle):
+            call = file.model.signature("prefill_5")
+            given = {"tokens": [[10, 11, middle, 12, 13]], "input_pos": np.arange(5),
+                     "param_tensor": [0, 5, 5, 0, 0, 0, 0], "mask": np.tri(5, 64, dtype=bool)}
+            inputs = {p: np.asarray(given[n]).reshape(p.shape) if n in given else random(n, p.shape) for n, p in call.inputs.items()}
+            results = run(call.graph, [inputs[p] for p in call.graph.inputs], file.stand_ins()[1])
+            return results[call.graph.outputs.index(call.outputs["kv_cache_mr_0"])]
+
+        np.testing.assert_allclose(state(plan.old, 65), state(new, 65), rtol=0, atol=1e-11)
+        self.assertGreater(np.abs(state(plan.old, 0) - state(new, 0)).max(), 1e-5)
+        facts = " ".join(plan.facts())
+        self.assertIn("token 0", facts)
+        self.assertIn("inside a prompt", facts)
+        self.assertIn("pad_token", facts)
+
+    def test_plain_token_number(self):
+        self.write(extra_flag=True)
+        with self.assertRaisesRegex(Refused, "token"):
+            read(self.old).prove()
+        self.write(pad=65)
+        plan = Rewrite(self.old, [mamba.FORM])
+        self.assertIn("token 65", " ".join(plan.facts()))
+
+    def test_live_end(self):
+        from fast.check_limits import attention_mask
+        from fast.container import Source
+        from fast.old_graph import Model
+        from fast.prove_new import prove_model, stand_in_by_name
+
+        self.write(parallel=True)
+        plan = Rewrite(self.old, [mamba.FORM, "attention.one_operator"])
+        c, weights = plan.old.config, plan.old.stand_ins()[0]
+        op = mock.Mock(inputs=[0, 1, 2, 3])
+        params = np.array([3, 4, 5, 0, 0, 0, 0], "i4").reshape(1, 1, 1, 7)
+        mask = attention_mask(op, {1: np.empty((1, 2, 64, 16)), 3: params})
+        np.testing.assert_array_equal(mask, (np.arange(64) < 5).reshape(1, 1, 1, 64))
+        for field in (2, 0):
+            with mock.patch.object(decoder, "sdpa", partial(prefix, field=field)), mock.patch.object(decoder, "live_range", lambda g, live: live):
+                data = Source(decoder.write_graph(c, plan._graph_form(), (4, 1)))
+            graph = lambda sizes: Model(data, sizes=sizes)
+            self.assertEqual(mamba.prefix_mask(graph({}).signature("decode"), c), field == 2)
+            if field == 2:
+                self.assertLess(prove_model(graph, c, weights, stand_in_by_name(weights), old=True), 1e-11)
+            with self.assertRaises(Refused):
+                prove_model(graph, c, weights, stand_in_by_name(weights))
 
     def test_chunks(self):
         for spelling in ("products", "sums"):
@@ -350,12 +644,12 @@ class TestMamba(unittest.TestCase):
 
         write = decoder.cache_update
 
-        def shifted(g, k, v, live, *args):
+        def shifted(g, k, v, live, *args, **kwargs):
             if g.sub.name == "prefill_5":
                 end = g.slice(live, [0, 0, 0, 1], [1, 1, 1, 1])
                 first = g.subtract(end, g.constant([5], [1, 1, 1, 1], TYPE.INT32))
                 live = g.concat([first, g.slice(live, [0, 0, 0, 1], [1, 1, 1, 6])], 3)
-            return write(g, k, v, live, *args)
+            return write(g, k, v, live, *args, **kwargs)
 
         self.write()
         with mock.patch.object(decoder, "cache_update", shifted):

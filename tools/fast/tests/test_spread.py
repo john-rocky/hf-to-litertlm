@@ -23,13 +23,14 @@ from fast.product_places import stored_by_place  # noqa: E402
 from fast.check_spread import rotation, same_model, same_scores, wrong_matrices  # noqa: E402
 from fast.check_weights import compare_weights  # noqa: E402
 from fast.errors import Refused, Unusable  # noqa: E402
+from tests.corrected_model import CLASSES as CORRECTED
 from fast.hf_config import TYPES  # noqa: E402
 from fast.quantize import LEAST_BLOCK_SCALE  # noqa: E402
 from fast.read_hf import read_model  # noqa: E402
 from fast.read_lm import read  # noqa: E402
 
-NOT = {"dory2": "pass",
-       "minicpm5_moe": "reads or writes the hidden state", "olmo2": "a norm behind", "olmo3": "a norm behind", "lfm3": "a norm behind", "qwen3_5_moe_text": "reads or writes the hidden state"}
+NOT = {kind: "reads or writes the hidden state" for kind in ("minicpm5_moe", "lfm2_moe", "qwen3_5_moe_text", "qwen3_next", "qwen3_moe", "mixtral", "olmoe", "qwen2_moe", "laguna", "glm4_moe_lite", "deepseek_v3", "mistral4", "flint", "bailing_hybrid", *CORRECTED)}
+NOT |= {kind: "a norm behind" for kind in ("olmo2", "olmo3", "lfm3")} | {"dory2": "pass"}
 
 
 def gain_of_a_prompt_graph(file, one_number, skip=0, ones=False):
@@ -114,7 +115,7 @@ class Model(unittest.TestCase):
 
     def test_the_scores_stay(self):
         for kind in TYPES:
-            for tied in ((False,) if kind == "dory2" else (False, True)):
+            for tied in (False, True)[:1 if kind in ("dory2", "laguna") else 2]:  # these two always have an output matrix of their own
                 with self.subTest(kind=kind, tied=tied):
                     author = read_model(self.original(kind, tied), 256)
                     if kind in NOT:

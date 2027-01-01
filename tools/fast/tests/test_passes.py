@@ -42,6 +42,13 @@ class Visits(Folder):
         c = to_config(SETTINGS)
         self.assertEqual((c.layers, c.passes), (76, 2))
         graph = write_graph(c, lengths=[128, 1024])
+        expected = PUBLISHED | {
+            "prefill_128": "b7c0df3b49f156e526b89c89d0c28c9fef9d5bd4f2d5efd8a12e4b236339157e",
+            "prefill_1024": "dac365d975f0b85fa3ae16746a600097e1cc486697a28a551adcbfd90741a241",
+        }
+        self.assertEqual({name: digest(lines) for name, lines in descriptions(graph)}, expected)
+        from fast.pass_graph import write
+        graph = write(c, [128, 1024], legacy=True)
         self.assertEqual({name: digest(lines) for name, lines in descriptions(graph)}, PUBLISHED)
 
     def test_cache_of_a_pass(self):

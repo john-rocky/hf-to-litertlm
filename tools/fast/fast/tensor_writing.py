@@ -1,6 +1,6 @@
 """The original writes on a device: many texts at once, each with what it left behind in every layer. Any decoder of reference.py."""
 import numpy as np
-import torch
+from .optional_torch import no_grad, torch
 
 from . import progress
 from .reference import before_a_text, decoder
@@ -105,7 +105,7 @@ def opened(model, memory, prompts, n):
     return last, own
 
 
-@torch.no_grad()
+@no_grad
 def replies(model, prompts, most, ends=(), sample=False):
     """[(prompt and reply, whether it ended)], up to `most` tokens behind each prompt. A sample is another one on every run of a card."""
     found, order = {}, sorted(range(len(prompts)), key=lambda i: len(prompts[i]))

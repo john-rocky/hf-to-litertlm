@@ -48,10 +48,13 @@ def compare_weights(old, new, threads, *, checked_embedder=False, related=True):
 
     seen = {old: set(), new: set()}
     expert_inputs = {file: set() for file in seen}
-    experts = fingerprints(old.decoder, expert_inputs[old])
     try:
-        if experts != fingerprints(new.decoder, expert_inputs[new]):
-            return Line(False, "the routers, expert codes, scales, options or factors differ")
+        experts = fingerprints(old.decoder, expert_inputs[old])
+        from .bias_proof import match
+
+        shifted = match(old, new, experts, fingerprints(new.decoder, expert_inputs[new]))
+        if shifted is None:
+            return Line(False, "the routers, expert codes, scales, options or factors differ", {"different_weights": True})
     except Refused as why:
         return Line(False, str(why))
     if experts and hasattr(mmap, "MADV_DONTNEED"):
@@ -62,10 +65,10 @@ def compare_weights(old, new, threads, *, checked_embedder=False, related=True):
                 file.map.madvise(mmap.MADV_DONTNEED)
     signs = set(changes_of_basis(old.decoder, "decode").values())
     if signs != set(changes_of_basis(new.decoder, "decode").values()):
-        return Line(False, "the signs of the changes of basis differ")
+        return Line(False, "the signs of the changes of basis differ", {"different_weights": True})
     filters = named(_filters(old.decoder, "decode", seen[old]))
     if filters != named(_filters(new.decoder, "decode", seen[new])):
-        return Line(False, "the convolution filters of decode differ in their bytes or their layers")
+        return Line(False, "the convolution filters of decode differ in their bytes or their layers", {"different_weights": True})
     bare = 0
     for file in (old, new):
         if signs and any(set(changes_of_basis(file.decoder, name).values()) - signs for name in file.decoder.signatures):
@@ -82,10 +85,13 @@ def compare_weights(old, new, threads, *, checked_embedder=False, related=True):
         _refuse_other_matrices(file.decoder, seen[file] | expert_inputs[file])
     reference, decode = _by_place(old.decoder, "decode"), _by_place(new.decoder, "decode")
     jobs = [(_words(place, reference), reference.get(place, []), decode.get(place, []), True) for place in sorted({*reference, *decode} - {TABLE})]
-    jobs.append(("the tables of the token vectors", tables(old), tables(new), None))
+    try:
+        jobs.append(("the tables of the token vectors", tables(old), tables(new), None))
+    except Refused as why:
+        return Line(False, str(why))
     main = len(jobs)
     lacks = []
-    for file, own, whose in ((new, decode, ""),) if related else ((new, decode, ""), (old, reference, " of the old file")):
+    for file, own, whose in ((new, decode, ""), (old, reference, " of the old file")):
         last = None if related else last_for_the_caches(file.decoder, "decode")
         for signature in file.decoder.signatures:
             places = _by_place(file.decoder, signature)
@@ -104,9 +110,15 @@ def compare_weights(old, new, threads, *, checked_embedder=False, related=True):
             wrong.append("the note model_spread is not the old file's")
         wrong += _other_graphs(old, new, checked_embedder or not related)  # two programs make this graph for other prompts; its table is compared above
         if related:
-            wrong += _tokenizer(old, new) + [f"the settings: {name} is not the old file's" for name in changed if name != OLDEST]
+            tokenizer = _tokenizer(old, new)
+            wrong += tokenizer + [f"the settings: {name} is not the old file's" for name in changed if name != OLDEST]
         if wrong:
-            return Line(False, wrong[0] + (f" (and {len(wrong) - 1} more)" if len(wrong) > 1 else ""), {"faults": wrong})
+            details = {"faults": wrong}
+            if related and any(reason for reason, *_ in results):
+                details["different_weights"] = True
+            if related and results[main - 1][0] and not tokenizer:
+                details["different_token_tables"] = True
+            return Line(False, wrong[0] + (f" (and {len(wrong) - 1} more)" if len(wrong) > 1 else ""), details)
         pairs = [pair for _, found, *_ in results[:main] for pair in found]
         before, after = pool.map(_digest, zip(*pairs))
     rows, there = sum(stop - start for whole, _ in pairs for _, start, stop in whole), sum(m.rows for _, stack, *_ in jobs[:main] for m in stack)
@@ -117,6 +129,8 @@ def compare_weights(old, new, threads, *, checked_embedder=False, related=True):
     note += "".join(f"; in {n} places {words}" for words, n in rounded.items())
     note += "".join(f"; in {n} places of the prompt graphs {words}" for words, n in apart.items())
     note += f"; all {len(experts)} sets of routers and experts byte for byte" if experts else ""
+    if shifted:
+        note += f" except for {shifted} exact ranking offsets"
     note += f"; all {len(filters)} convolution filters byte for byte" if filters else ""
     note += f" in decode, none compared in {bare} prompt graphs of the two files" if filters and bare and not related else ""
     note += f"; changed settings: {', '.join(changed)}" if changed else ""
@@ -124,7 +138,7 @@ def compare_weights(old, new, threads, *, checked_embedder=False, related=True):
     return Line(
         True,
         f"{'all ' if rows == there else ''}{len(pairs)} matrices of the old file are in the new one, {rows:,} rows with their scales{note}",
-        {"matrices": len(pairs), "rows": rows, "sha256_of_the_weights": {"old": before, "new": after}, "reordered": reordered, "rounded": dict(rounded), "changed_settings": changed},
+        {"expert_bias_shifts": shifted, "matrices": len(pairs), "rows": rows, "sha256_of_the_weights": {"old": before, "new": after}, "reordered": reordered, "rounded": dict(rounded), "changed_settings": changed},
     )
 
 
@@ -491,15 +505,17 @@ def _refuse_other_matrices(graph, filters):
 
 
 def _other_graphs(old, new, checked_embedder=False):
-    """The graphs beside the decoder, such as one that turns a picture into vectors, go into the new file as they are. Only one that
-    looks up tokens may be missing: the decoder can do that itself, and its table is compared like all the others."""
-
+    """Check copied helpers, the token table and any Pixtral projector moved into the encoder."""
+    from .check_picture_pair import moved
     def content(file, graph):
         kinds = KIND.TFLiteModel, KIND.TFLiteWeights
         return [memoryview(file.bytes[begin:end]) for kind, name, begin, end in file.sections if kind in kinds and name == graph.model_type]
 
     faults, there = [], {graph.model_type: graph for graph in new.helpers}
+    joined = moved(old, new)
     for graph in old.helpers:
+        if graph.model_type in joined:
+            continue
         if checked_embedder and graph.model_type == EMBEDDER:
             continue  # head.int4 already compared this graph against the original file
         name = f"the graph {graph.model_type or 'without a name'}"

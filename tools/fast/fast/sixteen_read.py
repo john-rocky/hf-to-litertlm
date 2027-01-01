@@ -154,7 +154,8 @@ def arguments(parsers, run):
     p = parsers.add_parser("sixteen", help="check 16-bit activations on a CPU",
                            description="Compare fp16 and fp16_fp32_accum with fp32 on short, identical token histories. "
                            "Above 4,096 tokens keep sums in 32 bits. Files with an 8-bit cache are unsupported. "
-                           "Check a proposed rewrite if neither passes. A GPU must verify the result.",
+                           "Check a proposed rewrite if neither passes. A GPU must verify the result. "
+                           "Use a text-only file. The CPU reads the stored output width and limits the batch to fit memory.",
                            epilog="The scan reads decode metadata and samples weights. It cannot certify accuracy. "
                            "Use --ablate on a repaired local file to measure the effect of each kind of rounding.")
     p.add_argument("file", metavar="FILE")

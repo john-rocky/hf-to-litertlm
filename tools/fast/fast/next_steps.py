@@ -1,5 +1,8 @@
 """The last lines of a command: what the reader does now with a file that has passed."""
+import os
 import shlex
+import shutil
+import sys
 from importlib import metadata
 from pathlib import Path
 
@@ -22,7 +25,15 @@ NEXT = {
 
 
 def runtime():
-    """The command of the runtime, in the version that the test has used."""
+    """The command of the runtime, in the version that the test has used. Without uv it is the one beside this Python."""
+    if not shutil.which("uvx") and (here := shutil.which("litert-lm", path=str(Path(sys.executable).parent))):
+        try:
+            near = os.path.relpath(here) if Path(here).is_relative_to(Path.cwd()) else here
+        except OSError:  # the current folder is gone
+            near = here
+        if os.name == "nt":  # PowerShell takes a quoted name as a text, not as a command
+            return f'& "{near}"' if " " in near else near
+        return quoted(near)
     try:
         return f"uvx litert-lm@{metadata.version('litert-lm')}"
     except metadata.PackageNotFoundError:
@@ -36,9 +47,13 @@ def quoted(path):
 
 def try_it(new, old=None):
     """How to talk to the file, and how to time it, beside the old one if there is one."""
-    gpu = Path(new).is_file() and any(precision.gpu_only(s.items.get("backend_constraint")) for s in Container(new).sections)
+    parts = Container(new).sections if Path(new).is_file() else []
+    gpu = any(precision.gpu_only(s.items.get("backend_constraint")) for s in parts)
+    pictures = any(s.model_type == "tf_lite_vision_encoder" for s in parts)
     backend = " --backend gpu" if gpu else ""
     yield f'talk to it  {runtime()} run {quoted(new)}{backend} --prompt "Hello"'
+    if pictures:
+        yield f'a picture   {runtime()} run {quoted(new)}{backend} --attachment picture.png --prompt "What is in this picture?"'
     if old is None:
         yield f"time it     {runtime()} benchmark {quoted(new)} --backend gpu"
     else:

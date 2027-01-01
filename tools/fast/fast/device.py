@@ -3,7 +3,7 @@ import time
 from dataclasses import replace
 
 import numpy as np
-import torch
+from .optional_torch import no_grad, require, torch
 
 from . import by_inputs, expert_inputs, spread, tensor_moe
 from .errors import Unusable
@@ -17,6 +17,7 @@ GB = 10**9
 
 
 def check(a):
+    require()
     if a.device == "cuda":
         if not torch.cuda.is_available():
             raise Unusable("No CUDA device is available to PyTorch. Try --device cpu.")
@@ -126,7 +127,7 @@ def converted(h, group, reader):
     return h
 
 
-@torch.no_grad()
+@no_grad
 def convert(rounding, original, pool, reader, head_only, tell):
     from .saved_layers import Saved
 
@@ -165,6 +166,14 @@ def finish(rounding, original, pool, reader, head_only, tell, saved, together, r
     by_name = {name: group for group in visits.values() for name in group}
     reading = Reading(source, pieces, pool, tell, a.output_bits == 4, together, saved.path, a.threads, head_only,
                       device=a.device, start=saved.start, state=saved.state, completed=saved.commit, near=few[1])
+    if trial := getattr(rounding, "trial", None):
+        def capture(x):
+            trial.capture(x[:trial.length].cpu().numpy())
+            saved.write("head.sample", trial.hidden)
+
+        if saved.start > c.layers:
+            trial.capture(saved.read("head.sample"))
+        reading.capture = capture
     reading.counts = saved.counts
     balance = rounding.balance
     if balance:

@@ -375,7 +375,7 @@ def compare_graphs(old, new, claims, tidy=True):
     }
 
 
-def compare_files(old, new, graph_of, claims, changed_notes={}, runtime="", *, checked_embedder=False, restore_lifts=True):
+def compare_files(old, new, graph_of, claims, changed_notes={}, runtime="", *, checked_embedder=False, restore_lifts=True, schedule=None):
     """`old` and `new` are open Containers, graph_of(container) the section with the edited graph, changed_notes what the header says about
     that section in place of the old notes. `runtime` is the release that the new file asks for, where an edit
     needs a later one. Everything else has to be equal."""
@@ -409,6 +409,8 @@ def compare_files(old, new, graph_of, claims, changed_notes={}, runtime="", *, c
         if digest(old, a) != digest(new, b) and not (runtime and a.kind == ABOUT and only_later(old.data(a), new.data(b), a.number, runtime)):
             raise Refused(f"The section {a.kind} of the new file is not that of the old one.")
     graph = open_graph(new, changed[1])
+    if schedule:
+        schedule.original_order(graph)
     if changed_notes and restore_lifts:
         from .check_lift import Restored
 

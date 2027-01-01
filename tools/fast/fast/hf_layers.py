@@ -1,4 +1,5 @@
 """Layer schedules and windows supplied by the authors' configuration classes."""
+from . import qwen_next
 from .errors import Refused
 
 
@@ -22,7 +23,9 @@ def check_schedule(c):
 def scheduled(c):
     check_schedule(c)
     kind = c.get("model_type")
-    if kind not in ("qwen3_5_text", "qwen3_5_moe_text", "smollm3", "qwen3") or c.get("num_hidden_layers") is None:
+    if kind == qwen_next.KIND:
+        c = qwen_next.settings(c)
+    if kind not in ("qwen3_5_text", "qwen3_5_moe_text", qwen_next.KIND, "smollm3", "qwen3") or c.get("num_hidden_layers") is None:
         return c
     layers = range(c["num_hidden_layers"])
     if kind == "smollm3" and c.get("no_rope_layers") is None:
@@ -32,7 +35,7 @@ def scheduled(c):
         if len(c["layer_types"]) != len(layers):
             raise Refused("Give a layer type for every layer in config.json (layer_types).")
         return c
-    if kind in ("qwen3_5_text", "qwen3_5_moe_text"):
+    if kind in ("qwen3_5_text", "qwen3_5_moe_text", qwen_next.KIND):
         every = interval(c, "full_attention_interval")
         return dict(c, layer_types=["linear_attention" if (i + 1) % every else "full_attention" for i in layers])
     if not c.get("use_sliding_window") or c.get("sliding_window", 4096 if kind == "qwen3" else None) is None:
@@ -67,6 +70,8 @@ def active_window(c, default):
 
 
 def unturned_layers(c):
+    if c["model_type"] == "flint":
+        return tuple(i for i, kind in enumerate(c["layer_types"]) if kind == "full_attention")
     if c["model_type"] != "smollm3":
         return ()
     turns = c["no_rope_layers"]

@@ -57,7 +57,7 @@ class Command(unittest.TestCase):
         for name in ("weights", "kernels", "logits", "control", "limits", "agreement", "prompts", "answers"):
             details = {"faults": [{"part": "prompt"}, {"part": "decode"}]} if name == "limits" else {}
             for model in (False, True):
-                line = advised(name, Line(False, "wrong", details), model=model)
+                line = advised(name, Line(False, "wrong", details), model=model, options=("--bits", "8"))
                 for entry in (line, for_test(line), for_test(line, gpu_only=True)):
                     if "python fast.py" in entry.sentence:
                         commands.add(entry.sentence[entry.sentence.index("python fast.py"):])
@@ -125,6 +125,7 @@ class Command(unittest.TestCase):
 
     def test_incomplete_report_is_removed(self):
         from fast import model
+        from fast.errors import Unusable
 
         def partial(report, out, **options):
             out.write("{")
@@ -135,7 +136,7 @@ class Command(unittest.TestCase):
             path = self.folder / "partial.json"
             args = mock.Mock(old=str(self.old), new=self.folder / "unused.litertlm", json=path, no_test=True)
             with (self.subTest(work=work), mock.patch.dict(run.__globals__, {work: lambda *_: 0}),
-                  mock.patch("json.dump", partial), self.assertRaises(OSError)):
+                  mock.patch("json.dump", partial), self.assertRaisesRegex(Unusable, "Could not write the report")):
                 run(args)
             self.assertFalse(path.exists())
 
@@ -149,18 +150,18 @@ class Command(unittest.TestCase):
             waiting = Path(waiting_name(new))
             waiting.write_bytes(b"ours")
             output = {}
-            with mock.patch("os.replace", side_effect=OSError("busy")), self.assertRaises(OSError), named_by_result(new, output):
+            with mock.patch("fast.publish.exclusive_move", side_effect=OSError("busy")), self.assertRaises(OSError), named_by_result(new, output):
                 output["passed"] = True
             self.assertEqual(output["path"], str(waiting))
             self.assertEqual(list(Path(folder).iterdir()), [waiting])
-            replace = os.replace
+            from fast.publish import exclusive_move
 
-            def raced(old, reserved):
-                with self.assertRaises(FileExistsError):
-                    open(reserved, "xb").close()
-                replace(old, reserved)
+            def raced(old, target):
+                self.assertFalse(target.exists())
+                self.assertEqual(old.read_bytes(), b"ours")
+                exclusive_move(old, target)
 
-            with mock.patch("os.replace", side_effect=raced) as publish:
+            with mock.patch("fast.publish.exclusive_move", side_effect=raced) as publish:
                 give_name(waiting, new)
                 publish.assert_called_once()
             waiting.write_bytes(b"theirs")
@@ -174,16 +175,18 @@ class Command(unittest.TestCase):
         old, new = folder / "old", folder / "new"
         old.write_bytes(b"finished")
         self.enterContext(mock.patch("os.link", side_effect=OSError("no hard links")))
+        from fast.publish import exclusive_move
         real_open, replace = open, os.replace
 
         @contextmanager
-        def bad_close(*args):
-            with real_open(*args) as stream:
+        def bad_close(*args, **kwargs):
+            with real_open(*args, **kwargs) as stream:
                 yield stream
             raise OSError(errno.ENOSPC, "full")
 
-        with mock.patch("fast.pack.open", bad_close), self.assertRaises(OSError):
-            give_name(old, new)
+        from fast.new_file import write_report
+        with mock.patch("fast.new_file.open", bad_close), self.assertRaises(OSError):
+            write_report(new, {"complete": True})
         self.assertFalse(new.exists())
         self.assertEqual(old.read_bytes(), b"finished")
 
@@ -192,23 +195,26 @@ class Command(unittest.TestCase):
 
         def displaced(source, target):
             replace(other, target)
-            raise OSError("another writer")
+            exclusive_move(source, target)
 
-        with mock.patch("os.replace", displaced), self.assertRaises(OSError):
+        from fast.errors import Unusable
+        with mock.patch("fast.publish.exclusive_move", displaced), self.assertRaises(Unusable):
             give_name(old, new)
         self.assertTrue(new.exists())
+        self.assertEqual(new.read_bytes(), b"")
+        self.assertEqual(old.read_bytes(), b"finished")
         new.unlink()
 
         def moved(source, target):
-            replace(source, target)
+            exclusive_move(source, target)
             raise SystemExit(143)
 
-        with mock.patch("os.replace", moved), self.assertRaises(SystemExit):
+        with mock.patch("fast.publish.exclusive_move", moved), self.assertRaises(SystemExit):
             give_name(old, new)
         self.assertEqual(new.read_bytes(), b"finished")
         self.assertFalse(old.exists())
 
-        with mock.patch("os.replace", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+        with mock.patch("fast.publish.exclusive_move", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
             write_sections(old, [("TFLiteModel", {}, lambda: [b"finished"])])
         self.assertFalse(old.exists())
         self.assertTrue((folder / "old.part").read_bytes().endswith(b"finished"))
@@ -222,11 +228,10 @@ class Command(unittest.TestCase):
         old.write_bytes(b"finished")
 
         def reserve(*args):
-            stream = open(*args)
+            self.assertFalse(new.exists())
             interrupted._stop(signal.SIGTERM, None)
-            return stream
 
-        with (mock.patch("os.link", side_effect=OSError()), mock.patch("fast.pack.open", reserve),
+        with (mock.patch("os.link", side_effect=OSError()), mock.patch("fast.publish.exclusive_move", reserve),
               mock.patch.object(interrupted, "_signal", None), self.assertRaises(SystemExit)):
             give_name(old, new)
         self.assertEqual(list(folder.iterdir()), [old])

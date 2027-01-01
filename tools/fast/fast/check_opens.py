@@ -57,13 +57,14 @@ def reason_not_to_ask(arguments):
 
 def check_opens(old, new, gpu=False, no_gpu=False, *, threads=None, asked=False):
     """`asked`: the user wants the GPU, so the size of the file is no reason against it. Only blame the new file when the same probe gets an answer from the old one. `no_gpu` may be the reason in words. Without an old file a refusal has no verdict."""
-    def skip(sentence):
-        return _line(Probe(None, sentence), None)
+    def skip(sentence, **details):
+        line = _line(Probe(None, sentence), None)
+        return line._replace(details=line.details | details)
 
     if no_gpu:
-        return skip(no_gpu if isinstance(no_gpu, str) else "--no-gpu skips the GPU open check.")
+        return skip(no_gpu) if isinstance(no_gpu, str) else skip("--no-gpu skips the GPU open check.", reason="--no-gpu")
     if gpu:
-        return skip("--gpu runs the GPU answer checks.")
+        return skip("--gpu runs the GPU answer checks.", full_check=True)
     try:
         size = Path(new).stat().st_size
         if not asked and (free := available()) is not None and size > free * 0.4:
@@ -166,7 +167,7 @@ def _result(code, stdout, stderr):
         return Probe(None, Limit(why), adapter)
     if any(word in stderr for word in LATE):
         return Probe(None, TooSlow("the GPU runtime stopped making progress."), adapter)
-    if why := gpu_trouble(stderr):
+    if why := gpu_trouble(stderr, adapter["name"] if adapter and adapter["software"] else None):
         return Probe(None, Limit(why), adapter)
     if "DEADLINE_EXCEEDED" in stderr:
         return Probe(None, "the GPU runtime reached its time limit.", adapter)

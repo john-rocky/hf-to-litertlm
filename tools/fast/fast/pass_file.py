@@ -46,10 +46,29 @@ def config(call, count):
     )
 
 
+LEGACY = "A prompt graph treats token 0 as padding. A real token 0 can change the reply. Rebuild the decoder from its checkpoint."
+
+
+def by_token(model):
+    from .empty_places import known_by
+    from .skim import Skim
+
+    return known_by(Skim(model)) == 0
+
+
+def warning(container):
+    from .weight_map import opened
+
+    for s in container.sections:
+        if "model_passes" in s.items and by_token(opened(container, s)):
+            return LEGACY
+
+
 class Language:
     def __init__(self, file):
         self.container, self.model = Container(file.path), _open(file)
         self.section = next(s for s in self.container.sections if s.begin == file.decoder.begin)
+        self.legacy = by_token(self.model)
         self.lengths = check_signatures(self.model.signature_names)
         if max(self.lengths) > COUNTED:
             raise Refused(f"A dory2 prompt graph can count at most {COUNTED:,} tokens in 16 bits.")
@@ -97,7 +116,7 @@ class Plan(Rewrite):
         self.lengths = self.old.lengths
         self.oldest_runtime = passes.RUNTIME
         self.gpu_only = precision.gpu_only(self.old.section.items.get("backend_constraint"))
-        self.automatic_table, self.notes = None, {}
+        self.automatic_table, self.notes, self.biases = None, {}, {}
         self.form = {kind: {"decoder": "looped"} for kind in ("prompt", "decode")}
         self.reasons = ["Each visit to a dory2 layer has its own caches and queues."]
 

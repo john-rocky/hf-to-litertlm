@@ -3,7 +3,7 @@
 The old file fills a cache with ordinary text and random tokens. The new prompt graphs read from the start and behind other tokens
 where they fit. Decode runs at the start, middle, end and last slot. The mask must hide later tokens already in the cache.
 
-The control asks one of these questions again with a wrong copy of the new graph: in one matrix the scales of every second row are
+The control repeats decode questions with a wrong copy of the new graph. In one matrix the scales of every second row are
 1 % too large. If all of them were, a model with a norm behind this matrix would divide the fault out again. Where even this copy
 stays below the limit, the limit is lowered to half of what it does: the comparison has to notice it."""
 from concurrent.futures import ThreadPoolExecutor
@@ -11,10 +11,12 @@ from contextlib import nullcontext
 
 import numpy as np
 
+from .cache_layout import slots_first
 from .check_file import TYPE, Line, Refused, tables
 from .check_half import check_product, range_check
 from .check_judge import Dispute, first_fault as _first_fault
-from .check_limits import NEAR, Limits, prompt_kernels
+from .check_limits import NEAR, Limits, attention_mask, hides_with as _hides_with, prompt_kernels
+from .gate import first_row
 from .check_run import HISTORY, RUNNING, Program, look_up, multiply
 from .check_text import ordinary_tokens
 from .check_ties import Branches, Difference
@@ -27,6 +29,12 @@ WRONG = 1.01
 BEHIND = 200  # at least so many tokens stand in front of a prompt graph that runs behind others
 ORDINARY = 200  # so many tokens of the text are ordinary ones, or five eighths of a short text
 DECODE_READ = "The prompt graphs of the old file give an error on a CPU, so its graph for one token read the text."
+
+
+def same_steps(a, b):
+    """Rows of an 8-bit cache. Another prompt length adds in another order, so a few values near a tie may take the next step."""
+    apart = np.abs(np.subtract(a, b, dtype="f4"))
+    return apart.max(initial=0) <= 1 and np.count_nonzero(apart) <= 2 * 127 * LIMIT * apart.size
 
 
 class Broken(Exception):
@@ -83,9 +91,7 @@ class Text:
         if name == "input_pos":
             return self.positions(question).astype("i4").reshape(shape)
         if name == "param_tensor":
-            value = np.zeros(shape, "i4")
-            value[..., :3] = start, end, end
-            return value
+            return np.resize([start, end, end, *[0] * (shape[-1] - 3)], shape).astype("i4")
         if name == "mask":
             may_look = self.may_look(question, shape[-1])
             may_look[question.filled:] = False
@@ -114,9 +120,7 @@ class Text:
         return program.run(d, values, threads)
 
     def positions(self, question):
-        positions = np.arange(question.start, question.start + question.count)
-        positions[question.filled:] = 0
-        return positions
+        return np.where(np.arange(question.count) < question.filled, np.arange(question.start, question.start + question.count), 0)
 
     def may_look(self, question, slots):
         """[tokens, slots]: which slots a token sees."""
@@ -136,16 +140,6 @@ def history(cache):
     if cache.ndim != 3 or cache.shape[0] != 1 or min(cache.shape[1:]) not in (2, 3, 4, 6):
         raise Refused(f"These checks do not know a convolution history of shape {list(cache.shape)}.")
     return cache[0].T if cache.shape[1] > cache.shape[2] else cache[0]
-
-
-def slots_first(cache, slots, name="", file=None):
-    """The same cache with its slots as the first dimension, whatever the order in the file."""
-    axes = [axis for axis, n in enumerate(cache.shape) if n == slots]
-    if len(axes) > 1 and cache.ndim == 4 and getattr(file, "made_here", False):
-        axes = [i for i, part in enumerate("kv", 2) if i in axes and name.startswith(f"kv_cache_{part}_")]
-    if len(axes) != 1:
-        raise Refused(f"a cache of the shape {list(cache.shape)}: these checks can not tell its {slots} slots from the rest.")
-    return np.moveaxis(cache, axes[0], 0)
 
 
 def ask(questions, text, threads, on_cache=None, wrong_matrix=None, on_attention=None, branches=None):
@@ -187,10 +181,11 @@ def _attention_inputs(question, op, values):
     if n == question.count:
         return values
     query, mask = map(int, (op.inputs[0], op.inputs[3]))
-    blank = values[mask][..., n:, :]
+    rows = attention_mask(op, values)
+    blank = rows[..., n:, :]
     if (blank if blank.dtype == bool else blank > -1).any():
         raise Broken(question, f"{question} lets the empty rows read the cache.")
-    return values | {i: values[i][..., :n, :] for i in (query, mask)}
+    return values | {query: values[query][..., :n, :], mask: rows[..., :n, :]}
 
 
 def _run(question, d, text, threads, on_cache, on_attention, branches):
@@ -227,7 +222,8 @@ def _run(question, d, text, threads, on_cache, on_attention, branches):
                 old, new = history(before[name]), history(after)
                 if question.writes:
                     if name in program.histories:
-                        rows = values[program.histories[name]][0].T[len(old) :]
+                        rows = values[program.histories[name]][0]
+                        rows = (rows if rows.shape[1] == old.shape[1] else rows.T)[len(old) :]  # time is the first or the last axis
                     else:
                         op = next(op for op in program.sub.operators if i in op.outputs)
                         rows = values[op.inputs[0]][0]
@@ -246,17 +242,24 @@ def _run(question, d, text, threads, on_cache, on_attention, branches):
 def _multiply(jobs, pool, wrong_matrix, branches):
     """The products of one depth. The questions that use the same matrix share one multiplication."""
     shared = {}
-    for question, product in jobs:
-        shared.setdefault((product.table, product.key, product.router), []).append((question, product))
-    # Other products must see their own norm before the router replaces it.
-    for (table, key, layer), group in sorted(shared.items(), key=lambda item: item[0][2] is not None):
+    for q, p in jobs:
+        if p.gate and branches:
+            layer, row = p.gate
+            branches.measure_gate(q, layer, q.values[p.source], p.matrix.floats(row, row + 1))
+        shared.setdefault((p.table, p.key, p.router, bool(p.packed_gate)), []).append((q, p))
+    # Read each graph's own inputs before substituting the saved norm for the router and packed gate.
+    for (table, key, layer, packed), group in sorted(shared.items(), key=lambda item: (item[0][3], item[0][2] is not None)):
         if layer is not None and branches:
             for q, p in group:
                 q.values[p.source] = branches.input(q, layer, q.values[p.source])
-        inputs = [q.values[p.source].reshape(-1, *([] if table else [p.matrix.columns])) for q, p in group]
+        inputs = [q.values[p.packed_gate[1] if packed and branches else p.source].reshape(-1, *([] if table else [p.matrix.columns])) for q, p in group]
         rows = np.concatenate(inputs)
         matrix = group[0][1].matrix
-        result = look_up(matrix, rows) if table else multiply(matrix, rows, pool, router=layer is not None)
+        if packed:
+            score = multiply(first_row(matrix), rows, pool, router=True)
+            result = np.pad(score, ((0, 0), (0, matrix.rows - 1)))
+        else:
+            result = look_up(matrix, rows) if table else multiply(matrix, rows, pool, router=layer is not None)
         results = np.split(result, np.cumsum([len(x) for x in inputs])[:-1])
         for (question, product), result in zip(group, results):
             check_product(question, product, result)
@@ -313,8 +316,9 @@ class Comparison:
         self.programs = {file: self._programs(file, prompts[file], slots[file]) for file in (old, new)}
         self.slots, self.reach = slots, {file: min(p.reach() for p in self.programs[file].values()) for file in (old, new)}
         self.last = min(*slots.values(), self.reach[old]) - 1
+        self.decode_positions = {0, self.size // 2, self.size - 1}
         self.places = sorted({(at, name) for name, count in prompts[new].items() for at in (0, self.size - count)})
-        self.counts, self.prompt_fallback = prompts, False
+        self.counts, self.prompt_fallback, self.score_fallback = prompts, False, False
         self.rows = min(m.rows for file in (old, new) for m in tables(file))
         tokens = np.random.default_rng(0).integers(0, self.rows, self.size)
         ordinary = ordinary_tokens(old, min(ORDINARY, self.size * 5 // 8))
@@ -354,6 +358,7 @@ class Comparison:
                 raise
             if program.signature == "decode":
                 raise Refused(f"the old file itself gives an error, {error}") from error
+            self.score_fallback = True
             decode = self.programs[file]["decode"]
             try:
                 lowest = scores(decode) if any(decode.attentions.values()) else np.full(len(tokens), np.inf)
@@ -412,9 +417,11 @@ class Comparison:
             "largest_difference": worst,
             "limit": limit,
             "tokens_left_out": self.exchanged,
-            "questions": [
-                {"graph": q.program.signature, "position": q.start, "tokens": q.count, "largest_difference": max(q.gaps.values())} for q in self.questions
-            ],
+            "position_range": [0, self.last],
+            "short_old_table": self.reach[self.old] < self.slots[self.old],
+            "slots": self.slots[self.new],
+            "prompt_fallback": self.prompt_fallback, "score_fallback": self.score_fallback,
+            "questions": [{"graph": q.program.signature, "position": q.start, "tokens": q.count, "largest_difference": max(q.gaps.values())} for q in self.questions],
         }
         bent = max(self.wrong.gaps.values())
         decision = self._judge(limit) if max(worst, bent) >= limit else None
@@ -427,7 +434,7 @@ class Comparison:
             line = Line(False, f"{fault}; the limit is {limit:.1g}{lowered}; the largest difference is {worst:.1e} ({where})", details)
         if self.prompt_fallback:
             line = line._replace(sentence=f"{line.sentence}. {DECODE_READ}")
-        what = f"with every second row of one matrix 1 % too large (layer {self.layer}, behind the attention) the largest difference is {bent:.1e}"
+        what = f"the test must notice a wrong copy: with every second row of one matrix 1 % too large (layer {self.layer}, behind the attention) the largest difference is {bent:.1e}"
         details = {"factor": WRONG, "layer": self.layer, "largest_difference": bent, "limit": limit}
         if decision and decision.fault and not decision.control:
             control = Line(False, "not run")
@@ -443,12 +450,15 @@ class Comparison:
     def _branches(self):
         return Branches(self.size) if self.programs[self.new]["decode"].routers else nullcontext()
 
+    def _lowest_score(self):
+        return min(min(limits.lowest.values(), default=0.) for limits in self.limits.values())
+
     def _limit(self):
         """(the limit, why it is lower than usual).
 
         A model with very low scores loses digits: in 32 bits a score of -11,000 is only known to 0.0007, and the weight that a slot gets
         from it no better. Two right graphs differ by as much then, so the limit is never lowered to that."""
-        digits = max(-min(limits.lowest.values(), default=0) for limits in self.limits.values()) * 2**-24
+        digits = -self._lowest_score() * 2**-24
         limit, bent = max(LIMIT, digits), max(self.wrong.gaps.values())
         if bent <= limit and bent / 2 > max(digits, ROUNDING):
             return bent / 2, ", lower than usual because one wrong matrix does so little in this model"
@@ -462,7 +472,7 @@ class Comparison:
         ends = {at + new[name].count - 1 for at, name in self.places if "logits" in new[name].outputs}
 
         def measures():
-            found = {at: Question(programs["decode"], at, text=self.text) for at in sorted({0, self.size // 2, self.size - 1} | ends)}
+            found = {at: Question(programs["decode"], at, text=self.text) for at in sorted(self.decode_positions | ends)}
             found[self.last] = Question(programs["last"], self.last, text=self.text)
             return found
 
@@ -516,12 +526,15 @@ class Comparison:
     def _compare(self):
         programs = self.programs[self.new]
         self.questions = [Question(programs[name], at, programs[name].count) for at, name in self.places]
-        self.questions += [Question(programs["decode"], at) for at in sorted({0, self.size // 2, self.size - 1})]
+        self.questions += [Question(programs["decode"], at) for at in sorted(self.decode_positions)]
         self.questions.append(Question(programs["last"], self.last))
         self.wrong = Question(programs["decode"], self.size - 1, wrong=True)
-        self.layer, matrix = matrix_in_the_middle(self.new)
-        ask([*self.questions, self.wrong], self.text, self.threads, self._measure, matrix, self.limits[self.new].look, self.branches)
-        for question in [*self.questions, self.wrong]:
+        self.layer, self.matrix = matrix_in_the_middle(self.new)
+        self._ask([*self.questions, self.wrong])
+
+    def _ask(self, questions):
+        ask(questions, self.text, self.threads, self._measure, self.matrix, self.limits[self.new].look, self.branches)
+        for question in questions:
             if "logits" in question.answers:
                 measure = self.measure[question.start + question.count - 1]
                 question.compare("scores", measure.answers["logits"], question.answers["logits"])
@@ -543,7 +556,7 @@ class Comparison:
         rows = known[start:end] if end <= self.size else self.measure[start].rows[name]
         untouched = np.array_equal(before[:start], after[:start]) and np.array_equal(before[end:], after[end:])
         if after.dtype == np.int8:
-            question.gaps[name] = 0. if untouched and np.array_equal(rows, after[start:end]) else np.inf
+            question.gaps[name] = 0. if untouched and same_steps(rows, after[start:end]) else np.inf
         elif untouched:
             question.compare(name, rows, after[start:end], np.abs(known).max())
         else:
@@ -570,18 +583,6 @@ def _keep_rows(question, name, after, text):
         question.rows[name] = rows.copy()
 
 
-def _hides_with(graph):
-    """The highest number with which an operator of the file hides a slot, when a true score can be as low, or None. The largest models have scores of -11,000."""
-    found = []
-    for sub in graph.model.subgraphs:
-        for op in sub.operators:
-            for i in op.inputs[1:] if graph.name(op) in ("SELECT", "SELECT_V2") else ():
-                numbers = graph.stored(sub.tensors[i]) if sub.tensors[i].type == TYPE.FLOAT32 else None
-                if numbers is not None and len(numbers) == 4:
-                    found.append(float(numbers.view("<f4")[0]))
-    return max((n for n in found if -65504 < n <= -1000), default=None)
-
-
 def _prompt_graphs(file):
     """{signature: how many tokens it reads}."""
     names = [name for name in file.decoder.signatures if name != "decode" and "input_pos" in file.decoder.ports(name)[0]]
@@ -595,7 +596,5 @@ def _gap(a, b, size=None):
         return np.inf
     if np.array_equal(a, b):
         return 0.
-    if size == 0 or not a.any() or not b.any():
-        return np.inf
-    gap = float(np.abs(a - b).max() / (np.abs(a).max() if size is None else size))
+    gap = np.inf if size == 0 or not a.any() or not b.any() else float(np.abs(a - b).max() / (np.abs(a).max() if size is None else size))
     return gap if np.isfinite(gap) else np.inf

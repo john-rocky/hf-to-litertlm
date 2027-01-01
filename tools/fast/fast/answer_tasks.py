@@ -108,7 +108,8 @@ def main(path, context, backend, threads, tasks, graphs="[]"):
             pass
 
         def in_a_chat(question, limit=48):
-            with engine.create_conversation(sampler_config=greedy, extra_context={"enable_thinking": False}) as chat:
+            with engine.create_conversation(sampler_config=greedy, extra_context={"enable_thinking": False},
+                                            filter_channel_content_from_kv_cache=False) as chat:
                 message = {"role": "user", "content": [{"type": "text", "text": question}]}
                 try:
                     prompt = chat.render_message_to_string(message)

@@ -3,10 +3,15 @@ from .errors import Refused
 from .graph import OP, filled, tfl
 
 HALF = tfl.TensorType.FLOAT16
+KIMI = {"qa", "qb"}
 ROLES = {"z", "channels", "dt", "in_proj", "gate", "gu", "up", "down", "qkv", "q", "k", "v", "o"}
 # The largest difference when 16-bit numbers are simulated, for the products alone as for a whole decoder. Rounding errors grow with the layers: with all numbers in 16 bits
 # Qwen2.5-1.5B has 0.001 behind its 28 layers. Layers with experts add more. A proof without this rounding runs first, with its own limit.
 LIMIT = .1
+
+
+def requested(parts):
+    return any(parts.get(name) == "fp16" for name in ("products", "kimi_products"))
 
 
 def refusal(config, *, experts=None):
@@ -33,7 +38,7 @@ def copies(open_model):
     return open_full
 
 
-def insert_casts(g, config):
+def insert_casts(g, config, *, kimi=False, standard=True):
     if reason := refusal(config):
         raise ValueError(reason)
     # Keep the original tensor numbers, including the links to the expert scales.
@@ -49,9 +54,9 @@ def insert_casts(g, config):
         code = g.model.schema.operatorCodes[op.opcodeIndex]
         if code.builtinCode == OP.FULLY_CONNECTED:
             role = g.sub.tensors[op.inputs[1]].name.rpartition(".")[2]
-            large = role in ROLES
+            large = (standard and role in ROLES) or (kimi and role in KIMI)
         else:
-            large = code.customCode == b"moe"
+            large = standard and code.customCode == b"moe"
         if not large:
             g.sub.operators.append(op)
             continue

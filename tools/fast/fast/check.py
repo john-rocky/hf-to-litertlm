@@ -101,39 +101,61 @@ def test_report(old, new, gpu=False, threads=8, tell=print, change=None, *, outp
     if checks := report["checks"]:
         if checks[-1].get("gpu_skipped"):
             report["gpu_skipped"] = True
-    if code == PASSED and not report.get("gpu_skipped") and not Path(old).is_dir() and report["checks"][0]["name"] == "weights" and not any(check.get("every_position") for check in report["checks"]):
+    if code == PASSED and not report.get("gpu_skipped") and not Path(old).is_dir() and report["checks"][0]["name"] == "weights" and not any(check.get("every_position") for check in report["checks"]) and output_name is None:
         verdict += f" {NOT_ASKED}"
     from .check_sums import summary
 
     if (note := summary(report)) and code == PASSED:
         verdict += f" {note}"
-    # The writer gives the advice after it has given the file its name.
-    refused_open = code == FAILED and report["checks"] and report["checks"][-1]["name"] == "opens"
-    if output_name is None or not (needs_gpu and not answers_only or refused_open):
-        tell(named(verdict) if code == UNSUPPORTED else verdict)
+    from .coverage import qualify, summarize
+
     report["verdict"] = verdict
     if needs_gpu:
-        return report | GPU_PENDING
-    finished = code != UNSUPPORTED and all(check.get("finished", True) for check in report["checks"])
-    return report | {"exit": code, "passed": code == PASSED, "finished": finished}
+        report.update(GPU_PENDING)
+    else:
+        finished = code != UNSUPPORTED and all(check.get("finished", True) for check in report["checks"])
+        report.update(exit=code, passed=code == PASSED, finished=finished)
+    status = "passed" if report["passed"] else "failed" if report["finished"] else "unfinished"
+    report["coverage"] = summarize(report, status=status, no_sums=no_sums)
+    # The writer gives the summary once it knows which name the file gets.
+    if output_name is None:
+        qualify(report)
+        # A refusal before the first check already has a specific verdict.
+        if checks:
+            tell("\n".join(report["coverage"]["lines"]))
+    refused_open = code == FAILED and report["checks"] and report["checks"][-1]["name"] == "opens"
+    if output_name is None or not (needs_gpu and not answers_only or refused_open):
+        if code != PASSED or not verdict.startswith(("Passed", "The file passed")):
+            tell(named(verdict) if code == UNSUPPORTED else verdict)
+    return report
 
 
 def _test(old, new, gpu, threads, tell, checks, change=None, *, output_name=None, no_gpu=False, answers_only=False, no_sums=False):
     """(exit code, verdict). Every line goes to `tell` and to `checks`."""
     if missing := [package for module, package in NEEDS.items() if importlib.util.find_spec(module) is None]:
         return UNUSABLE, f"The test needs the released runtime: pip install {' '.join(missing)}"
-    from . import copy_file, precision
+    from . import copy_file, precision, awake, gate
     from .check_advice import advised, for_test
     from .check_file import File, Refused, Unusable
     from .check_opens import NOW, OPENED, ran_on_gpu
     from .check_pair import edited_pair
     from .check_stopped import NotFinished, resource_issue
+    from .container import Container
+    from .pictures import drafted
 
     name_in_verdict = new if output_name is None else output_name
-    files = pending = None
+    files, pending, begin = None, None, time.monotonic()
     try:
         from_checkpoint = change is None and Path(old).is_dir()
-        files = (File(new),) if from_checkpoint else (File(change.reference if change else old), File(new))
+        # A matching edit can copy the very same fault of a gate into both files.
+        files = tuple(File(path, check_gates=True) for path in ((new,) if from_checkpoint else (change.reference if change else old, new)))
+        from .pass_file import warning
+        if any(f.passes and warning(Container(f.path)) for f in files):
+            from .pass_file import LEGACY
+            tell("look at   " + LEGACY)
+            checks.append(dict(name="padding", passed=None, sentence=LEGACY, seconds=0))
+        if not change and not answers_only and any("verify" in f.decoder.signatures and drafted(Container(f.path)) for f in files):
+            return UNSUPPORTED, "To check a picture file with drafts, run draft again on its base with a new output name."
         if not answers_only and any(file.passes for file in files):
             if any("verify" in file.decoder.signatures for file in files):
                 from .prompt_lengths import DORY_DRAFT
@@ -146,7 +168,6 @@ def _test(old, new, gpu, threads, tell, checks, change=None, *, output_name=None
                 return FAILED, fault
         if gpu and "verify" in files[-1].decoder.signatures:
             from .contract import draft_layout
-            from .container import Container
 
             if message := draft_layout(Container(new)):
                 checks.append({"name": "kernels", "passed": False, "sentence": message, "seconds": 0})
@@ -154,7 +175,6 @@ def _test(old, new, gpu, threads, tell, checks, change=None, *, output_name=None
         if not change and not answers_only and "verify" in files[-1].decoder.signatures and (from_checkpoint or "verify" not in files[0].decoder.signatures and not copy_file.description(new)):
             return UNSUPPORTED, (f"{name_in_verdict} has a draft model, and test compares decoders without one. "
                                  "Run draft again on the base file with a new output name to check weights, graphs and replies.")
-        begin = time.monotonic()
         try:
             changed_precision = not from_checkpoint and precision.changed_form(files[0].activation_note, files[1].activation_note) is not None
         except Refused as error:
@@ -175,7 +195,13 @@ def _test(old, new, gpu, threads, tell, checks, change=None, *, output_name=None
 
             lines, only_a_gpu = checks_for(change, old, *files)
         else:
-            lines, only_a_gpu = edited_pair(old, new) or (functools.partial(_lines, *files), files[1].only_on_a_gpu)
+            from .container import Container
+            command = str(Container(memoryview(files[1].map)).system.get("made_with", "")).split()
+            if command[:3] == ["file", "--form", "order"] and command.count("--form") == 1 and "--prompt-lengths" not in command:
+                from .order_check import test
+                lines, only_a_gpu = functools.partial(test, *files), files[1].only_on_a_gpu
+            else:
+                lines, only_a_gpu = edited_pair(old, new) or (functools.partial(_lines, *files), files[1].only_on_a_gpu)
         only_a_gpu |= changed_precision
         restricted = files[-1].only_on_a_gpu
         pending = lines(gpu, threads, no_gpu=no_gpu)
@@ -196,6 +222,8 @@ def _test(old, new, gpu, threads, tell, checks, change=None, *, output_name=None
                 tell(f"{name:9} {word:7} {line.sentence}")
             seconds, begin = round(time.monotonic() - begin, 1), time.monotonic()
             checks.append({"name": name, "passed": line.passed, "sentence": line.sentence, "seconds": seconds} | line.details)
+            if "runtime_bytes" in line.details:
+                return FAILED, f"Not finished. {line.sentence}"
             if stopped and line.details.get("old_range"):
                 return FAILED, "Not finished. Compare against an old file that passes the range check."
             if stopped and restricted:
@@ -228,6 +256,11 @@ def _test(old, new, gpu, threads, tell, checks, change=None, *, output_name=None
                 checks[-1]["again"] = False
             return FAILED, f"Not finished: {issue}."
         return UNUSABLE, str(error).replace(str(new), str(name_in_verdict))
+    except (awake.Fault, gate.Fault) as error:
+        name = "awake" if isinstance(error, awake.Fault) else "weights"
+        tell(f"{name:9} FAILED  {error}")
+        checks.append({"name": name, "passed": False, "sentence": str(error), "seconds": round(time.monotonic() - begin, 1)})
+        return FAILED, f'Refused by the line "{name}". Do not use {name_in_verdict}.'
     except Refused as error:
         return UNSUPPORTED, f"Not tested: {error}"
     finally:
@@ -272,23 +305,38 @@ def _test(old, new, gpu, threads, tell, checks, change=None, *, output_name=None
         return PASSED, "Passed with temporary INT4 copies for CPU checks. " + (f"{OPENED}." if opened else "Native INT2 execution was not tested.")
     if gpu:
         return PASSED, f"Passed on a CPU: {name_in_verdict} can take the place of {old} there. The kernels for a GPU gave right answers too, but no GPU ran them in this test."
-    where = f"{OPENED}." if opened else "No GPU has run this file; --gpu lets the one of this machine answer."
+    where = f"{OPENED}." if opened else f"No GPU has run this file. On a machine with the GPU it is for, run {test_command(old, name_in_verdict, change.original if change else None, gpu=True)}"
     return PASSED, f"Passed on a CPU: {name_in_verdict} can take the place of {old} there. {where}"
 
 
 def _lines(old, new, gpu, threads, original=None, *, checked_embedder=False, no_gpu=False):
     """Yields (name, check_file.Line)."""
     from . import progress
-    from .check_advice import KEEP, OLD_ANGLES
-    from .check_answers import cpu_answers
-    from .check_file import layers, source_of_angles
-    from .check_opens import check_opens
+    from .bias_file import aligned
+    from .check_file import Refused, layers
     from .check_weights import compare_weights
 
+    if any("verify" in f.decoder.signatures for f in (old, new)):
+        # A verify graph has products of its own. Comparing it as a prompt
+        # would report missing weights even for two copies of the same file.
+        raise Refused("To check a decoder with drafts, run draft again on its base with a new output name.")
     for file in (old, new):
         layers(file.decoder)  # refuses a file that these lines can not run
     progress.step("the check weights")
-    yield "weights", compare_weights(old, new, threads, checked_embedder=checked_embedder)
+    yield "weights", (weights := compare_weights(old, new, threads, checked_embedder=checked_embedder))
+    rest = lambda file: _after_weights(file, new, gpu, threads, original, no_gpu)
+    yield from aligned(old, new, rest) if weights.details.get("expert_bias_shifts") else rest(old)
+
+
+def _after_weights(old, new, gpu, threads, original, no_gpu):
+    from . import progress
+    from .check_advice import KEEP, OLD_ANGLES
+    from .check_answers import cpu_answers
+    from .check_file import Graph, source_of_angles
+    from .check_opens import check_opens
+
+    if isinstance(new.decoder, Graph):
+        yield from new.decoder.awake_lines()
     progress.step("checking the picture inputs")
     if line := _pictures(old.path, new.path):
         yield "pictures", line
@@ -325,7 +373,9 @@ def _answer_lines(old, new, gpu, threads, original=None, *, no_gpu=False, cpu_ad
             from .check_half import cpu_path
 
             with cpu_path(old) as a, cpu_path(new) as b:
-                yield "answers", compare_answers(a, b, slots, backend, threads)
+                line = compare_answers(a, b, slots, backend, threads)
+                copies = [role for role, f in (("old", old), ("new", new)) if f.half_products]
+                yield "answers", line._replace(details=line.details | {"half_copies": copies})
             continue
         if backend == "cpu" and new.only_on_a_gpu:
             yield "answers", Line(None, "only a GPU may run this file", {"backend": backend})
@@ -495,11 +545,18 @@ def tell_lines(make, alone=False):
     from .check_kernels import compare_kernels
     from .check_short import low_scores
 
+    copies = []
+
     def tell(name, line):
+        if copies and name in ("kernels", "logits", "control", "limits", "range"):
+            line = line._replace(details=line.details | {"half_copies": copies})
         print(json.dumps([name, *line]), flush=True)
 
     try:
         comparison = make()
+        for role in (["new"] if alone else ["old", "new"]):
+            if hasattr(getattr(comparison, role), "original_file"):
+                copies.append(role)
         conditions = compare_conditions(None if alone else comparison.old, comparison.new)
         if conditions is not None and not conditions.passed:
             kernels = conditions
@@ -531,9 +588,8 @@ def tell_lines(make, alone=False):
 
 def _main(old, new, threads):
     from .check_file import File
-    from .check_logits import Comparison
-
     from .check_half import for_cpu
+    from .check_logits import Comparison
 
     tell_lines(lambda: Comparison(for_cpu(File(old), old=True), for_cpu(File(new)), int(threads)))
 

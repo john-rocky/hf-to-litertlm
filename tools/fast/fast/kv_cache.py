@@ -1,4 +1,5 @@
 """One symmetric step per key or value cache. Only the GPU stores the byte with an offset of 128."""
+import re
 from dataclasses import replace
 
 import numpy as np
@@ -95,6 +96,7 @@ def checked(call, ports):
             for s in updates:
                 if scale(s.inputs[0]) != scale(s.inputs[1]) or scale(s.outputs[0]) != scale(s.inputs[0]):
                     raise Refused("An INT8 cache slice changes its scale.")
+            check_padding(body)
         else:
             parts = "kv" if op.kind == ATTEND else "v" if op.attributes.get("is_src") else "k"
             args = op.inputs[1:1+len(parts)]
@@ -108,13 +110,29 @@ def checked(call, ports):
         raise Refused(f"{call.name} does not update every INT8 cache.")
 
 
+def check_padding(body):
+    """The extra slots and the live prefix must use the step of the stored bytes."""
+    for op in body.operators:
+        if op.kind in ("SLICE", "RESHAPE", "TRANSPOSE", "SQUEEZE", "EXPAND_DIMS"):  # these copy bytes
+            rows = op.inputs[:1]
+        elif op.kind == "SELECT_V2":
+            rows = op.inputs[1:]
+        elif op.kind == "CONCATENATION":
+            rows = op.inputs
+        else:
+            continue
+        tensors = [*rows, *op.outputs]
+        if any(t.type == "INT8" for t in tensors) and len({scale(t) for t in tensors}) != 1:
+            raise Refused("An INT8 cache changes its scale in a padded write.")
+
+
 def scales(model):
-    calls = [model.signature(n) for n in model.signature_names if n == "decode" or n.startswith("prefill")]
+    calls = [model.signature(n) for n in model.signature_names if n in ("decode", "verify") or n.startswith("prefill")]
     if not any(t.type == "INT8" for call in calls for side in (call.inputs, call.outputs) for n, t in side.items() if n.startswith(PORTS)):
         return {}
     ports = {n: t for n, t in calls[0].inputs.items() if n.startswith(PORTS)}
     keys, values = ({name[len(prefix):] for name in ports if name.startswith(prefix)} for prefix in PORTS)
-    if keys != values or any(not index.isdigit() or str(int(index)) != index for index in keys):
+    if keys != values or not all(re.fullmatch("0|[1-9][0-9]{0,3}", index) for index in keys):
         raise Refused("An INT8 cache needs a key and a value port per attention layer.")
     for call in calls:
         checked(call, ports)

@@ -52,7 +52,7 @@ class Layout(DraftCase):
         q = read(new).matrices["0.q"]
         self.assertEqual((q.shape[1], q.bits, q.block), (32, 4, 0))
         scale = np.frombuffer(q.scales(0, 1), "<f4") * np.float32(1.01)
-        for at, replacement, reason in ((q.scales_at, scale.tobytes(), "further off"), (q.at, q.codes(1, 1), "steps")):
+        for at, replacement, reason in ((q.scales_at, scale.tobytes(), "single block row"), (q.at, q.codes(1, 1), "steps")):
             data = bytearray(new.read_bytes())
             data[at:at + len(replacement)] = replacement
             wrong = self.work / f"{at}.litertlm"

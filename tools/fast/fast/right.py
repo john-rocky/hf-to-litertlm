@@ -460,6 +460,8 @@ def verdict(reference, new, most_lost=None, *, more=()):
         details["word"] = "OPEN"
     if details["word"] == "OPEN":
         details["next"] = _next(names, calculations, sets, details)
+    from .coverage import saved_replies
+    details["coverage"] = saved_replies(details, reference[0], new[0], paired)
     return details
 
 
@@ -509,6 +511,9 @@ def compare(paths, out=None, show=None, most_lost=None):
     if len(pairs) > 1:
         found["pairs"] = [{"reference": a[0], "new": b[0]} for a, b in pairs]
     code = EXIT[found["word"]]
+    if "coverage" not in found:
+        from .coverage import saved_replies
+        found["coverage"] = saved_replies(found, reference[0], new[0], [])
     if out:
         bounds = {"loss": LOSS, "copy_loss": COPY_LOSS, "cut": CUT, "broken": BROKEN,
                   "by_chance": CHANCE, "enough": ENOUGH, "copy_enough": COPY_ENOUGH,
@@ -533,6 +538,7 @@ def compare(paths, out=None, show=None, most_lost=None):
     if most_lost is not None:
         print(f"bounds    --most-lost {most_lost} percentage points")
     if not found["sets"]:
+        print(*found["coverage"]["lines"], sep="\n")
         print(f"VOID      {found['why']}.")
         return code
     print(BROKEN_WORDS)
@@ -589,5 +595,6 @@ def compare(paths, out=None, show=None, most_lost=None):
               "Ask fresh questions of this kind before the file goes out.")
     if "next" in found:
         print(found["next"])
+    print(*found["coverage"]["lines"], sep="\n")
     print(found["word"])
     return code

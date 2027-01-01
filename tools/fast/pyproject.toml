@@ -1,0 +1,36 @@
+# The command `litertlm-fast`, for people who do not want a clone of the repository:
+#     uv tool install "git+https://github.com/john-rocky/hf-to-litertlm#subdirectory=tools/fast"
+# In a clone, `uv run fast.py` and `python fast.py` do not read this file. The versions are those of requirements.txt (tests/test_installed.py compares them).
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "litertlm-fast"
+version = "0.1.0"
+description = "Writes a .litertlm file for LiteRT-LM that answers faster on a GPU, with the same weights"
+requires-python = ">=3.12,<3.15"
+license = "Apache-2.0"
+dependencies = [
+    "numpy==2.5.5",
+    "flatbuffers==26.12.11",
+    "protobuf==7.37.1",
+    "litert-lm-builder==0.21.0",
+    "huggingface-hub==2.8.0",
+    "jinja2==3.1.6",
+    'ai-edge-litert==2.5.0; sys_platform != "darwin" or platform_machine == "arm64"',
+    'litert-lm==0.21.0; sys_platform != "darwin" or platform_machine == "arm64"',
+]
+
+[project.urls]
+Homepage = "https://github.com/john-rocky/hf-to-litertlm/tree/main/tools/fast"
+
+[project.scripts]
+litertlm-fast = "litertlm_fast:main"
+
+# The files keep their places to each other, because fast.py starts parts of itself as commands of their own.
+[tool.hatch.build.targets.wheel.force-include]
+"installed.py" = "litertlm_fast/__init__.py"
+"fast.py" = "litertlm_fast/fast.py"
+"fast" = "litertlm_fast/fast"
+"made/made.json" = "litertlm_fast/made/made.json"

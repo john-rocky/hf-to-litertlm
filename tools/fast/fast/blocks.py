@@ -34,6 +34,10 @@ CHEAPER = 0.95  # what a smaller block has to come to, beside the larger one: a 
 FINEST = 32  # the output matrix and the token table
 
 
+def finer_block(c):
+    return largest(math.gcd(c.hidden, c.mixture.width), 64)
+
+
 def expert_block(c, bits, scales, text=False, *, by_role=False):
     if bits == 8:
         return 0
@@ -113,14 +117,26 @@ def scale_options(value):
     return word, overrides
 
 
+def common_widths(c):
+    """{role: the width that one setting for its scales has to divide}: the heads of all layers behind `o`; the dense and the shared layers behind `down`."""
+    found = {"o": math.gcd(*(n * c.head_dim for n in c.heads_per_layer or (c.heads,)))}
+    if getattr(c, "latent", None):
+        found["o"] = c.heads * c.latent.rank
+    dense = c.ffn if len(getattr(c, "expert_layers", ())) < c.layers else 0
+    shared = (c.shared_width or c.ffn) if getattr(c, "shared_layers", ()) else 0
+    return found | ({"down": math.gcd(dense, shared)} if dense or shared else {})
+
+
 def by_matrix(scales, output, c, *, plain=False, overrides=None):
     """{role: weights a scale} for a decoder whose q, k and v lie in one matrix and gate and up in another, as this tool writes them.
     `scales` is the word behind --scales: fit, row, mixed, or a number that each layer takes as far as its widths allow; or spread, for --spread alone.
     `output` is the word for the output matrix and the token table: a number, or row."""
-    linear = c.linear_heads * c.linear_value if c.linear_heads else 0  # the width of what a linear attention gives to `o`
-    whole = {"q k v channel_gate": ((c.heads + 2 * c.kv_heads) * c.head_dim, c.hidden), "gate up": (2 * c.ffn, c.hidden), "o": (c.hidden, math.gcd(c.heads * c.head_dim, linear)), "down": (c.hidden, c.ffn)}
-    if getattr(c, "shared_layers", ()) and not c.blocks:
-        whole["down"] = c.hidden, math.gcd(c.ffn, c.shared_width)
+    linear, widths = c.linear_heads * c.linear_value if c.linear_heads else 0, common_widths(c)  # `linear`: the width of what a linear attention gives to `o`
+    whole = {"q k v channel_gate": ((c.heads + 2 * c.kv_heads) * c.head_dim, c.hidden), "gate up": (2 * c.ffn, c.hidden), "o": (c.hidden, math.gcd(widths["o"], linear)), "down": (c.hidden, widths.get("down", c.ffn))}
+    if getattr(c, "latent", None):
+        del whole["q k v channel_gate"]
+        whole["kv qa"] = c.head_dim, c.hidden
+        whole["q"] = c.heads * c.head_dim, c.latent.query or c.hidden
     if getattr(c, "blocks", ()):
         width = c.shared_width if "E" in c.blocks else c.ffn
         if "-" in c.blocks:
@@ -137,6 +153,10 @@ def by_matrix(scales, output, c, *, plain=False, overrides=None):
             whole["o"] = c.hidden, math.gcd(*widths)
     elif c.linear_heads:
         whole["channels z"] = c.channels, c.hidden
+        if c.query_rank:
+            del whole["channels z"]
+            whole.update(output_gate=(linear, c.hidden), qa=(c.query_rank, c.hidden), kva=(c.kv_rank + c.turned, c.hidden),
+                         qb=(c.heads * c.head_dim, c.query_rank), forget=(linear, c.hidden), o=(c.hidden, math.gcd(c.heads * c.kv_rank, linear)))
     elif c.conv_layers:
         whole["abc"] = 3 * c.hidden, c.hidden
     if getattr(c, "parts", ()):
@@ -199,6 +219,13 @@ def scale_bytes(shapes, scales):
 
 def check_size(c, shapes, passes, tied, a):
     """Only distinct four-bit matrices. Signatures, repeated layers and a tied table share their scales."""
+    if getattr(c, "latent", None):
+        from .latent_weights import sources, stored
+        shapes = {name: shape for name, shape in shapes.items() if name.rpartition(".")[2] not in sources(c)}
+        shapes |= {f"{i}.{role}": shape for i in range(c.layers) for role, shape in stored(c).items()}
+    if getattr(c, "query_rank", 0):
+        from .bailing import stored_shapes
+        shapes = stored_shapes(c, shapes)
     matrices = {}
     for name, shape in shapes.items():
         layer, _, role = name.rpartition(".")

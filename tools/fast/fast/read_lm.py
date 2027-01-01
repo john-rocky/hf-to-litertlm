@@ -7,38 +7,48 @@ from dataclasses import replace
 
 import numpy as np
 
-from . import accounted, convolutions, half_products, linear_counts, mamba, parallel, recurrent, spread
+from . import (accounted, convolutions, half_products, linear_counts, mamba, parallel, recurrent,
+               spread, gate, places, sinks)
 from .attributes import compare
 from .container import Container
+from .decoder_shapes import attention_widths
 from .errors import Refused
 from .experts import Experts, branches
 from .fields import open_graph
 from .flow import Flow
 from .front import Front, vectors_between
-from .kinds import check_notes, check_ports, check_signatures, compiled, decoder_ports, no_decoder, section_names
-from .layers import SLOT_COMPARISONS, Layer, alike
-from .lengths import SHORT, NotAlike, ProofLengths, Unsure, free, holds_numbers, len_of, rename, short_cache, short_sizes
+from .kinds import check_notes, check_ports, check_signatures, compiled, decoder_ports, no_decoder, section_names, unrolled
+from .layers import Layer, alike, chooses_slots
+from .lengths import SHORT, NotAlike, ProofLengths, Unsure, free, holds_numbers, len_of, rename, short_cache, short_sizes, with_own_sizes
 from .old_graph import OUTSIDE, Model
 from .padded import prove_padded
 from .plain_experts import stand_ins as expert_stand_ins
 from .prove import LIMIT, PASSING, References, Weights, prove
-from .record import Config, ExpertConfig, ExpertLinearConfig, LinearConfig, MambaConfig, MixedConfig, expected
-from .roles import Roles, hidden_values
+from .record import Config, ExpertConfig, ExpertLinearConfig, ExpertMixedConfig, LinearConfig, MambaConfig, MixedConfig, expected
+from .roles import Roles
 from .rotation import in_config, in_pieces, partial
 from .simulate import Stacked
 from .stored import JoinedRows, StoredFade, StoredFilter, StoredMatrix, StoredRow
-from .tables import loses_length, table_of, with_tables  # noqa: F401
+from .weight_map import named_rows
+from .tables import end_of_table, loses_length, with_tables  # noqa: F401
 
-ROWS = ("norm", "qn", "kn", "_bias", ".rate", ".a_log", ".filter", ".z_gain", ".skip")  # weights that are one row of 32-bit numbers
+ROWS = (".sinks", "norm", "qn", "kn", "_bias", ".rate", ".a_log", ".filter", ".z_gain", ".skip")  # weights that are one row of 32-bit numbers
 FAR = (1 << 17) - 1  # a position near the end of the longest contexts
 
 
 class OldFile:
     """What a finished file holds. `config` and `matrices` are in the terms of record.py."""
 
-    def __init__(self, where, before_layers=None, original=None):
-        self.container = Container(where)
+    def __init__(self, where, before_layers=None, original=None, *, for_draft=False):
+        self.container = where if isinstance(where, Container) else Container(where)
         self.section, self.model = self._decoder()
+        self.restored = None
+        if for_draft:
+            from .check_lift import draft_source
+
+            if restored := draft_source(self.container, self.section, self.model):
+                self.restored = restored.decoder()
+                self.model = self.restored.places
         if "model_passes" in self.section.items:
             if original is None:
                 raise recurrent.SizeError("This tool can reconstruct a looped decoder only from its original checkpoint.")
@@ -48,6 +58,14 @@ class OldFile:
             return
         self.decode = decoder_ports(self.model, self.container)
         check_ports(self.decode)
+        try:
+            self._layers(before_layers)
+        except Refused:
+            if kind := unrolled(self.decode.inputs, (t.name for t in self.decode.graph.tensors)):
+                raise recurrent.NeedsOriginal(f"The {kind} state update needs the original checkpoint to rebuild the decoder.") from None
+            raise
+
+    def _layers(self, before_layers):
         if before_layers:
             before_layers(self.decode)
         self.lengths = check_signatures(self.model.signature_names)
@@ -67,21 +85,32 @@ class OldFile:
             load(self)
             self.config = configuration(self.model, self.config)
             return
-        branches(self.decode)
-        self.roles = Roles(Flow(self.decode, products=self.section.items.get("products") == "fp16"))
+        decoded = branches(self.decode)
+        flow = Flow(self.decode, products=self.section.items.get("products") == "fp16")
+        told = places.apart(flow)
+        self.roles = Roles(flow, decoded)
         self.matrices = self._matrices()
+        self.token_lift = ()
+        if "embed" in self.matrices:
+            from .check_lift import token_table
+
+            self.token_lift, self.matrices["embed"] = token_table(self.container, self.model, self.matrices["embed"])
         if self.roles.conv and not self.roles.linear and not self.roles.mamba:
             self.length, filters = convolutions.weights(self.model, self.roles, self.matrices["head"].shape[1])
             self.matrices.update(filters)
-        self.config = configuration(self.model, self._config())
-        c = self.config
+        self.config = c = configuration(self.model, self._config(told))
+        if told:
+            self.config = c = places.with_counter(self.model.signature(f"prefill_{self.lengths[0]}"), self.decode, c)
         self.biases = mamba.constants(self.model, c) if c.mamba_heads else recurrent.constants(self.model, c) if c.linear_heads else {}
         self.experts = None
         if c.expert_layers:
-            self.experts = Experts(self.model, open_graph(self.container, self.section), c)
+            self.experts = Experts(self.model, self.restored or open_graph(self.container, self.section), c, decoded)
             self.matrices.update(self.experts.matrices)
-        has_front = c.input_width or c.given_rotation or c.vectors_between
-        self.front = Front(self.model, lambda: open_graph(self.container, self.section), c) if has_front else None
+            gated = tuple(i for i, part in self.experts.parts["decode"].items() if part.shared_gate or part.with_gate)
+            size = sum(m.tensor.place[1] for name, m in self.experts.matrices.items() if name.endswith("_codes"))
+            self.config = replace(c, gated_shared=gated, expert_bytes=size)
+        has_front = c.input_width or c.given_rotation or c.vectors_between and not c.places
+        self.front = Front(self.model, lambda: self.restored or open_graph(self.container, self.section), c) if has_front else None
 
     def _decoder(self):
         found, all_sections = [], self.container.sections
@@ -124,11 +153,13 @@ class OldFile:
     def _matrices(self):
         return {name: self._stored(name, value, self.roles.rows[name]) for name, value in self.roles.tensors.items()}
 
-    def _config(self):
+    def _config(self, counter):
         roles, m, tables = self.roles, self.matrices, {}
         layers = [Layer(roles, i, tables) for i in roles.attentions]
         rotated = [x for x in layers if x.rotations]
-        if not rotated and not roles.mamba:
+        extra = sinks.read(layers, self._stored) if roles.experts and not roles.linear else {}
+        m.update(extra)
+        if not rotated and not roles.mamba and not extra:
             raise Refused("The heads are not turned by their positions; this tool takes models with rotary positions.")
         unrotated = [x for x in layers if not x.rotations]
         shared = {
@@ -142,6 +173,8 @@ class OldFile:
                 (rotated or layers, "qk_norm", "has its norms on q and k in another place"),
             )
         }
+        if extra:
+            shared["sinks"] = True
         if unrotated:
             shared["unrotated"] = tuple(x.layer for x in unrotated)
             scale = alike(unrotated, "q_scale", "scales its attention in another way")
@@ -154,7 +187,7 @@ class OldFile:
             raise Refused("Some layers see a longer window of the last tokens than others, which this tool does not write.")
         hidden, vocab = m["head"].shape[1], m["head"].shape[0]
         width = self.decode.inputs["embeddings"].shape[-1] if "embeddings" in self.decode.inputs else hidden
-        self.is_wide = width != hidden
+        self.is_wide = width != hidden and not counter  # places handles the picture columns
         specific = {}
         if roles.mamba:
             options, specific = mamba.config(roles, hidden)
@@ -172,10 +205,12 @@ class OldFile:
                 shared["shared_width"] = m[f"{min(roles.shared)}.down"].shape[1]
                 ffn = next((m[f"{i}.down"].shape[1] for i in range(roles.layers) if i not in roles.experts), ffn)
             ffn = ffn or roles.mixtures[0].operator.attributes["hidden_dim"]
+        queries = attention_widths(roles, m, shared)
         widths = {str(i): shared["shared_width"] for i in roles.shared}
         for name, x in m.items():
             size = widths.get(name.partition(".")[0], ffn)
-            want = expected(name.split(".")[-1], hidden, roles, m[roles.first + "o"].shape[1], size, vocab, shared["qk_norm"])
+            query = queries.get(name.partition(".")[0], m[roles.first + "o"].shape[1])
+            want = expected(name.split(".")[-1], hidden, roles, query, size, vocab, shared["qk_norm"], shared.get("latent"))
             if name == "basis":
                 want = (shared["basis"],) * 2
             elif name.startswith("signs_"):
@@ -187,7 +222,8 @@ class OldFile:
             elif not roles.mamba and name in {f"{i}.o" for i in roles.conv}:
                 want = (hidden, hidden)
             if x.shape != want:
-                raise Refused(f"The weight {name} has the size {list(x.shape)} where {list(want)} was expected; the layers are not all alike.")
+                raise Refused(f"The weight {name} has the size {list(x.shape)} where {list(want)} was expected. "
+                              "Rebuild OLD from the original checkpoint with `model` and retry `draft`.")
         tables = bool(rotated) and not shared.get("given_rotation") and self._rotation_tables(rotated)
         if roles.linear:
             shared["conv_layers"] = roles.conv
@@ -199,11 +235,17 @@ class OldFile:
             shared["position_window"] = any(x.window and roles.flow.inputs["mask"] not in roles.flow.backward(x.mask)[2] for x in layers)
         kind = MambaConfig if roles.mamba else LinearConfig if roles.linear else MixedConfig if roles.conv else Config
         if roles.experts:
-            kind = ExpertLinearConfig if roles.linear else ExpertConfig
+            kind = ExpertLinearConfig if roles.linear else ExpertMixedConfig if roles.conv else ExpertConfig
+            if roles.activation == "relu2":
+                from .mixtures import UngatedConfig
+                kind = UngatedConfig
+        if len(roles.head_functions) > 1:
+            raise Refused("Use the same function for every head gate.")
         return kind(
+            head_activation=next(iter(roles.head_functions), "sigmoid"),
             layers=roles.layers,
             hidden=hidden,
-            heads=m[roles.first + "o"].shape[1] // d,
+            heads=queries[str(roles.attentions[0])] // d,
             kv_heads=roles.kv_heads,
             head_dim=d,
             ffn=ffn,
@@ -246,14 +288,20 @@ class OldFile:
         """Numbers that the vectors of the tokens and the scores are multiplied by."""
         flow, roles = self.roles.flow, self.roles
         first = roles.steps["0.q" if roles.norms_behind else "0.in_norm"]
-        product = lambda steps: float(np.float32(math.prod(n if s.kind == "MUL" else 1 / n for s, n in flow.numbers_of(steps, ("MUL", "DIV")))))
+
+        def product(steps, start=1.):
+            factors = (n if s.kind == "MUL" else 1 / n for s, n in flow.numbers_of(steps, ("MUL", "DIV")))
+            return float(np.float32(math.prod(factors, start=start)))
+
         front = [] if self.is_wide else flow.backward(first.inputs, roles.stop)[0]  # what makes the hidden state is copied with its factors
         inside = flow.in_norms(front)
         found = {
-            "embed_scale": product([s for s in front if s.index not in inside]),
+            "embed_scale": product([s for s in front if s.index not in inside], 2**self.token_lift[0] if self.token_lift else 1.),
             "logit_scale": product(flow.forward(roles.steps["norm"].outputs)[0]),
         }
-        return {field: scale for field, scale in found.items() if scale != 1.0}
+        if not roles.experts:
+            found["down_scale"] = product([s for s in flow.readers[roles.steps["0.down"].outputs[0]] if s.kind == "MUL"])
+        return {field: scale for field, scale in found.items() if scale != 1.0} | dict(token_lift=self.token_lift)
 
     def _ways(self, theta):
         """What the old graph says that does not change the numbers: its inputs, and the attributes of its composites."""
@@ -284,12 +332,18 @@ class OldFile:
             key = (x.at, x.tensor.shape, x.tensor.type) if self.experts and name in self.experts.matrices else (x.at, x.runs)
             same[name] = by_place.setdefault(key, name)
         weights = Weights({n: x.shape for n, x in self.matrices.items()}, same, min(1, self.config.head_dim**-0.5 / self.config.q_scale))
+        if self.config.token_lift:
+            weights.lookup_power = self.config.token_lift[0]
         for name in {"cos", "sin"} & set(self.matrices):  # the tables of the rotation stand for themselves
             x = self.matrices[name]
             weights.made[name] = np.frombuffer(x.codes(0, x.shape[0]), "<f4").reshape(x.shape).astype(np.float64)
         if self.config.mixture:
             expert_stand_ins(self.config, weights)
         elif self.experts:
+            # LFM's expert projections are built eagerly. Apply the same residual
+            # scales as for dense layers before the plain router captures them.
+            if isinstance(self.config, ExpertMixedConfig):
+                weights = weights.quiet(self.config)
             self.experts.stand_ins(weights)
         parts = {}  # by the place of a tensor: (its first row, the name of the weight, the first row there, the number of rows)
         for name, x in self.matrices.items():
@@ -346,6 +400,10 @@ class OldFile:
             pieces = parts.get(tensor.place[0]) if tensor.place else None
             if pieces is None:
                 return None
+            if weights.lookup_power and pieces[0][1] == "embed":
+                return weights.lookup()
+            if len(pieces) == 1 and pieces[0][1].endswith(".shared_gate"):
+                return gate.stand_in(weights(pieces[0][1]), tensor.shape)
             pieces = [(weights(name), at, count) for _, name, at, count in sorted(pieces)]
             whole, _, count = pieces[0]
             if isinstance(whole, np.ndarray):
@@ -363,7 +421,7 @@ class OldFile:
         Some exporters give a slot that may not be read the score -10,000, which a real score can fall below. If a graph does just that, it
         is taken, and `hides` keeps the number: the new graph, which hides for any score, is the more exact one of the two. Decode and the
         prompt graphs may hide in different ways, so each is measured with its own number."""
-        accounted.check(self.model, self.front, self.container)
+        accounted.check(self.model, self.front, self.container, self.config if self.config.place_ports else None)
         if self.front:
             self.front.prove()
         limit, refusals = (half_products.LIMIT if self.section.items.get("products") == "fp16" else PASSING if self.passes else LIMIT), []
@@ -373,11 +431,11 @@ class OldFile:
             try:
                 worst = prove_model(self._short_model, self.config, *stand_ins, limit=limit, hidden=hidden, old=True, front=self.front, references=references)
                 self.hides = max((float(n) for n in np.hstack([*hidden.values()]) if np.isfinite(n)), default=None)  # the one that a real score passes first
-                self.table_ends = self._end_of_table()
+                self.table_ends = end_of_table(self.decode, self.config.cache)
                 return worst
             except Refused as e:
                 refusals.append(e)
-        if not self.config.linear_heads and not self.config.mamba_heads and chooses_slots(self.decode) and not self.config.window:
+        if not self.config.linear_heads and not self.config.mamba_heads and chooses_slots(self.decode) and not self.config.window and not getattr(self.config, "answer_window", None):
             raise Refused("The graph compares positions with each other, and not as for layers that see a window of the last tokens, which this tool knows.")
         raise min(refusals, key=lambda e: getattr(e, "difference", np.inf))  # the way that came nearest says most
 
@@ -409,12 +467,6 @@ class OldFile:
             ways.sort(key=lambda way: sum(way[n] in held[n] for n in held), reverse=True)
         return sorted(ways, key=agrees, reverse=True)
 
-    def _end_of_table(self):
-        """The number of positions that the table of the rotation holds, if that is less than the cache may hold; else None."""
-        tables = table_of(self.decode)
-        rows = len(tables.cosine) if tables else self.config.cache
-        return rows if rows < self.config.cache else None
-
     def _hiding_numbers(self, graph):
         """The numbers that a graph, or a body in it, may put in the place of a score."""
         numbers, graphs = set(), [graph]
@@ -432,61 +484,26 @@ class OldFile:
         return model
 
 
-def proof_tokens(c, lengths):
-    """The most tokens that a prompt graph may have in the proof, where no second graph shows which numbers go with its length."""
-    return max(short_sizes(c, n).get(n, n) for n in lengths) if len(lengths) == 1 else SHORT
-
-
-def kinds_within(graph):
-    """The kinds of operators of a graph and of the bodies in it."""
-    kinds, seen, graphs = set(), set(), [graph]
-    while graphs:
-        for o in graphs.pop().operators:
-            if o.body is not None and o.body not in seen:
-                seen.add(o.body)
-                graphs.append(o.outputs[0].model.graph(o.body))
-            kinds.add(o.kind)
-    return kinds
-
-
-def chooses_slots(signature):
-    """Whether comparisons choose slots beyond the supplied mask. Cosine and sine only meet token values as factors."""
-    if not SLOT_COMPARISONS & kinds_within(signature.graph):
-        return False
-    flow = Flow(signature)
-    state = hidden_values(flow)[0]
-    meets = {s.index for s in flow.steps if state.intersection(s.inputs)}
-    # The writer converts the mask to booleans and repeats it for each head.
-    stop = {s.index for s in flow.steps if s.kind not in ("CAST", "CONCATENATION") and not (s.kind in ("EQUAL", "NOT_EQUAL") and any(flow.number(x) == 0 for x in s.inputs))}
-    mask = flow.forward([flow.inputs.get("mask")], stop)[2]
-    return any(s.kind != "MUL" for s in flow.forward([x for s in flow.steps if s.kind in SLOT_COMPARISONS for x in s.outputs if x not in mask], meets)[1])
-
-
-def with_own_sizes(attempt, sizes):
-    """Runs attempt(sizes). A refusal only counts, and its words are only true of the file, when the graph had its own sizes."""
-    try:
-        return attempt(sizes)
-    except Refused:
-        if not sizes:
-            raise
-        return attempt({})
-
-
 def prove_model(open_model, config, weights, stand_in, kernels=None, limit=LIMIT, hidden=-np.inf, old=False, front=None, rounded=True, references=None):
     """Shows that every graph of a model computes the decoder of `config`. open_model(sizes) gives the model with other sizes in its shapes.
     ProofLengths checks window constants before shortening them. Decode also runs at the end of the real cache.
     Failed trials retry at the original sizes. The shortest prompt also runs with empty rows (padded.py).
     `hidden` is the score of a hidden slot or a mapping from signature names to scores.
     """
+    if config.sinks:
+        open_model = sinks.shortened(open_model, config.cache)
     model = open_model({})
     if not model.copy_casts and half_products.mixed(model.signature("decode").graph, config):
         prove_model(half_products.copies(open_model), config, weights, stand_in, kernels, LIMIT, hidden, old, front, rounded)
         limit = half_products.LIMIT
     hides = hidden if isinstance(hidden, dict) else dict.fromkeys(model.signature_names, hidden)
+    prefixes = set()
     for name in model.signature_names:
         compare(model.signature(name), config)
         if config.conv_layers:
             (mamba if config.mamba_heads else convolutions).ports(model.signature(name), config)
+            if old and config.mamba_heads and mamba.prefix_mask(model.signature(name), config):
+                prefixes.add(name)
     c, weights, rows = with_tables(model, config, weights, old)
     if references is None or references.weights is not weights:
         references = References(weights)
@@ -494,7 +511,8 @@ def prove_model(open_model, config, weights, stand_in, kernels=None, limit=LIMIT
     lengths, short_prompt = ProofLengths(model, c, old), free(c, 11)
 
     def run(signature, start, few):
-        one = lambda at, used: prove(signature, few, weights, stand_in, at, kernels, limit, hides[signature.name], used, front=front, references=references)
+        one = lambda at, used: prove(signature, few, weights, stand_in, at, kernels, limit, hides[signature.name], used, front=front,
+                                     references=references, prefix=signature.name in prefixes)
         try:
             return one(start, False)
         except Refused as refusal:
@@ -547,8 +565,10 @@ def prove_model(open_model, config, weights, stand_in, kernels=None, limit=LIMIT
         peers = [n for n in prompts if 1 < n != tokens][-2:] if tokens > SHORT else ()
         if peers:
             sizes = short_cache(lengths.short, short_prompt)
-            if sizes and c.cache in (tokens, c.heads // c.kv_heads * tokens):
-                sizes = {c.cache: Unsure(sizes[c.cache])}
+            if sizes and c.cache in (tokens, *(r * tokens for r in c.repeats)):
+                # The slice after a sink softmax names the cache width explicitly.
+                # Keep that width and shorten only the prompt when the two overlap.
+                sizes = {} if c.sinks else {c.cache: Unsure(sizes[c.cache])}
         for others in peers:
             signature = open_model(sizes).signature(name)
             try:
@@ -571,24 +591,24 @@ def prove_model(open_model, config, weights, stand_in, kernels=None, limit=LIMIT
         decode = open_model(sizes).signature("decode")
         few = lengths.apply(decode, sizes)
         found = [run_at_the_end(decode, few), *(run(decode, at, few) for at in (1, end(few) - 1, *beyond))]
-        if 0 < few.window < end(few):  # the first token that no longer sees slot 0
-            found.append(prove(decode, few, weights, stand_in, few.window, kernels, limit, hides["decode"], full=True, front=front, references=references))
+        # A shorter window drops slot zero at a different position. Try both boundaries.
+        for cfg in (few, c) if few.window != c.window else (few,):
+            if 0 < cfg.window < end(cfg):
+                call = decode if cfg is few else model.signature("decode")
+                found.append(prove(call, cfg, weights, stand_in, cfg.window, kernels, limit, hides["decode"], full=True, front=front, references=references))
         if sizes and (c.window or chooses_slots(decode)):
             found.append(run_at_the_end(model.signature("decode"), c))
         return max(found)
 
-    beyond = []
-    # An odd cache length is a placeholder. Only --allow_context_length_expansion goes beyond it (LiteRT-LM 0.21.0,
-    # GetTargetNumber in runtime/executor/magic_number_configs_helper.cc). A table ends at its last row, see loses_length.
-    # With a window the cache would have to extend to the position too.
-    if c.cache % 2 and rows is None and not c.window:
-        beyond.append(FAR)
+    # An odd cache length can expand. A table or a window still needs the actual slots.
+    beyond = [FAR] if c.cache % 2 and rows is None and not c.window else []
     token = with_own_sizes(run_decode, short_cache(lengths.short, 1))
+    if getattr(c, "answer_window", None) and c.cache >= c.answer_window + 4:
+        token = max(token, prove(model.signature("decode"), c, weights, stand_in, c.cache-2, kernels, limit, hides["decode"], full=True, follow_up=True))
     count = 1 if front or kernels or model.source.address else parallel.workers(c, max(prompts, default=0))
     return max([token] + parallel.prompts(prompts, run_prompt, count))
 
 
-def read(where, before_layers=None, original=None):
+def read(where, before_layers=None, original=None, *, for_draft=False):
     """`original` is needed for a looped decoder alone."""
-    return OldFile(where, before_layers, original)
-
+    return OldFile(where, before_layers, original, for_draft=for_draft)

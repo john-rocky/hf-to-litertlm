@@ -1,6 +1,6 @@
 """Text rounding on tensors. The column recurrence runs on all candidates and rows at once, and on several matrices with sums of their own."""
 import numpy as np
-import torch
+from .optional_torch import torch
 
 from . import by_inputs as rule
 from .errors import Unusable

@@ -230,6 +230,10 @@ def unwrap(text, marks):
     return "".join(visible)
 
 
+def stored_prompt_end(meta):
+    return next((c.start for c in meta.channels if c.channel_name == "prompt_end" and c.start and not c.end and not c.is_reasoning_channel), None)
+
+
 def stored_marks(meta):
     text = meta.text_content_config
     for channel in meta.channels:
@@ -277,6 +281,15 @@ def distinct(marks, sources):
 def decoded_marks(chat, round_trip):
     """Cut the marks out of complete decoded replies. A decoder may treat the first word specially."""
     (start, end), content = chat.prompt_marks
+    if content and end == content[1] and chat.multipart:
+        # Inkling repeats literal headers and uses the same close for both parts.
+        final = content[0]
+        probes = (start, final, end, (start + "raven" + end + final + "cedar" + end) * 2 + chat.answer_end)
+        if tuple(round_trip(probes)) != probes:
+            chat.mark_warning = "The tokenizer changes the reply markers or text, so thoughts and answers appear together in the reply."
+            chat.thought = chat.text_content = None
+            return None
+        return chat.prompt_marks
     samples = (("raven", "cedar"), ("violet", "maple"))
     probes = []
     for thought, answer in samples:

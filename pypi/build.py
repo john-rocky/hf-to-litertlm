@@ -22,6 +22,13 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent
+
+
+def git(*args):
+    return subprocess.run(["git", "-C", str(REPO), *args], capture_output=True, text=True,
+                          check=True).stdout
+
+
 PAYLOAD = [
     ".python-version", "pyproject.toml", "uv.lock", "LICENSE",
     "scripts/convert.py", "scripts/source_files.py", "scripts/verify_lock.py", "scripts/curated_build.py", "scripts/check_bundle.py",
@@ -212,13 +219,10 @@ PAYLOAD = [
     "notebooks/unsloth_gemma4_e2b/gemma4_to_litertlm.py",
     "notebooks/unsloth_gemma4_e2b/bf16to32.py",
 ]
+# `hf-to-litertlm fast` runs tools/fast/fast.py, which opens any file of its package
+PAYLOAD += ["tools/fast/fast.py", *git("ls-tree", "-r", "--name-only", "HEAD", "--", "tools/fast/fast").splitlines()]
 PACKAGE_FILES = ["pyproject.toml", "README.md", "hf_to_litertlm/__init__.py",
                  "hf_to_litertlm/__main__.py", "hf_to_litertlm/cli.py"]
-
-
-def git(*args):
-    return subprocess.run(["git", "-C", str(REPO), *args], capture_output=True, text=True,
-                          check=True).stdout
 
 
 def payload_zip():

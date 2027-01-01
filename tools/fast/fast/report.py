@@ -8,6 +8,7 @@ from copy import copy
 from pathlib import Path
 from types import SimpleNamespace
 
+from . import tiles
 from . import __version__, embedder, forms, precision, prompt_lengths
 from .pack import RUN, as_packed, notes_about_model, oldest_runtime, scale_layout
 from .prove import LIMIT as COPY_LIMIT
@@ -78,6 +79,32 @@ def with_others(names, matrices):
     return shown + others
 
 
+def attention_before(model):
+    """Distinguish operators with the same name but different shapes or masks."""
+    result = {}
+    for name in model.signature_names:
+        groups = []
+        for op in model.signature(name).graph.operators:
+            if op.kind != "odml.sdpa_transposed":
+                continue
+            entry = {"input_shapes": [list(t.shape) if t is not None else None for t in op.inputs],
+                     "causal": bool(op.attributes.get("is_causal"))}
+            if entry not in groups:
+                groups.append(entry)
+        result[name] = groups
+    return result
+
+
+def target(report, runtime):
+    if runtime:
+        meant = report["meant_for"]
+        meant["runtime"] = runtime
+        meant["meets_minimum"] = forms.version(runtime) >= forms.version(meant["oldest_runtime"])
+        if not meant["meets_minimum"]:
+            report["warnings"].append(f"The requested runtime {runtime} is below the file minimum {meant['oldest_runtime']}.")
+    return report
+
+
 def describe(plan):
     """All that is known before a file is written, as numbers and names."""
     c, m = plan.old.config, plan.old.matrices
@@ -112,6 +139,8 @@ def describe(plan):
         "operators": {"before": sum(plan.before.values()), "after": sum(plan.after.values())},
         "matrix_products": {"before": plan.before["FULLY_CONNECTED"], "after": plan.after["FULLY_CONNECTED"]},
         "form_before": plan.form_before,
+        "sdpa_before": attention_before(plan.old.model),
+        "graph_plan": "whole",
         "form": plan.form,
         "asked_for": plan.asked_for,
         "asked_for_outside_its_limits": forms.outside_limits(plan.asked_for, c, plan.bits, plan.path, plan.runtime),
@@ -135,19 +164,53 @@ def describe(plan):
         r["proven_on"].pop(prompt_lengths.FORM, None)  # measured sets need not match this list
     if not plan.for_check and plan.form["decode"].get("products") == "fp16":
         r["graph_checks"]["copy_limit"] = COPY_LIMIT
+    if c.linear_heads and all(plan.old.roles.steps[f"{i}.z"] is plan.old.roles.steps[f"{i}.b"] for i in c.conv_layers):
+        for parts in r["form_before"].values():
+            parts["gates"] = "joined"
+        r["facts"].append("This file uses gates.joined for the recurrent layers.")
+    if plan.rank_warning:
+        r["warnings"].append(plan.rank_warning)
     if plan.old.experts:
-        part = next(iter(plan.old.experts.parts["decode"].values()))
+        layouts = {}
+        for name, layers in plan.old.experts.parts.items():
+            rows = {part.shared_gate.inputs[1].shape[0] for part in layers.values() if part.shared_gate}
+            layouts[name] = "mixed" if len(rows) > 1 else {1: "one_row", 4: "four_rows"}.get(next(iter(rows), None))
+        if any(layouts.values()):
+            r["gates"] = layouts
+            for place, parts in r["form_before"].items():
+                ways = {way for name, way in layouts.items() if (name == "decode") == (place == "decode")}
+                if ways != {None}:
+                    parts["gate"] = ways.pop() if len(ways) == 1 else "mixed"
+            for name, way in layouts.items():
+                what = "no separate dense gate" if not way else "both dense gate layouts" if way == "mixed" else "gate." + way
+                r["facts"].append(f"{name} uses {what}.")
+        if plan.old.experts.awake:
+            r["form_before"]["prompt"]["awake"] = "awake"
+            r["facts"].append("This file uses experts.awake to keep expert tables in use during long prompts.")
+        layers = plan.old.experts.parts["decode"]
+        part = next(iter(layers.values()))
         a = part.moe.attributes
-        pairs = [(part.weights.get(name + "_codes", part.weights["up_codes"]), part.weights[name + "_scales"]) for name in ("gate", "up", "down")]
-        table, scales = pairs[0]
-        block = next((w.shape[-1] // s.shape[-1] for w, s in pairs if s.shape[-1] > 1), 0)
+        table, scales = part.weights["up_codes"], part.weights["gate_scales"]
+        finer = str(plan.old.section.items.get("model_finer_layers", "")).split()
+        sizes = {i: p.block for i, p in layers.items()}
+        for i, p in layers.items():
+            if str(i) in finer and not sizes[i]:
+                width = p.weights["up_codes"].shape[-1]
+                if width in (32, 64) and width == p.weights["down_codes"].shape[-1]:
+                    sizes[i] = width
+        block = 0 if finer else min(sizes.values())
         r["experts"] = {"experts": a["num_experts"] - part.inside, "chosen": a["num_active_experts"] - part.inside, "bits": 4 if table.type == "INT4" else 8,
                         "block": block, "scale_bits": 16 if scales.type == "FLOAT16" else 32}
         if c.blocks:
             r["experts"]["shared_width"] = c.shared_width
+        if exceptions := {i: b for i, b in sizes.items() if b != block}:
+            r["experts"]["blocks"] = exceptions
+        names = ["experts.by_rank"] * part.choice.by_rank + ["router.with_gate"] * part.with_gate
+        if names:
+            r["experts"]["forms"] = names
         if part.inside:
             r["experts"]["inside"] = part.inside
-    return r
+    return target(r, plan.runtime)
 
 
 def experts_in_words(m):
@@ -155,24 +218,44 @@ def experts_in_words(m):
     shared = f", shared width {m['shared_width']}" if "shared_width" in m else ""
     count = m.get("inside", 0)
     extra = f", plus the dense part in {count} table slot{'s' if count > 1 else ''}" if count else ""
+    for layer, block in m.get("blocks", {}).items():
+        extra += f", layer {int(layer) + 1} takes one scale for {block} weights"
+    if m.get("forms"):
+        extra += ", " + ", ".join(m["forms"])
     return f"{m['experts']} experts, {m['chosen']} per token, {m['bits']} bits with one {m['scale_bits']}-bit scale {scale}{shared}{extra}"
 
 
 def needs(plan):
     """What `file` will take, first without the test and then with it, as upper bounds.
     The files are mapped: their pages count as memory of the process, but the system can take them back."""
-    own, output, old = plan.own_memory(), plan.output_bytes(), plan.old.container.source.size
-    from .int2 import room
+    from .half_products import requested
 
-    temporary = old + output if plan.old.section.items.get("products") == "fp16" else max(old, output)
-    if any(m.bits == 2 for m in plan.old.matrices.values()):
-        temporary = room(old, output)
+    own, output, old = plan.own_memory(), plan.output_bytes(), plan.old.container.source.size
+    half = requested(plan.old.section.items)
+    after = requested(getattr(plan, "form", {}).get("decode", {}))
+    disk = test_space(plan.old.container, output, half, half or after, any(m.bits == 2 for m in plan.old.matrices.values()))
     return {
         "output_bytes": output,
         "own_memory_bytes": own,
         "peak_memory_bytes": own + old + output,
-        "with_test": {"peak_memory_bytes": max(own, FOR_TEST) + old + output, "temporary_disk_bytes": temporary},
+        "with_test": {"peak_memory_bytes": max(own, FOR_TEST) + old + output, **disk},
     }
+
+
+def test_space(container, output, old_half, new_half, int2=False):
+    """Keep the space check separate from the estimate for optional CPU copies."""
+    from .int2 import in_graph, room
+
+    old = container.source.size
+    cache = max(old, output)
+    required = old + output if old_half else cache
+    if int2:
+        required = room(old, output)
+    copies = old * int(old_half) + output * int(new_half)
+    peak = cache + copies
+    if not copies and (int2 or any(in_graph(container.source, s) for s in container.sections if getattr(s, "kind", None) == "TFLiteModel")):
+        peak = room(old, output)
+    return {"temporary_disk_bytes": required, "estimated_peak_disk_bytes": peak}
 
 
 def scheme(m):
@@ -197,6 +280,8 @@ def other_senses(container):
 def parts_in_words(c):
     """What this model has and most decoders do not, a sentence for each, from the Config as a dict."""
     some = lambda layers: f"in {len(layers)} of {c['layers']} layers"
+    if c.get("sinks"):
+        yield "each query head adds a learned score to the softmax denominator"
     if c.get("blocks"):
         yield f"Nemotron-H blocks {''.join(c['blocks'])} with one residual sum per block"
     if c.get("conv_layers"):
@@ -211,7 +296,11 @@ def parts_in_words(c):
     if c["frequency_layers"]:
         turned, others = 2 * len(c["frequencies"]), c["turned"] or c["head_dim"]
         yield f"{some(c['frequency_layers'])} the heads turn by other frequencies" + (f", and {turned} numbers of each instead of {others}" if turned != others else "")
-    if c["head_gates"]:
+    if c.get("heads_per_layer"):
+        yield "query head counts by layer are " + ", ".join(map(str, c["heads_per_layer"]))
+    if c.get("head_activation") == "softplus":
+        yield "the head gates use softplus"
+    elif c["head_gates"]:
         yield "what each query head finds is multiplied by a gate of its own"
     if c["activation"] == "gelu":
         yield "the feed-forward part has GELU with the error function where most models have SiLU"
@@ -226,7 +315,8 @@ def in_words(r, why=False):
     from .inplace import NOTES  # which imports this module
 
     c = r["config"]
-    heads = f"{c['heads']} query heads on {c['kv_heads']} key heads of {c['head_dim']} numbers"
+    counts = " or ".join(map(str, sorted(set(c.get("heads_per_layer") or [c["heads"]]))))
+    heads = f"{counts} query heads on {c['kv_heads']} key heads of {c['head_dim']} numbers"
     if c.get("blocks") and "*" not in c["blocks"]:
         heads = "no attention"
     yield f"what      a decoder of {c['layers']} layers, {c['hidden']} wide, {heads}, {c['vocab']} tokens, a cache of {c['cache']}"
@@ -244,6 +334,9 @@ def in_words(r, why=False):
     if any(text.startswith("2 bits,") for text in groups):
         disk = r["needs"]["with_test"]["temporary_disk_bytes"]
         yield f"disk      allow {disk:,} bytes for the test including two temporary INT4 copies if the CPU cannot run INT2"
+    space = r["needs"]["with_test"]
+    if space["estimated_peak_disk_bytes"] > space["temporary_disk_bytes"]:
+        yield f"disk      allow about {space['estimated_peak_disk_bytes']:,} bytes for CPU copies and the runtime cache"
     if r["changed"] and r["slow"]:
         yield "slow      " + ". ".join(r["slow"])
     if not r["changed"]:
@@ -285,7 +378,7 @@ def form_in_words(form, reasons, why):
     if why:
         yield from (f"form      {text}" for text in reasons)
         return
-    decode, prompt = (dict.fromkeys(f"{part}.{name}" for part, name in form[place].items()) for place in ("decode", "prompt"))
+    decode, prompt = (dict.fromkeys(forms.identifier(part, name) for part, name in form[place].items()) for place in ("decode", "prompt"))
     other = [name for name in prompt if name not in decode]
     yield f"form      {', '.join(decode)}{'; for a prompt ' + ', '.join(other) if other else ''} (--why gives the reasons)"
 
@@ -349,7 +442,7 @@ def weights_hash(matrices, file=None):
             m = copy(m)
             m.source = source
         found[name] = part = Hashed(m)
-        rows = max(1, RUN * 8 // (m.shape[1] * m.bits))
+        rows = max(1, min(RUN, tiles.current.get().bytes) * 8 // (m.shape[1] * m.bits))
         for start in range(0, m.shape[0], rows):
             count = min(rows, m.shape[0] - start)
             part.codes(start, count)
@@ -357,11 +450,17 @@ def weights_hash(matrices, file=None):
     return collected(found)
 
 
-def peak_memory():
-    """The most memory that this process or one that it started has held, in bytes, with the pages of mapped files; None where the system does not say."""
+def process_peaks():
+    """High water marks in bytes. Separate maxima need not occur at the same time."""
     try:
         import resource
-    except ImportError:  # Windows
-        return None
-    peak = max(resource.getrusage(who).ru_maxrss for who in (resource.RUSAGE_SELF, resource.RUSAGE_CHILDREN))
-    return peak if sys.platform == "darwin" else peak * 1024
+    except ImportError:
+        return {}
+    unit = 1 if sys.platform == "darwin" else 1024
+    return {name: resource.getrusage(who).ru_maxrss * unit for name, who in
+            (("parent", resource.RUSAGE_SELF), ("largest_child", resource.RUSAGE_CHILDREN))}
+
+
+def peak_memory():
+    """The largest single process, including resident mapped pages."""
+    return max(process_peaks().values(), default=None)

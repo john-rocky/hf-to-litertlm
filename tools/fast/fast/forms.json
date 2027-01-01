@@ -1,90 +1,125 @@
 {
   "release": {"runtime": "0.21.0", "machine": "Mac", "must_gain": ["webgpu"], "must_not_lose": ["opencl"]},
   "models": {
-    "MiniCPM5-2B": {"heads_per_key_head": 8},
-    "Olmo 3 7B": {"heads_per_key_head": 1},
-    "Qwen3-0.6B": {"heads_per_key_head": 2},
-    "G9v3-3B": {"heads_per_key_head": 8},
-    "Qwen3.5-2B": {"heads_per_key_head": 4},
-    "Qwen3.5-0.8B": {"heads_per_key_head": 4},
-    "Qwen3.5-9B": {"heads_per_key_head": 4},
-    "LFM2.5-VL-450M": {"heads_per_key_head": 2},
-    "Granite 4.2 8B": {"heads_per_key_head": 4},
-    "Granite 4.2 3B": {"heads_per_key_head": 5},
-    "Qwen3.5-4B": {"heads_per_key_head": 4},
-    "SmolLM3-3B": {"heads_per_key_head": 4},
-    "Ministral 3 3B": {"heads_per_key_head": 4},
-    "Nanbeige 4.3 3B": {"heads_per_key_head": 6},
-    "North-Micro": {"heads_per_key_head": 2},
-    "Qwen3.5-122B-A10B": {"heads_per_key_head": 16},
-    "Nemotron-Labs-Cascade-3-30B-A3B": {"heads_per_key_head": 16}
+    "MiniCPM5-15B-A2.5B": {"heads_per_key_head": 16}, "MiniCPM5-2B": {"heads_per_key_head": 8}, "Olmo 3 7B": {"heads_per_key_head": 1}, "Qwen3-0.6B": {"heads_per_key_head": 2},
+    "G9v3-3B": {"heads_per_key_head": 8}, "Qwen3.5-2B": {"heads_per_key_head": 4}, "Qwen3.5-0.8B": {"heads_per_key_head": 4},
+    "Qwen3.5-9B": {"heads_per_key_head": 4}, "LFM2.5-VL-450M": {"heads_per_key_head": 2}, "Granite 4.2 8B": {"heads_per_key_head": 4},
+    "Granite 4.2 3B": {"heads_per_key_head": 5}, "Qwen3.5-4B": {"heads_per_key_head": 4}, "SmolLM3-3B": {"heads_per_key_head": 4},
+    "Ministral 3 3B": {"heads_per_key_head": 4}, "Nanbeige 4.3 3B": {"heads_per_key_head": 6}, "North-Micro": {"heads_per_key_head": 2},
+    "Qwen3.5-122B-A10B": {"heads_per_key_head": 16}, "Nemotron-Labs-Cascade-3-30B-A3B": {"heads_per_key_head": 16},
+    "Nemotron 3.5 Super VL 120B": {}, "Mistral Small 4 119B": {}, "Llama 4 Scout 109B": {}, "Qwen3.8-Flash-Next 180B": {}
   },
   "forms": [
-    {
-      "id": "products.fp16", "where": "both", "status": "switch",
+    {"id":"expert_bias.centred","where":"both","status":"switch","applies":{},"does":"Subtract one exact offset from each layer's expert ranking bias. Use it before a file with experts runs in half precision.",
+     "why":"Keep small score differences visible to the expert choice.","evidence":[],"pitfalls":["Only the ranking may read the shifted scores. A rounded tie at the cutoff can disappear."],"proofs":["weights","logits","control"]},
+    {"id":"flint_sink.column","where":"decode","status":"switch","applies":{},"does":"Store the learned score in head order as a column.","why":"One token needs no broadcast or reshape of the column.","evidence":[],"pitfalls":["Keep the sink inside softmax."],"proofs":["weights","kernels","logits","control"]},
+    {"id":"flint_mask.broadcast","where":"decode","status":"switch","applies":{},"does":"Broadcast one mask row across the query heads.","why":"Each group can read the same row without making copies.","evidence":[],"pitfalls":["Keep the window and select after the product."],"proofs":["weights","kernels","logits","control"]},
+    {"id":"flint_router.unit","where":"both","status":"switch","applies":{},"does":"Send normalized shares straight to the experts.","why":"Omit a multiplication by one in each router.","evidence":[],"pitfalls":["Keep sigmoid before ranking to preserve ties."],"proofs":["weights","kernels","logits","control"]},
+    {"id":"kimi_decay.factored","where":"prompt","status":"switch","applies":{},"does":"Factor channel decay into reads and writes within bounded tiles.","why":"Share each set of faded keys between adjacent reads.","evidence":[],"pitfalls":["Use the original differences when the log bound is below minus five."],"proofs":["weights","kernels","logits","control"]},
+    {"id":"kimi_state.scale","where":"prompt","status":"switch","applies":{},"does":"Scale each state row directly.","why":"Drop the dense diagonal product from the block read.","evidence":[],"pitfalls":["Keep a separate final state write."],"proofs":["weights","kernels","logits","control"]},
+    {"id":"kimi_scan.tiles","where":"prompt","status":"switch","applies":{},"does":"Prepare blocks of up to 128 together and pass the matrix between them. Add prompt sizes through 1024.","why":"Share projections and routing across more tokens while bounding the solve.","evidence":[],"pitfalls":["A partly filled long call still computes all rows."],"proofs":["weights","kernels","logits","control"]},
+    {"id":"kimi_values.latent","where":"prompt","status":"switch","applies":{},"does":"Read just the latent value channels and broadcast the mask across heads.","why":"Skip discarded value products and a repeated mask.","evidence":[],"pitfalls":["Keep both complete cache outputs and use all key channels."],"proofs":["weights","kernels","logits","control"]},
+    {"id":"kimi_heads.rms","where":"prompt","status":"switch","applies":{},"does":"Normalize query and key heads directly after slicing them.","why":"Replace the reduction and reciprocal chain in every linear layer.","evidence":[],"pitfalls":["Scale epsilon by the reciprocal head width."],"proofs":["weights","kernels","logits","control"]},
+    {"id": "kimi_cache.split", "where": "both", "status": "switch", "applies": {},"does": "Store the rotary tail in K and the normalized latent in V once per slot.", "why": "The two slice writes together move one compressed row per slot.","evidence": [], "pitfalls": ["Sum both score products before masking."], "proofs": ["weights", "kernels", "logits", "control"]},
+    {"id": "kimi_unit.rms", "where": "decode", "status": "switch", "applies": {},
+      "does": "Normalize the query and key heads with the RMS kernel.", "why": "A single composite replaces the sum of squares and reciprocal chain.",
+      "evidence": [], "pitfalls": ["Divide epsilon by the head width."], "proofs": ["weights", "kernels", "logits", "control"]},
+    {"id": "kimi_read.direct", "where": "decode", "status": "switch", "applies": {},
+      "does": "Read with two row products, overriding the paired step.", "why": "Reading the new state directly saves the separate query correction and slices.",
+      "evidence": [], "pitfalls": ["The second product must read the corrected state."], "proofs": ["weights", "kernels", "logits", "control"]},
+    {"id": "kimi_router.reuse", "where": "decode", "status": "switch", "applies": {},
+      "does": "Use the same corrected scores for both group and expert selection.", "why": "Mask the existing groups in their original shape and gather the winning probabilities.",
+      "evidence": [], "pitfalls": ["Preserve the exact winning group IDs."], "proofs": ["weights", "kernels", "logits", "control"]},
+    {"id": "picture_table.cpu", "where": "decode", "status": "switch", "applies": {}, "does": "Use the prompt embedder for each reply token with Pixtral or Qwen.", "why": "Decode can omit a separate GPU token table.",
+      "pitfalls": ["Each step needs a host lookup. A shared output matrix still stays on the GPU."], "evidence": [], "proofs": ["weights", "logits", "answers"]},
+    {"id": "picture_tiles.small", "where": "prompt", "status": "switch", "applies": {}, "does": "Limit Pixtral and Qwen score maps to about 48 MiB in float32 and split feed-forward layers into parts.", "why": "Both stages can reuse smaller buffers.",
+      "pitfalls": ["Extra slices and repeated reads can slow the encoder."], "evidence": [], "proofs": ["encoder", "projected cells", "unused cells"]},
+    {"id": "picture_tiles.tiny", "where": "prompt", "status": "switch", "applies": {}, "does": "Aim for 12 MiB per Pixtral or Qwen float32 score map, with at least one query row.", "why": "Shorter query slices leave more room for other tensors.",
+      "pitfalls": ["More products read all keys and values again."], "evidence": [], "proofs": ["encoder", "projected cells", "unused cells"]},
+    {"id": "picture_numbers.half_accum", "where": "prompt", "status": "switch", "applies": {}, "does": "Ask for half precision with 32-bit sums in the picture encoder.", "why": "Smaller tensors can save memory while long products keep more precision.",
+      "pitfalls": ["Check the result on the GPU. Its reductions may round differently."], "evidence": [], "proofs": ["encoder", "projected cells"]},
+    {"id": "picture_mask.in_scores", "where": "prompt", "status": "switch", "applies": {},
+      "does": "Append four columns to picture queries and keys to include the padding bias in each score.", "why": "The score map can go straight to softmax.",
+      "pitfalls": ["Wider heads cost more products. The GPU may already fuse the addition."], "evidence": [], "proofs": ["unused cells", "encoder"]},
+    {"id": "picture_parts.few", "where": "prompt", "status": "switch", "applies": {},
+      "does": "Split picture queries to fit about 448 MiB per map in 32 bits.", "why": "Larger parts need fewer calls and read the keys and values fewer times.",
+      "pitfalls": ["Two maps can take nearly 896 MiB together."], "evidence": [], "proofs": ["encoder"]},
+    {"id": "picture_parts.many", "where": "prompt", "status": "switch", "applies": {},
+      "does": "Split picture queries to fit about 112 MiB per map in 32 bits.", "why": "Smaller maps leave more memory for other tensors.",
+      "pitfalls": ["Extra calls and repeated reads can take longer. Keep every query in order."], "evidence": [], "proofs": ["encoder"]},
+    {"id": "picture_feed_forward.joined", "where": "prompt", "status": "switch", "applies": {},
+      "does": "Stack the Pixtral gate and up matrices for one product and one SwiGLU.", "why": "The two projections share an input and the GPU can compute the gate in one kernel.",
+      "pitfalls": ["Put the gate first with its own scales. Its width must be divisible by four."], "evidence": [], "proofs": ["encoder", "projected cells"]},
+    {"id": "picture_rotation.shared", "where": "prompt", "status": "switch", "applies": {},
+      "does": "Sign the sine once and transpose all Qwen picture heads together.", "why": "Every rotation can reuse the signs. Qwen needs fewer transposes.",
+      "pitfalls": ["Negate only the first half of the sine. Keep the two spatial axes in order."], "evidence": [], "proofs": ["encoder"]},
+    {"id": "picture_patches.one_filter", "where": "prompt", "status": "switch", "applies": {},
+      "does": "Group pixels by patch and apply one filter to all four patches of each cell.", "why": "The product skips the zero blocks and stores the filter once.",
+      "pitfalls": ["The transpose costs time. Keep patches in reading order and preserve the pixel bias."], "evidence": [], "proofs": ["encoder", "projected cells"]},
+    {"id": "picture_numbers.half", "where": "prompt", "status": "switch", "applies": {}, "does": "Ask for half precision in the picture encoder and its adapter after checking the packed graphs.",
+      "why": "Smaller activations can save memory bandwidth on a GPU.",
+      "pitfalls": ["Check the result on the target GPU. Its reductions may round differently."], "evidence": [], "proofs": ["encoder", "projected cells"]},
+    {"id": "picture_norm.mean_first", "where": "prompt", "status": "switch", "applies": {},
+      "does": "Write LayerNorm for Qwen, MiniCPM or SAM and CLIP as adjacent operations starting with the mean.", "why": "The GPU can recognize the sequence and combine its reductions.",
+      "pitfalls": ["An intervening reshape can prevent fusion. Half precision squares may overflow."], "evidence": [], "proofs": ["encoder", "written_norm"]},
+    {"id": "kimi_products.fp16", "where": "both", "status": "switch", "applies": {"bits": [4], "paths": ["webgpu", "metal", "opencl"]},
+      "does": "Use half-width inputs and results for the two latent query projections.", "why": "Both projections read a norm. Use products.fp16 too for the other large products.",
+      "evidence": [], "pitfalls": ["Restore full width before the query norm and the rotation."], "proofs": ["weights", "kernels", "logits", "control", "range"]},
+    {"id": "kimi_norm.joined", "where": "both", "status": "switch", "applies": {},
+      "does": "Normalize queries and keys together with a separate sum for each head.", "why": "One reduction serves both projections. The stored rate has the sign used by the gate.",
+      "evidence": [], "pitfalls": ["Keep the epsilon on the sum of squares."], "proofs": ["weights", "kernels", "logits", "control"]},
+    {"id": "kimi_groups.compact", "where": "both", "status": "switch", "applies": {},
+      "does": "Test membership in the selected groups with integer indices.", "why": "A boolean reduction replaces the distance calculation. One gather reads the selected probabilities.",
+      "evidence": [], "pitfalls": ["Keep the earlier group at a tie."], "proofs": ["weights", "kernels", "logits", "control"]},
+    {"id": "kimi_step.pair", "where": "decode", "status": "switch", "applies": {},
+      "does": "Read the faded matrix with the key and query together.", "why": "One batched product replaces two full matrix reductions.",
+      "evidence": [], "pitfalls": ["Use the query against the correction as well as the old state."], "proofs": ["weights", "kernels", "logits", "control"]},
+    {"id": "kimi_prompt.long", "where": "prompt", "status": "switch", "applies": {},
+      "does": "Add 64 and 256 token calls where they fit.", "why": "Long prompts cross fewer graph boundaries.",
+      "evidence": [], "pitfalls": ["Use the block recurrence for every prompt length."], "proofs": ["weights", "kernels", "logits", "control"]},
+    {"id": "kimi.block", "where": "prompt", "status": "switch", "applies": {},
+      "does": "Solve the channel-wise recurrence for a prompt in one block.", "why": "A single matrix product reads the old state for all tokens.",
+      "evidence": [], "pitfalls": ["Apply the triangular mask before exponentiation."], "proofs": ["weights", "kernels", "logits", "control"]},
+    {"id": "products.fp16", "where": "both", "status": "switch",
       "does": "Run the large layer matrices and routed experts in 16 bits. Keep the router, states and output head in 32 bits.",
-      "applies": {"paths": ["webgpu", "metal", "opencl"]},
-      "why": "Decoders with experts or a Nemotron-H schedule can use faster GPU products while keeping the requested 32-bit activations.",
+      "applies": {"paths": ["webgpu", "metal", "opencl"]}, "why": "Decoders with experts or a Nemotron-H schedule can use faster GPU products while keeping the requested 32-bit activations.",
       "evidence": [
         {"changes": ["products.fp16"], "timed": "prompt", "model": "Nemotron-Labs-Cascade-3-30B-A3B", "bits": 4, "device": "Mac M5 Max", "path": "webgpu", "runtime": "0.21.0", "before": 1361, "after": 1853, "unit": "tok/s", "mark": "measured", "recounted": true, "source_kind": "own_timing", "source": "a file of the command model (--bits 4, plain rounding) against the same file after file OLD NEW --form products.fp16, so that nothing but this form differs; 1,024 prompt tokens; behind 64 prompt tokens 649 to 772; two launches each, at most 0.3 % apart, three runs a launch", "date": "2026-12-29"},
         {"changes": ["products.fp16"], "timed": "decode", "model": "Nemotron-Labs-Cascade-3-30B-A3B", "bits": 4, "device": "Mac M5 Max", "path": "webgpu", "runtime": "0.21.0", "before": 115.2, "after": 119.8, "unit": "tok/s", "mark": "measured", "recounted": true, "source_kind": "own_timing", "source": "the same two files and launches; 128 reply tokens behind 1,024 prompt tokens; behind 64 prompt tokens 117.0 to 121.7", "date": "2026-12-29"}
-      ],
-      "pitfalls": ["Only a GPU runs this file. The range check covers the sampled tokens alone. Check the answers on the target GPU."],
-      "proofs": ["weights", "kernels", "logits", "control", "limits", "range", "answers"]
-    },
-    {
-      "id": "mamba.step", "where": "both",
+      ], "pitfalls": ["Only a GPU runs this file. The range check covers the sampled tokens alone. Check the answers on the target GPU."],
+      "proofs": ["weights", "kernels", "logits", "control", "limits", "range", "answers"]},
+    {"id": "mamba.step", "where": "both",
       "does": "Write a four-tap convolution and a gated update of the recurrent state for each Mamba-2 layer.",
-      "status": "switch",
-      "applies": {},
-      "why": "The GPU has kernels for both updates. Their speed here is unknown.",
-      "evidence": [],
-      "pitfalls": [
+      "status": "switch", "applies": {}, "why": "The GPU has kernels for both updates. Their speed here is unknown.",
+      "evidence": [], "pitfalls": [
         "Keep the projections of the last three real tokens, not of padding, and transpose the recurrent matrix on its way into the operator and out of it.",
         "Checked on one model, Falcon-H1-0.5B-Instruct, on one GPU (Mac M4 Max, LiteRT-LM 0.21.0): the new file gave both facts back from 16 of 18 prompts of about 100 to 1,600 tokens. In the other two it loses the fact stated last, on a CPU as on the GPU, and so does the published file on a CPU. Nothing was timed."
-      ],
-      "proofs": ["weights", "kernels", "logits", "control", "limits", "answers"]
-    },
-    {
-      "id": "projection.joined", "where": "both",
+      ], "proofs": ["weights", "kernels", "logits", "control", "limits", "answers"]},
+    {"id": "projection.joined", "where": "both",
       "does": "q, k and v come from one matrix product in place of three.",
-      "status": "default",
-      "applies": {},
-      "why": "One wide product costs a GPU less than three narrow ones, and the operator behind it takes the joined row whole.",
+      "status": "default", "applies": {}, "why": "One wide product costs a GPU less than three narrow ones, and the operator behind it takes the joined row whole.",
       "evidence": [
         {"changes": ["projection.joined", "feed_forward.joined", "cache.operator", "attention.one_operator", "rotation.operator", "input.tokens"], "timed": "prompt", "model": "Olmo 3 7B", "bits": 4, "device": "Mac M4 Max", "path": "webgpu", "runtime": "0.21.0", "before": 860, "after": 1024, "unit": "tok/s", "mark": "measured", "recounted": true, "source_kind": "own_timing", "source": "the published file Olmo-3-7B-Think_int4.litertlm against the published file Olmo-3-7B-Think_int4_gpu_composite_v0200.litertlm: the same weights in the joined form, and in decode the token table inside the graph; prompt speed; cache 4,096 places (the first file ran with the cache it was exported with)", "date": "2026-12-23"},
         {"changes": ["projection.joined", "rotation.fused", "feed_forward.joined"], "timed": "decode", "model": "MiniCPM5-2B", "bits": 4, "device": "Mac M4 Max", "path": "webgpu", "runtime": "0.21.0", "before": 132.3, "after": 163.8, "unit": "tok/s", "mark": "measured", "recounted": true, "source_kind": "own_timing", "source": "the same weights in the converter's graph with its GPU switches, against the published fast file; decode, median of the launches; the Mac was not idle during these launches; cache 2,048 places", "date": "2026-12-23"},
         {"changes": ["projection.joined", "rotation.fused", "feed_forward.joined"], "timed": "decode", "model": "MiniCPM5-2B", "bits": 8, "device": "Mac M4 Max", "path": "webgpu", "runtime": "0.21.0", "before": 124.0, "after": 142.4, "unit": "tok/s", "mark": "measured", "recounted": true, "source_kind": "own_timing", "source": "the published file against the joined form around the same weights; decode; 23 launches; cache 2,048 places", "date": "2026-12-23"},
         {"changes": ["projection.joined", "feed_forward.joined", "cache.operator", "attention.one_operator", "rotation.operator", "input.tokens"], "timed": "decode", "model": "Olmo 3 7B", "bits": 4, "device": "Mac M4 Max", "path": "webgpu", "runtime": "0.21.0", "before": 34.1, "after": 79.9, "unit": "tok/s", "mark": "measured", "recounted": true, "source_kind": "own_timing", "source": "the published file Olmo-3-7B-Think_int4.litertlm against the published file Olmo-3-7B-Think_int4_gpu_composite_v0200.litertlm: the same weights in the joined form, and in decode the token table inside the graph; decode; cache 4,096 places (the first file ran with the cache it was exported with)", "date": "2026-12-23"},
         {"changes": ["projection.joined", "feed_forward.joined", "rotation.fused"], "timed": "decode", "model": "SmolLM3-3B", "bits": 4, "device": "Mac M4 Max", "path": "webgpu", "runtime": "0.21.0", "before": 131.7, "after": 149.8, "unit": "tok/s", "mark": "measured", "recounted": true, "source_kind": "own_timing", "source": "the published file SmolLM3-3B_q4_block32_ekv4096_long_prompt_fix.litertlm against the file that this tool wrote from it; decode; the published file already has two products in decode (with the mask added between two RESHAPEs, where the tool's file selects), the cache operator and prompt graphs that end at the cache, so the three joined forms are what changes; six launches a file in three blocks (1.125, 1.138, 1.144); the GPU took 1,341 operators of the published decode graph and 621 of the new one; the Mac was not idle during these launches; cache 4,096 places", "date": "2026-12-23"}
-      ],
-      "pitfalls": [
+      ], "pitfalls": [
         "XNNPACK on a CPU does not take 2-bit weights. The tool then checks the answers with 4-bit copies of both files that hold the same numbers. One 2-bit file, Ternary Bonsai 2 2B, was asked on a GPU (Mac M4 Max, LiteRT-LM 0.21.0): it gave both facts back from 18 of 18 prompts of about 100 to 1,600 tokens. No other GPU was asked.",
         "Cut the joined row with the operator of rotation.fused or with SLICE, never with SPLIT or SPLIT_V (projection.split_v)."
-      ],
-      "proofs": ["weights", "logits", "control", "gpu_answers_equal", "gpu_faster_in_one_series", "answers", "kernels"]
-    },
-    {
-      "id": "projection.split_v", "where": "both",
+      ], "proofs": ["weights", "logits", "control", "gpu_answers_equal", "gpu_faster_in_one_series", "answers", "kernels"]},
+    {"id": "projection.split_v", "where": "both",
       "does": "The joined row of q, k and v is cut by SPLIT or SPLIT_V.",
-      "status": "rejected",
-      "applies": {},
-      "why": "The GPU runs this cut far slower than a SLICE or the rotation operator, so the joined matrix loses more than it gains.",
-      "evidence": [],
-      "pitfalls": [],
-      "proofs": []
-    },
-    {
-      "id": "rotation.fused", "where": "both",
+      "status": "rejected", "applies": {}, "why": "The GPU runs this cut far slower than a SLICE or the rotation operator, so the joined matrix loses more than it gains.",
+      "evidence": [], "pitfalls": [], "proofs": []},
+    {"id": "rotation.fused", "where": "both",
       "does": "`odml.qkv_norm_rope` cuts the joined row, turns q and k by the position and scales q, in one operator.",
-      "status": "default", "applies": {},
-      "why": "The cut, the turn and the scale are one GPU kernel in place of a chain of small ones.",
+      "status": "default", "applies": {}, "why": "The cut, the turn and the scale are one GPU kernel in place of a chain of small ones.",
       "evidence": [
         {"changes": ["projection.joined", "rotation.fused", "feed_forward.joined"], "timed": "decode", "model": "MiniCPM5-2B", "bits": 4, "device": "Mac M4 Max", "path": "webgpu", "runtime": "0.21.0", "before": 132.3, "after": 163.8, "unit": "tok/s", "mark": "measured", "recounted": true, "source_kind": "own_timing", "source": "the same weights in the converter's graph with its GPU switches, against the published fast file; decode, median of the launches; the Mac was not idle during these launches; cache 2,048 places", "date": "2026-12-23"},
         {"changes": ["rotation.fused"], "timed": "decode", "model": "G9v3-3B", "bits": 4, "device": "Mac M4 Max", "path": "webgpu", "runtime": "0.21.0", "before": 109.1, "after": 117.1, "unit": "tok/s", "mark": "measured", "recounted": true, "source_kind": "own_timing", "source": "the published fast file (joined row cut apart, then `odml.rope`) against the same weights with the one operator; decode; the Mac was not idle during these launches; cache 4,096 places", "date": "2026-12-23"},
         {"changes": ["projection.joined", "rotation.fused", "feed_forward.joined"], "timed": "decode", "model": "MiniCPM5-2B", "bits": 8, "device": "Mac M4 Max", "path": "webgpu", "runtime": "0.21.0", "before": 124.0, "after": 142.4, "unit": "tok/s", "mark": "measured", "recounted": true, "source_kind": "own_timing", "source": "the published file against the joined form around the same weights; decode; 23 launches; cache 2,048 places", "date": "2026-12-23"}
-      ],
-      "pitfalls": [
+      ], "pitfalls": [
         "Not every model turns q and k by the plain formula. Phi-4-mini turns only 96 of the 128 numbers of a head, SmolLM3 leaves q and k as they are in every fourth layer, and Olmo 3 turns every fourth layer by frequencies of its own, with a gain of 1.2079.",
         "A CPU runs the body stored inside a composite operator, a GPU goes by the operator's attributes. So the answers of a CPU say nothing about the attributes; the line `kernels` of the command `test` compares the two.",
         "Needs projection.joined.",
@@ -94,49 +129,32 @@
         "An output of the operator that nothing reads did no harm in a finished file: in a prompt graph that ends at the caches the last layer does not read q (end.cache).",
         "The table of cosine and sine needs a row for every position that the runtime can reach, and not as many rows as an odd cache length: the runtime writes the real length over every 4,099 in a shape, cuts a table that is longer than its new shape and refuses one that is shorter. The tool writes 4,100 rows. With 4,096 rows a file opens, and a text that reaches position 4,096 ends in an error on a CPU. What a GPU does there was not run.",
         "In a body, keep a norm as `odml.rms_norm`: a CPU has a computation of its own for that name, and the same formula written out can differ in the last digit."
-      ],
-      "proofs": ["weights", "logits", "control", "gpu_answers_equal", "gpu_faster_in_one_series", "long_prompt_copy", "kernels", "answers"]
-    },
-    {
-      "id": "rotation.computed", "where": "both",
+      ], "proofs": ["weights", "logits", "control", "gpu_answers_equal", "gpu_faster_in_one_series", "long_prompt_copy", "kernels", "answers"]},
+    {"id": "rotation.computed", "where": "both",
       "does": "As rotation.fused, but a layer whose angles are not the position times the frequencies of one theta gets cosine and sine from COS and SIN in the graph and not from a table.",
       "status": "switch", "applies": {},
       "why": "The old graph computes them so, and with the same operators in the same library a CPU gives the same scores as before; a GPU that computes in 16 bits then turns the heads as coarsely as with the old file.",
-      "evidence": [],
-      "pitfalls": [
+      "evidence": [], "pitfalls": [
         "In 16 bits a GPU rounds angles and, beyond 2,048 places, positions too. The table of rotation.fused avoids both errors and stays the default. In two-layer tests its scores were 3 to 12 times nearer to the exact scores below 2,048 places and 37 times nearer at place 3,000 for PaddleOCR-VL-1.8. The gain was smaller where other rounding dominated.",
         "With the default CPU library selection, compare files that both use the one attention operator or both leave it out."
-      ],
-      "proofs": ["weights", "logits", "control", "gpu_answers_equal", "gpu_faster_in_one_series", "long_prompt_copy", "kernels", "answers"]
-    },
-    {
-      "id": "rotation.operator", "where": "both",
+      ], "proofs": ["weights", "logits", "control", "gpu_answers_equal", "gpu_faster_in_one_series", "long_prompt_copy", "kernels", "answers"]},
+    {"id": "rotation.operator", "where": "both",
       "does": "`odml.rope` turns q and k, each in one operator.",
-      "status": "switch", "applies": {},
-      "why": "One kernel a turn in place of a chain of small operators, for layers whose q, k and v are not one row or need steps between the cut and the turn.",
+      "status": "switch", "applies": {}, "why": "One kernel a turn in place of a chain of small operators, for layers whose q, k and v are not one row or need steps between the cut and the turn.",
       "evidence": [
         {"changes": ["projection.joined", "feed_forward.joined", "cache.operator", "attention.one_operator", "rotation.operator", "input.tokens"], "timed": "decode", "model": "Olmo 3 7B", "bits": 4, "device": "Mac M4 Max", "path": "webgpu", "runtime": "0.21.0", "before": 34.1, "after": 79.9, "unit": "tok/s", "mark": "measured", "recounted": true, "source_kind": "own_timing", "source": "the published file Olmo-3-7B-Think_int4.litertlm against the published file Olmo-3-7B-Think_int4_gpu_composite_v0200.litertlm: the same weights in the joined form, and in decode the token table inside the graph; decode; cache 4,096 places (the first file ran with the cache it was exported with)", "date": "2026-12-23"}
-      ],
-      "pitfalls": [
+      ], "pitfalls": [
         "Not every model turns q and k by the plain formula. Phi-4-mini turns only 96 of the 128 numbers of a head, SmolLM3 leaves q and k as they are in every fourth layer, and Olmo 3 turns every fourth layer by frequencies of its own, with a gain of 1.2079.",
         "A CPU runs the body stored inside a composite operator, a GPU goes by the operator's attributes. So the answers of a CPU say nothing about the attributes; the line `kernels` of the command `test` compares the two.",
         "The operator takes a smallest and a largest timescale (the largest is theta) and the share of a head to turn (`proportion`), and no list of frequencies. A layer whose frequencies do not come from one theta is turned by ordinary operators, from one table of cos and sin; the other layers keep the operator. Olmo 3 is such a model: q and k are normed after the cut and then turned. The published file that is timed here was written by another writer in the same form."
-      ],
-      "proofs": ["weights", "logits", "control", "gpu_answers_equal", "gpu_faster_in_one_series", "long_prompt_copy", "kernels", "answers"]
-    },
-    {
-      "id": "rotation.written", "where": "both",
+      ], "proofs": ["weights", "logits", "control", "gpu_answers_equal", "gpu_faster_in_one_series", "long_prompt_copy", "kernels", "answers"]},
+    {"id": "rotation.written", "where": "both",
       "does": "Ordinary operators compute the angles from the positions (CAST, MUL, COS and SIN, with one list of frequencies for all layers) and turn q and k.",
-      "status": "switch",
-      "applies": {"cache_places": [1, 2048]},
-      "why": "The fallback when neither operator form takes a model: q and k are turned after the cut by ordinary operators only.",
-      "evidence": [],
-      "pitfalls": [
+      "status": "switch", "applies": {"cache_places": [1, 2048]}, "why": "The fallback when neither operator form takes a model: q and k are turned after the cut by ordinary operators only.",
+      "evidence": [], "pitfalls": [
         "Not every model turns q and k by the plain formula. Phi-4-mini turns only 96 of the 128 numbers of a head, SmolLM3 leaves q and k as they are in every fourth layer, and Olmo 3 turns every fourth layer by frequencies of its own, with a gain of 1.2079.",
         "Keep the positions whole numbers: as 16-bit floats they are no longer exact beyond 2,048, and a GPU that computes in 16 bits then turns by wrong angles. This form still computes with the positions as floats, so it is only offered for a cache of up to 2,048 places (`cache_places`)."
-      ],
-      "proofs": ["weights", "logits", "control", "gpu_answers_equal", "long_prompt_copy", "answers"]
-    },
+      ], "proofs": ["weights", "logits", "control", "gpu_answers_equal", "long_prompt_copy", "answers"]},
     {"id": "steps.short", "where": "decode", "status": "switch", "applies": {},
      "does": "Pad the list of chosen experts to a multiple of four and transpose the Mamba step so a GPU can copy whole rows.",
      "why": "This form needs fewer copies. With Nemotron-Labs-Cascade-3-30B-A3B on an Apple M5 Max, a reply token took one to two percent less time.", "pitfalls": ["Padding must not change which experts contribute to a token."],
@@ -148,11 +166,52 @@
      "proofs": ["weights", "kernels", "logits", "control", "answers"], "evidence": [
       {"changes": ["mamba_input.joined"], "timed": "decode", "model": "Nemotron-Labs-Cascade-3-30B-A3B", "bits": 4, "device": "Mac M5 Max", "path": "webgpu", "runtime": "0.21.0", "before": 130.6, "after": 138.0, "unit": "tok/s", "mark": "measured", "recounted": true, "source_kind": "own_timing", "source": "a file of the command model (--bits 4 --rounding text --output-bits 4 --table 4 --form products.fp16 --form steps.short) against one with the same matrices and this form too, so that nothing but this form differs; 128 reply tokens behind 1,024 prompt tokens; behind 64 prompt tokens 132.9 to 140.6; two launches each, at most 0.3 % apart, three runs a launch", "date": "2026-12-30"},
       {"changes": ["mamba_input.joined"], "timed": "prompt", "model": "Nemotron-Labs-Cascade-3-30B-A3B", "bits": 4, "device": "Mac M5 Max", "path": "webgpu", "runtime": "0.21.0", "before": 1920, "after": 1912, "unit": "tok/s", "mark": "measured", "recounted": true, "source_kind": "own_timing", "source": "the same two files in the same launches: 1,024 prompt tokens", "date": "2026-12-30"}]},
+    {"id": "gates.joined", "where": "both", "status": "switch", "applies": {},
+     "does": "Round b and a like z and put their rows below z in one recurrent gate matrix.", "why": "One wide product saves the small float product and the concatenation.",
+     "proofs": ["weights", "kernels", "logits", "control", "limits", "products", "texts", "answers"], "pitfalls": ["All three gates must read the same input. Rounding b and a can change answers.",
+       "On the Qwen3.5-122B shape (Ornith 1.5 122B), a form including 4-bit joined gates had distance 0.143 to the original."],
+     "evidence": [{"changes": ["gates.joined", "router.with_gate", "feed_forward.joined", "projection.joined"], "timed": "decode", "model": "Qwen3.8-Flash-Next 180B",
+       "bits": 4, "device": "Mac M4 Max", "path": "webgpu", "runtime": "0.21.0", "before": 3.15, "after": 3.07, "unit": "ms",
+       "mark": "measured", "recounted": false, "date": "unverified", "source_kind": "own_timing",
+       "source": "Four layers, 0.080 +- 0.013 ms saved per token with zba, router with dense gate and gate-up, qkv and a scalar gate one step earlier. None measurable alone."}]},
+    {"id": "gate.one_row", "where": "both", "status": "switch", "applies": {},
+     "does": "Multiply by one row for the dense gate.", "why": "This removes any padding rows and the cut that discards their scores.",
+     "proofs": ["weights", "logits", "answers"], "pitfalls": [], "evidence": []},
+    {"id": "gate.four_rows", "where": "both", "status": "default", "applies": {},
+     "does": "Put three zero rows below the dense gate and take the first score before the sigmoid.",
+     "why": "With row and column counts divisible by four the GPU can split each dot product among many threads.",
+     "proofs": ["weights", "kernels", "logits", "control", "answers"], "pitfalls": ["Keep row zero and check the other three rows for zeros."],
+     "evidence": [{"changes": ["gate.four_rows"], "timed": "decode", "model": "Qwen3.5-122B-A10B", "bits": 4, "device": "Mac M4 Max", "path": "webgpu",
+       "runtime": "0.21.0", "before": 2.658, "after": 2.509, "unit": "ms", "mark": "measured", "recounted": true, "source_kind": "own_timing",
+       "date": "2026-12-26", "source": "4 of 48 layers, 0.149 +- 0.018 ms less per token, faster in 16 of 16 rounds, prompt 5,157 and 5,164 tok/s."}]},
+    {"id": "experts.by_rank", "where": "decode", "status": "switch", "applies": {}, "does": "Count larger scores, breaking ties by expert number.",
+     "why": "Parallel comparisons avoid the rounds of TOPK and the copies between them.", "proofs": ["weights", "kernels", "logits", "answers"],
+     "pitfalls": ["At least eight chosen and at most 1,024 routed experts. No whole file timed. The gain grows with the number chosen."],
+     "evidence": [
+      {"changes": ["experts.by_rank"], "timed": "decode", "model": "Nemotron 3.5 Super VL 120B", "bits": 4, "device": "Mac M4 Max", "path": "webgpu", "runtime": "0.21.0", "before": 5.751, "after": 5.604, "unit": "ms",
+       "mark": "measured", "recounted": true, "source_kind": "own_timing", "date": "2026-12-26", "source": "A file with 11 of the 88 layers, 22 of 512 experts chosen: 0.148 +- 0.009 ms less for a token. Prompt graphs unchanged."},
+      {"changes": ["experts.by_rank"], "timed": "decode", "model": "Qwen3.8-Flash-Next 180B", "bits": 4, "device": "Mac M4 Max", "path": "webgpu", "runtime": "0.21.0", "before": 3.604, "after": 3.565, "unit": "ms",
+       "mark": "measured", "recounted": true, "source_kind": "own_timing", "date": "2026-12-27", "source": "A file with 4 of the 48 layers, 10 of 512 experts chosen: 0.039 +- 0.016 ms less for a token. Prompt graphs unchanged."}]},
+    {"id": "router.with_gate", "where": "both", "status": "switch", "applies": {}, "does": "Round the dense gate into one more row of the router.",
+     "why": "The GPU runs a separate one-row float product on one thread.", "proofs": ["weights", "kernels", "logits", "answers"],
+     "pitfalls": ["The gate changes by INT8 rounding. Not timed alone."], "evidence": []},
+    {"id": "experts.awake", "where": "prompt", "status": "switch", "applies": {"min_expert_gib": 40}, "does": "Touch earlier expert tables during a long prompt with a single zero row.",
+     "why": "Above this size a prompt can take longer than the 1.2 to 2.3 seconds macOS keeps idle weights, leaving the answer waiting for them.",
+     "pitfalls": ["Touching future layers added about a second after a rest. Every fourth layer slowed the Scout prompt from 268.0 to 264.7 tok/s (answer 31.49 to 33.90).",
+      "Answers of Mistral Small 4 119B went from 65.98 to 68.00 tok/s, of gpt-oss-120b from 87.59 to 89.01, their prompts were as fast as before."],
+     "proofs": ["awake", "weights", "kernels", "logits", "control", "limits", "answers"], "evidence": [
+      {"changes": ["experts.awake"], "timed": "decode", "model": "Nemotron 3.5 Super VL 120B", "bits": 4, "device": "Mac M4 Max 128 GB", "path": "webgpu", "runtime": "0.21.0", "before": 32.19, "after": 34.96, "unit": "tok/s",
+       "mark": "measured", "recounted": true, "source_kind": "own_timing", "date": "2026-12-27", "source": "Whole files in succession, 1024 prompt and 256 answer tokens, a chain every 4 expert layers."},
+      {"changes": ["experts.awake"], "timed": "prompt", "model": "Nemotron 3.5 Super VL 120B", "bits": 4, "device": "Mac M4 Max 128 GB", "path": "webgpu", "runtime": "0.21.0", "before": 340.5, "after": 340.8, "unit": "tok/s",
+       "mark": "measured", "recounted": true, "source_kind": "own_timing", "date": "2026-12-27", "source": "Whole files in succession, 1024 prompt and 256 answer tokens, a chain every 4 expert layers."},
+      {"changes": ["experts.awake"], "timed": "decode", "model": "Qwen3.8-Flash-Next 180B", "bits": 4, "device": "Mac M4 Max 128 GB", "path": "webgpu", "runtime": "0.21.0", "before": 48.34, "after": 50.49, "unit": "tok/s",
+       "mark": "measured", "recounted": true, "source_kind": "own_timing", "date": "2026-12-27", "source": "Whole files in succession, 1024 prompt and 256 answer tokens, a chain every 8 expert layers."},
+      {"changes": ["experts.awake"], "timed": "prompt", "model": "Qwen3.8-Flash-Next 180B", "bits": 4, "device": "Mac M4 Max 128 GB", "path": "webgpu", "runtime": "0.21.0", "before": 636.2, "after": 637.8, "unit": "tok/s",
+       "mark": "measured", "recounted": true, "source_kind": "own_timing", "date": "2026-12-27", "source": "Whole files in succession, 1024 prompt and 256 answer tokens, a chain every 8 expert layers."}]},
     {"id": "experts.with_dense", "where": "both", "status": "switch", "applies": {"dense_pieces": [1, 4]}, "does": "Put the dense part last in the expert tables.",
      "why": "One operator runs every dense piece alongside the chosen experts. The router makes the same choices.", "proofs": ["weights", "kernels", "logits", "answers"],
      "evidence": [], "pitfalls": ["Prompts can get slower. Time a prompt as well as a reply before you keep this form."]},
-    {
-      "id": "feed_forward.joined", "where": "both",
+    {"id": "feed_forward.joined", "where": "both",
       "does": "gate and up come from one matrix product, and `odml.swiglu` does the split, the activation and the product behind it.",
       "status": "default", "applies": {},
       "why": "One wide product in place of two, and one kernel in place of the small operators behind them.",
@@ -165,11 +224,8 @@
       "pitfalls": [
         "Joined without `odml.swiglu`, the small operators behind the product stay.",
         "The operator takes its activation by name and knows one GELU, the tanh form. Every other name is taken as SiLU, without an error (LiteRT, glu_parser.cc; read in the source, not run). A CPU does not show it. So keep a gate with the exact GELU as two matrices."
-      ],
-      "proofs": ["weights", "logits", "control", "gpu_answers_equal", "gpu_faster_in_one_series", "answers", "kernels"]
-    },
-    {
-      "id": "cache.operator", "where": "both",
+      ], "proofs": ["weights", "logits", "control", "gpu_answers_equal", "gpu_faster_in_one_series", "answers", "kernels"]},
+    {"id": "cache.operator", "where": "both",
       "does": "`odml.cache_update` writes the new key and value into the cache in place.",
       "status": "default", "applies": {},
       "why": "The plain form copies the whole cache for every token; in place only the new slot is written, and attention reads the used slots only.",
@@ -181,9 +237,7 @@
         "A window needs either a ring cache with a mask input of its own (`local_mask`), or the window in the mask over the full cache. With the second, the causal flag of the attention operator has to be off in the layers with the window: with the flag on, a GPU can leave the mask out, and the window with it. A `local_mask` input also keeps the runtime from starting the next step on the GPU, unless it can tell that the graph has dropped both masks (input.tokens).",
         "A CPU runs the body stored inside a composite operator, a GPU goes by the operator's attributes. So the answers of a CPU say nothing about the attributes; the line `kernels` of the command `test` compares the two.",
         "A model with a sliding window (Olmo 3: 4,096 tokens) needs the window in the graph as soon as the cache is longer than the window."
-      ],
-      "proofs": ["weights", "logits", "control", "gpu_answers_equal", "gpu_faster_in_one_series", "kernels", "answers"]
-    },
+      ], "proofs": ["weights", "logits", "control", "gpu_answers_equal", "gpu_faster_in_one_series", "kernels", "answers"]},
     {
       "id": "attention.one_operator", "where": "prompt",
       "does": "`odml.sdpa_transposed` computes the scores, the mask, the softmax and the weighted sum in one operator.",
@@ -325,11 +379,9 @@
       "pitfalls": [],
       "proofs": []
     },
-    {
-      "id": "input.tokens", "where": "decode",
+    {"id": "input.tokens", "where": "decode",
       "does": "Decode looks up a token id with EMBEDDING_LOOKUP. The model command already writes this lookup.",
-      "status": "switch",
-      "applies": {},
+      "status": "switch", "applies": {},
       "why": "With the table inside, the runtime can build the next step from a token that is still on the GPU; with the table outside, every token goes through the CPU first. It is not chosen by itself, because the checks of this tool do not show whether the answers stay as good (see the first pitfall). On a phone it also costs opening time and memory where the table is a matrix of its own.",
       "evidence": [
         {"changes": ["input.tokens"], "timed": "decode", "model": "Granite 4.2 8B", "bits": 4, "device": "Mac M4 Max", "path": "webgpu", "runtime": "0.21.0", "before": 62.24, "after": 66.19, "unit": "tok/s", "mark": "measured", "recounted": true, "source_kind": "own_timing", "source": "the published int4 file against the published decode-lookup file, the same weights, decode takes the token id and looks the embedding up in its own graph; decode, second series 62.23 to 66.14", "date": "2026-12-20"},
@@ -351,14 +403,10 @@
         "On a PowerVR or a Mali GPU the delegate does not convert weights on the GPU (read in its source): the CPU packs every shared quantized weight when the file opens, and with this form the token table is one more. With the caches on, which is the default, a later start can read the packed weights back.",
         "Where the table and the head hold the same numbers, the tool stores them once, and the file does not grow. A GPU makes one tensor of two that share their bytes and reads the second with the scales of the first (read in the source of LiteRT). So type, axis, blocks, scales and zero points must be the same, or one of the two is wrong without any error; the tool stores the two apart where they differ.",
         "On a Galaxy S26 (Adreno) a file with the table inside opened later, also when the runtime found its program cache, and the largest process memory was higher. It was timed with the cache on only."
-      ],
-      "proofs": ["weights", "logits", "gpu_answers_equal", "gpu_faster_in_one_series", "phone_timing", "answers"]
-    },
-    {
-      "id": "activations.fp16", "where": "both",
+      ], "proofs": ["weights", "logits", "gpu_answers_equal", "gpu_faster_in_one_series", "phone_timing", "answers"]},
+    {"id": "activations.fp16", "where": "both",
       "does": "The head of the file asks the GPU to compute in 16-bit floats (`prefer_activation_type` \"fp16\" in the decoder's section). Weight scales that are too small for 16 bits are stored 2^k times as large, and the graph undoes that change with a multiplication.",
-      "status": "switch",
-      "applies": {},
+      "status": "switch", "applies": {},
       "why": "A file that says \"fp32\" makes a GPU compute everything in 32-bit floats; a file without the mark is computed in 16 bits where the GPU has them (read in the source). On a Mac with WebGPU a file that says \"fp32\" is slower. Marked \"fp16\" instead, Qwen3.5-9B, with its body in 4 bits and its token table and output matrix in 8, gained 14 percent in the prompt and 6 percent in the reply; Qwen3.5-4B at 8 bits gained 16 percent in the prompt, with the cut of the prompt's end in it, and 1 percent in the reply. The process needed 5 to 11 percent less memory.",
       "evidence": [
         {"changes": ["activations.fp16"], "timed": "decode", "model": "Qwen3.5-9B", "bits": 4, "device": "Mac M5 Max", "path": "webgpu", "runtime": "0.21.0", "before": 76.08, "after": 80.55, "unit": "tok/s", "mark": "measured", "recounted": true, "source_kind": "own_timing", "source": "the fast file that this tool makes from Qwen3.5-9B_mixed_int4_gpu_composite_v0200.litertlm, which asks for 32-bit floats, against the one that it makes with --form activations.fp16; decode; 6 launches of each file in the order old new new old; cache 4,099 places; both files gave the same replies to 29 questions", "date": "2026-12-25"},
@@ -375,14 +423,10 @@
         "In 16 bits only values of the type float32 are held in 16 bits: positions that go in as integers stay integers, and both joined rotation operators compute their angles in 32 bits. A position that is held in a 16-bit float before that is not mended by it (rope.cc, qkv_norm_rope_kernel.cc; read in the source, not run).",
         "Two right files can word a free answer differently when one computes in 16 bits and the other in 32, also when a set of questions gets the same replies from both. So say \"the same replies to these questions\", not \"the same answers\".",
         "A weight scale below 2^-14 is raised to that number when a GPU computes in 16 bits (LiteRT, shared_memory_manager.cc), so every result of its row comes out too large. This tool stores the scales of such a matrix 2^k times as large, with the smallest k that is enough. It divides the result of a lookup by 2^k, but the input of a matrix product, because nobody knows how large the result of a product gets, and 16 bits end at 65,504. The table of the words of Qwen3.5-9B has 271 such rows and needs k = 17; the matrix products of most models needed k = 1 or 2, those of G9v3-3B k = 5. Dividing the input by more than 16 can lose too many small values. Where a product needs exactly 32 and has one scale a row, the tool raises only the small row scales and divides those results by their own factors. Otherwise it refuses. Check the larger intermediate results for overflow on the target GPU."
-      ],
-      "proofs": ["weights", "answers", "gpu_answers_equal", "long_prompt_copy", "phone_timing", "gpu_task_score_pair"]
-    },
-    {
-      "id": "activations.fp16_fp32_accum", "where": "both",
+      ], "proofs": ["weights", "answers", "gpu_answers_equal", "long_prompt_copy", "phone_timing", "gpu_task_score_pair"]},
+    {"id": "activations.fp16_fp32_accum", "where": "both",
       "does": "The head of the file asks the GPU for 16-bit tensors and for matrix products that add up in 32 bits (prefer_activation_type \"fp16_fp32_accum\" in the decoder's section). Small weight scales are treated as in activations.fp16.",
-      "status": "switch",
-      "applies": {},
+      "status": "switch", "applies": {},
       "why": "For a model that loses right answers in plain 16 bits. Ask a GPU in this order: activations.fp16 first; where it fails a question that the 32-bit file gets right, this form; where that fails too, stay with 32 bits.",
       "evidence": [
         {"changes": ["activations.fp16_fp32_accum"], "timed": "decode", "model": "Qwen3.5-9B", "bits": 4, "device": "Mac M5 Max", "path": "webgpu", "runtime": "0.21.0", "before": 76.09, "after": 80.7, "unit": "tok/s", "mark": "measured", "recounted": true, "source_kind": "own_timing", "source": "two files that this tool wrote from the published one, alike but for this form: 32-bit floats (sha256 faade077) and 16-bit values with 32-bit sums (11398cf4); 1,024 tokens of prompt and 256 of reply, room for 4,096, six launches of each in three blocks; 1.061; highest memory 7,619 to 6,757 MiB", "date": "2026-12-26"},
@@ -393,14 +437,10 @@
         "A CPU does not read the note, so only a GPU shows whether the answers stay right. Ask the questions that plain 16 bits got wrong again.",
         "The lines of this entry are from one model on one Mac, Qwen3.5-9B: a reply kept the whole gain of plain 16 bits and a prompt lost it; plain 16 bits was timed in another run. So where the answers hold in plain 16 bits, try activations.fp16 first. The form was not timed on a phone.",
         "It mends a sum inside a matrix product that grows beyond 16 bits. It does not mend a stored number above 65,504, a whole number above 2,048 held in a float, or the product of two 16-bit numbers in a plain operator. Read in the source, not run."
-      ],
-      "proofs": ["weights", "logits", "control", "answers", "gpu_answers_equal"]
-    },
-    {
-      "id": "end.cache", "where": "prompt",
+      ], "proofs": ["weights", "logits", "control", "answers", "gpu_answers_equal"]},
+    {"id": "end.cache", "where": "prompt",
       "does": "The prompt graphs return the cache only: the scores of the last position, and every operator that only feeds them, are left out.",
-      "status": "default",
-      "applies": {},
+      "status": "default", "applies": {},
       "why": "The runtime samples from `decode` and never reads the scores of a prompt graph, so the last layer's attention output and feed-forward, the last norm and the product with the vocabulary are computed for nothing in every prompt call.",
       "evidence": [
         {"changes": ["attention.two_products", "end.cache"], "timed": "prompt", "model": "MiniCPM5-2B", "bits": 4, "device": "Mac M4 Max", "path": "webgpu", "runtime": "0.21.0", "before": 3042.2, "after": 3108.2, "unit": "tok/s", "mark": "measured", "recounted": true, "source_kind": "own_timing", "source": "the published fast file against the file that this tool wrote from it in one command, 2 % of the multiplications of a prompt by `look`; prompt tok/s at 1,024 tokens, six launches a file in three blocks (1.037, 1.022, 1.026); the prompt graphs of the tool's file end at the last write into the cache (597 operators against 604, by the runtime's own count) and keep the attention of the prompt as it was; the Mac was not idle during these launches; cache 4,096 places", "date": "2026-12-23"},
@@ -418,14 +458,10 @@
         "A comparison that runs the two files covers only the graphs that a question calls: with prompt graphs of 1,024 down to 8 tokens, ten questions never called those of 256, 128 and 64. That every scale of every graph is unchanged is shown by comparing the tables of the two files.",
         "A prompt graph may write a state in place and give it no output. Do not cut an operator that reads a cache input which is no output of the same graph: every comparison on a CPU passes without it, and a GPU may need it.",
         "A file that is edited in place can come out smaller although no weight changed: the file of Qwen3.5-0.8B with 8 bits lost about 90 MB, all of it in the graphs, because the old file repeats the scales and zero points of every matrix in each of its 12 graphs and the tool stores them once."
-      ],
-      "proofs": ["weights", "cache_bit_equal", "logits", "control", "answers", "gpu_answers_equal", "gpu_faster_in_one_series"]
-    },
-    {
-      "id": "prompt.lengths", "where": "prompt",
+      ], "proofs": ["weights", "cache_bit_equal", "logits", "control", "answers", "gpu_answers_equal", "gpu_faster_in_one_series"]},
+    {"id": "prompt.lengths", "where": "prompt",
       "does": "A file that is written from the original model gets prompt graphs of 16, 64, 128 and 1,024 tokens at once. A file that has prompt graphs keeps them. A file whose longest prompt graph takes 128 tokens gets graphs of 16, 64 and 512 tokens; a file whose longest takes 256 or more gets only the short ones that it lacks. A graph of 512 or 1,024 tokens is written only where the cache has more than 1,024 places. The reply graph for one token stays as it is.",
-      "status": "default",
-      "applies": {},
+      "status": "default", "applies": {},
       "why": "The runtime runs a prompt as calls of these graphs. On a GPU, with r tokens left it takes the smallest graph that holds r if r fills at least half of it, else whole calls of the largest graph that is not longer than r, and at the shortest graph that one whatever r is; a graph that is longer than the places left in the cache is passed over (LiteRT-LM 0.21.0, runtime/executor/litert_compiled_model_executor_utils.cc and llm_litert_compiled_model_executor.cc; read in the source). A call costs its fixed part whatever it holds, so a short prompt in a large graph pays for rows it does not have: with graphs of 128 and 1,024 every prompt up to 100 tokens takes 61 ms to the first piece of the reply (MiniCPM5-2B at 4 bits on a Mac GPU), with these four 20 ms at 5 tokens and 31 ms at 20.",
       "evidence": [
         {"changes": ["prompt.lengths"], "timed": "prompt", "model": "MiniCPM5-2B", "bits": 4, "device": "Mac M4 Max", "path": "webgpu", "runtime": "0.21.0", "before": 60.85, "after": 20.0, "unit": "ms", "mark": "measured", "recounted": true, "source_kind": "own_timing", "source": "the same weights and the same reply graph with prompt graphs of 128 and 1,024 tokens, against prompt graphs of 16, 64, 128 and 1,024; a prompt of 5 tokens; the runtime's prompt time plus one reply step; two launches a file in turn, the median of three passes in each; a rough guide; cache 2,048 places", "date": "2026-12-24"},
@@ -451,14 +487,10 @@
         "Above the longest graph a length in between can hurt: with graphs of 128, 1,024 and 1,536 a prompt of 2,048 tokens runs as 1,536 and a half-filled 1,024, where 128 and 1,024 make two full calls. For long prompts add a graph of twice the longest first. This follows from the rule of the runtime and is not timed.",
         "The longest prompt graph times the length of the cache must not be above 2,147,483,647 where the attention operator takes a mask with a number for each prompt row and each place of the cache: the GPU delegate refuses a larger tensor (LiteRT, qsa_parser_utils.h; read in the source). With a graph of 2,048 tokens the cache must be shorter than 1,048,576 places.",
         "On a CPU, `:nocache` turns off the weight cache. MiniCPM5-2B at 4 bits used 5.4 GB with two prompt graphs, 7.6 GB with four and 9.9 GB with six. With the cache it used 2.1 to 2.2 GB in all three cases. Separate packed weights for each graph could explain the difference."
-      ],
-      "proofs": ["weights", "cache_bit_equal", "logits", "control", "answers", "gpu_answers_equal", "gpu_faster_in_one_series"]
-    },
-    {
-      "id": "linear_attention.block", "where": "both",
+      ], "proofs": ["weights", "cache_bit_equal", "logits", "control", "answers", "gpu_answers_equal", "gpu_faster_in_one_series"]},
+    {"id": "linear_attention.block", "where": "both",
       "does": "A layer with linear attention that is spelled out (`gated_delta_update` with ordinary operators around it) becomes the one composite `odml.gated_delta_block`. Its body is the old operators in their order, and the three small matrices z, b and a become one.",
-      "status": "default",
-      "applies": {},
+      "status": "default", "applies": {},
       "why": "A GPU computes the step of such a layer in kernels of its own (one for a token, three for a prompt) in place of about 33 operators a layer: Qwen3.5-0.8B with 18 such layers goes from 955 to 359 operators in decode. The converter writes this form itself (the published Qwen3.5-4B file of the same kind has it). Timed with Qwen3.5-0.8B against the spelled-out form: faster on the GPU of an Apple M5 Max, in decode and in the prompt graphs, and faster in decode on a Galaxy S26 (Adreno). Where the rest of such a model is spelled out too, the whole decoder is written anew: the published 8-bit file of Qwen3.5-0.8B goes from 2,124 to 444 operators for a token and answered 1.99 times as fast on a Mac GPU.",
       "evidence": [
         {"changes": ["linear_attention.block"], "timed": "decode", "model": "Qwen3.5-0.8B", "bits": 8, "device": "Mac M5 Max", "path": "webgpu", "runtime": "0.21.0", "before": 325.12, "after": 421.34, "unit": "tok/s", "mark": "measured", "recounted": true, "source_kind": "own_timing", "source": "the published file with the ends of its prompt graphs cut, against the same file with its 18 layers of linear attention as blocks; the two graphs differ in these layers only; decode, 1,024 prompt and 256 reply tokens; six launches a file in three blocks; cache 2,048 places", "date": "2026-12-24"},
@@ -478,13 +510,9 @@
         "The difference in process memory between the blocks and the spelled-out form was within the spread of the launches. The comparison gives no clear memory gain.",
         "The published Qwen3.5-4B file with the composite runs on a PowerVR phone. The composite has yet to be compared with the spelled-out form on PowerVR or Mali.",
         "On a software GPU (llvmpipe on Linux), files of Xiaomi-OCR-0 and of Qwen3.5-0.8B at 8 bits with the composite crashed while the runtime opened them. The file of Xiaomi-OCR-0 without the composite crashed there too, so the composite alone is not the reason; the reason is not known. In Qwen3.5-0.8B the composite runs on the GPU of a Mac and of a Galaxy S26."
-      ],
-      "proofs": ["weights", "cache_bit_equal", "logits", "control", "answers", "gpu_answers_equal", "gpu_faster_in_one_series"]
-    },
-    {
-      "id": "norm.one_operator", "where": "both",
-      "status": "default",
-      "applies": {"paths": ["webgpu", "metal", "opencl"]},
+      ], "proofs": ["weights", "cache_bit_equal", "logits", "control", "answers", "gpu_answers_equal", "gpu_faster_in_one_series"]},
+    {"id": "norm.one_operator", "where": "both",
+      "status": "default", "applies": {"paths": ["webgpu", "metal", "opencl"]},
       "does": "An RMS norm spelled out as the square, its mean over the last axis, plus a small constant (epsilon), the reciprocal root, times the input and times the gain becomes one odml.rms_norm operator with the six or seven old operators as its body.",
       "why": "A GPU dispatches fewer operators. The reply graph of LFM2.5-VL-450M goes from 360 to 195 operators. The kernel source shows that it adds up the squares in 32 bits.",
       "evidence": [
@@ -495,106 +523,71 @@
         "A square that is written out as an operator of its own overflows in 16 bits where an input is above 255.9.",
         "The gain depends on how many norms a token passes and on how small the model is. It was timed on one model, with text only, on one Mac, and on no phone.",
         "A GPU never reads the body of the operator. A CPU can run it, so the tool tests the body against the formula."
-      ],
-      "proofs": ["weights", "kernels", "cache_bit_equal", "logits", "answers"]
-    },
-    {
-      "id": "file.shared_int32_lists", "where": "both",
+      ], "proofs": ["weights", "kernels", "cache_bit_equal", "logits", "answers"]},
+    {"id": "file.shared_int32_lists", "where": "both",
       "does": "Equal lists of 32-bit integers are stored once in the file: the shape of a tensor, the inputs and the outputs of an operator.",
-      "status": "rejected",
-      "applies": {},
+      "status": "rejected", "applies": {},
       "why": "Where the runtime finds a placeholder (a prime from 11 on in one of the signature dimensions it checks, standing for the cache length or for a prompt length), it writes the chosen length over it, and over every multiple of it, in the loaded file: in the shapes of tensors, in integer inputs of some operators and in the integer attributes of `odml.cache_update` (LiteRT, litert/runtime/magic_number_utils.cc; LiteRT-LM 0.21.0, runtime/executor/magic_number_configs_helper.cc; read in the source). It builds the graph from the same bytes, so an operator whose list of inputs or outputs shares its bytes with such a shape points at another tensor. Shown on a CPU with release 0.21.0 on a small random decoder with a prompt length of 53: after an edit in place the file with shared lists answered none of 8 questions (`Input tensor 53 lacks data`), and written anew it could not be opened; the same files with every list of 32-bit integers stored on its own answered all 8.",
-      "evidence": [],
-      "pitfalls": [
+      "evidence": [], "pitfalls": [
         "No check that only reads the graph sees it, and the caches, weights, kernels and scores compared equal: only an answer of the runtime showed it. Count in the written file that no shape shares its list with anything that is not a shape.",
         "It needs a coincidence, so many files pass before one breaks: a graph with more than 4,099 tensors, or a prompt length that is a prime.",
         "A test that looks only for the placeholder itself misses shapes that hold a multiple of it: test every number n of a shared list with n % p == 0.",
         "Lists of scales and zero points may be stored once: the runtime does not write into them, and that sharing alone is what makes a rewritten file smaller."
-      ],
-      "proofs": []
-    },
-    {
-      "id": "attention.window", "where": "both",
+      ], "proofs": []},
+    {"id": "attention.window", "where": "both",
       "does": "Some layers of a model read only the last N places, N being the model's own number. The graph makes their mask from the position in whole numbers (a place is seen when its number is greater than the position less N), joins it to the runtime's mask once for each graph, and all layers with a window share it. Their attention operator says that it is not causal; the other layers keep theirs. The cache keeps all its places in every layer.",
-      "status": "model",
-      "applies": {},
+      "status": "model", "applies": {},
       "why": "A layer with a window that is written without it is another model as soon as a text is longer than the window. Olmo-3-7B-Think (24 of its 32 layers have a window of 4,096) at 4 bits with 8,192 places: a prompt of 5,984 tokens with one fact at token 675 and one at 5,221 named both facts rightly, and 233 of its first 250 words were the words of the original model in 32-bit floats (scores 0.071 apart on average); the same file written without its window gave no answer (scores 9.27 apart). Released runtime 0.21.0 on a CPU, 2026-12-24.",
-      "evidence": [],
-      "pitfalls": [
+      "evidence": [], "pitfalls": [
         "No GPU has run a graph with a window yet, and nothing was timed. The proof is a run on a CPU.",
         "Keep the causal flag off in layers with a window. A fused GPU kernel can drop a mask of true and false, and the window with it, when the flag is on. This path also needs `param_tensor`, the cache operator's layout and a shape the kernel takes.",
         "A model with a sliding window (4,096 tokens for Olmo 3) needs the window in the graph as soon as the cache is longer than the window.",
         "An old graph may hide the places outside the window by adding -10,000 to their scores, and a real score can lie below that. A mask of true and false does not cure it everywhere: a GPU that takes the operator apart puts -10,000 in the place of a hidden score, and YNNPACK on a CPU adds -10,000 to it. The fused kernels of a GPU hide with a number that no real score reaches."
-      ],
-      "proofs": ["weights", "kernels", "logits", "control", "answers", "long_prompt_copy"]
-    },
-    {
-      "id": "rotation.by_layer", "where": "both",
+      ], "proofs": ["weights", "kernels", "logits", "control", "answers", "long_prompt_copy"]},
+    {"id": "rotation.by_layer", "where": "both",
       "does": "Some layers of a model turn their heads by a row of frequencies of their own, beside the one base (theta) of the other layers. Those layers are turned with a table of cosine and sine; the others keep the rotation operator.",
-      "status": "model",
-      "applies": {},
+      "status": "model", "applies": {},
       "why": "The rotation operators of a GPU make their frequencies from two timescales by one formula and take no list of frequencies (LiteRT, rope_parser.cc; ML Drift, kernels/rope.cc; read in the source), so a layer whose frequencies do not follow that formula cannot use them, and written with the other layers' base it is another model. Olmo-3-7B-Think has such a second rotation in 8 of its 32 layers (the 24 others have the window); its record is the one of attention.window.",
-      "evidence": [],
-      "pitfalls": [
+      "evidence": [], "pitfalls": [
         "The tool writes up to two rows of frequencies. At least one must follow exactly from a base. The tool refuses a model outside those limits.",
         "Olmo 3 uses a second frequency row that turns the same share of a head. The tool can also write layers that turn different shares, but check them against the original. This case has yet to be shown on a named model.",
         "No GPU has run this file, and nothing was timed. Whether a layer that is turned with a table is slower than one turned by the operator is not known."
-      ],
-      "proofs": ["weights", "kernels", "logits", "control", "answers", "long_prompt_copy"]
-    },
-    {
-      "id": "norm.mean_first", "where": "both",
+      ], "proofs": ["weights", "kernels", "logits", "control", "answers", "long_prompt_copy"]},
+    {"id": "norm.mean_first", "where": "both",
       "does": "A norm that takes the mean away first (LayerNorm) stands in the graph as eight ordinary operators in this order: MEAN, SUB, MUL of the difference by itself, MEAN, ADD of epsilon, RSQRT, MUL by the difference, MUL by the gain; an ADD of the bias follows where the model has one. Both means run over the last axis alone and keep it with size one.",
-      "status": "model",
-      "applies": {},
+      "status": "model", "applies": {},
       "why": "North-Micro-Vision-Instruct has this norm for every norm of the hidden state. Written this way a GPU makes one kernel of the first seven operators by itself, and that kernel adds up the values and their squares in 32 bits even in a run in 16 bits (ML Drift, common/kernels/mean_stddev_normalization_parser.cc, mean_stddev_normalization.cc; read in the source). The delegate first turns the MUL of a tensor by itself into SQUARE, which is what the match looks for (LiteRT, ml_drift_delegate/tflite/model_builder.cc; read in the source). The file written by the tool gave the public file's words and scores to the last bit on a CPU for 330 steps of ten questions, four with a picture.",
-      "evidence": [],
-      "pitfalls": [
+      "evidence": [], "pitfalls": [
         "A GPU joins the seven operators only when nothing stands between them and nothing else reads what lies between: both MEANs run over the last axis alone and keep it, epsilon is a constant of one number, and the difference is read by the square and by the MUL behind RSQRT alone. A RESHAPE between ADD and RSQRT is enough to lose the match.",
         "A RESHAPE leaves 84 norms unjoined in the published prompt graphs. In 16 bits, squaring a number from 256 on then gives infinity. In an eight-layer test on a software GPU, the best token matched 4 of 8 times with the published graph and 8 of 8 with the joined form. In 32 bits the mean errors were 2 to 3e-06.",
         "The published file asks for `fp32_fp16`, which LiteRT-LM 0.21.0 runs in 32 bits unless the activation type is overridden. A file that asks for 16 bits needs the joined form.",
         "The joined kernel computes variance in one pass as the mean of the squares less the square of the mean, with 32-bit sums. This can change the last bit. The kernel applies gain and bias afterward in the type of the run.",
         "litert-torch writes the norm as `odml.group_norm` with one group. The delegate gives it to the same kernel with gain and bias inside. This tool writes eight operators. The composite has yet to be tried here.",
         "No real GPU has run the file, and nothing was timed, so no speed is claimed for this part."
-      ],
-      "proofs": ["weights", "kernels", "logits", "control", "limits", "answers"]
-    },
-    {
-      "id": "layer.side_by_side", "where": "both",
+      ], "proofs": ["weights", "kernels", "logits", "control", "limits", "answers"]},
+    {"id": "layer.side_by_side", "where": "both",
       "does": "Attention and feed-forward stand side by side behind one norm: the layer computes x + attention(norm(x)) + feed_forward(norm(x)). The graph holds one norm a layer; the joined matrix of q, k and v and the joined matrix of gate and up both read it, and the two additions stand in the order of the old file.",
-      "status": "model",
-      "applies": {},
+      "status": "model", "applies": {},
       "why": "North-Micro-Vision-Instruct is built this way. A graph that gives feed-forward a norm of its own, or the sum after attention, is another model. The exporter of the runtime's makers knows the same two shapes of a layer: side by side behind one norm, or in a row with a fresh norm after attention (litert-torch, generative/layers/attention.py; read in the source).",
-      "evidence": [],
-      "pitfalls": [
+      "evidence": [], "pitfalls": [
         "Keep the two additions in the order of the old file. In 16 bits a different grouping can round differently. This follows from the arithmetic and has yet to be measured.",
         "Two operators can read the norm and still let the kernel apply its gain before the fork. The fork only prevents folding the gain into the weights of the following matrix. That folding applies to weights that are not quantized.",
         "Nothing was timed for this part by itself, and no real GPU has run the file."
-      ],
-      "proofs": ["weights", "kernels", "logits", "control", "limits", "answers"]
-    },
-    {
-      "id": "head.int4", "where": "both",
+      ], "proofs": ["weights", "kernels", "logits", "control", "limits", "answers"]},
+    {"id": "head.int4", "where": "both",
       "does": "Reads the original output matrix and stores it in four bits, sharing it with the token table when both hold the same numbers.",
-      "status": "switch",
-      "applies": {},
+      "status": "switch", "applies": {},
       "why": "Every reply token reads the whole output matrix. Behind a 4-bit body a matrix of eight bits is a large part of that. Four bits per weight and one 16-bit scale per 32 weights come to 4.5 bits, so the matrix has 56 percent of its bytes left. How much of a whole token that saves depends on the model: the matrix is a larger part of a small one (computed, not timed).",
-      "evidence": [],
-      "pitfalls": [
+      "evidence": [], "pitfalls": [
         "These are no longer the published weights. Answers can change even when every rounding error is at most half a step.",
         "Use the original checkpoint of this exact model. A different revision may have the same shape.",
         "The runtime must support blockwise INT4 in FULLY_CONNECTED and, for a shared table, EMBEDDING_LOOKUP with FLOAT16 scales.",
         "When the output matrix and the token table are one tensor, both go to four bits. With --keep-table the token table stays at eight bits as a table of its own; the file then grows by the 4-bit matrix.",
         "Score the new file beside the old one before use: the mean log probability per token on a CPU over 40 texts or more, new minus old. Not every model holds. Where the whole 95 percent range does not lie above -0.02, try --keep-table; where that does not hold either, do not use this form. Right answers and GPUs need checks of their own."
-      ],
-      "proofs": ["weights", "kernels", "logits", "control", "limits", "answers"]
-    },
-    {
-      "id": "weights.by_text", "where": "both",
-      "status": "model",
-      "applies": {},
-      "evidence": [],
-      "does": "Each matrix is rounded to 4 bits with its inputs on sample text in view. The whole numbers are chosen so that the product with those inputs changes little, one weight after the other, each choice taking up the error of the ones before it. Plain rounding takes every weight to its nearest step by itself. Only the command model writes it, with --bits 4 --rounding text; the default stays plain. In the layers one scale serves 128 weights, or 64 or 32 where a width does not divide; in the output matrix and the token table it serves 32 (--output-scales). fit, row and mixed are switches. fit takes 128, 64 or 32 matrix by matrix, for the large GPU of a Mac; it rests on timings of MiniCPM5-2B, 2,048 wide, on one Mac, an M5 Max with 40 GPU cores.",
+      ], "proofs": ["weights", "kernels", "logits", "control", "limits", "answers"]},
+    {"id": "weights.by_text", "where": "both",
+      "status": "model", "applies": {},
+      "evidence": [], "does": "Each matrix is rounded to 4 bits with its inputs on sample text in view. The whole numbers are chosen so that the product with those inputs changes little, one weight after the other, each choice taking up the error of the ones before it. Plain rounding takes every weight to its nearest step by itself. Only the command model writes it, with --bits 4 --rounding text; the default stays plain. In the layers one scale serves 128 weights, or 64 or 32 where a width does not divide; in the output matrix and the token table it serves 32 (--output-scales). fit, row and mixed are switches. fit takes 128, 64 or 32 matrix by matrix, for the large GPU of a Mac; it rests on timings of MiniCPM5-2B, 2,048 wide, on one Mac, an M5 Max with 40 GPU cores.",
       "why": "A weight rounded by itself stays close, but the errors of a row add up in the product. With the inputs in view they are made to cancel. That can pay for fewer scales: one scale serves 128 weights in place of 32, and the file is smaller.",
       "pitfalls": [
         "With one scale a row, and with `mixed`, a model can fall behind in single languages while its scores in English hold, and a mean over the kinds of text can hide it. One scale for 128 weights is the default in the layers because it makes the file smaller, and the smaller file can read text worse than the one it replaces. LANGUAGES.md, beside this tool's README, shows such a case. The two files there differ in more than the scales. Score every language of the model's card by itself, on pieces that the rounding has not read, before such a file replaces another (pieces, read, compare).",
@@ -602,8 +595,6 @@
         "The sample text has to be long against the widest matrix. With fewer tokens read than that matrix has inputs, the rounding fits its sample, and on other text such a matrix can lose more than plain rounding does. The tool prints the tokens read beside the inputs of the widest matrix and warns when the text is shorter than four times that width. It also trusts a short text less: to the diagonal of the input sums of each matrix it adds (4 x inputs / tokens)^2 of their mean, held between 0.1 and 1.",
         "The check `texts` reads up to 43 short texts with the numbers of the file, in this tool's own decoder. A file that breaks in one piece of a hundred, spread at random, passes it two times in three. Before you publish a file, read 340 unseen pieces or more through it beside a reference file, on the runtime and the kind of machine it is meant for: none lost in n pieces drawn at random only says, at 95 percent, that fewer than about 3 in n are lost. Both files have to read the same token ids: compare the ids, not the texts. LiteRT-LM 0.21.0 puts the start token that the file names in front of the first text by itself, also with the prompt template switched off. A text that begins with that token is then read with two; the scores can fall, and a sound file can look broken in single pieces.",
         "These are no longer the published weights rounded one by one, so a line that asks whether the new file finds the same words as likely as a plain one says nothing here. Scores by kind and the count of broken pieces say whether a file reads text as its reference does. Right answers, the copying of long texts and speed have to be tested apart."
-      ],
-      "proofs": ["weights", "kernels", "logits", "control", "limits", "products", "texts", "answers"]
-    }
+      ], "proofs": ["weights", "kernels", "logits", "control", "limits", "products", "texts", "answers"]}
   ]
 }

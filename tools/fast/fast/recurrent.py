@@ -17,6 +17,11 @@ class ProofError(Refused):
     """Keep the explanation from the whole decoder if the edit in place also fails."""
 
 
+class NeedsOriginal(ProofError):
+    """A decoder of this tool whose state update cannot be rebuilt from the file alone."""
+    front = ""
+
+
 class ByName(Refused):
     """The whole decoder is only written when its form is asked for by name. An edit in place comes first."""
 
@@ -87,6 +92,9 @@ def time_bias(flow, steps, heads):
 
 def sliced_filter(flow, steps, history, width):
     """Match the four filter slices to the three old rows and the new projection, in either order of addition."""
+    turned = [s for s in steps if s.kind == "TRANSPOSE" and s.inputs[0] in flow.fixed and flow.tensors[s.inputs[0]].shape == (1, 4, width)]
+    if turned:
+        return transposed_filter(flow, history, width, turned)
     rows = {}
     for s in steps:
         if s.kind != "SLICE" or s.inputs[0] not in flow.fixed or flow.tensors[s.inputs[0]].shape != (1, 4, width):
@@ -115,6 +123,53 @@ def sliced_filter(flow, steps, history, width):
     if set(rows) != set(range(4)) or len({x for x, _ in rows.values()}) != 1:
         raise Refused("The convolution needs four rows of one filter.")
     return rows[0]
+
+
+def transposed_filter(flow, history, width, turned):
+    """One dot product for decode, four separate products for a prompt."""
+    def fixed(x, want):
+        return x in flow.fixed and flow.values(x).tolist() == want
+
+    def only(x, kind):
+        uses = flow.readers[x]
+        if len(uses) != 1 or uses[0].kind != kind:
+            raise Refused(f"The transposed convolution needs one {kind}.")
+        return uses[0]
+
+    step = turned[0]
+    if len(turned) != 1 or not fixed(step.inputs[1], [2, 0, 1]):
+        raise Refused("The convolution must put the channels of one filter first.")
+    w = only(step.outputs[0], "RESHAPE").outputs[0]
+    past = only(history, "TRANSPOSE")
+    join = only(past.outputs[0], "CONCATENATION")
+    line = join.outputs[0]
+    if not fixed(past.inputs[1], [0, 2, 1]) or len(join.inputs) != 2 or join.inputs[0] != past.outputs[0] or join.operator.option(0) != 2:
+        raise Refused("The convolution needs three previous rows before the current projections.")
+    if flow.tensors[w].shape == (1, width, 4):
+        product = only(w, "MUL")
+        if line not in product.inputs or not fixed(only(product.outputs[0], "SUM").inputs[1], [2]):
+            raise Refused("The convolution must sum over the four taps.")
+    else:
+        rows = set()
+        for cut in flow.readers[w]:
+            if cut.kind != "SLICE" or cut.inputs[1] not in flow.fixed or not fixed(cut.inputs[2], [width, 1]):
+                raise Refused("The filter must be cut into four columns.")
+            product = only(cut.outputs[0], "MUL")
+            x = product.inputs[1 - product.inputs.index(cut.outputs[0])]
+            source = flow.maker.get(x)
+            i = 3
+            if x != join.inputs[1]:
+                if not source or source.kind != "SLICE" or source.inputs[0] != line or source.inputs[1] not in flow.fixed:
+                    raise Refused("The convolution must take each history row at a fixed offset.")
+                i = int(flow.values(source.inputs[1]).reshape(-1)[-1])
+                if not 0 <= i < 3 or not fixed(source.inputs[1], [0, 0, i]):
+                    raise Refused("The convolution must read its three previous rows.")
+            if i in rows or not fixed(cut.inputs[1], [0, i]):
+                raise Refused("A column of the convolution filter multiplies the wrong projection.")
+            rows.add(i)
+        if len(rows) != 4:
+            raise Refused("A column of the convolution filter multiplies the wrong projection.")
+    return step.inputs[0], step
 
 
 def projections(roles):
@@ -272,7 +327,7 @@ def ports(signature, c):
     from . import convolutions, short_conv
 
     t = signature.inputs["input_pos"].shape[0]
-    h, k, v = c.linear_heads, gated_delta.KEY_WIDTH, c.linear_value
+    h, k, v = c.linear_heads, c.key_width, c.linear_value
     history = (1, c.conv_length - 1, c.channels)
     matrix = (1, h, k, v)
     ops = signature.graph.operators
@@ -282,9 +337,24 @@ def ports(signature, c):
     order = []
     for layer in c.conv_layers:
         conv, state = c.states(layer)
-        for port, shape in ((conv, history if fused else (1, c.channels, c.conv_length - 1)), (state, matrix)):
+        for port, shape in ((conv, history if fused or c.query_rank else (1, c.channels, c.conv_length - 1)), (state, matrix)):
             if any(side[port].shape != shape or side[port].type != "FLOAT32" for side in (signature.inputs, signature.outputs)):
                 raise SizeError(f"The state {port} of {signature.name} does not fit its linear attention layer.")
+        if c.query_rank and not fused and "param_tensor" not in signature.inputs:
+            # The proof runs these operators with the states of the calls before, so here only the reader counts.
+            readers = [o for o in ops if signature.inputs[conv] in o.inputs]
+            if blocks or [o.kind for o in readers] != ["CONCATENATION"] or readers[0].inputs[0] is not signature.inputs[conv]:
+                raise Refused(f"Check the convolution and state of Kimi layer {layer}.")
+            continue
+        if c.query_rank:
+            step = fused.get(signature.inputs[conv])
+            if not step or blocks or step.outputs[1] is not signature.outputs[conv] or step.attributes != conv_attributes(c):
+                raise Refused(f"Check the convolution and state of Kimi layer {layer}.")
+            kinds, _ = short_conv.sizes(short_conv.attributes(step.attributes), step.inputs, step.outputs)
+            if kinds != ["x", "state", "weight"] + ["count"] * (t > 1):
+                raise Refused(f"Check the token count of Kimi layer {layer}.")
+            convolutions.same_filter(signature.graph.model.graph(step.body), step.inputs[2])
+            continue
         if not fused and not blocks:
             continue
         step, block = fused.get(signature.inputs[conv]), blocks.get(signature.inputs[state])
@@ -296,7 +366,8 @@ def ports(signature, c):
             update = next(o for o in ops if o.kind == gated_delta.UPDATE and o.inputs[5] is signature.inputs[state])
             counted_inputs = kinds == ["x", "state", "weight", "count"] and len(update.inputs) == 7 and step.inputs[3] is update.inputs[6]
             single = t == 1 and len(kinds) == 3 and len(update.inputs) == 6
-            if not (single or counted_inputs) or short_conv.attributes(step.attributes) != short_conv.attributes(conv_attributes(c)):
+            masked_inputs = layer_info.padding is not None and kinds == ["x", "state", "weight", "count"] and len(update.inputs) == 6
+            if not (single or counted_inputs or masked_inputs) or short_conv.attributes(step.attributes) != short_conv.attributes(conv_attributes(c)):
                 raise Refused(f"The convolution and update of layer {layer} must agree on the real tokens and apply SiLU.")
             if layer_info.eps != float(np.float32(c.norm_eps)) or layer_info.norm_eps != float(np.float32(c.norm_eps)):
                 raise Refused(f"The norms of layer {layer} do not match the linear attention kernel.")

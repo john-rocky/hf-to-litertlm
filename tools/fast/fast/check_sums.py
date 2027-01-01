@@ -165,7 +165,7 @@ def summary(report):
     skipped, weak = [], []
     notes = []
     for line in report["checks"]:
-        if line.get("status") == "not run":
+        if line.get("status") == "not run" or "runtime_bytes" in line:
             skipped.append(line["name"])
             notes.append(f"The {line['name']} did not run. {line['sentence']}")
         elif line.get("status") == "inconclusive":
@@ -204,5 +204,6 @@ def result(cases, cut, first, second, by_text=False, more="", *, left_out=0, ask
         if any(len(row) != stop - start or any(token < 0 for token in row) for row in (old, new)):
             return Line(False, "A reader did not give a valid token for every position in an answer.")
     line = judge(cases, right(cut, first), right(cut, second), by_text, more)
+    line = line._replace(details=line.details | {"same_predictions": sum(list(a) == list(b) for a, b in zip(first, second))})
     note = f". Left out {left_out} unusable questions" if left_out else ""
     return line._replace(sentence=line.sentence + note, details=line.details | {"asked": asked, "tokens": sum(len(tokens) for tokens, _, _ in cut), "left_out": left_out})

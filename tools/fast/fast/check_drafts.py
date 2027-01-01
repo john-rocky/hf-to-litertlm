@@ -13,11 +13,12 @@ from pathlib import Path
 
 import numpy as np
 
-from . import check_draft_range, check_draft_source, progress
+from . import check_draft_range, check_draft_source, precision, progress
 from .check_conditions import compare_conditions
 from .check_file import File, Line
 from .check_opens import check_opens, reason_not_to_ask
 from .check_stopped import NotFinished, Stopped, guarded, not_finished, raise_own_fault, reason, retry, twice, why_stopped
+from .draft_replay import scores_behind
 from .errors import Refused, Unusable
 from .graph import WEIGHT, tfl
 from .pack import STORED, Weight
@@ -40,12 +41,24 @@ NEAR = 1.0  # how far below the best score of the plain decoder a token of a rig
 SCALES = "_scales"
 
 
+def _plain(file):
+    """Undo proved factors for the graph and weight comparisons only."""
+    from .check_lift import without_lift
+
+    return without_lift(file) if file.activation_note in precision.NOTES.values() else file
+
+
 def lines(both, path, a):
     """Yields (name, Line). `both` holds what was proved and computed (drafting.py)."""
     progress.step("the checks graphs and numbers: the new file is read again")
     file = File(path)
-    yield "graphs", compare_graph(file, both.graph, both.matrices, File(a.old))
-    prepared = compare_numbers(file, both.graph, both.matrices)
+    try:
+        plain = _plain(file)
+    except Refused as why:
+        yield "graphs", Line(False, str(why))
+        return
+    yield "graphs", compare_graph(file, both.graph, both.matrices, File(a.old), plain=plain)
+    prepared = compare_numbers(file, both.graph, both.matrices, plain=plain)
     yield "numbers", check_draft_source.compare(a.old, file, a.path, prepared) if prepared.passed else prepared
     if a.drafter == "copy":
         top = both.range["largest_digit"]
@@ -55,7 +68,7 @@ def lines(both, path, a):
     yield "opens", Line(None, "not asked: --no-test") if a.no_test else check_opens(a.old, path, a.gpu, reason_not_to_ask(a))
     if file.only_on_a_gpu and not a.gpu:
         if a.no_test or a.no_gpu:
-            yield "replies", Line(None, "this file needs a GPU because it has states and drafts. Run draft with --gpu to check replies.")
+            yield "replies", Line(None, "This file needs a GPU. Run draft with --gpu and a new output name to check replies.")
         else:
             yield "replies", not_finished("Only a GPU can run this file. Replies remain unchecked. Run draft with --gpu and a new output name.", again=False)
         return
@@ -83,10 +96,6 @@ def lines(both, path, a):
     if pending:
         yield "replies", pending
 
-
-# The graphs
-
-
 def same(a, b):
     """Whether two parts of a graph are equal, field by field."""
     if isinstance(a, np.ndarray) or isinstance(b, np.ndarray):
@@ -102,7 +111,7 @@ def check_looped(file, language):
     """Check all visits and CPU bodies before reusing the decoder weights."""
     from .pass_graph import write
 
-    graph = write(language.config, language.lengths)
+    graph = write(language.config, language.lengths, legacy=language.legacy)
     if where := difference(tfl.ModelT.InitFromPackedBuf(graph, 0), file.decoder.model, language.matrices):
         raise Refused(f"The dory2 decoder differs from the expected graph because {where}.")
     expected = language.matrices.copy()
@@ -113,16 +122,20 @@ def check_looped(file, language):
         raise Refused(line.sentence)
 
 
-def compare_graph(file, proved, matrices=None, old=None):
+def compare_graph(file, proved, matrices=None, old=None, *, plain=None):
     """The numbers of the weights have a line of their own; everything else has to be as in `proved`."""
-    graph, model = tfl.ModelT.InitFromPackedBuf(proved, 0), file.decoder.model
+    try:
+        model = (plain or _plain(file)).decoder.model
+    except Refused as why:
+        return Line(False, str(why))
+    graph = tfl.ModelT.InitFromPackedBuf(proved, 0)
     where = difference(graph, model, matrices)
     if where:
         return Line(False, f"the file does not hold the graphs that were proved: {where}")
     fault = compare_conditions(old, file)
     if fault:
         return fault
-    count = sum(len(g.operators) for g in graph.subgraphs)
+    count = sum(len(g.operators) for g in file.decoder.model.subgraphs)
     return Line(True, f"the {len(graph.signatureDefs)} graphs are the ones that were proved, {count:,} operators. Static checks found no known GPU incompatibility in the decoder")
 
 
@@ -148,7 +161,7 @@ def packed_operators(graph, matrices):
             w = Weight(name, matrices)
             if w.bits == 2:
                 low[i] = w.parts
-            if w.bits == 16:
+            if w.bits == 16 and not getattr(w.parts[0], "inside", False):
                 if (codes[-1].builtinCode, codes[-1].version) != (widen, 3):
                     add(widen, 3)
                 op = tfl.OperatorT()
@@ -203,12 +216,11 @@ def difference(graph, model, matrices=None):
             if not same(x.shape, y.shape) or not weight and (x.type != y.type or x.externalBuffer != y.externalBuffer
                     or not same(graph.buffers[x.buffer], model.buffers[y.buffer])):
                 return f"the tensor {y.name.decode()} of {name} is another one"
-            if weight and y.name != x.name[len(WEIGHT) :]:
+            if weight and b".expert_" in x.name and not x.name.endswith(b".expert_router") and not same(x.quantization, y.quantization):
+                return f"{name} changed the scales of {y.name.decode()}"
+            if weight and y.name.removeprefix(WEIGHT.encode()) != x.name[len(WEIGHT) :]:
                 return f"{name} reads {y.name.decode()} in the place of {x.name[len(WEIGHT):].decode()}"
     return None
-
-
-# The numbers
 
 
 def below_floor(graph, tensor, scales):
@@ -225,23 +237,30 @@ def below_floor(graph, tensor, scales):
     return np.count_nonzero(tiny & codes.any(1))
 
 
-def compare_numbers(file, proved, matrices):
+def compare_numbers(file, proved, matrices, *, plain=None):
     notices = []
-    graph, found, checked = tfl.ModelT.InitFromPackedBuf(proved, 0), file.decoder, {}
-    for a, b in zip(graph.subgraphs, found.model.subgraphs):
+    try:
+        found = (plain or _plain(file)).decoder
+    except Refused as why:
+        return Line(False, str(why))
+    graph, checked = tfl.ModelT.InitFromPackedBuf(proved, 0), {}
+    for a, b, raw in zip(graph.subgraphs, found.model.subgraphs, file.decoder.model.subgraphs):
         for i, x in enumerate(a.tensors):
             if x.name.startswith(WEIGHT.encode()):
                 name = x.name[len(WEIGHT) :].decode()
                 y = found.source(b, i)
-                if y.name != name.encode() or not same(x.shape, y.shape):
+                if y.name.removeprefix(WEIGHT.encode()) != name.encode() or not same(x.shape, y.shape):
                     return Line(False, f"The file reads another matrix in place of {name}.")
                 try:
                     block, scales, zeros = check_draft_source.layout(found, b, y)
+                    stored = file.decoder.source(raw, i)
+                    if raw is not b:
+                        _, scales, _ = check_draft_source.layout(file.decoder, raw, stored)
                 except Refused as why:
                     return Line(False, str(why))
                 place = (location(found, y), y.type, tuple(y.shape), block, zeros is None, *scaling(found, b, y))
                 if (name, place) not in checked:
-                    if count := below_floor(found, y, scales):
+                    if count := below_floor(file.decoder, stored, scales):
                         unit = ("block" if block else "row") + ("s" if count != 1 else "")
                         note = f"{name} has {count:,} nonzero {unit} with scales below 2^-14"
                         if re.match(r"(draft|look|d[0-9]+)\.", name):
@@ -271,6 +290,10 @@ def scaling(graph, sub, tensor):
 def wrong(graph, sub, tensor, w):
     """What is wrong with a stored weight, or None."""
     stored, at = graph.stored(tensor), 0
+    if w.name.endswith(".shared_gate") and tensor.shape[0] == 4 and stored is not None:
+        if np.any(stored[w.size:]):
+            return "the extra rows of the gate must be zero"
+        stored = stored[:w.size]
     if w.name.endswith((".fade", ".filter")):
         if tensor.type != STORED[32] or stored is None or stored.size != 4 * math.prod(map(int, tensor.shape)):
             return "each element needs one 32-bit float"
@@ -313,9 +336,6 @@ def wrong(graph, sub, tensor, w):
     return None if np.array_equal(made, wanted) and not np.any(q.zeroPoint if q.zeroPoint is not None else 0) and not q.quantizedDimension else "their scales are others"
 
 
-# The replies
-
-
 def int2_unavailable(why):
     from .check_answers import NEWER
 
@@ -343,43 +363,6 @@ def cpu_replies(file, old, threads, drafts, *, copy=False):
     except (OSError, Unusable, Refused) as why:
         return int2_unavailable(str(why))
     return compare_replies(file.path, "cpu", threads, drafts, old=old, **options)
-
-
-def scores_behind(old, tokens, first, threads):
-    """What the plain decoder expects behind tokens[first] and behind each token after it, a row of scores for each. It takes the verified language weights and expands only
-    strips of each matrix."""
-    from concurrent.futures import ThreadPoolExecutor
-
-    from .draft_range import Product
-    from .pass_file import Language
-    from .read_lm import read
-    from .reading import numbers_of
-    from .reference import before_a_text, decoder
-    from .stored import StoredFilter, StoredRow
-
-    language = Language(File(old)) if needs_ynnpack(old) else read(old)
-    c, n = language.config, len(tokens)
-    if any(not 0 <= t < c.vocab for t in tokens):
-        raise NotFinished("The trace contains a token outside the vocabulary. Check the tokenizer.")
-    places = np.arange(n)
-    empty = lambda *_: np.zeros((c.kv_heads, n, c.head_dim), "f4")
-    with ThreadPoolExecutor(threads) as pool, np.errstate(over="ignore"):
-        def weight(name):
-            m = language.matrices[name]
-            if isinstance(m, StoredFilter):
-                channels = np.frombuffer(m.scales(0, 1), "<f4")
-                return (np.frombuffer(m.codes(0, 1), "i1").reshape(4, -1) * channels).ravel()
-            if isinstance(m, StoredRow) or name.endswith(".fade"):
-                return numbers_of(m, 0, 1)[0]
-            if name in ("cos", "sin"):
-                return numbers_of(m, 0, n)
-            return Product(m, pool=pool)
-
-        steps = decoder(c, weight, weight("embed").take(tokens), places, places, np.tri(n, dtype="?"), empty, empty,
-                        history=before_a_text(c), last_only=n - first, between_norm="between_norm" if "between_norm" in language.matrices else "norm")
-        for last in steps:
-            pass
-        return last
 
 
 def endings(row):
@@ -456,16 +439,17 @@ def compare_replies(path, backend, threads, drafts, *, old=None, copy=False):
     from .check_answers import _place
 
     tasks = COPY_TASKS if copy else TASKS
-    found, error, adapter = {}, None, None
+    found, error, adapter, adapters = {}, None, None, {}
     modes = ("old", "off", "on") if copy else ("off", "on")
     for mode in modes:
         source = old if mode == "old" else path
         setting = "off" if mode == "old" else mode
         found[mode], error, adapter = retry(ask, source, backend, threads, "copy_" + setting if copy else setting)
+        adapters[mode] = adapter
         if error:
             break
     place, gpu = _place(backend, adapter)
-    details = {"backend": backend, "adapter": adapter, "gpu": gpu, "replies": {
+    details = {"backend": backend, "adapter": adapter, **({"adapters": adapters} if backend == "gpu" else {}), "gpu": gpu, "replies": {
         mode: [{key: row[key] for key in ("right", "text", "passes", "kept")} for row in rows] if rows else rows
         for mode, rows in found.items()
     }}
@@ -482,14 +466,16 @@ def compare_replies(path, backend, threads, drafts, *, old=None, copy=False):
     if any(not {"tokens", "prompt", "stop"} <= row.keys() for rows in found.values() for row in rows):
         return not_finished("the runtime did not give the reply tokens and stop positions")
     plain = found.get("old", off)
+    identical = sum(x["tokens"] == y["tokens"] and x["stop"] == y["stop"] for x, y in zip(plain, on))
     lost = [question for (_, question, _), x, y, z in zip(tasks, plain, off, on) if (x["right"] or y["right"]) and not z["right"]]
     passes, tokens = sum(x["passes"] for x in on), sum(x["kept"] for x in on)
-    each = details["tokens_for_each_pass"] = round(tokens / passes, 2) if passes else 0.0
+    each = tokens / passes if passes else 0.0
+    details["tokens_for_each_pass"] = round(each, 2)
     equal = sum(x["text"] == y["text"] for x, y in zip(plain, on))
     kinds = ", ".join(f"{x['kept'] / x['passes']:.1f} in {kind}" for (kind, _, _), x in zip(tasks, on) if x["passes"] and x["kept"] > drafts + 1)
     unit = "token" if each == 1 else "tokens"
     comparison = "OLD without drafts and NEW with drafts" if copy else "with drafts"
-    said = f"on {place} {comparison}, {equal} of {len(tasks)} exact text matches, {each:g} {unit} per speculative pass with {drafts} drafts"
+    said = f"on {place} {comparison}, {equal} of {len(tasks)} exact text matches, {identical} token sequences with the same stop, {each:g} {unit} per speculative pass with {drafts} drafts"
     if kinds:
         said += f" ({kinds})"
     passed = True
@@ -510,15 +496,18 @@ def compare_replies(path, backend, threads, drafts, *, old=None, copy=False):
         passed &= ok
     if not passes:
         return Line(False, f"on {place} the runtime made no pass with drafts, though it was asked to", details)
+    if each <= 1:
+        said += ". Acceptance is at random draft level. No speedup shown"
     if lost:
         return Line(False, f"{said}. Only the reply without drafts matched the expected answer to {lost[0]}", details)
+    if copy and any(x["kept"] < x["passes"] for x in on):
+        return Line(False, f"{said}. The runtime reported fewer tokens than passes.", details | {"finished": False})
     if copy and tokens == passes:
         return Line(False, f"{said}. No copied token was kept.", details)
-    if not copy and tokens / passes < KEPT:
-        return Line(False, f"{said}. Too few tokens per pass. Check the pairing, layers, weights and draft hand-off.", details)
-    if not passed:
-        return Line(False, said, details)
-    return Line(True, said, details)
+    if not copy and each < KEPT:
+        return Line(False, f"{said}. Too few tokens per pass. The minimum is {KEPT:g}. If the draft model uses a mask, check mask_token_id or --mask-token. "
+                    "Check the pairing, layers, weights and draft hand-off.", details)
+    return Line(passed, said, details)
 
 
 def ask(path, backend, threads, mode):

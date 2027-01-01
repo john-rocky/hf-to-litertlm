@@ -26,6 +26,18 @@ class Copy(unittest.TestCase):
                 self.assertLess(worst, 1e-12)
                 self.assertEqual(contract.broken(Read(Source(graph))), [])
 
+    def test_history_uses_only_the_context(self):
+        from unittest.mock import patch
+        from fast import prove_verify
+
+        c, d = LANGUAGE, lookup(LANGUAGE)
+        # Exercise the lookup and its boundary proof with extra storage after the history.
+        with patch("fast.drafted.scratch", return_value=4):
+            graph = Read(Source(made(c, d, 3)))
+        port = graph.signature("verify").inputs[f"kv_cache_k_{c.draft_start}"]
+        self.assertEqual(port.shape[2], c.cache + 4)
+        self.assertLess(prove_verify.trials(graph, c, d, 3, Weights(shapes(c)), 1e-12), 1e-12)
+
     def test_linear_attention(self):
         from tests.test_late import BASE, prove
 

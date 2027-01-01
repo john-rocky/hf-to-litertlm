@@ -7,8 +7,8 @@ from litert_lm_builder.runtime.proto.executor_metadata_pb2 import ExecutorMetada
 
 from . import basis
 from .errors import Refused, Unusable
-from .flow import ROOTS
 from .moe import MOE
+from .norm_gains import gains, products
 from .record import back_mode
 from .rotation import angles, given, looked_up
 from .stored import row_parts
@@ -25,11 +25,6 @@ MOVES = {"RESHAPE", "TRANSPOSE", "SLICE", "STRIDED_SLICE", "SPLIT", "SPLIT_V", "
 
 def is_matrix(flow, step):
     return step.kind == "FULLY_CONNECTED" and step.inputs[1] in flow.fixed and len(flow.tensors[step.inputs[1]].shape) == 2
-
-
-def products(flow):
-    """The steps that multiply by a matrix of the model, as numbers of the Flow; also in a graph that only names its matrices, as the writer proves it."""
-    return {s.index for s in flow.steps if s.kind == "FULLY_CONNECTED" and s.inputs[1] not in flow.maker and s.inputs[1] not in flow.inputs.values()}
 
 
 def first_state(flow):
@@ -59,47 +54,6 @@ def hidden_values(flow):
     return tokens, (flow.forward([flow.inputs["input_pos"]])[2] | of_tokens) - tokens
 
 
-def gains(flow, tokens, equal=False):
-    """{index of the step: value} for every product of the hidden state with a constant row of different numbers. With `equal` a row of
-    equal numbers counts too where it ends a norm."""
-    found, a_row = {}, lambda x, least: x in flow.fixed and flow.size(x) >= least and flow.size(x) == max(flow.tensors[x].shape)
-    row = lambda x: a_row(x, 16)
-    for s in flow.steps:
-        if s.kind != "MUL" or not tokens.intersection(s.inputs):
-            continue
-        for x in s.inputs:
-            if not a_row(x, 2 if equal else 16):  # a group of channels may be smaller than a hidden state ever is
-                continue
-            numbers = flow.values(x)
-            if numbers.min() == numbers.max():  # another row of equal numbers than the one behind a norm is a part of the graph
-                step, gain = next(behind_groups(flow, s, row), (s, x)) if equal and ends_norm(flow, s, x) else (s, None)
-                if gain is not None and row(gain):
-                    found[step.index] = gain
-            elif row(x):
-                found[s.index] = x
-    return found
-
-
-def behind_groups(flow, step, row):
-    """(step, its row) for the product that follows a norm over groups of channels: the groups are laid side by side again, and one row holds the
-    gain of all channels."""
-    for shape in flow.readers[step.outputs[0]]:
-        for after in flow.readers[shape.outputs[0]] if shape.kind == "RESHAPE" else ():
-            yield from ((after, x) for x in after.inputs if after.kind == "MUL" and row(x))
-
-
-def ends_norm(flow, step, gain):
-    """Whether `step` multiplies a number that was divided by the root of its mean square by the row `gain`. A norm with an epsilon beyond 1e6
-    only lets the numbers pass, and has no gain."""
-    for x in step.inputs:
-        whole = flow.maker.get(x) if x != gain else None
-        for root in map(flow.maker.get, whole.inputs) if whole and whole.kind in ("MUL", "DIV") else ():
-            if root and root.kind in ROOTS:
-                sums = [s for s in map(flow.maker.get, root.inputs) if s]
-                return all(n <= 1e6 for _, n in flow.numbers_of(sums, ("ADD", "MAXIMUM")))
-    return False
-
-
 def holds(parts, sizes):
     """Whether the parts of a joined matrix have these numbers of rows, and no row belongs to two of them."""
     rows = [np.arange(first, first + n) for runs in parts.values() for first, n in runs]
@@ -124,7 +78,8 @@ def inside_heads(roles, partners, head_dim, still, mask):
 class Roles:
     """`tensors`: {name: value number} · `rows`: {name: ((first row, rows), ...)} for a part of a joined matrix, else None · `steps`: {name: step}"""
 
-    def __init__(self, flow):
+    def __init__(self, flow, decoded):
+        self.gates = {part.moe: part.shared_gate for part in decoded if part.shared_gate}
         try:
             self._find(flow, equal=False)
         except Refused as first:  # a model that was never trained, or whose norms were frozen, has gains of equal numbers
@@ -136,6 +91,7 @@ class Roles:
                 raise first from None
 
     def _find(self, flow, equal):
+        self.ordered_rows = True
         self.flow, self.tensors, self.rows, self.steps, self.masked_values = flow, {}, {}, {}, False
         self.mixtures = [s for s in flow.steps if s.kind == MOE]
         self.experts, self.shared = {}, {}
@@ -151,6 +107,7 @@ class Roles:
         self.stop = {s.index for s in self.matrices} | set(self.gains)
         self.stop.update(s.index for s in self.mixtures)
         self.reach = {s.index: self._reach(s) for s in self.matrices}
+        self.head_functions = set()
         self.attention()
         self.feed_forward()
         self.norms()
@@ -172,12 +129,12 @@ class Roles:
         self.steps[name] = step
         self.rows[name] = rows
 
-    def cut(self, step, kind_of, row=None):
+    def cut(self, step, kind_of, row=None, start=0):
         """Which rows of a joined matrix belong to what: {kind: ((first row, rows), ...)}. The numbers of the rows are sent through the
         operators that cut the result of the matrix, or `row`, and where a piece ends, kind_of(value, step that reads it) says what it is."""
         flow, row = self.flow, step.outputs[0] if row is None else row
         whole = (self.turned_row(row) or [row])[0]
-        known, line, found = {whole: np.arange(self.shape(step)[0]).reshape(flow.tensors[whole].shape)}, [whole], {}
+        known, line, found = {whole: np.arange(start, self.shape(step)[0]).reshape(flow.tensors[whole].shape)}, [whole], {}
         while line:
             x = line.pop()
             for s in flow.readers[x]:
@@ -190,6 +147,8 @@ class Roles:
                     found.setdefault(kind, []).append(known[x].reshape(-1))
         out = {}
         for kind, pieces in found.items():
+            if any(np.any(np.diff(piece) <= 0) for piece in pieces):
+                self.ordered_rows = False
             rows = np.unique(np.concatenate(pieces))
             starts = np.flatnonzero(np.diff(rows, prepend=-2) != 1)
             out[kind] = tuple((int(rows[a]), int(n)) for a, n in zip(starts, np.diff(starts, append=len(rows))))
@@ -285,7 +244,7 @@ class Roles:
 
     def attention(self):
         d, j = self.head_dim, self.kv_heads
-        self.output, self.sources = {}, {}
+        self.output, self.sources, self.shared_rows = {}, {}, {}
         if self.mamba:
             from . import mamba
 
@@ -323,15 +282,18 @@ class Roles:
                 raise Refused(f"The matrices for the keys and values of layer {layer} were not found.")
             wide = self.shape(o)[1]  # query heads times numbers a head
             for s, kinds in sources:
-                if kinds == {"k", "v"}:
-                    parts = self.cut(s, self._kind_in_attention)
+                if kinds == {"k", "v"} and j == 1 and self.shape(s)[0] == d:
+                    self.name(p + "kv", s)
+                elif kinds == {"k", "v"}:
+                    row, start = self.shared_rows.get(s.index, (s.outputs[0], 0))
+                    parts = self.cut(s, self._kind_in_attention, row, start)
                     sizes = {"q": wide, "k": j * d, "v": j * d}
                     if "channel_gate" in parts:
                         sizes["channel_gate"] = wide
                         self.name(p + "channel_gate", s, rows=parts["channel_gate"])
-                    if self.shape(s)[0] != sum(sizes.values()) or not holds(parts, sizes):
+                    if self.shape(s)[0] != start + sum(sizes.values()) or not holds(parts, sizes):
                         raise Refused(f"Layer {layer} has a joined matrix that does not hold the rows of q, k and v.")
-                    if (found := self.turned_row(s.outputs[0])) and not inside_heads(self, found[1], d, parts["v"], found[2]):
+                    if (found := self.turned_row(row)) and (start or not inside_heads(self, found[1], d, parts["v"], found[2])):
                         raise Refused(f"Layer {layer} turns q, k and v as one row, but not each head of q and k by itself.")
                     for n in "qkv":
                         self.name(p + n, s, rows=parts[n])
@@ -349,16 +311,28 @@ class Roles:
                         raise Refused(f"The rows of q and of the gate of layer {layer} do not fit its heads.")
                     for n in parts:
                         self.name(p + n, s, rows=parts[n])
+                elif {"RELU", "ABS"} <= between and "SOFTMAX" not in between:
+                    from .head_gate import expression
+                    expression(self.flow, s)
+                    if self.shape(s)[0] * d != wide or any(s.inputs[0] != part.inputs[0] for part, _ in sources):
+                        raise Refused("Project one gate per query head from the attention input.")
+                    self.head_functions.add("softplus")
+                    self.name(p + "head_gate", s)
                 elif "LOGISTIC" in between and "SOFTMAX" not in between:  # it multiplies what the attention has found
                     if (self.linear or self.mixtures) and self.shape(s)[0] == wide:
                         self.name(p + "channel_gate", s)
                         continue
                     if self.shape(s)[0] == wide:
                         raise Refused(f"The attention of layer {layer} has a gate for every number of its result; this tool writes only gates for whole heads.")
+                    self.head_functions.add("sigmoid")
                     self.name(p + "head_gate", s)
                 else:
                     self.name(p + "q", s)
                     self.bias(p + "q", s)
+            if p + "kv" in self.steps:
+                for s in self.matrices:
+                    if self.reach[s.index][1] == [self.steps[p + "q"]]:
+                        self.name(p + "qa", s)
             self.name(p + "o", o)
 
     def feed_forward(self):
@@ -367,15 +341,14 @@ class Roles:
         self.packed_gates = {}
         for moe in self.mixtures:
             _, met, _ = self.flow.backward(moe.inputs[1:3], self.stop)
-            if len(met) == 2 and moe.inputs[2] in self.flow.maker and self.flow.maker[moe.inputs[2]].kind == "CONCATENATION":
-                # The second projection supplies a share, independent of TOPK.
-                both = met
-                _, met, _ = self.flow.backward([moe.inputs[2]], self.stop)
-                if len(met) == 1:
-                    gate, = [s for s in both if s not in met]
-                    packed[moe.index] = gate
-                    used.add(gate.index)
-            if len(met) != 1 or met[0] not in self.matrices or met[0].inputs[0] != moe.inputs[0] or self.flow.maker[moe.inputs[0]].index not in self.gains:
+            if len(met) == 2:
+                # The extra share in a packed branch has its own projection.
+                for s in met:
+                    if s.operator is self.gates.get(moe.operator):
+                        packed[moe.index] = s
+                        used.add(s.index)
+                met = [s for s in met if s.operator is not self.gates.get(moe.operator)]
+            if len(met) != 1 or met[0] not in self.matrices or self.flow.maker[met[0].inputs[0]].index not in self.gains:
                 raise Refused("The router and moe must read the same normalized hidden state.")
             routers[moe.index] = met[0]
             used.add(met[0].index)
@@ -411,8 +384,8 @@ class Roles:
         # A dense branch with a scalar gate can read the same norm as a router.
         shared = {}
         for moe in self.mixtures:
-            peers = [s for s in self.matrices if s.inputs[0] == moe.inputs[0] and s.index not in used]
-            gates = [s for s in peers if self.shape(s)[0] == 1]
+            peers = [s for s in self.matrices if s.inputs[0] == routers[moe.index].inputs[0] and s.index not in used]
+            gates = [s for s in self.matrices if s.index not in used and s.operator is self.gates.get(moe.operator)]
             dense = [i for i, group in groups.items() if all(s in peers for s, _ in group)]
             if dense or gates:
                 if moe.inputs[2] in self.flow.maker and self.flow.maker[moe.inputs[2]].kind == "CONCATENATION":
@@ -426,14 +399,14 @@ class Roles:
                 self.experts[layer] = s, routers[s.index]
                 if s.index in packed:
                     self.packed_gates[layer] = packed[s.index]
-                    self.name(f"{layer}.shared_gate", packed[s.index])
+                    self.name(f"{layer}.shared_gate", packed[s.index], rows=((0, 1),))
                 if s.index not in shared:
                     order.append((None, None))
                     continue
                 s, gate = shared[s.index]
                 self.shared[layer] = gate
                 if gate:
-                    self.name(f"{layer}.shared_gate", gate)
+                    self.name(f"{layer}.shared_gate", gate, rows=((0, 1),))
             order.append((s, groups[s.index]))
         if len(order) != self.layers:
             raise Refused(f"The graph has {self.layers} layers of attention and {len(order)} feed-forward parts that this tool knows.")
@@ -445,6 +418,11 @@ class Roles:
                 continue
             p, wide = f"{layer}.", self.shape(down)[1]
             used = {k for _, kinds in group for k in kinds & ACTIVATIONS}
+            if used == {"RELU"} and layer in self.shared and len(group) == 1 and "SQUARE" in group[0][1]:
+                activations["relu2",] = layer
+                self.name(p + "up", group[0][0])
+                self.name(p + "down", down)
+                continue
             if unknown := used - set(GATES):
                 raise Refused(f"The feed-forward part of layer {layer} uses {min(unknown)}; this tool writes only those with SiLU or GELU.")
             activations.setdefault(tuple(sorted(GATES[k] for k in used)), layer)
@@ -506,7 +484,9 @@ class Roles:
                 name = f"{layer}.{'kn' if ports else 'qn'}"
                 if any(p.startswith("kv_cache_v") for p in ports) and len(ports) == 1:
                     raise Refused(f"Layer {layer} has a norm on its values, which this tool does not write.")
-            elif kinds <= {"q", "k", "v", "head_gate", "channel_gate", "abc", "mamba", "channels", "z", "b", "a", "gate", "up"} and len({n.split(".")[0] for n in ahead}) == 1:
+            elif kinds == {"q"} and any(n.endswith(".qa") for n in behind):
+                name = min(ahead).removesuffix(".q") + ".qn"
+            elif kinds <= {"q", "qa", "kv", "k", "v", "head_gate", "channel_gate", "abc", "mamba", "channels", "z", "b", "a", "gate", "up"} and len({n.split(".")[0] for n in ahead}) == 1:
                 name = f"{min(ahead).split('.')[0]}.{'post_norm' if kinds <= {'gate', 'up'} else 'in_norm'}"
                 self.side_by_side |= name.endswith("in_norm") and not kinds.isdisjoint({"gate", "up"})
             elif ahead <= {"back"} and behind - {"?"}:
@@ -553,9 +533,13 @@ class Roles:
         want = {f"{i}.{n}" for i in range(self.layers) for n in ("o", "gate", "up", "down", *norms)} | {"norm", "head"}
         want |= {"back"} & set(self.tensors)
         want -= {f"{i}.{n}" for i in self.experts if i not in self.shared for n in ("gate", "up", "down")}
+        if self.activation == "relu2":
+            want -= {f"{i}.gate" for i in self.shared}
         want.update(f"{i}.shared_gate" for i in self.shared if self.shared[i])
         want.update(f"{i}.shared_gate" for i in self.packed_gates)
-        own = {"q", "k", "v"}
+        own = {"q", "kv", "kn"} if self.first + "kv" in self.tensors else {"q", "k", "v"}
+        if self.first + "qa" in self.tensors:
+            own.add("qa")
         if self.first + "qn" in self.tensors:
             own |= {"qn", "kn"}
         if self.first + "q_bias" in self.tensors:

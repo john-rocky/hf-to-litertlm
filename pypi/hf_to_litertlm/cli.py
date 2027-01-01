@@ -3,6 +3,8 @@
     hf-to-litertlm <folder or org/model> [--revision SHA] [--dry-run] [--check] [--smoke] ...
     hf-to-litertlm verify out/<model>/<model>.lock.json   rebuild from the lock: MATCH = the same bytes
     hf-to-litertlm check out/<model>/<model>_int8.litertlm   load it on litert-lm (CPU), an echo prompt
+    hf-to-litertlm fast look model.litertlm                  what a faster graph for a GPU would change; writes nothing
+    hf-to-litertlm fast file model.litertlm faster.litertlm  the same weights in that graph; the old file stays
 
 For ibm-granite/granite-speech-4.1-2b-nar, --task asr writes LiteRT graphs and the parallel CPU editor host.
 For openbmb/VoxCPM2, --task tts writes 48 kHz synthesis graphs with float32, int8 or int4 language models.
@@ -44,6 +46,7 @@ from pathlib import Path
 from . import __version__
 
 SUBCOMMANDS = {"verify": "scripts/verify_lock.py", "check": "scripts/check_bundle.py"}
+FAST = "tools/fast/fast.py"  # names its own Python and packages in its first lines, so uv.lock has no part in it
 PAYLOAD = Path(__file__).with_name("payload.zip")
 # a user's own venv or project env would put the toolchain somewhere uv.lock does not describe
 DROP_ENV = ("VIRTUAL_ENV", "UV_PROJECT_ENVIRONMENT")
@@ -75,6 +78,18 @@ def unpack():
         tmp.write_text(manifest["commit"] + "\n")
         os.replace(tmp, commit_file)
     return d
+
+
+def environment():
+    env = {k: v for k, v in os.environ.items() if k not in DROP_ENV}
+    env["HF_TO_LITERTLM_PACKAGE"] = __version__
+    return env
+
+
+def run(cmd, env):
+    if os.name == "nt":
+        return subprocess.call(cmd, env=env)
+    os.execvpe(cmd[0], cmd, env)
 
 
 def uv_bin():
@@ -153,6 +168,8 @@ def main(argv=None):
     if argv[0] in ("-V", "--version"):
         print(f"hf-to-litertlm {__version__}")
         return 0
+    if argv[0] == "fast":
+        return run([uv_bin(), "run", "--script", str(unpack() / FAST), *argv[1:]], environment())
     subcommand = argv.pop(0) if argv[0] in SUBCOMMANDS else None
     script = SUBCOMMANDS[subcommand] if subcommand else "scripts/convert.py"
     dry_run = False
@@ -211,8 +228,7 @@ def main(argv=None):
     if segmentation or mmembed:  # both reference processors use the pinned OpenCV wheel
         extra = ["--extra", "segmentation"]
     d = home() if dry_run else unpack()
-    env = {k: v for k, v in os.environ.items() if k not in DROP_ENV}
-    env["HF_TO_LITERTLM_PACKAGE"] = __version__
+    env = environment()
     cmd = [uv_bin(), "run", "--frozen", *extra, "--project", str(project or d), "python", str(d / script), *argv]
     if dry_run:
         if project is not None:
@@ -234,9 +250,7 @@ def main(argv=None):
             print("route: main (existing converter)")
         print(f"command: {shlex.join(cmd)}")
         return 0
-    if os.name == "nt":
-        return subprocess.call(cmd, env=env)
-    os.execvpe(cmd[0], cmd, env)
+    return run(cmd, env)
 
 
 if __name__ == "__main__":

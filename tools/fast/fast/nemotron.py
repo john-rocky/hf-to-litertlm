@@ -57,8 +57,16 @@ def schedule(c):
     return blocks
 
 
+def look_ahead(settings, name=None):
+    """Whether config.json declares look-ahead layers and, with a name, whether that weight belongs to them. No reply needs these weights."""
+    count = settings.get("num_nextn_predict_layers")
+    declared = count if count is not None else settings.get("mtp_layers_block_type") or settings.get("mtp_hybrid_override_pattern")
+    return bool(declared) and (name is None or name.removeprefix("model.").startswith("mtp."))
+
+
 def config(c, context):
-    from .hf_config import SILENT, check_class, choose_context, without_doubles
+    from .hf_config import SILENT, check_class, choose_context
+    from .lengths import without_doubles
 
     check_class(c, "NemotronHForCausalLM")
     if c.get("auto_map") not in (None, CODE, CODE | {"AutoModel": CODE["AutoModelForCausalLM"]}):

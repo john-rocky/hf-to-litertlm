@@ -11,7 +11,7 @@ import numpy as np
 from .check_experts import is_moe
 from .check_file import TYPE, Line, Refused
 from .container import Container
-from .half_products import ROLES, refusal
+from .half_products import KIMI, ROLES, refusal
 from .pack import packed, write_sections
 
 F16, F32 = TYPE.FLOAT16, TYPE.FLOAT32
@@ -21,6 +21,9 @@ def eligible(file):
     g = file.decoder
     experts = any(is_moe(g, op) for op in g.subgraph("decode").operators)
     reason = refusal(file, experts=experts)
+    variant = getattr(file, "kimi_products", "")
+    if variant and (not file.half_products or variant not in ("only", "also")):
+        raise Refused("Check the half-width query projections in the decoder header.")
     if file.half_products:
         if reason:
             raise Refused(reason)
@@ -30,7 +33,7 @@ def eligible(file):
 
 
 def fault(file):
-    if not getattr(file, "half_products", False) and not getattr(file, "activation_note", None):
+    if not any(getattr(file, key, None) for key in ("half_products", "kimi_products", "activation_note")):
         return
     try:
         if eligible(file):
@@ -81,7 +84,12 @@ def boundaries(graph, sub, mixed):
     half, used, products = set(), set(), set()
     norms = {}
     scheduled = bool(graph.file.blocks)
-    full = {"head", "back", "expert_router", "channel_gate", "head_gate", "shared_gate"}
+    variant = getattr(graph.file, "kimi_products", "")
+    half_roles = set() if variant == "only" else ROLES | {"moe"}
+    if variant:
+        half_roles.update(KIMI)
+    known = ROLES | KIMI | {"head", "back", "expert_router", "channel_gate", "head_gate", "shared_gate",
+                           "moe", "b", "forget", "output_gate", "kva"}
     for op in sub.operators:
         for i in op.inputs:
             require(i not in made or positions[id(made[i])] < positions[id(op)], "producers before their readers")
@@ -94,13 +102,27 @@ def boundaries(graph, sub, mixed):
         else:
             continue
         x, y = op.inputs[0], op.outputs[0]
+        if mixed and "verify" in graph.signatures and (layer in ("draft", "look") or layer.startswith("d") and layer[1:].isdigit()):
+            require(kind(x) == kind(y) == F32, "32-bit input and output in the draft model")
+            continue
+        if mixed and role == "abc":
+            # A short convolution keeps its three input projections in float32.
+            width = tensors[x].shape[-1]
+            require(layer.isdecimal() and where in graph.signatures and f"kv_cache_c_{layer}" in graph.ports(where)[0]
+                    and tuple(tensors[op.inputs[1]].shape) == (3 * width, width)
+                    and kind(x) == kind(y) == F32, "a 32-bit projection for the short convolution")
+            continue
         if mixed:
-            require(role in ROLES or role in full or role == "moe", "a known matrix role for every product")
+            require(role in known, "a known matrix role for every product")
         feed = role in ("gate", "up", "gu", "moe", "expert_router", "shared_gate")
         norm = f"{layer}.post_norm" if feed and not scheduled else f"{layer}.in_norm"
+        if variant and role in KIMI:
+            require(kind(op.inputs[1]) == TYPE.INT4, f"four-bit weights for {role}")
+            if role == "qb":
+                norm = f"{layer}.qn"
         if mixed and role in ("expert_router", "shared_gate"):
             require(norms.setdefault(norm, x) == x, "the shared norm as the router input")
-        if not mixed or role in full:
+        if not mixed or role not in half_roles:
             require(kind(x) == kind(y) == F32, f"32-bit input and output for {role}")
             continue
         require(kind(x) == kind(y) == F16, f"16-bit input and output for {role}")
@@ -144,24 +166,35 @@ def other_types(graph, sub, op, require):
         require(inputs[2] == TYPE.INT32 and all(t in (TYPE.INT4, TYPE.INT8) for t in inputs[3:9:2]), "integer expert indices and codes")
         return
     if kind == "FULLY_CONNECTED":
-        require(inputs[1] in (TYPE.INT4, TYPE.INT8), "4-bit or 8-bit matrix weights")
+        matrix = sub.tensors[op.inputs[1]]
+        if matrix.type == F32 and (matrix.buffer or matrix.externalBuffer):
+            # A small matrix that is kept whole, such as the low-rank ones of linear attention.
+            require(inputs[0] == F32 and outputs == [F32], "32-bit values around a 32-bit matrix")
+            return
+        require(inputs[1] in (TYPE.INT4, TYPE.INT8), "4-bit, 8-bit or stored 32-bit matrix weights")
         return
     if kind == "CAST":
         if F16 not in inputs + outputs:
-            require((inputs[0], outputs[0]) in ((TYPE.BOOL, F32), (TYPE.INT32, F32), (F32, TYPE.INT32)), "a mask or index CAST")
+            require((inputs[0], outputs[0]) in ((TYPE.BOOL, F32), (TYPE.INT32, F32), (F32, TYPE.INT32), (TYPE.BOOL, TYPE.INT32)), "a mask or index CAST")
+        return
+    if kind == "SELECT_V2":
+        require(inputs[0] == TYPE.BOOL and inputs[1] == inputs[2] and outputs == inputs[1:2], "matching choices for SELECT_V2")
+        return
+    if kind == "ARG_MAX":
+        require(outputs == [TYPE.INT32], "integer token indices")
         return
     if kind == "TOPK_V2":
         require(outputs == [F32, TYPE.INT32], "32-bit scores and integer choices")
         return
-    if kind in ("SLICE", "RESHAPE", "TRANSPOSE", "GATHER", "DYNAMIC_UPDATE_SLICE", "PACK", "CONCATENATION", "ADD", "SUB", "MINIMUM", "MUL"):
+    if kind in ("SLICE", "RESHAPE", "TRANSPOSE", "GATHER", "DYNAMIC_UPDATE_SLICE", "PACK", "CONCATENATION", "ADD", "SUB", "MINIMUM", "MAXIMUM", "DIV", "MUL"):
         expected = inputs[0]
-        if kind in ("PACK", "CONCATENATION", "ADD", "SUB", "MINIMUM", "MUL"):
+        if kind in ("PACK", "CONCATENATION", "ADD", "SUB", "MINIMUM", "MAXIMUM", "DIV", "MUL"):
             require(len(set(inputs)) == 1, f"matching input types for {kind}")
         if kind in ("SLICE", "RESHAPE", "TRANSPOSE", "GATHER"):
             require(all(t == TYPE.INT32 for t in inputs[1:]), f"integer indices for {kind}")
     elif kind == "QUANTIZE" or kind == "odml.cache_update" and inputs[3:5] == [TYPE.INT8, TYPE.INT8]:
         expected = TYPE.INT8
-    elif kind in ("REDUCE_ANY", "NOT_EQUAL", "EQUAL", "LESS", "GREATER", "LOGICAL_AND"):
+    elif kind in ("REDUCE_ANY", "NOT_EQUAL", "EQUAL", "LESS", "GREATER", "LOGICAL_AND", "LOGICAL_OR", "LESS_EQUAL", "GREATER_EQUAL"):
         expected = TYPE.BOOL
     else:
         expected = F32
@@ -189,8 +222,11 @@ def finite_product(name, *values, old=False):
                     raise OutOfRange(name, old)
 
 
-def range_check(program):
+def range_check(program, *, experts=True):
     if getattr(program.sub, "half_products", None):
+        source = getattr(program.graph.file, "original_file", None)
+        if experts and getattr(source, "kimi_products", "") == "only":
+            return None
         return getattr(program.graph.file, "check_range", finite_product)
 
 
@@ -204,7 +240,7 @@ def check_product(question, product, result):
         role = "shared " + role
     if role == "in_proj":
         role = "the joined input"
-    range_check(program)(f"{role} of layer {layer}", question.values[product.source], result)
+    range_check(program, experts=False)(f"{role} of layer {layer}", question.values[product.source], result)
 
 
 def for_cpu(file, *, old=False):
@@ -239,6 +275,7 @@ def for_cpu(file, *, old=False):
                 op.inputs, op.outputs = op.inputs.copy(), op.outputs.copy()
                 op.inputs[0], op.outputs[0] = before[op.inputs[0]], back[op.outputs[0]]
             sub.operators.append(op)
+    result.kimi_products = ""
     result.half_products = result.only_on_a_gpu = False
     return result
 
@@ -258,6 +295,7 @@ def cpu_path(file):
         data = file.bytes[section.begin:section.end]
         if section.begin == graph.begin:
             notes.pop("products")
+            notes.pop("kimi_products", None)
             notes.pop("backend_constraint")
             start = min((b.offset for b in graph.model.buffers if b.offset), default=len(data))
             if len(header) > start:

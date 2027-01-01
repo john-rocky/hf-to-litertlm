@@ -1,10 +1,10 @@
 """The reference decoder reading several independent texts in 32-bit floats."""
 import numpy as np
 
-from . import parallel, reference
+from . import parallel, reference, sinks
 from .check_agreement import Matrix
 from .errors import Unusable
-from .gated_delta import KEY_WIDTH, update
+from .gated_delta import update
 
 # Groups of two or more share this bound on retained keys, values and running states.
 CACHE_BYTES = 256 << 20
@@ -13,9 +13,13 @@ PREFILL = 32  # tokens read at a time before any answer starts, to bound the att
 
 
 def sizes(c, length):
+    if getattr(c, "inkling", False):
+        k = c.kv_heads * c.head_dim
+        rows = sum(min(length, c.window) if i in c.window_layers else length for i in c.order)
+        return 4 * (2*k*rows + 3*len(c.order)*(2*k + 2*c.hidden))
     states = len(c.conv_layers)
     if c.linear_heads:
-        running = (c.conv_length - 1) * c.channels + c.linear_heads * KEY_WIDTH * c.linear_value
+        running = (c.conv_length - 1) * c.channels + c.linear_heads * c.key_width * c.linear_value
     else:
         running = (c.conv_length - 1) * c.hidden
     attention = c.layers - states
@@ -50,11 +54,20 @@ class Decoder:
         self.c, self.embed = original.config, original.weights["embed"]
         if any(type(i) is not int or not 0 <= i < self.c.vocab for i in self.suppressed) or len(set(self.suppressed)) == self.c.vocab:
             raise Unusable("Check the suppressed token ids in generation_config.json against the vocabulary.")
+        if getattr(self.c, "inkling", False):
+            self.original, self.pool = original, pool
+            self.suppressed = [i for i in self.suppressed if i < self.c.output]
+            if len(set(self.suppressed)) == self.c.output:
+                raise Unusable("Leave at least one output token unsuppressed.")
+            return
         self.weights = {name: Matrix(name, weight, pool, None) for name, weight in original.weights.items()}
         self.weights.update({name: np.frombuffer(weight.codes(0, 1), "<f4") for name, weight in original.vectors.items()})
 
     def replies(self, prompts, limits, stops):
         """Decode greedily from logits. Reaching the budget counts as cut even on a stop token."""
+        if getattr(self.c, "inkling", False):
+            from .inkling_reference import replies
+            return replies(self.original, self.pool, prompts, limits, stops, self.suppressed)
         batch = Batch(self, len(prompts), max(len(text) + limit for text, limit in zip(prompts, limits, strict=True)))
         replies = [[] for _ in prompts]
         cut = [False for _ in prompts]
@@ -130,8 +143,11 @@ class Batch:
             allowed &= past > places - c.window
         scores = (q @ keys.swapaxes(-1, -2)).reshape(len(q), c.kv_heads, share, tokens, end - left)
         scores = np.where(allowed, scores, -np.inf)
-        scores = np.exp(scores - scores.max(-1, keepdims=True))
-        scores /= scores.sum(-1, keepdims=True)
+        if c.sinks:
+            scores = sinks.probabilities(scores, self.decoder.weights[f"{layer}.sinks"].reshape(c.kv_heads, share, 1, 1))
+        else:
+            scores = np.exp(scores - scores.max(-1, keepdims=True))
+            scores /= scores.sum(-1, keepdims=True)
         y = scores.reshape(len(q), c.kv_heads, share * tokens, end - left) @ values
         return y.reshape(len(q), c.heads, tokens, c.head_dim).swapaxes(0, 1).reshape(c.heads, -1, c.head_dim)
 
@@ -151,13 +167,13 @@ class Batch:
     def linear(self, layer, x, name, epsilon):
         c, weight = self.c, self.decoder.weights.__getitem__
         n = c.conv_length - 1
-        previous, matrix = self.state(layer, (n, c.channels), (c.linear_heads, KEY_WIDTH, c.linear_value))
+        previous, matrix = self.state(layer, (n, c.channels), (c.linear_heads, c.key_width, c.linear_value))
         x = x.reshape(-1, self.tokens, x.shape[-1])
         rows, projected, inputs = reference.linear_parts(c, weight, x, name, previous[self.active], epsilon)
         flattened = [a.swapaxes(0, 1).reshape(self.tokens, len(x) * c.linear_heads, *a.shape[3:]) for a in inputs]
-        y, end = update(*flattened, matrix[self.active].reshape(-1, KEY_WIDTH, c.linear_value))
+        y, end = update(*flattened, matrix[self.active].reshape(-1, c.key_width, c.linear_value))
         previous[self.active] = rows[:, -n:]
-        matrix[self.active] = end.reshape(len(x), c.linear_heads, KEY_WIDTH, c.linear_value)
+        matrix[self.active] = end.reshape(len(x), c.linear_heads, c.key_width, c.linear_value)
         y = y.reshape(self.tokens, len(x), c.linear_heads, c.linear_value).swapaxes(0, 1)
         return None, reference.linear_out(c, weight, name, y, projected, epsilon).reshape(len(x) * self.tokens, -1)
 

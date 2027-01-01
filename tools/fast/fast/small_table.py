@@ -13,6 +13,7 @@ import numpy as np
 
 from . import chat_template, check_template, metadata, plain_look, progress, text_inputs
 from .check_original import in_own_process
+from .check_text import TOKENIZERS
 from .drafter_weights import Scaled, active_scales
 from .errors import Refused, Unusable
 from .look_ahead import COLUMNS, GROUPS
@@ -27,13 +28,7 @@ TALKS = (0, 89, 34, 123, 68, 157, 13, 102, 47, 136, 81, 26, 115, 60, 149, 5, 94,
 BATCH = 4096  # rows of the vocabulary at once
 
 
-def sample(old, pieces=PIECES, length=text_inputs.LONG):
-    """Use the template and tokenizer in OLD, even if the draft comes from a parent model."""
-    config = old.config
-    data = {s.kind: bytes(old.container.data(s)) for s in old.container.sections if s.kind in ("LlmMetadataProto", "HF_Tokenizer_Zlib")}
-    if len(data) != 2:
-        raise Refused("Reading the sample needs the tokenizer and chat template. Take a file written by the model command.")
-    meta = metadata.LlmMetadata.FromString(data["LlmMetadataProto"])
+def conversations(meta):
     if not meta.jinja_prompt_template:
         raise Refused("The file has no chat template. Make it again with a template for this model.")
 
@@ -41,10 +36,21 @@ def sample(old, pieces=PIECES, length=text_inputs.LONG):
         return chat_template.render(meta.jinja_prompt_template, chat_template.parts(messages), **context)
 
     try:
-        texts = text_inputs.sample_talks(SimpleNamespace(prompt=prompt), places=TALKS)
+        return text_inputs.sample_talks(SimpleNamespace(prompt=prompt), places=TALKS)
     except Unusable:
         raise Unusable("The chat template in OLD cannot write a question with its answer, and draft reads such texts as a sample. First run "
                        "python fast.py file OLD.litertlm BASE.litertlm --form text.original --original MODEL, then give BASE.litertlm to draft.") from None
+
+
+def tokenize(old, texts=None):
+    """Use the tokenizer in OLD. Only calibration conversations need the chat template."""
+    config = old.config
+    found = [s for s in old.container.sections if s.kind in ("LlmMetadataProto", *TOKENIZERS)]
+    data = {s.kind: bytes(old.container.data(s)) for s in found}
+    if len(found) != 2 or len(data) != 2 or "LlmMetadataProto" not in data:
+        raise Refused("Reading the sample needs the tokenizer and chat template. Take a file written by the model command.")
+    if texts is None:
+        texts = conversations(metadata.LlmMetadata.FromString(data["LlmMetadataProto"]))
     small = check_template.Config(**check_template.SMALL, vocab=config.vocab, cache=512, theta=10000., norm_eps=1e-6)
     data["ExecutorMetadataProto"] = metadata.caches(small).SerializeToString(deterministic=True)
     sections = [(kind, {}, value) for kind, value in data.items()]
@@ -52,8 +58,17 @@ def sample(old, pieces=PIECES, length=text_inputs.LONG):
         talks, error = in_own_process(check_template.__name__, path, "tokens", data=json.dumps(texts))
     if error:
         raise Unusable(f"LiteRT-LM could not tokenize the sample ({error}). Install the tool's runtime and check the tokenizer.")
+    if len(talks) != len(texts):
+        raise Refused("The tokenizer did not return one token list per sample text.")
+    if any(type(i) is not int or not 0 <= i < config.vocab for talk in talks for i in talk):
+        raise Refused("The tokenizer returned a sample token outside the language model's vocabulary.")
+    return talks
+
+
+def sample(old, pieces=PIECES, length=text_inputs.LONG):
+    """Build the calibration rows without any of the held-out prompts."""
     needed = 1 + pieces * (length - 1)
-    tokens = [token for talk in talks for token in talk]
+    tokens = [token for talk in tokenize(old) for token in talk]
     if len(tokens) < needed:
         if pieces != 1 or not tokens:
             raise Refused(f"The sample gives fewer than {needed:,} tokens. Check the tokenizer and the chat template in the language model.")
@@ -89,7 +104,10 @@ def read_sample(old, tokens, taps, pool=None):
     """Run complete pieces together, stopping before the output matrix. With a pool each piece has a thread of its own."""
     each = pool.map if pool else map
     c, length = old.config, tokens.shape[1]
+    from .draft_experts import reader as with_experts
+
     weight, cache = reader(old.matrices)
+    weight = with_experts(old, weight)
     ids, indices = np.unique(tokens, return_inverse=True)
     vectors = np.concatenate([numbers_of(old.matrices["embed"], int(i), 1) for i in ids])[indices.reshape(tokens.shape)]
     positions = np.arange(length)
@@ -114,7 +132,10 @@ def states(old, d, added, tokens, pool=None, sample_states=None):
     if sample_states is not None:
         sample_states.append((np.concatenate([tokens[0], tokens[1:, 1:].ravel()]), taps))
     last = numbers_of(old.matrices["norm"], 0, 1)[0]
-    look, _ = reader(added)
+    look, cache = reader(added)
+    if d.config.mixture:
+        from . import look_experts
+        cache["look.moe"] = look_experts.plain(d.config, added)
     found = []
     for x, h in zip(vectors, hidden):
         h = norm(h[:-1], last, c.norm_eps, c.norm_groups, c.mean_by_sum)

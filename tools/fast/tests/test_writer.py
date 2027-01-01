@@ -57,7 +57,8 @@ MODELS = {
     "frequencies": [dict(frequencies=STRETCHED), dict(frequencies=STRETCHED, frequency_layers=(1,)), dict(frequencies=STRETCHED, rope_gain=1.25),
                     dict(frequencies=STRETCHED, exact_angles=True), dict(frequencies=SHORT, frequency_layers=(1,))],  # fmt: skip
     "window": [dict(window=12, window_layers=(0,)), dict(window=5, window_layers=(1,)), dict(window=30, window_layers=(0, 1))],
-    "head_gates": [dict(head_gates=True)],
+    "head_gates": [dict(head_gates=True), dict(head_gates=True, head_activation="softplus")],
+    "heads_per_layer": [dict(heads_per_layer=True)],
     "activation": [dict(activation="gelu")],
     "turned": [dict(turned=8)],
     "unrotated": [dict(unrotated=(1,)), dict(unrotated=(0,), unrotated_q_scale=1.0), dict(unrotated=(0, 1))],
@@ -92,6 +93,8 @@ def config(settings):
         given["frequencies"] = tuple(float(x) / 2 ** min(3, 8 * i // half) for i, x in enumerate(frequencies(given["theta"], 2 * half)))
     if "input_width" in given:
         given["input_width"] = width_of(given["hidden"], len(given.get("vectors_between", ())))
+    if given.get("heads_per_layer"):
+        given["heads_per_layer"] = tuple(given["heads"] + i * given["kv_heads"] for i in range(given["layers"]))
     c = Config(**given)
     if c.passing_norm:  # its file holds the factor in the gain of a norm, in 16 bits, so it is one that fits into them
         c = replace(c, q_scale=float(np.float16(operators.PASS * c.q_scale)) / operators.PASS)
@@ -149,6 +152,10 @@ def random_weights(c):
     shapes |= {name: (1, c.hidden) for name in ("in_norm", "post_norm", "attn_post_norm", "ffn_post_norm")}
     model = {"embed": (c.vocab, c.hidden), "head": (c.vocab, c.hidden), "norm": (1, c.hidden), "back": (c.hidden, c.hidden)}
     weights = Weights(model | {f"{layer}.{name}": shape for layer in range(c.layers) for name, shape in shapes.items()})
+    for i, heads in enumerate(c.heads_per_layer):
+        rows = heads * d
+        weights.shapes.update({f"{i}.q": (rows, c.hidden), f"{i}.o": (c.hidden, rows), f"{i}.head_gate": (heads, c.hidden),
+                               f"{i}.q_bias": (1, rows), f"{i}.qn": (1, rows if whole else d)})
     if c.tables:
         turns = np.float64(c.frequencies or frequencies(c.theta, c.turned or d))
         angles = np.outer(np.arange(c.cache), [*turns, *turns])
@@ -323,9 +330,15 @@ def found(fault):
 class Writer(unittest.TestCase):
     def test_every_setting_is_in_the_search(self):
         listed = {name for values in MODELS.values() for settings in values for name in settings}
-        # activation_note tells a GPU how to compute. Without experts no operator depends on it.
-        self.assertEqual({f.name for f in fields(Config)}, {*SIZES, *listed, *BYTE_CACHE, "max_timescale", "activation_note"})
+        # activation_note tells a GPU how to compute. Without experts no operator depends on it. Attention with compressed keys and values has tests of
+        # its own (test_latent_logits.py), and so have the places of a picture's tokens (test_places.py) and a raised token table (test_table_lift.py).
+        self.assertEqual({f.name for f in fields(Config)}, {*SIZES, *listed, *BYTE_CACHE, "down_scale", "max_timescale", "activation_note", "latent", "places", "token_lift"})
         self.assertEqual({f.name for f in fields(Form)}, set(CHOICES))
+
+    def test_down_scale(self):
+        for form in ("plain", "max"):
+            end, message = outcome(Case({}, {"form": form}), down_scale=float(np.float32(.22)))
+            self.assertEqual(end, "proven", message)
 
     def test_byte_cache(self):
         # Keep the original search seeds. Exercise both definitions with fixed steps for two layers.
@@ -351,7 +364,7 @@ class Writer(unittest.TestCase):
         ways = {(side, part, getattr(form, part)) for case in cases for side, form in enumerate(forms_of(case.form)) for part in CHOICES}
         every = {(side, part, way) for side in (0, 1) for part, known in CHOICES.items() for way in known}
         # A prompt has no single row, and products in 16 bits are for block schedules (test_half_products.py).
-        never = {(0, "attention", "rows"), (0, "products", "fp16"), (1, "products", "fp16")}
+        never = {(0, "attention", "rows"), (0, "products", "fp16"), (1, "products", "fp16"), (0, "choice", "by_rank")}
         self.assertEqual(ways, every - never, "ways that no case has")
 
     def test_faults(self):

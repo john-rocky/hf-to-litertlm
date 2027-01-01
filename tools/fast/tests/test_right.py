@@ -434,6 +434,8 @@ class Counting(unittest.TestCase):
             "          two digits 1 and 1, three digits 0 and 0, differences 0 and 0, products 0 and 0",
             "          began with a number 1 and 1, of these right 1 and 1",
             "Ask both models with --sets sums,only without --first. Compare matching full pairs from the first thousand.",
+            "answers   NEW unknown device, OLD unknown device. 1 compared, 1 identical, 1 right in both",
+            "skipped   remaining questions (--first), question sets x3 (not requested)",
             "OPEN",
         ])
 

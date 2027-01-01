@@ -26,7 +26,7 @@ def layer(call, index, x):
     conv, state = c.states(index)
     p, h, d = f"{index}.", c.linear_heads, c.linear_value
     row, gates = projections(call, index, x)
-    if t > 1 and index == c.conv_layers[0]:
+    if t > 1 and not hasattr(call, "real"):
         call.real = convolutions.real_tokens(g, call.mask, t)
     mask, count = call.real if t > 1 else (None, None)
     previous = call.port(conv, [1, c.conv_length - 1, c.channels])
@@ -85,18 +85,22 @@ def matrix(g, c, p, mixed, gates, current, mask, raw=None):
     return g.composite(gated_delta.NAME, inputs, [[1, t, h * d], g.shapes[current]], attributes, body)
 
 
-def convolve(g, c, row, previous, name, count):
+def convolve(g, c, row, previous, name, count, in_place=True):
+    """Without `in_place` by ordinary operators, for a graph whose states lie in two buffers that change places."""
     _, t, n = g.shapes[row]
     length = c.conv_length
+    settings = recurrent.conv_attributes(c) if c.linear_heads else dict(conv_L_cache=length, is_gated=False, use_silu=False)
 
     def body(b, x, state, weight, count=None):
         joined = b.concat([state, x], 1)
         new = convolutions.last_rows(b, joined, length - 1, count)
         y = convolutions.depthwise(b, joined, name, length)
-        return activated(b, y, "silu"), new
+        return (activated(b, y, "silu") if settings["use_silu"] else y), new
 
+    if not in_place:
+        return body(g, row, previous, None, count)
     inputs = [row, previous, g.weight(name, [1, length, n])] + ([] if count is None else [count])
-    return g.composite(short_conv.NAME, inputs, [[1, t, n], g.shapes[previous]], recurrent.conv_attributes(c), body)
+    return g.composite(short_conv.NAME, inputs, [[1, t, n], g.shapes[previous]], settings, body)
 
 
 def split(g, x, widths):
@@ -105,7 +109,7 @@ def split(g, x, widths):
 
 
 def normalized(g, x, c):
-    width, t = gated_delta.KEY_WIDTH, g.shapes[x][1]
+    width, t = c.key_width, g.shapes[x][1]
     x = g.reshape(x, [1, t, c.linear_keys, width])
     squares = g.op(OP.MEAN if c.linear_mean else OP.SUM, [g.multiply(x, x), g.integers([3])], g.shapes[x][:-1], options=tfl.ReducerOptionsT())
     squares = g.reshape(g.add(squares, g.number(c.norm_eps / width if c.linear_mean else c.norm_eps)), [1, t, c.linear_keys, 1])
@@ -137,10 +141,30 @@ def update(g, q, k, v, take, decay, state):
     return read(new, q), g.add(new, g.number(0))
 
 
+def times(g, a, b, left=False):
+    shape = g.shapes[a][:-2] + [g.shapes[a][-1 if left else -2], g.shapes[b][-1]]
+    options = filled(tfl.BatchMatMulOptionsT(), adjX=left)
+    return g.op(OP.BATCH_MATMUL, [a, b], shape, options=options)
+
+
+def triangular_inverse(g, a):
+    """Invert I - A for strictly lower A. Each step joins two neighboring blocks.
+    For diagonal inverses R and S, the lower left block is S times the coupling times R.
+    This avoids the large powers of A that can arise from repeated keys.
+    """
+    n = g.shapes[a][-1]
+    shape = [1] * (len(g.shapes[a]) - 2) + [n, n]
+    eye = g.constant(np.eye(n), shape)
+    rows, cols = np.indices((n, n))
+    for level in range((n - 1).bit_length()):
+        mask = ((rows ^ cols) >> level) == 1
+        cross = g.multiply(a, g.constant(mask, shape))
+        inverse = g.add(cross, eye) if not level else g.add(inverse, times(g, times(g, inverse, cross), inverse))
+    return inverse
+
+
 def chunks(g, q, k, v, take, decay, state):
     """Solve the triangular system for at most 64 successive corrections at once.
-    Merge adjacent solved blocks. Their inverses R and S stay on the diagonal, and
-    the lower left block of the inverse is S A R for the coupling A between them.
     The outputs use only earlier corrections and their own, and only the end matrix goes on."""
     _, t, h, d = g.shapes[v]
     width = g.shapes[k][-1]
@@ -155,11 +179,6 @@ def chunks(g, q, k, v, take, decay, state):
             y = g.concat([y, g.constant(np.zeros(shape), shape)], 1)
         return g.reshape(y, [h, count, n, *tail])
 
-    def times(a, b, left=False):
-        shape = g.shapes[a][:-2] + [g.shapes[a][-1 if left else -2], g.shapes[b][-1]]
-        options = filled(tfl.BatchMatMulOptionsT(), adjX=left)
-        return g.op(OP.BATCH_MATMUL, [a, b], shape, options=options)
-
     def column(x):
         return g.reshape(x, [*g.shapes[x], 1])
 
@@ -170,14 +189,9 @@ def chunks(g, q, k, v, take, decay, state):
     fade = g.multiply(g.each(OP.EXP, g.multiply(diff, lower)), lower)
     weighted = g.multiply(k, column(take))
     a = g.multiply(g.multiply(g.product(weighted, k), fade), g.constant(-np.tri(n, k=-1), [1, 1, n, n]))
-    eye = g.constant(np.eye(n), [1, 1, n, n])
-    rows, cols = np.indices((n, n))
-    for level in range((n - 1).bit_length()):
-        mask = ((rows ^ cols) >> level) == 1
-        cross = g.multiply(a, g.constant(mask, [1, 1, n, n]))
-        inverse = g.add(cross, eye) if not level else g.add(inverse, times(times(inverse, cross), inverse))
-    value = times(inverse, g.multiply(v, column(take)))
-    past = times(inverse, g.multiply(weighted, column(g.each(OP.EXP, total))))
+    inverse = triangular_inverse(g, a)
+    value = times(g, inverse, g.multiply(v, column(take)))
+    past = times(g, inverse, g.multiply(weighted, column(g.each(OP.EXP, total))))
     old, outputs = g.reshape(state, [h, width, d]), []
     for i in range(count):
         def part(x):
@@ -187,13 +201,13 @@ def chunks(g, q, k, v, take, decay, state):
 
         query, key, scale = part(q), part(k), part(total)
         share = g.multiply(g.product(query, key), part(fade))
-        delta = g.subtract(part(value), times(part(past), old))
-        earlier = times(g.multiply(query, column(g.each(OP.EXP, scale))), old)
-        outputs.append(g.add(earlier, times(share, delta)))
+        delta = g.subtract(part(value), times(g, part(past), old))
+        earlier = times(g, g.multiply(query, column(g.each(OP.EXP, scale))), old)
+        outputs.append(g.add(earlier, times(g, share, delta)))
         last = g.slice(scale, [0, n - 1], [h, 1])
         faded = g.multiply(old, column(g.each(OP.EXP, last)))
         rest = g.each(OP.EXP, g.op(OP.SUB, [last, scale], [h, n]))
-        old = g.add(faded, times(g.multiply(key, column(rest)), delta, left=True))
+        old = g.add(faded, times(g, g.multiply(key, column(rest)), delta, left=True))
     out = outputs[0] if count == 1 else g.concat(outputs, 1)
     if count * n != t:
         out = g.slice(out, [0, 0, 0], [h, t, d])

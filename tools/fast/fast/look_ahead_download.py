@@ -12,6 +12,7 @@ import numpy as np
 
 from . import read_hf
 from .errors import Refused, Unusable
+from .refetch import damaged, retry
 
 TABLES = ("model.embed_tokens.weight", "model.language_model.embed_tokens.weight")
 BLOCK = 16 << 20
@@ -65,7 +66,7 @@ def reader(stack, source, file, size):
 
     def read(start, count):
         if start < 0 or count <= 0 or start + count > size:
-            raise Unusable(f"Choose another copy of {file} because a byte range lies outside the file.")
+            raise damaged(file, "has a byte range outside the file", source)
         try:
             if url:
                 data = http_range(url, start, count, size)
@@ -77,14 +78,16 @@ def reader(stack, source, file, size):
                 data = opened.read(count)
         except (io.UnsupportedOperation, NotImplementedError):
             raise NoRanges from None
-        except (NoRanges, Unusable):
+        except Unusable as why:
+            raise Unusable(f"{why} {retry(file, source)}") from None
+        except NoRanges:
             raise
         except Exception:
-            raise Unusable(f"Retry the download because the connection broke while reading {file}.") from None
+            raise damaged(file, "could not be read because the connection broke", source) from None
         if len(data) == size and count < size:
             raise NoRanges
         if len(data) != count:
-            raise Unusable(f"Retry the download because the server sent the wrong number of bytes for {file}.")
+            raise damaged(file, f"got the wrong number of bytes from the server ({len(data):,} of {count:,})", source)
         return data
 
     return read
@@ -116,7 +119,7 @@ def plan(source, missing, listed, shape, rows, stack):
     head, shards, offset = {}, [], 0
     for file, size in missing.items():
         read = reader(stack, source, file, size)
-        header = read_hf.tensor_header(file, size, read, remote=True)
+        header = read_hf.tensor_header(file, size, read, remote=True, source=source)
         check_shard(file, header, listed)
         pieces = []
         for name, (kind, dims, start) in sorted(header.items(), key=lambda item: item[1][2]):

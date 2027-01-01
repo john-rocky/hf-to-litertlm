@@ -10,7 +10,7 @@ from fast import blocks  # noqa: E402
 
 
 def model(hidden, heads, kv_heads, head_dim, ffn, vocab=131072):
-    return SimpleNamespace(hidden=hidden, heads=heads, kv_heads=kv_heads, head_dim=head_dim, ffn=ffn, vocab=vocab, linear_heads=0, conv_layers=(), channel_gates=False)
+    return SimpleNamespace(hidden=hidden, heads=heads, kv_heads=kv_heads, head_dim=head_dim, ffn=ffn, vocab=vocab, layers=1, heads_per_layer=(), linear_heads=0, conv_layers=(), channel_gates=False)
 
 
 class BlocksTest(unittest.TestCase):

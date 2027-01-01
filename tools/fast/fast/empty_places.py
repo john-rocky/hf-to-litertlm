@@ -30,26 +30,53 @@ def fact(container, skim):
 
 
 def unnamed(container, decode):
-    """The sentence for a new graph, which knows the empty places by the mask, where the old single-token graph leaves out a token that the file does not name."""
+    """Report where an old graph recognizes padding by number, even inside a prompt."""
+    from . import mamba
+    from .roles import RUNNING
+
+    is_mamba = any(n.startswith("kv_cache_mr_") for n in decode.inputs)
+    if not is_mamba and not any(map(RUNNING.match, decode.inputs)):
+        return None
+    model = decode.graph.model
+    masked = {}
+    for name in model.signature_names:
+        call = model.signature(name)
+        token = mamba.padding_token(call) if is_mamba else _linear_token(call)
+        if token is not None:
+            masked[name] = token
+    if not masked:
+        return None
+    token = next(iter(masked.values()))
+    written, named = written_there(container)
+    if named and not is_mamba:
+        return None
+    notes = f"The notes name pad_token {written}." if named else "The file names no padding token (pad_token), so the runtime pads with token 0."
+    where = ["inside a prompt"] if masked.keys() - {"decode"} else []
+    if "decode" in masked:
+        where.append("in decode")
+    layer = "Mamba" if is_mamba else "linear attention"
+    return (f"The old {layer} graph treats token {token} as padding {' and '.join(where)}. {notes} "
+            f"The new graph uses the prompt mask and processes token {token} in text, so the state and replies can differ.")
+
+
+def _linear_token(call):
     from . import gated_delta, short_conv
 
-    operators = decode.graph.operators
+    operators = call.graph.operators
     makers = {t: o for o in operators for t in o.outputs}
 
     def left_out(flag):
         while (o := makers.get(flag)) and o.kind in ("RESHAPE", "CAST"):
             flag = o.inputs[0]
-        if o and o.kind == "NOT_EQUAL" and o.inputs[0] is decode.inputs.get("tokens") and constant(decode.graph, o.inputs[1]) and (numbers := o.inputs[1].values()).size == 1:
+        if o and o.kind == "NOT_EQUAL" and o.inputs[0] is call.inputs.get("tokens") and constant(call.graph, o.inputs[1]) and (numbers := o.inputs[1].values()).size == 1:
             return int(numbers.reshape(-1)[0])
 
     # A flag enters the block of linear attention, or multiplies what enters its convolution.
     flags = [o.inputs[6] for o in operators if o.kind == gated_delta.NAME and len(o.inputs) == 7]
     flags += [x for o in operators if o.kind == short_conv.NAME and (row := makers.get(o.inputs[0])) and row.kind == "MUL" for x in row.inputs]
     tokens = set(map(left_out, flags)) - {None}
-    if not tokens or written_there(container)[1]:
-        return None
-    return (f"The linear attention of this file leaves out the token {min(tokens)}, and the file names no padding token (pad_token). "
-            "The new graph takes this token like any other, so the replies to a text that holds it can differ.")
+    tokens.update(layer.padding for layer in getattr(call.graph, "counted", {}).values() if layer.padding is not None)
+    return min(tokens) if tokens else None
 
 
 def known_by(skim):

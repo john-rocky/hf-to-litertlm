@@ -8,7 +8,7 @@ from pathlib import Path
 from zipfile import BadZipFile
 
 import numpy as np
-import torch
+from .optional_torch import torch
 
 from . import by_inputs
 from .errors import Unusable
@@ -22,7 +22,7 @@ def identity(a, original, pieces, head_only):
         if path.suffix == ".safetensors" or path.name in ("config.json", "model.safetensors.index.json"):
             stat = path.stat()
             files.append((str(path.resolve()), stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns))
-    data = [a.origin, a.scales, pieces, head_only, files, torch.__version__]
+    data = [a.origin, a.scales, pieces, head_only, files, torch.__version__, getattr(a, "auto_output", False)]
     return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
 
 
@@ -109,7 +109,7 @@ class Saved:
         return made
 
     def remove(self):
-        names = {"source", "state", *(f"{i}.peaks" for i in range(self.original.config.layers))}
+        names = {"source", "state", "head.sample", *(f"{i}.peaks" for i in range(self.original.config.layers))}
         for k in self.original.weights:
             names.update(k + suffix for suffix in (".codes", ".scales", ".floors", ".sum", ".rows", "_codes", "_scales"))
             if k.endswith(".expert_up"):

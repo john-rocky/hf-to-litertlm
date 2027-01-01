@@ -15,7 +15,7 @@ from .old_graph import Model
 from .origin import named_model
 from .plans import CopySections, test_written
 from .read_hf import read_json
-from .report import tool, versions
+from .report import test_space, tool, versions
 from .skim import Skim
 from .template_render import TemplateError, render
 from .weight_map import section_list
@@ -235,7 +235,7 @@ class TextOriginal(CopySections):
     keep_notes = True
     needs_gpu = False
 
-    def __init__(self, container, original, template=None):
+    def __init__(self, container, original, template=None, past="prompt"):
         from .model import check_chat, read_template
 
         template = read_template(template)
@@ -265,7 +265,7 @@ class TextOriginal(CopySections):
             after = metadata.Tokenizer(folder, rows).section()
         changed = tokenizer_changes(before, after, rows)  # before the runtime reads this tokenizer
         with reading_the_source(ANOTHER if template else SOURCE):
-            self.sections, self.notes, self.chat = metadata.describe(folder, self.config, template, self.kind)
+            self.sections, self.notes, self.chat = metadata.describe(folder, self.config, template, self.kind, past=past)
         check_media(self.chat, old)
         try:
             self.sentence, _ = check_chat(self, folder, template, self.kind)
@@ -296,8 +296,9 @@ class TextOriginal(CopySections):
     def report(self):
         changed = bool(self.changes)
         needs = {"output_bytes": self.output_bytes() if changed else 0}
-        if changed and any(s.items.get("products") == "fp16" for s in self.container.sections):
-            needs["with_test"] = {"temporary_disk_bytes": self.container.source.size + needs["output_bytes"]}
+        if changed:
+            half = any(s.items.get("products") == "fp16" for s in self.container.sections)
+            needs["with_test"] = test_space(self.container, needs["output_bytes"], half, half)
         return {
             "tool": tool(), "versions": versions(), "taken": False, "asked_for": [TEXT],
             "changed": changed, "rewrite": "text" if changed else "none", "why_not": None if changed else SAME,

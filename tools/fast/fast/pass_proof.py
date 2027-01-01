@@ -33,6 +33,13 @@ def stand_ins(weights):
     return weight
 
 
+def prompt_ids(random, vocab, count):
+    """Include a live zero at both boundaries and among the words."""
+    ids = random.integers(0, vocab, count)
+    ids[[0, count // 2, -1]] = 0
+    return ids
+
+
 def prove(graph, c, weights):
     model = Model(Source(graph))
     c = replace(c, norm_eps=float(np.float32(c.norm_eps)), q_scale=float(np.float32(c.q_scale)))
@@ -52,10 +59,12 @@ def prove(graph, c, weights):
         progress.part(name)
         call = model.signature(name)
         t = call.inputs["input_pos"].shape[0]
-        ids = np.random.default_rng(start).integers(1, c.vocab, n)
+        rng = np.random.default_rng(start)
+        ids = rng.integers(0, c.vocab, n) if name == "decode" else prompt_ids(rng, c.vocab, n)
         slots = np.arange(start, start + n)
         mask = np.arange(c.cache) <= slots[:, None]
-        given = dict(tokens=np.pad(ids, (0, t-n)), mask=np.pad(mask, ((0, t-n), (0, 0))), input_pos=start + np.arange(t),
+        padded = np.pad(ids, (0, t-n), constant_values=c.vocab - 1 if start else 0)
+        given = dict(tokens=padded, mask=np.pad(mask, ((0, t-n), (0, 0))), input_pos=start + np.arange(t),
                      param_tensor=np.array([start, start+n, start+n, 0, 0, 0, 0]))
         arrays = {}
         for key, port in call.inputs.items():

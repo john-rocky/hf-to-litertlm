@@ -94,14 +94,18 @@ def delegate_status(messages):
     return delegate and STATUS.search(messages, delegate.end())
 
 
-def gpu_trouble(messages):
+def gpu_trouble(messages, driver=None):
+    """`driver`: the name of what computes on the CPU in place of a GPU, where the log names one."""
     status = delegate_status(messages)
     if status and status[1] not in ("INVALID_ARGUMENT", "UNIMPLEMENTED") and re.search("device|adapter|driver", status[0], re.I):
         return status[0].strip()
     if NO_ADAPTER.search(messages):
         return "the runtime found no GPU adapter."
     if LIMIT.search(messages):
-        return "the file hit a GPU adapter buffer limit."
+        if driver:
+            return (f"the runtime found no GPU here and tried {driver}, which computes on the CPU. "
+                    "A buffer of this file is over its limit. This says nothing about a GPU.")
+        return "a buffer of this file is over the buffer limit of this machine's GPU. Another GPU can still open it."
     if LOST.search(messages):
         return "the runtime lost the GPU device."
     if MEMORY.search(messages):
@@ -154,11 +158,19 @@ def reason(code, messages, last, gpu=False):
         return TooSlow(last)
     if gpu and re.search(r"\bUNAVAILABLE: GPU is busy\b", messages, re.I):
         return Stopped("the GPU is busy")
-    if gpu and (why := gpu_trouble(messages)):
+    if gpu and (why := gpu_trouble(messages, software_adapter(messages))):
         return Limit(why + " Check on another GPU")
     if any(word in messages for word in DEADLINES) or MEMORY.search(messages) or GONE.search(messages):
         return Stopped(why_stopped(messages, last))
     return last
+
+
+def software_adapter(messages):
+    """The adapter's name, if it computes on the CPU."""
+    from .check_answers import _adapter
+
+    adapter = _adapter(messages)
+    return adapter["name"] if adapter and adapter["software"] else None
 
 
 def why_stopped(messages, reason):

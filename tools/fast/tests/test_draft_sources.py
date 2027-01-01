@@ -61,7 +61,7 @@ class Sources(unittest.TestCase):
         path = self.folder / ONE
         write_tensors(path, {"norm": np.ones(64, "<f4")})
         path.write_bytes(path.read_bytes()[:-252])
-        with self.assertRaisesRegex(Unusable, "length"):
+        with self.assertRaisesRegex(Unusable, r"has \d+ bytes but its header asks for \d+\."):
             find_model(str(self.folder)).one_tensor(ONE, lambda names: "norm")
 
     def test_one_tensor_from_a_single_file(self):

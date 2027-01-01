@@ -6,7 +6,7 @@ graph      the bytes of decoder.write_graph; it names every weight it wants "wei
 matrices   {name: Matrix}, under the names of record.py; q, k, v and gate, up stay apart, this file stacks them where the graph wants it
 sections   everything else in the file, in order: [(kind, {note: value}, bytes)], kinds by the name or the number in the format
 
-No stored number changes on the way: a joined matrix is the rows of its parts, one below the other, with their scales. The same input
+A joined matrix is the rows of its parts, one below the other, with their scales. Only a planned token lookup changes its scales. The same input
 gives the same bytes on every machine, so there is no clock and no random number in the file.
 """
 import hashlib
@@ -24,6 +24,7 @@ import numpy as np
 from litert_lm_builder import litertlm_header_schema_py_generated as header
 from litert_lm_builder import tflite_schema_py_generated as tfl
 
+from . import tiles
 from . import progress
 from .container import HEADER_AT, KIND, MAGIC
 from .errors import Refused, Unusable
@@ -32,6 +33,7 @@ from .graph import WEIGHT
 from .old_graph import OUTSIDE
 from .oldest import notes_about_model, oldest_runtime, with_oldest_runtime
 from .stored import StoredFilter
+from .publish import give_name, is_still
 
 VERSION = 1, 9, 0  # of the container: the one that knows sections of weights
 PAGE = 16384  # a section begins at a multiple of this
@@ -43,6 +45,8 @@ MADE = *ORIGIN, GRAPH
 FIRST_ID = 1 << 31  # outside weights are numbered from here
 JOINED = {"qkv": ("q", "k", "v"), "gu": ("gate", "up"), "qkv_bias": ("q_bias", "k_bias", "v_bias"),
           "zba": ("z", "b", "a"), "ba": ("b", "a"), "in_proj": ("z", "channels", "dt")}
+JOINED.update({name + "_control": (name + "_forget", name + "_gain") for name in ("q", "k", "v", "mlp")})
+JOINED.update(query_parts=("q", "rel", "sink", "gate_attn"), attention_parts=("q", "rel", "sink", "gate_attn", "k", "v"))
 STORED = {2: tfl.TensorType.INT2, 4: tfl.TensorType.INT4, 8: tfl.TensorType.INT8, 16: tfl.TensorType.FLOAT16, 32: tfl.TensorType.FLOAT32}
 SHARED = "<f4", "<i8"  # scales and zero points
 LONGEST_SHAPE = 8  # a list that is no longer may be one of sizes or places
@@ -79,12 +83,13 @@ def packed(item, identifier=None):
         b.Finish(item.Pack(b), file_identifier=identifier)
     except flatbuffers.builder.BuilderSizeError:
         raise Refused("The graph exceeds the 2 GiB limit. Try fewer prompt graphs or larger blocks of weights per scale.") from None
-    return bytes(b.Output())
+    return bytes(memoryview(b.Bytes)[b.Head():])
 
 
 def scale_layout(m):
     """The delegate refuses a block scale tensor with just one block per row."""
-    return (0, 32) if m.block and m.block == m.shape[1] else (m.block, m.scale_bits)
+    block = getattr(m, "block", 0)
+    return (0, 32) if block and block == m.shape[1] else (block, m.scale_bits)
 
 
 def as_packed(m, scales):
@@ -124,12 +129,16 @@ class Weight:
     def codes(self):
         """The stored numbers, some rows at a time."""
         for m in self.parts:
-            rows = max(1, RUN * 8 // (m.shape[1] * m.bits))
+            rows = max(1, min(RUN, tiles.current.get().bytes) * 8 // (m.shape[1] * m.bits))
             for start in range(0, m.shape[0], rows):
                 yield m.codes(start, min(rows, m.shape[0] - start))
 
     def scales(self):
-        return b"".join(bytes(packed_scales(m, 0, m.shape[0])) for m in self.parts)
+        data = b"".join(bytes(packed_scales(m, 0, m.shape[0])) for m in self.parts)
+        if self.name == "embed" and (power := getattr(self.parts[0], "lookup_power", 0)):
+            from .table_lift import raised
+            return raised(np.frombuffer(data, f"<f{self.scale_bits // 8}"), power).tobytes()
+        return data
 
 
 class Scales:
@@ -169,7 +178,8 @@ class Binder:
     A matrix of 16 bits goes behind the graph, into the same section, and a DEQUANTIZE makes 32 bits of it. That is the one way that both a CPU
     and a GPU take: no kernel multiplies with 16 bits as they are, and a GPU does not find the numbers of another section behind a DEQUANTIZE."""
 
-    def __init__(self, graph, matrices, elsewhere=None):
+    def __init__(self, graph, matrices, elsewhere=None, *, inline=False):
+        self.inline = inline
         self.model = m = tfl.ModelT.InitFromPackedBuf(graph, 0)
         self.matrices, self.elsewhere = matrices, elsewhere or {}
         self.groups, self.outside, self.outside_of, self.weights = [OUTSIDE], [], {}, Pile()
@@ -263,12 +273,21 @@ class Binder:
             tensor.buffer = self.buffer((w.identity, "extended"), lambda: bytes(4 * shape[-1]) + b"".join(w.codes()))
             tensor.name = name
             return
+        if name.endswith(".shared_gate") and w.bits in (16, 32) and shape == (4, w.shape[1]) and w.shape[0] == 1:
+            if w.bits == 16:
+                tensor = self.widened(graph, tensor, name)
+                tensor.type = STORED[16]
+            tensor.buffer = self.buffer((w.identity, "four_rows"), lambda: b"".join(w.codes()) + bytes(3 * w.size))
+            tensor.name = name
+            return
         filter_shape = name.endswith(".filter") and w.is_row and len(shape) in (3, 4) and shape[0] == 1
         if filter_shape:
             filter_shape = (len(shape) == 3 or 1 in shape[1:-1]) and math.prod(shape) == w.shape[1]
         # A row of numbers stays in its order, whichever axis it lies on. The gains of a draft model's heads lie on two: one row for each head of each layer.
-        one_axis = w.is_row and math.prod(shape) == w.shape[1] and (max(shape) == w.shape[1] or name == "draft.kn")
-        if shape != w.shape and not filter_shape and not one_axis:
+        one_axis = w.is_row and math.prod(shape) == w.shape[1] and (max(shape) == w.shape[1] or name == "draft.kn" or getattr(w.parts[0], "inkling", False))
+        column = (name.endswith(".sinks") and w.is_row and len(shape) == 4 and shape[0] == shape[3] == 1
+                  and shape[1] * shape[2] == w.shape[1] and w.bits == 32)
+        if shape != w.shape and not filter_shape and not one_axis and not column:
             raise Unusable(f"the graph wants {name} as {list(shape)}, and the model has {list(w.shape)}")
         if w.bits == 16:
             tensor = self.widened(graph, tensor, name)
@@ -279,7 +298,7 @@ class Binder:
             self.scale(graph, tensor, w)
         if w.is_row:
             tensor.buffer = self.buffer((w.identity, "codes"), lambda: b"".join(map(bytes, w.codes())))
-        elif router or w.bits == 16 or w.bits == 32 and (name == "embed" or w.identity in self.buffers):
+        elif self.inline or router or w.bits == 16 or w.bits == 32 and (name == "embed" or w.identity in self.buffers):
             tensor.buffer = self.behind_the_graph(w)  # a GPU looks tokens up in a table of 32-bit floats only where it lies in the section of the graph
         else:
             tensor.externalBuffer = self.place(w)
@@ -355,6 +374,7 @@ class Binder:
         graph = packed(self.model, b"TFL3")
         if self.behind:
             size = -(-len(graph) // ALIGN) * ALIGN
+            del graph
             for b in self.behind:
                 b.offset += size - ALIGN
             graph = packed(self.model, b"TFL3")  # a place takes the same room whatever it is, so the graph is as long as before
@@ -484,6 +504,7 @@ def write_sections(path, parts, system=None, container_version=VERSION, *, keep_
         raise Unusable(f"{part} is there already: another run is writing it, or an earlier one was stopped; remove it or choose another name") from None
     except OSError as e:
         raise Unusable(f"{path} can not be written: {e}") from None
+    mine = os.fstat(f.fileno())
     try:
         with f:
             table, begin = [], PAGE
@@ -491,7 +512,8 @@ def write_sections(path, parts, system=None, container_version=VERSION, *, keep_
                 f.seek(begin)
                 digest = hashlib.sha256()
                 for piece in pieces():
-                    f.write(piece)
+                    if f.write(piece) != memoryview(piece).nbytes:
+                        raise OSError("Only part of a section was written.")
                     digest.update(piece)
                     del piece  # a view must not keep the previous expert bank alive
                 table.append((kind, {**notes, "sha256": digest.hexdigest()}, begin, f.tell()))
@@ -505,12 +527,23 @@ def write_sections(path, parts, system=None, container_version=VERSION, *, keep_
                 raise Unusable("the header of the new file is too long")
             f.seek(0)
             # The header declares the whole page. So `replace` can lay the table of a later file behind this one and change one byte to point there.
-            f.write(MAGIC + struct.pack("<4IQ", *container_version, 0, PAGE) + data)
+            header = MAGIC + struct.pack("<4IQ", *container_version, 0, PAGE) + data
+            if f.write(header) != len(header):
+                raise OSError("Only part of the header was written.")
             end = max([PAGE, *(stop for *_, stop in table)])
             if f.seek(0, os.SEEK_END) < end:  # the last part is empty, or there is none
                 f.truncate(end)
+            f.flush()
+            os.fsync(f.fileno())
+            mine = os.fstat(f.fileno())
+            if not is_still(mine, part):
+                raise Unusable(f"{part} was removed or replaced while this run was writing it. Run the command again with another output name.")
     except BaseException as e:
-        os.remove(part)
+        try:
+            if os.path.samestat(mine, os.lstat(part)):  # a run that began since may have its own there
+                os.remove(part)
+        except FileNotFoundError:
+            pass
         if isinstance(e, OSError):
             raise Unusable(f"{path} can not be written: {e}") from None
         raise
@@ -532,39 +565,6 @@ def need_room(path, size, for_test=0):
             raise Unusable(f"there is not enough room in {place}: {what} needs {wanted / 1e9:.1f} GB, and {free / 1e9:.1f} GB are free")
 
 
-def give_name(old, new):
-    """Renames a file, and never replaces one that is there."""
-    try:
-        os.link(old, new)
-    except FileExistsError:
-        raise Unusable(f"{new} is there already; this tool never writes over a file") from None
-    except OSError:  # a disk that has no second names
-        from . import interrupted
-
-        out = reservation = None
-        try:
-            with interrupted.reserving():
-                try:
-                    out = open(new, "xb")
-                except FileExistsError:
-                    raise Unusable(f"{new} is there already; this tool never writes over a file") from None
-                with out as stream:
-                    reservation = os.fstat(stream.fileno())
-            os.replace(old, new)
-        except BaseException:
-            # A signal can arrive after replace has moved the finished file.
-            if out is not None:
-                try:
-                    current = os.lstat(new)
-                    if not current.st_size and (reservation is None or os.path.samestat(reservation, current)):
-                        os.remove(new)
-                except FileNotFoundError:
-                    pass
-            raise
-    else:
-        os.remove(old)
-
-
 def stamped(system, table):
     """The notes about the file with an id that follows from its content. A date is written only if SOURCE_DATE_EPOCH gives one."""
     out = {k: v for k, v in system.items() if k not in ("uuid", "creation_timestamp")}
@@ -574,10 +574,10 @@ def stamped(system, table):
         out["creation_timestamp"] = datetime.fromtimestamp(int(seconds), timezone.utc).isoformat()
     return out
 
-
 def digest_of(path):
     digest = hashlib.sha256()
     with open(path, "rb") as f:
-        while piece := f.read(RUN):
+        while piece := f.read(min(RUN, tiles.current.get().bytes)):
             digest.update(piece)
+            del piece
     return digest.hexdigest()

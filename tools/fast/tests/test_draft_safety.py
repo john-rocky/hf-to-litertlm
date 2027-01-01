@@ -65,7 +65,7 @@ class Trials(unittest.TestCase):
             source.filter_rows(stored, padded.ravel().view("u1"), None)
 
     def test_negative_rates(self):
-        language = SimpleNamespace(config=SimpleNamespace(conv_layers=[0], linear_heads=2, log_rate=False), matrices={})
+        language = SimpleNamespace(config=SimpleNamespace(conv_layers=[0], linear_heads=2, log_rate=False, token_lift=()), matrices={})
         old = {"0.rate": source.floats([-1, -2])}
         for second in (np.log(2.), 0.):
             new = old | {"0.a_log": source.floats([0., second])}

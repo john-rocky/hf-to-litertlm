@@ -17,6 +17,7 @@ from .check_activation import Activation, energy
 from .check_expert_weights import PARTS, placement, tables_by_layer
 from .check_file import Line
 from .check_rounding import plain
+from .check_one_block import text_bounds
 from .expert_inputs import correction
 from .grouped_experts import choice, with_dense
 from .product_places import product_rows
@@ -112,24 +113,56 @@ def summary(layers):
                 rows_above={str(t): int(np.count_nonzero(rows > t)) for t in (3, 6, 12)})
 
 
-class Products:
+class Stacks:
+    def __init__(self, stacks):
+        self.stacks = stacks
+
+    def pieces(self, name, start, count):
+        stack, at = self.stacks[name]
+        first = at + start
+        for m in stack:
+            low, high = max(first, 0), min(first + count, m.rows)
+            if low < high:
+                yield m, low, high
+            first -= m.rows
+
+    def rows(self, name, start, count):
+        # Unpack the output matrix in batches. Joining full pieces would hold it twice.
+        result, at = None, 0
+        for m, low, high in self.pieces(name, start, count):
+            step = max(1, (1 << 20) // m.columns)
+            if high - low == count and count <= step:
+                return m.floats(low, high)
+            if result is None:
+                result = np.empty((count, m.columns), "f4")
+            for first in range(low, high, step):
+                last = min(first + step, high)
+                result[at:at + last - first] = m.floats(first, last)
+                at += last - first
+        if at != count:
+            raise ValueError(f"Missing rows of {name}.")
+        return result
+
+
+class Products(Stacks):
     """Takes part in the reading of the original (check_agreement.next_scores), and then has the line."""
 
     inputs = "the inputs of an English text"
     activation_only = False
     activation = None
     samples = None
+    silent_with_input = frozenset()
 
     def __init__(self, file, original, *, activation_only=False):
         self.file, self.original, self.stacks, self.sums = file, original, {}, {}
-        self.tables = tables_by_layer(file.decoder, "decode") if original.config.expert_layers else {}
+        self.tables = tables_by_layer(file.decoder, "decode", rebuild=True, mixture=original.config.mixture) if original.config.expert_layers else {}
         self.config = placement(original.config, self.tables)
         self.reached, self.samples = {}, {}
         self.activation = Activation()
         self.activation_only = activation_only
         if activation_only:
             return
-        for name, stack, first, rows in product_rows(file.decoder, original, self.config):
+        for name, stack, first, rows in product_rows(file.decoder, original, self.config, self.tables):
             self.stacks[name], self.sums[name] = (stack, first), np.zeros((2, rows))
 
     def read(self, threads):
@@ -143,19 +176,7 @@ class Products:
         tokens = [*vocabulary.beginning, *vocabulary.cut(TEXT)][:TOKENS]
         if len(tokens) < TOKENS:  # an unknown tokenizer: any tokens show more than none
             tokens, self.inputs = np.random.default_rng(0).integers(0, self.original.weights["embed"].shape[0], TOKENS).tolist(), "the inputs of random tokens"
-        next_scores(self.original, tokens, threads, self)
-
-    def pieces(self, name, start, count):
-        stack, at = self.stacks[name]
-        first = at + start
-        for m in stack:
-            low, high = max(first, 0), min(first + count, m.rows)
-            if low < high:
-                yield m, low, high
-            first -= m.rows
-
-    def rows(self, name, start, count):
-        return np.concatenate([m.floats(low, high) for m, low, high in self.pieces(name, start, count)])
+        next_scores(self.original, tokens, threads, self, picks=True)
 
     def add(self, name, start, weights, x, products):
         """x [tokens, columns] came into these rows of the original, and they gave `products`."""
@@ -165,9 +186,20 @@ class Products:
         at = 0
         for m, low, high in self.pieces(name, start, len(weights)):
             rows = slice(at, at + high - low)
-            other, scales = plain(weights[rows], m.block, m.bits == 8)
-            error, allowed = (np.square(np.subtract(x @ w.T, products[:, rows], dtype="f8")).sum(0) for w in (m.floats(low, high), other))
+            w, y = weights[rows], m.floats(low, high)
+            minimum = None
+            if m.block or m.bits == 4:
+                stored = getattr(m, "scales", None) if not m.block or m.block == w.shape[1] else None
+                stored = None if stored is None else stored[low:high]
+                minimum, silent, wrong = text_bounds(m.block, w, y, stored)
+            other, scales = plain(w, m.block, m.bits == 8, minimum)
+            error, allowed = (np.square(np.subtract(x @ a.T, products[:, rows], dtype="f8")).sum(0) for a in (y, other))
+            if minimum is not None:
+                scales[silent] = 0  # Only the error of the zero product is allowed here.
+                error[wrong] = np.inf
             used = np.square(x, dtype="f8").sum(0).reshape(scales.shape[1], -1).sum(1)
+            if minimum is not None and silent.all() and used.any():
+                self.silent_with_input |= {name}
             self.sums[name][:, start + at : start + rows.stop] += error, np.maximum(allowed, np.square(scales, dtype="f8") @ used / 12)
             at = rows.stop
 
@@ -201,7 +233,10 @@ class Products:
         for name, (error, allowed) in self.sums.items():
             off, room = float(error.sum()), float(allowed.sum())
             if not off and not room:
-                empty.append(name)
+                if name in self.silent_with_input:
+                    times[name] = 0.
+                else:
+                    empty.append(name)
                 continue
             ratio = off / room if room and np.isfinite(room) else float("inf")
             times[name] = ratio if np.isfinite(ratio) else float("inf")
@@ -269,7 +304,7 @@ def expert_answer(original, layer, x, scores, pool, products=None, *, texts=Fals
     compare = products is not None and not texts and not products.activation_only
     file_only = products is not None and texts
     bias = products.tables[layer]["up"].bias if file_only else correction(original, layer)
-    order, shares = choice(scores, c.mixture, bias, stored=file_only, exact=bool(c.blocks))
+    order, shares = choice(scores, c.mixture, bias, stored=file_only, exact=bool(getattr(c, "blocks", ())))
     if m.inside:
         gate = None
         if layer in c.gated_shared:
@@ -298,6 +333,7 @@ def expert_answer(original, layer, x, scores, pool, products=None, *, texts=Fals
         individual = np.zeros((2, m.experts))
     if ranges:
         measured, total = {}, np.zeros_like(x)
+    invalid = np.zeros(errors.shape[1], bool)
 
     def project(_):
         # Take the next expert under the same lock as the read. Jobs need not start in submission order.
@@ -342,9 +378,15 @@ def expert_answer(original, layer, x, scores, pool, products=None, *, texts=Fals
                     rounded, scales = plain(w, table.block, table.bits == 8, minimum)
                     values.append(multiply(inputs[1], rounded))
                     del rounded
-                del w
             if products:
                 matrix = table.floats(e)
+                if compare and table.bits == 4:
+                    steps = table.steps(e) if table.block == w.shape[1] else None
+                    if minimum is not None and steps is not None:
+                        steps = steps / m.square.up
+                    _, silent, wrong = text_bounds(table.block, w, matrix, steps, minimum or table.minimum)
+                    invalid[e] |= wrong.any()
+                    scales[silent] = 0
                 values.append(multiply(inputs[-1], matrix))
                 if measure and part == "down":
                     exact = multiply(true.pop(e), matrix)
@@ -353,6 +395,9 @@ def expert_answer(original, layer, x, scores, pool, products=None, *, texts=Fals
                     differences[:, e] = energy(diff[:n] * scale), energy(exact[:n] * scale)
                     if e < m.experts:
                         individual[:, e] = energy(diff), energy(exact)
+                del matrix
+            if not file_only:
+                del w
             if part == "gate":
                 hidden[e] = [activate(y) for y in values]
             elif part == "up" and not c.mixture.gate:
@@ -421,4 +466,5 @@ def expert_answer(original, layer, x, scores, pool, products=None, *, texts=Fals
     counts = np.bincount(order[:, :m.chosen].ravel(), minlength=m.experts)
     if measure:
         products.activation.record(layer, differences, individual, np.maximum(counts, min(ENOUGH, len(x))))
+    errors[0, invalid] = np.inf
     return result, errors, counts

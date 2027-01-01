@@ -1,5 +1,5 @@
 """The arithmetic of tune_steps.Matrix with each matrix read once or twice, not thirty times. PyTorch's compiler joins the operations into kernels of a CUDA card."""
-import torch
+from .optional_torch import torch
 
 from .tune_steps import UNIT, learned
 

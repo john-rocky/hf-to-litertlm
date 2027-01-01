@@ -2,20 +2,63 @@
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from . import long_outputs, progress
+import numpy as np
+
+from . import hf_config, long_outputs, progress
 from .by_inputs import AT_ONCE, need_room, rounded_by_inputs
 from .check_template import tokens_of
 from .errors import Unusable
 from .expert_weights import Bank, Tables
 from .languages import lacking, warning
-from .quantize import Rounded, rounded
+from .output_bits import Trial
+from .quantize import Kept, Rounded, rounded
 from .template_render import read_template
-from .text_inputs import LONG, chosen, in_pieces, most_pieces, read_talks, sample_talks
+from .text_inputs import LONG, Reading, chosen, in_pieces, most_pieces, read_talks, sample_talks
+
+
+def settle_the_ends(a, settings, by_text):
+    """The bits of the output matrix and of the token table where the user says nothing. Where they are one matrix, they have the same. A table of its
+    own with one scale a row loses much in 4 bits unless --spread has flattened its rows, and 8 bits cost no time: a token reads one row."""
+    kind = hf_config.DECODERS[settings["model_type"]]
+    asked, tied = a.table, settings.get("tie_word_embeddings", kind.tied)
+    a.auto_output = a.bits == 4 and a.output_bits is None and kind.output_bits == 4 and not (tied and asked == 4)
+    a.output_bits = a.output_bits or (kind.output_bits if a.bits == 4 else 8)
+    # The text cannot round the token table. With one scale a row in 4 bits it can lose more than any other matrix, and only one of its rows is read a token.
+    rough = a.output_scales == "row" and not a.spread and not tied
+    a.table_for_text = asked or (8 if rough else a.output_bits)
+    a.table = a.table_for_text if by_text else asked or 8
+    if a.table < a.output_bits and a.bits == 4 and tied:
+        raise Unusable(f"--table {asked} needs --output-bits 4 for this model: its token table is also its output matrix.")
+    if a.output_scales and a.table == a.output_bits == 8 and a.bits == 4:
+        raise Unusable("--output-scales has nothing to say here: the output matrix and the token table have 8 bits, with one scale a row. Take it away, or add --output-bits 4.")
+
+
+def sensitive_layers(original):
+    """A large hidden coordinate can drive a gated unit that writes straight back to it.
+
+    On the CPU each token's inputs share a byte scale. When one input sets that scale,
+    small inputs can disappear. A coarse weight on the large input can then change
+    the sign of the residual (SmolLM2-1.7B). Inspect only the rows returning to
+    coordinates with an unusually high gain. The two bounds are empirical.
+    """
+    for i in range(original.config.layers):
+        prefix = f"{i}."
+        norm = original.vectors.get(prefix + "post_norm")
+        if not norm or prefix + "gate" not in original.weights:
+            continue
+        gains = np.abs(np.frombuffer(norm.codes(0, 1), "<f4").astype("f8"))
+        down = original.weights[prefix + "down"]
+        for j in np.flatnonzero(gains > 2 * np.sqrt(np.mean(gains ** 2))):
+            if gains[j] * np.abs(down.rows(int(j), 1)).max() >= 4:
+                yield i
+                break
 
 
 def text_pieces(a, source, plan, report):
     progress.step("reading the text for rounding")
     talks, most = tokens_of(source.folder, plan.config, read_template(a.template), sample_talks(plan.chat, a.text)), most_pieces(plan.config) if a.text else None
+    if not a.text and a.long_outputs == 8:
+        plan.starts = [talk[:long_outputs.LONG] for talk in talks[:long_outputs.TALKS]]
     if a.rounding == "plain":  # only to measure keys and values
         from .kv_balance import sample
 
@@ -36,21 +79,42 @@ class Rounding:
     """The rounded matrices of the model. With a text they are made once, also when the file is written twice."""
 
     def __init__(self, a, pieces, layers=None, starts=None):
+        self.trial = Trial(pieces if a.rounding == "text" else None) if getattr(a, "auto_output", False) else None
         self.layers, self.starts, self.saved = layers, starts, None
         self.a, self.pieces, self.made = a, pieces, None
         self.timings, self.experts, self.counts, self.eight, self.balance = {}, None, [], frozenset(), None
+        self.blocks, self.coarse = {}, []  # the layers whose experts needed finer scales, and the experts that still have a large error
 
     def find_long(self, original, report, clock):
         """The original reads the beginnings of some conversations once, also when the file is written twice."""
+        if self.a.bits == 4 and not self.a.spread and not original.config.mixture and "first_round" not in report:
+            if layers := list(sensitive_layers(original)):
+                self.eight = frozenset(f"{i}.{role}" for i in layers for role in ("gate", "up"))
+                report["sensitive_layers"] = layers
+                where = ("layer " if len(layers) == 1 else "layers ") + ", ".join(map(str, layers))
+                self.a.origin["made_with"] += f" (8-bit gate and up in {where})"
+                print(f"8 bits    Kept 8 bits for gate and up in {where} (counting from zero). A large input can change the sign of the hidden state.", flush=True)
         if not self.starts:
             return
         progress.step("looking for very long outputs")
         with ThreadPoolExecutor(self.a.threads) as pool:
-            found = long_outputs.find(original, self.starts, pool, progress.part)
-        self.starts, self.eight = None, frozenset(found)
+            head = self.trial if self.a.rounding == "plain" and len(self.starts[0]) >= 2 else None
+            found = long_outputs.find(original, self.starts, pool, progress.part, head=head)
+        self.starts, self.eight = None, self.eight.union(found)
         report["long_outputs"] = {name: round(times, 1) for name, times in found.items()}
         print("8 bits    " + long_outputs.in_words(found, original.config), flush=True)
         clock.stop("long outputs")
+
+    def choose_output(self, plan, matrices, pool, report, clock):
+        """Settle both tables before the first attention reads the rounded embeddings."""
+        if self.trial is None or "output_choice" in report:
+            return
+        if self.made:
+            clock.stop("text rounding")
+        print(self.trial.choose(self.a, plan, matrices, pool, report), flush=True)
+        if self.made:
+            self.made.update(head=matrices["head"], embed=matrices["embed"])
+        clock.stop("output choice")
 
     def plain(self, original, pool):
         """These matrices give their sizes and storage before any numbers are read."""
@@ -62,7 +126,15 @@ class Rounding:
                 for layer in original.config.expert_layers:
                     for part in ("gate", "up", "down"):
                         weights.pop(f"{layer}.{part}", None)
-        made = dict(rounded(weights, self.a.bits, pool, scales=self.a.scales, table=self.a.table, output=self.a.output_bits, eight=self.eight))
+        joined = getattr(original.config, "gate_groups", ()) == ("zba",)
+        kept, eight = {}, self.eight
+        if getattr(original.config, "inkling", False):
+            from .inkling_weights import precision
+            kept = {name: Kept(w) for name, w in weights.items() if precision(name) == 32}
+            weights = {name: w for name, w in weights.items() if name not in kept}
+            eight = eight.union(name for name in weights if precision(name) == 8)
+        made = dict(rounded(weights, self.a.bits, pool, scales=self.a.scales, table=self.a.table, output=self.a.output_bits, eight=eight, joined_gates=joined))
+        made.update(kept)
         if self.experts:
             for name, bank in original.weights.items():
                 if isinstance(bank, Bank):
@@ -70,9 +142,29 @@ class Rounding:
                     made.update(self.experts.tables(name, bank, dense))
         return made
 
+    def eight_by_text(self, original, pool):
+        """Share one input profile across the experts of a layer, weighted by their routed shares."""
+        made = self.plain(original, pool)
+        reading = Reading(original, self.pieces, pool, progress.part, threads=self.a.threads, routed=True)
+        routed = {"expert_gate": "expert gate up", "expert_up": "expert gate up", "expert_down": "expert down"}
+        for layer, group, total in reading:
+            energy = total.diagonal().copy()
+            for name, weight in original.weights.items():
+                prefix, _, role = name.rpartition(".")
+                if prefix != ("" if layer is None else str(layer)):
+                    continue
+                if routed.get(role) == group:
+                    for expert in weight.weights:
+                        self.experts.energy[expert.name] = energy
+                elif name in made and reading.groups.get(role) == group:
+                    made[name].energy = energy
+        return made
+
     def matrices(self, original, pool, reader=None):
         if self.made is not None:
             # A second writer has a new pool for the matrices rounded on demand.
+            if self.experts:
+                self.experts.pool = pool
             for m in self.made.values():
                 if isinstance(m, Rounded):
                     m.pool = pool
@@ -92,9 +184,14 @@ class Rounding:
             self.made = taken
             return taken
         tensors = getattr(self.a, "device", "cpu") != "cpu" or getattr(self.a, "torch_cpu", False)
-        need_room(self.a, original, self.pieces, 1 if tensors else AT_ONCE, head_only=bool(taken))
+        eight = getattr(self.a, "bits", 4) == 8
+        if not eight:
+            need_room(self.a, original, self.pieces, 1 if tensors else AT_ONCE, head_only=bool(taken))
         progress.step("the rounding by the inputs")
         try:
+            if eight:
+                self.made = self.eight_by_text(original, pool)
+                return self.made
             if tensors:
                 from .device import convert
 
@@ -102,7 +199,8 @@ class Rounding:
             else:
                 made = rounded_by_inputs(original, self.pieces, pool, Path(self.a.new).parent, progress.part,
                                          self.a.scales, self.a.table, self.timings, self.a.threads, reader, self.a.output_bits, self.counts, head_only=bool(taken),
-                                         eight=self.eight, balance=self.balance)
+                                         eight=self.eight, coarse=self.coarse, blocks=self.blocks, balance=self.balance,
+                                         capture=self.trial.capture if self.trial else None)
             self.made = taken | made if taken else made
         except MemoryError:
             raise Unusable("There is too little memory for rounding by text. Try fewer threads or --rounding plain.") from None

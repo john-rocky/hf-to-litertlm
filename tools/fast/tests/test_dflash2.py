@@ -26,6 +26,7 @@ from fast.drafted import Drafted, late_class  # noqa: E402
 from fast.drafter_weights import matrices  # noqa: E402
 from fast.errors import Differs, Refused  # noqa: E402
 from fast.graph import Graph, Model, OP  # noqa: E402
+from fast.late import LateDrafted  # noqa: E402
 from fast.old_graph import Model as Read  # noqa: E402
 from fast.prove import Weights  # noqa: E402
 from fast.prove_drafts import stand_ins  # noqa: E402
@@ -87,8 +88,10 @@ class Settings(Folder):
         np.testing.assert_array_equal(w.row("0.qn"), np.r_[0:16:2, 1:16:2])
         np.testing.assert_array_equal(w("0.k").rows(1, 1)[0], np.arange(128, 192))
         np.testing.assert_array_equal(with_kernels(w).bases["d0.mlp_conv"], np.arange(256).reshape(2, 2, 64))
-        with self.assertRaisesRegex(ValueError, "language model.*convolution"):
-            late_class(mock.Mock(conv_layers=(0,), linear_heads=0, mamba_heads=0))
+        language = mock.Mock(conv_layers=(0,), linear_heads=0, mamba_heads=0, expert_layers=())
+        self.assertIs(late_class(language), LateDrafted)
+        language.expert_layers = (1,)
+        self.assertIs(late_class(language), LateDrafted)
 
     def test_weights(self):
         write_drafter(self.folder, SMALL, table=True)

@@ -137,12 +137,12 @@ class Writes:
         from .kv_cache import codes
 
         p = question.program
-        at, n = question.start, question.count
+        at, n = question.start, getattr(question, "filled", None) or question.count
         first = min(at, self.size)
         for i, out in enumerate(outputs):
             name = p.input_names[op.inputs[3+i]]
             step = p.sub.tensors[op.outputs[i]].quantization.scale[0]
-            x = have[op.inputs[i]][0]
+            x = have[op.inputs[i]][0, :, :n]
             original = self.raw[name][:, first:first+n]
             scale = np.abs(original).max()
             gap = _gap(original, x, scale) if scale or not np.isfinite(x).all() else float(np.abs(x).max())

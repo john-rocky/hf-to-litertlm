@@ -22,7 +22,7 @@ class ScalesByRole(Folder):
     def setUp(self):
         super().setUp()
         self.flags = "--no-test", "--no-gpu", "--threads", 1
-        self.enterContext(mock.patch.multiple(model, LENGTHS=(16,), check_template=lambda *args: ("checked", True, None)))
+        self.enterContext(mock.patch.multiple(model, LENGTHS=(16,), check_template=lambda *args, **more: ("checked", True, None)))
         self.enterContext(mock.patch.multiple(text_inputs, LONG=32, PIECES=8, FEWEST=4))
         self.enterContext(mock.patch.object(text_inputs, "read_talks", return_value=[["a question", "an answer"]] * 8))
 

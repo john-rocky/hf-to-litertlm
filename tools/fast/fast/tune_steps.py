@@ -1,6 +1,5 @@
 """One product at a time. Save its input, reconstruct its weight, consume its gradient before returning upstream."""
-import torch
-from torch.nn import functional as F
+from .optional_torch import torch
 
 from .quantize import LEAST_BLOCK_SCALE
 
@@ -120,7 +119,7 @@ class Matrix:
         u.copy_(first.neg_().add_(u).clamp_(-8 * UNIT - 1023, 7 * UNIT + 1023))
 
 
-class Product(torch.autograd.Function):
+class Product(torch.autograd.Function if torch is not None else object):
     """The hidden stream keeps its 32 bits. On a CUDA card the products have 16, and so do the inputs that wait for the way back.
     A matrix whose whole numbers rest keeps its result instead: the slope of a row's factor is the sum of result times gradient."""
 
@@ -128,7 +127,7 @@ class Product(torch.autograd.Function):
     def forward(ctx, x, matrix):
         ctx.matrix = matrix
         y = x.to(matrix.products or x.dtype)
-        result = F.linear(y, matrix.weight(y.dtype))
+        result = torch.nn.functional.linear(y, matrix.weight(y.dtype))
         if matrix.move:
             ctx.save_for_backward(y if "u" in matrix.state else result)
         return result.to(x.dtype)

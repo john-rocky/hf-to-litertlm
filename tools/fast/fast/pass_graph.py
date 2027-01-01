@@ -76,15 +76,18 @@ def convolution(g, x, state, taps, count):
     return shared(g, "odml.short_conv_step", ins, [[1, t, d], [1, 3, d]], dict(channels_last=True, conv_L_cache=4, is_gated=False, use_silu=True), body)
 
 
-def cache(g, k, v, param, kin, vin, pos, drafted=False):
+def cache(g, k, v, param, kin, vin, pos, *, legacy=False):
     _, j, t, d = g.shapes[k]
     size = g.shapes[kin][2]
-    extra = t - 1 if drafted else 0
+    extra = 0 if legacy else t - 1
 
     steps = [g.sub.tensors[x].quantization.scale for x in (kin, vin)]
 
     def body(b, k, v, live, ks, vs, pos, _):
         at, z = b.slice(pos, [0], [1]), b.integers([0])
+        if extra and steps[0]:
+            return (ops.padded_bytes(b, ks, k, b.concat([z, z, at, z], 0), live, 2),
+                    ops.padded_bytes(b, vs, b.transpose(v, [0, 1, 3, 2]), b.concat([z, z, z, at], 0), live, 3))
         if extra:
             # Otherwise DYNAMIC_UPDATE_SLICE shifts the write backwards when
             # padding or the draft block runs out of room.
@@ -98,7 +101,7 @@ def cache(g, k, v, param, kin, vin, pos, drafted=False):
             a, c = b.slice(a, [0]*4, b.shapes[ks]), b.slice(c, [0]*4, b.shapes[vs])
         if t > 1:
             end = b.slice(live, [0, 0, 0, 1], [1, 1, 1, 1])
-            slots = b.constant(np.arange(size), [1, 1, 1, size], INT32) if drafted else b.integers(np.arange(size))
+            slots = b.constant(np.arange(size), [1, 1, 1, size], INT32) if not legacy else b.integers(np.arange(size))
             ok = b.op(OP.LESS, [slots, end], [1, 1, 1, size], BOOL)
             a, c = b.select(b.reshape(ok, [1, 1, size, 1]), a, ks), b.select(ok, c, vs)
             if steps[0]:
@@ -170,7 +173,7 @@ def finish(g, c, x, p, fc, y):
     return fc(g.multiply(rs(y, [1, t, h*w]), g.weight(p + "out_norm", [h*w])), "out")
 
 
-def build(model, c, t, draft=None, decode=False):
+def build(model, c, t, draft=None, decode=False, *, legacy=False):
     g = draft.g if draft else model.graph("decode" if decode else f"prefill_{t}")
     ins, outs = (draft.inputs, draft.outputs) if draft else ({}, {})
     d = c.hidden
@@ -187,14 +190,18 @@ def build(model, c, t, draft=None, decode=False):
     count = valid = None
     prompt = draft.kind == "prompt" if draft else t > 1
     if prompt and t > 1:
-        zero = g.constant([0], [1, 1], INT32) if draft else g.integers([0])
-        valid = g.cast(g.op(OP.NOT_EQUAL, [ids, zero], [1, t], BOOL))
+        if legacy:  # Reconstruct a stored decoder for exact comparison only.
+            rows = g.op(OP.NOT_EQUAL, [ids, g.integers([0])], [1, t], BOOL)
+        else:
+            live = g.op(OP.REDUCE_ANY, [mask, g.integers([3])], [1, 1, t], BOOL, tfl.ReducerOptionsT())
+            rows = rs(live, [1, t])
+        valid = g.cast(rows)
         count = g.cast(g.op(OP.SUM, [valid, g.integers([1])], [1], options=tfl.ReducerOptionsT()), INT32)
         if not draft:
             valid = rs(valid, [1, t, 1])
     if draft:
         draft.input_pos, draft.mask, draft.live, draft.positions = pos, mask, param, positions
-        draft.prepare(count, valid)
+        draft.prepare(count)
     for j, i in enumerate(c.order):
         part, p = c.parts[i], f"{j}."
         if prompt and j == c.layers - 1 and part == FF and c.last and (not draft or j not in draft.drafter.taps):
@@ -233,7 +240,7 @@ def build(model, c, t, draft=None, decode=False):
             if c.kv_scales:
                 g.cache_scale(ks, c.kv_scales[j][0])
                 g.cache_scale(vs, c.kv_scales[j][1])
-            kc, vc = cache(g, k, v, param, ks, vs, pos, drafted=bool(draft))
+            kc, vc = cache(g, k, v, param, ks, vs, pos, legacy=legacy)
             outs[kn], outs[vn] = kc, vc
             if draft and draft.kind == "verify" and draft.check == "pairs" and t > 2:
                 y = draft.in_pairs(q, kc, vc, draft.masks, param)
@@ -264,13 +271,13 @@ def build(model, c, t, draft=None, decode=False):
     model.signature(g, ins, outs)
 
 
-def write(c, lengths):
+def write(c, lengths, *, legacy=False):
     model = Model()
     model.bodies = {}
     if c.kv_balance:
         model.schema.description = c.kv_balance
     for t in lengths:
-        build(model, c, t)
+        build(model, c, t, legacy=legacy)
     build(model, c, 1, decode=True)
     return model.serialize()
 

@@ -1,21 +1,22 @@
 """Array operations for the plain decoder. Imported only for tensors."""
-import torch
+from .optional_torch import torch
 
 RUN = 32  # tokens whose writes are solved together
 
-concatenate = torch.cat
-sqrt = torch.sqrt
-exp = torch.exp
-square = torch.square
-silu = torch.nn.functional.silu
-where = torch.where
-stack = torch.stack
-einsum = torch.einsum
-tanh = torch.tanh
-erf = torch.erf
-maximum = torch.clamp_min
-abs = torch.abs
-minimum = torch.clamp_max
+if torch is not None:
+    concatenate = torch.cat
+    sqrt = torch.sqrt
+    exp = torch.exp
+    square = torch.square
+    silu = torch.nn.functional.silu
+    where = torch.where
+    stack = torch.stack
+    einsum = torch.einsum
+    tanh = torch.tanh
+    erf = torch.erf
+    maximum = torch.clamp_min
+    abs = torch.abs
+    minimum = torch.clamp_max
 
 
 def logaddexp(zero, x):

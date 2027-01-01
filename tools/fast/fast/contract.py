@@ -14,6 +14,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from . import textures
 from .errors import Unusable
 from .forms import OLDEST_RUNTIME, version
 from .given import WINDOW, Given, before, opened
@@ -57,6 +58,12 @@ NOT_JUDGED = {"odml.group_norm", "odml.scaled_dot_product_attention", "custom_ca
               "odml.block_ffw", "odml.qsa_indexer_update", "odml.sparse_sdpa_transposed", "odml.rotated_linear"}
 
 
+# These change a state where it lies. With param_tensor the runtime binds the states to them alone (runtime/executor/litert/state.cc in LiteRT-LM 0.21.0).
+IN_PLACE = {WRITE, "odml.short_conv_step", "gated_delta_update", "odml.gated_delta_block", "odml.fused_sdpa_cache_update", "odml.qsa_indexer_update"}
+
+LEFT_MATRIX = "BATCH_MATMUL has a constant on the left and a computed matrix on the right. Put the constant on the right, or pick rows with GATHER."
+
+
 @dataclass(frozen=True)
 class Break:
     check: str  # the name of the condition
@@ -93,24 +100,108 @@ def draft_layout(container):
 
 def broken(model):
     """Every condition that a graph of the model breaks."""
-    from .kv_cache import PORTS, scales
+    from .kv_cache import scales
     from .errors import Refused
     found = []
     try:
-        # A kernel can take byte operands on its own. Check the persistent
-        # cache when a signature takes it from the previous call.
-        if any(n.startswith(PORTS) and t.type == "INT8" for s in model.signature_names for n, t in model.signature(s).inputs.items()):
-            scales(model)
+        scales(model)  # Checks both ends of each persistent cache.
     except Refused as why:
         found.append(Break("cache_scale", WRONG, str(why), "cache"))
+    found += [Break(*b) for b in rows_of_scores(model)]
     for name in model.signature_names:
         net = Net(model.signature(name))
-        found += [Break(*b, name) for around in (net.shapes, net.places, net.norms, net.word_tables) for b in around()]
+        found += [Break(*b, name) for around in (net.shapes, net.places, net.norms, net.word_tables, net.states) for b in around()]
         found.extend(Break(*b) for b in net.runtime_inputs())
+        found.extend(Break(*b) for b in choices(net.graph, name))
         for i, o in enumerate(net.graph.operators):
             if o.body is not None and o.kind not in NOT_JUDGED:
                 found += [Break(*b, f"{name}, operator {i} ({o.kind})") for b in net.operator(o)]
+    found.extend(b for b in gpu_inputs([(model, "")]) if b.check != "left_matrix")  # runtime_inputs has found those
     return found
+
+
+def rows_of_scores(model):
+    """Seen on an NVIDIA card with LiteRT-LM 0.21.0: it looks for each row of `verify` at the next multiple of four. See whole_groups."""
+    if "verify" in model.signature_names and (row := getattr(model.signature("verify"), "row", 0)) % 4:
+        yield ("rows_of_scores", WRONG, f"LiteRT-LM 0.21.0 misreads every row of its {row:,} scores but the first on a GPU, so replies with drafts are wrong. "
+               "Add the draft model again with this version of the tool.", "verify")
+    rows = {name: model.signature(name).row for name in ("decode", "verify") if name in model.signature_names and "logits" in model.signature(name).outputs}
+    if len(set(rows.values())) > 1:
+        yield ("rows_of_scores", WRONG, f"decode gives {rows['decode']:,} scores a row and verify {rows['verify']:,}. LiteRT-LM reads both with one number.", "verify")
+
+
+def gpu_inputs(models):
+    return (Break(*finding) for finding in input_rules(models))
+
+
+def input_rules(models):
+    """Common to builders and readers. A refusal applies everywhere. Report
+    the largest required texture just once across layers and signatures."""
+    largest = textures.LIMIT
+    for model, prefix in models:
+        if not {"EMBEDDING_LOOKUP", "GATHER", "BATCH_MATMUL", "FULLY_CONNECTED", "CONV_2D", "STABLEHLO_COMPOSITE"}.intersection(model.codes):
+            continue
+        for name, graph in [(n, model.signature(n).graph) for n in model.signature_names] or [("graph", model.graph(0))]:
+            widened = {id(o.outputs[0]) for o in graph.operators if o.kind == "DEQUANTIZE" and constant(graph, o.inputs[0])}
+            for o in graph.operators:
+                if o.added:
+                    continue
+                where = f"{prefix}{name}, operator {o.at} ({o.kind})"
+                if o.kind == "EMBEDDING_LOOKUP":
+                    table = o.inputs[1]
+                    if id(table) in graph.made and id(table) not in widened:
+                        text = (f"{o.kind} needs a constant table on a GPU. {table.name} is computed. "
+                                "Use GATHER with a vector of INT32 indices.")
+                        yield "computed_table", REFUSED, text, where
+                elif o.kind == "GATHER":
+                    table, rows = o.inputs
+                    halves = constant(graph, table) and (table.type, o.outputs[0].type) == ("FLOAT16", "FLOAT32")  # the reader has taken the DEQUANTIZE away
+                    fits = rows.type in WHOLE and len(rows.shape) == 1 and len(table.shape) <= 4 and (halves or table.type == o.outputs[0].type != "INT64")
+                    if not fits:
+                        text = f"no GPU takes a GATHER from {list(table.shape)} in {table.type} at {list(rows.shape)} in {rows.type}."
+                        yield "gather", REFUSED, text, where
+                elif o.kind == "BATCH_MATMUL" and constant(graph, o.inputs[0]) and id(o.inputs[1]) in graph.made:
+                    yield "left_matrix", REFUSED, LEFT_MATRIX, where
+                elif prefix or "verify" in model.signature_names:  # without drafts, no other driver than a software one was seen to need it
+                    shape = textures.attention(o) if o.kind in WHOLE_ATTENTION else textures.product(o)
+                    if shape and max(shape) > largest:
+                        largest, dimensions, place = max(shape), shape, where
+    if largest > textures.LIMIT:
+        width, height = dimensions
+        advice = ("An Apple M5 Max and an NVIDIA A100 read pages with such files. Where a GPU refuses yours, try fewer cells or a smaller grid."
+                  if place.startswith("picture ") else "Where a GPU refuses it, try a shorter context or prompt block.")
+        text = f"One product can need a {width} x {height} texture. A GPU whose textures are smaller may refuse the file. {advice}"
+        yield "texture", OTHER, text, place
+
+
+def choices(graph, name):
+    """SELECT_V2 broadcasts the condition. A literal of shape [1] counts as a scalar."""
+    for o in graph.operators:
+        if o.kind != "SELECT_V2":
+            continue
+        shape = tuple(o.outputs[0].shape)
+        for t in o.inputs[1:]:
+            whole = (1,) * (len(shape) - len(t.shape)) + tuple(t.shape)
+            if constant(graph, t) and tuple(t.shape) not in ((), (1,)) and whole != shape:
+                text = (f"SELECT_V2 has a constant value of shape {t.shape}. "
+                        f"Give it the result shape {shape} or use a scalar.")
+                yield "select_shape", REFUSED, text, f"{name}, operator {o.at} ({o.kind})"
+
+
+def uneven_constants(graph, name):
+    """The delegate multiplies and adds numbers of the file itself, and wants the rank of the result on both sides."""
+    made, uneven = graph.made | {id(t) for t in graph.inputs}, defaultdict(list)
+    for o in graph.operators:
+        inputs = [t for t in o.inputs if t is not None]
+        if (not o.added and inputs and o.kind in ARITHMETIC_NAMES and not any(id(t) in made for t in inputs)
+                and any(len(t.shape) != len(o.outputs[0].shape) for t in inputs)):
+            uneven[o.kind].append(o)
+    for kind, ops in uneven.items():
+        ranks = ", ".join(str(len(t.shape)) for t in ops[0].inputs if t is not None)
+        text = (f"{len(ops)} {kind} {'operator has' if len(ops) == 1 else 'operators have'} only constant inputs of the wrong rank. "
+                f"The first has input ranks {ranks} and output rank {len(ops[0].outputs[0].shape)}. "
+                "Give each input as many axes as the result or store the result as a constant.")
+        yield "constant_inputs", REFUSED, text, f"{name}, operator {ops[0].at} ({kind})"
 
 
 def attributes(o):
@@ -358,6 +449,19 @@ class Net(Given):
                 text = f"the constant {t.name} has a side of {n}, for which the runtime puts in the real length, and its numbers do not fit that one."
                 yield "open_length", REFUSED if floating and g is self.graph else WRONG, text
 
+    def states(self):
+        """With param_tensor a state has one buffer, and no ordinary operator gets it. Without, it has two that change places after each call."""
+        at_once = "param_tensor" in self.inputs
+        for name, t in self.inputs.items():
+            kinds = {o.kind for o in self.readers[id(t)]} if name.startswith("kv_cache_") else set()
+            if at_once and (other := sorted(k for k in kinds if k in OPERATORS.values() or k in (NORM, TURN, FUSED, GATE))):
+                text = f"{other[0]} reads the state {name}. Beside param_tensor an ordinary operator does not get a state."
+                if name.startswith(("kv_cache_c_", "kv_cache_r_")):
+                    text += " Use separate input and output buffers for all states, including the attention cache."
+                yield "states", REFUSED, text
+            elif not at_once and (other := sorted(kinds & IN_PLACE)):
+                yield "states", REFUSED, f"{other[0]} changes the state {name} in place, and the runtime does that only in a graph with param_tensor."
+
     def runtime_inputs(self):
         """Most operators of a GPU want at least one input that is computed, those of arithmetic want an axis on every computed one, and some do not take
         one tensor twice. A constant list that is not of floats keeps its own shape (ParseInputsWithConstTensor in tflite/model_builder.cc of the delegate):
@@ -369,6 +473,8 @@ class Net(Given):
                 continue
             inputs = [t for t in o.inputs if t is not None]
             runtime = [t for t in inputs if id(t) in made]
+            if o.kind == "BATCH_MATMUL" and len(inputs) == 2 and runtime == [inputs[1]]:
+                yield "left_matrix", REFUSED, LEFT_MATRIX, f"{self.name}, operator {o.at} ({o.kind})"
             if inputs and not runtime and o.kind not in CONSTANTS_ALONE and all(constant(self.graph, t) for t in inputs):
                 constants[o.kind].append(o)
             elif o.kind in ARITHMETIC_NAMES and any(not t.shape for t in runtime):
@@ -385,6 +491,7 @@ class Net(Given):
             count = len(ops)
             text = f"{count} {kind} {'operator has' if count == 1 else 'operators have'} only constant inputs. Store each result as a constant."
             yield "constant_inputs", REFUSED, text, f"{self.name}, operator {ops[0].at} ({kind})"
+        yield from uneven_constants(self.graph, self.name)
         for kind, ops in scalars.items():
             count = len(ops)
             text = (f"{count} {kind} {'operator takes' if count == 1 else 'operators take'} a runtime input without dimensions. "
@@ -442,9 +549,6 @@ class Net(Given):
         for o in self.graph.operators:
             if o.kind in ("GATHER", "EMBEDDING_LOOKUP"):
                 table, rows, axis = (*o.inputs, o.option(0)) if o.kind == "GATHER" else (*o.inputs[::-1], 0)
-                fits = rows.type in WHOLE and len(rows.shape) == 1 and len(table.shape) <= 4 and table.type == o.outputs[0].type != "INT64"
-                if o.kind == "GATHER" and not fits:
-                    yield "gather", REFUSED, f"no GPU takes a GATHER from {list(table.shape)} in {table.type} at {list(rows.shape)} in {rows.type}."
                 for slots, effect in ((opened(self.slots), WRONG), (self.slots, UNREAD)):
                     at = self.value(rows, max(slots - self.count, 0))
                     if at is not None and np.any(outside := (at < 0) | (at >= table.shape[axis])):

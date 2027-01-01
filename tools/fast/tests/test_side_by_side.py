@@ -94,7 +94,7 @@ class SideBySide(unittest.TestCase):
             self.assert_gone(folder, names)
 
     def test_serial_with_little_or_unknown_memory_or_one_thread(self):
-        file = mock.Mock(path="model", bytes=b"x", only_on_a_gpu=False, half_products=False, **{"decoder.slots.return_value": 32})
+        file = mock.Mock(path="model", bytes=b"x", only_on_a_gpu=False, half_products=False, **{"decoder.slots.return_value": 32, "decoder.signatures": {}})
         with (
             mock.patch.object(check_file, "layers"),
             mock.patch.object(check_weights, "compare_weights", return_value=GOOD),

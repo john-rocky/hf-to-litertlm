@@ -3,6 +3,8 @@
 made_by    this tool: its version, and the first digits of a SHA-256 over all of its files
 made_from  the old file with its SHA-256, or the model on Hugging Face with its revision
 made_with  the words of the command that decide what the new file holds
+checkpoint_sha256  the decoder tensor mark added when model opens the checkpoint
+model_sha256  binds that mark and command to the section notes and their hashes
 
 A folder has a digest of its settings and weights instead of a revision. Paths of this machine are left out.
 """
@@ -13,7 +15,7 @@ import re
 from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
 from threading import Event
 
-from . import progress
+from . import progress, tiles
 from .loops import running
 from .errors import Refused, Unusable
 from .pack import GRAPH, ORIGIN, RUN, digest_of
@@ -94,6 +96,7 @@ def check_checkpoint(folder, before, path):
 def checkpoint_digest(source, threads):
     """Hash the files that the model reads, in name order even when they finish out of order."""
     stop = Event()
+    chunk = min(RUN, tiles.current.get().bytes)
 
     def line(name):
         if stop.is_set():
@@ -102,8 +105,9 @@ def checkpoint_digest(source, threads):
         try:
             size, digest = path.stat().st_size, hashlib.sha256()
             with open(path, "rb") as file:
-                while not stop.is_set() and (piece := file.read(RUN)):
+                while not stop.is_set() and (piece := file.read(chunk)):
                     digest.update(piece)
+                    del piece
             return f"{name} {size} {digest.hexdigest()}\n"
         except BaseException:
             stop.set()
@@ -141,6 +145,17 @@ def of_a_file(a, sha256, source=None):
 def of_a_model(a, source):
     """For the command `model`, before its plan settles the scales matrix by matrix."""
     words = ["model", "--bits", a.bits]
+    if getattr(a, "pictures", False):
+        cells = a.picture_cells
+        if getattr(a, "automatic_cells", False):
+            from . import minicpm_eye, read_hf
+            cells = minicpm_eye.budgets(a, read_hf.read_json(source.folder, "config.json"))
+        words += ["--pictures", "--picture-cells", ",".join(map(str, cells)), "--picture-bits", a.picture_bits]
+        if grid := getattr(a, "picture_grid", None):
+            words += ["--picture-grid", "x".join(map(str, grid))]
+        if mode := getattr(a, "picture_mode", None):
+            words += ["--picture-mode", mode]
+        words += ["--picture-default", usual] if (usual := getattr(a, "picture_default", None)) else []
     if getattr(a, "kv_cache", None):
         words += ["--kv-cache", a.kv_cache]
         if a.rounding == "plain":
@@ -157,18 +172,27 @@ def of_a_model(a, source):
                     words.append("--torch-cpu")
                 if a.room is not None:
                     words += ["--room", a.room]
+            elif loops := getattr(a, "table_loops", None):
+                words.append(loops)
             else:
                 words += ["--loops", running()] if running() else [f"(on {platform.machine()})"]
             if not a.text:  # the text that comes with the tool can change
                 from .text_inputs import SAMPLE  # not at the top: it needs jinja2, and `file --no-test` does without
 
                 words.append(f"(sample text, sha256 {digest_of(SAMPLE)[:12]})")
+    elif getattr(a, "rounding", None) == "text":
+        words += ["--rounding", "text"]
+        if not a.text:
+            from .text_inputs import SAMPLE
+            words.append(f"(sample text, sha256 {digest_of(SAMPLE)[:12]})")
     if getattr(a, "passes", None) is not None:
         words += ["--passes", a.passes]
     if a.context:
         words += ["--context", a.context]
     if a.type != "generic_model":
         words += ["--type", a.type]
+    if text := getattr(a, "table_text", None):
+        words.append(text)
     for name in ("text", "template"):
         if path := getattr(a, name):
             words += [f"--{name}", f"FILE (sha256 {input_digest(path)})"]
@@ -178,6 +202,8 @@ def of_a_model(a, source):
 def choices(a):
     """The words that both commands know."""
     words = [word for name in a.form for word in ("--form", name)]
+    if getattr(a, "past", None) == "author":
+        words += ["--past", "author"]
     if lengths := getattr(a, "prompt_lengths", None):
         words += ["--prompt-lengths", ",".join(map(str, lengths))]
     return words + [word for name in ("path", "runtime") if getattr(a, name) for word in (f"--{name}", getattr(a, name))]

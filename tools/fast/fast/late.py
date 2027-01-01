@@ -1,7 +1,8 @@
-"""Linear attention beside a draft model.
+"""Short convolutions and linear attention beside a draft model.
 
-A checking pass leaves its inputs to the state operators in two queues per layer. Only the
-next call knows how many rows to commit, from the distance between the two start positions.
+A checking pass leaves its convolution inputs in a queue per layer. Linear attention
+has a second queue for gates. The distance between the two start positions tells the
+next call how many rows to commit.
 Prompts and single tokens commit their own rows at once.
 
 For a checking pass let S be the committed matrix and D the cumulative decay through a new
@@ -25,8 +26,12 @@ CLOSED, HOLD, RESET = -80, -200, 30000
 
 
 def queues(c, layers):
-    """The position first, then channels and gates in layer order."""
-    return [f"kv_cache_c_{c.layers + layers + i}" for i in range(1 + 2 * len(c.conv_layers))]
+    """The position first, then rows in layer order."""
+    if getattr(c, "inkling", False):
+        start = c.draft_start + layers
+        return [f"kv_cache_c_{start + i}" for i in range(1 + 4 * len(c.order))]
+    per_layer = 2 if c.linear_heads else 1
+    return [f"kv_cache_c_{c.draft_start + layers + i}" for i in range(1 + per_layer * len(c.conv_layers))]
 
 
 def prefix_factors(g, decay, width):
@@ -93,11 +98,13 @@ class LateDrafted(Drafted):
 
         if self.kind == "verify":
             self.end = n
-            self.taken = g.concat([flags(w, n), g.constant(np.ones(2 * w), [1, 2 * w, 1])], 1)
+            if self.c.linear_heads:
+                self.taken = g.concat([flags(w, n), g.constant(np.ones(2 * w), [1, 2 * w, 1])], 1)
             return
         own = convolutions.real_tokens(g, self.mask, t)[1] if t > 1 else g.integers([1])
         self.end = g.add(n, own)
-        self.taken = flags(w + t, self.end)
+        if self.c.linear_heads:
+            self.taken = flags(w + t, self.end)
         places = g.integers(range(w + t))
         move = g.cast(g.op(OP.GREATER_EQUAL, [places, n], [w + t], BOOL), INT32)
         order = g.add(places, g.multiply(move, g.subtract(g.integers([w]), n)))
@@ -109,17 +116,42 @@ class LateDrafted(Drafted):
     def select_rows(self, rows, indices):
         return self.g.gather(rows, self.g.reshape(indices, [self.g.shapes[indices][1]]), 1)
 
+    def delayed(self, rows):
+        """Only the old rows for verify. Otherwise put today's rows right after the accepted ones."""
+        g, checking = self.g, self.kind == "verify"
+        w, n = self.drafts + 1, g.shapes[rows][-1]
+        if w + 1 in short_conv.LENGTHS:
+            old = self.exchange(rows if checking else None, [1, w, n])
+        else:
+            # The kernel keeps at most seven rows. Exchange the entire queue as
+            # one wide row, then restore token order before selecting the prefix.
+            packed = [1, 1, w * n]
+            old = self.exchange(g.reshape(rows, packed) if checking else None, packed)
+            old = g.reshape(old, [1, w, n])
+        return old if checking else self.select_rows(g.concat([old, rows], 1), self.order)
+
+    def convolution(self, layer, x):
+        """The first gate acts before the queue. The second acts only on this call's results."""
+        g, c, n = self.g, self.c, self.c.hidden
+        if layer == min(c.conv_layers):
+            self.prepare()
+        port, name = f"kv_cache_c_{layer}", f"{layer}.filter"
+        left, gate, right = delta_block.split(g, self.linear(x, f"{layer}.abc", 3 * n), [n, n, n])
+        rows = g.multiply(left, right)
+        history = self.port(port, [1, c.conv_length - 1, n])
+        y, history = delta_block.convolve(g, c, self.delayed(rows), history, name, self.end)
+        self.result(port, history)
+        y = self.filtered(history, rows, name) if self.kind == "verify" else self.select_rows(y, self.behind)
+        return g.multiply(gate, y)
+
     def state_layer(self, layer, x):
-        g, c, w = self.g, self.c, self.drafts + 1
+        g, c = self.g, self.c
         if layer == c.conv_layers[0]:
             self.prepare()
         p, (conv, state) = f"{layer}.", c.states(layer)
         checking = self.kind == "verify"
         row, gates = delta_block.projections(self, layer, x)
-        delayed = []
-        for part in (row, gates):
-            old = self.exchange(part if checking else None, [1, w, g.shapes[part][-1]])
-            delayed.append(old if checking else self.select_rows(g.concat([old, part], 1), self.order))
+        delayed = self.delayed(row), self.delayed(gates)
         history = self.port(conv, [1, c.conv_length - 1, c.channels])
         mixed, history = delta_block.convolve(g, c, delayed[0], history, p + "filter", self.end)
         self.result(conv, history)
@@ -130,17 +162,23 @@ class LateDrafted(Drafted):
         self.result(state, new)
         return self.select_rows(y, self.behind)
 
+    def filtered(self, history, row, name):
+        """Read the committed history without writing this pass into it."""
+        g, c, w = self.g, self.c, self.t
+        n = g.shapes[row][-1]
+        # The filter is also an input to the state kernel, there with three axes.
+        joined = g.concat([history, row], 1)
+        kernel = g.tensor([1, 1, c.conv_length, n], name=WEIGHT + name)
+        inputs = [g.reshape(joined, [1, 1, w + c.conv_length - 1, n]), kernel, g.constant(np.zeros(n), [n])]
+        options = filled(tfl.DepthwiseConv2DOptionsT(), padding=tfl.Padding.VALID, strideW=1, strideH=1, depthMultiplier=1)
+        y = g.op(OP.DEPTHWISE_CONV_2D, inputs, [1, 1, w, n], options=options)
+        return g.reshape(y, [1, w, n])
+
     def check_rows(self, layer, matrix, history, prior, prior_gates, row, gates):
         g, c, w = self.g, self.c, self.t
         p, h, d = f"{layer}.", c.linear_heads, c.linear_value
         keys, values = c.linear_keys * gated_delta.KEY_WIDTH, h * d
-        # The filter is also an input to the state kernel, there with three axes.
-        joined = g.concat([history, row], 1)
-        kernel = g.tensor([1, 1, c.conv_length, c.channels], name=WEIGHT + p + "filter")
-        inputs = [g.reshape(joined, [1, 1, w + c.conv_length - 1, c.channels]), kernel, g.constant(np.zeros(c.channels), [c.channels])]
-        options = filled(tfl.DepthwiseConv2DOptionsT(), padding=tfl.Padding.VALID, strideW=1, strideH=1, depthMultiplier=1)
-        y = g.op(OP.DEPTHWISE_CONV_2D, inputs, [1, 1, w, c.channels], options=options)
-        mixed = activated(g, g.reshape(y, [1, w, c.channels]), "silu")
+        mixed = activated(g, self.filtered(history, row, p + "filter"), "silu")
 
         def zeros(n):
             return g.constant(np.zeros((w, n)), [1, w, n])

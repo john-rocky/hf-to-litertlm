@@ -12,7 +12,7 @@ def pair(d, weight, vectors, states, again=False, see=lambda name, x: x):
     return see("look.input", e + see(name, weight(name).times(states)))
 
 
-def layer(c, weight, rows, last=False, state=1, see=lambda name, x: x):
+def layer(c, weight, rows, last=False, state=1, see=lambda name, x: x, waves=None):
     """Return the normalized states and the keys and values of the pairs. Only the last query is needed to draft."""
     epsilon = float(np.float32(c.norm_eps))
     unit = lambda x: norm(x, 1, epsilon)
@@ -22,8 +22,8 @@ def layer(c, weight, rows, last=False, state=1, see=lambda name, x: x):
         return see("look." + part, y * state if part in ("o", "down") else y)
 
     x = see("look.in_norm", unit(rows))
-    positions = np.arange(len(rows))
-    waves = tuple(y.astype(rows.dtype) for y in rotations(c, None, positions)[1])
+    if waves is None:
+        waves = tuple(y.astype(rows.dtype) for y in rotations(c, None, np.arange(len(rows)))[1])
 
     def heads(name):
         y = times(name, x).reshape(len(rows), -1, c.head_dim).swapaxes(0, 1)
@@ -48,7 +48,13 @@ def layer(c, weight, rows, last=False, state=1, see=lambda name, x: x):
     x = see("look.post_norm", unit(see("look.middle", rows)))
     gate = times("gate", x)
     product = see("look.product", gate / (1 + np.exp(-gate)) * times("up", x))
-    end = see("look.output", rows + times("down", product))
+    feed = times("down", product)
+    if c.mixture:
+        inputs = x * weight("look.post_norm")
+        gate = weight("look.shared_gate")
+        score = gate.times(inputs) if hasattr(gate, "times") else inputs @ gate[:, None]
+        feed = feed / (1 + np.exp(-score)) + see("look.routed", weight("look.moe")(inputs))
+    end = see("look.output", rows + feed)
     return see("look.last_norm", unit(end)), k, v
 
 

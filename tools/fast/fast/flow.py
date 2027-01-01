@@ -44,7 +44,7 @@ class Flow:
                     self.fixed.add(scope[id(tensor)])
             return scope[id(tensor)]
 
-        for o in graph.operators:
+        for o in getattr(graph, "layer_ops", graph.operators):
             inputs = [known(t) for t in o.inputs]
             # For role discovery, the router and the experts read the same norm.
             if self.products and o.kind == "CAST" and {o.inputs[0].type, o.outputs[0].type} == {"FLOAT16", "FLOAT32"}:
@@ -77,6 +77,20 @@ class Flow:
         if x in self.fixed and self.size(x) == 1 and self.tensors[x].type in ("FLOAT32", "FLOAT16"):
             return float(self.values(x).reshape(-1)[0])
         return None
+
+    def multiplier(self, x):
+        """A private FLOAT32 result used only by one plain multiplication by a constant."""
+        if x in self.outputs or x in self.inputs.values() or len(self.readers[x]) != 1:
+            return None
+        step, source = self.readers[x][0], self.tensors[x]
+        if (step.kind != "MUL" or step.operator.option(0, "b") or len(step.inputs) != 2 or step.inputs[0] != x or step.inputs[1] not in self.fixed
+                or len(step.outputs) != 1 or self.tensors[step.inputs[1]].type != "FLOAT32" or self.maker[x].index >= step.index):
+            return None
+        result = self.tensors[step.outputs[0]]
+        if self.maker[step.outputs[0]] is not step or any(t.table.number(5, "?") for t in (source, result, self.tensors[step.inputs[1]])):
+            return None
+        if source.type == result.type == "FLOAT32" and source.shape == result.shape and not source.place and not result.place:
+            return self.number(step.inputs[1])
 
     def in_norms(self, steps):
         """The indices of those of `steps` that take the mean of squares: from x * x up to the root. They hold numbers such as 1 / width."""

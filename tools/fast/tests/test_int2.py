@@ -1,6 +1,7 @@
 """Small signed matrices and an open linear layer with a counted update."""
 import io
 import json
+import os
 import runpy
 import sys
 import tempfile
@@ -277,9 +278,10 @@ class TwoBits(unittest.TestCase):
             # Damage a code after the structural proof, so the state check itself must catch it.
             head = head4.locate(Container(new))[0]
             self.assertEqual(head.bits, 2)
-            data = bytearray(Path(new).read_bytes())
+            data, was = bytearray(Path(new).read_bytes()), Path(new).stat()
             data[head.at] ^= 1
             Path(new).write_bytes(data)
+            os.utime(new, ns=(was.st_atime_ns, was.st_mtime_ns))  # a later date would already keep the name back
             return run(old, new, *args)
 
         for bad in (False, True):

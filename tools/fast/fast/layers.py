@@ -5,6 +5,8 @@ from functools import cached_property
 import numpy as np
 
 from .errors import Refused
+from .flow import Flow
+from .roles import hidden_values
 from .rotation import COMPARES, computed_row, given, looked_up, of_its_own, read_tables
 from .simulate import COMPUTE
 
@@ -199,3 +201,28 @@ def alike(layers, field, words):
         if getattr(x, field) != first:
             raise Refused(f"Layer {x.layer} {words} than layer {layers[0].layer}, which this tool does not write.")
     return first
+
+
+def kinds_within(graph):
+    """The kinds of operators of a graph and of the bodies in it."""
+    kinds, seen, graphs = set(), set(), [graph]
+    while graphs:
+        for o in graphs.pop().operators:
+            if o.body is not None and o.body not in seen:
+                seen.add(o.body)
+                graphs.append(o.outputs[0].model.graph(o.body))
+            kinds.add(o.kind)
+    return kinds
+
+
+def chooses_slots(signature):
+    """Whether comparisons choose slots beyond the supplied mask. Cosine and sine only meet token values as factors."""
+    if not SLOT_COMPARISONS & kinds_within(signature.graph):
+        return False
+    flow = Flow(signature)
+    state = hidden_values(flow)[0]
+    meets = {s.index for s in flow.steps if state.intersection(s.inputs)}
+    # The writer converts the mask to booleans and repeats it for each head.
+    stop = {s.index for s in flow.steps if s.kind not in ("CAST", "CONCATENATION") and not (s.kind in ("EQUAL", "NOT_EQUAL") and any(flow.number(x) == 0 for x in s.inputs))}
+    mask = flow.forward([flow.inputs.get("mask")], stop)[2]
+    return any(s.kind != "MUL" for s in flow.forward([x for s in flow.steps if s.kind in SLOT_COMPARISONS for x in s.outputs if x not in mask], meets)[1])

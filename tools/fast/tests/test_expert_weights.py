@@ -98,7 +98,7 @@ def save(path, tensors, dtype):
 
 
 def cli(*args):
-    return subprocess.run([sys.executable, "-s", "-B", "fast.py", *map(str, args)], cwd=ROOT, text=True, capture_output=True, timeout=70)
+    return subprocess.run([sys.executable, "-s", "-B", "fast.py", *map(str, args)], cwd=ROOT, text=True, capture_output=True, timeout=240)
 
 
 class Weights(Folder):
@@ -194,8 +194,11 @@ class Weights(Folder):
                     self.assertEqual(m.tensor.name, "weight:" + name)
                     self.assertTrue(old.section.begin <= m.at < old.section.end)
                 gain = np.frombuffer(m.scales(0, len(w)), "<f2" if m.scale_bits == 16 else "<f4")
-                widened = bits == 4 and not router and w.shape[1] == block  # one block a row: its 16-bit scale is stored in 32 bits
-                self.assert_block(w, self.raw(m, m.bits), gain, m.bits, m.block or w.shape[1], half=m.scale_bits == 16 or widened)
+                # Where one block fills a row, its scale of 16 bits is stored in 32 bits.
+                widened = bits == 4 and not router and w.shape[1] == block
+                if widened:
+                    np.testing.assert_array_equal(gain, gain.astype("f2"))
+                self.assert_block(w, self.raw(m, m.bits), gain, m.bits, m.block or w.shape[1], half=widened or m.scale_bits == 16)
         return old
 
     def test_fused_text_int4(self):

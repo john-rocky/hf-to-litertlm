@@ -204,6 +204,16 @@ class Asking(unittest.TestCase):
             with self.assertRaisesRegex(Unusable, "alternating"):
                 ask_engine.answer(self.engine, lambda: nullcontext(talk), row, 512, None)
 
+    def test_replay_does_not_count_the_answer_twice(self):
+        row = dict(id="facts-1", set="facts", question="Q", messages=["Q", "Next"], answer="A")
+        for current, expected in ((None, 77), (25, 75)):
+            talk = Talk(lambda *args: "fine")
+            talk.get_benchmark_info = lambda: SimpleNamespace(last_prefill_token_count=50, last_decode_token_count=3)
+            if current is not None:
+                talk.get_token_count = lambda: current
+            result = ask_engine.answer(self.engine, lambda: nullcontext(talk), row, 120, 80, replay=True)
+            self.assertEqual(result["last_limit"], expected)
+
     def test_stop_and_repeat_only_the_unfinished_chat(self):
         calls = []
         @contextmanager

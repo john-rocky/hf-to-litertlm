@@ -8,8 +8,11 @@ Every step is taken in 32 bits, so the same weights give the same bytes. 8 bits 
 with its own search, which is here as "clip" for the comparison with files that were made by it. A row does not depend on its neighbours:
 it is the same number for number whether a matrix is read whole, in runs, or joined with another one.
 """
+from itertools import batched
+
 import numpy as np
 
+from . import tiles
 from .errors import Refused, Unusable
 from .record import Matrix
 from .squared_relu import SQUARE
@@ -108,10 +111,40 @@ def row_scales(w, least=0.0):
     return np.maximum(np.abs(w).max(1, keepdims=True) / np.float32(127), np.float32(least or LEAST / 127))
 
 
-def signed_codes(w, scale, bits, block):
+def calibrated_rows(w, energy, *, half=False):
+    """Choose a nearby INT8 scale by the squared input of each column. Keep every code within half a step."""
+    base = row_scales(w, LEAST_BLOCK_SCALE)
+    best = as_stored(base) if half else base
+    if half and best.max() > LARGEST_BLOCK_SCALE:
+        return best
+
+    def loss(scale):
+        codes = np.rint(w / scale).clip(-127, 127)
+        error = (codes * scale - w) ** 2
+        if half:
+            # The CPU uses the same codes with bfloat16 scales.
+            error += (codes * as_stored(scale) - w) ** 2
+        return np.sum(error * energy, axis=1, keepdims=True)
+
+    least = loss(best)
+    for factor in (1 - 1 / 512, 1 + 1 / 512):
+        scale = np.maximum(base * factor, LEAST_BLOCK_SCALE)
+        if half:
+            scale = np.minimum(scale, LARGEST_BLOCK_SCALE).astype("f2").astype("f4")
+        cost = loss(scale)
+        better = cost < least
+        best, least = np.where(better, scale, best), np.minimum(cost, least)
+    return best
+
+
+def unpacked_codes(w, scale, bits, block):
     x = (w.reshape(len(w), -1, block) / scale[:, :, None]).reshape(w.shape) if block else w / scale
     low, high = (-8, 7) if bits == 4 else (-127, 127)
-    x = np.clip(np.rint(x, out=x), low, high, out=x).astype("i1")
+    return np.clip(np.rint(x, out=x), low, high, out=x)
+
+
+def signed_codes(w, scale, bits, block):
+    x = unpacked_codes(w, scale, bits, block).astype("i1")
     return (x[:, 0::2] & 15) | (x[:, 1::2] << 4) if bits == 4 else x
 
 
@@ -139,7 +172,7 @@ def weights_per_scale(scales, name):
     activation: with one scale a row in these two as well, MiniCPM5-2B read texts that the rounding had not seen clearly worse."""
     role = name.rpartition(".")[2]
     if isinstance(scales, dict):  # of blocks.py
-        return scales[role]
+        return scales["z" if role in ("a", "b") else role]
     if scales == "mixed":
         return 32 if role in ("gate", "up") else 0
     return 0 if scales == "row" else int(scales)
@@ -178,21 +211,39 @@ class Rounded(Matrix):
     def __init__(self, weights, bits, pool, block=0, search=None, least=0.0):
         self.weights, self.shape, self.bits, self.block, self.search, self.least = weights, weights.shape, bits, block, search, least
         self.scale_bits = 16 if block else 32
-        self.pool, self.found = pool, None
+        self.pool, self.found, self.energy = pool, None, None
         self.floor_counts = {}
         if bits == 4:
             check_width(self.shape[1], block)
         elif bits != 8 or block:
             raise ValueError("8 bits go with one scale a row")
 
+    def run_size(self):
+        return max(1, min(RUN, tiles.current.get().bytes // 4) // self.shape[1])
+
     def runs(self, start, count):
-        step = max(1, RUN // self.shape[1])
-        return [(a, min(step, start + count - a)) for a in range(start, start + count, step)]
+        step = self.run_size()
+        return ((a, min(step, start + count - a)) for a in range(start, start + count, step))
+
+    def fill_runs(self, fill, runs):
+        # Executor.map queues every job before yielding the first result.
+        for batch in batched(runs, 128):
+            for _ in self.pool.map(fill, batch):
+                pass
 
     def find_scales(self, run):
         # The 8-bit row maximum preserves infinities and NaNs for the scale check below.
         w = finite_rows(self.weights, *run) if self.bits == 4 else self.weights.rows(*run)
-        scales = block_scales(w, self.block, self.search, self.least) if self.bits == 4 else row_scales(w, self.least)
+        return self.scales_for(run, w)
+
+    def scales_for(self, run, w):
+        """Check and store the scales in the same precision used for the codes."""
+        if self.bits == 4:
+            scales = block_scales(w, self.block, self.search, self.least)
+        elif self.energy is not None:
+            scales = calibrated_rows(w, self.energy)
+        else:
+            scales = row_scales(w, self.least)
         if self.least:
             self.floor_counts[run] = floor_count(w, scales, self.bits, self.least)
         if not np.isfinite(scales).all():
@@ -203,7 +254,15 @@ class Rounded(Matrix):
 
     def scales(self, start, count):
         if self.found is None:
-            self.found = np.concatenate(list(self.pool.map(self.find_scales, self.runs(0, self.shape[0]))))
+            rows, width = self.shape
+            result = np.empty((rows, width // (self.block or width)), "<f2" if self.block else "<f4")
+
+            def fill(run):
+                first, size = run
+                result[first:first + size] = self.find_scales(run)
+
+            self.fill_runs(fill, self.runs(0, rows))
+            self.found = result
         return self.found[start : start + count].tobytes()
 
     def round_run(self, run):
@@ -213,12 +272,24 @@ class Rounded(Matrix):
 
     def codes(self, start, count):
         self.scales(0, 0)
-        return b"".join(self.pool.map(self.round_run, self.runs(start, count)))
+        if not count:
+            return b""
+        if count <= self.run_size():
+            return self.round_run((start, count))
+        width = self.shape[1] * self.bits // 8
+        data = bytearray(count * width)
+
+        def fill(run):
+            first, size = run
+            at = (first - start) * width
+            memoryview(data)[at:at + size * width] = self.round_run(run)
+
+        self.fill_runs(fill, self.runs(start, count))
+        return data
 
 
 class Kept(Matrix):
-    """A matrix that keeps its 32-bit numbers. In a layer with linear attention these are `a` and `b`, one row for each head: they decide how fast a
-    head forgets and how much it takes in, and are so small that nothing is gained by rounding them."""
+    """A matrix that keeps its 32-bit numbers, such as b and a when stored apart from z."""
 
     bits, scale_bits = 32, 0
 
@@ -236,11 +307,10 @@ class Kept(Matrix):
 
 
 KEPT = "a", "b", "shared_gate", "expert_bias"
-FINE = "head_gate", "expert_router"
+FINE = "head_gate", "expert_router", "bigram", "trigram", "out2", "out3", "erase1", "f1", "g1"
 
 
-
-def rounded(weights, bits, pool, search="error", scales="32", table=8, output=4, eight=frozenset()):
+def rounded(weights, bits, pool, search="error", scales="32", table=8, output=4, eight=frozenset(), joined_gates=False):
     """{name: Matrix} for {name: weights}, using the requested size of scale, and the bits of the token table and of the output matrix.
     The names in `eight` keep 8 bits.
 
@@ -248,10 +318,41 @@ def rounded(weights, bits, pool, search="error", scales="32", table=8, output=4,
     """
     made = {}
     for name, w in weights.items():
-        if name.rpartition(".")[2] in KEPT:
+        role = name.rpartition(".")[2]
+        if role in KEPT and not (joined_gates and role in ("a", "b")):
             yield name, Kept(w)
             continue
-        small = bits == 4 and name != "back" and name.rpartition(".")[2] not in FINE and name not in eight and (name != "embed" or table == 4) and (name != "head" or output == 4)
+        small = bits == 4 and name != "back" and role not in FINE and name not in eight and (name != "embed" or table == 4) and (name != "head" or output == 4)
         key = id(w), small
-        made[key] = made.get(key) or Rounded(w, 4 if small else 8, pool, weights_per_scale(scales, name) if small else 0, search if small else None, LEAST_BLOCK_SCALE)
+        made[key] = made.get(key) or Rounded(w, 4 if small else 8, pool, weights_per_scale(scales, role) if small else 0, search if small else None, LEAST_BLOCK_SCALE)
         yield name, made[key]
+
+
+class GatedRouter(Matrix):
+    """Keep the routed rows as rounded. Only the float gate needs new codes."""
+
+    bits = 8
+
+    def __init__(self, router, gate):
+        n, h = router.shape
+        self.shape = n + 4, h
+        row = np.frombuffer(gate.codes(0, 1), "<f4").reshape(1, h)
+        scale = row_scales(row)
+        self.router = router
+        self.data = signed_codes(row, scale, 8, 0).tobytes() + bytes(3 * h)
+        self.steps = scale.tobytes() + np.ones(3, "<f4").tobytes()
+
+    def rows(self, read, start, count, tail):
+        # Stream the routed rows as usual, even when a write straddles the gate.
+        n = self.router.shape[0]
+        if start + count <= n:
+            return read(start, count)
+        width = len(tail) // 4
+        routed = read(start, n - start) if start < n else b""
+        return bytes(routed) + tail[max(start - n, 0) * width:(start + count - n) * width]
+
+    def codes(self, start, count):
+        return self.rows(self.router.codes, start, count, self.data)
+
+    def scales(self, start, count):
+        return self.rows(self.router.scales, start, count, self.steps)

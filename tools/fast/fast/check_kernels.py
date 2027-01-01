@@ -92,7 +92,8 @@ def _difference(program, made, op, random, threads):
     if "cache_size" in told:  # the runtime replaces this number when it opens the file, and so does the program
         told["cache_size"] = program.resized([told["cache_size"]])[0]
     cache = made.get(inputs[1]) if name in (PRODUCT, ATTENTION) else None
-    place = {"slots": program.slots, "written": cache is not None and program.graph.name(cache) == WRITE}
+    length = program.capacities.get(inputs[1], program.slots) if cache is not None else program.slots
+    place = {"slots": length, "written": cache is not None and program.graph.name(cache) == WRITE}
     if name in (ATTENTION, PRODUCT) and program.sub.tensors[inputs[1]].type == TYPE.INT8:
         place["steps"] = [program.sub.tensors[i].quantization.scale[0] for i in inputs[1:3 if name == ATTENTION else 2]]
     size = told["epsilon"] ** 0.5 if 0 < told.get("epsilon", 0) < 1 else 4  # numbers so small that the epsilon of a norm counts
@@ -124,7 +125,11 @@ def _difference(program, made, op, random, threads):
             for i, part in zip(inputs, "kv"):
                 values[i] = (random.integers(-160, 161, values[i].shape).astype("f4") + .25) * told["scale_" + part]
         start = int(random.integers(0, program.slots - program.count + 1))
-        values |= dict(zip((inputs[n] for n in TOLD[WRITE]), _expected(program, start)))
+        live, *places = _expected(program, start)
+        if block := program.blocks.get(op.outputs[0]):
+            live.flat[1:3] += block
+            live.flat[3] = program.count + block
+        values |= dict(zip((inputs[n] for n in TOLD[WRITE]), (live, *places)))
         if inputs[5] == inputs[6]:
             values[inputs[5]] = np.arange(start, start + program.count, dtype="i4")
     gaps = []
@@ -161,20 +166,32 @@ def _expected(program, start):
 def _compare_slots(program, made, threads):
     """Computes what the operators at the cache are told when the tokens stand at the beginning of the cache, in its middle and at its end."""
     operators = [(op, name) for op in program.sub.operators if (name := program.graph.name(op)) in TOLD and len(op.inputs) > max(TOLD[name])]
-    wanted = sorted({int(op.inputs[n]) for op, name in operators for n in TOLD[name]})
+
+    def fields(op, name):
+        # Document and block masks depend on token history or acceptance.
+        # Only a causal kernel drops the mask.
+        if name == ATTENTION and (getattr(program, "document_mask", False) or op.inputs[1] in program.blocks) and not attributes(op).get("is_causal"):
+            return (4,)
+        return TOLD[name]
+
+    wanted = sorted({int(op.inputs[n]) for op, name in operators for n in fields(op, name)})
     room = program.slots - program.count
     trials = [(start, program.count) for start in sorted({0, min(1, room), room // 2, room})]
     if program.count > 1:
         trials.extend([(0, 1), (room // 2, program.count // 2), (room, program.count - 1)])
     for start, real in trials if wanted else ():
         told = _computed(program, made, wanted, start, threads, filled=real)
-        live, *places = _expected(program, start)
-        live.flat[1:3] = start + real
+        _, *places = _expected(program, start)
         for op, name in operators:
-            given = [told[int(op.inputs[n])] for n in TOLD[name]]
-            slots = given[TOLD[name].index({WRITE: 2, PRODUCT: 2, ATTENTION: 4}[name])].reshape(-1)
-            if list(slots[:3]) != list(live.flat[:3]) or slots[3] not in (0, real) or slots[4:].any():
-                raise Disagree(f"{name} is told that the slots {slots[:4].tolist()} are in use, and they are {live.flat[:3].tolist()}")
+            given = [told[int(op.inputs[n])] for n in fields(op, name)]
+            slots = given[fields(op, name).index({WRITE: 2, PRODUCT: 2, ATTENTION: 4}[name])].reshape(-1)
+            block = program.blocks.get(op.outputs[0] if name == WRITE else op.inputs[1], 0)
+            end = start + real + block
+            expected = [start, end, end]
+            # With direct runtime parameters a block supplies the full count itself.
+            counts = (real + block, program.count + block) if block else (0, real)
+            if list(slots[:3]) != expected or slots[3] not in counts or slots[4:].any():
+                raise Disagree(f"{name} is told that the slots {slots[:4].tolist()} are in use, and they are {expected}")
             if name == WRITE and op.inputs[5] == op.inputs[6] == program.inputs["input_pos"]:
                 if not np.array_equal(given[1][:real], np.arange(start, start + real)):
                     raise Disagree("the cache does not receive the token positions")

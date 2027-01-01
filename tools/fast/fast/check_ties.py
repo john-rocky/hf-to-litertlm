@@ -4,7 +4,8 @@ import tempfile
 import numpy as np
 
 from .check_experts import is_moe, router
-from .check_file import Refused, layers
+from .check_file import Refused
+from .gate import layer_numbers
 
 
 def boundaries(program, required=False):
@@ -17,8 +18,6 @@ def boundaries(program, required=False):
     count = sum(is_moe(graph, op) for op in sub.operators)
     if not count and not getattr(graph.file, "blocks", ""):
         return {}, {}
-    end = layers(graph)
-    first = {i: int(n.rsplit("_", 1)[1]) for n, i in program.outputs.items() if n.startswith("kv_cache_")}
     made = {i: op for op in sub.operators for i in op.outputs}
     routers, results = {}, {}
     if getattr(graph.file, "blocks", ""):
@@ -29,10 +28,8 @@ def boundaries(program, required=False):
             raise Refused("Use one expert operator per scheduled E block.")
     else:
         scheduled = None
-    for op in reversed(sub.operators):
-        following = min((first.get(i, end) for i in op.outputs), default=end)
-        for i in op.inputs:
-            first[i] = min(first.get(i, end), following)
+    beside = graph.counter(program.signature)
+    for op, layer in layer_numbers(sub.operators, {name: i for name, i in program.outputs.items() if name not in beside}):
         if not is_moe(graph, op):
             continue
         product = router(graph, sub, op, made)
@@ -40,7 +37,7 @@ def boundaries(program, required=False):
             if required:
                 raise Refused(f"Use a single projection of the expert input for each router in {program.signature}.")
             return {}, {}  # an edit in place leaves everything in front of the router alone
-        routers[int(product.outputs[0])] = results[int(op.outputs[0])] = following - 1 if scheduled is None else scheduled.pop()
+        routers[int(product.outputs[0])] = results[int(op.outputs[0])] = layer if scheduled is None else scheduled.pop()
     return routers, results
 
 
@@ -69,6 +66,7 @@ class Branches:
 
     def reset(self):
         self.writing = True
+        self.gate_sizes = {}
         self.offsets, self.present, self.length = {}, {}, 0
 
     def rows(self, question, layer, side, value):
@@ -101,6 +99,28 @@ class Branches:
             raise Refused(f"{question}: no old expert {side} in layer {layer} at token {start + int(known.argmin())}.")
         stored = np.frombuffer(self.file.read(rows.nbytes), "f4").reshape(rows.shape)[None]
         return stored if len(rows) == value.shape[1] else np.concatenate((stored, value[:, len(rows):]), axis=1)
+
+    def measure_gate(self, question, layer, x, weight):
+        """Read the live score before the router takes the saved input."""
+        score = x @ weight.T
+        if not self.writing and not self.gate_sizes[layer] and score.any():
+            # A sum of n products can lose n half ulps of their absolute sum.
+            terms = np.abs(x.astype("f8") * weight)
+            bound = np.count_nonzero(terms, axis=-1, keepdims=True) * 2**-24 * terms.sum(-1, keepdims=True)
+            score = np.where(np.isfinite(bound) & (np.abs(score) <= bound), 0, score)
+        self.gate(question, layer, score)
+
+    def gate(self, question, layer, score):
+        """Use the largest reference score of the layer, since a single dot product can nearly cancel."""
+        old = self.rows(question, layer, "gate", score)
+        if self.writing:
+            self.gate_sizes[layer] = max(self.gate_sizes.get(layer, 0.), np.abs(score[:, :question.filled]).max())
+        else:
+            delta = np.abs((score - old)[:, :question.filled]).max()
+            scale = self.gate_sizes[layer]
+            gap = delta / scale if scale else np.inf if delta else 0.
+            question.gaps[f"gate_{layer}"] = float(gap) if np.isfinite(gap) else np.inf
+        return old
 
     def input(self, question, layer, value):
         old = self.rows(question, layer, "input", value)

@@ -1,6 +1,6 @@
 """The expert prior and the sums of chosen tokens. As many experts as fit are factored and rounded together."""
 import numpy as np
-import torch
+from .optional_torch import torch
 
 from . import expert_inputs as rule
 from .quantize import LEAST_BLOCK_SCALE, LEAST_COMMON_SCALE

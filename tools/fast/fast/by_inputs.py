@@ -22,7 +22,8 @@ from threading import Lock
 
 import numpy as np
 
-from . import expert_inputs, pack, spread
+from . import expert_inputs, pack, progress, spread
+from .blocks import finer_block
 from .cores import Cores, ahead, several
 from .errors import Unusable
 from .expert_weights import Bank
@@ -360,7 +361,8 @@ def need_room(a, original, pieces, groups, head_only):
     twice = [w.shape[1] for w in {id(w): w for w in weights.values()}.values() if uses[id(w)] > 1]  # layers that run twice: their sums wait for the second time
     sums = sum(2 * width * (width + RUN) for width in twice)
     if any(isinstance(w, Bank) for w in weights.values()):
-        block = weights_per_scale(a.scales, "expert_gate")
+        # A second round overwrites the same tables. Allow for finer scales in every layer that could need them.
+        block = weights_per_scale(a.scales, "expert_gate") or finer_block(original.config)
         m = original.config.mixture
         for name, bank in weights.items():
             if isinstance(bank, Bank):
@@ -383,8 +385,16 @@ def need_room(a, original, pieces, groups, head_only):
               f"{ENOUGH * inputs:,} tokens or more with --text", flush=True)
 
 
+def layer_of(what, layer, layers, seconds, rounded=None):
+    """What is rounded now. The layers that are done show how long the others will take. `rounded`: where some run several times, the passes that are rounded."""
+    rounded = rounded or range(layers)
+    done = sum(i < layer for i in rounded)
+    left = seconds / done * (len(rounded) - done) if done else 0
+    return f"rounding {what} of layer {layer + 1} of {layers}" + (f", about {progress.in_words(left)} left for the layers" if left >= 60 else "")
+
+
 def rounded_by_inputs(original, pieces, pool, folder, tell, scales="32", table=8, timings=None, threads=1, reader=None, output=4, counts=None, *, head_only=False,
-                      eight=frozenset(), balance=None):
+                      eight=frozenset(), coarse=None, blocks=None, balance=None, capture=None):
     """Round the products by their inputs and keep their codes in `folder` until the new file is written. An output matrix of 8 bits is rounded
     number by number, and so are the matrices in `eight`.
 
@@ -409,6 +419,7 @@ def rounded_by_inputs(original, pieces, pool, folder, tell, scales="32", table=8
         if name not in dense and name not in alone and (name != "embed" or table == 4):
             check_width(w.shape[1], weights_per_scale(scales, name))
     tokens, cores, began, factor = sum(map(len, pieces)), Cores(threads), time.monotonic(), Lock()
+    starts, own = {}, {int(i) for i, dot, _ in (name.partition(".") for name in last.values()) if dot and i.isdigit()}
     # Separate interpreters can run the little steps of the column loop at the same time.
     # A persistent pool of spawned workers also works on systems that cannot fork.
     workers = own_workers(threads) if threads > 1 and weights["head"].shape[0] >= PROCESS_ROWS else nullcontext(pool)
@@ -447,7 +458,7 @@ def rounded_by_inputs(original, pieces, pool, folder, tell, scales="32", table=8
         h, total.half = total.whole(), None
         return spread.spread_sums(h, original.config.norm_groups)
 
-    def factored(group, name, total, root_file):
+    def factored(group, name, total, root_file, size):
         passes = sum(w is weights[name] for other, w in weights.items() if other != "embed")  # more than one where the layers run twice
         amount = doubt(len(total.half), tokens * passes)
         shared = cores.of(pool)
@@ -457,16 +468,21 @@ def rounded_by_inputs(original, pieces, pool, folder, tell, scales="32", table=8
         if name not in dense:
             return Inputs(total, weights_per_scale(scales, name), amount, shared, root_file)
         # Factor all columns together. Even with row scales each down piece has its own scale.
-        block = expert_block or (mixture.width if group == "down" and mixture.inside > 1 else 0)
+        block = size or (mixture.width if group == "down" and mixture.inside > 1 else 0)
         least = LEAST_COMMON_SCALE if not mixture.gate and group == "gate up" else LEAST_BLOCK_SCALE
-        return Inputs(total, block, amount, shared, root_file, half=True, minimum=least)
+        # The factoring takes the sum with it. A layer whose experts may need finer scales comes here a second time.
+        return Inputs(copy(total) if blocks is not None and not size else total, block, amount, shared, root_file, half=True, minimum=least)
 
-    def round_matrices(layer, group, names, total):
+    def place(what, layer):
+        starts.setdefault(layer, time.monotonic())
+        return layer_of(what, layer, original.config.layers, starts[layer] - min(starts.values()), own)
+
+    def round_matrices(layer, group, names, total, size=None):
         sources = [weights[name] for name in names]
         root_file = Path(scratch) / f"root.{layer}.{group}" if jobs is not pool else None
         with factor:  # one at a time: it takes several times the memory of the sum
-            tell(f"rounding {group} of layer {layer + 1}" if layer is not None else "rounding the matrix that gives the scores")
-            inputs = factored(group, names[0], total, root_file)
+            tell(place(group, layer) if layer is not None else "rounding the matrix that gives the scores")
+            inputs = factored(group, names[0], total, root_file, size)
         products = list(round_group(sources, inputs, cores.of(jobs), root_file=root_file))
         if root_file is not None:
             root_file.unlink()
@@ -488,14 +504,25 @@ def rounded_by_inputs(original, pieces, pool, folder, tell, scales="32", table=8
         with expert_lock, ExitStack() as done:  # only one layer of packed tables in memory
             done.push(release_layer)
             began = time.monotonic()
-            pieces = {}
-            for key, saved in names.items():
-                roles = [f"{layer}.{part}" for part in key.split() if f"{layer}.{part}" in weights]
-                _, _, parts = round_matrices(layer, key, roles, saved)
-                pieces.update(zip(roles, parts, strict=True))
-            name = f"rounding the experts of layer {layer + 1}"
+
+            def pieces(size):
+                made = {}
+                for key, saved in names.items():
+                    roles = [f"{layer}.{part}" for part in key.split() if f"{layer}.{part}" in weights]
+                    _, _, parts = round_matrices(layer, key, roles, saved, size)
+                    made.update(zip(roles, parts, strict=True))
+                return made
+
+            size = dict(mixture.blocks).get(layer, expert_block)
+            finer = finer_block(original.config) if blocks is not None and not size else None
+            ready = {size: pieces(size)}
+            name = place("the experts", layer)
             tell(name)
-            banks.update(expert_inputs.rounded(*total, expert_block, cores.of(jobs), threads, expert_file, pieces, lambda place: tell(f"{name}: {place}")))
+            banks.update(expert_inputs.rounded(*total, size, cores.of(jobs), threads, expert_file, lambda size: ready.pop(size, None) or pieces(size),
+                                               lambda place: tell(f"{name}: {place}"), finer, coarse))
+            if blocks is not None and total[0].block != expert_block:
+                blocks[layer] = total[0].block
+            names.clear()
             expert_seconds += time.monotonic() - began
         return (), None, ()
 
@@ -511,6 +538,7 @@ def rounded_by_inputs(original, pieces, pool, folder, tell, scales="32", table=8
         reading = Reading(reader or original, pieces, cores.of(pool), tell, output == 4, max(8, threads), scratch, threads, head_only, eight)
         if balance:
             reading.observe = balance.observe
+        reading.capture = capture
         with closing(whole_sums()) as found, closing(several(found, round_one, AT_ONCE if threads > 1 else 1, stop)) as groups:
             for names, width, products in groups:
                 for name, (codes, scales_found, floors) in zip(names, products, strict=True):

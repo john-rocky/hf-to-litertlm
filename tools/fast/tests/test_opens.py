@@ -121,12 +121,17 @@ class Opens(unittest.TestCase):
             ("INTERNAL: Device lost", None), ("INTERNAL: Failed to request device", None), ("UNKNOWN: Could not get a WebGPU adapter", None),
             ("FAILED_PRECONDITION: driver is too old", None), ("UNAVAILABLE: No GPU adapter available", "the runtime found no GPU adapter."),
             ("UNAVAILABLE: GPU is busy", "the GPU open process ended with an unrecognized error (exit 1)."), ("RESOURCE_EXHAUSTED: vkAllocateMemory", "the GPU runtime ran out of memory."),
-            ("INVALID_ARGUMENT: Max buffer size for this GPU is 1 byte", "the file hit a GPU adapter buffer limit."),
+            ("INVALID_ARGUMENT: Max buffer size for this GPU is 1 byte", "a buffer of this file is over the buffer limit of this machine's GPU. Another GPU can still open it."),
         ):
             with self.subTest(reason=reason):
                 probe = check_opens._result(1, "", ADAPTER + "GPU\nFailed to create DelegateKernelLiteRt: " + reason)
                 self.assertIsNone(probe.opened)
                 self.assertEqual(probe.sentence, said or reason)
+        limit = "Failed to create DelegateKernelLiteRt: INVALID_ARGUMENT: Max buffer size for this GPU is 1 byte"
+        probe = check_opens._result(1, "", ADAPTER.replace("a GPU", "a CPU") + "CPU\n" + limit)
+        self.assertTrue(probe.adapter["software"])
+        self.assertIsNone(probe.opened)
+        self.assertRegex(probe.sentence, "^the runtime found no GPU here and tried .+, which computes on the CPU. .* This says nothing about a GPU.$")
         for reason in ("INVALID_ARGUMENT: device layout", "UNIMPLEMENTED: driver layout", "INTERNAL: no such kernel"):
             with self.subTest(reason=reason):
                 probe = check_opens._result(1, "", ADAPTER + "GPU\nFailed to modify graph with delegate\n" + reason)

@@ -52,6 +52,15 @@ def write_tensors(path, tensors):
     path.write_bytes(struct.pack("<Q", len(text)) + text + body)
 
 
+def stored(folder):
+    """The tensors that write_tensors kept."""
+    data = (folder / "model.safetensors").read_bytes()
+    n = struct.unpack("<Q", data[:8])[0]
+    kinds = {"F32": "<f4", "I64": "<i8", "BOOL": "?"}
+    return {name: np.frombuffer(data[8 + n + t["data_offsets"][0]:8 + n + t["data_offsets"][1]], kinds[t["dtype"]]).reshape(t["shape"])
+            for name, t in json.loads(data[8:8 + n]).items()}
+
+
 class Folder(unittest.TestCase):
     def setUp(self):
         keep = tempfile.TemporaryDirectory()
@@ -64,6 +73,36 @@ class Folder(unittest.TestCase):
 
 
 class Settings(Folder):
+    def test_supply_a_missing_mask_only(self):
+        from tests.test_dflash2 import SMALL
+
+        native = SMALL | dict(model_type="lfm3_dflash2_draft", pad_token_id=6)
+        del native["mask_token_id"]
+        with self.assertRaisesRegex(Refused, "--mask-token.*GGUF"):
+            self.read(native)
+        for empty in (native, native | dict(mask_token_id=None), native | dict(dflash_config=dict(mask_token_id=None))):
+            with self.assertRaisesRegex(Refused, "--mask-token.*GGUF"):
+                self.read(empty)
+            for token in (0, 7):
+                self.assertEqual(drafter.read_settings(self.folder, LANGUAGE, mask_token=token).mask, token)
+        for token in (-1, VOCAB, True):
+            with self.assertRaisesRegex(Refused, "mask_token_id"):
+                drafter.read_settings(self.folder, LANGUAGE, mask_token=token)
+        for settings in (DFLASH, DSPARK, LIBRARY, native | dict(native_model_kwargs=dict(mask_token_id=7))):
+            d = self.read(settings)
+            self.assertEqual(drafter.read_settings(self.folder, LANGUAGE, mask_token=d.mask), d)
+            with self.assertRaisesRegex(Refused, "disagrees.*mask_token_id"):
+                drafter.read_settings(self.folder, LANGUAGE, mask_token=d.mask + 1)
+
+    def test_explicit_full_rotation(self):
+        from tests.test_dflash2 import SMALL
+
+        for width in (8, 32, True, 16.0):
+            with self.assertRaisesRegex(Refused, "rope_dim"):
+                self.read(DSPARK | dict(rope_parameters=dict(rope_dim=width)))
+        for settings in (DSPARK, SMALL):
+            self.assertEqual(self.read(settings | dict(rope_parameters=dict(rope_dim=16))), self.read(settings))
+
     def test_library_settings_at_either_level(self):
         from tests.test_dflash2 import BLOCK
 
@@ -197,7 +236,7 @@ class Settings(Folder):
             (DSPARK | {"rope_parameters": {"rope_type": "yarn"}}, "its positions turn"),
             (DSPARK | {"layer_types": ["full_attention"]}, "its 2 layers are of the kinds"),
             (DSPARK | {"markov_head_type": "gated"}, "shifted in the way gated"),
-            (DSPARK | {"draft_vocab_size": 100}, "a list of tokens of its own"),
+            (DSPARK | {"rope_parameters": {"rope_theta": 1e5, "rope_dim": 8}}, "rope_dim"),
             (without, "no block_size"),
             (DFLASH | {"candidate_selector": "x"}, "DFlash 2"),
             (LIBRARY | {"speculators_model_type": "eagle3"}, "'eagle3'"),
@@ -294,6 +333,21 @@ class Weights(Folder):
         write_drafter(self.folder, LIBRARY, t2d=np.arange(VOCAB) < 100)
         with self.assertRaisesRegex(Refused, "do not agree"):
             drafter.Checkpoint(self.folder, drafter.read_settings(self.folder, LANGUAGE)).tokens()
+
+    def test_a_short_list_in_any_order(self):
+        """MiniCPM-OCR 1.0's draft model keeps the special tokens first and gives no t2d."""
+        settings = DSPARK | dict(draft_vocab_size=100, rope_parameters=dict(rope_theta=1e5, rope_type="default", rope_dim=16))
+        write_drafter(self.folder, settings)
+        tensors = {name: value for name, value in stored(self.folder).items() if name != "t2d"}
+        ids = np.r_[np.arange(VOCAB - 3, VOCAB), np.arange(97)]
+        for wrong, words in ((ids, None), (np.r_[ids[:-1], ids[0]], "different tokens"), (np.r_[ids[:-1], VOCAB], "range")):
+            write_tensors(self.folder / "model.safetensors", tensors | {"d2t": wrong - np.arange(100)})
+            made = drafter.Checkpoint(self.folder, drafter.read_settings(self.folder, LANGUAGE))
+            if words:
+                with self.assertRaisesRegex(Refused, words):
+                    made.tokens()
+            else:
+                np.testing.assert_array_equal(made.tokens(), ids)
 
     def test_a_table_of_its_own(self):
         write_drafter(self.folder, DFLASH)

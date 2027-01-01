@@ -11,6 +11,7 @@ from litert_lm_builder import tflite_schema_py_generated as tfl
 
 from .errors import Refused, Unusable
 from .forms import VERSION, version
+from .kinds import unrolled
 from .skim import MOE
 
 FORM = "activations.fp16"
@@ -64,6 +65,13 @@ def for_room(tokens, path=None, runtime=None):
         raise Unusable(f"With room for more than {LONG:,} tokens, the file asks a GPU for sums in 32 bits, and only LiteRT-LM {first} or later takes such a file. "
                        f"Give --context {LONG}, or --path cpu for a file that is meant for a CPU.")
     return ACCUM
+
+
+def for_slots(slots):
+    """A variable cache needs wide sums if it can take the first longer context."""
+    from .given import by_itself
+
+    return for_room(by_itself(slots, LONG + 4))
 
 
 def changed_form(before, after):
@@ -127,20 +135,29 @@ class ByteCache(Refused):
 def check_cache(call):
     from .kv_cache import PORTS
 
-    if any(name.startswith(PORTS) and tensor.type == "INT8" for name, tensor in call.inputs.items()):
+    if any(name.startswith(PORTS) and tensor.type == "INT8" for ports in (call.inputs, call.outputs) for name, tensor in ports.items()):
         raise ByteCache(BYTE_CACHE)
 
 
 def why_not(section, skim, form=FORM, *, rewrite=False):
-    from .given import opened
     from .inplace import slots_of
     from .kv_cache import PORTS
 
     call = skim.signatures["decode"]
-    if any(name.startswith(PORTS) and call.graph.kind(t) == tfl.TensorType.INT8 for name, t in call.inputs):
+    if any(name.startswith(PORTS) and call.graph.kind(t) == tfl.TensorType.INT8 for name, t in call.inputs + call.outputs):
         return BYTE_CACHE
+    from .bias_proof import guard
+
+    try:
+        guard(skim.model)
+    except Refused as why:
+        return str(why)
     if section.items.get("products") == "fp16":
         return "products.fp16 needs 32-bit activations. Omit the activation form."
+    if decode := skim.signatures.get("decode"):
+        ports = dict(decode.inputs)
+        if kind := unrolled(ports, (t.text(3) or "" for t in decode.graph._tensors)):
+            return f"{kind} needs 32-bit activations for its recurrent state."
     if any(_normalized_router(call.graph) for call in skim.signatures.values()):
         advice = "Keep 32-bit activations."
         if rewrite and fact(section) and all(call.graph.kind(i) == tfl.TensorType.FLOAT16
@@ -152,7 +169,7 @@ def why_not(section, skim, form=FORM, *, rewrite=False):
         return "Nemotron-H needs 32-bit activations for every layer schedule."
     if reason := _note_refusal(section.items.get(NOTE), form):
         return reason
-    if form == FORM and for_room(opened(slots_of(skim) or 0)):
+    if form == FORM and for_slots(slots_of(skim) or 0):
         return f"With room for more than {LONG:,} tokens, use {ACCUM} to keep sums in 32 bits."
     seen = set()
     for name, call in skim.signatures.items():

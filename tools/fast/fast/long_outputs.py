@@ -26,6 +26,8 @@ WRITERS = {"o", "mo", "down"}  # the matrices that add to the hidden state
 
 def starts(folder, plan, template, needed=False):
     """The tokens that the original reads. Where the runtime cannot cut a text into tokens, a file with plain rounding does without the search."""
+    if hasattr(plan, "starts"):
+        return plan.starts
     try:
         return [tokens[:LONG] for tokens in tokens_of(folder, plan.config, template, sample_talks(plan.chat)[:TALKS])]
     except Unusable as why:
@@ -71,7 +73,7 @@ class Output:
         return y
 
 
-def find(original, pieces, pool, tell):
+def find(original, pieces, pool, tell, *, head=None):
     """{name: how many times as long as the hidden state of the same token in a later layer its output gets} of the matrices that reach TIMES."""
     c = original.config
     if c.norms_behind or c.extra_norms:
@@ -83,6 +85,9 @@ def find(original, pieces, pool, tell):
     asked, answers = [None] * len(pieces), [None] * len(pieces)
 
     def weight(name, i=None):
+        if head and name == "head" and i == 0:
+            head.tokens = pieces[i]
+            return head
         if name in original.vectors:
             return np.frombuffer(original.vectors[name].codes(0, 1), "<f4")
         with lock:
@@ -135,7 +140,7 @@ def find(original, pieces, pool, tell):
     found = {}
     for name, parts in written.items():
         layer, _, role = name.rpartition(".")
-        outputs = together(parts) * (c.down_scale if role == "down" and c.mamba_heads else 1)
+        outputs = together(parts) * (c.down_scale if role == "down" else 1)
         found[name] = float((outputs / np.maximum(left[int(layer)], 1e-30)).max())
     # Some models run their layers several times.
     same = {id(original.weights[name]): times for name, times in found.items() if times >= TIMES}

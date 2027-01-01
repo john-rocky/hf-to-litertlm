@@ -2,7 +2,7 @@
 
 tf_lite_mtp_drafter   The runtime calls it once for every draft and takes the token with the largest score. Here the drafts are ready when `verify` ends (drafted.py), so this model only hands
                       them out: it reads the first two numbers of the row that it is given, and moves the others forward for its next call.
-tf_lite_embedder      The runtime looks up the vector of the last token for a draft model that wants it. This one does not, so the vectors are zeros.
+tf_lite_embedder      The runtime looks up the vector of the last token for a draft model that wants it. Only the prompts of a picture file need the real vectors.
 """
 import numpy as np
 
@@ -13,9 +13,9 @@ from .graph import FLOAT32, INT32, OP, Model
 DRAFTER, EMBEDDER = "tf_lite_mtp_drafter", "tf_lite_embedder"
 
 
-def hand_out(vocab, drafts):
+def hand_out(vocab, drafts, config=None):
     """The draft gets the score 0 and every other token a lower one."""
-    model, wide = Model(), width(drafts)
+    model, wide = Model(), width(drafts, config)
     g = model.graph("serving_default")
     row, at = g.tensor([1, 1, 2 * wide], FLOAT32, "activations"), g.tensor([1], INT32, "input_pos")  # in front: the vector of the last token, which nobody reads
     ids = np.arange(vocab)
@@ -34,6 +34,7 @@ def no_vectors(drafts):
     return model.serialize()
 
 
-def sections(vocab, drafts):
+def sections(vocab, drafts, config=None):
     """As pack.write_file takes them."""
-    return [("TFLiteModel", {"model_type": EMBEDDER}, no_vectors(drafts)), ("TFLiteModel", {"model_type": DRAFTER}, hand_out(vocab, drafts))]
+    table = [] if config and config.prefill_input == "embeddings" else [("TFLiteModel", {"model_type": EMBEDDER}, no_vectors(drafts))]
+    return table + [("TFLiteModel", {"model_type": DRAFTER}, hand_out(vocab, drafts, config))]

@@ -17,7 +17,7 @@ from fast.graph import OP, frequencies  # noqa: E402
 from fast.lengths import short_cache  # noqa: E402
 from fast.rewrite import prove_graph  # noqa: E402
 from fast.rotation import Tables, both_of, read_tables, waves  # noqa: E402
-from fast.tables import check_rows  # noqa: E402
+from fast.tables import check_rows, end_of_table  # noqa: E402
 
 WIDTH = 64
 
@@ -57,12 +57,12 @@ class OriginalRotations(unittest.TestCase):
                 self.assertLess(proof(self.config(kind, 256), form, (64, 16)), 1e-11)
 
     def test_late_positions(self):
-        from types import SimpleNamespace
         from fast.reference import rotations
+        from fast.rotation import waves_of_slots
 
         c = self.config("llama", 32768)
         positions = np.array([4095, 16383, 32767])
-        tables = Call.waves_of_slots(SimpleNamespace(c=c))
+        tables = waves_of_slots(c, None)
         for ref, table in zip(rotations(c, None, positions, True)[1], tables):
             np.testing.assert_array_equal(ref, table[positions])
 
@@ -141,6 +141,12 @@ class ReadTables(unittest.TestCase):
 
 
 class LengthOfTables(unittest.TestCase):
+    def test_end_of_table(self):
+        for rows, expected in ((None, None), (64, 64), (128, None), (256, None)):
+            tables = Tables(range(rows), range(rows), ()) if rows else None
+            with self.subTest(rows=rows), mock.patch("fast.tables.table_of", return_value=tables):
+                self.assertEqual(end_of_table(mock.sentinel.signature, 128), expected)
+
     def test_rows(self):
         """4,099 is a placeholder: a runtime that is asked for no length takes 4,096, and replaces every 4,099 that it finds in a shape."""
         for rows, cache, old, right in (

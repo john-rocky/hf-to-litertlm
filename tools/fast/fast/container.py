@@ -34,7 +34,7 @@ class Source:
 
     def __init__(self, where):
         self.blocks, self.address, self.near, self.name = {}, None, None, "the graph"
-        if isinstance(where, bytes):
+        if isinstance(where, (bytes, memoryview)):
             self.data, self.size = memoryview(where), len(where)
             return
         self.name = str(where)
@@ -199,6 +199,8 @@ def notes(pairs):
         kind, value = VALUES.get(p.number(1, "B"), "unknown"), p.table(2)
         if value is None or kind not in ("StringValue", *NUMBERS):
             raise Unusable(f"the header has the note {p.text(0)} of a kind that this tool does not know")
+        if p.text(0) in out and p.text(0) != "sha256":  # check_hashes speaks of that one
+            raise Unusable(f"The header repeats the note {p.text(0)}.")
         out[p.text(0)] = value.text(0) if kind == "StringValue" else (kind, value.number(0, NUMBERS[kind]))
     return out
 

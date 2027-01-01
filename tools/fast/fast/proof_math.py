@@ -1,10 +1,15 @@
 """Array operations for the numerical proofs only."""
+import os
+
 import numpy as np
+
+# With one BLAS thread the whole matrix can share the same packed rows.
+SINGLE = os.environ.get("OPENBLAS_NUM_THREADS") == "1"
 
 
 def projection(x, rows, out=None):
     """Expand a low-rank stand-in, optionally straight into a joined projection."""
-    if x.ndim < 2:
+    if SINGLE or x.ndim < 2:
         return np.matmul(x, rows.T, out=out)
     m, rank = x.shape[-2:]
     n = len(rows)
@@ -36,6 +41,8 @@ def product(a, b):
     waiting on each of thousands of small head matrices can cost much
     more than the arithmetic. Batch smaller groups of independent rows.
     """
+    if SINGLE:
+        return a @ b
     m, k = a.shape[-2:]
     n = b.shape[-1]
     if 0 < m <= 128 and 0 < k <= 128 and 0 < n <= 128:
@@ -56,14 +63,16 @@ def corrections(q, k, v, take, keep, state):
     which can be zero. Only the last matrix goes on to the next block.
     """
     out = np.empty_like(v)
+    lower = np.tri(32, dtype=bool)
+    earlier = np.tri(32, k=-1, dtype=bool)
     for start in range(0, len(q), 32):
         part = slice(start, start + 32)
         query, key, value, beta, decay = (x[part].swapaxes(0, 1) for x in (q, k, v, take, keep))
         t = len(q[part])
         past = np.cumprod(decay, axis=1)[..., None]
-        lower = np.tri(t, dtype=bool)
-        fade = np.cumprod(np.where(np.tri(t, k=-1, dtype=bool), decay[..., None], 1.), axis=1)
-        fade *= lower
+        fade = np.where(earlier[:t, :t], decay[..., None], 1.)
+        np.cumprod(fade, axis=1, out=fade)
+        fade *= lower[:t, :t]
         transposed = key.swapaxes(1, 2)
         coupling = product(key, transposed) * fade
         delta = value - past * product(key, state)

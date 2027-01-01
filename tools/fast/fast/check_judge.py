@@ -37,8 +37,8 @@ def first_fault(questions, limit):
 def _fault(layer, token, name, question):
     if name.startswith("router_"):
         return f"{question}: the router input differs in layer {layer} at token {token}"
-    if name.startswith("mixture_"):
-        return f"{question}: the expert result differs in layer {layer}"
+    if name.startswith(("mixture_", "gate_")):
+        return f"{question}: the {'dense gate score' if name.startswith('gate_') else 'expert result'} differs in layer {layer}"
     return f"{question}: " + ("the scores differ" if name == "scores" else f"the cache differs from layer {layer} on")
 
 
@@ -101,7 +101,10 @@ def observations(c, numbers, steps, positions, before):
         if layer in c.expert_layers:
             next(steps)
             yield f"router_{layer}", numbers.router
-            yield f"mixture_{layer}", numbers.finish()
+            mixed = numbers.finish()
+            if numbers.gate is not None:
+                yield f"gate_{layer}", numbers.gate
+            yield f"mixture_{layer}", mixed
     yield "scores", dict(zip(positions, next(steps).swapaxes(0, 1), strict=True))
 
 
@@ -177,7 +180,12 @@ def judge(check, limit, numbers, steps, positions, before=None):
                 decision.hard = True
                 decision.fault = _fault(name.rsplit("_", 1)[-1], q.start, name, q)
                 return decision
-            exact = portion(q, name, values, check.size, numbers.original.config.conv_length - 1)
+            c = numbers.original.config
+            rows = values
+            if name.startswith(("kv_cache_k_", "kv_cache_v_")) and c.query_rank and q.disputes[name].plain.shape[-1] != c.head_dim:
+                from .bailing import cache_piece
+                rows = cache_piece(c, name[9], values)
+            exact = portion(q, name, rows, check.size, c.conv_length - 1)
             for row in distances(q, name, exact[0], limit, exact[1:]):
                 (decision.bent if q.wrong else decision.rows).append(row)
                 if not row["passed"]:

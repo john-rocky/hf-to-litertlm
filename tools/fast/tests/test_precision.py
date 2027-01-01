@@ -339,17 +339,16 @@ class Precision(unittest.TestCase):
         a, b = Container(self.new), Container(self.wrong)
         self.assertEqual(a.data(find_decoder(a)), b.data(find_decoder(b)))
 
-    def test_draft_names_raised_scales(self):
-        """`draft` cannot read factors yet. It says what to do instead, and only for a file that has them."""
-        from fast.rewrite import Rewrite
+    def test_draft_reads_raised_scales(self):
+        """Recover even the two factors and MINIMUM of a very small token row."""
+        from fast.report import weights_hash
 
         small(self.source)
         changed(self.source, self.old, lambda *_: False, "fp32")
         plan_for(self.old, [precision.FORM]).write(self.new)
-        with self.assertRaisesRegex(Refused, "raised the small scales.*with the command model"), lift.named_as_the_reason(Container(self.new)):
-            Rewrite(self.new, (), anyway=True)
-        with self.assertRaisesRegex(Refused, "another reason"), lift.named_as_the_reason(Container(self.old)):
-            raise Refused("another reason")
+        restored = read(self.new, for_draft=True)
+        restored.prove()
+        self.assertEqual(weights_hash(restored.matrices), weights_hash(read(self.old).matrices))
 
     def test_lifted_by_one_of_two_programs(self):
         """Two programs wrote two files of one model, and one of them lifted small scales: the weights are the same. A factor that nothing undoes, and another code, are found."""

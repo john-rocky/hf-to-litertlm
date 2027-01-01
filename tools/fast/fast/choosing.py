@@ -76,7 +76,8 @@ def arguments(a):
     a.work = (a.work or Path(str(a.new) + ".work")).absolute()
     if a.old:
         a.old = a.old.absolute()
-        Container(a.old)
+        from .pictures import text_only
+        text_only(Container(a.old), "choose")
     if a.json:
         a.json = a.json.absolute()
         if a.json.resolve() == a.new.resolve():
@@ -197,6 +198,13 @@ class Choice:
         self.failed = set()
         progress.step("finding the checkpoint and checking the sums")
         self.source = find_model(a.model)
+        if (self.source.folder / "config.json").is_file():
+            from .read_hf import read_json
+            from .wholes import WHOLES, kind_of
+
+            settings = read_json(self.source.folder, "config.json")
+            if settings.get("vision_config") is not None or kind_of(settings) in WHOLES:
+                raise Unusable("choose needs a text-only checkpoint. Use model --pictures for a picture file.")
         revision = self.source.revision
         if "revision" in work.data and revision != work.data["revision"]:
             raise Unusable("The model revision changed, so use the earlier revision or another work folder.")
@@ -218,7 +226,11 @@ class Choice:
         words = ["model", self.model, "MODEL", *settings(self.a, name), "--json", "OUTPUT"]
         step = self.work.step(name, words, paths)
         report = numbers(step)
-        self.cost.memory = max(self.cost.memory, report.get("peak_memory_bytes") or 0)
+        for key in ("output_bits", "output_choice", "table", "table_shared", "kv_cache", "coverage", "cpu_memory"):
+            if key in report:
+                row[key] = report[key]
+        planned = report.get("cpu_memory", {}).get("peak_bytes", 0)
+        self.cost.memory = max(self.cost.memory, planned, report.get("peak_memory_bytes") or 0)
         self.cost.download = sum(self.source.sizes[p.name] for p in missing if not p.exists())
         if "model" in step and not step.get("removed"):
             path = Path(step["model"])
@@ -323,6 +335,8 @@ class Choice:
                 row.pop("questions_history", None)
                 continue
             result = numbers(self.work.step(f"{label}-{name}-{number}", ["compare", *inputs, "--json", "OUTPUT"], inputs))
+            if "coverage" in result:
+                row[label + "_coverage"] = result["coverage"]
             word = row[label] = result["word"]
             row.setdefault(label + "_history", []).append(word)
             if not text:
@@ -449,11 +463,17 @@ def table(rows):
 
 
 def run(a):
+    from .new_file import check_names, report_path
+
     words = arguments(a)
     with working(a.work, words) as work:
         work.check_target(a.new)
         if a.json:
             work.check_target(a.json)
+            if not a.json.exists():
+                report_path(a.json, a.new)
+        if not a.new.exists():
+            check_names(a.new, a.json)
         return Choice(a, work).choose()
 
 

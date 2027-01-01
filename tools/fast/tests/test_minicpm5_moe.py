@@ -20,7 +20,7 @@ from fast.errors import Differs, Refused, Unusable
 from fast.graph import Graph, OP
 from fast.grouped_experts import choice
 from fast.hf_config import to_config
-from fast.prove_new import prove_graph
+from fast.prove_new import ExpertWeights, prove_graph
 from test_original import BASE, OWN, TEMPLATE, Folder, run_model, tensors, write_original
 
 KIND = "minicpm5_moe"
@@ -99,7 +99,7 @@ def independent(w, ids):
 
 def proof(c):
     sizes = {k: s if len(s) == 2 else (1, *s) for k, s in read_hf.shapes(c).items() if len(s) <= 2}
-    prove_graph(decoder.write_graph(c, "max", (16, 4, 1)), c, model.ExpertProofWeights(sizes))
+    prove_graph(decoder.write_graph(c, "max", (16, 4, 1)), c, ExpertWeights(sizes))
 
 
 class MiniCPM(Folder):

@@ -28,54 +28,9 @@ from fast.read_hf import read_model, read_settings, weight_files  # noqa: E402
 from fast.record import Config  # noqa: E402
 from fast.reference import rotations  # noqa: E402
 
-LAYERS, HIDDEN, HEADS, KEYS, WIDTH, FFN, VOCAB, EXPERTS = 4, 64, 4, 2, 16, 96, 128, 8
-BASE = dict(
-    hidden_act="silu", hidden_size=HIDDEN, intermediate_size=FFN, max_position_embeddings=8192, num_attention_heads=HEADS, num_hidden_layers=LAYERS,
-    num_key_value_heads=KEYS, rms_norm_eps=1e-6, rope_theta=10000.0, tie_word_embeddings=False, vocab_size=VOCAB, eos_token_id=2,
-)  # fmt: skip
-PICTURES = dict(mrope_section=[2, 3, 3], mrope_interleaved=True)  # what is said about pictures there and says nothing for a text
-GRANITE = dict(attention_multiplier=0.25, embedding_multiplier=3.0, residual_multiplier=0.5, logits_scaling=4.0)
-YARN = dict(rope_type="yarn", factor=8.0, original_max_position_embeddings=4096, beta_fast=32.0, beta_slow=1.0)
-PLAIN_GRANITE = dict(shared_intermediate_size=FFN, num_local_experts=0, position_embedding_type="rope", normalization_function="rmsnorm", layer_types=["attention"] * LAYERS)
-OWN = {  # what config.json of a type says besides BASE
-    "dory2": dict(max_position_embeddings=512, hidden_act="relu2", head_dim=WIDTH, linear_conv_kernel_dim=4, linear_num_householder=3, linear_key_head_dim=16,
-                  linear_num_key_heads=2, linear_num_value_heads=4, linear_value_head_dim=16, n_input_layers=1, n_recurrent_layers=3,
-                  n_output_layers=3, n_recurrent_loops=4, loop_input_mixing=True, loop_conditioning_max_loops=4, loop_conditioning_hidden_size=32,
-                  loop_adapter_rank=32, num_hidden_layers=7, rms_norm_eps=1e-5, layer_types=["mlp"] + ["linear_attention", "full_attention", "mlp"] * 2),
-    "minicpm5_moe": dict(head_dim=WIDTH, num_attention_heads=2 * HEADS, rope_theta=5_000_000., n_routed_experts=EXPERTS, n_shared_experts=1,
-                         num_experts_per_tok=2, moe_intermediate_size=32, first_k_dense_replace=1,
-                         routed_scaling_factor=3.66, use_gated_attention=True),
-    "qwen3": dict(head_dim=WIDTH),
-    "granite": GRANITE,
-    "granitemoehybrid": GRANITE | PLAIN_GRANITE,
-    "ministral": dict(layer_types=["full_attention", "sliding_attention"] * 2, sliding_window=4096),
-    "ministral3": dict(rope_theta=None, rope_parameters=YARN | dict(rope_theta=10000.0, llama_4_scaling_beta=0.1)),
-    "mistral": dict(sliding_window=None),
-    "olmo3": dict(rope_theta=500000.0, layer_types=["sliding_attention", "full_attention"] * 2, sliding_window=4096, rope_scaling=YARN | dict(attention_factor=1.2)),
-    "phi3": dict(partial_rotary_factor=0.5, original_max_position_embeddings=4096, rope_scaling=dict(type="longrope", short_factor=[1, 1.1, 1.2, 1.3], long_factor=[1, 2, 3, 4])),
-    "relic": dict(  # config.json calls it qwen3
-        model_type="qwen3", rope_theta=1e6, rope_local_base_freq=10000.0, use_sliding_window=True, sliding_window=10, max_window_layers=LAYERS, layer_types=["sliding_attention", "full_attention"] * 2,
-    ),
-    "smollm3": dict(no_rope_layers=[1, 1, 1, 0]),
-    "hunyuan_v1_dense": dict(use_qk_norm=True, use_rotary_pos_emb=True, norm_type="rms", rope_scaling=dict(type="dynamic", alpha=1000.0, factor=1.0)),
-    "k2_horizon": dict(layernorm_num_groups=4, num_experts=0, mova_num_experts=0, query_key_norm=False, attention_gate_func=None),
-    "nanbeige": dict(num_loops=2, loop_loss_weights=[], skip_loop_final_norm=False, kv_channels=WIDTH),
-    "qwen3_vl_text": dict(rope_theta=None, rope_parameters=PICTURES | dict(rope_type="default", rope_theta=5000.0)),
-    "qwen3_5_text": dict(
-        rope_theta=None, rope_parameters=PICTURES | dict(rope_type="default", rope_theta=10000.0, partial_rotary_factor=0.5), head_dim=WIDTH, attn_output_gate=True, linear_conv_kernel_dim=4,
-        linear_key_head_dim=128, linear_num_key_heads=1, linear_num_value_heads=2, linear_value_head_dim=32, layer_types=["linear_attention"] * 3 + ["full_attention"],
-    ),
-    "qwen3_5_moe_text": dict(
-        rope_theta=None, rope_parameters=PICTURES | dict(rope_type="default", rope_theta=10000.0, partial_rotary_factor=0.5), head_dim=WIDTH, attn_output_gate=True, linear_conv_kernel_dim=4,
-        linear_key_head_dim=128, linear_num_key_heads=1, linear_num_value_heads=2, linear_value_head_dim=32, layer_types=["linear_attention"] * 3 + ["full_attention"],
-        intermediate_size=None, num_experts=EXPERTS, num_experts_per_tok=2, moe_intermediate_size=32, shared_expert_intermediate_size=FFN,
-    ),
-    "lfm2": dict(conv_L_cache=3, norm_eps=1e-5, rms_norm_eps=None, block_auto_adjust_ff_dim=False, layer_types=["conv", "full_attention", "conv", "conv"]),
-    "lfm3": dict(
-        rope_theta=None, rope_parameters={"full_attention": dict(rope_type="proportional", rope_theta=1e6, partial_rotary_factor=0.5), "sliding_attention": dict(rope_type="default", rope_theta=10000.0)},
-        conv_L_cache=7, norm_eps=1e-5, rms_norm_eps=None, use_sandwich_norm=True, sliding_window=10, layer_types=["conv", "full_attention", "sliding_attention", "conv"],
-    ),
-}  # fmt: skip
+from tests import bailing_fixture, corrected_model, latent_model
+from tests.original_settings import BASE, EXAMPLE, EXPERTS, FFN, HEADS, HIDDEN, KEYS, LAYERS, OWN, VOCAB, WIDTH, YARN
+
 Q, K = (HEADS * WIDTH, HIDDEN), (KEYS * WIDTH, HIDDEN)
 FRONT = {"input_layernorm.weight": (HIDDEN,), "post_attention_layernorm.weight": (HIDDEN,)}
 BEHIND = {"post_attention_layernorm.weight": (HIDDEN,), "post_feedforward_layernorm.weight": (HIDDEN,)}
@@ -90,6 +45,12 @@ LFM = {
     "operator_norm.weight": (HIDDEN,), "ffn_norm.weight": (HIDDEN,),
     "feed_forward.w1.weight": (FFN, HIDDEN), "feed_forward.w3.weight": (FFN, HIDDEN), "feed_forward.w2.weight": (HIDDEN, FFN),
 }  # fmt: skip
+LFM_EXPERTS = {
+    "operator_norm.weight": (HIDDEN,), "ffn_norm.weight": (HIDDEN,),
+    "feed_forward.gate.weight": (EXPERTS, HIDDEN), "feed_forward.expert_bias": (EXPERTS,),
+    **{f"feed_forward.experts.{e}.w{j}.weight": (HIDDEN, 32) if j == 2 else (32, HIDDEN)
+       for e in range(EXPERTS) for j in (1, 2, 3)},
+}
 LFM3 = LFM | {"post_operator_norm.weight": (HIDDEN,), "post_ffn_norm.weight": (HIDDEN,)}
 LFM2_ATTENTION = {k: v for k, v in ATTENTION.items() if "o_proj" not in k} | {"self_attn.q_layernorm.weight": (WIDTH,), "self_attn.k_layernorm.weight": (WIDTH,), "self_attn.out_proj.weight": Q[::-1]}
 LFM3_ATTENTION = ATTENTION | HEAD_NORMS | {"self_attn.gate_proj.weight": (HEADS, HIDDEN)}
@@ -108,12 +69,39 @@ MINICPM_EXPERTS = {
 }
 
 
+ROUTED = {name: shape for name, shape in MIXTURE.items() if "shared" not in name}
+
+
 def short(tokens):
     return {"conv.in_proj.weight": (3 * HIDDEN, HIDDEN), "conv.conv.weight": (HIDDEN, 1, tokens), "conv.out_proj.weight": (HIDDEN, HIDDEN)}
 
 
+FLINT = FRONT | HEAD_NORMS | ATTENTION | {"self_attn.sinks": (8,), "self_attn.q_proj.weight": (128, HIDDEN), "self_attn.o_proj.weight": (HIDDEN, 128)}
+FLINT_EXPERTS = {k: v for k, v in MIXTURE.items() if "shared" not in k} | {
+    f"mlp.shared_expert.{part}_proj.weight": (64, 64) for part in ("gate", "up", "down")
+}
+NEXT_DELTA = {
+    "linear_attn.in_proj_qkvz.weight": (768, HIDDEN), "linear_attn.in_proj_ba.weight": (8, HIDDEN),
+    "linear_attn.conv1d.weight": (640, 1, 4), "linear_attn.dt_bias": (4,), "linear_attn.A_log": (4,),
+    "linear_attn.norm.weight": (32,), "linear_attn.out_proj.weight": (HIDDEN, 128),
+}
+NEXT_FULL = {"self_attn.q_proj.weight": (256, HIDDEN), "self_attn.k_proj.weight": (64, HIDDEN),
+             "self_attn.v_proj.weight": (64, HIDDEN), "self_attn.o_proj.weight": (HIDDEN, 128),
+             "self_attn.q_norm.weight": (64,), "self_attn.k_norm.weight": (64,)}
+NEXT_EXPERTS = {
+    "mlp.gate.weight": (EXPERTS, HIDDEN), "mlp.shared_expert_gate.weight": (1, HIDDEN),
+    **{f"mlp.shared_expert.{part}_proj.weight": (64, 64) for part in ("gate", "up", "down")},
+    **{f"mlp.experts.{e}.{part}_proj.weight": (HIDDEN, 32) if part == "down" else (32, HIDDEN)
+       for e in range(EXPERTS) for part in ("gate", "up", "down")},
+}
 OTHER_LAYERS = {  # the tensors of a layer, or of each layer, as the author of the type calls them, where they differ from Llama's
+    "flint": [FLINT | FEED] * 2 + [FLINT | FLINT_EXPERTS] * 2,
+    "bailing_hybrid": bailing_fixture.layers(FRONT, FEED),
     "minicpm5_moe": [MINICPM_ATTENTION | FEED] + [MINICPM_ATTENTION | MINICPM_EXPERTS] * (LAYERS - 1),
+    "qwen2_moe": [FRONT | ATTENTION | part | {"self_attn.q_proj.bias": Q[:1], "self_attn.k_proj.bias": K[:1], "self_attn.v_proj.bias": K[:1]} for part in (FEED, MIXTURE) * 2],
+    "olmoe": FRONT | ATTENTION | WHOLE_NORMS | ROUTED,
+    "mixtral": FRONT | ATTENTION | ROUTED,
+    "qwen3_moe": [FRONT | ATTENTION | HEAD_NORMS | part for part in (FEED, ROUTED) * 2],
     "qwen2": FRONT | ATTENTION | FEED | {"self_attn.q_proj.bias": Q[:1], "self_attn.k_proj.bias": K[:1], "self_attn.v_proj.bias": K[:1]},
     "qwen3": FRONT | ATTENTION | FEED | {"self_attn.q_norm.weight": (WIDTH,), "self_attn.k_norm.weight": (WIDTH,)},
     "hunyuan_v1_dense": FRONT | ATTENTION | FEED | {"self_attn.query_layernorm.weight": (WIDTH,), "self_attn.key_layernorm.weight": (WIDTH,)},
@@ -126,7 +114,9 @@ OTHER_LAYERS = {  # the tensors of a layer, or of each layer, as the author of t
     "qwen3_vl_text": FRONT | ATTENTION | FEED | HEAD_NORMS,
     "relic": FRONT | ATTENTION | FEED | HEAD_NORMS,
     "qwen3_5_text": [FRONT | FEED | LINEAR] * 3 + [FRONT | FEED | ATTENTION | HEAD_NORMS | {"self_attn.q_proj.weight": (2 * Q[0], HIDDEN)}],
+    "qwen3_next": [FRONT | NEXT_EXPERTS | NEXT_DELTA] * 3 + [FRONT | NEXT_EXPERTS | NEXT_FULL],
     "qwen3_5_moe_text": [FRONT | MIXTURE | LINEAR] * 3 + [FRONT | MIXTURE | ATTENTION | HEAD_NORMS | {"self_attn.q_proj.weight": (2 * Q[0], HIDDEN)}],
+    "lfm2_moe": [LFM | short(3), LFM | short(3), LFM_EXPERTS | LFM2_ATTENTION, LFM_EXPERTS | short(3)],
     "lfm2": [LFM | short(3), LFM | LFM2_ATTENTION, LFM | short(3), LFM | short(3)],
     "lfm3": [LFM3 | short(7), LFM3 | LFM3_ATTENTION, LFM3 | LFM3_ATTENTION, LFM3 | short(7)],
 }
@@ -141,8 +131,14 @@ def shapes(kind):
         from fast.condition import shapes as checkpoint
         from fast.hf_config import to_config
         return checkpoint(to_config(BASE | OWN[kind] | dict(model_type=kind, architectures=[TYPES[kind].name])))
+    if kind in corrected_model.CLASSES:
+        return dict(corrected_model.shapes(OWN[kind]))
+    if kind in latent_model.CLASSES:
+        return dict(latent_model.shapes(OWN[kind]))
+    if kind == "laguna":
+        return {k: x.shape for k, x in EXAMPLE.items()}
     layers = OTHER_LAYERS.get(kind, FRONT | ATTENTION | FEED)
-    last = "model.embedding_norm.weight" if kind in ("lfm2", "lfm3") else "model.norm.weight"
+    last = "model.embedding_norm.weight" if kind in ("lfm2", "lfm2_moe", "lfm3") else "model.norm.weight"
     found = {"model.embed_tokens.weight": (VOCAB, HIDDEN), last: (HIDDEN,), "lm_head.weight": (VOCAB, HIDDEN)}
     return found | {f"model.layers.{i}.{name}": shape for i in range(LAYERS) for name, shape in (layers[i] if isinstance(layers, list) else layers).items()}
 
@@ -164,7 +160,9 @@ def write_original(folder, kind, weights=None, name="model.safetensors", **chang
     text = json.dumps(head).encode()
     (folder / name).write_bytes(struct.pack("<Q", len(text)) + text + body)
     config = BASE | {"model_type": kind, "architectures": [TYPES[kind].name]} | OWN.get(kind, {}) | changes
-    (folder / "config.json").write_text(json.dumps({k: v for k, v in config.items() if v is not None}))
+    # Direct query projections require an explicit null rank.
+    saved = {k: v for k, v in config.items() if v is not None or k == "q_lora_rank" and k not in changes}
+    (folder / "config.json").write_text(json.dumps(saved))
     words = {w: i for i, w in enumerate(["<unk>", "<|start|>", "<|end|>", *(f"word{i}" for i in range(VOCAB - 3))])}
     added = [dict(id=i, content=w, special=True, single_word=False, lstrip=False, rstrip=False, normalized=False) for w, i in list(words.items())[:3]]
     (folder / "tokenizer.json").write_text(json.dumps({"added_tokens": added, "model": {"type": "WordLevel", "vocab": words, "unk_token": "<unk>"}}))
@@ -540,11 +538,12 @@ class Download(Folder):
         self.fetched.side_effect = lambda *_: (self.folder / "there").rename(self.folder / "model.safetensors")
 
     def test_the_weights_come_last_and_their_size_is_told(self):
-        self.server(2_500_000_000)
+        size = (write_original(self.folder, "llama") / "model.safetensors").stat().st_size
+        self.server(size)
         with mock.patch.object(find_model.shutil, "disk_usage", lambda _: mock.Mock(free=10**12)):
             code, told = run_model("owner/model", self.folder / "new.litertlm", "--bits", "8")
         self.assertEqual(code, 0)
-        self.assertIn("download  model.safetensors, 2.5 GB", told)
+        self.assertIn(f"download  model.safetensors, {size:,} bytes", told)
         self.fetched.assert_called_once()
 
     def test_a_model_that_is_not_taken_is_not_fetched(self):
@@ -573,6 +572,7 @@ class Words(Folder):
 
         ok = Line(True, "ok")
         chat = mock.Mock(text_content=False)
+        chat.cases.return_value = [mock.sentinel.prompt]
         with mock.patch.multiple(check_original, File=mock.Mock(wraps=File), run_lines=mock.Mock(return_value=[]),
                                  compare_prompts=mock.Mock(return_value=ok), compare_agreement=mock.Mock(return_value=ok),
                                  judge_answers=mock.Mock(return_value=ok)), mock.patch("fast.check_cache.balanced", wraps=lambda f, o: o) as balanced:

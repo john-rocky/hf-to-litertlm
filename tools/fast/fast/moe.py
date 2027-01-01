@@ -48,7 +48,7 @@ def one_hot(o, indices, depth, on, off):
 class Projection:
     """One low-rank product per expert. Share the two bases and vary their coefficients."""
 
-    def __init__(self, name, shape, shared=0):
+    def __init__(self, name, shape, shared=0, down_scale=1.):
         from .simulate import RANK, StandIn, random
 
         rows, n, _, width = shape
@@ -64,6 +64,10 @@ class Projection:
         if shared and name.endswith("down_codes"):
             self.average = random(name.removesuffix("expert_down_codes") + "expert_common", rows) * .03
             self.base.columns[:shared] = 0
+        if name.endswith("down_codes") and down_scale != 1.:
+            self.base.rows *= down_scale
+            if self.average is not None:
+                self.average *= down_scale
 
     def apply(self, x, ids, scales):
         # Each block has its own scale, shared here by the rows.
@@ -108,6 +112,12 @@ def unpack(codes, scales, expert, x):
 
 def mixture(o, x, weights, numbers, gate, gs, up, us, down, ds, factors):
     a = o.attributes
+    capped = "gate_softcap" in a and "up_softcap" in a
+    if capped:
+        a = dict(a)
+        gate_cap, up_cap = a.pop("gate_softcap"), a.pop("up_softcap")
+        if a.get("activation") != "silu" or not all(type(v) is float and np.isfinite(v) and v > 0 for v in (gate_cap, up_cap)):
+            raise Refused("Use positive finite gate and up softcaps with SiLU experts.")
     h, _, k, n = options(a)
     if weights.shape != numbers.shape or weights.shape != (*x.shape[:-1], k) or x.shape[-1] != h:
         raise Refused("Give each token one weight and one number for each chosen expert.")
@@ -117,12 +127,15 @@ def mixture(o, x, weights, numbers, gate, gs, up, us, down, ds, factors):
     tokens = np.repeat(x.reshape(-1, h), k, axis=0)
     act = ACTIVATIONS[a["activation"]]
     first = product(gate, gs, tokens, ids)
+    if capped:
+        act = lambda z: gate_cap * np.tanh(z / gate_cap) / (1. + np.exp(-z))
     if x.dtype == np.float16:
         # Tanh has saturated before the cubic term could overflow.
         first = act(first.astype("f4")).astype("f2")
     else:
         first = act(first)
-    hidden = first * product(up, us, tokens, ids)
+    second = product(up, us, tokens, ids)
+    hidden = first * (up_cap * np.tanh(second / up_cap) if capped else second)
     y = product(down, ds, hidden, ids)
     coefficient = weights.reshape(-1) * factors.reshape(n)[ids]
     if x.dtype == np.float16:

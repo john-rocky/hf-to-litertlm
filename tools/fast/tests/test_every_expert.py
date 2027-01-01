@@ -18,7 +18,8 @@ from fast import check_original, check_rounding
 from fast.check import test_report
 from fast.check_agreement import next_scores
 from fast.check_file import TYPE, File, Graph, Line
-from fast.check_logits import Program, Question, Text, ask, slots_first
+from fast.cache_layout import slots_first
+from fast.check_logits import Program, Question, Text, ask
 from fast.check_model import AgainstTheOriginal
 from fast.check_original import checks, range_lines
 from fast.check_product_range import Ranges
@@ -185,7 +186,7 @@ class EveryExpert(Folder):
                 path.unlink()
 
     def test_text_rounding(self):
-        for kind in ("nemotron_h", "qwen3_5_moe_text"):
+        for kind in ("nemotron_h", "qwen3_5_moe_text", "lfm2_moe"):
             with self.subTest(kind=kind):
                 if kind == "nemotron_h":
                     make(self.folder, "ME")

@@ -11,7 +11,7 @@ from math import prod
 
 import numpy as np
 
-from .errors import Refused
+from .errors import Refused, Unusable
 
 SHORT = 16  # prompts up to this length are run as they are
 
@@ -55,8 +55,20 @@ def other_sizes(c, *, proof=True):
     d, h, j = c.head_dim, c.heads, c.kv_heads
     heads = {h, j, h + j, h + 2 * j}
     groups = {h // j, c.norm_groups, c.hidden // c.norm_groups}
+    for count in c.heads_per_layer:
+        heads.update((count, count + j, count + 2 * j))
+        groups.add(count // j)
     wide = set(range(0, c.input_width + 1, c.hidden)) | {c.input_width}  # where the vectors of a wide input begin
+    if c.places:
+        wide.add(c.hidden + 4)
+        if c.vectors_between:
+            wide.update((2*c.hidden, 3*c.hidden, 4*c.hidden, 4*c.hidden + 4))
     parts = {n for turned in (c.turned, 2 * len(c.frequencies)) for n in (turned, turned // 2, d - turned)}
+    if getattr(c, "latent", None):
+        wide.update((c.latent.query or c.hidden, c.heads * c.latent.rank))
+    if c.query_rank:  # the layers with a state have heads of their own width
+        joined = c.linear_heads * c.linear_value
+        wide.update((c.query_rank, c.kv_rank, c.heads * c.kv_rank, joined, 2 * joined))
     if c.conv_layers:
         wide.update((2 * c.hidden, 3 * c.hidden, c.conv_length, c.conv_length - 1))
     if c.mamba_heads:
@@ -76,16 +88,24 @@ def other_sizes(c, *, proof=True):
     return heads | {n * d for n in heads} | groups | wide | parts | {c.hidden, c.ffn, 2 * c.ffn, c.vocab, d, d // 2, 2 * d, c.window}
 
 
+def proof_sizes(c):
+    """Include expert and compressed dimensions when deciding which lengths the proof can shorten."""
+    sizes = other_sizes(c)
+    if c.mixture:
+        m = c.mixture
+        sizes.update((m.width, m.experts, m.chosen, m.experts + m.inside, m.chosen + m.inside, c.shared_width, 2 * c.shared_width))
+    return sizes
+
+
 def free(c, start, taken=frozenset()):
     """The first number from `start` on that is no size of the model, neither itself nor times the query heads of a key head."""
-    group = c.heads // c.kv_heads
-    used = other_sizes(c) | taken
-    return next(n for n in range(start, 1 << 20) if not {n, n - 1, group * n} & used)
+    used = proof_sizes(c) | taken
+    return next(n for n in range(start, 1 << 20) if not {n, n - 1, *(r * n for r in c.repeats)} & used)
 
 
 def prompt_sizes(c, tokens):
     """Dimensions and offsets tied to this prompt, including those inside composite bodies."""
-    found = {tokens, tokens - 1, c.heads // c.kv_heads * tokens}
+    found = {tokens, tokens - 1, *(r * tokens for r in c.repeats)}
     if c.linear_heads:
         # Counted positions, convolution history, flattened head norms, and
         # delta_block.chunks (the last group may be padded to a full block).
@@ -109,7 +129,7 @@ def short_cache(c, tokens):
     short = free(c, c.window + beside, prompt)
     if short >= c.cache:
         return {}
-    kind = Unsure if c.cache in other_sizes(c) | prompt else int
+    kind = Unsure if c.cache in proof_sizes(c) | prompt else int
     return {c.cache: kind(short)}
 
 
@@ -117,17 +137,17 @@ def short_sizes(c, tokens):
     """{size: smaller size} for the tokens of a prompt and the slots of the cache; without the tokens where they equal another size.
 
     The number of tokens also stands in a graph once for each query head that shares a key head, and as the place of the last token."""
-    group, few = c.heads // c.kv_heads, free(c, 11)
-    if c.linear_heads or tokens <= SHORT or {tokens, tokens - 1, group * tokens} & (other_sizes(c) | {c.cache}):
+    few = free(c, 11)
+    if c.linear_heads or tokens <= SHORT or {tokens, tokens - 1, *(r * tokens for r in c.repeats)} & (proof_sizes(c) | {c.cache}):
         return short_cache(c, tokens)
-    return {tokens: few, tokens - 1: few - 1, group * tokens: group * few} | short_cache(c, few)
+    return {tokens: few, tokens - 1: few - 1, **{r * tokens: r * few for r in c.repeats}} | short_cache(c, few)
 
 
 def holds_numbers(tensor):
     return tensor.place is not None and tensor.place[1] > 0
 
 
-def window_constants(signature, c):
+def window_constants(signature, c, lengths=None):
     """Find the window in Call.in_window: slots > reshape(input_pos) - window.
 
     Check the original operands before rename or a shorter cache can hide a wrong length or a wrong slot in the discarded tail.
@@ -136,15 +156,18 @@ def window_constants(signature, c):
     A prompt ending at the last cache omits that layer's attention.
     """
     name, ports = signature.name, signature.inputs
-    t = 1 if name == "decode" else int(name.split("_")[1])
+    t = ports["tokens"].shape[-1] if name == "verify" else 1 if name == "decode" else int(name.split("_")[1])
     if ports["input_pos"].shape != (t,) or ports["mask"].shape != (1, 1, t, c.cache):
         raise Refused(f"The positions or mask of {name} do not fit {t} tokens and {c.cache} slots.")
     for side in (ports, signature.outputs):
         for key, tensor in side.items():
             if key.startswith(("kv_cache_k_", "kv_cache_v_")):
                 axis = 2 if key.startswith("kv_cache_k_") else 3
-                if len(tensor.shape) != 4 or tensor.shape[axis] != c.cache:
-                    raise Refused(f"The cache {key} of {name} needs {c.cache} slots.")
+                slots = lengths.get(key) if lengths is not None else c.cache
+                if slots is None:
+                    raise Refused(f"The cache {key} of {name} has no input.")
+                if len(tensor.shape) != 4 or tensor.shape[axis] != slots:
+                    raise Refused(f"The cache {key} of {name} needs {slots} slots.")
     ops = signature.graph.operators
     made = {x: o for o in ops for x in o.outputs}
     widths = set()
@@ -280,11 +303,49 @@ def rename(graph, other, tokens, others, few, kept=0):
 def without_doubles(config):
     """A cache whose length is no other size of the model. Many are 4,096 wide, and then the proof of the graph can not tell the two apart and has
     to run at full length, which takes ten times as long."""
-    group = config.heads // config.kv_heads
-    sizes = other_sizes(config, proof=False) | {group * tokens for tokens in (64, 256, 1024)}
+    sizes = other_sizes(config, proof=False)
+    if getattr(config, "sinks", False):
+        # Sink attention has two cache widths. Keep both clear of fixed sizes.
+        # The paired prompt graphs distinguish repeated query rows from slots.
+        sizes |= {n - 1 for n in sizes}
+    else:
+        sizes |= {r * tokens for r in config.repeats for tokens in (64, 256, 1024)}
     return replace(config, cache=next((n for n in range(config.cache, 63, -64) if n not in sizes), config.cache))
+
+
+def final_context(config, context, longest):
+    """The context that the file gets, at most `longest`. Without --context it is no other size of the model. A size of the heads would hide a
+    wrong shape from the check of the file, so it is never taken."""
+    if context is None:
+        config = without_doubles(config)
+        if config.window >= config.cache:
+            config = replace(config, window=0, window_layers=())
+    taken = config.kv_heads, config.head_dim
+    if config.cache not in taken:
+        return config
+    for n in (config.cache + 4, config.cache - 4, config.cache + 8, config.cache - 8):
+        if 64 <= n <= longest and n not in taken:
+            if context is None:
+                return replace(config, cache=n)
+            raise Unusable(f"The file check cannot distinguish context {context} from a model dimension. Take --context {n}.")
+    raise Unusable("No context fits this model and its file check. Use a checkpoint that allows a longer context.")
 
 
 def len_of(signature):
     """The number of tokens that a graph takes at once."""
     return signature.inputs["input_pos"].shape[0]
+
+
+def proof_tokens(c, lengths):
+    """The most tokens that a prompt graph may have in the proof, where no second graph shows which numbers go with its length."""
+    return max(short_sizes(c, n).get(n, n) for n in lengths) if len(lengths) == 1 else SHORT
+
+
+def with_own_sizes(attempt, sizes):
+    """Runs attempt(sizes). A refusal only counts, and its words are only true of the file, when the graph had its own sizes."""
+    try:
+        return attempt(sizes)
+    except Refused:
+        if not sizes:
+            raise
+        return attempt({})

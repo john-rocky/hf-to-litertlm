@@ -11,6 +11,8 @@ GROUPS = 256
 
 def begin(call, x):
     d = call.drafter
+    if getattr(d, "embed_eps", 0):
+        x = call.target.norm(x, "embed_norm")
     if d.back:
         x = call.linear(x, "draft.unturn", d.config.hidden)
     return call.scaled(x, d.table_scale / d.state), d.state_config
@@ -38,17 +40,15 @@ def around(call, x, name):
     group = call.drafter.group
     width = 4 * (n // group)
     own = g.reshape(call.linear(x, name, width), [1, count, width, 1])
-    # Dory adds the fixed kernel directly. Other decoders scale its constant input with the learned columns.
-    factor = call.drafter.norms
     shape = [1, 1, width, group]
-    fixed = g.constant(base, shape) if call.c.parts else call.scaled(g.constant(base * factor, shape), 1 / factor)
+    fixed = g.constant(base, shape)
     both = g.op(OP.ADD, [own, fixed], [1, count, width, group])
     kernel = g.reshape(both, [1, count, 4, n])
     return mix(g, x, kernel, 0), lambda y: mix(g, y, kernel, 1)
 
 
-def candidates(call, scores, looped=False):
-    """The winner of each group, its score and whether it stands among the first sixteen. The earlier group wins a tie."""
+def candidates(call, scores, looped=False, limit=BEST):
+    """The winner of each group, its score and whether it makes the cut. The earlier group wins a tie."""
     g, (_, count, vocab) = call.g, call.g.shapes[scores]
     groups = min(GROUPS, vocab)
     shape = [1, count, groups]
@@ -68,19 +68,22 @@ def candidates(call, scores, looped=False):
     earlier = g.constant(np.tri(groups, k=-1), [1, 1, groups, groups], BOOL)
     ahead = g.select(earlier, compare(OP.GREATER_EQUAL), compare(OP.GREATER))
     rank = g.op(OP.SUM, [g.cast(ahead), g.integers([3])], shape, options=tfl.ReducerOptionsT())
-    allowed = g.op(OP.LESS, [rank, g.number(BEST)], shape, BOOL)
+    allowed = g.op(OP.LESS, [rank, g.number(limit)], shape, BOOL)
     g.sub.tensors[allowed].name = "candidates"
     return g.reshape(ids, [count * groups]), best, allowed
 
 
 def choose(call, anchor, x):
     """The fit reads the full last norm, before the turn into the coordinates of the output matrix."""
+    if getattr(call.c, "inkling", False):
+        from .inkling_drafted import choose as inkling
+        return inkling(call, anchor, x)
     g, d, count = call.g, call.drafter, call.drafts
     vocab = d.short or d.config.vocab
-    head = call.linear(x, "draft.turn", d.config.hidden) if d.back and not d.short else x
+    head = call.linear(x, "draft.turn", d.config.hidden) if d.back and not d.own_head else x
     # A factor that the output matrix carries must come out before the fit is added.
-    scores = call.linear(x, "draft.head", vocab) if d.short else call.linear(call.scaled(head, d.head_scale), "head", vocab)
-    ids, best, allowed = candidates(call, scores, looped=bool(call.c.parts))
+    scores = call.linear(x, "draft.head", vocab) if d.own_head else call.linear(call.scaled(head, d.head_scale), "head", vocab)
+    ids, best, allowed = candidates(call, scores, looped=bool(call.c.parts), limit=d.best)
     groups = g.shapes[best][-1]
     rank = d.selector
     lookup = lambda name, rows, at, size: g.op(OP.EMBEDDING_LOOKUP, [at, g.weight("draft." + name, [rows, rank])], [size, rank])

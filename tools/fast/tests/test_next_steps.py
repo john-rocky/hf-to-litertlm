@@ -16,7 +16,7 @@ sys.path[:0] = [str(HERE.parent), str(HERE)]
 from litert_lm_builder import tflite_schema_py_generated as tfl  # noqa: E402
 from tiny_file import write_tiny_file  # noqa: E402
 
-from fast import container, next_steps, progress, report  # noqa: E402
+from fast import by_inputs, container, next_steps, progress, report  # noqa: E402
 from fast.container import Container, Source, in_time  # noqa: E402
 from fast.errors import Unusable  # noqa: E402
 from fast.new_file import check_names, named_by_result, waiting_name  # noqa: E402
@@ -82,6 +82,36 @@ class Commands(unittest.TestCase):
                 self.assertEqual(f"rename it   mv -n {waiting} {self.new}" in said, first == "rename it", said)
                 self.assertEqual("--gpu" in said[0] and len(said) == 1, first == "unchecked", said)
                 self.assertFalse(any("time both" in line for line in said), said)
+
+    def test_a_file_with_an_encoder_for_pictures(self):
+        for more, there in (((), False), (("tf_lite_audio_encoder_hw",), False), (("tf_lite_vision_encoder",), True)):
+            with self.subTest(more=more):
+                self.copy(more=more)
+                said = list(next_steps.try_it(self.old))
+                self.assertEqual(sum(f"run '{self.old}' --attachment picture.png --prompt " in line for line in said), int(there), said)
+                self.old.unlink(), self.old.with_name("plain.litertlm").unlink()
+
+    def test_the_command_of_the_runtime_without_uv(self):
+        far, near = Path("/far/bin/litert-lm"), Path.cwd() / "a b/litert-lm"
+        for uvx, beside, begin in (("/bin/uvx", far, "uvx litert-lm"), (None, None, "uvx litert-lm"), (None, far, "/far/bin/litert-lm"), (None, near, "'a b/litert-lm'")):
+            with self.subTest(uvx=uvx, beside=beside), mock.patch.object(next_steps.shutil, "which", lambda name, path=None: uvx if name == "uvx" else beside and str(beside)):
+                self.assertTrue(next_steps.runtime().startswith(begin), next_steps.runtime())
+
+    def test_the_command_of_the_runtime_on_windows_and_in_a_lost_folder(self):
+        with mock.patch.object(next_steps.shutil, "which", lambda name, path=None: None if name == "uvx" else "/far/a b/litert-lm"):
+            with mock.patch.object(next_steps.Path, "cwd", side_effect=FileNotFoundError):
+                self.assertEqual(next_steps.runtime(), "'/far/a b/litert-lm'")
+            with mock.patch.object(next_steps, "os", mock.Mock(name="os", path=next_steps.os.path)) as system:
+                system.name = "nt"
+                self.assertEqual(next_steps.runtime(), '& "/far/a b/litert-lm"')
+
+    def test_the_time_that_the_layers_will_take(self):
+        self.assertEqual(by_inputs.layer_of("down", 0, 24, 500), "rounding down of layer 1 of 24")
+        self.assertEqual(by_inputs.layer_of("down", 2, 24, 960), "rounding down of layer 3 of 24, about 176 minutes left for the layers")
+        self.assertEqual(by_inputs.layer_of("down", 23, 24, 230), "rounding down of layer 24 of 24")
+        # The layers of this model run twice. Only their second pass is rounded, so nothing is known at its first layer.
+        self.assertEqual(by_inputs.layer_of("down", 12, 24, 0, range(12, 24)), "rounding down of layer 13 of 24")
+        self.assertEqual(by_inputs.layer_of("down", 14, 24, 240, range(12, 24)), "rounding down of layer 15 of 24, about 20 minutes left for the layers")
 
     def test_a_file_that_followed_a_text_should_be_read(self):
         said = "\n".join(next_steps.read_it("a file.litertlm", ["en", "novel"]))

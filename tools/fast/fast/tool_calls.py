@@ -49,11 +49,23 @@ def find_form(write, kind="generic_model"):
         form = QWEN  # JSON in another spelling, for example without spaces
     if form is None:
         return None
-    for arguments in TRIALS:
-        written = write(call(*arguments))
-        if written is not None and (read if kind == "generic_model" or form.argument else read_json)(form, written) != [(NAME, x) for x in arguments]:
-            return None
-    return form
+
+    def matches(candidate):
+        parse = read if kind == "generic_model" or candidate.argument else read_json
+        for arguments in TRIALS:
+            sample = write(call(*arguments))
+            if sample is not None and parse(candidate, sample) != [(NAME, x) for x in arguments]:
+                return False
+        return True
+
+    if matches(form):
+        return form
+    # A wrapper around the entire answer can hide the marks repeated for each call.
+    if kind == "generic_model" and form.argument:
+        inner = marks_form(written, inner=True)
+        if inner and inner != form and matches(inner):
+            return inner
+    return None
 
 
 def json_form(written):
@@ -64,7 +76,7 @@ def json_form(written):
     return None
 
 
-def marks_form(written):
+def marks_form(written, inner=False):
     """<function=NAME><parameter=KEY>VALUE</parameter></function> and its relatives: every name and every value stands between marks."""
     (key, value), (next_key, next_value) = FIRST.items()
     found = re.fullmatch(rf"(.*){NAME}(.*?){key}(.*?){value}(.*?){next_key}(.*?){next_value}(.*)", written, re.DOTALL)
@@ -75,7 +87,7 @@ def marks_form(written):
     closes_value = between.removesuffix(opens_key)
     if "<" not in opens_key or closes_value == between or before_value != before_next or not tail.startswith(closes_value.rstrip()):
         return None
-    around = marks_around(head, tail[len(closes_value.rstrip()) :])
+    around = marks_around(head, tail[len(closes_value.rstrip()) :], inner)
     if around is None:
         return None
     start, opens_call, closes_call, end = around
@@ -84,11 +96,12 @@ def marks_form(written):
     return Form(start, end, call, argument)
 
 
-def marks_around(head, tail):
+def marks_around(head, tail, inner=False):
     """(the mark that opens a call, what follows up to the name, what ends the call, the mark that closes it), from the text around it."""
     run = re.search(rf"((?:{TAG}\s*)*)(<[^<>]*)?$", head)
     begun = run[2] or ""
-    for tag in re.finditer(TAG, run[1]):
+    tags = list(re.finditer(TAG, run[1]))
+    for tag in reversed(tags) if inner else tags:
         end = tag[0].replace("<", "</", 1)
         if end in tail:
             return tag[0], run[1][tag.end() :] + begun, tail[: tail.index(end)], end

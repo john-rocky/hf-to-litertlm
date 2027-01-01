@@ -1,12 +1,14 @@
 """The weights of a draft model as the new file holds them: rounded, and in the coordinates of the language model.
 
-A draft model reads the hidden state of the language model and shares its token table, and its output matrix where it has none. Where that state is spread, h' = h R (spread.py), the
+A draft model reads the hidden state of the language model and uses its output matrix where it has none. Where that state is spread, h' = h R (spread.py), the
 state of the draft model is spread by the same R:
 
+    draft.embed              Spark's own input table is spread like the language model's table, which the other block drafts share
     draft.fc                 reads the results of some layers of the language model side by side, each of them spread. It makes a row in the draft model's own coordinates
     draft.lifts              multiplies the taps by the factors taken out of draft.fc
     draft.kv                 the keys and values of all its layers for a token of the text, out of that row: first the keys of all layers, then the values
-    q, k, v, gate, up        W' = W diag(gain / mean) R, as in the language model itself; the norms in front of them keep one number, the mean
+    q, k, v, head_gate,      W' = W diag(gain / mean) R, as in the language model itself. The norms in front keep one number, the mean.
+    gate, up                 Spark's head_gate keeps its small matrix in float.
     o, down                  W' = R^T W
     draft.back               The output matrix holds the gain of the language model's last norm, or none where it is the token table too. So the last norm of the draft model is followed by
                              B = R^T diag(own gain / that gain) R, written as mean (1 + B'), because the mean alone would take most of the 8 bits
@@ -22,7 +24,7 @@ import numpy as np
 from . import spread
 from .dflash2_settings import KERNELS
 from .errors import Refused
-from .quantize import LEAST_BLOCK_SCALE, RUN, Rounded
+from .quantize import LEAST_BLOCK_SCALE, RUN, Kept, Rounded
 from .read_hf import Vector
 from .record import Matrix
 
@@ -144,13 +146,32 @@ def matrices(checkpoint, pool, groups=1, turned=False, last_gain=None):
     fine = lambda w: Rounded(w, 8, pool, least=LEAST_BLOCK_SCALE)
     reads = lambda name, gain, about=groups: spread.Reads(checkpoint(name), about, gain, turned)
     writes = lambda name: spread.Writes(checkpoint(name), groups) if turned else checkpoint(name)
-    found["draft.fc"] = fine(Taps(checkpoint("fc"), groups, c.hidden, turned, d.lifts))
+    fc = checkpoint("fc")
+    if d.spark:
+        found["draft.embed"] = few(reads("embed", None))
+        gains = []
+        for i in range(len(d.taps)):
+            name = f"fc_norm.{i}"
+            if turned:
+                # RMS is rotation invariant. Move only the channel gains
+                # across the rotation into this tap's columns of fc.
+                gain, mean = by_mean(checkpoint, name)
+                gains.append(gain)
+                found["draft." + name] = Numbers(np.full(c.hidden, mean))
+            else:
+                found["draft." + name] = Vector(checkpoint(name))
+        if turned:
+            fc = spread.Reads(fc, groups, np.concatenate(gains), turned=False)
+    found["draft.fc"] = fine(Taps(fc, groups, c.hidden, turned, d.lifts))
     if d.lifts is not None:
         found["draft.lifts"] = Numbers(d.lifts)
     gain, mean = by_mean(checkpoint, "context_norm")
     found["draft.context_norm"] = Numbers(np.full(c.hidden, mean))
     found["draft.kv"] = fine(Below([checkpoint(f"{i}.{role}") for role in "kv" for i in range(c.layers)], gain))
-    found["draft.kn"] = Numbers(np.concatenate([np.tile(checkpoint.row(f"{i}.kn"), c.kv_heads) for i in range(c.layers)]))
+    if c.qkv_bias:
+        found["draft.kv_bias"] = Numbers(np.concatenate([checkpoint.row(f"{i}.{role}_bias") for role in "kv" for i in range(c.layers)]))
+    if not d.spark:
+        found["draft.kn"] = Numbers(np.concatenate([np.tile(checkpoint.row(f"{i}.kn"), c.kv_heads) for i in range(c.layers)]))
     if d.kind == "dflash2":
         found.update(second(checkpoint, pool, groups, turned, last_gain))
         return scaled(d, found) if d.state != 1 or d.norms != 1 else found
@@ -159,17 +180,25 @@ def matrices(checkpoint, pool, groups=1, turned=False, last_gain=None):
             gain, mean = by_mean(checkpoint, f"{i}.{norm}")
             found[f"d{i}.{norm}"] = Numbers(np.full(c.hidden, mean))
             found |= {f"d{i}.{role}": few(reads(f"{i}.{role}", gain)) for role in roles}
+            if d.spark and norm == "in_norm":
+                found[f"d{i}.head_gate"] = Kept(reads(f"{i}.head_gate", gain))
         found |= {f"d{i}.{role}": few(writes(f"{i}.{role}"), 0) for role in ("o", "down")}
-        found |= {f"d{i}.{role}": Numbers(checkpoint.row(f"{i}.{role}")) for role in ("qn", "kn")}
+        if not d.spark:
+            found |= {f"d{i}.{role}": Numbers(checkpoint.row(f"{i}.{role}")) for role in ("qn", "kn")}
+        if c.qkv_bias:
+            for role in "qkvo":
+                bias = checkpoint.row(f"{i}.{role}_bias")
+                found[f"d{i}.{role}_bias"] = Numbers(spread.spread(bias, groups) if turned and role == "o" else bias)
     if d.rank:
         found |= {f"draft.{name}": few(reads(name, None, 1)) for name in ("w1", "w2")}
-    if d.short:
-        ids = checkpoint.tokens()
+    if d.own_head:
         gain, mean = by_mean(checkpoint, "last_norm")
         found["draft.head"], found["draft.last_norm"] = few(reads("head", gain)), Numbers(np.full(c.hidden, mean))
-        found["draft.names"] = token_names(ids)
-        if d.rank:  # behind the first draft the draft in front stands in the short list
-            found["draft.w1s"] = few(spread.Reads(Listed(checkpoint("w1"), ids), 1, None, turned))
+        if d.short:
+            ids = checkpoint.tokens()
+            found["draft.names"] = token_names(ids)
+            if d.rank:  # behind the first draft the draft in front stands in the short list
+                found["draft.w1s"] = few(spread.Reads(Listed(checkpoint("w1"), ids), 1, None, turned))
     elif not d.back:
         found["draft.last_norm"] = Vector(checkpoint("last_norm"))
     else:
@@ -192,6 +221,8 @@ def multipliers(d):
     if d.kind == "look_ahead":
         return {"look." + role: 1 / d.state for role in ("o", "down")}
     roles = dict(o=d.inner / d.state, down=d.inner / d.state)
+    if d.config.qkv_bias:
+        roles["o_bias"] = 1 / d.state
     if d.kind == "dflash2":
         roles.update(in_norm=1 / d.norms, post_norm=1 / d.norms)
         roles.update(dict.fromkeys(NORM_READERS, d.norms))
@@ -284,13 +315,14 @@ def second(checkpoint, pool, groups, turned, last_gain):
     if d.short:
         ids = checkpoint.tokens()
         found["draft.listed"] = fine(Listed(checkpoint("pred"), ids))
-        found["draft.head"] = Rounded(checkpoint("head"), 4, pool, 32 if d.config.hidden % 32 == 0 else 16, "error", LEAST_BLOCK_SCALE)
         found["draft.names"] = token_names(ids)
+    if d.own_head:
+        found["draft.head"] = Rounded(checkpoint("head"), 4, pool, 32 if d.config.hidden % 32 == 0 else 16, "error", LEAST_BLOCK_SCALE)
     if turned:
         like = checkpoint("last_norm")
         rotation = spread.spread(np.eye(d.config.hidden, dtype="f4"), groups)
         found["draft.unturn"] = fine(Rotation(rotation, like))
-        if not d.short:
+        if not d.own_head:
             # The shared head reads turned rows and may already multiply by the language model's last gain.
             turn = rotation.T if last_gain is None else rotation.T / last_gain
             found["draft.turn"] = fine(Rotation(turn, like))

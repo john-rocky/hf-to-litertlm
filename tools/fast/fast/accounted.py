@@ -6,6 +6,8 @@ looked at as well: one that no part of the decoder has is refused, however well 
 """
 import numpy as np
 
+from .head_gate import verified
+from . import places
 from .errors import Refused
 from .flow import Flow
 from .roles import hidden_values
@@ -96,41 +98,90 @@ def check_rounding(flow, graph, step):
         raise Refused(f"The graph {graph} rounds intermediate values to 16 bits with CAST. The new graph would skip that rounding. Keep the original file.")
 
 
-def check(model, front=None, container=None):
+def lookup_factor(flow, step):
+    """Read the claim on a lifted result and check the actual edge and scalar."""
+    from .table_lift import LIMIT, PREFIX
+
+    try:
+        out, = step.outputs
+        name = flow.tensors[out].name
+        power, gain = name.removeprefix(PREFIX).split("_")
+        power, gain = int(power), float(gain)
+        if (name.startswith(PREFIX) and flow.maker[out] is step and 0 < power <= LIMIT and 2.**-14 <= abs(gain * 2.**-power) <= 65504
+                and flow.multiplier(out) == gain * 2.**-power):
+            return power, gain
+    except ValueError:
+        pass
+    raise Refused("The lifted token lookup needs its exact multiplication before any other use.")
+
+
+def prompt_factors(flow, hidden):
+    """Direct gains on the word vector, after cutting off any picture columns."""
+    x = flow.inputs["embeddings"]
+    if flow.tensors[x].shape[-1] != hidden:
+        rows = [s.outputs[0] for s in flow.readers[x] if s.kind == "SLICE" and flow.tensors[s.outputs[0]].shape[-1] == hidden
+                and s.inputs[1] in flow.fixed and not flow.values(s.inputs[1]).any()]
+        if len(rows) != 1:
+            return set()
+        x, = rows
+    return {flow.number(s.inputs[1]) for s in flow.readers[x] if s.kind == "MUL" and s.inputs[0] == x and not s.operator.option(0, "b")}
+
+
+def check(model, front=None, container=None, config=None):
     """Raises Refused for a model with an operator on the hidden state, on q, k and v, on a cache or on the scores that belongs to no part."""
+    from . import mamba
     from .experts import branches
     from .recurrent import last_token, token_blocks
 
     decode = model.signature("decode")
-    padding = set() if token_blocks(decode) else None
-    if padding is not None and container and not any(op.kind == "custom operator moe" for op in decode.graph.operators):
+    calls = {name: model.signature(name) for name in model.signature_names}
+    masked = {layer.padding for call in calls.values() for layer in getattr(call.graph, "counted", {}).values() if layer.padding is not None}
+    padding = masked if masked or any(token_blocks(call) for call in calls.values()) else None
+    if padding and len(padding) != 1:
+        raise Refused("Use the same padding token in every linear layer and signature.")
+    is_mamba = any(n.startswith("kv_cache_mr_") for n in decode.inputs)
+    if is_mamba:
+        flags = {name: mamba.padding_token(call) for name, call in calls.items()}
+        padding = set(flags.values()) - {None}
+        if len(padding) > 1:
+            raise Refused(f"The Mamba signatures disagree on the padding token {sorted(padding)}.")
+    grouped = getattr(getattr(config, "mixture", None), "groups", 1) > 1
+    parts = {name: branches(call, grouped=grouped) for name, call in calls.items()}
+    if config and config.mixture:
+        # Stand-ins are looked up by name. Their scales could hide a wrong shape in the graph.
+        for name, found in parts.items():
+            for layer, part in zip(config.expert_layers, found):
+                block = config.mixture.block_for(layer)
+                for codes, scales in zip(part.moe.inputs[3:9:2], part.moe.inputs[4:9:2], strict=True):
+                    width = codes.shape[-1]
+                    if scales.shape[-1] != width // (block or width):
+                        raise Refused(f"Use the configured expert scales for layer {layer + 1} in {name}.")
+    copied = {name: last_token(call, padding) | {o for part in parts[name] for o in part.operators} for name, call in calls.items()}
+    if padding and container and not any(op.kind == "custom operator moe" for op in decode.graph.operators):
         from .empty_places import written_there
 
         token, named = written_there(container)
-        if named and token is not None:
-            padding.add(token)
-    calls = {name: model.signature(name) for name in model.signature_names}
-    copied = {name: last_token(call, padding) | {o for part in branches(call) for o in part.operators} for name, call in calls.items()}
+        if named and token is not None and token not in padding:
+            raise Refused(f"The file notes name pad_token {token}, but the graph masks token {next(iter(padding))}. "
+                          "The runtime fills empty places with the token in the notes, so the state would differ.")
     for name, call in calls.items():  # an 8-bit cache is rounded inside its operators
         for o in call.graph.operators:
             if o.kind in ("odml.cache_update", "odml.sdpa_transposed", "odml.runtime_bmm") and any(t.type == "INT8" for t in o.inputs):
                 copied[name].update(s for s in model.graph(o.body).operators if s.kind in ("QUANTIZE", "DEQUANTIZE"))
     for name, call in calls.items():
         flow = Flow(call)
-        if padding is not None:
-            _token_numbers(name, flow, call, *padding)
-        _check(name, flow, copied[name], front and front.operators(call))
+        if padding is not None and "tokens" in flow.inputs:
+            _token_numbers(name, flow, call, flags[name] if is_mamba else next(iter(padding)), is_mamba)
+        _check(name, flow, copied[name], front and front.operators(call), config)
 
 
-def _token_numbers(graph, flow, call, padding):
-    """A graph may leave the padding token out of its linear blocks by its number. The new graph treats tokens by their number nowhere else,
-    and the proof, which draws its tokens, would hardly meet the one that an old graph treats in another way."""
+def _linear_steps(flow, call):
     from . import gated_delta, short_conv
 
     operators = call.graph.operators
     makers = {t: o for o in operators for t in o.outputs}
     flags = {o.inputs[6] for o in operators if o.kind == gated_delta.NAME and len(o.inputs) == 7}
-    linear = set()  # the operators inside the blocks, and the products that put a block's own flag in front of its convolution
+    linear = {id(makers[call.graph.tensors[i]]) for layer in flow.counted.values() for i in layer.masked_products}
     for o in operators:
         if o.kind in (gated_delta.NAME, short_conv.NAME):
             linear.update(map(id, call.graph.model.graph(o.body).operators))
@@ -138,6 +189,16 @@ def _token_numbers(graph, flow, call, padding):
         mask = makers.get(row.inputs[1]) if row and row.kind == "MUL" else None
         if mask and mask.kind == "RESHAPE" and mask.inputs[0] in flags:
             linear.add(id(row))
+    return linear
+
+
+def _token_numbers(graph, flow, call, padding, is_mamba=False):
+    """Only the recognized state updates may use flags made from token numbers."""
+    from . import mamba
+
+    allowed = set()
+    if padding is not None:
+        allowed = mamba.masked_steps(flow) if is_mamba else _linear_steps(flow, call)
     hidden = hidden_values(flow)[0] | flow.forward([x for name, x in flow.inputs.items() if name.startswith("kv_cache_")])[2]
     tokens, known, tables = {flow.inputs["tokens"]}, set(), set()  # the numbers themselves, all that tells something about them, and what they are looked up in
     for s in flow.steps:
@@ -153,21 +214,26 @@ def _token_numbers(graph, flow, call, padding):
                 tokens.update(s.outputs)
                 continue
             others = set(s.inputs) - tokens
+            if padding is None:
+                raise Refused(f"The graph {graph} uses token numbers outside the token lookup ({s.kind}).")
             if s.kind not in ("EQUAL", "NOT_EQUAL") or not others <= flow.fixed or any(np.any(flow.values(x) != padding) for x in others):
                 raise Refused(f"The graph {graph} tells other tokens apart than its padding token ({padding}) by their number ({s.kind}). The new graph would not. Keep the original file.")
             known.update(s.outputs)
-        elif known.intersection(s.inputs) and id(s.operator) not in linear:
+        elif known.intersection(s.inputs) and id(s.operator) not in allowed:
             if hidden.intersection(s.inputs) - known:
+                if is_mamba:
+                    raise Refused(f"The graph {graph} uses the padding token ({padding}) outside the Mamba time step and history ({s.kind}).")
                 raise Refused(f"The graph {graph} changes what it computes for the padding token ({padding}) outside its linear attention ({s.kind}). The new graph would not. Keep the original file.")
             known.update(s.outputs)
 
 
-def _check(graph, flow, copied=(), front=None):
+def _check(graph, flow, copied=(), front=None, config=None):
     from . import mamba, recurrent
 
     linear = recurrent.operations(flow) | mamba.operations(flow)
-    caches = [x for name, x in flow.inputs.items() if name.startswith("kv_cache_")]
-    numbers = hidden_values(flow)[0] | flow.forward(caches)[2]
+    gates = verified(flow, linear)
+    caches = [x for name, x in flow.inputs.items() if name.startswith("kv_cache_") and not (config and name in config.place_ports)]
+    numbers = places.numbers(flow, config) if config and config.places else hidden_values(flow)[0] | flow.forward(caches)[2]
     casts = set()
     if "tokens" in flow.inputs:
         for s in flow.steps:
@@ -183,7 +249,7 @@ def _check(graph, flow, copied=(), front=None):
     padding = {s.outputs[0] for s in flow.steps if states and s.kind == "NOT_EQUAL" and s.inputs[0] == flow.inputs.get("tokens")
                and s.inputs[1] in flow.fixed and flow.size(s.inputs[1]) == 1}
     for s in flow.steps:
-        if s.outputs[0] in padding or s.index in linear or s.operator in copied:
+        if s.index in gates or s.outputs[0] in padding or s.index in linear or s.operator in copied:
             continue
         if linear and s.kind in ("SUB", "ABS", "RESHAPE") and set(s.inputs) <= flow.fixed | padding and s.index in gathered:
             padding.update(s.outputs)
@@ -202,6 +268,10 @@ def _check(graph, flow, copied=(), front=None):
         whole = s.kind == "CAST" and any(not flow.tensors[x].type.startswith("FLOAT") for x in (*s.inputs, *s.outputs))
         if states and (s.kind == "DEPTHWISE_CONV_2D" or s.kind == "GATHER_ND" and s.index in gathered):
             continue
+        if s.kind == "RELU" and copied and [r.kind for r in flow.readers[s.outputs[0]]] == ["SQUARE"]:
+            continue
+        if s.kind in ("ABS", "RELU"):
+            raise Refused(f"The layers use {s.kind} outside a recognized softplus or expert branch in graph {graph}.")
         if s.kind not in KNOWN or whole:
             raise Refused(f"The layers have an operator {s.kind} (graph {graph}), which is no part of a decoder that this tool writes: the new graph would leave it out.")
         if s.kind == "SELECT_V2" and s.outputs[0] in states and s.inputs[0] not in numbers and s.inputs[2] in flow.fixed:

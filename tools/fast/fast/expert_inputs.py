@@ -2,11 +2,13 @@
 import tempfile
 from collections import deque
 from copy import copy
+from functools import partial
 from pathlib import Path
 
 import numpy as np
 
 from .errors import Refused, Unusable
+from .expert_tiles import Columns
 from .expert_weights import Table, read_expert
 from .grouped_experts import choice
 from .quantize import LARGEST_COMMON_SCALE, LEAST_COMMON_SCALE, LEAST_BLOCK_SCALE
@@ -14,6 +16,7 @@ from .quantize import LARGEST_BLOCK_SCALE, block_scales, signed_codes
 from .reference import ACTIVATIONS
 from .squared_relu import SQUARE
 
+LIMIT = .35  # relative error of one expert matrix
 DOUBT = 0.2  # fraction of the mean input energy added to the diagonal
 PRIOR = 4096  # weight of the common sum, in tokens of the expert
 SAMPLE = 2048  # at most this many evenly spaced tokens give the prior for down
@@ -35,6 +38,7 @@ class Layer:
 
     def __init__(self, original, layer, pieces, scratch):
         c = original.config
+        self.number = layer
         self.mixture, self.activation = c.mixture, c.activation
         self.bias = correction(original, layer)
         parts = PARTS if self.mixture.gate else PARTS[1:]
@@ -55,7 +59,7 @@ class Layer:
         answer = self.result[rows]
         return lambda: answer
 
-    def answer(self, pool, threads):
+    def answer(self, pool, threads, observe=None):
         """Read on the calling thread in checkpoint order. Bound the number of matrices waiting even for a pool with an eager map."""
         self.selected = []
         for e in range(self.mixture.experts):
@@ -126,6 +130,10 @@ class Layer:
                     pass
         else:
             active.update(products(up, front))
+        if observe:
+            for e, (tokens, shares) in enumerate(self.selected):
+                for part in runs(e):
+                    observe(self.x[tokens[part]], active[e][part], shares[part, None])
         # Down needs only the activations. Drop the input mapping before filling the answers.
         self.x = None
         # Usually the answers come in number order. A checkpoint in another order must give exactly the same sums.
@@ -224,7 +232,18 @@ def factor(h, block, dual=False):
     return Inputs(h, block, DOUBT, half=True, minimum=LEAST_COMMON_SCALE if dual else LEAST_BLOCK_SCALE) if h.trace() else None
 
 
-def pack(w, inputs, name, block, dual=False):
+def relative_error(w, codes, scales):
+    """Use the stored scales, before splitting the two copies of an ungated projection."""
+    norm = np.einsum("ij,ij->", w, w, dtype="f8")
+    if not norm:
+        return 0.
+    rounded = codes.reshape(*scales.shape, -1) * scales.astype("f4")[:, :, None]
+    delta = rounded.reshape(w.shape)
+    delta -= w
+    return float(np.sqrt(np.einsum("ij,ij->", delta, delta, dtype="f8") / norm))
+
+
+def pack(w, inputs, name, block, dual=False, errors=None):
     from .by_inputs import round_rows
 
     if inputs is None:
@@ -235,7 +254,12 @@ def pack(w, inputs, name, block, dual=False):
         packed = (codes[:, 0::2] & 15) | (codes[:, 1::2] << 4)
     if not np.isfinite(scale).all() or scale.max() > (LARGEST_COMMON_SCALE if dual else LARGEST_BLOCK_SCALE):
         raise Refused(f"{name} holds values too large for 16 bit scales. Use --bits 8.")
-    return packed, scale.astype("<f2")
+    scale = scale.astype("<f2")
+    if errors is not None:
+        if inputs is None:
+            codes = np.stack(((packed << 4) >> 4, packed >> 4), axis=-1).reshape(w.shape)
+        errors.append(relative_error(w, codes, scale))
+    return packed, scale
 
 
 def inputs_for(path, common_path, shared, activation, block, gate, up, tokens, shares):
@@ -253,48 +277,53 @@ def inputs_for(path, common_path, shared, activation, block, gate, up, tokens, s
     return inputs, behind
 
 
-def round_expert(job):
+def round_expert(job, measure=False):
     weights, tokens, shares, path, common_path, shared, activation, block = job
     gate, up = map(read, weights[:2])
     inputs, behind = inputs_for(path, common_path, shared, activation, block, gate, up, tokens, shares)
-    first, second = pack(gate, inputs, weights[0].name, block), pack(up, inputs, weights[1].name, block)
+    errors = [] if measure else None
+    first = pack(gate, inputs, weights[0].name, block, errors=errors)
+    second = pack(up, inputs, weights[1].name, block, errors=errors)
     del inputs, gate, up
-    return first, second, pack(read(weights[2]), factor(behind, block), weights[2].name, block)
+    last = pack(read(weights[2]), factor(behind, block), weights[2].name, block, errors=errors)
+    return (first, second, last), errors
 
 
-def round_up(job):
+def round_up(job, measure=False):
     weight, sums, block, tokens, shares, path, common_path, shared = job
     w = read(weight)
     inputs, behind = inputs_for(path, common_path, shared, "relu2", block, None, w, tokens, shares)
     behind.tofile(sums)
     del behind
-    return SQUARE.split(*pack(w, inputs, weight.name, block, True))
+    errors = [] if measure else None
+    return SQUARE.split(*pack(w, inputs, weight.name, block, True, errors)), errors
 
 
-def round_down(job):
+def round_down(job, measure=False):
     weight, sums, block = job
     width = weight.shape[1]
     behind = np.memmap(sums, "f4", "r", shape=(width, width))
     inputs = factor(behind, block)
     del behind
-    return pack(read(weight), inputs, weight.name, block)
+    errors = [] if measure else None
+    return pack(read(weight), inputs, weight.name, block, errors=errors), errors
 
 
-def arrays_for(bank, name, pieces, block, count, dual=False):
+def arrays_for(file, bank, name, pieces, block, count, dual=False):
     """Leave the first N columns for the routed weights. Down is split only after rounding."""
     rows, width = bank.each
     stride = bank.experts + count
-    codes = np.empty((rows * stride, width // 2), "i1")
-    scales = np.empty((rows * stride, width // (block or width)), "<f2")
+    codes = Columns(file, rows, stride, width // 2, "i1")
+    scales = Columns(file, rows, stride, width // (block or width), "<f2")
     arrays = {name + "_codes": codes, name + "_scales": scales}
     if dual:
-        arrays[name.removesuffix("up") + "gate_scales"] = np.empty_like(scales)
+        arrays[name.removesuffix("up") + "gate_scales"] = Columns(file, rows, stride, scales.shape[1], "<f2")
     if count:
         down = name.endswith("_down")
         q, s = pieces[name.replace(".expert_", ".")][:2]
         for array, values in zip(arrays.values(), SQUARE.split(q, s) if dual else (q, s), strict=True):
             for j, piece in enumerate(np.split(values, count, axis=int(down))):
-                array[bank.experts + j::stride] = piece
+                array.put(bank.experts + j, piece)
     return arrays, stride
 
 
@@ -303,7 +332,7 @@ def busiest_first(layer, bank):
     return sorted(bank.order, key=lambda e: -len(layer.selected[e][0]))
 
 
-def without_gate(layer, path, shared, block, pool, threads, file, pieces, tell):
+def without_gate(layer, path, shared, block, pool, threads, file, pieces, errors, tell):
     """Finish up before reading down. Only the sums for down have to wait between the two passes."""
     saved = {}
     # Send the locations through the pool. Each worker reads its own weights and sums.
@@ -311,7 +340,7 @@ def without_gate(layer, path, shared, block, pool, threads, file, pieces, tell):
         for name, bank, work in zip(layer.names, layer.banks, (round_up, round_down), strict=True):
             front = work is round_up
             order = busiest_first(layer, bank) if front else bank.order
-            arrays, stride = arrays_for(bank, name, pieces, block, layer.mixture.inside, front)
+            arrays, stride = arrays_for(file, bank, name, pieces, block, layer.mixture.inside, front)
 
             def jobs():
                 for e in order:
@@ -320,57 +349,92 @@ def without_gate(layer, path, shared, block, pool, threads, file, pieces, tell):
                         job += (*layer.selected[e], layer.path, path, shared)
                     yield job
 
-            for done, (e, result) in enumerate(zip(order, in_turn(pool, work, jobs(), 2 * threads), strict=True), 1):
+            worker = partial(work, measure=errors is not None)
+            for done, (e, (result, loss)) in enumerate(zip(order, in_turn(pool, worker, jobs(), 2 * threads), strict=True), 1):
                 tell(f"{'up' if front else 'down'}, {done} of {len(bank.order)} done")
+                if loss:
+                    errors.append((loss[0], e, "up" if front else "down"))
                 for data, part in zip(arrays.values(), result, strict=True):
-                    data[e::stride] = part
+                    data.put(e, part)
             for index, (key, data) in enumerate(arrays.items()):
-                saved[key] = bank, index, file.tell(), data.shape, data.dtype
-                data.tofile(file)
+                saved[key] = bank, index, *data.finish()
             del arrays, data
     return saved
 
 
-def rounded(layer, total, block, pool, threads, file, pieces=None, tell=lambda place: None):
-    """Interleave the workers' results as they come, a bounded number at a time. Save both tables before starting another layer. `tell` hears how far the work is."""
-    pieces = pieces or {}
+def rounded(layer, total, block, pool, threads, file, pieces=None, tell=lambda place: None, finer=None, coarse=None):
+    """Interleave the workers' results as they come, a bounded number at a time. Save both tables before starting another layer. `tell` hears how far the work is.
+    Keep the text and its sums until the layer has its final scales. A retry with `finer` scales overwrites the first tables in place."""
     path = layer.path.with_name(layer.path.name + ".common")
     common = total.whole()
     total.half = None
     common.tofile(path)
-    shared = None
-    if any(not len(tokens) for tokens, _ in layer.selected):
-        shared = factor(common, block, not layer.mixture.gate)
-        if shared is not None:
-            root = path.with_suffix(".root")
-            shared.root.tofile(root)
-            shared.root = root
     del common
     work = with_gate if layer.mixture.gate else without_gate
-    saved = work(layer, path, shared, block, pool, threads, file, pieces, tell)
-    if shared is not None:
-        shared.root.unlink()
+    unchosen = any(not len(tokens) for tokens, _ in layer.selected)
+    start = file.tell()
+
+    def attempt(size):
+        dense = pieces(size) if callable(pieces) else pieces or {}
+        shared = None
+        if unchosen:
+            width = layer.banks[0].each[1]
+            shared = factor(np.memmap(path, "f4", "r", shape=(width, width)), size, not layer.mixture.gate)
+            if shared is not None:
+                root = path.with_suffix(".root")
+                shared.root.tofile(root)
+                shared.root = root
+        errors = [] if finer is not None else None
+        saved = work(layer, path, shared, size, pool, threads, file, dense, errors, tell)
+        if shared is not None:
+            shared.root.unlink()
+        return saved, errors or []
+
+    saved, errors = attempt(block)
+    error, expert, part = max(errors, default=(0., None, None))
+    if error > LIMIT and not finer:
+        print(f"warning   layer {layer.number + 1} expert {expert} has relative {part} error {error:.3f} but no finer block divides both widths.", flush=True)
+    elif error > LIMIT:
+        file.seek(start)
+        block = finer
+        saved, errors = attempt(block)
+        after, other, table = max(errors)
+        if coarse is not None:
+            # Count an expert once, by its worst matrix after the retry.
+            worst = {}
+            for loss, e, name in errors:
+                if loss > LIMIT and (e not in worst or loss > worst[e][0]):
+                    worst[e] = loss, name
+            coarse.extend(dict(layer=layer.number + 1, expert=int(e), part=name, relative_error=float(loss))
+                          for e, (loss, name) in worst.items())
+        warning = f", and expert {other} still has {table} error {after:.3f}" if after > LIMIT else ""
+        print(f"experts   layer {layer.number + 1} takes one scale for {block} weights because expert {expert} has relative {part} error {error:.3f} with one scale a row{warning}",
+              flush=True)
+    layer.block = block
     path.unlink()
     layer.path.unlink()
     return saved
 
 
-def with_gate(layer, path, shared, block, pool, threads, file, pieces, tell):
+def with_gate(layer, path, shared, block, pool, threads, file, pieces, errors, tell):
     arrays = []
     for name, bank in zip(layer.names, layer.banks, strict=True):
-        pair, stride = arrays_for(bank, name, pieces, block, layer.mixture.inside)
+        pair, stride = arrays_for(file, bank, name, pieces, block, layer.mixture.inside)
         arrays.append(tuple(pair.values()))
     order = busiest_first(layer, layer.banks[0])
     jobs = (([b.weights[e] for b in layer.banks], *layer.selected[e], layer.path, path, shared, layer.activation, block) for e in order)
-    for done, (e, result) in enumerate(zip(order, in_turn(pool, round_expert, jobs, 2 * threads), strict=True), 1):
+    worker = partial(round_expert, measure=errors is not None)
+    for done, (e, (result, loss)) in enumerate(zip(order, in_turn(pool, worker, jobs, 2 * threads), strict=True), 1):
         tell(f"{done} of {len(order)} done")
+        if loss:
+            errors.extend((value, e, part) for value, part in zip(loss, PARTS, strict=True))
         for (codes, scales), (q, s) in zip(arrays, result, strict=True):
-            codes[e::stride], scales[e::stride] = q, s
+            codes.put(e, q)
+            scales.put(e, s)
     saved = {}
     for name, bank, pair in zip(layer.names, layer.banks, arrays, strict=True):
         for index, (ending, data) in enumerate(zip(("_codes", "_scales"), pair)):
-            saved[name + ending] = bank, index, file.tell(), data.shape, data.dtype
-            data.tofile(file)
+            saved[name + ending] = bank, index, *data.finish()
     return saved
 
 

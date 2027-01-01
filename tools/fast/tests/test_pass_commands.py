@@ -82,7 +82,7 @@ class Commands(unittest.TestCase):
 
     def test_what_the_writer_tells(self):
         self.assertIn("Using 3 passes through the middle layers", self.told)
-        self.assertIn("Its prompt graphs know an empty place by the token 0.", self.told)
+        self.assertIn("The prompt mask counts live tokens. Token 0 is a word like any other.", self.told)
 
     def test_plain(self):
         self.refused("read", self.old, self.pieces, None, "--plain")

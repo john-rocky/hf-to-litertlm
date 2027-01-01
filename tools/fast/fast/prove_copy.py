@@ -29,15 +29,15 @@ def boundary(signature, c, at, tokens, live, inputs, wanted, previous=None):
     choices = scores.argmax(axis=1)
     right = next((i for i in range(live - 1) if choices[i] != tokens[i + 1]), live - 1)
     bonus = int(choices[right])
-    history = np.full(c.cache, bonus, dtype=int)
+    key = f"kv_cache_k_{c.layers}"
+    port = signature.inputs[key]
+    history = np.full(port.shape[2], bonus, dtype=int)
     history[:at] = np.arange(at) % c.vocab
     history[1:4] = history[at - 1], tokens[0], bonus
     if at + len(tokens) + 4 < c.cache:
         history[-4:] = [history[at - 1], tokens[0], bonus, (bonus + 1) % c.vocab]
-    key = f"kv_cache_k_{c.layers}"
     if previous is not None:
         history = previous
-    port = signature.inputs[key]
     inputs[port] = np.pad(digits(history), ((0, 0), (0, 2))).astype("f8").reshape(port.shape)
     wanted[key] = np.pad(digits(tokens[:live]), ((0, 0), (0, 2)))[None]
     wanted[f"kv_cache_v_{c.layers}"] = np.zeros((1, live, 4))

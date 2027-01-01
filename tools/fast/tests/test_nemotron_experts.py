@@ -4,6 +4,7 @@ import math
 import subprocess
 import sys
 import unittest
+from dataclasses import replace
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
@@ -317,6 +318,19 @@ class Models(Folder):
                     actual = original_scores(original, ids[:n])
                     np.testing.assert_allclose(actual, expected[:n], atol=2e-7, rtol=1e-7)
 
+    def test_expert_scale_sizes(self):
+        from fast import blocks, forms
+        from fast.prompt_lengths import LENGTHS
+
+        # Both dimensions divide into blocks of 64, but not 128.
+        c = to_config(settings("ME*") | EXPERTS | dict(moe_intermediate_size=64), 2048)
+        for scales, expected in zip(("128", "64", "32", "fit", "row"), (64, 64, 32, 0, 0)):
+            self.assertEqual(blocks.by_matrix(scales, None, c)["expert_up"], expected)
+            self.assertEqual(blocks.expert_block(c, 4, scales, text=True), expected)
+        c = replace(c, mixture=replace(c.mixture, bits=4, block=32), prefill_input="tokens")
+        form, _ = forms.choose(c, "nemotron_h", 4, None, None, [])
+        self.assertLess(proof(c, form, tuple(LENGTHS)), 1e-10)
+
     def test_small_inventory(self):
         weights = make(self.folder)
         c = to_config(json.loads((self.folder / "config.json").read_text()))
@@ -348,6 +362,40 @@ class Models(Folder):
         with self.assertRaisesRegex(Refused, "in F32"):
             read_hf.read_model(self.folder, 256)
 
+    def test_look_ahead_layers_stay_out(self):
+        from fast import check_nemotron
+
+        weights = make(self.folder)
+        config = json.loads((self.folder / "config.json").read_text()) | dict(num_nextn_predict_layers=1, mtp_layers_block_type=["attention", "moe"])
+        ahead = {"mtp.layers.0.mixer.q_proj.weight": weights["backbone.embeddings.weight"][:64],
+                 "mtp.layers.1.mixer.gate.e_score_correction_bias": np.ones(8, "f4")}
+        for more, left in (({}, []), ({"other.weight": np.ones(8, "f4")}, ["other.weight"])):
+            write_original(self.folder, "llama", weights | ahead | more)
+            (self.folder / "config.json").write_text(json.dumps(config))
+            with self.subTest(left=left):
+                self.assertEqual(check_nemotron.original(self.folder, config, PATTERN)[1], left)
+                if left:
+                    self.assertRaisesRegex(Refused, "other.weight", read_hf.read_model, self.folder, 256)
+                else:
+                    read_hf.read_model(self.folder, 256)
+
+    def test_look_ahead_names(self):
+        from fast import check_nemotron
+
+        weights = make(self.folder)
+        plain = json.loads((self.folder / "config.json").read_text())
+        for declared in (True, False):
+            config = plain | (dict(num_nextn_predict_layers=1, mtp_layers_block_type=["attention", "moe"]) if declared else dict(num_nextn_predict_layers=0))
+            for name in ("mtp.layers.0.mixer.q_proj.weight", "model.mtp.layers.0.mixer.q_proj.weight"):
+                write_original(self.folder, "llama", weights | {name: np.ones((8, 8), "f4")})
+                (self.folder / "config.json").write_text(json.dumps(config))
+                with self.subTest(declared=declared, name=name):
+                    self.assertEqual(check_nemotron.original(self.folder, config, PATTERN)[1], [] if declared else [name])
+                    if declared:
+                        read_hf.read_model(self.folder, 256)
+                    else:
+                        self.assertRaisesRegex(Refused, "mtp.layers.0", read_hf.read_model, self.folder, 256)
+
     def test_before_download(self):
         from types import SimpleNamespace
         from fast import drafting, model
@@ -364,7 +412,7 @@ class Models(Folder):
         self.assertEqual(old.config.mixture.block, 32)
         with patch.object(drafting, "find_model", side_effect=AssertionError):
             with self.assertRaisesRegex(Refused, "^This tool cannot add a draft model to Nemotron-H with experts[.]$"):
-                drafting.draft(SimpleNamespace(old=path), {})
+                drafting.draft(SimpleNamespace(old=path, drafter=None), {})
 
     def test_small_probabilities(self):
         from fast.grouped_experts import choice

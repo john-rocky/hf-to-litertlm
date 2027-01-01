@@ -12,19 +12,21 @@ def first_product(layer, between):
     return (layer, 4 + (layer - 1 in between)) if layer else (0, 1)
 
 
-def model_places(config):
+def model_places(config, joined=(), low_rank=False):
     packed = config.expert_layers if config.mixture and config.mixture.inside else ()
-    return product_places(config.layers, config.back_at_head, config.blocks, config.norms_between if config.back_between else (), packed)
+    return product_places(config.layers, config.back_at_head, config.blocks, config.norms_between if config.back_between else (), packed, joined, low_rank, bool(config.query_rank))
 
 
-def product_rows(graph, original, config):
-    """The stored stack, offset and length of each named product, including joined matrices."""
+def product_rows(graph, original, config, experts=None):
+    """The stored stack, offset and length of each named product, including joined matrices. `experts`: the tables of the file by layer. They tell
+    where the router holds the gate of the dense part as well."""
     if config.parts:
         from .pass_checks import parts
         yield from parts(graph, original)
         return
     stored = stored_by_place(graph, "decode")
-    for layer, parts, place in model_places(config):
+    joined = {i for i, parts in (experts or {}).items() if parts["up"].with_gate}
+    for layer, parts, place in model_places(config, joined, "0.qa" in original.weights):
         first = 0
         for part in parts:
             name = part if layer is None else f"{layer}.{part}"
@@ -34,19 +36,29 @@ def product_rows(graph, original, config):
                 first += rows
 
 
-def product_places(count, back=False, blocks=(), between=(), packed=()):
-    """Yields (layer, the parts that lie below each other there, place) for every product of a decoder with so many layers. `back`: see spread.py."""
+def product_places(count, back=False, blocks=(), between=(), packed=(), joined=(), low_rank=False, ling=False):
+    """Yields (layer, the parts that lie below each other there, place) for every product of a decoder with so many layers. `back`: see spread.py.
+    `joined`: layers whose router ends with the gate of the dense part. `low_rank`: q comes out of two products."""
     if blocks:
         yield from check_nemotron.places(blocks, back, packed)
         return
     for i in range(count):
         first = "q", "k", "v", "channel_gate", "head_gate", "abc", "channels", "z", "b", "a"  # of these a layer has the ones that its kind needs
-        yield i, first, first_product(i, between)
+        at = first_product(i, between)
+        if ling:
+            yield i, ("qa", "kva", *first[:-2], "output_gate", "b", "forget"), at
+            yield i, ("qb",), (i, at[1] + 1)
+        elif low_rank:
+            yield i, ("qa", "kv"), at
+            yield i, ("q",), (at[0], at[1] + 1)
+        else:
+            yield i, (*first, "kv"), at
         yield i, ("o",), (i + 1, 1)
         if i in packed:
             yield i, ("expert_router", "shared_gate"), (i + 1, 2)
         else:
-            yield i, ("gate", "up", "shared_gate", "expert_router"), (i + 1, 2)
+            router = ("expert_router", "shared_gate") if i in joined else ("shared_gate", "expert_router")
+            yield i, ("gate", "up", *router), (i + 1, 2)
             yield i, ("down",), (i + 1, 3)
         if i in between:
             yield None, ("back",), (i + 1, 4)
@@ -60,7 +72,9 @@ def by_place(original, count, own, blocks, back, between):
     A model that runs its `own` layers several times has the last norm behind every pass."""
     wanted, gains = defaultdict(list), {}
     packed = {i for i in range(count) if getattr(original.get((i % own, "expert weights")), "inside", 0)}
-    for i, parts, place in product_places(count, back, blocks, between, packed):
+    gates = {i for i in range(count) if getattr(original.get((i % own, "expert weights")), "with_gate", False)}
+    ling = any(part == "kva" for _, part in original)
+    for i, parts, place in product_places(count, back, blocks, between, packed, gates, (0, "qa") in original, ling):
         joined = ("gate up",) if "gate" in parts else ("q k v" if "q" in parts else " ".join(parts),)
         for part in dict.fromkeys([*joined, *parts] if "gate" in parts else [*parts, *joined]):  # some originals have them in one matrix
             part = {"head_gate": "head gate", "abc": "a b c"}.get(part, part)
@@ -75,7 +89,9 @@ def by_place(original, count, own, blocks, back, between):
         if i and n == 0:
             gains[len(gains)] = (i, 3), "the gain of the last norm", original[None, "last norm"]
         inner = [(part, (i + 1, 0)) for part in ("filter", "a_log", "a_bias", "norm in front of z")]
-        places = (("first norm", (i, first[1] - 1)), ("qn", first), ("kn", first), *inner,
+        if (n, "rate") in original:
+            inner = [("filter", (i + 1, 0)), ("a_bias", first), ("rate", first), ("norm in front of z", (i + 1, 0))]
+        places = (("first norm", (i, first[1] - 1)), ("qn", first), ("kn", first), ("sinks", (0, 0)), *inner,
                   ("norm behind the first part", (i + 1, 1)), ("second norm", (i + 1, 1)), ("third norm", (i + 1, 3)))
         for part, place in places:
             if (n, part) in original:
@@ -84,19 +100,44 @@ def by_place(original, count, own, blocks, back, between):
     return dict(wanted), gains
 
 
+def sink_columns(graph, sub, slots):
+    """Find the operator that reads each learned vector for the last softmax column."""
+    soft = {op.inputs[0] for op in sub.operators if graph.name(op) == "SOFTMAX"}
+    made = {i: op for op in sub.operators for i in op.outputs}
+    for op in sub.operators:
+        if op.outputs[0] not in soft or graph.name(op) != "CONCATENATION" or len(op.inputs) != 2:
+            continue
+        scores, extra, result = (sub.tensors[i] for i in (*op.inputs, op.outputs[0]))
+        shape = tuple(scores.shape)
+        if (len(shape) == 4 and shape[-1] == slots and op.builtinOptions.axis in (3, -1)
+                and not op.builtinOptions.fusedActivationFunction and tuple(extra.shape) == (*shape[:-1], 1)
+                and tuple(result.shape) == (*shape[:-1], slots + 1)):
+            if graph.stored(extra) is not None:
+                yield id(op)
+                continue
+            add = made.get(op.inputs[1])
+            if add and graph.name(add) == "RESHAPE":
+                add = made.get(add.inputs[0])
+            if add and graph.name(add) == "ADD" and graph.stored(sub.tensors[add.inputs[1]]) is not None:
+                yield id(add)
+
+
 def stored_by_place(graph, signature):
     places = defaultdict(list)
     products, at = _in_order(graph, signature)
     # Without a dense branch there is no down product between the router and the next layer.
-    # Keep the usual places for that layer and the head.
-    short, seen = set(), set()
+    # Keep the usual places for that layer and the head. The branch may stand before or behind the experts, but never reads their result.
+    routed, beside, below = set(), set(), {}
     for op in graph.subgraph(signature).operators:
+        layer, step = at[op.outputs[0]]
+        experts = frozenset().union(*(below.get(i, ()) for i in op.inputs))
         if not graph.file.blocks and check_expert_weights.is_moe(graph, op):
-            layer = at[op.outputs[0]][0]
-            if (layer, 3) not in seen:
-                short.add(layer)
-        elif graph.name(op) == "FULLY_CONNECTED":
-            seen.add(at[op.outputs[0]])
+            routed.add(layer)
+            experts |= {layer}
+        elif graph.name(op) == "FULLY_CONNECTED" and step == 3 and layer not in experts:
+            beside.add(layer)
+        below.update(dict.fromkeys(op.outputs, experts))
+    short = routed - beside
     for place, matrix in products:
         if place[0] in short and place[1] >= 3:
             place = place[0], place[1] + 1

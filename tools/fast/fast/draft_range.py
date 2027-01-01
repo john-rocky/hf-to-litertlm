@@ -7,6 +7,7 @@ from . import plain_look, progress, small_table, text_inputs
 from .drafter import FACTORS
 from .drafter_weights import DIGIT, NORM_READERS, SMALL, Scaled, active_scales, scaled
 from .errors import Refused
+from .precision import LARGEST
 from .prove_drafts import Plainly
 from .quantize import LEAST_BLOCK_SCALE, RUN
 from .reading import numbers_of
@@ -65,6 +66,9 @@ class Product:
 class Weights:
     def __init__(self, matrices, d):
         self.matrices, self.cache, self.room = matrices, {}, ELEMENTS * 4
+        if d.config.mixture:
+            from . import look_experts
+            self.cache["look.moe"] = look_experts.plain(d.config, matrices)
         if d.short:
             names = numbers_of(matrices["draft.names"], 0, d.short).astype(int)
             self.ids = names @ np.array([DIGIT * SMALL, SMALL, DIGIT, 1])
@@ -72,7 +76,7 @@ class Weights:
     def __call__(self, name):
         if name not in self.cache:
             m = self.matrices[name]
-            if m.bits == 32:
+            if m.bits == 32 and not name.endswith(".head_gate"):
                 self.cache[name] = numbers_of(m, 0, 1)[0]
             else:
                 product = self.cache[name] = Product(m)
@@ -98,7 +102,12 @@ def look(d, count, weights, tokens, taps, language, places, see):
             word = ids[true.argmax()]
 
 
-def measure(old, d, drafts, added, tokens, taps):
+def square_sum(x):
+    """Largest sum before a norm divides by the row width."""
+    return float(np.einsum("...i,...i->...", x, x, dtype="f8").max(initial=0))
+
+
+def measure(old, d, drafts, added, tokens, taps, sums=None):
     peaks = {}
 
     def see(name, values):
@@ -106,6 +115,10 @@ def measure(old, d, drafts, added, tokens, taps):
         if not np.isfinite(top):
             raise Refused(f"The sample gave a non-finite result at {name} in the draft model.")
         peaks[name] = max(peaks.get(name, 0), top)
+        if sums is not None and name.endswith((".input", ".middle", ".output")):
+            # Only the prediction rows go through the final norm.
+            rows = values[d.front:d.front + drafts] if name == f"d{d.config.layers - 1}.output" else values
+            sums[name] = max(sums.get(name, 0), square_sum(rows))
         return values
 
     weights = Weights(old.matrices | added, d)
@@ -207,7 +220,7 @@ def choose(d, matrices, peaks):
             warnings.append(f"{key} still reaches {value / divisor:,.6g} in the sample")
     if changes or warnings:
         print("range     " + ". ".join(changes + warnings), flush=True)
-    report = factors | {"before": peaks, "warnings": warnings, "largest_half": None, "finite": None, "same": None, "drafts": None, "largest_array_bytes": None}
+    report = factors | {"before": peaks, "warnings": warnings, "largest_half": None, "finite": None, "same": None, "drafts": None, "mean_tv": None, "largest_array_bytes": None}
     return replace(d, **factors), report
 
 
@@ -233,6 +246,12 @@ def prepare(old, d, drafts, added, sample_states, lengths=()):
         piece = small_table.sample(old, 1, needed)
         tokens, taps = piece[0], small_table.read_sample(old, piece[:, :text_inputs.LONG], d.taps)[2]
     # The extra tokens are only for checking the packed file. Keep calibration unchanged.
-    peaks = measure(old, d, drafts, added, tokens[:len(taps)], taps)
+    sums = {}
+    peaks = measure(old, d, drafts, added, tokens[:len(taps)], taps, sums)
     d, report = choose(d, added, peaks)
+    if sums:
+        name = max(sums, key=sums.get)
+        report["sample_state_sum"] = total = sums[name] / d.state**2
+        if total > LARGEST:
+            print(f"range     {name} has a sum of squares of {total:,.6g} after scaling. Norms need 32-bit sums.", flush=True)
     return d, scaled(d, added), tokens, report

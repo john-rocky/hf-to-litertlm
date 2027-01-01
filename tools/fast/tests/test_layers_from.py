@@ -19,6 +19,7 @@ from fast.read_lm import read
 TEXT = "--bits", 4, "--rounding", "text"
 SPREAD = *TEXT, "--spread", "--scales", "row"
 DENSE = "--form", "experts.with_dense"
+GATE = "--form", "router.with_gate"
 
 
 def small(folder, kind="llama", tied=False, weights=None):
@@ -376,8 +377,15 @@ class Layers(Folder):
 
     def test_gated_experts(self):
         checkpoint(self.folder, f=32, s=64)
-        self.write(self.old, "--bits", 4)
-        self.same("--bits", 4, *DENSE)
+        words = "--bits", 4
+        self.write(self.old, *words)
+        self.same(*words, *DENSE)
+        self.same(*words, *GATE)
+        self.old.unlink()
+        self.write(self.old, *words, *GATE)
+        for forms in ((), GATE, (*GATE, *DENSE)):
+            with self.subTest(forms=forms):
+                self.same(*words, *forms)
 
     def test_move_out(self):
         make(self.folder, "ME*")

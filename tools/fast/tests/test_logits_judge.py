@@ -329,7 +329,7 @@ class Decisions(unittest.TestCase):
         check.last, check.exchanged, check.layer = 3, 0, 0
         check.reach = check.slots = {"file": 4}
         check.places, check.counts = [(0, "prefill_1")], {"file": {"prefill_1": 1}}
-        check.questions, check.wrong, check.prompt_fallback = [q], wrong, False
+        check.questions, check.wrong, check.prompt_fallback, check.score_fallback = [q], wrong, False, False
         config = SimpleNamespace(layers=0, conv_length=0)
         numbers = SimpleNamespace(original=SimpleNamespace(config=config))
         replay = np.ones((DRAWS + 1, 1, 1))
@@ -373,6 +373,17 @@ class Decisions(unittest.TestCase):
             result = judge(check, LIMIT, numbers, iter(()), [])
             self.assertTrue(result.hard)
             self.assertTrue(AgainstTheOriginal._judge(check, LIMIT).hard)
+
+    def test_steps_of_an_8_bit_cache(self):
+        """A few values at a tie may take the next step. A wrong scale, a wrong row and a jump may not."""
+        rows = np.random.default_rng(7).integers(-90, 90, (4, 2, 64), "i1")
+        other = rows.copy()
+        other.flat[::50] += 1  # 2 %
+        self.assertTrue(check_logits.same_steps(rows, rows) and check_logits.same_steps(rows, other))
+        jump = rows.copy()
+        jump[1, 1, 3] += 2
+        for wrong in (rows + 1, jump, np.roll(rows, 1, 0), np.rint(rows * 1.01).astype("i1")):
+            self.assertFalse(check_logits.same_steps(rows, wrong))
 
     def test_blocks(self):
         x = np.arange(30, dtype="f8").reshape(3, 10)

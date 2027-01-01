@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 import numpy as np
 
-from . import check_definitions, embedder, lift, moe, precision, progress, simulate
+from . import check_definitions, embedder, lift, moe, precision, progress, simulate, sixteen_memory
 from .check_file import Line, Matrix
 from .check_run import look_up
 from .container import Container
@@ -20,16 +20,16 @@ from .old_graph import Model, OUTSIDE, constant
 from .report import peak_memory
 from .sixteen_ops import CACHE, DELTA, LOOKUP, MOVES, PRODUCT, SDPA, STATE, Kernels, cache_scores, experts
 from .sixteen_product import half, project
+from .sixteen_results import LIMITS, MODES, allowed_modes, failure, judge, location
 from .sixteen_read import Reading, sample_positions, samples, same_file
 from .stored import StoredFilter, StoredMatrix
 from .template_render import TemplateError
 
-LIMITS = dict(mean_kl=0.001, worst_kl=0.05, changed_share=0.05)
-MODES = ("fp32", "fp16", "fp16_fp32_accum")
-
-
 def decoder(container, plan=None):
     """Read either the file or the exact pieces waiting to be written, including lifts."""
+    from .pictures import text_only
+
+    text_only(container, "sixteen")
     section = find_decoder(container)
     if plan is None:
         return Model(container.source, section.begin, lambda group: container.weights_of(group.partition(":")[2].lower() or section.model_type))
@@ -468,82 +468,35 @@ class Walk(Kernels):
         return chosen - logz, np.maximum(0., gap / total[0] + logz[1:] - logz[0]), predicted[0] != predicted[1:]
 
 
-def location(place):
-    return f"{place['operator']} in layer {place['layer']}"
-
-
-def failure(fault):
-    if "rows" in fault:
-        return (f"{fault['reason']}, which a GPU raises, in {fault['rows']:,} of {fault['of']:,} rows of the weights "
-                f"at {location(fault)} (row {fault['row']:,}: {fault['value']:.3g})")
-    return f"{fault['reason']} at {location(fault)} ({fault['value']})"
-
-
-def numbers(logs, kl, changed, s):
-    return dict(tokens=len(kl[s]), logp32=float(logs[0, s].mean()), logp16=float(logs[1, s].mean()),
-                mean_kl=float(kl[s].mean()), worst_kl=float(kl[s].max()), changed=int(changed[s].sum()), changed_share=float(changed[s].mean()))
-
-
-def column(walk, logs, kl, changed, i):
-    d = walk.reports[i]
-    if d.get("invalid"):
-        return Line(False, failure(d["failure"]), d)
-    logs, kl, changed = logs[[0, i]], kl[i-1], changed[i-1]
-    d.update(numbers(logs, kl, changed, slice(None)))
-    d["pieces"] = {name: numbers(logs, kl, changed, s) | {"ids": walk.pieces[name]} for name, s in walk.ranges.items()}
-    d["windows"] = {name: [numbers(logs, kl, changed, slice(i, min(s.stop, i + 512))) for i in range(s.start, s.stop, 512)]
-                    for name, s in walk.ranges.items() if s.stop - s.start > 512}
-    p = d["largest"]
-    worst = int(kl.argmax())
-    piece = next(name for name, s in walk.ranges.items() if s.start <= worst < s.stop)
-    d["worst_at"] = dict(piece=piece, position=int(walk.pos[worst]))
-    text = (f"{p['value']:.6g} ({p['share']:.2%} of 65,504) after {location(p)}, "
-            f"mean KL {d['mean_kl']:.3g}, worst {d['worst_kl']:.3g}, {d['changed']} of {d['tokens']} likeliest tokens change")
-    if "failure" in d:
-        return Line(False, failure(d["failure"]) + ", " + text, d)
-    if any(d[k] > v for k, v in LIMITS.items()):
-        return Line(False, f"next-token chances differ too much, worst KL at {piece} position {walk.pos[worst]}, " + text, d)
-    return Line(True, text, d)
-
-
-def allowed_modes(walk):
-    # A short sample cannot establish that a long conversation is safe with half sums.
-    note = find_decoder(walk.container).items.get(precision.NOTE) if walk.container else None
-    wide = precision.for_room(walk.slots) or note == precision.NOTES[precision.ACCUM]
-    return MODES[2:] if wide else MODES[1:]
-
-
-def judge(walk, logs, kl, changed, wanted=None):
-    lines = {MODES[i]: column(walk, logs, kl, changed, i) for i in (1, 2)}
-    allowed = allowed_modes(walk)
-    best = next((name for name in allowed if lines[name].passed), "fp32")
-    key = wanted or (best if best != "fp32" else allowed[0])
-    line = lines[key]
-    details = line.details | dict(recommended=best, columns={k: v._asdict() for k, v in lines.items()}, product_seconds=walk.elapsed)
-    label = best if key == best else f"{best} recommended, {key} checked"
-    if key not in allowed:
-        return Line(False, "This file needs sums in 32 bits.", details)
-    return Line(line.passed, f"{label}, {line.sentence}", details)
-
-
 def check(container, threads, plan=None, wanted=None, pieces=None, reading=None):
+    from .check_lift import token_table
+
     progress.step("checking 16-bit activations" + (" in the planned graph" if plan else ""))
     walk = None
     try:
-        call = decode_call(decoder(container, plan))
+        model = decoder(container, plan)
+        call = decode_call(model)
+        if plan is None:
+            try:
+                token_table(container, model)
+            except Refused as why:
+                return Line(False, str(why))
         precision.check_cache(call)
         standard = pieces is None
         if standard:
             pieces = sample_positions(container, call.inputs["mask"].shape[-1])
-        with ThreadPoolExecutor(threads) as pool, np.errstate(all="ignore"):
+        memory = sixteen_memory.plan(call, pieces, threads)
+        with ThreadPoolExecutor(memory["threads"]) as pool, np.errstate(all="ignore"):
             def measure(coarse):
                 nonlocal walk
                 walk = Walk(call, pieces, pool, container, coarse)
                 walk.probe = standard
-                scores = walk.run()
+                scores = walk.run(memory["text_tokens"])
                 if reading and coarse:
                     reading.collect(walk, scores[0], MODES)
-                return judge(walk, *scores, wanted)
+                result = judge(walk, *scores, wanted)
+                result.details.update(sixteen_memory.measured(memory, pieces))
+                return result
 
             line = measure(True)
             first = line.details["columns"][wanted or allowed_modes(walk)[0]]
@@ -576,7 +529,7 @@ def proposed(path, threads, pieces=None):
 
     try:
         call = decode_call(decoder(Container(path)))
-        form = precision.for_room(call.inputs["mask"].shape[-1]) or precision.FORM
+        form = precision.for_slots(call.inputs["mask"].shape[-1]) or precision.FORM
         plan = graph_plan(path, [form], None, None, False, False, False, for_check=True)
         container = plan.old.container if hasattr(plan, "old") else plan.container
         return check(container, threads, plan, pieces=pieces)
@@ -586,6 +539,7 @@ def proposed(path, threads, pieces=None):
 
 def run(args):
     from .new_file import whole_or_none
+    from .pictures import text_only
 
     if args.ablate:
         from . import sixteen_ablate
@@ -599,6 +553,8 @@ def run(args):
         raise Unusable("give --pieces and --reading together")
     start = time.monotonic()
     container = Container(args.file)
+    # check() reports most refusals as inconclusive measurements.
+    text_only(container, "sixteen")
     opened = container.source.stat
     same_file(args.file, opened)
     current = find_decoder(container).items.get(precision.NOTE, "fp16")
@@ -620,6 +576,9 @@ def run(args):
         line = check(container, args.threads)
     same_file(args.file, opened)
     report = line._asdict() | dict(seconds=time.monotonic() - start, peak_memory_bytes=peak_memory(), warning=precision.WARNING)
+    for field in ("coverage", "cpu_memory", "output_bits"):
+        if field in line.details:
+            report[field] = line.details[field]
     if not args.json:
         print("file     ", words(line), flush=True)
     if not line.passed:

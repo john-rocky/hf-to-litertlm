@@ -45,13 +45,16 @@ def around(plain, x, name):
 
 def choose(plain, x, token):
     d = plain.d
-    head = plain.times("draft.turn", x) if d.back and not d.short else x
-    scores = plain.times("draft.head", x) if d.short else plain.times("head", plain.see("head input", head * float(np.float32(d.head_scale))))
+    head = plain.times("draft.turn", x) if d.back and not d.own_head else x
+    scores = plain.times("draft.head", x) if d.own_head else plain.times("head", plain.see("head input", head * float(np.float32(d.head_scale))))
     state = plain.times("draft.state", x)
     plain.choices, words = [], []
     for i, row in enumerate(scores):
-        winners = np.array([j + 256 * row[j::256].argmax() for j in range(min(len(row), 256))])
-        groups = np.argsort(-row[winners], kind="stable")[:16]
+        if hasattr(d, "cap"):
+            winners = np.argsort(-row, kind="stable")[:16]
+        else:
+            winners = np.array([j + 256 * row[j::256].argmax() for j in range(min(len(row), 256))])
+        groups = np.argsort(-row[winners], kind="stable")[:d.best]
         allowed = np.isin(np.arange(len(winners)), groups)
         before = plain.weights("draft.pred").take(np.array([token]))[0]
         after = plain.weights("draft.succ").take(winners)
@@ -59,6 +62,8 @@ def choose(plain, x, token):
         plain.see("draft.succ", after)
         fit = after @ plain.see("fit product", before * state[i])
         total = plain.see("total", row[winners] + plain.see("fit", fit))
+        if hasattr(d, "cap"):
+            total = d.cap * np.tanh(total / d.cap)
         plain.choices.append((winners, allowed, total))
         word = winners[np.where(allowed, total, -np.inf).argmax()]
         words.append(word)

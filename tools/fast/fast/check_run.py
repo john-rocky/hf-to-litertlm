@@ -15,7 +15,7 @@ from flatbuffers import flexbuffers
 from litert_lm_builder import tflite_schema_py_generated as tfl
 
 from .check_experts import project
-from .check_file import TYPE, Refused
+from .check_file import TYPE, Refused, dense_gates, follows_positions
 from .check_ties import boundaries
 
 AT_ONCE = 512  # so many rows of a matrix a thread unpacks and multiplies at once
@@ -31,6 +31,14 @@ class Product:
         self.matrix, self.table = program.graph.matrix(program.sub, op), program.graph.name(op) == "EMBEDDING_LOOKUP"
         self.source, self.target = int(op.inputs[0]), int(op.outputs[0])
         self.router = program.routers.get(self.target)
+        path = program.gates.get(id(op))
+        self.packed_gate = None
+        self.gate = None
+        if path:
+            layer = program.mixtures[path.moe.outputs[0]]
+            self.gate = layer, self.matrix.rows - 4 if self.router is not None else 0
+            if path.inside and self.router is None:
+                self.packed_gate = layer, path.moe.inputs[0]
         self.key = self.matrix.identity  # the same matrix in another graph of the file has the same key
         self.shape = [int(n) for n in tensors[self.target].shape]
         self.relu = self.target in program.graph.repeated(program.signature) or getattr(op.builtinOptions, "fusedActivationFunction", 0) == 1
@@ -39,14 +47,18 @@ class Product:
 
 
 class Program:
-    """One signature of a graph, cut at its products. `slots` is the length of its cache, which may replace the length in the file."""
+    """One signature cut at its products. `slots` counts usable positions, excluding any draft block."""
 
     def __init__(self, graph, signature, slots=None):
         self.graph, self.signature, self.sub = graph, signature, graph.subgraph(signature)
         self.inputs, self.outputs = graph.ports(signature)
         self.routers, self.mixtures = boundaries(self)
+        self.gates = dense_gates(graph, self.sub, check_input=False, joined=True) if self.mixtures else {}
         self.spelled = int(self.sub.tensors[self.inputs["mask"]].shape[-1]) if "mask" in self.inputs else -1
         self.slots = slots or self.spelled
+        layout = graph.cache_layout
+        self.capacities = {self.outputs[n]: self.resized([length])[0] for n, length in layout.lengths.items()}
+        self.blocks = {self.outputs[n]: rows for n, rows in layout.blocks.items()} if signature == "verify" else {}
         self.count = int(np.prod(self.sub.tensors[self.inputs["input_pos"]].shape)) if "input_pos" in self.inputs else 0
         # For an open convolution keep the concatenation too: it shows every row that passed through the short state.
         self.histories = {name: int(op.outputs[0]) for name, i in self.inputs.items() if name.startswith(HISTORY)
@@ -64,7 +76,7 @@ class Program:
     def _steps(self, depth):
         """Return the steps in file order and leave the depth of every result in depth."""
         steps = []
-        for op in self.sub.operators:
+        for op in getattr(self.sub, "execution", self.sub.operators):
             d = max((depth[int(i)] for i in op.inputs if int(i) in depth), default=0)
             product = self.graph.name(op) in ("FULLY_CONNECTED", "EMBEDDING_LOOKUP") and self.has_matrix(op)
             steps.append((op, d, product))
@@ -114,7 +126,17 @@ class Program:
         for d in range(self.depths):
             self.last_use.update({int(i): d for op in operators[d] for i in op.inputs})
             self.last_use.update({p.source: max(d, self.last_use.get(p.source, 0)) for p in products[d]})
-        self.cache_writes = {name: depth[i] for name, i in self.outputs.items() if name.startswith("kv_cache_")}
+        # A copied draft uses the same four-column layout as a picture counter,
+        # but writes token digits even in text-only calls.
+        beside = self.graph.counter(self.signature)
+        if beside and getattr(self.graph.file, "copied", False):
+            beside = set()
+        self.cache_writes = {name: depth[i] for name, i in self.outputs.items() if name.startswith("kv_cache_") and name not in beside}
+        self.counted = [self.outputs[name] for name in beside]
+        # The answer window reads the marker keys. Picture counters read only values.
+        self.markers = {op.inputs[1] for op in self.sub.operators if self.graph.name(op) == "odml.runtime_bmm"
+                        and op.inputs[1] in self.counted and not attributes(op).get("is_src")}
+        self.document_mask = bool(self.markers)
         # The comparison needs the original state as well as the rows that were written.
         cache_inputs = {self.inputs[name]: d for name, d in self.cache_writes.items()}
         for i, d in cache_inputs.items():
@@ -163,7 +185,7 @@ class Program:
         positions, rows = {self.inputs["input_pos"]}, [self.spelled]
         for op in self.sub.operators:
             name, inputs = self.graph.name(op), [int(i) for i in op.inputs]
-            if name in ("RESHAPE", "CAST", "SQUEEZE", "EXPAND_DIMS") and inputs[0] in positions:
+            if follows_positions(self.graph, self.sub, op, positions):
                 positions.add(int(op.outputs[0]))
             table, index = {"GATHER": inputs[:2], "EMBEDDING_LOOKUP": inputs[1::-1]}.get(name, (None, None))
             if index in positions and self.constant(self.sub, table) is not None:
@@ -204,14 +226,25 @@ class Program:
             interpreter = Interpreter(model_content=self.model_content(d), num_threads=threads)
             self.ready = d, interpreter.get_signature_runner("run")
         out = self.ready[1](**{f"t{i}": values[i] for i in self.needs(d)})
-        return {int(name[1:]): value for name, value in out.items()}
+        return self.uncounted({int(name[1:]): value for name, value in out.items()})
+
+    def uncounted(self, made):
+        """The questions of these checks are texts: no token of theirs may be counted as one of a picture."""
+        for i in self.markers.intersection(made):
+            rows = made[i].reshape(-1, 4)
+            marked = rows[rows.any(axis=1)]
+            if marked.shape != (1, 4) or not np.all(marked == 1):
+                raise ValueError("the decode call must mark one slot")
+        if any(made[i].any() for i in self.counted if i in made and i not in self.markers):
+            raise ValueError("a token of a text moves the positions behind it")
+        return made
 
     def custom_layer(self, d, values, threads, packed=None, compare_cache=None):
         """Run custom updates and mixtures by their definitions, keeping
         the operators on either side in the interpreter."""
         if self.ready[0] != d:
             self.ready = d, {}  # reuse the interpreters of this depth across questions
-        return self._parts(self.operators[d], self.gives(d), values.copy(), threads, packed, compare_cache)
+        return self.uncounted(self._parts(self.operators[d], self.gives(d), values.copy(), threads, packed, compare_cache))
 
     def _parts(self, ops, ends, have, threads, packed=None, compare_cache=None):
         from . import check_experts, gated_delta
@@ -303,7 +336,12 @@ def multiply(matrix, x, pool, router=False):
 
     def some(start):
         weights = matrix.floats(start, start + AT_ONCE)
-        y[:, start : start + AT_ONCE] = project(x, weights) if router else x @ weights.T
+        # Zero padding of a dense gate must not change the summation order of its one score.
+        if not router and matrix.rows == 4 and not weights[1:].any():
+            y[:, :1] = x @ weights[:1].T
+            y[:, 1:] = 0
+        else:
+            y[:, start : start + AT_ONCE] = project(x, weights) if router else x @ weights.T
 
     list(pool.map(some, range(0, matrix.rows, AT_ONCE)))
     return y if matrix.bias is None else y + matrix.bias.reshape(-1)

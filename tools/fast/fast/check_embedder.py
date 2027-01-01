@@ -107,8 +107,9 @@ class Embedder:
                 if j in targets:
                     q = t.Quantization()
                     content(q)
-                    row = t.ShapeLength() == 2 and t.Shape(1) == 32 and details is None
-                    if int4 and (q.MinLength() or q.MaxLength() or not row and (q.ScaleLength() or q.ZeroPointLength()) or q.QuantizedDimension()):
+                    row = (int4 and t.ShapeLength() == 2 and t.Shape(1) == 32 and details is None
+                           and q.ScaleLength() == q.ZeroPointLength() == t.Shape(0) and not any(numbers(q, "ZeroPoint")))
+                    if int4 and (q.MinLength() or q.MaxLength() or q.QuantizedDimension() or not row and (q.ScaleLength() or q.ZeroPointLength())):
                         raise Refused("its INT4 token table has quantization outside its block scales")
                 if type(details).__name__ in SCALES:
                     (private if j in targets else used).update((details.Scales(), details.ZeroPoints()))

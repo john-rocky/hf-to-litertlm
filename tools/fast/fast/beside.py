@@ -362,6 +362,10 @@ def _run(a):
     readings = [_load(path) for path in a.readings]
     pairs = list(zip(readings[::2], readings[1::2]))
     found = verdict(pairs, a.told, a.stronger)
+    if found["sets"]:
+        from .coverage import readings as summary
+        found["coverage"] = summary(pairs[0], sum(len(s["pieces"]) for s in found["sets"]), found["word"])
+        print(*found["coverage"]["lines"], sep="\n")
     if a.json:
         about = {name: {key: reading.get(key) for key in (*SAID[:-1], "bytes", "bits", "gpu", "in_front")} for name, reading in zip(("reference", "new"), pairs[0])}
         bounds = {"lower": LOWER, "by_chance": BY_CHANCE, "enough": ENOUGH, "far": FAR, "many": MANY, "share": 1 / SHARE, "one_sided": ONE_SIDED, "gone": GONE, "heavy": HEAVY}

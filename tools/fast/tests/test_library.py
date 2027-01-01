@@ -14,20 +14,33 @@ import numpy as np
 
 sys.path[:0] = [str(Path(__file__).resolve().parent.parent), str(Path(__file__).resolve().parent)]
 from fast.check_agreement import next_scores  # noqa: E402
+from tests.corrected_model import CLASSES as CORRECTED
 from fast.hf_config import TYPES  # noqa: E402
 from fast.read_hf import read_model  # noqa: E402
 from test_original import VOCAB, WIDTH, Folder, shapes, write_original  # noqa: E402
 
 TOKENS = [(7 * i * i + 3 * i + 5) % VOCAB for i in range(24)]  # more than the window of LFM 3 here, and than any convolution
 KNOWN = json.loads((Path(__file__).resolve().parent / "library.json").read_text())
-# The first three have their own code. MiniCPM5 has an independent NumPy comparison in test_minicpm5_moe.
-ELSEWHERE = {"dory2", "k2_horizon", "nanbeige", "relic", "minicpm5_moe"}
+# dory2, relic and k2_horizon have their own code. MiniCPM5 has an independent NumPy comparison in test_minicpm5_moe. The others have numerical tests of their own.
+ELSEWHERE = {"dory2", "k2_horizon", "nanbeige", "relic", "minicpm5_moe", "lfm2_moe", "qwen3_next", "glm4_moe_lite", "deepseek_v3", "mistral4", "bailing_hybrid", *CORRECTED}
+
+
+def options(kind):
+    if kind == "mixtral":
+        # The eight key-value heads of the class serve sixteen query heads.
+        return dict(head_dim=8, num_attention_heads=16, num_key_value_heads=None, rms_norm_eps=None)
+    if kind == "qwen3_moe":
+        return dict(head_dim=WIDTH, rope_parameters=dict(rope_type="yarn", factor=4., original_max_position_embeddings=16),
+                    max_position_embeddings=64)
+    return dict(head_dim=WIDTH)
 
 
 def weights(kind):
     """Numbers that every machine makes in the same way."""
     found = {}
     for i, (name, shape) in enumerate(shapes(kind).items()):
+        if kind == "mixtral" and ".self_attn." in name:
+            shape = (128, 64) if "q_proj" in name else (64, 128) if "o_proj" in name else (64, 64)
         x = np.sin(12.9898 * np.arange(np.prod(shape)) + 78.233 * i) * 43758.5453
         x = (2 * (x - np.floor(x)) - 1).reshape(shape)
         found[name] = np.asarray(x / 4 - 3 if name.endswith("dt_bias") else 1 + x / 4 if len(shape) == 1 else x / 3, "<f4")
@@ -39,7 +52,7 @@ class Library(Folder):
         self.assertEqual(set(KNOWN) | ELSEWHERE, set(TYPES))
         for kind, scores in KNOWN.items():
             with self.subTest(kind=kind):
-                original = read_model(write_original(self.folder, kind, weights(kind), head_dim=WIDTH), 64)
+                original = read_model(write_original(self.folder, kind, weights(kind), **options(kind)), 64)
                 np.testing.assert_allclose(next_scores(original, TOKENS, 1)[-1][: len(scores)], scores, rtol=0, atol=2e-5 * np.abs(scores).max())
 
 

@@ -125,7 +125,7 @@ def plan(own, args, names, settings):
     own.notes.append(f"Using {c.passes} passes through the middle layers (config.json says {settings['n_recurrent_loops']}, "
                      f"change with --passes 1 to {c.budget}).")
     if max(own.lengths) > 1:
-        own.notes.append("Its prompt graphs know an empty place by the token 0. A prompt that holds this token can get another reply.")
+        own.notes.append("The prompt mask counts live tokens. Token 0 is a word like any other.")
     own.form = {part: {"decoder": "looped"} for part in ("decode", "prompt")}
     own.reasons = ["The one-part layers use the published graph with three gated delta steps."]
     own.graph = write_graph(own.config, lengths=own.lengths)

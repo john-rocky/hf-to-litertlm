@@ -10,6 +10,7 @@ from .stored import StoredMatrix
 
 EMBEDDER = "tf_lite_embedder"
 FORM = "input.tokens"
+INT8_BLOCKS = "The processor's EMBEDDING_LOOKUP needs one scale per INT8 row. Only INT4 and INT2 can have block scales."
 WARNING = (
     "The checks of this tool do not show whether the answers stay as good with the token table inside decode. "
     "Ask the old file and the new one the same 600 questions or more on your GPU, and compare the right answers, before you use the new one."
@@ -18,7 +19,7 @@ SAMPLE_ROWS = 64
 LARGEST_SHARE = 0.1  # of the old file: a second copy of the table that is larger goes in only by name
 
 
-def table_of(container, config):
+def table_of(container, config, *, padding=0):
     """The matrix behind the embedder of a file. It is refused when the embedder does more than take rows out of one table."""
     found = [s for s in container.sections if s.kind == "TFLiteModel" and s.model_type == EMBEDDER]
     if len(found) != 1:
@@ -32,9 +33,13 @@ def table_of(container, config):
         if len(rows) != 1:
             raise Refused(f"The graph {name} has {len(rows)} tables of {size[0]} tokens, not one.")
         tables.append(StoredMatrix(graph, *rows.values()))
+        if tables[-1].bits == 8 and tables[-1].block and any(o.kind == "EMBEDDING_LOOKUP" for o in graph.operators):
+            raise Refused(INT8_BLOCKS)
         if not same_numbers(tables[0], tables[-1]):
             raise Refused(f"The graph {name} takes the vectors of the tokens from another table than the others.")
-        prove_table(call, tables[-1])
+        prove_table(call, tables[-1], padding)
+    if not tables:
+        raise Refused("The embedder graph has no readable token table.")
     return tables[0]
 
 
@@ -96,8 +101,8 @@ def equal(a, b, *, sample=False):
     return all(bytes(a.codes(*p)) == bytes(b.codes(*p)) for p in parts)
 
 
-def prove_table(call, table):
-    """Shows with random numbers that the graph gives the row of the table for every token, and nothing else."""
+def prove_table(call, table, padding=0):
+    """Check that sampled tokens give their own table rows with any picture columns set to zero."""
     from .accounted import check_rounding, token_indices
     from .flow import Flow
     from .rotation import LOOKUPS
@@ -116,7 +121,33 @@ def prove_table(call, table):
                 token_indices(flow, name, token_input, indices)
     stand_in = StandIn("embed", table.shape)
     tokens = np.abs(random("tokens", graph.inputs[0].shape) * 1000).astype(np.int64) % table.shape[0]
-    vectors = run(graph, [tokens], lambda t: stand_in if t.place and t.place[0] == table.at else None)[0]
-    want = stand_in.take(tokens.reshape(-1))
-    if vectors.size != want.size or difference(vectors.reshape(want.shape), want) > LIMIT:
-        raise Refused(f"The graph {name} does more to the vectors of the tokens than to read them from the table.")
+
+    def check(ids):
+        vectors = run(graph, [ids], lambda t: stand_in if t.place and t.place[0] == table.at else None)[0]
+        want = stand_in.take(ids.reshape(-1))
+        if padding:
+            if vectors.shape != (*ids.shape, table.shape[1] + padding) or vectors[..., -padding:].any():
+                raise Refused("The token table must give zeros in the picture columns of a word.")
+            vectors = vectors[..., :-padding]
+        if vectors.size != want.size or difference(vectors.reshape(want.shape), want) > LIMIT:
+            raise Refused(f"The graph {name} does more to the vectors of the tokens than to read them from the table.")
+
+    check(tokens)
+    if tokens.size == 1 or padding:
+        # A one-token call can miss clipping at either end of the vocabulary.
+        check(np.zeros_like(tokens))
+        check(np.full_like(tokens, table.shape[0] - 1))
+
+
+def same_scales(file):
+    """The new file holds every matrix once, as decode reads it, so the old prompt graphs must read the same numbers in the same way."""
+    decode = file.model.signature("decode").graph
+    pieces = [(n, x) for n, m in file.matrices.items() for x in getattr(m, "pieces", (m,))]
+    stored = {m.at: type(m)(decode, m.tensor) for _, m in pieces if m.scale_bits and m.tensor.model is decode.model}
+    names = {m.at: n for n, m in pieces}
+    for name in file.model.signature_names:
+        graph = file.model.signature(name).graph
+        for tensor in graph.tensors:
+            one = stored.get(tensor.place[0]) if tensor.place else None
+            if one is not None and tensor is not one.tensor and not same_numbers(one, type(one)(graph, tensor)):
+                raise Refused(f"The graph {name} reads the weight {names[tensor.place[0]]} with other scales than decode, and the new file can hold only one kind.")

@@ -48,7 +48,7 @@ def small_config(vocab, cache):
 
 
 @contextmanager
-def small_model(folder, config, template, kind="generic_model", sections=None):
+def small_model(folder, config, template, kind="generic_model", sections=None, *, past="prompt"):
     """The path of a model of one small layer with this tokenizer, this template and this name of the type."""
     small = small_config(config.vocab, config.cache)
     with tempfile.TemporaryDirectory(prefix="fast-template-") as place:
@@ -56,7 +56,7 @@ def small_model(folder, config, template, kind="generic_model", sections=None):
         form, _ = forms.choose(small, "llama", 8, None, None, [])
         weights = {name: Ones(shape) for name, shape in read_hf.shapes(small).items()}
         if sections is None:
-            sections = metadata.describe(folder, small, template, kind)[0]
+            sections = metadata.describe(folder, small, template, kind, past=past)[0]
         pack.write_file(path, write_graph(small, form, LENGTHS), weights, sections)
         yield path
 
@@ -87,7 +87,7 @@ def tokens_of(folder, config, template, texts):
     return found
 
 
-def check_template(folder, config, template, chat, kind="generic_model"):
+def check_template(folder, config, template, chat, kind="generic_model", *, sections=None, passage=None):
     """Check selected runtime renderings against normalized local prompts. Returns a sentence for the user; whether that is true for conversations with
     a tool as well, which alone are no reason to refuse the model; and the first talk with a tool and thoughts that the runtime writes in another way.
     With a named type the runtime takes calls out of an answer, declared or not, so there one other prompt with a tool refuses the type."""
@@ -96,11 +96,14 @@ def check_template(folder, config, template, chat, kind="generic_model"):
         if named:
             raise Unusable(f"--type {kind} needs LiteRT-LM: only the runtime can say whether it writes the prompts of this model. Install the project requirements.")
         return "not asked, because litert-lm is not installed: whether the runtime writes the prompts of this chat template as its author does", True, None
-    with small_model(folder, config, template, kind) as path:
+    with small_model(folder, config, template, kind, sections=sections, past="author" if chat.prompt_end else "prompt") as path:
         cases = chat.cases()
         # A switch can change only a tool prompt, and only the first turn may list the tools.
         with_tools, thoughts = (chat.tool_cases(every=True), chat.thought_cases(every=named)) if named or chat.offers_tools else ([], [])
         data = {"prompts": [(messages, context) for _, messages, context, _ in cases + with_tools + thoughts]}
+        if passage is not None:
+            from .check_text import TEXT
+            data["passage"] = TEXT
         if again := chat.read_again():
             data.update(again=again, marks=chat.thought, template=chat.template)
         if chat.behind_mark:
@@ -109,6 +112,8 @@ def check_template(folder, config, template, chat, kind="generic_model"):
     if error:
         error = error.partition("Failed to apply template: ")[2] or error
         raise Refused(f"The released runtime can not use the chat template: {error}. Give another one with --template FILE.")
+    if passage is not None:
+        passage.extend(result.pop())
     written, stop, *skips = result
     if chat.behind_mark and len(skips) > 1 and skips[1] != (wanted := render(chat.template, parts([USER, ASSISTANT]), add_generation_prompt=False)):
         raise Refused(f"The released runtime ends a finished talk with {skips[1][-60:]!r}, and the local check expected {wanted[-60:]!r}. Give another chat template with --template FILE.")
@@ -164,7 +169,7 @@ def prompt_writer(engine, lm):
     return write
 
 
-def runtime_stop(engine, lm, cases, marks, template):
+def runtime_stop(engine, lm, cases, marks, template, prompt_end=None):
     """The first of these talks in which the two texts of the runtime itself do not fit. Its call for a text always asks for an answer too, so a line in front of the template takes that back."""
     write = prompt_writer(engine, lm)
     finished = "{% set add_generation_prompt = false %}" + template
@@ -175,13 +180,23 @@ def runtime_stop(engine, lm, cases, marks, template):
     short = []
     for case in cases:
         try:
-            if stop := rewind_failure([case], marks, prompt, ()):
+            if stop := rewind_failure([case], marks, prompt, (), prompt_end):
                 return stop, short
         except RuntimeError as error:
             if not lacks_room(error):
                 return f"Template error for {case[0]} in the thought check. {error}", short
             short.append(case[0])
     return None, short
+
+
+def stored_template(path):
+    """Use the channels actually written, even when testing a template override."""
+    from .container import Container
+    from .reply_channels import stored_prompt_end
+
+    box = Container(path)
+    meta = metadata.LlmMetadata.FromString(bytes(box.data(next(s for s in box.sections if s.kind == "LlmMetadataProto"))))
+    return meta.jinja_prompt_template, stored_prompt_end(meta)
 
 
 def tokenizer_pipe(engine, lm):
@@ -233,9 +248,17 @@ def main(path, what="prompts"):
                     prompts.append({"error": str(error).partition("Failed to apply template: ")[2]})
                 else:
                     raise
-        stop, short = runtime_stop(engine, lm, data["again"], data["marks"], data["template"]) if data.get("again") else (None, [])
+        stop, short = None, []
+        if data.get("again"):
+            stop, short = runtime_stop(engine, lm, data["again"], data["marks"], data["template"], stored_template(path)[1])
         ended = [write(data["finished"], {}, "{% set add_generation_prompt = false %}" + data["template"])] if data.get("finished") else []
-    print(json.dumps([prompts, stop, short, *ended]))
+        tokens = []
+        if "passage" in data:
+            try:
+                tokens.append(engine.tokenize(data["passage"]))
+            except (RuntimeError, ValueError, UnicodeError):
+                tokens.append([])
+    print(json.dumps([prompts, stop, short, *ended, *tokens]))
 
 
 if __name__ == "__main__":

@@ -21,7 +21,7 @@ import numpy as np
 
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE.parent), str(HERE)]
-from test_original import run_model, write_original  # noqa: E402
+from test_original import run_model, tensors, write_original  # noqa: E402
 
 from fast import beside, check_texts, next_steps, pieces, reading  # noqa: E402
 from fast.errors import Unusable  # noqa: E402
@@ -634,6 +634,25 @@ with whole_or_none(sys.argv[1]) as out:
             # On some CPUs the runtime gives a piece other last digits when it reads it again. Then every piece gets a new engine.
             self.assertIs(type(found["new_engine_for_every_piece"]), bool)
             self.refusals(folder, new, original, mine, front and next(word for word, n in tokenizer["model"]["vocab"].items() if n == front[0]))
+
+    def test_numbers_of_the_file_alone(self):
+        """With --plain, --original gives settings only: an original with other numbers changes no score."""
+        for kind in ("llama", "qwen3_moe", "bailing_hybrid", "dory2"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as folder:
+                own, other, new = (Path(folder, name) for name in ("own", "other", "new.litertlm"))
+                weights = tensors(kind)
+                changed = {name: x if x.dtype.kind != "f" or x.size < 2 else (x.reshape(-1)[::-1].reshape(x.shape) * .9).astype(x.dtype) for name, x in weights.items()}
+                for place, numbers in ((own, weights), (other, changed)):
+                    place.mkdir()
+                    write_original(place, kind, numbers)
+                    path = place / "tokenizer.json"
+                    path.write_text(json.dumps(json.loads(path.read_text()) | {"pre_tokenizer": {"type": "WhitespaceSplit"}}))
+                done, _ = run_model(own, new, "--bits", "8", "--context", "256", "--no-test")
+                self.assertEqual(done, 0)
+                mine = [dict(id="1", kind="t", given="word5 word9 word7", rest=" word8 word6 word11 word5")]
+                a, b, c = (reading.read_plainly(str(new), mine, str(m), 2, "", numbers)["pieces"][0]["scores"] for m, numbers in ((own, True), (other, True), (other, False)))
+                self.assertEqual(a, b)
+                self.assertGreater(np.abs(np.subtract(a, c)).max(), 1e-3)
 
     def refusals(self, folder, new, original, mine, start):
         """What can not be read ends with one sentence, and leaves no file."""

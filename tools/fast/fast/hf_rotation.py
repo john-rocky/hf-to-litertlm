@@ -22,21 +22,98 @@ class Rotation:
     longest: int | None = None   # behind this many positions the model turns in another way
 
 
+def one_spelling(rope, *, interpret=True, inner=False):
+    """Use one type key. Compare declarations before giving nulls their meanings. `inner`: whoever reads such a part says what it lacks."""
+    result = {}
+    for key, value in rope.items():
+        if value is None:
+            continue
+        if key == "type":
+            key = "rope_type"
+        if key in result and result[key] != value:
+            raise Refused("Check type against rope_type in the rotary settings.")
+        result[key] = one_spelling(value, interpret=interpret, inner=True) if isinstance(value, dict) else value
+    if interpret and result.get("rope_type") == "yarn" and ("factor" in rope or not inner):
+        if "factor" not in rope:
+            raise Refused("Give a factor for YaRN.")
+        result["factor"] = rope["factor"]
+        if rope.get("truncate", True) is None:
+            result["truncate"] = False
+    return result
+
+
+def differences(a, b):
+    for key in a.keys() | b.keys():
+        if isinstance(a.get(key), dict) and isinstance(b.get(key), dict):
+            for name in differences(a[key], b[key]):
+                yield f"{key}.{name}"
+        elif a.get(key) != b.get(key):
+            yield key
+
+
+def rope_settings(c):
+    for key in ("rope_scaling", "rope_parameters"):
+        if c.get(key) is not None and not isinstance(c[key], dict):
+            raise Refused(f"Give an object or null for {key}.")
+    old, new = c.get("rope_scaling"), c.get("rope_parameters")
+    if old is not None and new is not None:
+        keys = sorted(differences(one_spelling(old, interpret=False), one_spelling(new, interpret=False)))
+        if keys:
+            raise Refused(f"The rotation is given twice and rope_scaling and rope_parameters disagree on {', '.join(keys)}.")
+    if c.get("model_type") == "ministral3":
+        for settings in (old or {}, new or {}):
+            if settings.get("max_position_embeddings") not in (None, c.get("max_position_embeddings")):
+                raise Refused("The rotation and model lengths differ. Use matching values for max_position_embeddings in config.json.")
+        if not (old or new):
+            raise Refused("Ministral 3 needs explicit rotation settings. Use a config.json with rope_parameters or rope_scaling.")
+        return one_spelling({k: v for k, v in (old or new).items() if k != "max_position_embeddings"})
+    return one_spelling(old or new or {})
+
+
+# The graph stores frequencies and gains in float32.
+SMALLEST = float(np.finfo("f4").smallest_subnormal)
+LARGEST = float(np.finfo("f4").max)
+
+
+def check_number(key, value, zero=False):
+    if type(value) not in (int, float) or not (zero and value == 0 or SMALLEST <= value <= LARGEST):
+        raise Refused(f"Check {key} for a value that fits the rotary calculation.")
+
+
 def read_rotation(settings, base, width, longest):
     """`settings` is what config.json holds under rope_scaling or rope_parameters, without the base; `longest` its max_position_embeddings."""
-    s = {k: v for k, v in settings.items() if v is not None}
-    kinds = {s.pop(k) for k in ("rope_type", "type") if k in s} or {"default"}
-    if len(kinds) > 1:
-        raise Refused(f"config.json names two ways of scaling the rotary positions: {', '.join(sorted(kinds))}.")
-    kind = kinds.pop()
-    if kind not in WAYS:
+    check_number("rope_theta", base)
+    s = one_spelling(settings)
+    kind = s.pop("rope_type", "default")
+    if not isinstance(kind, str) or kind not in WAYS:
         raise Refused(f"The rotary positions are scaled in a way that this tool does not know ({kind}); it knows {', '.join(WAYS)}.")
     way, needed, also = WAYS[kind]
     if unknown := sorted(set(s) - set(needed) - set(also)):
         raise Refused(f"config.json sets {', '.join(unknown)} for the rotary positions, which this tool does not know.")
     if missing := [k for k in needed if k not in s]:
         raise Refused(f"config.json does not say {', '.join(missing)} for the rotary positions, and this tool does not guess it.")
-    return way(s, float(base), width, longest)
+    if kind == "yarn":
+        if type(s.get("truncate", True)) is not bool:
+            raise Refused("Give true or false for truncate.")
+        if base == 1:
+            raise Refused("Use a rope_theta other than one for YaRN.")
+        if s["factor"] is None:
+            check_number("max_position_embeddings", longest)
+            check_number(LENGTHS, s[LENGTHS])
+            s["factor"] = longest / s[LENGTHS]
+        for key in s.keys() - {"truncate"}:
+            check_number(key, s[key], key not in (LENGTHS, "factor", "attention_factor"))
+    try:
+        with np.errstate(over="raise", divide="raise", invalid="raise"):
+            result = way(s, float(base), width, longest)
+    except (ArithmeticError, ValueError, TypeError):
+        raise Refused(f"Check rope_theta and {', '.join(s)} for {kind} rotation.") from None
+    check_number("rope_theta", result.base)
+    check_number("rope_theta", 1. / result.base)
+    check_number("attention_factor, mscale and mscale_all_dim", result.gain)
+    for rate in result.frequencies:
+        check_number("rope_theta and factor", rate)
+    return result
 
 
 def olmo_rotations(c, layers, width):
@@ -55,7 +132,7 @@ def olmo_rotations(c, layers, width):
     if settings.keys() - {"sliding_attention", "full_attention"}:
         raise Refused("Cannot tell which OLMo 3 layers use these rotations. Group rope_parameters by attention type.")
     if len(layers) < c["num_hidden_layers"]:
-        near = one_spelling(settings.get("sliding_attention") or {})
+        near = one_spelling(settings.get("sliding_attention") or {}, inner=True)
         if near.get("rope_type", "default") != "default":
             raise Refused("Cannot scale the rotation inside an OLMo 3 window. Use a checkpoint with the default sliding rotation.")
         local = rotation(near)
@@ -102,7 +179,7 @@ def yarn(s, base, width, longest):
     if width % 2:
         raise Refused("YaRN needs an even number of rotary dimensions in each head.")
     before = s["original_max_position_embeddings"]
-    factor = s.get("factor", longest / before)
+    factor = s["factor"]
 
     def pair(turns):
         """The pair that turns so many times over the length that the model was first made for."""
@@ -112,10 +189,13 @@ def yarn(s, base, width, longest):
     if s.get("truncate", True):
         low, high = math.floor(low), math.ceil(high)
     low, high = max(low, 0), min(high, width - 1)
-    ramp = np.clip((np.arange(width // 2) - low) / (high - low + (0.001 if low == high else 0)), 0, 1)
+    ramp = np.clip((np.arange(width // 2, dtype=np.float64) - low) / (high - low + (0.001 if low == high else 0)), 0, 1)
     steps = base ** (np.arange(0, width, 2, dtype=np.float64) / width)
+    scaled = factor * steps
+    check_number("rope_theta and factor", float(scaled.max()))
+    check_number("rope_theta and factor", float(1 / scaled.min()))
     kept = 1 - ramp
-    turns = 1.0 / (factor * steps) * (1 - kept) + 1.0 / steps * kept
+    turns = 1.0 / scaled * (1 - kept) + 1.0 / steps * kept
     # Ministral 3 also multiplies the queries by 1 + beta * log(1 + floor(position / before)), which is 1 up to `before`.
     return Rotation(base, tuple(turns.tolist()), yarn_gain(s, factor), before if s.get("llama_4_scaling_beta") else None)
 
@@ -167,3 +247,35 @@ def relic_rotations(c, layers, head_dim):
     if type(base) not in (int, float) or not 0 < base < math.inf:
         raise Refused("Relic needs a positive finite number for rope_local_base_freq.")
     return {"theta": float(base), "frequencies": tuple(frequencies(far.base, head_dim).tolist()), "frequency_layers": layers}, far.longest
+
+
+def decoder_rope(c):
+    """Validate both spellings before removing optional null values."""
+    maximum, original = "max_position_embeddings", "original_max_position_embeddings"
+    rope = rope_settings(c)
+    if rope.get("rope_type", "default") not in ("yarn", "default"):
+        raise Refused("Check rope_type and type in the rotary settings.")
+    for name in ("rope_parameters", "rope_scaling"):
+        group = c.get(name)
+        if group is None:
+            continue
+        if group.get(maximum, c[maximum]) != c[maximum]:
+            raise Refused(f"Check {maximum} in {name}.")
+        for key in (original, "partial_rotary_factor", "rope_theta"):
+            if key in group and group[key] is None:
+                raise Refused(f"Give a number for {key} in {name}.")
+    rope.pop(maximum, None)
+    for key in ("rope_theta", "partial_rotary_factor", original):
+        if c.get(key) is not None and key in rope and rope[key] != c[key]:
+            raise Refused(f"The two values of {key} disagree.")
+    if "rope_theta" in rope or "rope_theta" in c:
+        check_number("rope_theta", rope.get("rope_theta", c.get("rope_theta")))
+    if rope.get("rope_type") == "yarn":
+        before = rope.setdefault(original, c.get(original, c[maximum]))
+        if type(before) is not int or before < 1:
+            raise Refused(f"Give a positive integer for {original}.")
+        if rope["factor"] is None:
+            check_number(original, before)
+            check_number(maximum, c[maximum])
+            rope["factor"] = c[maximum] / before
+    return rope

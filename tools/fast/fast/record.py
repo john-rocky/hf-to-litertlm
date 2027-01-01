@@ -50,12 +50,30 @@ class Mixture:
     total: float = 0.                # what the shares of the chosen experts add up to, where they are sigmoids and made whole; 0 = as they are
     inside: int = 0                  # pieces of the dense part after the routed experts in each table
     square: Factors = field(default=SQUARE, compare=False)  # how a stored squared ReLU expert splits its scales; files with other splits stay readable
+    epsilon: float = 1e-20           # added to the sum when normalizing sigmoid shares
+    blocks: tuple = ()               # (layer, block) where a layer needs finer scales
+
+    direct: bool = False  # divide selected sigmoid scores by their sum
+    share_scale: float = 1.  # factor on unnormalized selected sigmoids
+
+    def block_for(self, layer):
+        return dict(self.blocks).get(layer, self.block)
 
     def __post_init__(self):
+        if self.share_scale != 1 and (self.shares != "sigmoid" or self.total or not 0 < self.share_scale <= 3.4028234663852886e38):
+            raise ValueError("use a positive share scale only for unnormalized sigmoid shares")
+        if type(self.direct) is not bool or self.direct and not (self.total and self.shares == "sigmoid"):
+            raise ValueError("direct normalization needs sigmoid shares and a positive total")
+        if self.epsilon == 1e-6 and not (self.bias and self.gate and self.total and not self.direct):
+            raise ValueError("use 1e-6 for normalized gated experts with a ranking bias")
+        for layer, block in self.blocks:
+            if type(layer) is not int or type(block) is not int or block not in (32, 64) or self.width % block:
+                raise ValueError("use blocks of 32 or 64 that divide the expert width")
         if any(type(n) is not int for n in (self.experts, self.chosen, self.width, self.bits, self.block, self.inside)):
             raise ValueError("expert sizes and weight formats must be integers")
         for ok, what in (
             (type(self.gate) is bool and type(self.bias) is bool, "gate and bias must be Boolean"),
+            (self.epsilon in (0., 1e-20, 1e-6), "use 0, 1e-20 or 1e-6 for the router epsilon"),
             (type(self.total) in (float, int) and 0 <= self.total <= 3.4028234663852886e38, "total must be a nonnegative finite FLOAT32 number"),
             (self.shares == "sigmoid" or not (self.bias or self.total), "a router correction or total needs sigmoid shares"),
             (min(self.experts, self.chosen, self.width) > 0, "experts, chosen and width must be 1 or more"),
@@ -69,6 +87,15 @@ class Mixture:
         ):
             if not ok:
                 raise ValueError(what)
+
+
+@dataclass(frozen=True)
+class Latent:
+    query: int | None
+    rank: int
+    plain: int | None
+    value: int | None
+    interleave: bool | None
 
 
 @dataclass(frozen=True)
@@ -93,7 +120,7 @@ class Config:
     unrotated_q_scale: float = 0.0   # what q of those layers is multiplied by; 0 = q_scale, 1 = the old file's matrix holds it already
     qk_norm: str = "none"            # none | before | after the rotation, head by head | whole: in front of it, over all heads at once
     qkv_bias: bool = False           # q, k and v have a bias each (Qwen 2)
-    head_gates: bool = False         # what each query head finds is multiplied by the sigmoid of a row of its own times the input of the layer
+    head_gates: bool = False         # one projected gate per query head, before the output matrix
     window: int = 0                  # how many tokens, its own one included, a token sees in the layers `window_layers`
     window_layers: tuple = ()        # (Olmo 3: 4,096 tokens in three layers of every four); in the others a token sees all tokens up to its own
     activation: str = "silu"         # silu | gelu for a gate, relu2 for a one-part layer without a gate
@@ -103,7 +130,9 @@ class Config:
     norms_between: tuple = ()        # layers behind which the last norm stands as well (Nanbeige 4.2 runs its 22 layers twice)
     norm_groups: int = 1             # norms of the residual stream run over groups of channels (K2 Horizon)
     embed_scale: float = 1.0         # factor behind the embedding table (Granite 4.0 and 4.1; 1 when the matrix holds it already)
+    token_lift: tuple = field(default=(), kw_only=True)  # power of two on lookup scales, whether the inverse includes embed_scale
     logit_scale: float = 1.0         # factor behind the output matrix
+    down_scale: float = field(default=1., kw_only=True)  # factor behind the feed-forward projection
     prefill_input: str = "embeddings"  # embeddings | tokens
     decode_input: str = "tokens"
     prefill_causal: bool = True      # what the attention operator is told about the mask
@@ -124,18 +153,40 @@ class Config:
     passing_norm: bool = False       # the body of the old file's odml.qkv_norm_rope computes the constant norm as well
 
     parts = ()
+    # How many pairs of a head the time, the row and the column of a picture's token may turn (mrope_section). With it a prompt brings four more numbers
+    # for each token, see places.py. () = one position for each token
+    places: tuple = field(default=(), kw_only=True)
+    heads_per_layer: tuple = ()
+    head_activation: str = "sigmoid"
+    latent: Latent | None = None
+
+    @property
+    def repeats(self):
+        """How many query heads share a key head, for each kind of layer."""
+        return {h // self.kv_heads for h in self.heads_per_layer or (self.heads,)}
+
+    def heads_at(self, i):
+        return self.heads_per_layer[i] if self.heads_per_layer else self.heads
+
     conv_layers, conv_length, extra_norms, position_window = (), 0, False, False
     linear_heads, channel_gates, basis = 0, False, 0
     mamba_heads, parallel_attention = 0, False
     expert_layers, shared_layers, blocks = (), (), ()
     mixture = None
+    sinks = False
+    query_rank = 0
     kv_scales: tuple = field(default=(), kw_only=True)  # (key, value) per layer, empty for other states
     kv_balance: str = field(default="", kw_only=True)   # powers of two folded into the projections
     activation_note: str | None = field(default=None, kw_only=True)
 
     def __post_init__(self):
+        if self.head_activation not in ("sigmoid", "softplus") or not self.head_gates and self.head_activation != "sigmoid":
+            raise ValueError("a head gate uses sigmoid or softplus")
         if min(self.heads, self.kv_heads, self.head_dim) < 1 or not self.theta > 0:
             raise ValueError("heads, kv_heads and head_dim must be 1 or more, and theta more than 0")
+        if self.heads_per_layer and (len(self.heads_per_layer) != self.layers or self.heads_per_layer[0] != self.heads
+                or any(type(h) is not int or h < 1 or h % self.kv_heads for h in self.heads_per_layer)):
+            raise ValueError("give a valid query head count for every layer")
         if not self.q_scale:
             object.__setattr__(self, "q_scale", self.head_dim ** -0.5)
         if not self.max_timescale:
@@ -147,6 +198,7 @@ class Config:
         for ok, what in (
             (min(self.layers, self.hidden, self.ffn, self.vocab, self.cache) > 0, "layers, hidden, ffn, vocab and cache must be 1 or more"),
             (not self.mixture or not self.mixture.block or self.hidden % self.mixture.block == 0, "the expert block must divide hidden"),
+            (not self.mixture or all(i in self.expert_layers and not self.hidden % b for i, b in self.mixture.blocks), "use blocks that divide hidden in expert layers"),
             (self.heads % self.kv_heads == 0, "heads must be a multiple of kv_heads"),
             (self.hidden % self.norm_groups == 0, "norm_groups must divide hidden"),
             (self.qk_norm in ("none", "before", "after", "whole"), f"qk_norm: {self.qk_norm!r} is not one of none, before, after, whole"),
@@ -175,32 +227,78 @@ class Config:
         return self.back in (True, "both")
 
     @property
+    def draft_start(self):
+        return self.layers + bool(self.places)
+
+    @property
+    def place_ports(self):
+        """The two ports of the cache that counts the tokens of pictures, one more behind the last layer (places.py)."""
+        return (f"kv_cache_k_{self.layers}", f"kv_cache_v_{self.layers}") if self.places else ()
+
+    @property
     def joined(self):
         """Rows of the matrix that holds q, k and v."""
         return (self.heads + 2 * self.kv_heads) * self.head_dim
 
     def as_dict(self):
         d = asdict(self)
+        if not self.token_lift:
+            del d["token_lift"]
+        if not self.sinks:
+            d.pop("sinks", None)
+        if self.down_scale == 1 and not self.mamba_heads:
+            del d["down_scale"]
         if not self.kv_scales:
             del d["kv_scales"]
         if not self.kv_balance:
             del d["kv_balance"]
         if self.activation_note is None or self.blocks:
             del d["activation_note"]
+        if self.latent is None:
+            del d["latent"]
+        d.pop("expert_bytes", None)
+        if not self.places:
+            del d["places"]
+        if not self.heads_per_layer:
+            del d["heads_per_layer"]
+        if self.head_activation == "sigmoid":
+            del d["head_activation"]
         if self.mixture is None:
             d.pop("mixture", None)
         else:
             d["mixture"] = {k: v for k, v in d["mixture"].items() if k not in ("inside", "square")}  # placement and scale split are choices of the graph
+            if self.mixture.share_scale == 1:
+                del d["mixture"]["share_scale"]
+            if not self.mixture.direct:
+                del d["mixture"]["direct"]
+            if self.mixture.blocks:
+                d["mixture"]["blocks"] = dict(self.mixture.blocks)
+            else:
+                d["mixture"].pop("blocks")
+            if self.mixture.epsilon == Mixture.epsilon:
+                del d["mixture"]["epsilon"]
         return d
 
     @classmethod
     def from_dict(cls, d):
+        if cls is Config and "rel_clip" in d:
+            from .inkling import Inkling
+            return Inkling.from_dict(d)
         if cls is Config and "parts" in d:
             from .passes import Looped
             return Looped.from_dict(d)
+        if cls is Config and "query_rank" in d:
+            from .bailing import Bailing
+            return Bailing.from_dict(d)
+        if cls is Config and "hybrid" in d:
+            from .small_hybrids import Hybrid
+
+            return Hybrid.from_dict(d)
         if cls is Config and "blocks" in d:
             return NemotronConfig.from_dict(d)
         if cls is Config and "expert_layers" in d:
+            if "conv_layers" in d and "linear_heads" not in d:
+                return ExpertMixedConfig.from_dict(d)
             return (ExpertLinearConfig if "linear_heads" in d else ExpertConfig).from_dict(d)
         if cls is Config and "mamba_heads" in d:
             return MambaConfig.from_dict(d)
@@ -212,10 +310,18 @@ class Config:
         if unknown := set(d) - known:
             raise ValueError(f"unknown fields: {sorted(unknown)}")
         values = {k: tuple(v) if isinstance(v, list) else v for k, v in d.items()}
+        if values.get("latent"):
+            values["latent"] = Latent(**values["latent"])
         if "kv_scales" in values:
             values["kv_scales"] = tuple(map(tuple, values["kv_scales"]))
         if values.get("mixture") is not None:
-            values["mixture"] = Mixture(**values["mixture"])
+            mixture = dict(values["mixture"])
+            blocks = tuple((int(i), b) for i, b in mixture.pop("blocks", {}).items())
+            mixture_class = Mixture
+            if "query_rank" in d:
+                from .bailing import Groups
+                mixture_class = Groups
+            values["mixture"] = mixture_class(**mixture, blocks=blocks)
         return cls(**values)
 
 
@@ -304,10 +410,13 @@ class LinearConfig(Config):
             raise ValueError("the gate projections must give z, b and a in that order")
 
     @property
-    def channels(self):
+    def key_width(self):
         from .gated_delta import KEY_WIDTH
+        return KEY_WIDTH
 
-        return 2 * self.linear_keys * KEY_WIDTH + self.linear_heads * self.linear_value
+    @property
+    def channels(self):
+        return 2 * self.linear_keys * self.key_width + self.linear_heads * self.linear_value
 
     def states(self, layer):
         return tuple(f"kv_cache_{self.state_prefix}{kind}_{layer}" for kind in "cr")
@@ -323,6 +432,13 @@ class ExpertConfig(Config):
     shared_width: int = 0
     channel_gates: bool = False
     mixture: Mixture | None = None
+    expert_bytes: int = field(default=0, compare=False, repr=False)  # Size of the copied tables is a file property.
+    sinks: bool = False  # N.sinks holds one extra softmax score per query head
+
+
+@dataclass(frozen=True)
+class ExpertMixedConfig(MixedConfig, ExpertConfig):
+    """The convolution and expert schedules are independent."""
 
 
 @dataclass(frozen=True)
@@ -332,6 +448,7 @@ class ExpertLinearConfig(LinearConfig):
     gated_shared: tuple = ()
     shared_width: int = 0
     mixture: Mixture | None = None
+    expert_bytes: int = field(default=0, compare=False, repr=False)  # Size of the copied tables is a file property.
 
 
 @dataclass(frozen=True)
@@ -346,7 +463,6 @@ class MambaConfig(Config):
     parallel_attention: bool = False
     mamba_norm: bool = True
     gate_scale: float = 1.
-    down_scale: float = 1.
     conv_length = 4
 
     def __post_init__(self):
@@ -416,8 +532,17 @@ class NemotronConfig(MambaConfig):
             raise ValueError("use single blocks with norms in front and gated RMS in Mamba")
 
 
-def expected(role, hidden, roles, wide, ffn, vocab, qk_norm):
+def expected(role, hidden, roles, wide, ffn, vocab, qk_norm, latent=None):
     """The shape of a weight by its role in the decoder."""
+    if latent and role in ("q", "qa", "kv", "o", "qn", "kn"):
+        return {
+            "qa": (latent.query, hidden),
+            "qn": (1, latent.query),
+            "q": (wide, latent.query or hidden),
+            "kv": (roles.head_dim, hidden),
+            "kn": (1, latent.rank),
+            "o": (hidden, wide // roles.head_dim * latent.rank),
+        }[role]
     short = roles.kv_heads * roles.head_dim
     whole = qk_norm == "whole"
     return {
@@ -429,6 +554,7 @@ def expected(role, hidden, roles, wide, ffn, vocab, qk_norm):
         "k": (short, hidden),
         "v": (short, hidden),
         "o": (hidden, wide),
+        "sinks": (1, wide // roles.head_dim),
         "head_gate": (wide // roles.head_dim, hidden),
         "shared_gate": (1, hidden),
         "channel_gate": (wide, hidden),

@@ -3,13 +3,17 @@ Nothing that is there already is ever replaced."""
 import importlib.util
 import json
 import os
+import sys
 from contextlib import contextmanager
+from tempfile import TemporaryDirectory
+
+import numpy as np
 
 from . import interrupted, progress
 from .check_stopped import NotFinished, resource_issue
 from .errors import Unusable
 from .names import failed_name, waiting_name
-from .pack import give_name
+from .publish import give_name, is_still, staging_directory
 
 
 UNFINISHED = "and another run is {} it, or an earlier one was stopped"
@@ -20,7 +24,7 @@ def check_names(new, report=None):
     new = str(new)
     if not new.endswith(".litertlm"):
         raise Unusable(f"the name {new} has to end with .litertlm: the runtime goes by it")
-    if os.path.exists(new):
+    if os.path.exists(new) or os.path.islink(new):
         raise Unusable(f"{new} is there already; this tool never writes over a file")
     if not os.path.isdir(os.path.dirname(new) or "."):
         raise Unusable(f"there is no folder {os.path.dirname(new)}")
@@ -28,68 +32,88 @@ def check_names(new, report=None):
         raise Unusable("the report and the new file can not have the same name")
     waiting = waiting_name(new)
     for other, why in ((f"{waiting}.part", UNFINISHED.format("writing")), (waiting, UNFINISHED.format("testing")), (failed_name(new), "from an earlier run")):
-        if os.path.exists(other):
+        if os.path.exists(other) or os.path.islink(other):
             raise Unusable(f"{other} is there already, {why}; remove it or choose another name")
-
-
-def open_new(path, new=None):
-    """Opens the report before the work, so that a wrong path costs no time."""
     try:
-        out = open(path, "x", encoding="utf-8")
-    except FileExistsError:
-        raise Unusable(f"{path} is there already; this tool never writes over a file") from None
-    except OSError as e:
-        raise Unusable(f"{path} can not be written: {e}") from None
-    if new is not None:
-        # Only the filesystem knows which spellings of a missing name are aliases.
-        try:
-            check_names(new)
-        except BaseException:
-            out.close()
-            os.remove(path)
-            raise
-    return out
+        # The longest name and the last step, tried where the file will be.
+        with TemporaryDirectory(dir=os.path.dirname(new) or ".") as folder:
+            first = os.path.join(folder, os.path.basename(f"{waiting}.part"))
+            open(first, "x").close()
+            give_name(first, os.path.join(folder, os.path.basename(new)))
+    except OSError as error:
+        raise Unusable(f"{new} cannot be written ({error}).") from None
 
 
-def write_report(out, report):
+def report_path(path, new):
+    """Check permissions and aliases before work, without touching the final name."""
+    if os.path.lexists(path):
+        raise Unusable(f"{path} is there already. Choose another name.")
+    parent = os.path.dirname(path) or "."
     try:
-        with out:
-            json.dump(report, out, indent=1)
-    except BaseException:
-        try:
-            os.unlink(out.name)
-        except OSError:
-            pass
-        raise
+        with TemporaryDirectory(dir=parent) as folder:
+            # Let this filesystem decide whether two spellings name the same file.
+            with open(os.path.join(folder, os.path.basename(path)), "x"):
+                if os.path.samefile(parent, os.path.dirname(new) or "."):
+                    try:
+                        check_names(os.path.join(folder, os.path.basename(new)))
+                    except Unusable:  # it would name this folder
+                        raise Unusable("the report and the new file can not have the same name") from None
+    except OSError as error:
+        raise Unusable(f"{path} cannot be written ({error}).") from None
+    return path
+
+
+def plain_number(x):
+    """A number of an array in a report must not end a run whose file is finished."""
+    if isinstance(x, np.generic):
+        return x.item()
+    raise TypeError(f"A report cannot hold {type(x).__name__}.")
+
+
+def write_report(path, report):
+    with _staged(path) as out:
+        json.dump(report, out, indent=1, default=plain_number)
+
+
+def save_report(path, report, saved=None):
+    """The report behind the work. If it cannot be written, the user still hears where the new file is, or why there is none."""
+    running = sys.exception()
+    try:
+        write_report(path, report)
+    except (OSError, Unusable) as error:
+        saved = saved or (report.get("output") or {}).get("path")
+        where = f" The new file is {saved}." if saved and os.path.exists(saved) else ""
+        text = f"Could not write the report {path} ({error}).{where}"
+        if running is None:
+            raise Unusable(text) from None
+        print(text, file=sys.stderr)
+
+
+@contextmanager
+def _staged(path):
+    with staging_directory(path) as (folder, install):
+        temporary = os.path.join(folder, "complete")
+        with open(temporary, "x", encoding="utf-8") as out:
+            yield out
+            out.flush()
+            os.fsync(out.fileno())
+        install(temporary)
 
 
 @contextmanager
 def whole_or_none(path):
     """Publish a complete file, even when two writers choose the same name."""
-    from tempfile import TemporaryDirectory
-
     if os.path.lexists(path):
         raise Unusable(f"{path} is there already. Choose another name.")
-    published = False
     try:
-        with TemporaryDirectory(dir=os.path.dirname(path) or ".") as folder:
-            temporary = os.path.join(folder, "complete")
-            with open_new(temporary) as out:
-                try:
-                    yield out
-                except OSError as error:
-                    if error.filename and error.filename != temporary:
-                        raise Unusable(f"Could not use {error.filename} ({error.strerror}). The run did not finish. Check the file and try again.") from None
-                    raise
-                out.flush()
-                os.fsync(out.fileno())
-            give_name(temporary, path)
-            published = True
+        with _staged(path) as out:
+            try:
+                yield out
+            except OSError as error:
+                if error.filename and error.filename != out.name:
+                    raise Unusable(f"Could not use {error.filename} ({error.strerror}). The run did not finish. Check the file and try again.") from None
+                raise
     except OSError as error:
-        if published:
-            return
-        if isinstance(error, FileExistsError):
-            raise Unusable(f"{path} is there already. Choose another name.") from None
         raise Unusable(f"Could not finish writing {path} ({error.strerror}). Choose a writable folder.") from None
 
 
@@ -99,6 +123,8 @@ def named_by_result(new, output):
     output["passed"]: True, False, or None where this machine can not tell, and then the file keeps the name that says so. So it does when
     the command is stopped from outside. Checks that end with a fault of this tool have not passed."""
     output |= {"path": waiting_name(new), "passed": False}
+    waiting = waiting_name(new)
+    mine = os.lstat(waiting) if os.path.lexists(waiting) else None
     try:
         yield
     except BaseException as error:
@@ -110,7 +136,15 @@ def named_by_result(new, output):
         if passed is not None:
             path = str(new) if passed else failed_name(new)
             with progress.paused():
-                give_name(waiting_name(new), path)
+                if mine and not is_still(mine, waiting):
+                    raise Unusable(f"{waiting} was removed or replaced while it was tested, so nothing got the name {path}. Run the command again with another output name.")
+                try:
+                    give_name(waiting, path)
+                except Unusable as error:
+                    raise Unusable(f"{error} The new file {'passed' if passed else 'did NOT pass'} its checks and remains as {waiting}.") from None
+                finally:
+                    if mine and is_still(mine, path):
+                        output["path"] = path
                 output["path"] = path
 
 

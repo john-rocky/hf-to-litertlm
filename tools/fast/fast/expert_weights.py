@@ -1,11 +1,14 @@
 """Read expert matrices from a checkpoint and round one bank into graph constants."""
+import os
 from collections import deque
+from tempfile import TemporaryFile
 
 import numpy as np
 
+from . import tiles
 from .errors import Refused, Unusable
 from .quantize import LEAST_BLOCK_SCALE
-from .quantize import LARGEST_BLOCK_SCALE, RUN, as_stored, block_scales, row_scales, signed_codes
+from .quantize import LARGEST_BLOCK_SCALE, RUN, as_stored, block_scales, calibrated_rows, row_scales, signed_codes
 from .record import Matrix
 from .squared_relu import SQUARE
 
@@ -50,6 +53,16 @@ class Table(Matrix):
         if not count:
             return b""
         data = self.cache.get(self.bank, self.dual)[self.index]
+        if isinstance(self.cache, Tables) and self.cache.scratch:
+            # Do not keep the pages of a large mapping resident during a sequential write.
+            row = data.strides[0]
+            if count * row > self.cache.limit:
+                return memoryview(data)[start:start + count].cast("B")
+            self.cache.scratch.seek(data.offset + start * row)
+            piece = self.cache.scratch.read(count * row)
+            if len(piece) != count * row:
+                raise Unusable("The temporary expert table ended early.")
+            return piece
         return memoryview(data)[start:start + count].cast("B")
 
     def scales(self, start, count):
@@ -60,23 +73,28 @@ class Tables:
     """Packed arrays for the last bank requested, shared by its codes and scales."""
 
     def __init__(self, mixture, pool, threads, progress=None):
-        self.progress, self.names = progress, {}
+        self.progress, self.names, self.energy = progress, {}, {}
         self.bits, self.block = mixture.bits, mixture.block
         self.gate = getattr(mixture, "gate", True)
         self.square = getattr(mixture, "square", SQUARE)
         self.inside = getattr(mixture, "inside", 0)
-        self.dense = {}
+        self.dense, self.mixture = {}, mixture
         self.pool, self.threads = pool, threads
-        self.bank = self.found = None
+        self.bank = self.found = self.scratch = None
+        self.limit = tiles.current.get().bytes
+
+    def block_for(self, bank):
+        if not getattr(self.mixture, "blocks", ()):
+            return self.block
+        return self.mixture.block_for(int(self.names[bank].partition(".")[0]))
 
     def pair(self, bank, dual=False):
         width = bank.each[1]
-        blocks = width // (self.block or width)
+        blocks = width // (self.block_for(bank) or width)
         return Table(self, bank, self.bits, width, 0, dual), Table(self, bank, 16, blocks, 1, dual)
 
     def tables(self, name, bank, dense=None):
-        if self.progress:
-            self.names[bank] = name
+        self.names[bank] = name
         if self.inside:
             down = name.endswith(".expert_down")
             rows, width = bank.each
@@ -97,73 +115,101 @@ class Tables:
         self.clear()
         rows, width = bank.each
         stride = bank.experts + self.inside
-        codes = np.empty((rows * stride, width * self.bits // 8), "i1")
-        scales = np.empty((rows * stride, width // (self.block or width)), "<f2")
-        order = bank.order
-        if self.inside:
-            dense, down = self.dense[bank]
-            weights = (*bank.weights, dense)
-            order = sorted(range(len(weights)), key=lambda e: (weights[e].path, weights[e].offset))
-        pending = deque()
+        block = self.block_for(bank)
+        columns = width * self.bits // 8, width // (block or width)
+        total = rows * stride
+        step = max(1, self.limit // (columns[0] + (6 if dual else 2) * columns[1]))
+        if step >= stride:
+            step -= step % stride
         if self.progress:
             self.progress.part(self.names[bank])
-            done = 0
-            self.progress.place(done, stride, "experts done")
-        try:
-            for e in order:
-                # Read on this thread so scheduling cannot reorder disk seeks.
-                if len(pending) == self.threads:
-                    pending.popleft().result()
+            self.progress.place(0, total, "rows done")
+        if total <= step:
+            self.found = self.piece(bank, dual, block, columns, 0, total)
+            if self.progress:
+                self.progress.place(total, total, "rows done")
+        else:
+            # Keep checkpoint reads in one pass. Scales may be requested long after their codes.
+            with TemporaryFile() as file:
+                sizes = (columns[0],) + (2 * columns[1],) * (2 if dual else 1)
+                offsets = [sum(sizes[:i]) * total for i in range(len(sizes))]
+                for start in range(0, total, step):
+                    count = min(step, total - start)
+                    arrays = self.piece(bank, dual, block, columns, start, count)
+                    for data, at, size in zip(arrays, offsets, sizes, strict=True):
+                        file.seek(at + size * start)
+                        data.tofile(file)
+                    del arrays, data
                     if self.progress:
-                        done += 1
-                        self.progress.place(done, stride, "experts done")
-                if e == bank.experts:
-                    self.round_dense(bank, dense, down, codes, scales, dual)
-                    if self.progress:
-                        done += self.inside
-                        self.progress.place(done, stride, "experts done")
-                    continue
-                pending.append(self.pool.submit(self.round_expert, bank.weights[e].name, bank.expert(e), codes[e::stride], scales[e::stride], dual))
-            while pending:
-                pending.popleft().result()
-                if self.progress:
-                    done += 1
-                    self.progress.place(done, stride, "experts done")
-        finally:
-            # A failed expert must not leave jobs writing into a discarded bank.
-            for work in pending:
-                work.cancel()
-                if not work.cancelled():
-                    # Preserve the first failure if a second expert also failed.
-                    work.exception()
+                        self.progress.place(start + count, total, "rows done")
+                file.flush()
+                self.found = tuple(np.memmap(file, "i1" if not i else "<f2", "r", offset=at,
+                                             shape=(total, columns[bool(i)])) for i, at in enumerate(offsets))
+                # Keep a reader while the mappings themselves can outlive this cache.
+                self.scratch = os.fdopen(os.dup(file.fileno()), "rb")
         self.bank = bank, dual
-        self.found = self.square.split(codes, scales) if dual else (codes, scales)
         return self.found
 
     def clear(self):
-        self.bank = self.found = None
+        if self.scratch:
+            self.scratch.close()
+        self.scratch = self.bank = self.found = None
 
-    def round_dense(self, bank, weight, down, codes, scales, dual):
-        # Read whole rows in one pass. Even for down, keep at most one expert's worth of floats.
-        first, stride = bank.experts, bank.experts + self.inside
-        rows, width = bank.each
-        if not down:
-            for j in range(self.inside):
-                part = slice(first + j, None, stride)
-                self.round_expert(weight.name, read_expert(weight, j * rows, rows), codes[part], scales[part], dual)
-            return
-        step = max(1, rows // self.inside)
-        for start in range(0, rows, step):
-            count = min(rows - start, step)
-            data = read_expert(weight, start, count)
-            for j in range(self.inside):
-                part = slice(start * stride + first + j, (start + count) * stride, stride)
-                self.round_expert(weight.name, data[:, j * width:(j + 1) * width], codes[part], scales[part])
-            del data
+    def piece(self, bank, dual, block, columns, start, count):
+        """A flat interval can begin and end between two experts of the same row."""
+        stride = bank.experts + self.inside
+        codes = np.empty((count, columns[0]), "i1")
+        scales = np.empty((count, columns[1]), "<f2")
+        pending = deque()
 
-    def round_expert(self, name, weight, codes, scales, dual=False):
+        def run(e):
+            offset = (e - start) % stride
+            return (start + offset) // stride, slice(offset, None, stride)
+
+        try:
+            for e in bank.order:
+                first, part = run(e)
+                n = len(codes[part])
+                if not n:
+                    continue
+                if len(pending) == self.threads:
+                    pending.popleft().result()
+                w = bank.weights[e]
+                x = bank.expert(e) if n == bank.each[0] else read_expert(w, first, n)
+                pending.append(self.pool.submit(self.round_expert, w.name, x, codes[part], scales[part], block, dual))
+                del x
+            if self.inside:
+                dense, down = self.dense[bank]
+                rows, width = bank.each
+                step = max(1, min(rows // self.inside, self.limit // (4 * dense.shape[1])))
+                if down:
+                    for low in range(start // stride, (start + count - 1) // stride + 1, step):
+                        high = min(low + step, (start + count - 1) // stride + 1)
+                        data = read_expert(dense, low, high - low)
+                        for j in range(self.inside):
+                            first, part = run(bank.experts + j)
+                            a, b = max(first, low), min(first + len(codes[part]), high)
+                            if a < b:
+                                take = slice(a - first, b - first)
+                                x = data[a-low:b-low, j*width:(j+1)*width]
+                                self.round_expert(dense.name, x, codes[part][take], scales[part][take], block)
+                else:
+                    for j in range(self.inside):
+                        first, part = run(bank.experts + j)
+                        if n := len(codes[part]):
+                            x = read_expert(dense, j * rows + first, n)
+                            self.round_expert(dense.name, x, codes[part], scales[part], block, dual)
+            while pending:
+                pending.popleft().result()
+        finally:
+            for work in pending:
+                if not work.cancel():
+                    work.exception()
+        return self.square.split(codes, scales) if dual else (codes, scales)
+
+    def round_expert(self, name, weight, codes, scales, block, dual=False):
         minimum = self.square.minimum if dual else LEAST_BLOCK_SCALE
-        step = max(1, RUN // weight.shape[1])
+        step = max(1, min(RUN, self.limit // 4) // weight.shape[1])
         for start in range(0, len(weight), step):
             part = slice(start, start + step)
             w = weight[part]
@@ -171,12 +217,14 @@ class Tables:
                 raise Unusable(f"{name} holds values that are not finite numbers.")
             if self.bits == 4:
                 with np.errstate(over="ignore", invalid="ignore"):
-                    scale = block_scales(w, self.block, "error", minimum)
+                    scale = block_scales(w, block, "error", minimum)
+            elif name in self.energy:
+                scale = calibrated_rows(w, self.energy[name], half=True)
             else:
-                scale = as_stored(row_scales(w.reshape(-1, self.block or w.shape[1]))).reshape(len(w), -1)
+                scale = as_stored(row_scales(w.reshape(-1, block or w.shape[1]))).reshape(len(w), -1)
                 scale = np.maximum(scale, minimum)
             if scale.max() > (self.square.maximum if dual else LARGEST_BLOCK_SCALE):
                 raise Refused(f"{name} holds values too large for 16 bit scales.")
             stored = scale.astype("<f2")
             scales[part] = stored
-            codes[part] = signed_codes(w, stored.astype("<f4"), self.bits, self.block)
+            codes[part] = signed_codes(w, stored.astype("<f4"), self.bits, block)

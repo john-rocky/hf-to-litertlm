@@ -11,7 +11,7 @@ import sys
 import threading
 from pathlib import Path
 
-from . import progress
+from . import progress, tiles
 from .errors import Refused
 
 PR_SET_PDEATHSIG = 1  # of linux/prctl.h: the signal that a process gets when the one that started it has ended
@@ -19,8 +19,27 @@ SPLIT = 64  # below this length read the graph only once, for all masks together
 
 
 def memory(c, longest):
-    """What one process holds for the longest prompt graph, in bytes, as an upper bound. For the 1,024 tokens of Qwen3.5-0.8B it was 1.2e9."""
-    return 32 * 8 * longest * c.channels
+    """Estimated bytes per proof worker, including the full attention if shortening is unsafe."""
+    from .lengths import Unsure, short_cache
+
+    prompt = 32 * 8 * longest * getattr(c, "channels", c.hidden)
+    slots = short_cache(c, longest).get(c.cache)
+    if slots is not None and not isinstance(slots, Unsure):
+        return prompt
+    # With 128 tokens, 2,048 slots and eight heads the peak was three float64
+    # arrays at exp: the scores, the shifted scores and their exponentials.
+    return prompt + 3 * 8 * longest * c.cache * c.heads
+
+
+def advice(c, longest):
+    """Leave the requested context on the file even when its proof may need the full cache."""
+    from .lengths import without_doubles
+
+    shorter = without_doubles(c).cache
+    if shorter < c.cache:
+        gb = memory(c, longest) / 1e9
+        return (f"Context {c.cache} matches another model size, so the graph check can take about ten times "
+                f"as long and need about {gb:.2g} GB per process. Use --context {shorter} for a shorter check.")
 
 
 def available():
@@ -37,7 +56,7 @@ def available():
 
 def workers(c, longest):
     """As many processes as there are cores, and memory for."""
-    count = cores(c, longest)
+    count = min(cores(c, longest), tiles.current.get().workers or 8)
     if count == 1 or (free := available()) is None:
         return count
     return max(1, min(count, 1 + int(free // memory(c, longest))))

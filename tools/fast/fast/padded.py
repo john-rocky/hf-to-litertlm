@@ -11,11 +11,11 @@ files spell out linear attention lose a tenth in a deep model.
 """
 import numpy as np
 
-from . import convolutions, progress
+from . import bailing, convolutions, progress, places
 from .half_products import LIMIT as HALF, mixed
 from .errors import Refused
 from .lengths import settled
-from .prove import HIDDEN, LIMIT, SMALL, Slots, cache, difference, keeping_history, matrix_order, prompt_tokens
+from .prove import HIDDEN, LIMIT, SMALL, Slots, difference, keeping_history, matrix_order, prompt_tokens
 from .reference import decoder
 from .simulate import half, random, run
 
@@ -31,7 +31,7 @@ def prove_padded(prompt, decode, config, weights, stand_in, kernels=None, limit=
     GPU computes the file that way (`rounded`). If the file asks for 32 bits, they only have to be numbers."""
     if single:
         _follow(prompt, decode, config, weights, stand_in, kernels, hidden, limit, False, front, old, real=1)
-    if config.mamba_heads:
+    if config.mamba_heads or config.places and (config.vectors_between or config.decode_input == "embeddings"):
         _follow(prompt, decode, config, weights, stand_in, kernels, hidden, limit, False, front, old, split=True)
     # Both runs compare with the same unrounded decoder on the same tokens.
     reference = []
@@ -65,9 +65,14 @@ def _follow(prompt, decode, c, weights, stand_in, kernels, hidden, limit, in_hal
     elif c.conv_layers:
         tokens[real - 1] = reserved or 0  # a new one has to go by the mask, also where a real token has that number
     vectors = weights("embed").take(tokens) if "tokens" in {*prompt.inputs, *decode.inputs} else random("embeddings", (count, c.input_width or c.hidden)) * SMALL
+    told = places.Trial(c, np.arange(start, start + count), np.arange(start, start + count), allowed, answers=1) if c.places else None
+    if told and (c.vectors_between or split):
+        told.pictures()
     where = f"{prompt.name} with {real} tokens, then {decode.name}{', in 16 bits' if in_half else ''}"
 
-    initial = Slots(c, None)
+    initial = Slots(c, None, split=bailing.split_cache(c, prompt))
+    if initial.split != bailing.split_cache(c, decode):
+        raise Refused("Prompt and decode must agree on the compressed cache layout.")
     running = c.linear_heads or c.mamba_heads
     fused = c.mamba_heads and prompt.inputs[c.states(c.conv_layers[0])[0]].shape[1] == 3
 
@@ -85,11 +90,19 @@ def _follow(prompt, decode, c, weights, stand_in, kernels, hidden, limit, in_hal
             "tokens": fill(tokens_of, pad),
             "embeddings": fill(vectors) if "tokens" not in signature.inputs else None,
         }
+        if told and "tokens" not in signature.inputs:  # behind the real tokens lie the numbers of an earlier picture
+            given["embeddings"] = fill(told.inputs(vectors))
+            given["embeddings"][filled:, -places.COLUMNS:] = 99.0
         names, inputs = {id(p): name for name, p in signature.inputs.items()}, []
         for port in signature.graph.inputs:
             name = names[id(port)]
             if name.startswith("kv_cache_"):
-                value = held[name] if held else initial.port(name, port, fused)()
+                if held:
+                    value = held[name]
+                elif name in c.place_ports:
+                    value = told.before(name) if told else np.zeros(port.shape)
+                else:
+                    value = initial.port(name, port, fused)()
             elif name == "mask":
                 value = mask if port.type == "BOOL" else np.where(mask, 0.0, HIDDEN_HALF if in_half else HIDDEN)
             else:
@@ -124,18 +137,25 @@ def _follow(prompt, decode, c, weights, stand_in, kernels, hidden, limit, in_hal
         first = one(prompt, 0, tokens, 1, None) if split else None
         held = one(prompt, int(split), tokens, real - int(split), first)
         found = one(decode, real, tokens, 1, {n: v for n, v in held.items() if n.startswith("kv_cache_")})
-    keys = lambda i, q: cache(f"kv_cache_k_{i}", (1, c.kv_heads, c.cache, c.head_dim))()[0]
-    values = lambda i: cache(f"kv_cache_v_{i}", (1, c.kv_heads, c.head_dim, c.cache))()[0].swapaxes(1, 2)
-    if c.kv_scales:
-        keys, values = initial.keys, initial.values
+    if told and c.decode_input == "embeddings":
+        # A reply reuses the first blank slot. Check both live prefixes, including the picture ends.
+        for outputs, length in ((held, real), (found, count)):
+            for name, axis in zip(c.place_ports, (2, 3), strict=True):
+                prefix = np.arange(start + length)
+                expected = told.behind(name, length)
+                if not np.array_equal(outputs[name].take(prefix, axis), expected.take(prefix, axis)):
+                    raise Refused(f"The picture positions in {name} are wrong after {length} tokens ({where}).")
+    keys, values = initial.keys, initial.values
     if reference:
         layers, scores = reference
     else:
-        places = np.arange(start, start + count)
-        h, handed = front.values(vectors, places) if front else (vectors, {})
+        at_places = np.arange(start, start + count)
+        h, handed = front.values(vectors, at_places) if front else (vectors, {})
+        if told:
+            handed.update(told.reference())
         progress.part(f"{decode.name}{', in 16 bits' if in_half else ''}, the plain decoder")
         hidden, outside = hidden if isinstance(hidden, tuple) else (hidden, None)
-        plain = decoder(c, weights, h, places, places, allowed, keys, values, hidden, outside,
+        plain = decoder(c, weights, h, at_places, at_places, allowed, keys, values, hidden, outside,
                         history=initial.history, last_only=True, proof=True, **handed)
         *layers, scores = progress.counted(keeping_history(plain, c, real), c.layers, "layer")
         if reference is not None:
@@ -150,10 +170,15 @@ def _follow(prompt, decode, c, weights, stand_in, kernels, hidden, limit, in_hal
             for kind, expected in zip("kv", layers[i][3] if c.parallel_attention else layers[i], strict=True):
                 name = f"kv_cache_{kind}_{i}"
                 first = (keys(i, None) if kind == "k" else values(i))[:, :start]
+                if initial.split:
+                    first = bailing.cache_piece(c, kind, first)
+                    expected = bailing.cache_piece(c, kind, expected)
                 first = half(first) if in_half and not c.kv_scales else first
-                if not c.kv_scales and mixed(prompt.graph) and not prompt.graph.model.copy_casts:
-                    first = first.astype("f4")
-                for outputs, at in ((held, real), (found, count)):
+                # A cache-only prompt can omit the only half-width projection.
+                # Each mixed call converts its incoming cache to float32.
+                for signature, outputs, at in ((prompt, held, real), (decode, found, count)):
+                    if not c.kv_scales and mixed(signature.graph) and not signature.graph.model.copy_casts:
+                        first = first.astype("f4")
                     state = outputs[name][0]
                     if kind == "v":
                         state = state.swapaxes(1, 2)

@@ -14,14 +14,15 @@ from types import SimpleNamespace
 
 import numpy as np
 
+from . import tiles
 from .check import tell_lines
-from .check_expert_weights import placement, tables_by_layer
-from .check_file import File, tables
+from .check_expert_weights import placement, tables_by_layer, UnsupportedRouter
+from .check_file import File, Line, tables
 from .check_judge import DRAWS, Dispute, hard_fault, judge
-from .check_logits import ROUNDING, Comparison, slots_first
+from .cache_layout import slots_first
+from .check_logits import LIMIT, ROUNDING, Comparison, Question
 from .check_run import RUNNING, look_up, multiply
 from .check_ties import Branches, boundaries
-from .expert_inputs import correction
 from .grouped_experts import fixed_shares, grouped, with_dense
 from .product_places import product_rows
 from .reference import ACTIVATIONS, before_a_text, decoder
@@ -46,9 +47,14 @@ class AgainstTheOriginal(Comparison):
                 boundaries(program, required=True)
         from .check_cache import balanced
         self.original = balanced(file, original, cache=True)
+        if 0 < original.config.window < self.size:
+            self.decode_positions.add(original.config.window)
 
     def run(self):
-        logits, control = super().run()
+        try:
+            logits, control = super().run()
+        except UnsupportedRouter as why:
+            return Line(False, str(why)), Line(False, "not run")
         if hasattr(self, "questions"):
             for q in [*self.questions, self.wrong]:
                 q.disputes.clear()
@@ -59,6 +65,16 @@ class AgainstTheOriginal(Comparison):
             return logits, control
         return logits._replace(details=logits.details | {"angles_of_the_plain_decoder": "32 bits, as in the graph"}), control
 
+    def _compare(self):
+        super()._compare()
+        # A recurrent gate can nearly silence the changed projection on the last token.
+        # Try the same fault at the other decode positions before lowering the limit.
+        if self.original.config.linear_heads and max(self.wrong.gaps.values()) <= LIMIT:
+            extra = [Question(self.wrong.program, at, wrong=True) for at in sorted({0, self.size // 2} - {self.wrong.start})]
+            if extra:
+                self._ask(extra)
+                self.wrong = max([self.wrong, *extra], key=lambda q: max(q.gaps.values()))
+
     def _branches(self):
         return ReferenceBranches(self.size) if self.original.config.mixture else super()._branches()
 
@@ -67,9 +83,11 @@ class AgainstTheOriginal(Comparison):
         so that one changes nothing for the others."""
         positions, wanted = self._positions()
         size, n, programs = self.size, len(positions), self.programs[self.new]
-        self.orders = {}
+        self.orders, self.lowest = {}, 0.
         with ThreadPoolExecutor(self.threads) as pool:
-            numbers = Numbers(self.new, self.original, pool, wanted, cpu=False)
+            from .check_lift import without_lift
+
+            numbers = Numbers(without_lift(self.new), self.original, pool, wanted, cpu=False)
             c = numbers.original.config
             if c.mixture:
                 numbers.remember = self.branches.remember
@@ -87,6 +105,9 @@ class AgainstTheOriginal(Comparison):
             for part, x in zip("kv", pair):
                 name = f"kv_cache_{part}_{layer}"
                 shape = slots_first(np.empty(programs["decode"].port(name)[1], "?"), programs["decode"].slots, name, self.new).shape[1:]
+                if c.query_rank and shape[-1] != c.head_dim:
+                    from .bailing import cache_piece
+                    x = cache_piece(c, part, x)
                 if c.kv_scales:
                     from .kv_cache import codes
                     x = codes(x, c.kv_scales[layer][part == "v"])
@@ -107,7 +128,15 @@ class AgainstTheOriginal(Comparison):
         size, programs = self.size, self.programs[self.new]
         ends = {at + programs[name].count - 1 for at, name in self.places if "logits" in programs[name].outputs}
         positions = np.array([*range(size), *([self.last] if self.last >= size else [])])
-        return positions, sorted({0, size // 2, size - 1} | ends) + list(range(size, len(positions)))
+        return positions, sorted(self.decode_positions | ends) + list(range(size, len(positions)))
+
+    def _lowest_score(self):
+        # Measure the same text with the plain decoder in every form. The GPU
+        # mask check sees only some kernels and none at all with two products.
+        return self.lowest
+
+    def _observe(self, best):
+        self.lowest = min(self.lowest, float(best.min()))
 
     def _decode(self, numbers, positions, wide, observe=None):
         c, n = numbers.original.config, len(positions)
@@ -133,7 +162,8 @@ class AgainstTheOriginal(Comparison):
             ends = numbers.ends if wide else self._ends(n)
         return decoder(c, numbers, copies(h) if wide else h, positions, np.arange(n), np.tri(n, dtype="?"),
                        None if wide else empty, None if wide else empty, in_32_bits=not wide or bool(c.parts),
-                       history=history if wide else initial, ends=ends, stand=positions, observe=observe)
+                       history=history if wide else initial, ends=ends, stand=positions, observe=observe,
+                       on_best=None if wide else self._observe)
 
     def _judge(self, limit):
         immediate = hard_fault(self, limit)
@@ -176,17 +206,25 @@ class AgainstTheOriginal(Comparison):
 
     def _ends(self, tokens):
         """Behind how many tokens a question begins or ends: there the matrices of the heads are kept."""
-        spans = [(at, self.programs[self.new][name].count) for at, name in self.places] + [(at, 1) for at in (0, self.size // 2, self.size - 1)]
+        spans = [(at, self.programs[self.new][name].count) for at, name in self.places] + [(at, 1) for at in self.decode_positions]
         return {p for at, count in spans for p in (at, at + count)} | {tokens}
 
 
 class ReferenceBranches(Branches):
     """Use one rounded router input as in copied graphs, and compare the independent mixture numerically."""
 
-    def remember(self, layer, x, result):
+    def remember(self, layer, x, result, gate):
         question = SimpleNamespace(start=0, filled=len(x), writes=True)
+        if gate is not None:
+            self.gate(question, layer, gate[None])
         for side, values in (("input", x), ("output", result)):
             self.rows(question, layer, side, values[None])
+
+    def gate(self, question, layer, score):
+        old = super().gate(question, layer, score)
+        name = f"gate_{layer}"
+        if not self.writing and ROUNDING < question.gaps[name] < np.inf:
+            question.disputes[name] = Dispute(*(rows[0, :question.filled].copy() for rows in (old, score)), self.gate_sizes[layer])
 
     def input(self, question, layer, value):
         old = super().input(question, layer, value)
@@ -220,11 +258,20 @@ class Numbers:
     def __init__(self, file, original, pool, wanted, *, cpu=True):
         self.cpu = cpu
         self.file, self.table = file, tables(file)[0]
-        self.experts = tables_by_layer(file.decoder, "decode") if original.config.mixture else {}
+        self.experts = tables_by_layer(file.decoder, "decode", rebuild=True, mixture=original.config.mixture) if original.config.mixture else {}
+        if self.experts and original.config.blocks:
+            from .errors import Refused
+            from .expert_bias import same
+            from .expert_inputs import correction
+
+            # Run at the stored origin so a broken FP32 tie does not change all later layers.
+            for layer, parts in self.experts.items():
+                if not same(correction(original, layer), parts["up"].bias):
+                    raise Refused("The scheduled router has a different expert correction.")
         if original.config.mixture:
             original = replace(original, config=placement(original.config, self.experts))
         self.original, self.pool, self.wanted = original, pool, wanted
-        self.parts = {name: (stack, first, rows) for name, stack, first, rows in product_rows(file.decoder, original, original.config)}
+        self.parts = {name: (stack, first, rows) for name, stack, first, rows in product_rows(file.decoder, original, original.config, self.experts)}
         self.input, self.products = None, {}
         self.remember = self.orders = None
 
@@ -246,19 +293,19 @@ class Numbers:
         # A router's dot products must have the same size for a prefill and for one token.
         scores = Part(self, layer + ".expert_router", router=True).times(x)
         tables = self.experts[int(layer)]
-        bias = correction(self.original, layer) if c.blocks else tables["up"].bias
-        gate = self(layer + ".shared_gate").times(x) if tables["up"].gated else None
+        bias = tables["up"].bias
+        gate = self(layer + ".shared_gate").times(x) if int(layer) in c.gated_shared else None
 
         def remember(order):
             self.orders[int(layer)] = order.copy()
 
         result = grouped(x, scores, c.mixture, ACTIVATIONS[c.activation], lambda part, e: tables[part].floats(e),
                          self.pool, bias, stored=True, shared_gate=gate, exact=bool(c.blocks), remember=remember if self.orders is not None else None)
-        if c.blocks:
-            for table in tables.values():
+        for table in tables.values():
+            if c.blocks or table.codes.nbytes > tiles.current.get().bytes:
                 table.release(self.file)
         if self.remember:
-            self.remember(int(layer), x, result)
+            self.remember(int(layer), x, result, gate)
         return result
 
     def product(self, m, x, router=False):
@@ -278,7 +325,8 @@ class Part:
     """Some rows of the matrices that lie at one place of the graph, such as q in a matrix that holds q, k and v."""
 
     def __init__(self, numbers, name, router=False):
-        self.router = router
+        layer, _, role = name.rpartition(".")
+        self.router = router or role == "shared_gate" and numbers.experts[int(layer)]["up"].with_gate
         self.numbers, (self.stack, self.first, self.rows) = numbers, numbers.parts[name]
         self.only = numbers.wanted if name == "head" else None  # the reference asks for the scores behind every token
 
@@ -351,7 +399,7 @@ class Wide(Numbers):
 
     def mixture(self, layer, x):
         # The decoder pauses before calling the experts. A router fault can stop it here.
-        self.layer, self.router, self.result = layer, x, None
+        self.layer, self.router, self.gate, self.result = layer, x, None, None
         return self.finish
 
     def finish(self):
@@ -368,10 +416,12 @@ class Wide(Numbers):
         tables, m = self.experts[int(layer)], c.mixture
         order = self.orders[int(layer)]
         scores = self(layer + ".expert_router").times(x)
-        bias = correction(self.original, layer) if c.blocks else tables["up"].bias
+        bias = tables["up"].bias
         shares = [fixed_shares(row, order, m, bias, bool(c.blocks)) for row in scores]
+        if int(layer) in c.gated_shared:
+            self.gate = self(layer + ".shared_gate").times(x)
         if m.inside:
-            gates = self(layer + ".shared_gate").times(x) if tables["up"].gated else [None] * len(x)
+            gates = [None] * len(x) if self.gate is None else self.gate
             parts = [with_dense(order, s, m, g) for s, g in zip(shares, gates)]
             order, shares = parts[0][0], [s for _, s in parts]
         shares = np.stack(shares)
@@ -401,15 +451,19 @@ class Wide(Numbers):
 
 def with_file_vectors(original, path):
     """The plain decoder needs the learned norms too."""
-    from .read_lm import read
+    from .read_lm import named_rows, read
+    from .recurrent import ProofError
 
-    matrices = read(path).matrices
-    return replace(original, vectors={name: matrices[name] for name in original.vectors})
+    try:
+        rows = read(path, original=original).matrices
+    except ProofError:  # the reader finds the numbers of these kinds only by their names
+        rows = named_rows(path, original.vectors)
+    return replace(original, vectors={name: rows[name] for name in original.vectors})
 
 
 def main(path, folder, context, threads, tuned=""):
     from . import spread
-    from .read_hf import read_model
+    from .check_checkpoint import original as read_model
 
     file = File(path)
     original = read_model(Path(folder), int(context), file.passes)

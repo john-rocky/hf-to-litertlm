@@ -31,7 +31,7 @@ def room_of(path, details=None, template=None):
     from litert_lm_builder.runtime.proto.llm_metadata_pb2 import LlmMetadata
 
     from .check_file import File
-    from .reply_channels import stored_marks
+    from .reply_channels import stored_marks, stored_prompt_end
 
     try:
         file = File(path)
@@ -53,6 +53,8 @@ def room_of(path, details=None, template=None):
             raise Unusable(BAD_TEMPLATE) from None
     if details is not None and meta.jinja_prompt_template:
         details["embedded_template"] = hashlib.sha256(meta.jinja_prompt_template.encode()).hexdigest()
+        if not template and stored_prompt_end(meta):
+            details["past"] = "author"
     return room
 
 
@@ -81,7 +83,7 @@ def chat_error(error, row, turn):
     raise Unusable(f"Cannot write {where}. {BAD_CHAT}") from None
 
 
-def answer(engine, conversation, row, room, tokens, expected=None, named=False):
+def answer(engine, conversation, row, room, tokens, expected=None, named=False, replay=False):
     from litert_lm import LiteRtLmError
 
     replies, used = [], 0
@@ -92,9 +94,11 @@ def answer(engine, conversation, row, room, tokens, expected=None, named=False):
                 if turn:
                     # On a live conversation the runtime renders just the new input.
                     text = chat.render_message_to_string(user)
-                    limit = follow_up(row, turn, text, used + len(engine.tokenize(text)), room, tokens)
+                    sent = len(engine.tokenize(text))
+                    limit = follow_up(row, turn, text, used + sent, room, tokens)
                 else:
                     text, prompt = fit(engine, chat, user)
+                    sent = prompt["prompt_tokens"]
                     plan = planned(row, text, prompt, room, tokens)
                     if expected is not None and plan != expected:
                         raise Unusable(f"The prompt or budget changed for {row['id']} after planning.")
@@ -114,13 +118,20 @@ def answer(engine, conversation, row, room, tokens, expected=None, named=False):
                 break
             info = chat.get_benchmark_info()
             if "messages" in row:
-                used += info.last_prefill_token_count + info.last_decode_token_count
+                # A refill can replace the last benchmark prefill and already
+                # include the answer. Prefer the completed session's position.
+                if replay and hasattr(chat, "get_token_count"):
+                    used = chat.get_token_count()
+                else:
+                    # On bindings without a position, estimate from the input
+                    # actually sent and the decode, never the refill plus decode.
+                    used += (sent if replay else info.last_prefill_token_count) + info.last_decode_token_count
             replies.append(decoded(reply, info.last_decode_token_count, limit, named))
     return plan | finish(replies)
 
 
 def decoded(reply, count, limit, named):
-    thought = "\n".join(reply.channels.values())
+    thought = "\n".join(value for name, value in reply.channels.items() if name != "prompt_end" or value)
     text = str(reply.contents)
     calls = [call.name for call in reply.tool_calls]
     # LiteRT-LM 0.21 counts the stop token and says "stop" for both ways to reach the output limit.
@@ -154,6 +165,7 @@ def main(path, cache):
         room = room_of(path, details, settings["chat_template"])
         named = details.get("named_channels", False)
         think = ask_mode(settings["think"], named, details.get("thinking_switch"))
+        replay = details.get("past") == "author"
         with lm.Engine(path, backend=where, max_num_tokens=room, enable_benchmark=True, **more) as engine:
             override = settings["chat_template"]
             if override is not None:
@@ -164,8 +176,8 @@ def main(path, cache):
                     sampler_config=lm.SamplerConfig(top_k=1, top_p=1.0, temperature=0.0, seed=1),
                     **thinking_options(lm, think),
                     chat_template=override,
-                    # A thought that comes although thinking is off ends the message with an error when the runtime takes it out of its cache.
-                    filter_channel_content_from_kv_cache=False,
+                    # The older files can stop after a thought. A prompt_end channel needs the filter.
+                    filter_channel_content_from_kv_cache=replay,
                     automatic_tool_calling=False,  # keep the model's calls without starting a second round
                 )
 
@@ -182,7 +194,7 @@ def main(path, cache):
                 raise Unusable(advice) from None
             say({**details, "ready": plan, "dated": has_date, **digests(rows)})
             for index in sys.stdin:
-                say(answer(engine, conversation, rows[int(index)], room, settings["tokens"], plan[int(index)], named))
+                say(answer(engine, conversation, rows[int(index)], room, settings["tokens"], plan[int(index)], named, replay))
     except (Refused, Unusable) as why:
         say({"unusable": str(why)})
 

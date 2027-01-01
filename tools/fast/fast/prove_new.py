@@ -4,17 +4,28 @@ from dataclasses import replace
 
 import numpy as np
 
-from . import accounted, half_products, progress
+from . import accounted, half_products, progress, gate
 from .container import Source
 from .errors import Refused
 from .graph import WEIGHT
 from .old_graph import Model
 from .operators import PASS
 from .pack import JOINED
-from .plain_experts import prove_choices, stand_ins
-from .prove import LIMIT
+from .plain_experts import Joined, prove_choices, stand_ins
+from .prove import LIMIT, Weights
 from .read_lm import prove_model
 from .simulate import Stacked
+
+
+class ExpertWeights(Weights):
+    """Random numbers for a decoder with experts. A dense part beside them and several chosen experts all add to the same hidden state, so each adds less."""
+
+    def quiet(self, config):
+        found = super().quiet(config)
+        for layer in config.expert_layers:
+            name = f"{layer}.down"
+            found.low[name] = found.low.get(name, 1.) * 0.5
+        return found
 
 
 def stand_in_by_name(weights):
@@ -24,11 +35,19 @@ def stand_in_by_name(weights):
         if not tensor.name.startswith(WEIGHT):
             return None
         name = tensor.name[len(WEIGHT) :]
+        if name == "embed" and getattr(weights, "lookup_power", 0):
+            return weights.lookup()
         layer, _, role = name.rpartition(".")
         if name in weights.shapes and role.startswith("expert_"):
+            if role == "expert_router" and tensor.shape[0] == weights.shapes[name][0] + 4:
+                return Joined(weights(name), weights(f"{layer}.shared_gate"))
             return weights(name)
+        if role == "shared_gate":
+            return gate.stand_in(weights(name), tensor.shape)
         if name in ("cos", "sin"):
             return weights(name)  # a row for every position, also where the proof has a short cache
+        if role == "positive_rate":
+            return -weights(f"{layer}.rate").reshape(tensor.shape)
         if role == "a_log" and name not in weights.shapes:
             return np.log(-weights(f"{layer}.rate")).astype("f4").astype("f8")
         if role == "fade":
@@ -57,12 +76,20 @@ def as_the_graph_holds_it(config):
 
 def prove_graph(graph, config, weights, limit=LIMIT, front=None, rounded=True):
     """Shows that every signature of the graph `graph` (bytes) computes the decoder of `config`."""
+    if getattr(config, "inkling", False):
+        from .inkling_proof import prove
+        progress.step("comparing the new graph with the Inkling reference")
+        return prove(graph, config, weights)
     if config.parts:
         from .pass_proof import prove
         progress.step("comparing the new graph with a plain decoder")
         return prove(graph, config, weights)
     source, config = Source(graph), as_the_graph_holds_it(config)
-    accounted.check(Model(source), front)
+    if getattr(config, "hybrid", None):
+        from .hybrid_proof import prove
+
+        return prove(Model(source), config, weights)
+    accounted.check(Model(source), front, config=config)
     progress.step("comparing the new graph with a plain decoder")
     front = front and front.of_new(Model(source))
     if config.blocks:
@@ -73,6 +100,8 @@ def prove_graph(graph, config, weights, limit=LIMIT, front=None, rounded=True):
                 stand_in(weights, name)
     if config.conv_layers and not config.mamba_heads:
         weights = weights.quiet(config)
+    if config.mixture and config.mixture.total:
+        config = replace(config, mixture=replace(config.mixture, total=float(np.float32(config.mixture.total))))
     stand_ins(config, weights)
     mixed = half_products.mixed(Model(source).signature("decode").graph, config)
     prove_choices(Model(source), config, weights, stand_in_by_name(weights), LIMIT if mixed else limit)

@@ -26,7 +26,7 @@ First the original writes: texts of its own, answers to requests in 18 languages
 
 After a stop, repeat the same command, and keep the `.tune` files beside the output until the checks finish. `--no-test` leaves out the checks that take long for a large model.
 
-`tune` refuses three kinds of files: those of Dory 2.0, those of models whose experts have two matrices instead of three, such as Nemotron-H, and those with an 8-bit matrix in a layer. Write the last kind again with [`--long-outputs 4`](EXPERTS.md#matrices-that-keep-8-bits).
+`tune` refuses some files: among others those written with `--kv-cache int8`, those of Dory 2.0, those of models whose experts have two matrices instead of three, such as Nemotron-H, and those with an 8-bit matrix in a layer. Write the last kind again with [`--long-outputs 4`](EXPERTS.md#matrices-that-keep-8-bits). That does not help where `model` printed `Kept 8 bits for gate and up`.
 
 What it gave with [G9v3-3B](https://huggingface.co/ai9stars/G9v3-3B), in 1,000 short calculations (LiteRT-LM 0.21.0, NVIDIA RTX PRO 6000):
 

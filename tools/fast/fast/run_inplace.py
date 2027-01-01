@@ -146,6 +146,7 @@ def same_states(old, new, threads=4, turned=()):
         "graphs": [x["signature"] for x in a],
         "outputs_compared": sum(len(x["outputs"]) for x in a),
         "positions": a[-1]["end"],
+        "position_range": [0, max(x["end"] for x in a) - 1],
         "all_finite": all(x["finite"] for x in a),
         "inputs_with_random_numbers": a[-1]["made_up"],
         "passed": True,
@@ -211,7 +212,8 @@ def answer_all(path, threads, tell):
 
     with tempfile.TemporaryDirectory(prefix="fast-answers-") as cache, lm.Engine(path, backend=lm.Backend.CPU(thread_count=threads), max_num_tokens=room, cache_dir=cache, enable_ynnpack=False, enable_benchmark=True) as engine:
         for question in (*QUESTIONS, LONG):
-            with engine.create_conversation(sampler_config=greedy, extra_context={"enable_thinking": False}) as chat:
+            with engine.create_conversation(sampler_config=greedy, extra_context={"enable_thinking": False},
+                                            filter_channel_content_from_kv_cache=False) as chat:
                 reply = chat.send_message({"role": "user", "content": [{"type": "text", "text": question}]}, max_output_tokens=64)
                 prompts.append(chat.get_benchmark_info().last_prefill_token_count)  # with all that the template of the file puts around the question
             tell({"question": question[:60], "tokens": len(engine.tokenize(question)), "prompt": prompts[-1], "answer": str(getattr(reply, "contents", reply))})
@@ -238,6 +240,7 @@ def same_answers(old, new, threads=4):
         "what": f"greedy answers of the released runtime on a CPU, at most 64 tokens each, letter by letter, and the scores of a sentence behind {many}{through}, bit by bit{how}; the graphs that ran give the same, and the comparison of the numbers speaks for all graphs",
         "threads": used,
         "answers": [x["answer"] for x in texts],
+        "backend": "cpu", "old_backend": "cpu",
         "longest_question": max(x["tokens"] for x in texts),
         "prompts": [x["prompt"] for x in lines],
         "graphs_with_a_text_of_their_own": graphs,
@@ -285,7 +288,7 @@ def _run_both(old, new, threads, turned, gpu_only=False):
     except NoSuchOperator as why:
         states = {"what": str(why), "passed": None}
     if gpu_only:
-        answers = {"what": "Only a GPU may run this file. The CPU answer check was skipped.", "passed": None}
+        answers = {"backend": "cpu", "what": "Only a GPU may run this file. The CPU answer check was skipped.", "passed": None}
         return {"states": states, "answers": answers, "passed": True}
     progress.step("the check answers: the released runtime answers with both files on this CPU", progress.BY_SIZE)
     sizes, slots = sizes_of(new)

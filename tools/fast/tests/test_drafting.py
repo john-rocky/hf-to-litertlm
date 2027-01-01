@@ -29,6 +29,27 @@ class DraftCommand(LocalDraftCase):
         cls.trial = draft(cls.folder, cls.old, cls.drafter, cls.random, "--json", cls.random_report)
         cls.failed = cls.folder / "random.failed.litertlm"
 
+    def test_recovery_steps(self):
+        from fast import prove_hand_out, qwen_eye, read_lm
+        from fast.errors import Refused
+
+        with patch.object(read_lm, "expected", return_value=(1, 3)), self.assertRaisesRegex(Refused, "Rebuild OLD.*retry .draft"):
+            read_lm.read(self.old)
+        table = SimpleNamespace(signature_names=["decode_embedder"], signature=lambda name: SimpleNamespace(outputs={"embeddings": SimpleNamespace(shape=(1, 1, 64))}))
+        with self.assertRaisesRegex(Refused, "Rebuild OLD.*--pictures.*retry .draft"):
+            prove_hand_out.check_width(table, 68)
+        output = {"embeddings": SimpleNamespace(shape=(1, 1, 64))}
+        for names, right in ((["embedder"], True), (["prefill_embedder_4", "decode_embedder"], True), (["one", "other"], False)):
+            with self.subTest(names=names):
+                table = SimpleNamespace(signature_names=names, signature=lambda name: SimpleNamespace(outputs=output if name in ("embedder", "decode_embedder") else {}))
+                if right:
+                    prove_hand_out.check_width(table, 64)
+                else:
+                    with self.assertRaisesRegex(Refused, "one signature"):
+                        prove_hand_out.check_width(table, 64)
+        with self.assertRaisesRegex(Refused, "new_field.*omit --pictures"):
+            qwen_eye.known({"new_field": True}, "patch_size")
+
     def test_warning_needs_a_real_gpu(self):
         message = "look at   No GPU has opened the new file. Before you share it, ask it a question on the GPU that it is for."
         for path, software, warn in ((None, True, True), (None, False, False), ("cpu", None, False)):
@@ -99,8 +120,9 @@ class DraftCommand(LocalDraftCase):
         report = json.loads(self.random_report.read_text())
         self.assertEqual(set(report), {
             "command", "tool", "versions", "drafter", "input", "drafts", "form", "prompt_lengths",
-            "meant_for", "range", "proof", "output", "changed", "test", "exit", "seconds", "peak_memory_bytes",
+            "meant_for", "range", "proof", "output", "changed", "test", "coverage", "exit", "seconds", "peak_memory_bytes",
         })
+        self.assertIn("\n".join(report["coverage"]["lines"]), self.trial.stdout)
         self.assertEqual(report["command"], [
             str(TOOL), "draft", str(self.old), str(self.drafter), str(self.random), "--threads", "1",
             "--json", str(self.random_report),

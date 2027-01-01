@@ -459,14 +459,14 @@ class Head(unittest.TestCase):
         (d / read_hf.INDEX).write_text(json.dumps({"weight_map": index}))
         raw = (d / read_hf.ONE).read_bytes()
         (d / read_hf.ONE).unlink()
-        source = find_model.Source(d, "owner/model", "revision", sizes=dict.fromkeys([read_hf.INDEX, *index.values()], len(raw)))
+        length = int.from_bytes(raw[:8], "little")
+        data = json.dumps({name: json.loads(raw[8 : 8 + length])[self.name]}).encode()
+        shard = len(data).to_bytes(8, "little") + data + raw[8 + length :]
+        source = find_model.Source(d, "owner/model", "revision", sizes=dict.fromkeys([read_hf.INDEX, *index.values()], len(raw)) | {path.name: len(shard)})
 
         def fetch(repo, revision, files):
             self.assertEqual(files, [path.name])
-            length = int.from_bytes(raw[:8], "little")
-            header = json.loads(raw[8 : 8 + length])
-            data = json.dumps({name: header[self.name]}).encode()
-            path.write_bytes(len(data).to_bytes(8, "little") + data + raw[8 + length :])
+            path.write_bytes(shard)
 
         with mock.patch.object(find_model, "ask_server", return_value=source), mock.patch.object(find_model, "download", fetch):
             weight = read_hf.read_head(find_model.find_model("owner/model"), self.values.shape)

@@ -28,6 +28,13 @@ def with_numbers_of(folder, path, context=256):
     """The model in `folder`, but with every matrix as `path` holds it. A checkpoint could not always hold these numbers: where a cache is
     compressed, rounding came after the expansion of keys and values had gone into the queries and the output."""
     model, file = read_model(folder, context), File(path)
+    if getattr(model.config, "hybrid", None):
+        from fast.hybrid_proof import opened, stored, unpack
+
+        matrices = stored(opened(path), model.weights | model.vectors)
+        for name, weight in model.weights.items():
+            model.weights[name] = Held(weight, unpack(matrices[name]))
+        return model
     held = {"embed": look_up(tables(file)[0], np.arange(model.config.vocab))}
     for name, stack, first, rows in product_rows(file.decoder, model, model.config):
         held[name] = np.concatenate([m.floats(0, m.rows) for m in stack])[first:first + rows]

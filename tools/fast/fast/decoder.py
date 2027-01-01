@@ -8,12 +8,15 @@ from dataclasses import replace
 
 import numpy as np
 
-from . import basis, convolutions, delta_block, half_products, mamba_step, moe_layer
-from .graph import BOOL, FLOAT32, INT32, OP, Model, frequencies
+from . import (basis, convolutions, delta_block, half_products, mamba_step, moe_layer, awake,
+               head_gate, latent, places, kimi_delta, sinks)
+from .decoder_shapes import known
+from .graph import BOOL, FLOAT32, INT32, OP, Model
+from .decoder_limits import close_rotations, stretched_layers
 from .operators import HIDDEN_16, activated, cache_update, cut, heads_first, heads_last, layer_norm, live_range, mask_heads, mask_rows, own_frequencies
 from .operators import qkv_norm_rope, rms_norm, rope, runtime_bmm, sdpa, swiglu, turned_width
 from .parts import forms_of
-from .rotation import partial
+from .rotation import partial, waves_of_slots
 
 STILL = [1.0, 0.0, 0.0, 0.0]  # a number that does not turn: once itself, and nothing of its partner. A GPU keeps its numbers in groups of four
 
@@ -21,7 +24,12 @@ STILL = [1.0, 0.0, 0.0, 0.0]  # a number that does not turn: once itself, and no
 def write_graph(config, form="published", lengths=(1024, 256, 64, 16, 4, 1), front=None, experts=None):
     """`form` says how the parts of the graph are written: a name, or a dictionary as in parts.py. `front` holds the operators of an old graph that
     stand in front of its layers (front.py), for a Config that speaks of them."""
+    if getattr(config, "inkling", False):
+        from .inkling_graph import write
+        return write(config, lengths)
     prompt, decode = forms_of(form)
+    if close_rotations(config):
+        prompt, decode = replace(prompt, rotation="written"), replace(decode, rotation="written")
     if config.blocks and decode.experts == "with_dense":
         from .forms import pack_dense
         config = pack_dense(config, copying=experts is not None)
@@ -35,6 +43,15 @@ def write_graph(config, form="published", lengths=(1024, 256, 64, 16, 4, 1), fro
         raise ValueError("experts without a gate need relu2")
     if config.expert_layers and config.mixture is None and experts is None:
         raise ValueError("expert layers need a mixture or expert graphs to copy")
+    if decode.router == "with_gate" and config.expert_layers and not set(config.expert_layers) <= set(config.gated_shared) & set(config.shared_layers):
+        raise ValueError("router.with_gate needs a gated dense part in every expert layer")
+    result = build(config, lengths, front, experts, prompt, decode)
+    if prompt.awake == "awake" and config.expert_layers and max(lengths) >= awake.MIN_TOKENS:
+        awake.compare(build(config, lengths, front, experts, replace(prompt, awake="off"), decode), result)
+    return result
+
+
+def build(config, lengths, front, experts, prompt, decode):
     model = Model()
     if config.kv_balance:
         model.schema.description = config.kv_balance
@@ -42,50 +59,11 @@ def write_graph(config, form="published", lengths=(1024, 256, 64, 16, 4, 1), fro
     for call in calls:  # all signatures are declared by now, so the bodies of their operators come behind them
         call.experts = experts
         call.build()
-        if decode.products == "fp16":
-            half_products.insert_casts(call.g, config)
+        kimi = getattr(decode, "kimi_products", None) == "fp16"
+        if decode.products == "fp16" or kimi:
+            half_products.insert_casts(call.g, config, kimi=kimi, standard=decode.products == "fp16")
         model.signature(call.g, call.inputs, call.outputs)
     return model.serialize()
-
-
-def known(config, lengths, decode, front=None):
-    """Raises a ValueError where it is not known how such a decoder is written."""
-    if not lengths or min(lengths) < 1 or len(set(lengths)) < len(lengths):
-        raise ValueError(f"lengths must hold every prompt length once, and none below 1, but it is {list(lengths)}")
-    if max(lengths) > config.cache:
-        raise ValueError(f"a prompt of {max(lengths)} tokens does not fit into a cache of {config.cache}")
-    if config.parts:
-        return
-    if config.norms_behind and config.norm_groups > 1:
-        raise ValueError("no model with norms behind its layers and norms over groups of channels is known, so it is not known how they work together")
-    if config.centered_norms and (config.norm_groups > 1 or config.mean_by_sum):
-        raise ValueError("no model whose norms take the mean away and run over groups of channels, or add up their squares without a mean, is known")
-    if config.side_by_side and config.norms_behind:
-        raise ValueError("no model with norms behind its layers whose attention and feed-forward part work side by side is known")
-    if config.tables and config.frequency_layers:
-        raise ValueError("the file holds one table of the rotation, but not all layers turn alike")
-    if config.tables and config.cache % 2:  # see waves_of_slots
-        raise ValueError(f"the file holds a table of the rotation with as many rows as its cache, and {config.cache} only holds the place of another length")
-    if decode.attention == "rows" and config.kv_heads == 1:
-        raise ValueError("attention: rows needs more than one key head: only a mask with a part for each of them tells a GPU that the rows are no tokens")
-    if (config.input_width or config.given_rotation or config.vectors_between) and front is None:
-        raise ValueError("the layers of this model take what operators in front of them make, and those have to come from an old graph")
-    turn = {turned_width(config), turned_width(config, stretched=True)}
-    if any(n % 8 for n in (config.head_dim, *turn)):
-        raise ValueError(f"a GPU turns the numbers of a head in groups of eight, and a head of this model has {config.head_dim}, "
-                         f"of which {' or '.join(map(str, sorted(turn)))} turn")
-
-
-def stretched_layers(c):
-    """The layers that turn by frequencies which are not 1 / theta^(2 i / D), as models with a stretched context have them. The operators
-    that rotate on a GPU are told theta alone, so these layers get cosine and sine in another way."""
-    if c.given_rotation:
-        return set(range(c.layers))
-    if not c.frequencies:
-        return set()
-    if c.rope_gain == 1 and turned_width(c, stretched=True) == turned_width(c) and np.allclose(c.frequencies, frequencies(c.max_timescale, turned_width(c)), rtol=1e-6, atol=0):
-        return set()  # a table that a file holds may differ from the formula in the last digit of 32 bits
-    return set(c.frequency_layers or range(c.layers))
 
 
 class Call:
@@ -94,16 +72,16 @@ class Call:
     Letters in the shapes: T tokens, N hidden size, H query heads, J key heads, D numbers a head, C slots in the cache."""
 
     def __init__(self, graph, config, form, tokens=None, front=None):
-        self.g, self.c, self.form, self.decode, self.t, self.front = graph, config, form, tokens is None, tokens or 1, front
+        self.g, self.c, self.form, self.decode, self.t, self.front, self.padded_cache = graph, config, form, tokens is None, tokens or 1, front, False
+        if config.sinks and form.attention != "written":
+            self.form = replace(form, attention="two_products")
         self.short = bool(config.blocks and self.decode and form.steps == "short")
         self.inputs, self.outputs, self.allowed, self.transformed = {}, {}, {}, {}
-        self.stretched_layers = stretched_layers(config)
+        self.told = bool(config.places) and not self.decode and form.input != "tokens"  # each token of a prompt brings where it stands
         self.partial = partial(config.frequencies) if config.frequency_layers and config.rope_gain == 1 and form.rotation != "written" else None
-        if self.partial:
-            self.stretched_layers = set()
+        self.stretched_layers = set(range(config.layers)) if self.told else set() if self.partial else stretched_layers(config)
         self.fuses = form.rotation in ("fused", "computed")
-        # A joined row can be turned where nothing has to happen to q and k between the cut and the rotation.
-        self.turns_rows = self.fuses and config.qk_norm in ("none", "after") and not config.tables
+        self.turns_rows = not config.latent and self.fuses and config.qk_norm in ("none", "after") and not config.tables and not config.heads_per_layer and not self.told
 
     def build(self):
         h = self.layers(self.begin())
@@ -113,14 +91,26 @@ class Call:
     def layers(self, h):
         """The hidden state behind the last layer, [1, T, N]. None where a prompt ends at the last cache."""
         g, c = self.g, self.c
+        if getattr(c, "hybrid", None):
+            from .hybrid_graph import layers
+
+            return layers(self, h)
         end = c.layers
         if c.blocks and not self.decode and self.form.end == "cache":
             end = max((i + 1 for i, block in enumerate(c.blocks) if block in "M*"), default=c.layers)
+        chains = awake.Chains(self) if self.form.awake == "awake" and self.t >= awake.MIN_TOKENS else None
+        modes = self.form.attention
+        if isinstance(modes, tuple) and len(modes) != c.layers:
+            raise ValueError("Give each layer one attention form.")
         for layer in range(end):
+            if isinstance(modes, tuple):
+                self.form = replace(self.form, attention=modes[layer])
+                self.live = self.inputs["param_tensor"] if modes[layer] == "two_products" else self.live_with_count
             name = f"{layer}."
-            self.rotation = c
+            self.c = replace(c, heads=c.heads_at(layer), heads_per_layer=()) if c.heads_per_layer else c
+            self.rotation = self.c
             if self.partial and layer in c.frequency_layers:
-                self.rotation = replace(c, frequency_layers=(), max_timescale=self.partial[0])
+                self.rotation = replace(self.c, frequency_layers=(), max_timescale=self.partial[0])
             self.rotated = layer not in c.unrotated
             self.q_scale = c.q_scale if self.rotated else (c.unrotated_q_scale or c.q_scale)
             self.stretched = self.rotated and layer in self.stretched_layers
@@ -149,12 +139,16 @@ class Call:
             elif layer in c.conv_layers and not c.mamba_heads:
                 y = self.convolution(layer, x)
             elif parallel or layer not in c.conv_layers:
-                q, k, v = self.project(x, name, with_q=not last)
+                q, k, v = latent.project(self, x, name, not last) if c.latent or c.query_rank else self.project(x, name, with_q=not last)
                 k, v = self.remember(layer, k, v)
                 if not last:
+                    self.layer_name = name
                     y = self.attend(q, k, v, self.head_gate(x, name), near=layer in c.window_layers)
+            self.c = c
             if last:
                 return None
+            if c.latent or c.query_rank and layer not in c.conv_layers:
+                y = latent.contents(self, y)
             y = self.linear(y, name + "o", c.hidden)
             h = g.add(h, self.norm_behind(g.add(other, y) if parallel else y, name + "attn_post_norm"))
             if c.blocks:
@@ -162,15 +156,7 @@ class Call:
                 continue
             x = x if c.side_by_side else self.norm_in_front(h, name + "post_norm")
             if layer in c.expert_layers:
-                separate = layer in c.shared_layers and not (c.mixture and c.mixture.inside)
-                if separate:
-                    dense = self.feed_forward(x, name, c.shared_width)
-                    if layer in c.gated_shared:
-                        gate = g.each(OP.LOGISTIC, self.linear(x, name + "shared_gate", 1))
-                        dense = g.multiply(dense, gate)
-                y = self.routed(layer, x, name)
-                if separate:
-                    y = g.add(dense, y)
+                y = moe_layer.with_dense(self, layer, x, chains)
             else:
                 y = self.feed_forward(x, name)
             h = g.add(h, self.norm_behind(y, name + "ffn_post_norm"))
@@ -178,8 +164,8 @@ class Call:
                 h = self.stream_norm(h, "norm")
                 if c.back_between:
                     h = g.add(h, self.linear(h, "back", c.hidden))
-            if layer in c.vectors_between:
-                h = g.add(h, self.copied.between(layer))
+            if layer in c.vectors_between and (self.told or not c.places):
+                h = g.add(h, places.extra(self, layer) if self.told else self.copied.between(layer))
             self.passed(layer, h)
         return h
 
@@ -189,10 +175,10 @@ class Call:
         branch = self.experts.parts[self.g.sub.name][layer]
         if self.short:
             return branch.short(self.experts.tables, self, layer, x)
-        return branch.copy(self.experts.tables, self.g, x, name)
+        return branch.copy(self.experts.tables, self, x, name)
 
     def state_layer(self, layer, x):
-        return delta_block.layer(self, layer, x)
+        return (kimi_delta if self.c.query_rank else delta_block).layer(self, layer, x)
 
     def passed(self, layer, h):
         """`h` stands behind `layer` now. A graph with a draft model inside keeps some of these: see drafted.py."""
@@ -215,18 +201,38 @@ class Call:
         self.g.sub.tensors[x].name = "out_" + name
         self.outputs[name] = x
 
-    def linear(self, x, name, rows, bias=False):
+    def dense_gate(self, x, prefix):
+        score = self.linear(x, prefix + "shared_gate", 1, pad=self.form.gate == "four_rows")
+        return self.g.each(OP.LOGISTIC, score)
+
+    def linear(self, x, name, rows, bias=False, pad=False):
         if self.c.basis and name.rpartition(".")[2] not in ("a", "b", "ba"):
             if x not in self.transformed:
                 self.transformed[x] = basis.apply(self.g, x, self.c.basis)
             x = self.transformed[x]
-        weight = self.g.weight(name, [rows, self.g.shapes[x][-1]])
-        return self.g.linear(x, weight, self.g.weight(name + "_bias", [rows])) if bias else self.g.linear(x, weight)
+        # A GPU can share a float dot product among threads for groups of four rows.
+        height = rows + (-rows % 4 if pad else 0)
+        weight = self.g.weight(name, [height, self.g.shapes[x][-1]])
+        y = self.g.linear(x, weight, self.g.weight(name + "_bias", [height])) if bias else self.g.linear(x, weight)
+        return self.g.slice(y, [0, 0, 0], [1, self.t, rows]) if height != rows else y
 
     def scaled(self, x, factor):
         return x if factor == 1 else self.g.multiply(x, self.g.number(factor))
 
     # The inputs
+
+    def token_rows(self, ids, count, *, target=False):
+        """Only lookups see the raised scales. Prompt vectors already have the original size."""
+        c, g = self.c, self.g
+        rows = g.op(OP.EMBEDDING_LOOKUP, [ids, g.weight("embed", [c.vocab, c.hidden])], [count, c.hidden])
+        if c.token_lift:
+            from .table_lift import PREFIX
+
+            power, fold = c.token_lift
+            gain = float(c.embed_scale) if target and fold else 1.
+            g.sub.tensors[rows].name = f"{PREFIX}{power}_{gain}"
+            rows = g.multiply(rows, g.number(gain * 2.**-power))
+        return rows
 
     def begin(self):
         """Declares the inputs and returns the vectors of the tokens, [1, T, N]."""
@@ -235,34 +241,36 @@ class Call:
         vectors = (as_is if self.form.input == "as_is" else self.form.input) == "embeddings"
         if c.input_width and not vectors:
             raise ValueError("the input `embeddings` holds more than the vector of a token, so a graph can not look it up by itself")
-        h = self.port("embeddings", [1, t, c.input_width or c.hidden]) if vectors else self.port("tokens", [1, t], INT32)
+        h = self.port("embeddings", [1, t, places.width(c)]) if vectors else self.port("tokens", [1, t], INT32)
         self.input_pos = self.port("input_pos", [t], INT32)
         self.mask = self.port("mask", [1, 1, t, c.cache], BOOL if self.form.mask == "bool" else FLOAT32)
-        if self.form.cache == "operator":
-            self.live = self.port("param_tensor", [1, 1, 1, 7], INT32)
+        if self.form.cache == "operator" and not getattr(c, "hybrid", None):
+            self.live = self.live_with_count = self.port("param_tensor", [1, 1, 1, 7], INT32)
             # The fourth field is only used for ring caches.
             if not self.short and self.form.attention != "two_products" and (not c.blocks or "*" in c.blocks):
-                self.live = live_range(g, self.live)
+                self.live = self.live_with_count = live_range(g, self.live)
         if self.form.rotation != "written" and (not c.blocks or "*" in c.blocks):
             self.positions = g.reshape(self.input_pos, [1, t])
         self.looked_up = {}  # h as the table of the tokens gives it, [T, N]: a norm over groups of channels cuts that
         if not vectors:
-            rows = g.op(OP.EMBEDDING_LOOKUP, [g.reshape(h, [t]), g.weight("embed", [c.vocab, c.hidden])], [t, c.hidden])
+            rows = self.token_rows(g.reshape(h, [t]), t, target=True)
             h = g.reshape(rows, [1, t, c.hidden])
             self.looked_up[h] = rows
+        # Cosine and sine, once for all layers of a kind: False for those that turn by theta, True for the stretched ones.
+        self.waves = {}
+        h = self.vectors_in = places.begin(self, h)
         if self.front:
             self.copied = self.front.copy(g.sub.name, g, self.inputs)
         if c.input_width:
             h = self.copied.hidden
-        h = self.scaled(h, c.embed_scale)
+        if vectors or not c.token_lift or not c.token_lift[1]:
+            h = self.scaled(h, c.embed_scale)
         if self.decode and c.mamba_heads and c.unrotated:
             # Even without rotation the runtime writes the next position on the GPU.
             h = g.add(h, g.cast(g.op(OP.MINIMUM, [self.input_pos, g.integers([0])], [1], INT32)))  # no position is below 0
-        # Cosine and sine, once for all layers of a kind: False for those that turn by theta, True for the stretched ones.
-        self.waves = {}
         if self.form.rotation == "written" and not c.blocks and len(self.stretched_layers) < c.layers:
             self.waves[False] = self.compute_waves(own_frequencies(c))
-        if self.stretched_layers:
+        if self.stretched_layers and not self.told:
             if c.given_rotation and (self.front.table is None or self.form.rotation == "computed"):
                 self.waves[True] = self.given_factors() if self.turns_rows else tuple(g.reshape(x, [1, 1, t, c.head_dim]) for x in self.copied.turn)
             elif self.turns_rows:
@@ -299,14 +307,14 @@ class Call:
         g, c, t, d = self.g, self.c, self.t, turned_width(self.c, stretched=True)
         if c.tables:
             return tuple(g.reshape(x, [1, 1, t, d]) for x in self.compute_waves(c.frequencies))
-        cosine, sine = self.waves_of_slots()
+        cosine, sine = waves_of_slots(self.c, self.front)
         rows = g.reshape(self.look_up([cosine, cosine, sine, sine]), [1, 1, t, 2 * d])
         return tuple(g.slice(rows, [0, 0, 0, at], [1, 1, t, d]) for at in (0, d))
 
     def look_up_factors(self):
         """What `turn_row` multiplies the joined row by, [1, T, (H + 2 J) D] each: cosine and sine for the numbers of q and k that turn, one
         and zero for all others."""
-        cosine, sine = self.waves_of_slots()
+        cosine, sine = waves_of_slots(self.c, self.front)
         rows = self.look_up([cosine, sine, -sine, np.tile(STILL, (len(cosine), 1))])
         return self.factors(self.g.reshape(rows, [1, self.t, 3 * cosine.shape[1] + 4]))
 
@@ -336,19 +344,6 @@ class Call:
             return g.gather(rows, g.integers(places.reshape(-1)), 2)
 
         return columns(0, 0, 3 * half), columns(2 * half, half, 3 * half + 1)
-
-    def waves_of_slots(self):
-        """Cosine and sine for every slot of the cache, [C, n / 2]: a GPU takes the last row, without a word, for a position behind the end of
-        a table. A cache length that is a prime only holds the place of the length that a user asks for. The runtime then puts that one
-        into every shape where the prime stands, but leaves the bytes of a constant as they are; so there is one row more, and another
-        number of rows than the cache has."""
-        c = self.c
-        if c.given_rotation:
-            return self.front.table
-        angle = np.outer(np.arange(c.cache + c.cache % 2), np.float32(c.frequencies).astype("f8"))
-        if not c.exact_angles:
-            angle = angle.astype("f4").astype("f8")  # rounded as the runtime rounds it
-        return np.cos(angle) * c.rope_gain, np.sin(angle) * c.rope_gain
 
     def look_up(self, parts):
         """The rows of a table for the positions of the tokens, [T, width]."""
@@ -396,7 +391,7 @@ class Call:
             # Only the first part of the head turns, and its pairs do not span the whole head.
             q, k, v = self.project_fused(row, name, turn=False)
             return self.turn(q), self.turn(k), v
-        if self.fuses and with_q and c.given_rotation and fits:
+        if self.fuses and with_q and (c.given_rotation or self.told) and fits and c.qk_norm != "after":
             q, k, v = self.project_fused(row, name, turn=False)  # it only cuts the row and puts the norms on q and k
             return self.turn(q), self.turn(k), v
         *pair, v = cut(g, row, c, with_q)
@@ -493,15 +488,16 @@ class Call:
         written = self.form.cache == "written"
         if not hasattr(self, "starts"):
             self.starts = self.first_places(written)
-        k_cache = self.port(f"kv_cache_k_{layer}", [1, c.kv_heads, c.cache, d])
-        v_cache = self.port(f"kv_cache_v_{layer}", [1, c.kv_heads, d, c.cache])
+        kd, vd = (c.turned, c.kv_rank) if getattr(self.form, "kimi_cache", None) == "split" else (d, d)
+        k_cache = self.port(f"kv_cache_k_{layer}", [1, c.kv_heads, c.cache, kd])
+        v_cache = self.port(f"kv_cache_v_{layer}", [1, c.kv_heads, vd, c.cache])
         if c.kv_scales:
             for port, step in zip((k_cache, v_cache), c.kv_scales[layer], strict=True):
                 g.cache_scale(port, step)
         if written:
             k, v = g.update(k_cache, k, self.starts[0]), g.update(v_cache, v, self.starts[1])
         else:
-            k, v = cache_update(g, k, v, self.live, k_cache, v_cache, *self.starts)
+            k, v = cache_update(g, k, v, self.live, k_cache, v_cache, *self.starts, padded=self.padded_cache)
         self.result(f"kv_cache_k_{layer}", k)
         self.result(f"kv_cache_v_{layer}", v)
         return k, v
@@ -510,32 +506,41 @@ class Call:
         """Where new entries begin: [0, 0, position, 0] in the cache of k, [0, 0, 0, position] in that of v."""
         g = self.g
         first = self.input_pos if self.t == 1 else g.slice(self.input_pos, [0], [1])
-        if written:
+        # A scalar reshape needs an empty shape vector. Keep the position as a vector here.
+        m = self.c.mixture
+        if written and not (self.c.query_rank and m and m.experts == 2 * m.groups):
             first, zero = g.reshape(first, []), g.constant([0], [], INT32)
             return g.pack([zero, zero, first, zero]), g.pack([zero, zero, zero, first])
         zero = g.integers([0])
         return g.concat([zero, zero, first, zero], 0), g.concat([zero, zero, zero, first], 0)
 
-    # Attention
-
     def attend(self, q, k, v, gate, near):
         """softmax(q k^T, masked) v, as [1, T, H D], or [1, H D] for one token. `gate` [1, T, H] holds a factor for each head, or is None. `near`:
         the layer sees only the tokens in its window."""
+        if isinstance(q, tuple):
+            return latent.split_attention(self, q, k, v, gate)
+        if self.c.query_rank and getattr(self.form, "kimi_values", None) == "latent":
+            return latent.value_attention(self, q, k, v, gate)
         g, c, t, kind = self.g, self.c, self.t, self.form.attention
         h, j, d = c.heads, c.kv_heads, c.head_dim
         if not self.q_has_scale:
             q = self.scaled(q, self.q_scale)
-        if near not in self.allowed:
-            self.allowed[near] = self.allowed_slots(near)
-        allowed = self.allowed[near]
+        key = near, h // j
+        if key not in self.allowed:
+            self.allowed[key] = self.allowed_slots(near)
+        allowed = self.allowed[key]
+
+        def normalize(scores):
+            return sinks.softmax(self, scores) if c.sinks else g.softmax(scores)
+
         if kind == "written":
             scores = g.product(g.reshape(q, [1, j, h // j * t, d]), k)
-            y = g.product(g.softmax(g.add(scores, allowed)), v)
+            y = g.product(normalize(g.add(scores, allowed)), v)
         elif kind == "two_products":
             scores = runtime_bmm(g, g.reshape(q, [1, j, h // j * t, d]), k, self.live, values=False)
             # The mask selects. A mask that is added right behind the product would be merged into it on a GPU, and the slots behind
             # the last used one, which the product leaves out, would keep whatever they held.
-            y = runtime_bmm(g, g.softmax(g.select(allowed, scores, g.number(HIDDEN_16))), v, self.live, values=True)
+            y = runtime_bmm(g, normalize(g.select(allowed, scores, g.number(HIDDEN_16))), v, self.live, values=True)
         elif kind == "rows":
             y = sdpa(g, g.reshape(q, [1, j, h // j, d]), k, v, allowed, self.live, causal=False)
         else:  # told that it is causal, a GPU drops the mask, and the window with it
@@ -546,10 +551,10 @@ class Call:
         return g.reshape(self.gated(g.transpose(y, [0, 2, 1, 3]), gate), [1, t, h * d])
 
     def head_gate(self, x, name):
-        """A factor between 0 and 1 for each head, [1, T, H], from the input of the layer; None where the model has no such gate."""
+        """A factor for each head, [1, T, H], from the input of the layer; None where the model has no such gate."""
         if self.c.channel_gates:
             return self.g.each(OP.LOGISTIC, self.linear(x, name + "channel_gate", self.c.heads * self.c.head_dim))
-        return self.g.each(OP.LOGISTIC, self.linear(x, name + "head_gate", self.c.heads)) if self.c.head_gates else None
+        return head_gate.activate(self.g, self.linear(x, name + "head_gate", self.c.heads), self.c.head_activation) if self.c.head_gates else None
 
     def gated(self, y, gate):
         """What each head found, times its factor. The heads of a token follow each other in y, and D numbers of each lie on its last axis."""
@@ -584,18 +589,19 @@ class Call:
         if near:
             mask = g.op(OP.LOGICAL_AND, [mask, self.in_window()], g.shapes[mask], BOOL)
         if self.form.attention == "two_products":
-            if self.short:
+            if self.short or getattr(self.form, "flint_mask", None) == "broadcast":
                 return mask  # SELECT_V2 broadcasts the one query row across all heads.
             return mask_rows(g, mask, c.heads // c.kv_heads)
         return mask_heads(g, mask, c.kv_heads) if self.form.attention == "rows" else mask
-
-    # Feed-forward
 
     def feed_forward(self, x, name, width=None):
         g, c = self.g, self.c
         width = width or c.ffn
         factor = c.gate_scale if c.mamba_heads else 1
-        if self.form.feed_forward == "joined" and c.activation == "silu":
+        if c.activation == "relu2":
+            up = self.linear(x, name + "up", width)
+            y = g.each(OP.SQUARE, g.each(OP.RELU, up))
+        elif self.form.feed_forward == "joined" and c.activation == "silu":
             row = self.linear(x, name + "gu", 2 * width)
             if factor != 1:  # only the gate has it
                 row = g.multiply(row, g.constant(np.repeat([factor, 1], width), [2 * width]))
@@ -604,4 +610,4 @@ class Call:
             gate = activated(g, self.scaled(self.linear(x, name + "gate", width), factor), c.activation)
             y = g.multiply(gate, self.linear(x, name + "up", width))
         out = self.linear(y, name + "down", c.hidden)
-        return self.scaled(out, c.down_scale) if c.mamba_heads else out
+        return self.scaled(out, c.down_scale)

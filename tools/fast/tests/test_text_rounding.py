@@ -246,7 +246,9 @@ class Reading(unittest.TestCase):
                 original = read_model(write_original(Path(place), kind), 256)
                 found = [(layer, group) for layer, group, _ in text_inputs.Reading(original, [[3, 4, 5, 6]], pool, lambda text: None)]
                 self.assertEqual(found.count((None, "head")), 1)
-                self.assertEqual(len(set(found)), len(original.weights) - 1 - 2 * len(original.config.conv_layers) if kind == "dory2" else 4 * original.config.layers + 1)
+                # A low-rank query adds the normalized inputs of the second projection.
+                groups = 5 if kind in ("glm4_moe_lite", "mistral4") else 4
+                self.assertEqual(len(set(found)), len(original.weights) - 1 - 2 * len(original.config.conv_layers) if kind == "dory2" else groups * original.config.layers + 1 + (1 if kind == "bailing_hybrid" else 0))
                 self.assertEqual(len(found), len(set(found)))
         with tempfile.TemporaryDirectory() as place, ThreadPoolExecutor(2) as pool:
             original = read_model(write_original(Path(place), "llama"), 256)

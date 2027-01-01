@@ -225,12 +225,12 @@ class Checks(Folder):
         author = checkpoint(self.folder, replace(MIX, block=0), distinct)
         sums, down = [], expert_inputs.round_down
 
-        def misplaced(job):
+        def misplaced(job, measure=False):
             weight, place, block = job
             sums.append(place)
             if len(sums) == 3:
                 job = weight, sums[1], block
-            return down(job)
+            return down(job, measure)
 
         def products(tag):
             path = self.folder / f"{tag}.litertlm"
@@ -259,7 +259,7 @@ class Checks(Folder):
         path = self.folder / "gated.litertlm"
         # The digest of the Python sources is left out, so that the bytes stay the same.
         with patch.object(model, "of_a_model", return_value={}), patch.object(model, "text_pieces", return_value=pieces.tolist()):
-            status, told = run_model(self.folder, path, "--context", 256, "--threads", 1, "--bits", 4, "--rounding", "text", "--scales", 32)
+            status, told = run_model(self.folder, path, "--context", 256, "--threads", 1, "--bits", 4, "--rounding", "text", "--scales", 32, "--form", "gate.one_row")
         self.assertEqual(status, 0, told)
         self.assertEqual(hashlib.sha256(path.read_bytes()[16384:]).hexdigest(), "dc1005c0da0b124a5a18f4651897539984e849ee33bc45ae74f9b882e3e6507a")
         file = File(path)

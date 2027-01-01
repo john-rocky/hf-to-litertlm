@@ -6,13 +6,14 @@ import mmap
 import os
 import re
 from copy import copy
+from functools import cached_property
 from typing import NamedTuple
 
 import numpy as np
 from litert_lm_builder import litertlm_header_schema_py_generated as container
 from litert_lm_builder import tflite_schema_py_generated as tfl
 
-from . import precision, spread
+from . import gate, precision, spread
 from .errors import Refused, Unusable
 
 container.VDataCreator = container.VdataCreator  # the generated code calls its own function by another spelling
@@ -34,7 +35,7 @@ class Line(NamedTuple):
 class File:
     """One .litertlm. `decoder` is the graph with the signature decode; `helpers` are the other graphs."""
 
-    def __init__(self, path):
+    def __init__(self, path, *, check_gates=False):
         self.path = path
         if not os.path.isfile(path):
             raise Unusable(f"there is no file {path}")
@@ -65,6 +66,9 @@ class File:
         if len(decoders) != 1:
             raise Refused(f"{path} has {len(decoders)} graphs with a signature named decode; these checks need exactly one.")
         self.decoder = decoders[0]
+        if check_gates:
+            for name in self.decoder.signatures:
+                dense_gates(self.decoder, self.decoder.subgraph(name))
         self.kv_scales = {}
         from .kv_cache import PORTS
         prefixes = tuple(name.encode() for name in PORTS)
@@ -80,8 +84,10 @@ class File:
         backends = _item(section, b"backend_constraint").lower()
         note = next((item.value.value for item in section.items or [] if item.key == precision.NOTE.encode()), None)
         self.activation_note = note.decode("utf-8", "replace") if isinstance(note, bytes) else note
+        self.copied = _item(section, b"model_drafts").startswith("copy ") and "verify" in self.decoder.signatures
         self.blocks = _item(section, b"nemotron_h")
         self.half_products = _item(section, b"products") == "fp16"
+        self.kimi_products = _item(section, b"kimi_products")
         if self.blocks and self.activation_note not in precision.FULL:
             raise Refused("Nemotron-H needs 32-bit activations. Rebuild the file with the original settings.")
         self.rounding = _item(section, b"model_rounding") or "plain"
@@ -115,7 +121,8 @@ class File:
             if not layers:
                 continue
             conv = [o for o in sub.operators if graph.name(o) == "odml.short_conv_step"]
-            updates = [o for o in sub.operators if graph.model.operatorCodes[o.opcodeIndex].customCode == b"gated_delta_update"]
+            updates = [o for o in sub.operators if graph.name(o) == "gated_delta_update"
+                       or graph.model.operatorCodes[o.opcodeIndex].customCode == b"gated_delta_update"]
             if not self.blocks and not (conv or updates):
                 read = {i for op in sub.operators if op.inputs is not None for i in op.inputs}
                 if any(inputs[n] not in read for n in wanted):
@@ -150,6 +157,11 @@ class File:
             for n, (kind, _, begin, end) in enumerate(s for s in self.sections if s[0] not in (KIND.TFLiteModel, KIND.TFLiteWeights))
         }
 
+    @cached_property
+    def processor_table(self):
+        from .check_lift import processor_table
+        return processor_table(self)
+
 
 def _item(section, key):
     return next((item.value.value.decode() for item in section.items or [] if item.key == key and isinstance(item.value.value, bytes)), "")
@@ -175,6 +187,22 @@ class Graph:
             if name == "tflite_weights":
                 self.groups[i] = weights.get(other or model_type)
 
+        self.check_awake()
+
+    def check_awake(self):
+        if any(code.customCode == b"moe" for code in self.model.operatorCodes or []):
+            from .awake import layers
+            for name in self.signatures:
+                sub = self.subgraph(name)
+                original = layers(self, name, sub)
+                if original is not sub.operators:
+                    sub.execution, sub.operators = sub.operators, original
+
+    def awake_lines(self):
+        names = [name for name in self.signatures if hasattr(self.subgraph(name), "execution")]
+        if names:
+            yield "awake", Line(True, f"Each chain reads exactly the preceding expert tables and adds zero only to the next mixture in {', '.join(names)}.")
+
     def subgraph(self, signature):
         return self.model.subgraphs[self.signatures[signature].subgraphIndex]
 
@@ -183,9 +211,24 @@ class Graph:
         s = self.signatures[signature]
         return tuple({p.name.decode(): p.tensorIndex for p in ports} for ports in (s.inputs, s.outputs))
 
+    def counter(self, signature):
+        """The names of the ports of a cache with one head of four numbers. It holds picture offsets or the token digits for copy.
+        Neither cache belongs to a decoder layer."""
+        shapes = lambda ports: {name: tuple(self.subgraph(signature).tensors[i].shape) for name, i in ports.items() if name.startswith(("kv_cache_k_", "kv_cache_v_"))}
+        found = [{n for n, s in shapes(ports).items() if len(s) == 4 and s[:2] == (1, 1) and 4 in s[2:]} for ports in self.ports(signature)]
+        if found[0] != found[1] or len({n.rsplit("_", 1)[1] for n in found[0]}) != len(found[0]) // 2:
+            raise Refused(f"{self.file.path}: the cache that counts the tokens of pictures is not whole in the graph {signature}.")
+        return found[0]
+
     def slots(self):
         """How many tokens the cache holds, as the file spells it. The runtime may replace the number, see check_logits."""
         return int(self.subgraph("decode").tensors[self.ports("decode")[0]["mask"]].shape[-1])
+
+    @cached_property
+    def cache_layout(self):
+        from .cache_layout import layout
+
+        return layout(self)
 
     def name(self, op):
         if op.builtinOptions2Type == tfl.BuiltinOptions2.StableHLOCompositeOptions:
@@ -424,7 +467,7 @@ def matrices(graph, signature):
 
 def last_for_the_caches(graph, signature):
     """The place of the last product that goes into a cache, or None without caches. What stands behind it only the answer needs."""
-    here, outputs = _in_order(graph, signature)[1], _caches(graph.ports(signature)[1])
+    here, outputs = _in_order(graph, signature)[1], _caches(graph.ports(signature)[1], graph.counter(signature))
     made = {i: op for op in graph.subgraph(signature).operators for i in op.outputs}
     todo, seen, last = [i for i, layer in outputs.items() if layer == max(outputs.values())], set(), (0, 0)
     while todo:  # back from the caches of the last layer
@@ -437,39 +480,64 @@ def last_for_the_caches(graph, signature):
     return last if last[1] else None
 
 
-def _caches(ports):
-    """{tensor: layer} of the caches and other states among the inputs or the outputs of a graph."""
-    ends = {i: name.rsplit("_", 1)[1] for name, i in ports.items() if name.startswith("kv_cache")}
+def _caches(ports, beside):
+    """{tensor: layer} of the caches and other states among the inputs or the outputs of a graph. `beside`: the ports that belong to no layer."""
+    ends = {i: name.rsplit("_", 1)[1] for name, i in ports.items() if name.startswith("kv_cache") and name not in beside}
     return {i: int(end) for i, end in ends.items() if end.isdigit()}
 
 
-def _in_order(graph, signature):
+def follows_positions(graph, sub, op, positions):
+    """Whether a step only gives positions another shape or type, or moves them by whole numbers, as pictures do."""
+    if not len(op.inputs) or op.inputs[0] not in positions:
+        return False
+    name = graph.name(op)
+    return name in ("RESHAPE", "CAST", "SQUEEZE", "EXPAND_DIMS") or name in ("SUB", "ADD", "CONCATENATION") and all(sub.tensors[i].type == TYPE.INT32 for i in op.inputs)
+
+
+def is_moe(graph, op):
+    return graph.model.operatorCodes[op.opcodeIndex].customCode == b"moe"
+
+
+def dense_gates(graph, sub, *, check_input=True, joined=False):
+    mixtures = [op for op in sub.operators if graph.name(op) == "CUSTOM" and is_moe(graph, op)]
+    if not mixtures:
+        return {}
+    name = next(n for n in graph.signatures if graph.subgraph(n) is sub)
+    return gate.paths(sub.operators, mixtures, name, graph.ports(name)[1], graph, sub, check_input=check_input, joined=joined)
+
+
+def _in_order(graph, signature, gates=None, *, count_experts=False):
     sub, (inputs, _) = graph.subgraph(signature), graph.ports(signature)
     found, positions = [], {inputs.get("input_pos")}
     tokens = {inputs.get("tokens")}
     turns = changes_of_basis(graph, signature)
-    here = {tensor: (layer + 1, 0) for tensor, layer in _caches(inputs).items()}
+    if gates is None:
+        gates = dense_gates(graph, sub, check_input=False)
+    here = {tensor: (layer + 1, 0) for tensor, layer in _caches(inputs, graph.counter(signature)).items()}
     for op in sub.operators:
         before = [here[i] for i in op.inputs if i in here]
         layer, step = max(before, default=(0, 0))
         name = graph.name(op)
-        if name in ("RESHAPE", "CAST", "SQUEEZE", "EXPAND_DIMS"):
-            if op.inputs[0] in positions:
-                positions.add(op.outputs[0])
-            if op.inputs[0] in tokens:
-                tokens.add(op.outputs[0])
+        if follows_positions(graph, sub, op, positions):
+            positions.add(op.outputs[0])
+        if name in ("RESHAPE", "CAST", "SQUEEZE", "EXPAND_DIMS") and op.inputs[0] in tokens:
+            tokens.add(op.outputs[0])
         if (name == "GATHER" and op.inputs[1] in tokens and not (op.builtinOptions.axis or op.builtinOptions.batchDims)
                 and len(sub.tensors[op.inputs[0]].shape) == 2):
             op = copy(op)
             op.inputs, name = op.inputs[::-1], "EMBEDDING_LOOKUP"
         by_position = name == "EMBEDDING_LOOKUP" and op.inputs[0] in positions
+        if count_experts and is_moe(graph, op):
+            # The expert result occupies the same place as the dense down product.
+            step = 3
         if name in ("FULLY_CONNECTED", "EMBEDDING_LOOKUP") and not by_position and graph.stored(graph.source(sub, op.inputs[1])) is not None:
             if op.outputs[0] in turns:
                 found.append(((layer, -1 - step), graph.matrix(sub, op)))
             else:
                 step += name == "FULLY_CONNECTED"
                 if op.outputs[0] not in graph.repeated(signature):
-                    found.append(((layer, step) if name == "FULLY_CONNECTED" else ("table", 0), graph.matrix(sub, op)))
+                    matrix = graph.matrix(sub, op)
+                    found.append(((layer, step) if name == "FULLY_CONNECTED" else ("table", 0), gate.first_row(matrix) if id(op) in gates else matrix))
         for i in op.outputs:
             here[i] = layer, step
     return found, here
@@ -480,7 +548,7 @@ def source_of_angles(graph):
     runtime takes care of both."""
     sub, positions, table = graph.subgraph("decode"), {graph.ports("decode")[0].get("input_pos")}, False
     for op in sub.operators:
-        if graph.name(op) in ("RESHAPE", "CAST", "SQUEEZE", "EXPAND_DIMS") and op.inputs[0] in positions:
+        if follows_positions(graph, sub, op, positions):
             positions.add(op.outputs[0])
         table |= graph.name(op) == "EMBEDDING_LOOKUP" and op.inputs[0] in positions
     return "COS" if any(graph.name(op) == "COS" for op in sub.operators) else "table" if table else None
@@ -490,7 +558,7 @@ def layers(graph):
     """How many layers the cache of a graph has, counting each pair of linear states once."""
     if graph.file.passes:
         raise Refused("Use test CHECKPOINT FILE for a looped decoder because its feed-forward layers have no cache to count.")
-    names = {n for n in graph.ports("decode")[0] if n.startswith("kv_cache")}
+    names = {n for n in graph.ports("decode")[0] if n.startswith("kv_cache")} - graph.counter("decode")
     if blocks := getattr(graph.file, "blocks", ""):
         pairs = {"M": ("mc", "mr"), "*": ("k", "v"), "-": (), "E": ()}
         if not names or set(blocks) - pairs.keys() or names != {f"kv_cache_{part}_{i}" for i, block in enumerate(blocks) for part in pairs[block]}:
@@ -523,7 +591,17 @@ def tables(file):
     found = {}
     for graph in [file.decoder, *file.helpers]:
         for signature in graph.signatures:
-            found.update({m.identity: m for (place, _), m in matrices(graph, signature) if place == "table"})
+            for (place, _), m in matrices(graph, signature):
+                if place != "table":
+                    continue
+                if graph is file.decoder and m.label == "embed" and file.processor_table is not None:
+                    from .table_lift import raised, scales
+                    m = copy(m)
+                    m.raw_scales = scales(file.processor_table, 0, m.rows)
+                    if not np.array_equal(m.scales, raised(m.raw_scales, file.processor_table.lookup_power)):
+                        raise Refused("The decoder lookup scales differ from the verified token lift.")
+                    m.scales = m.raw_scales.astype("f4")
+                found[m.identity] = m
     if not found:
         raise Refused(f"{file.path}: these checks do not find the table that turns tokens into vectors.")
     return list(found.values())

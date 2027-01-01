@@ -12,7 +12,7 @@ class UngatedConfig(ExpertConfig):
     activation: str = "relu2"
 
     def __post_init__(self):
-        if self.activation != "relu2" or self.mixture is None or self.mixture.gate:
+        if self.activation != "relu2" or (self.mixture is not None and self.mixture.gate):
             raise ValueError("use squared ReLU for experts without a gate")
         if self.expert_layers != tuple(range(self.layers)):
             raise ValueError("use experts in every layer")
@@ -47,13 +47,16 @@ def read(settings):
     corrected = settings.get("model_type") == "minicpm5_moe"
     factor = settings.get("routed_scaling_factor", 3.66 if corrected else 1.)
     gate = activation != "relu2"
-    sigmoid = corrected or not gate
+    flint = settings.get("model_type") == "flint"
+    lfm = settings.get("model_type") == "lfm2_moe"
+    sigmoid = corrected or not gate or flint or lfm
     if type(factor) not in (int, float) or not factor > 0 or ((not sigmoid or not normalize) and factor != 1):
         raise Refused("Use a positive routed_scaling_factor of 1 unless the router normalizes sigmoid shares.")
     shares = "sigmoid" if sigmoid else "chosen" if normalize else "all"
     try:
         return Mixture(counts[0], settings["num_experts_per_tok"], settings["moe_intermediate_size"], shares,
-                       gate=gate, bias=sigmoid, total=factor if normalize and sigmoid else 0.)
+                       gate=gate, bias=corrected or not gate or lfm, total=factor if normalize and sigmoid else 0.,
+                       epsilon=0. if flint else 1e-6 if lfm else 1e-20)
     except ValueError as why:
         raise Refused(f"Check the experts in config.json because {why}.") from None
 

@@ -44,7 +44,7 @@ def checkpoint(folder, tied=False):
     return data
 
 
-def old_file(folder, turned=False, bits=8, form="max", context=128, **notes):
+def old_file(folder, turned=False, bits=8, form="max", context=128, output_bits=4, **notes):
     original = read_hf.read_model(folder, context)
     items = {"model_type": "tf_lite_prefill_decode"} | notes
     if turned:
@@ -53,7 +53,7 @@ def old_file(folder, turned=False, bits=8, form="max", context=128, **notes):
     c = replace(original.config, prefill_input="tokens", decode_input="tokens", conv_length=5 if turned else 4)
     old = folder / "old.litertlm"
     with ThreadPoolExecutor(1) as pool:
-        matrices = dict(quantize.rounded(original.weights, bits, pool, table=8, output=4)) | original.vectors
+        matrices = dict(quantize.rounded(original.weights, bits, pool, table=8, output=output_bits)) | original.vectors
         pack.write_file(old, write_graph(c, form, (16,)), matrices, metadata.describe(folder, c)[0], items=items)
     return old
 
@@ -79,7 +79,7 @@ class Command(unittest.TestCase):
         value = next(b for b in old if b.decode_input_name.startswith("kv_cache_v_"))
         value.sequence_axis = 2
         before = meta.SerializeToString()
-        after = b"".join(drafting.with_caches(roles.own_axes(before), BASE, DSPARK.config.layers)())
+        after = b"".join(drafting.with_caches(roles.own_axes(before), BASE, DSPARK.config.layers, rows=DSPARK.rows(4))())
         check_draft_source.executor(before, after, graph)
         for index in (len(old), len(old) + 1, -1):
             for field in ("type", "sequence_axis", "maximum_sequence_length"):
@@ -399,7 +399,7 @@ class Command(unittest.TestCase):
         with mock.patch.object(check_drafts, "compare_replies", return_value=Line(True, "checked")) as replies, redirect_stdout(StringIO()) as words:
             with mock.patch.object(small_table, "share", return_value=0.94):
                 self.assertTrue(drafting.write_and_test(args, both, report))
-        self.assertIn("right less often", words.getvalue())
+        self.assertIn("reduce the number of accepted drafts", words.getvalue())
         self.assertEqual(report["small_table"]["share"], 0.94)
         replies.assert_called_once_with(mock.ANY, "gpu", 1, 6, old=str(old))
         for name, matrix in both.new.items():

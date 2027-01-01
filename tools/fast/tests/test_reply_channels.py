@@ -350,6 +350,34 @@ def three_turns(engine, chat, stream, thought="try", answer="42"):
 
 
 class Runtime(unittest.TestCase):
+    def test_prompt_end_refills_only_the_completed_turn(self):
+        import litert_lm as lm
+
+        source = ORDINARY.replace(END, RETURN).replace(START, START + "<|message|><think></think>")
+        with tempfile.TemporaryDirectory() as place:
+            folder, config = Path(place), replace(CONFIG, vocab=320)
+            words = unigram(folder, False)
+            sections, _, chat = metadata.describe(folder, config, source, past="author")
+            self.assertTrue(chat.prompt_end)
+            weights = scripted(config, words["</think>"], [words["42"], words[RETURN]])
+            form, _ = forms.choose(config, "llama", 8, None, None, [])
+            path = folder / "past.litertlm"
+            pack.write_file(path, write_graph(config, form, check_template.LENGTHS), weights, sections)
+            greedy = lm.SamplerConfig(top_k=1, top_p=1., temperature=0., seed=1)
+            with lm.Engine(str(path), backend=lm.Backend.CPU(thread_count=1), cache_dir=place, enable_benchmark=True) as engine:
+                with engine.create_conversation(sampler_config=greedy, filter_channel_content_from_kv_cache=True) as talk:
+                    history, before = [], ""
+                    for word in ("First?", "Next?"):
+                        history.append(dict(role="user", content=word))
+                        self.assertEqual(before + talk.render_message_to_string(word), chat.prompt(history))
+                        reply = talk.send_message(word, max_output_tokens=8)
+                        self.assertEqual(str(reply.contents), "42")
+                        self.assertEqual(dict(reply.channels), {"prompt_end": ""})
+                        history.append(dict(role="assistant", content="42"))
+                        after = chat.prompt(history, add_generation_prompt=False)
+                        self.assertEqual(talk.get_benchmark_info().last_prefill_token_count, len(engine.tokenize(after[len(before):])))
+                        before = after
+
     def run_reply(self, reply, expected, reasoning, limit=16, source=NAMED, turns=1, stop_call=True):
         import litert_lm as lm
 

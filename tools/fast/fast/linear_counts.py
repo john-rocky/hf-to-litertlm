@@ -63,6 +63,8 @@ class Layer(NamedTuple):
     eps: float
     norm_eps: float
     head_norms: tuple
+    padding: int | None = None
+    masked_products: tuple = ()
 
 
 class Block(NamedTuple):
@@ -315,6 +317,51 @@ class _Writer(linear_rows._Writer):
 OPERATOR_NAMES = {v: k for k, v in vars(tfl.BuiltinOperator).items() if isinstance(v, int)}
 
 
+def masked(signature, reader, update):
+    """The convolution counts real tokens. The six-input update masks q, k, v and both gates instead."""
+    if not (match := reader.layer(update)):
+        return None
+    run, layer = match
+    g = signature.graph
+    mask = g.tensors[layer.mask]
+    flag = linear._Match(reader, mask, ("CAST", ("RESHAPE", "real", "_")))
+    if not flag.found:
+        return None
+    real = flag.names["real"]
+    token = linear._Match(reader, real, ("NOT_EQUAL", "tokens", "pad"))
+    if not token.found or token.names["tokens"] is not signature.inputs.get("tokens"):
+        return None
+    pad = token.names["pad"]
+    if not constant(g, pad) or pad.type != "INT32" or pad.values().size != 1:
+        return None
+
+    def maker(index):
+        return g.operators[reader.maker[index]] if index in reader.maker else None
+
+    step = maker(layer.conv)
+    if not step or step.kind != "odml.short_conv_step" or not step.inputs:
+        return None
+    row = maker(step.inputs[0].index)
+    if not row or row.kind != "MUL" or row.option(0, "b") or mask not in row.inputs:
+        return None
+    if mask.shape[1] > 1:
+        if len(step.inputs) != 4:
+            return None
+        count = linear._Match(reader, step.inputs[3], ("CAST", ("SUM", ("CAST", "real"), "axis")))
+        if not count.found or count.names["real"] is not real:
+            return None
+        axis = count.names["axis"]
+        if not constant(g, axis) or axis.values().tolist() != [1] or real.shape != mask.shape[:2]:
+            return None
+    elif len(step.inputs) != 3:
+        return None
+    ops = [g.operators[i] for i in sorted(run)]
+    norms = tuple(o.outputs[0].index for o in ops if o.kind == "odml.rms_norm" and o.inputs[1].index != layer.weight)
+    products = tuple(o.outputs[0].index for o in [row, *ops] if o.kind == "MUL" and (mask in o.inputs or g.tensors[layer.wide_mask] in o.inputs))
+    return Layer(layer.conv, layer.state, layer.weight, real.index, layer.parts, layer.results, -1, layer.rate, layer.bias,
+                 layer.eps, layer.norm_eps, norms, int(pad.values().item()), products)
+
+
 def layers(signature):
     """The same matches for the whole decoder, indexed by the port of the running state."""
     from .embedder import same_numbers
@@ -329,16 +376,17 @@ def layers(signature):
         return {}
     reader = _Reader(graph, None)
     reader.positions = signature.inputs.get("input_pos")
+    other = linear._Reader(graph, None)
     ports = {t: name for name, t in signature.inputs.items()}
     found = {}
     for update in updates:
         if len(update.inputs) not in (6, 7) or len(update.outputs) != 2 or not update.attributes.items() <= PLAIN.items():
             raise Refused("Linear attention needs a token-by-token update with a 32-bit state.")
         block = reader.layer(update)
+        layer = block.layer if block else masked(signature, other, update)
         port = ports.get(update.inputs[5])
-        if not block or not port or port in found or signature.outputs.get(port) is not update.outputs[1]:
+        if not layer or not port or port in found or signature.outputs.get(port) is not update.outputs[1]:
             raise Refused(f"The gate projections or the state of linear attention in {signature.name} do not match the update.")
-        layer = block.layer
         if layer.above >= 0:
             plain = graph.operators[reader.maker[layer.parts[2]]]
             above = graph.operators[layer.above]

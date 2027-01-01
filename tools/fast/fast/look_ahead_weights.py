@@ -21,7 +21,31 @@ from .quantize import LEAST_BLOCK_SCALE, Rounded
 from .reading import numbers_of
 
 TYPE = "qwen3_5_text"
+KINDS = ("qwen3_5", TYPE, "qwen3_5_moe", "qwen3_5_moe_text")
 MISSING = "Take a checkpoint that includes the look-ahead layer (mtp.*), such as the model this one was made from."
+
+
+def read_settings(folder, context=None):
+    """Some compressed decoders explicitly exclude every linear map in the dense MTP layer.
+    Only the floating-point table and layer are read here. Keep the ordinary decoder policy intact.
+    """
+    from .draft_settings import load
+
+    raw = load(folder)
+    q = raw.get("quantization_config")
+    if (raw.get("model_type") in (TYPE, "qwen3_5") and isinstance(q, dict)
+            and q.get("quant_method") == "compressed-tensors" and q.get("format") in ("nvfp4-pack-quantized", "mxfp4-pack-quantized")):
+        groups, ignored = q.get("config_groups"), q.get("ignore")
+        projections = {"mtp.fc"} | {"mtp.layers.0." + role + "_proj" for role in
+                                    ("self_attn.q", "self_attn.k", "self_attn.v", "self_attn.o", "mlp.gate", "mlp.up", "mlp.down")}
+        if (not isinstance(groups, dict) or not groups or not all(isinstance(g, dict) and g.get("targets") == ["Linear"] for g in groups.values())
+                or not isinstance(ignored, list) or not all(isinstance(x, str) for x in ignored) or not projections.issubset(ignored)
+                or q.get("transform_config") or q.get("sparsity_config")):
+            raise Refused("Use a checkpoint whose quantization_config targets only Linear and explicitly excludes every mtp projection.")
+        raw.pop("quantization_config")
+        text, whole = read_hf.language_part(raw)
+        return text, whole, read_hf.to_config(text, context)
+    return read_hf.read_settings(folder, context)
 
 
 def selected(source, tell, shape):
@@ -46,7 +70,9 @@ def selected(source, tell, shape):
     def from_disk(files):
         found = {}
         for name in files:
-            header = read_hf.read_header(folder / name)
+            if source.sizes is not None:
+                source.check_length(name)
+            header = read_hf.read_header(folder / name, source)
             check_shard(name, header, listed)
             found.update({k: (folder / name, *entry) for k, entry in header.items() if wanted(k)})
         return found
@@ -71,26 +97,34 @@ def selected(source, tell, shape):
 
 class Checkpoint:
     def __init__(self, source, old, tell):
-        settings, whole, c = read_hf.read_settings(source.folder, old.config.cache)
+        settings, whole, c = read_settings(source.folder, old.config.cache)
         base = old.config
-        if not base.linear_heads or not base.channel_gates or settings["model_type"] != TYPE or settings.get("mtp_use_dedicated_embeddings"):
+        if not base.linear_heads or not base.channel_gates or settings["model_type"] not in KINDS or settings.get("mtp_use_dedicated_embeddings"):
             raise Refused("The draft layer needs a Qwen 3.5 checkpoint with shared token vectors. Choose one trained for this model.")
+        if getattr(old, "experts", None):
+            part = next(iter(old.experts.parts["decode"].values()))
+            if part.inside:
+                base = replace(base, ffn=part.inside * part.moe.attributes["hidden_dim"])
         for field in ("hidden", "heads", "kv_heads", "head_dim", "ffn", "vocab"):
             if getattr(c, field) != getattr(base, field):
                 raise Refused(f"The look-ahead layer has another {field} size. Take a checkpoint with the same sizes as the file.")
         tied = same_numbers(old.matrices["embed"], old.matrices["head"])
         self.drafter = replace(layer(c, tied), taps=(base.layers - 1,))
-        kind = TYPES[TYPE]
+        kind = TYPES[settings["model_type"]]
         tensors = selected(source, tell, (c.vocab, c.hidden))
         extra = {name: entry for name, entry in tensors.items() if name.startswith("mtp.")}
-        checkpoint = read_hf.Checkpoint(source.folder, replace(kind, begin={"mtp.": "model."}), None, extra)
+        checkpoint = read_hf.Checkpoint(source.folder, replace(kind, begin={"mtp.": "model."}, others=()), None, extra)
         n = c.hidden
         sizes = read_hf.shapes(self.drafter.config)
         sizes["0.channel_gate"] = sizes["0.q"]
         self.weights = {}
         try:
+            fused = checkpoint.fused_experts()
             for name, shape in sizes.items():
-                if name.startswith("0.") or name == "norm":
+                role = name.removeprefix("0.")
+                if role in read_hf.BANKS:
+                    self.weights[role] = read_hf.Bank(checkpoint.weight(*read_hf.place(name, sizes, kind, i, fused), shape[1:]) for i in range(shape[0]))
+                elif name.startswith("0.") or name == "norm":
                     self.weights[name.removeprefix("0.")] = checkpoint.weight(*read_hf.place(name, sizes, kind), shape)
             for name, width in (("fc", 2 * n), ("pre_fc_norm_embedding", 0), ("pre_fc_norm_hidden", 0)):
                 shape = (n, width) if width else (n,)
@@ -169,4 +203,7 @@ def matrices(checkpoint, old, last_gain, turned, pool):
         put(name, read(matrix * gain))
     for name in ("o", "down"):
         put(name, write(checkpoint.matrix(name)))
+    if c.mixture:
+        from . import look_experts
+        found.update(look_experts.matrices(checkpoint, pool))
     return scaled(checkpoint.drafter, found) if checkpoint.drafter.state != 1 else found

@@ -11,13 +11,16 @@ from math import prod
 import numpy as np
 from litert_lm_builder import tflite_schema_py_generated as tfl
 
+from . import gate as dense_gate
+from .check_choice import Choice
+from .choice import by_rank as rank_indices
 from .errors import Refused
 from .fields import content
 from .graph import WEIGHT
-from .record import scheduled_layers
+from .record import Mixture, scheduled_layers
 from .moe import MOE, Projection, options
 from .old_graph import BITS, constant
-from .simulate import StandIn, gain, number_type, random, run
+from .simulate import gain, number_type, router_stand_in, run, Stacked
 from .squared_relu import LABEL, recover
 from .stored import StoredMatrix
 
@@ -34,7 +37,7 @@ class Inside(StoredMatrix):
     @property
     def identity(self):
         # Two views of the same bytes may have different shapes.
-        return self.at, self.tensor.place[1]
+        return super().identity if self.scale_bits else (self.at, self.tensor.place[1])
 
     def __init__(self, graph, t):
         if len(t.shape) == 2 and t.type == "INT8":
@@ -50,22 +53,32 @@ class Inside(StoredMatrix):
             raise Refused("The size of an expert weight does not fit its stored numbers.")
 
 
-def branches(signature):
+def branches(signature, grouped=False):
     graph = signature.graph
+    if getattr(graph, "layer_ops", graph.operators) is not graph.operators:
+        signature = copy(signature)
+        graph = signature.graph = copy(graph)
+        graph.operators = graph.layer_ops
     found = [o for o in graph.operators if o.kind == MOE]
     if not found:
         return []
     makers = {t: o for o in graph.operators for t in o.outputs}
     readers = defaultdict(list)
     for o in graph.operators:
-        for t in o.inputs:
+        for t in set(o.inputs):
             readers[t].append(o)
-    return [Branch(signature, o, makers, readers) for o in found]
+    edges = dense_gate.Edges(makers)
+    paths = dense_gate.paths(graph.operators, found, signature.name, signature.outputs, edges=edges)
+    gates = {path.moe: path.steps for path in paths.values()}
+    if len(gates) != len(paths):
+        raise Refused("Use at most one gate for the dense part of each expert layer.")
+    return [Branch(signature, o, edges, readers, gates.get(o, []), grouped) for o in found]
 
 
 class Branch:
-    def __init__(self, signature, moe, makers, readers):
+    def __init__(self, signature, moe, edges, readers, steps, grouped=False):
         graph, self.name = signature.graph, signature.name
+        self.makers = makers = edges.makers
         self.model, self.moe = graph.model, moe
         h, f, k, n = options(moe.attributes)
         if len(moe.inputs) != 10 or None in moe.inputs or len(moe.outputs) != 1:
@@ -92,12 +105,15 @@ class Branch:
             del self.weights["gate_codes"]
             if pairs[1].shape != pairs[3].shape:
                 raise Refused("Use the same block size for both scale tables of shared expert codes.")
+        self.block = 0
         for (rows, width), code, scale in zip(((f, h), (f, h), (h, f)), pairs[::2], pairs[1::2]):
             if code.shape != (rows, n, 1, width) or code.type.lower() != moe.attributes["weight_type"]:
                 raise Refused("The expert codes do not fit the sizes and type given to moe.")
             if (len(scale.shape) != 4 or scale.shape[:-1] != code.shape[:-1] or scale.type not in ("FLOAT16", "FLOAT32")
                     or scale.shape[-1] < 1 or width % scale.shape[-1] or width // scale.shape[-1] not in (32, 64, 128, width)):
                 raise Refused("Give each expert one scale per row or per block of 32, 64 or 128 numbers.")
+            if scale.shape[-1] > 1:
+                self.block = width // scale.shape[-1]
             q = code.quantization
             if q and q.number(4, "B"):
                 details, block = q.table(5), width // scale.shape[-1]
@@ -108,9 +124,11 @@ class Branch:
                     raise Refused("Each expert matrix must point to its own block scales.")
         if any(t in makers or t in graph.inputs for t in moe.inputs[3:]) or not constant(graph, factors):
             raise Refused("The expert codes, scales and factors must be constants.")
+        # A cast to 16 bits stays outside, since the products of the dense part can read it too.
+        full, x = x, edges.source(x)
         if x not in makers or makers[x].kind not in ("odml.rms_norm", "MUL", "odml.layer_norm"):
             raise Refused("The experts must read the output of the norm of their layer.")
-        wanted, own = {w, ids}, {moe}
+        wanted, own = {w, ids, full} - {x}, {moe}
         for o in reversed(graph.operators):
             if wanted.intersection(o.outputs):
                 if o.body is not None or o.added or o is makers[x]:
@@ -120,15 +138,18 @@ class Branch:
                 wanted.update(t for t in o.inputs if t is not None and t is not x)
         self.operators = [o for o in graph.operators if o in own]
         products = [o for o in self.operators if o.kind == "FULLY_CONNECTED"]
+        source = chosen = ids
         self.inside = 0
-        self.shared_gate = gate = None
-        if ids in makers and makers[ids].kind == "CONCATENATION":
-            joined = makers[ids]
+        self.shared_gate = steps[0] if steps else None
+        self.gate_steps = []
+        gate = None
+        if joined := edges.maker(ids, "CONCATENATION"):
+            w = edges.source(w)
             if (len(joined.inputs) != 2 or joined.option(0) not in (2, -1) or w not in makers or makers[w].kind != "CONCATENATION"
                     or makers[w].option(0) not in (2, -1)):
                 raise Refused("Append the dense pieces to both the numbers and the shares of the chosen experts.")
-            chosen, pieces = joined.inputs
-            source = chosen
+            source = chosen = joined.inputs[0]
+            pieces = joined.inputs[1]
             cut = makers.get(source)
             if cut and cut.kind == "SLICE":
                 source, start, size = cut.inputs
@@ -136,69 +157,81 @@ class Branch:
                         or not np.array_equal(size.values(), chosen.shape) or source.shape[:-1] != chosen.shape[:-1]
                         or source.shape[-1] != chosen.shape[-1] + (-chosen.shape[-1] % 4)):
                     raise Refused("Keep the first routed indices of each token.")
-            if source not in makers or makers[source].kind != "TOPK_V2" or source is not makers[source].outputs[1] or len(chosen.shape) != 3:
-                raise Refused("Choose the routed experts with TOPK before appending the dense pieces.")
+            piece_shape, pieces = pieces.shape, edges.source(pieces)
+            if source not in makers or len(chosen.shape) != 3:
+                raise Refused("Choose the routed experts before appending the dense pieces.")
             self.inside = count = k - chosen.shape[-1]
             n -= count
-            if (not 0 < count < k or count > 4 or not constant(graph, pieces) or pieces.shape != (*ids.shape[:-1], count)
-                    or pieces.type != "INT32" or pieces.place[1] > SMALL or not np.all(pieces.values() == np.arange(n, n + count))):
+            if (not 0 < count < k or count > 4 or not constant(graph, pieces) or piece_shape != (*ids.shape[:-1], count)
+                    or pieces.type != "INT32" or pieces.place[1] > SMALL or not np.all(pieces.values().reshape(-1, count) == np.arange(n, n + count))):
                 raise Refused("Number the dense pieces in order after the routed experts for every token.")
             if len(products) == 2:
-                self.shared_gate = products.pop()
-                gate = self.shared_gate.inputs[1]
-                if self.shared_gate.inputs[0] is not x or gate not in wanted or gate in graph.inputs or gate.shape != (1, h) or gate.type != "FLOAT32":
+                if self.shared_gate not in products:
+                    raise Refused("Give the dense pieces the sigmoid of the first gate score.")
+                self.gate_steps = steps
+                products.remove(self.shared_gate)
+                if (gate := self.shared_gate.inputs[1]) not in wanted or gate in graph.inputs:
                     raise Refused("Give the dense part one gate that reads the same norm as the router.")
-        if len(products) != 1 or products[0].inputs[0] is not x or sum(o.kind == "TOPK_V2" for o in own) != 1:
-            if makers[x].kind == "MUL" and any(o.inputs[0] in makers[x].inputs for o in products):
+        self.n = n
+        choice = self.choice = Choice(makers, source, n)
+        tops = [o for o in self.operators if o.kind == "TOPK_V2"]
+        pair = grouped and len(tops) == 2 and tops[0].inputs[0].shape[-1] * 2 == n  # a group of two holds both terms of its sum
+        expected = (2 if pair else 3) if grouped else 1
+        if len(products) != 1 or edges.source(products[0].inputs[0]) is not x or len(tops) != expected - choice.by_rank or self.inside and choice.scores is None:
+            if makers[x].kind == "MUL" and any(edges.source(o.inputs[0]) in makers[x].inputs for o in products):
                 raise Refused("The experts read a scaled input that the router does not. Keep the original file or use an export with the same normalized input for both.")
-            raise Refused(f"Use one FULLY_CONNECTED projection and one TOPK_V2 choice in the router of {self.name}.")
+            raise Refused(f"Use one FULLY_CONNECTED projection and one choice of the largest scores in the router of {self.name}.")
+        self.top = tops[-1] if tops else None
         self.router = products[0]
         matrix = self.weights["router"] = self.router.inputs[1]
-        if matrix.shape != (n, h) or matrix.type not in ("FLOAT32", "INT8") or matrix not in wanted:
+        self.with_gate = matrix.shape == (n + 4, h)
+        gate_cut = choice.gate(self.router, graph.operators) if self.with_gate else None
+        if matrix.shape not in ((n, h), (n + 4, h)) or matrix.type not in ("FLOAT32", "INT8") or matrix not in wanted:
             raise Refused("Give the router a float or signed byte matrix with one row per expert.")
         if self.inside and matrix.place is not None:
             if (len(makers[w].inputs) < 2 or any(o.option(1, "b") for o in (joined, makers[w]))
-                    or makers[source].inputs[0].shape != (*ids.shape[:-1], n) or chosen.shape[:-1] != ids.shape[:-1]):
+                    or self.top and self.top.inputs[0].shape[-1] != n or chosen.shape[:-1] != ids.shape[:-1]):
                 raise Refused("Append the dense numbers and shares after the choices without changing them.")
             shares, *extra = makers[w].inputs
+            extra = list(map(edges.source, extra))
             valid = shares.shape == chosen.shape and shares.type == "FLOAT32"
-            if gate is None:
+            if gate_cut:
+                sigmoid = makers.get(extra[0])
+                valid &= (extra == [extra[0]] * count and sigmoid is not None and sigmoid.kind == "LOGISTIC" and sigmoid.inputs == gate_cut.outputs)
+            elif gate is None:
                 valid &= (len(extra) == 1 and extra[0].shape == pieces.shape and extra[0].type == "FLOAT32"
                           and constant(graph, extra[0]) and np.all(extra[0].values() == 1))
             else:
-                sigmoid = makers.get(extra[0])
-                valid &= (extra == [extra[0]] * count and sigmoid is not None and sigmoid.kind == "LOGISTIC"
-                          and sigmoid.inputs == self.shared_gate.outputs and extra[0].shape == (*w.shape[:-1], 1)
-                          and extra[0].type == "FLOAT32" and not self.shared_gate.option(0, "b")
-                          and not any(self.shared_gate.inputs[2:]))
+                valid &= extra == self.gate_steps[-1].outputs * count
             if not valid:
                 raise Refused("Give every dense piece the sigmoid of its layer's gate or one when there is no gate.")
-        # Keep the correction in the byte comparison, even though it only affects the ranking.
-        self.makers = makers
-        self.top = next(o for o in own if o.kind == "TOPK_V2")
         self.routed = (makers[w].inputs[0], chosen) if self.inside else (w, ids)
-        rank = makers.get(self.source(self.top.inputs[0]))
-        if rank and rank.kind == "ADD" and len(rank.inputs) == 2:
-            _, correction = self.operands(rank)
-            if correction in wanted and prod(correction.shape) == n and correction.type == "FLOAT32":
-                self.weights["bias"] = correction
-        # Before packing, the writer names the correction.
-        pending = {t for o in own if o.kind == "ADD" for t in o.inputs if t in wanted and matrix.place is None and t.place is None
-                   and t not in graph.inputs and n * 4 <= SMALL
-                   and t.name == matrix.name.removesuffix("router") + "bias" and matrix.name.startswith(WEIGHT)
-                   and matrix.name.endswith(".expert_router") and prod(t.shape) == n and t.type == "FLOAT32"}
+        correction, pending = choice.correction, set()
+        rank = makers.get(self.source(self.top.inputs[0])) if self.top else None
+        if correction is None and rank and rank.kind == "ADD" and len(rank.inputs) == 2:  # the scores can also pass casts on their way to TOPK
+            _, constant_input = self.operands(rank)
+            if prod(constant_input.shape) == n and constant_input.type == "FLOAT32":
+                correction = constant_input
+        if correction in wanted:
+            self.weights["bias"] = correction
+            # Before packing, the writer names the correction.
+            if (matrix.place is None and correction.place is None and correction not in graph.inputs and n * 4 <= SMALL
+                    and correction.name == matrix.name.removesuffix("router") + "bias" and matrix.name.startswith(WEIGHT)
+                    and matrix.name.endswith(".expert_router")):
+                pending.add(correction)
         if gate and gate.place is None and matrix.place is None and gate.name == matrix.name.removesuffix("expert_router") + "shared_gate":
             pending.add(gate)
-        if any(not constant(graph, t) or t.place[1] > SMALL for t in wanted - {matrix} - pending):
+        rank_constants = {t for o in own if id(o) in choice.steps for t in o.inputs if t in wanted}
+        if any(not constant(graph, t) or t.place[1] > SMALL for t in wanted - {matrix} - pending - rank_constants):
             raise Refused("Aside from its matrix and the shared normalized input, each router input must be a constant of at most 1 MiB.")
         for o in own - {moe}:
             for t in o.outputs:
-                if t in graph.outputs or any(r not in own for r in readers[t]):
+                if t in graph.outputs or any(r not in own and r is not gate_cut for r in readers[t]):
                     raise Refused("Another part of the graph reads a value inside the router.")
         self.inputs, self.outputs = [x], outputs
         self.made = {id(t) for o in own for t in o.outputs} | {id(x)}
         self.made.update(map(id, outputs))
-        self._sum(graph)
+        self._sum(graph, edges)
 
     def source(self, t):
         """Pass through changes of shape and casts that preserve the kind of number."""
@@ -236,7 +269,7 @@ class Branch:
         if bias is None or bias.name not in (name, WEIGHT + name):
             raise Refused(f"Check the ADD of the router correction in block {layer} of {self.name}.")
 
-    def _sum(self, graph):
+    def _sum(self, graph, edges):
         """The result goes into the sum of the layer, sometimes through a change of shape or a split into two halves."""
         own = set(self.outputs)
         for o in graph.operators:
@@ -246,7 +279,7 @@ class Branch:
             if o.kind == "ADD" and other and not o.option(0, "b"):
                 self.second = o.inputs[1] in own
                 return
-            if o.kind == "RESHAPE" or o.kind in ("MUL", "SUB", "ADD") and not other and not o.option(0, "b"):
+            if edges.source(o.outputs[0]) in own or o.kind in ("MUL", "SUB", "ADD") and not other and not o.option(0, "b"):
                 own.update(o.outputs)
         raise Refused("The result of moe must go into the sum of its layer.")
 
@@ -256,16 +289,12 @@ class Branch:
         Split the largest offsets between the two groups. Give each group
         room above the middle even after the sigmoid compresses the scores.
         """
-        for o in self.operators:
-            if o.kind != "ADD" or 2 * k > len(rows):
-                continue
-            for t in o.inputs:
-                if t.place and t.type == "FLOAT32" and prod(t.shape) == len(rows):
-                    order = np.argsort(-t.values().ravel(), kind="stable")
-                    rows[order[2 * k:]] *= .04
-                    rows[order[:2 * k:2]] = np.linspace(6, 10, k)
-                    rows[order[1:2 * k:2]] = -np.linspace(6, 10, k)
-                    return
+        bias = self.weights.get("bias")
+        if bias and bias.place and 2 * k <= len(rows) and prod(bias.shape) == len(rows):
+            order = np.argsort(-bias.values().ravel(), kind="stable")
+            rows[order[2 * k:]] *= .04
+            rows[order[:2 * k:2]] = np.linspace(6, 10, k)
+            rows[order[1:2 * k:2]] = -np.linspace(6, 10, k)
 
     def plain(self, stand_in, x):
         """Decode is the reference for every prompt, one token at a time."""
@@ -291,15 +320,14 @@ class Branch:
         new.quantization = tfl.QuantizationParametersT.InitFromObj(old.Quantization())
         return y
 
-    def copy(self, tables, g, x, prefix):
+    def copy(self, tables, call, x, prefix):
+        g = call.g
         graph = subgraph(tables, g.sub.name)
         known = {self.inputs[0]: x, None: -1}
         names = {t: WEIGHT + prefix + "expert_" + name for name, t in self.weights.items()}
 
         if self.moe.inputs[-1].name.startswith(LABEL):
             names[self.moe.inputs[-1]] = self.moe.inputs[-1].name
-        if self.shared_gate:
-            names[self.shared_gate.inputs[1]] = WEIGHT + prefix + "shared_gate"
 
         def take(t):
             if t not in known:
@@ -318,7 +346,29 @@ class Branch:
                 g.sub.tensors[index] = stored
             return known[t]
 
+        change = call.form.choice == "by_rank" and not self.choice.by_rank
         for o in self.operators:
+            if o in self.gate_steps:
+                if o is self.shared_gate:
+                    known[self.gate_steps[-1].outputs[0]] = call.dense_gate(x, prefix)
+                continue
+            if change and self.with_gate and o.kind == "SLICE" and o.inputs[0] is self.router.outputs[0] and o.outputs[0].shape[-1] == self.n:
+                # The full product can go straight into the comparisons. Normalization still needs the old width.
+                source = take(o.inputs[0])
+                known[o.outputs[0]] = source if self.choice.scores is o.outputs[0] else g.gather(source, g.integers(range(self.n)), axis=2)
+                continue
+            if change and o is self.top:
+                scores, count = o.inputs
+                values, ids = o.outputs
+                k = ids.shape[-1]
+                if (scores.shape not in ((1, self.n), (1, 1, self.n)) or self.choice.ids is not ids or not count.place or count.values().size != 1
+                        or count.values().item() != k or k != self.moe.attributes["num_active_experts"] - self.inside):
+                    raise Refused("Use experts.by_rank with a router that chooses a fixed number of experts directly from one row.")
+                used = any(values in step.inputs for step in self.operators)
+                line, known[ids] = rank_indices(g, take(scores), self.n, k, used, corrected="bias" in self.weights)
+                if used:
+                    known[values] = g.gather(take(scores), line, axis=len(scores.shape) - 1)
+                continue
             op = tfl.OperatorT.InitFromObj(graph.Operators(o.at))
             code = tfl.OperatorCodeT.InitFromObj(tables.model.OperatorCodes(op.opcodeIndex))
             if op.builtinOptions2 or op.largeCustomOptionsSize or np.any(op.mutatingVariableInputs) or op.intermediates is not None and len(op.intermediates):
@@ -331,9 +381,11 @@ class Branch:
             inputs, outputs = ([self.inputs[0], *o.inputs[1:]], self.outputs) if o is self.moe else (o.inputs, o.outputs)
             op.inputs, op.outputs = list(map(take, inputs)), list(map(take, outputs))
             g.sub.operators.append(op)
+        if self.with_gate:
+            g.router_scores = known[self.router.outputs[0]]
         return known[self.outputs[0]]
 
-    def description(self, tables, name):
+    def description(self, tables, name, changed=False):
         """Number values locally. Input order matters even for two equally shaped matrices."""
         graph = subgraph(tables, name)
         values = {self.inputs[0]: "norm", None: None} | {t: key for key, t in self.weights.items()}
@@ -350,7 +402,33 @@ class Branch:
             return content(graph.Tensors(t.index), same, omit=("name", "buffer", "externalBuffer"))
 
         result = []
-        for i, o in enumerate(self.operators):
+        for o in self.operators:
+            if o in self.gate_steps:
+                # Both paths have already proved the cut, sigmoid and zero rows.
+                values[self.gate_steps[-1].outputs[0]] = "dense gate"
+                continue
+            # When replacing TOPK compare the consumers of both outputs, including which one supplies shares.
+            if changed:
+                if self.with_gate and o.kind in ("SLICE", "GATHER") and o.inputs[0] is self.router.outputs[0] and o.outputs[0].shape[-1] == self.n:
+                    values[o.outputs[0]] = values[o.inputs[0]]
+                    continue
+                if o is self.top:
+                    values.update(zip(o.outputs, ("values", "indices")))
+                    result.append(("choice", values[o.inputs[0]]))
+                    continue
+                if id(o) in self.choice.steps:
+                    if o.outputs[0] is self.choice.ids:
+                        result.append(("choice", values[self.choice.scores]))
+                        values[self.choice.ids] = "indices"
+                    continue
+                if o.kind == "RESHAPE" and o.inputs[0] is self.choice.best:
+                    values[o.outputs[0]] = "vector"
+                    continue
+                if (o.kind == "GATHER" and values.get(o.inputs[1]) == "vector" and o.inputs[0] is self.choice.scores
+                        and o.option(0) == len(o.inputs[0].shape) - 1 and not o.option(1)):
+                    values[o.outputs[0]] = "values"
+                    continue
+            i = len(result)
             op = graph.Operators(o.at)
             args = []
             for t in ([self.inputs[0], *o.inputs[1:]] if o is self.moe else o.inputs):
@@ -368,20 +446,8 @@ def subgraph(tables, name):
     return tables.model.Subgraphs(tables.signatures[name].SubgraphIndex())
 
 
-def router_stand_in(name, shape, chosen):
-    """Leave a gap for either sign of the projection so rounding cannot change which experts are chosen."""
-    n = shape[0]
-    value = StandIn(name, shape)
-    rows = np.linspace(-1., 1., n)
-    rows[:chosen] -= .5
-    rows[-chosen:] += .5
-    value.rows = rows[random(name, n).argsort(), None]
-    value.columns = value.columns[:, :1]
-    return value
-
-
 class Experts:
-    def __init__(self, model, tables, config):
+    def __init__(self, model, tables, config, decoded):
         from .plain_experts import check_router
 
         self.tables, self.parts, self.matrices, self.last = tables, {}, {}, config.layers - 1
@@ -389,10 +455,11 @@ class Experts:
         self.blocks = config.blocks
         if self.blocks:
             self.last = max(i for i, b in enumerate(self.blocks) if b in "M*")
-        scale = None
+        self.awake, scale = False, None
         for name in ["decode", *sorted(set(model.signature_names) - {"decode"})]:
             call = model.signature(name)
-            parts = branches(call)
+            parts = decoded if name == "decode" else branches(call)
+            self.awake |= call.graph.layer_ops is not call.graph.operators
             layers = [i for i in self.layers if i < config.layers - 1 or "logits" in call.outputs or len(parts) == len(self.layers)]
             if self.blocks:
                 layers = scheduled_layers(self.blocks, "logits" in call.outputs)
@@ -401,7 +468,7 @@ class Experts:
             self.parts[name] = dict(zip(layers, parts))
             for i, part in self.parts[name].items():
                 # A changed last operation can hide the correction from the weight reader.
-                corrected = any(o.kind == "ADD" and o.at < part.top.at for o in part.operators)
+                corrected = any(o.kind == "ADD" and o.at < part.top.at for o in part.operators) if part.top else "bias" in part.weights
                 gated = config.channel_gates and {"LOGISTIC", "DIV"} <= {o.kind for o in part.operators}
                 if self.blocks or corrected or gated or scale is not None:
                     scale = check_router(part, i, config, scale)
@@ -425,7 +492,7 @@ class Experts:
                         recover(inputs[4].values(), inputs[6].values(), float(values.flat[0]))
                 if part.moe.attributes != original.moe.attributes or not same:
                     raise Refused(f"The options or factors of moe in layer {i} of {name} differ from decode.")
-                if part.inside != original.inside or bool(part.shared_gate) != bool(original.shared_gate):
+                if part.with_gate != original.with_gate or part.inside != original.inside or bool(part.shared_gate) != bool(original.shared_gate):
                     raise Refused(f"Use the same dense pieces and gate as decode in layer {i} of {name}.")
                 if part.shared_gate and part.shared_gate.inputs[1].place != original.shared_gate.inputs[1].place:
                     raise Refused(f"Use the dense gate of layer {i} of decode in {name}.")
@@ -445,13 +512,30 @@ class Experts:
                         if bytes(m.scales(0, m.shape[0])) != bytes(other.scales(0, m.shape[0])):
                             raise Refused("A prompt router must use the same scales as decode.")
 
+        self.routing = None
+        if scale and scale[2] == 1e-6:
+            # The extra softmax entry identifies the denominator even without the checkpoint.
+            part = next(iter(self.parts["decode"].values()))
+            attrs = part.moe.attributes
+            self.routing = Mixture(part.n, attrs["num_active_experts"], attrs["hidden_dim"], "sigmoid", bias=True, total=scale[1], epsilon=scale[2])
+
+    def rank_warning(self, changes=None):
+        for layer, part in self.parts["decode"].items():
+            if not part.choice.by_rank and "bias" in part.weights:
+                row = (changes or {}).get(f"{layer}.expert_bias")
+                correction = np.frombuffer(row.codes(0, 1), "<f4") if row else part.weights["bias"].values()
+                if not np.max(np.abs(correction)) <= 7:
+                    return (f"Keeping the original expert choice because the largest absolute correction "
+                            f"in layer {layer} plus one exceeds 8.")
+
     def stand_ins(self, weights):
         for name, m in self.matrices.items():
             layer = int(name.split(".")[0])
             part = self.parts["decode"][layer]
             if name.endswith("_codes"):
                 h, f, _, _ = options(part.moe.attributes)
-                value = Projection(name, m.tensor.shape, min(f // 2, h) if layer in self.gated else 0)
+                shared = min(f // 2, h) if layer in self.gated else 0
+                value = Projection(name, m.tensor.shape, shared, weights.low.get(f"{layer}.down", 1.))
             elif name.endswith("_bias"):
                 value = m.tensor.values().astype("f8")
             elif name.endswith("_scales"):
@@ -459,7 +543,9 @@ class Experts:
             else:
                 k = part.moe.attributes["num_active_experts"] - part.inside
                 value = router_stand_in(name, m.shape, k)
-                part.separate(value.rows[:, 0], k)
+                part.separate(value.rows[:part.n, 0], k)
+                if part.with_gate:
+                    weights.made[f"{layer}.shared_gate"] = Stacked([(value, part.n, 1)])
             weights.made[weights.same[name]] = value
 
         # In the rows unique to each expert use the router direction for
@@ -494,7 +580,10 @@ class Experts:
                     new.nemotron(i)
                 if named and any(t.name != WEIGHT + f"{i}.expert_{key}" for key, t in new.weights.items()):
                     raise Refused(f"The expert weights of layer {i} changed places in {name}.")
-                actual = new.description(tables, name)
+                if named and new.shared_gate and new.shared_gate.inputs[1].name != WEIGHT + f"{i}.shared_gate":
+                    raise Refused(f"Use the dense gate of layer {i} in {name}.")
+                changed = name == "decode" and new.choice.by_rank and not old.choice.by_rank
+                actual = new.description(tables, name, changed)
                 if short and name == "decode":
                     from .nemotron_file import routing
 
@@ -505,8 +594,7 @@ class Experts:
                         raise Refused(f"The router weights or expert settings changed in layer {i}.")
                     replacements[i] = actual
                     continue
-                wanted = proven[i] if proven and name == "decode" else old.description(self.tables, name)
+                wanted = proven[i] if proven and name == "decode" else old.description(self.tables, name, changed)
                 if wanted != actual:
                     raise Refused(f"The router or moe of layer {i} changed in {name}.")
         return replacements
-

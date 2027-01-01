@@ -1,4 +1,4 @@
-"""The lines "texts" and "sums" read their inputs together so that each layer is fetched just once per reader.
+"""The lines "texts" and "sums" read their inputs together so that each layer is fetched once per batch.
 Only a file rounded with a text gets the line "texts".
 
 Such a file can break in single texts: from some token on, many of those that stand there are far from what it expects. It can do so in 32-bit
@@ -23,7 +23,8 @@ from threading import Lock
 
 import numpy as np
 
-from . import check_sums, progress
+from . import check_sums, progress, tiles
+from .check_scores import Scores, score
 from .check_file import Line, tables
 from .check_products import expert_answer
 from .check_stopped import NotFinished, not_finished
@@ -48,20 +49,28 @@ class Held:
         return y
 
 
-class Answer:
-    """The output matrix can be large. Only ask for scores that predict part of the number."""
-
-    def __init__(self, head, start, stop):
-        self.head, self.places = head, slice(start - 1, stop - 1)
-
-    def times(self, x):
-        return self.head.times(x[self.places])
-
-
 def chances(original, rows, look_up, texts, pool, tell, products=None, ranges=None, *, answers=(), clipping=None):
     """For each text the logarithm of the chance of every token behind the first. rows(name) = the numbers of a matrix, look_up(tokens) = their
     vectors. All texts pass one layer together. With products, use the file's experts and its own choices.
     For the last len(answers) texts return the likeliest tokens in the answer spans instead of log chances."""
+    limit = tiles.current.get().text
+    if sum(map(len, texts)) > limit and len(texts) > 1:
+        results, start = [], 0
+        while start < len(texts):
+            stop, count = start + 1, len(texts[start])
+            while stop < len(texts) and count + len(texts[stop]) <= limit:
+                count += len(texts[stop])
+                stop += 1
+            first = len(texts) - len(answers)
+            spans = answers[max(start - first, 0):max(stop - first, 0)]
+            results.extend(_batch(original, rows, look_up, texts[start:stop], pool, tell, products, ranges, spans, clipping))
+            start = stop
+        return results
+    return _batch(original, rows, look_up, texts, pool, tell, products, ranges, answers, clipping)
+
+
+def _batch(original, rows, look_up, texts, pool, tell, products, ranges, answers, clipping):
+    """Read one bounded group, sharing clipping counts with the rest of the reading."""
     c, here, lock = (products or ranges or original).config, {}, Lock()
     if clipping:
         from dataclasses import replace
@@ -77,6 +86,8 @@ def chances(original, rows, look_up, texts, pool, tell, products=None, ranges=No
             return here[name]
 
     ordinary = len(texts) - len(answers)
+    readers = [Scores(t[1:], slice(None, -1)) for t in texts[:ordinary]]
+    readers.extend(Scores(span=slice(a - 1, b - 1)) for a, b in answers)
 
     def reading(index, tokens):
         n, places = len(tokens), np.arange(len(tokens))
@@ -87,22 +98,12 @@ def chances(original, rows, look_up, texts, pool, tell, products=None, ranges=No
             return lambda: mixtures[index]
 
         def own(name):
-            if name == "head" and index >= ordinary:
-                return Answer(weight(name), *answers[index - ordinary])
+            if name == "head":
+                return readers[index]
             return request if name.endswith(".moe") else weight(name)
 
         return decoder(c, own, look_up(tokens), places, places, np.tri(n, dtype="?"), lambda layer, q: empty.copy(), lambda layer: empty.copy(), attention=np.float32,
                        history=before_a_text(c), observe=clipping.observe if clipping else None)
-
-    def of_tokens(pair):
-        with np.errstate(over="ignore", invalid="ignore"):
-            index, (step, tokens) = pair
-            scores = next(step)
-            if index >= ordinary:
-                return np.where(np.isfinite(scores).all(1), scores.argmax(1), -1).tolist()
-            scores = scores[:-1].astype("f4")
-            scores -= scores.max(1, keepdims=True)
-            return (scores[np.arange(len(scores)), tokens[1:]] - np.log(np.exp(scores).sum(1))).tolist()
 
     def advance(step):
         with np.errstate(over="ignore", invalid="ignore"):
@@ -120,11 +121,26 @@ def chances(original, rows, look_up, texts, pool, tell, products=None, ranges=No
             list(pool.map(advance, steps))
             x = np.concatenate(pending)
             scores = weight(f"{layer}.expert_router").times(x)
-            result, _, _ = expert_answer(original, layer, x, scores, pool, products, texts=True, ranges=ranges)
+            if hasattr(original, "expert_answer"):
+                result = original.expert_answer(layer, x, scores, pool)
+            else:
+                result, _, _ = expert_answer(original, layer, x, scores, pool, products, texts=True, ranges=ranges)
             mixtures = np.split(result, np.cumsum(list(map(len, texts)))[:-1])
             del x, scores, result
             here.clear()
-    return list(pool.map(of_tokens, enumerate(zip(steps, texts))))
+    if not texts:
+        return []
+    list(pool.map(advance, steps))
+    here.clear()
+    if ranges:
+        ranges.tokens += sum(map(len, texts))
+    if hasattr(rows, "head"):
+        read_head, vocab = rows.head, c.vocab
+    else:
+        # Callers with an in-memory matrix supply only a whole-row accessor.
+        head = rows("head")
+        read_head, vocab = lambda start, n: head[start:start+n], len(head)
+    return [v.tolist() for v in score(readers, read_head, vocab, getattr(c, "logit_scale", 1.), pool)]
 
 
 def broken(mine, other):
@@ -145,15 +161,15 @@ def reading_work(by_text, sums):
     return " and ".join(filter(None, ("short texts in 20 kinds" if by_text else "", "120 short sums" if sums else "")))
 
 
-def readings(path, original, products, threads, by_text, sums, tell=progress.part, ranges=None, tuned=False):
+def readings(path, original, products, threads, by_text, sums, tell=progress.part, ranges=None, tuned=False, *, tokenizer=None):
     name = "texts" if by_text else "sums"
     if sums and getattr(products.file, "only_on_a_gpu", False):
         if by_text:
-            yield from readings(path, original, products, threads, True, False, tell, ranges, tuned)
+            yield from readings(path, original, products, threads, True, False, tell, ranges, tuned, tokenizer=tokenizer)
         yield "sums", check_sums.not_run("The file allows only a GPU.")
         return
     try:
-        for item in _readings(path, original, products, threads, by_text, sums, tell, ranges, tuned):
+        for item in _readings(path, original, products, threads, by_text, sums, tell, ranges, tuned, tokenizer):
             yield item
             name = "sums"
     except (MemoryError, NotFinished):
@@ -164,13 +180,14 @@ def readings(path, original, products, threads, by_text, sums, tell=progress.par
         yield name, Line(False, f"Could not compare the {name} ({why}).")
 
 
-def _readings(path, original, products, threads, by_text, sums, tell, ranges, tuned):
-    """Read the prose and code first, then the sums, in one pass over each set of weights."""
+def _readings(path, original, products, threads, by_text, sums, tell, ranges, tuned, tokenizer):
+    """Read prose, code and sums in batches. The original can try a second wording."""
     from .check_file import File
     from .check_original import in_own_process
     from .check_rounding import finer
     from .check_run import look_up
     from .errors import Refused
+    from .reading import PlainRefused
 
     samples = json.loads(TEXTS.read_text(encoding="utf-8")) if by_text else []
     cases = list(check_sums.questions()) if sums else []
@@ -181,7 +198,7 @@ def _readings(path, original, products, threads, by_text, sums, tell, ranges, tu
             inputs.extend(check_sums.talks(template, cases, wordings))
     name = "texts" if by_text else "sums"
     try:
-        cut, error = in_own_process(__name__, path, data=json.dumps(inputs))
+        cut, error = in_own_process(__name__, tokenizer or path, data=json.dumps(inputs))
     except NotFinished as why:
         yield name, not_finished(str(why), why.again)
         return
@@ -223,9 +240,12 @@ def _readings(path, original, products, threads, by_text, sums, tell, ranges, tu
             yield "sums", Line(False, "A question contains a token outside the checkpoint vocabulary.")
             return
         count = sum(map(len, tokens))
-        lengths = [len(t) for _, _, t in long] + [b - a for a, b in spans]
-        scores = sum(sorted(lengths, reverse=True)[:threads])
-        memory = 4 * (count * c.hidden + (c.hidden + scores) * c.vocab)
+        if tokenizer:
+            from .check_memory import estimate
+
+            estimate(original, threads, count, "texts and sums" if by_text and sums else name)
+        tile = tiles.current.get()
+        memory = 4 * (min(count, tile.text) * c.hidden + (c.hidden + threads * tile.tokens) * min(c.vocab, tile.rows(c.hidden)))
         progress.say(f"reading   {count:,} tokens per reader, about {memory:,} bytes for the hidden state, output matrix and scores alone")
 
     # Each question repeats much of the same prompt. Avoid reopening the checkpoint for every occurrence.
@@ -236,7 +256,11 @@ def _readings(path, original, products, threads, by_text, sums, tell, ranges, tu
     try:
         with ThreadPoolExecutor(threads) as pool:
             def before(tokens, spans, ranges=None):
-                return chances(original, lambda name: original.weights[name].rows(0, original.weights[name].shape[0]),
+                def rows(name):
+                    return original.weights[name].rows(0, original.weights[name].shape[0])
+
+                rows.head = lambda start, n: original.weights["head"].rows(start, n)
+                return chances(original, rows,
                                lambda ids: np.concatenate([vector(t) for t in ids]), tokens, pool,
                                lambda where: tell(f"the original, {where}"), ranges=ranges, answers=spans)
 
@@ -246,17 +270,21 @@ def _readings(path, original, products, threads, by_text, sums, tell, ranges, tu
                     break  # without a chat template both forms are the same text
                 asked, kept, questions = form
                 rows, spans = [t for t, _, _ in questions], [(a, b) for _, a, b in questions]
-                first = [*first[: len(long)], *before(rows, spans)]
+                first = [*first[: len(long)], *before(rows, spans, ranges)]
                 tokens = [t for _, _, t in long] + rows
             vector.cache_clear()
             if tuned:
                 from .check_model import with_file_vectors
 
                 original = with_file_vectors(original, path)
-            second = chances(original, lambda name: products.rows(name, 0, original.weights[name].shape[0]),
+            def stored(name):
+                return products.rows(name, 0, original.weights[name].shape[0])
+
+            stored.head = lambda start, n: products.rows("head", start, n)
+            second = chances(original, stored,
                              lambda ids: look_up(table, np.array(ids)), tokens, pool, lambda where: tell(f"the numbers of the file, {where}"), products, answers=spans,
                              **({"clipping": clipping} if clipping else {}))
-    except Refused as why:
+    except (PlainRefused, Refused) as why:
         if not sums:
             raise
         if long:
@@ -270,6 +298,8 @@ def _readings(path, original, products, threads, by_text, sums, tell, ranges, tu
         if clipping:
             sentence = ", ".join(f"{row['clipped']:,} of {row['total']:,} {name}" for name, row in clipping.counts.items())
             line = line._replace(details=line.details | {"cache_clipping": clipping.counts}, sentence=line.sentence + f". The 8-bit cache cut off {sentence}")
+        if n < len(samples):
+            line = line._replace(details=line.details | {"short_texts": len(samples) - n})
         yield "texts", line
     if sums:
         yield "sums", check_sums.result(kept, questions, first[n:], second[n:], by_text, more, left_out=len(cases) - len(kept), asked=asked) if forms else skipped
@@ -279,6 +309,11 @@ def judge(kinds, texts, original, file, more=""):
     """`more` is what else to try when a text is broken."""
     found, gaps = [], {}
     for kind, text, other, mine in zip(kinds, texts, original, file):
+        if not np.isfinite(other).all():
+            return not_finished(f"The original gave a non-finite score in {kind}. Check the checkpoint.")
+        if not np.isfinite(mine).all():
+            at = int(np.flatnonzero(~np.isfinite(mine))[0]) + GIVEN
+            return Line(False, f"The file gave a non-finite score at token {at} in {kind}.", {"kind": kind, "token": at})
         bad, lost, at = broken(mine, other)
         gaps.setdefault(kind, []).append(float(np.mean(np.subtract(mine, other))))
         if bad:

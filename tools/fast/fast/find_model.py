@@ -15,7 +15,8 @@ from pathlib import Path
 from . import progress
 from .errors import Refused, Unusable
 from .languages import card_of, of_a_card
-from .read_hf import ADAPTER, INDEX, ONE, weight_files
+from .read_hf import ADAPTER, INDEX, ONE, read_header, weight_files
+from .refetch import damaged
 
 SMALL = ["*.json", "*.jinja"]
 FOLDERS = ["*/*"]  # other forms of the model
@@ -40,11 +41,26 @@ class Source:
             return []
         if lost := [f for f in self.read if f not in self.sizes]:
             raise Unusable(f"{self.name} is not complete on Hugging Face: its list of weights names {lost[0]}, and there is no such file.")
+        for file in self.read:
+            if (self.folder / file).is_file():
+                self.check_length(file)
         return [f for f in self.read if not (self.folder / f).is_file()]
+
+    def check_length(self, file):
+        expected = (self.sizes or {}).get(file)
+        path = self.folder / file
+        actual = path.stat().st_size if path.is_file() else None
+        if actual is None:
+            raise damaged(file, "is missing after download", self)
+        if expected is not None and actual != expected:
+            raise damaged(file, f"has {actual:,} bytes but the server reports {expected:,}", self)
 
     def get_weights(self, tell, only=None):
         """Fetches what is missing. `tell` gets one sentence with the size before."""
         missing = self.missing(only)
+        for file in self.read:
+            if file not in missing:
+                read_header(self.folder / file, self)
         if not missing:
             return
         size, free = sum(self.sizes[f] or 0 for f in missing), shutil.disk_usage(self.folder).free
@@ -53,6 +69,9 @@ class Source:
             if size > free:
                 raise Unusable(f"{self.name} needs {size_in_words(size)} for its weights, and the disk of {self.folder} has {size_in_words(free)} left. HF_HOME names another place.")
             download(self.name, self.revision, missing)
+        for file in missing:
+            self.check_length(file)
+            read_header(self.folder / file, self)
 
     def weights(self):
         """[(file, bytes, the day on which it was written here)] of the files that the work reads."""
@@ -85,13 +104,17 @@ class Source:
         from .look_ahead_download import NoRanges, reader
 
         there = self.folder / file
+        if there.is_file():
+            self.check_length(file)
         size = there.stat().st_size if there.is_file() else (self.sizes or {}).get(file)
-        if type(size) is not int or size < 10:
+        if type(size) is int and size < 10:
+            raise damaged(file, "is too short for a tensor header", self)
+        if type(size) is not int:
             raise Unusable(f"Check the size of {file} before reading the tensor.")
         try:
             with ExitStack() as stack:
                 read = reader(stack, self, file, size)
-                header = read_hf.tensor_header(file, size, read, remote=not there.is_file())
+                header = read_hf.tensor_header(file, size, read, remote=not there.is_file(), source=self)
                 if (self.folder / INDEX).is_file():
                     read_hf.check_index(file, header, read_hf.read_index(self.folder))
                 name = choose(list(header))

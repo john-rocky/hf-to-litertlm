@@ -147,17 +147,17 @@ class Proof(unittest.TestCase):
 
         f = frequencies(500000., 16)
         f[4:] /= 8
-        waves = decoder.Call.waves_of_slots
+        waves = decoder.waves_of_slots
 
-        def wrong(call):
-            cosine, sine = waves(call)
+        def wrong(*args):
+            cosine, sine = waves(*args)
             cosine[-1, 0] += .1
             return cosine, sine
 
         for norm in ("none", "before"):
             c = replace(LANGUAGE, frequencies=tuple(f.tolist()), qk_norm=norm)
             self.right(c)
-            with mock.patch.object(decoder.Call, "waves_of_slots", wrong), self.assertRaisesRegex(Refused, "frequencies"):
+            with mock.patch.object(decoder, "waves_of_slots", wrong), self.assertRaisesRegex(Refused, "frequencies"):
                 proved(c)
 
     def test_passing_norm(self):

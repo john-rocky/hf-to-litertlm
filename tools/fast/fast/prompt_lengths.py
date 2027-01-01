@@ -17,15 +17,20 @@ longer one:
     - A file that ends at 256 gets no longer one: with one for 1,024 its prompts of 512 to about 850 tokens would take longer, and the mean over all
       lengths would be no better (reckoned).
 
+A file that also looks at pictures gets one for 512 beside the others. A picture has some hundred tokens (331 in MiniCPM-o 5.5, and a short question
+behind it makes 350): too few for half of 1,024, so that they would take three calls of 128.
+
 All graphs of a file read the same matrices, so the file hardly grows."""
 import argparse
 
 from .errors import Refused, Unusable
 from .given import opened
+from .record import ExpertMixedConfig
 
 FORM = "prompt.lengths"
 LENGTHS = {1024: range(129, 1 << 31), 128: range(65, 129), 64: range(33, 65), 16: range(9, 33)}  # the default, from the longest to the shortest
 LONGEST_ADDED = 512  # beside the graphs that a file has
+PICTURES = 512  # beside the default, in a new file whose prompts bring pictures
 COUNTED = 2048  # above this a sum of ones in 16 bits is no longer exact
 MAX_ELEMENTS = (1 << 31) - 1  # the runtime indexes a tensor with signed 32-bit numbers
 DORY_DRAFT = (
@@ -101,6 +106,8 @@ def check(lengths, c, old=None):
         raise BadLengths(f"--prompt-lengths asks for {longest:,} tokens in a cache of {slots:,} slots.")
     if longest * slots > MAX_ELEMENTS:
         raise BadLengths(f"The mask for {longest:,} tokens and {slots:,} slots exceeds the runtime limit of {MAX_ELEMENTS:,} elements.")
+    if isinstance(c, ExpertMixedConfig) and c.conv_length == 3 and longest > max(LENGTHS):
+        raise BadLengths(f"Use at most {max(LENGTHS)} tokens per prompt graph for LFM experts.")
     if c.conv_layers and not c.blocks and longest > COUNTED:
         kind = "linear attention" if c.linear_heads else "Mamba" if c.mamba_heads else "a short convolution"
         raise BadLengths(f"The state of {kind} needs an exact token count, which 16 bits can give only up to {COUNTED:,}.")
@@ -161,6 +168,12 @@ def resized(port, shape, before, after):
     if len(shape) <= axis or shape[axis] != int(before[8:]):
         return None
     return (*shape[:axis], int(after[8:]), *shape[axis + 1:])
+
+
+def of_a_new_file(config, lengths=LENGTHS):
+    """The prompt graphs of a file that is written from the original model, from the longest to the shortest."""
+    more = [PICTURES] if config.prefill_input == "embeddings" else []
+    return sorted((n for n in {*lengths, *more} if n < config.cache and fits(n, config)), reverse=True) or [min(lengths)]
 
 
 def lacking(old, cache):

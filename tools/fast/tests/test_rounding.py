@@ -54,6 +54,21 @@ class Rounding(unittest.TestCase):
                     self.assertFalse(line.passed, line.sentence)
                     self.assertIn("is not the original's", line.sentence)
 
+    def test_gain_of_zeros_and_ones(self):
+        """In one prompt graph a gain holds zeros and ones. That is no mask."""
+        original, new = self.made("llama", 8)
+        file = wrong_files.File(new)
+        name, graph = next((k, g) for k, g in file.graphs.items() if k.startswith("prefill"))
+        op = file.operators(graph, "odml.rms_norm")[0]
+        old = graph.tensors[op.inputs[1]]
+        op.inputs = op.inputs.copy()
+        op.inputs[1] = file.constant(graph, (np.arange(np.prod(old.shape)) % 2).astype("f4"), old.shape, old.type)
+        graph.tensors[op.inputs[1]].name = old.name
+        wrong = self.folder / "gain.litertlm"
+        file.write(wrong)
+        self.assertTrue(compare_with_original(File(new), original, 2).passed)
+        self.assertFalse(compare_with_original(File(wrong), original, 2).passed, name)
+
     def test_coarse_scales(self):
         """A scale that is far too coarse makes every number a zero, and zeros are less than half such a step away."""
         words = "import runpy, sys; sys.path.insert(0, {0!r}); from fast.quantize import Rounded; find = Rounded.find_scales; " \

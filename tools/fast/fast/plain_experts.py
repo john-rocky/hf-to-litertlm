@@ -1,17 +1,18 @@
 """Compute the routed feed-forward part from its weights and prepare weights for the graph proof."""
 from copy import copy
+from itertools import chain
 from math import prod
 
 import numpy as np
 
 from .errors import Differs, Refused
-from .experts import branches, router_stand_in
+from .experts import branches
 from .graph import WEIGHT
 from .grouped_experts import choice, with_dense
 from .moe import Projection, mixture, product
 from .record import scheduled_layers
 from .reference import ACTIVATIONS
-from .simulate import gain, number_type, random, run
+from .simulate import gain, number_type, random, router_stand_in, run
 
 
 def plain(c, weight, p, x, stored=True):
@@ -79,10 +80,10 @@ def stand_ins(c, weights):
         for part, rows, width in (("gate", f, h), ("up", f, h), ("down", h, f)):
             if part == "gate" and not m.gate:
                 continue
-            blocks = width // (m.block or width)
+            blocks = width // (m.block_for(layer) or width)
             codes, scales = prefix + part + "_codes", prefix + part + "_scales"
             shapes[codes], shapes[scales] = (rows, count, 1, width), (rows, count, 1, blocks)
-            made[codes] = Projection(codes, shapes[codes], shared)
+            made[codes] = Projection(codes, shapes[codes], shared, weights.low.get(p + "down", 1.))
             made[scales] = gain(scales, (count, blocks))
         # Align the varying part of the gates with the router, compensating for the block scales.
         # As the router changes sign and swaps its chosen group, those gate features go through zero.
@@ -95,14 +96,20 @@ def stand_ins(c, weights):
             shapes[prefix + "gate_scales"] = shapes[prefix + "up_scales"]
             made[prefix + "gate_scales"] = scales * m.square.gate
             scales *= m.square.up
-        weight_size = weights.low.get(p + "down", 1.)
-        down = made[prefix + "down_codes"]
-        down.base.rows *= weight_size
-        if down.average is not None:
-            down.average *= weight_size
         weights.shapes.update(shapes)
         weights.made.update(made)
         weights.made[p + "moe"] = lambda x, p=p: plain(c, weights, p, x)
+
+
+class Joined:
+    """The graph sees the gate as part of the router. The plain decoder multiplies separately."""
+
+    def __init__(self, router, gate):
+        self.router, self.gate = router, gate
+        self.shape = router.shape[0] + 4, router.shape[1]
+
+    def times(self, x):
+        return np.concatenate((self.router.times(x), self.gate.times(x), np.zeros((*x.shape[:-1], 3))), axis=-1)
 
 
 class Columns:
@@ -149,8 +156,7 @@ def trials(name, n, k, corrected, batch):
 
 def check_router(part, layer, config, scale):
     """Trace both routed inputs of the old moe back to the same plain probabilities."""
-    top, source, made = part.top, part.source, part.makers
-    n = part.weights["router"].shape[0]
+    top, source, made, n = part.top, part.source, part.makers, part.n
     shares, ids = part.routed
     tokens, k = ids.shape[-2:]
 
@@ -178,6 +184,15 @@ def check_router(part, layer, config, scale):
             refuse("SUM")
         return x
 
+    def softplus(op):
+        """The value under max(z, 0) + log(1 + exp(-|z|))."""
+        relu, log = map(source, op.inputs)
+        z = need(relu, "RELU").inputs[0]
+        inside, one = part.operands(need(need(log, "LOG").inputs[0], "ADD"))
+        number(one, 1, "ADD")
+        same(need(need(need(inside, "EXP").inputs[0], "NEG").inputs[0], "ABS").inputs[0], z, "ABS")
+        return z
+
     def first(t):
         if width == k:
             return t
@@ -189,6 +204,29 @@ def check_router(part, layer, config, scale):
 
     if any(part.router.inputs[2:]) or part.router.option(0, "b") or part.router.option(1, "b"):
         refuse("FULLY_CONNECTED")
+    product, factor = part.scale()
+    epsilon = 0.
+    if product and product.kind == "SLICE" and config.conv_length == 3 and not config.linear_heads:
+        if factor is None:
+            refuse("MUL")
+        whole, start, size = product.inputs
+        if not start.place or not size.place or np.any(start.values()) or not np.array_equal(size.values(), [1, tokens, k]):
+            refuse("SLICE")
+        product = need(whole, "SOFTMAX")
+        joined = need(product.inputs[0], "CONCATENATION")
+        logs, extra = joined.inputs
+        if (joined.option(0) != 2 or not extra.place or extra in made or extra.shape != (1, tokens, 1)
+                or not np.all(extra.values() == np.float32(np.log(1e-6)))):
+            refuse("CONCATENATION")
+        epsilon = 1e-6
+    if part.choice.by_rank:
+        # The reader has traced the numbers back to the corrected scores. The trial runs the shares as well.
+        kind = product is not None and product.kind in ("DIV", "SOFTMAX"), factor, epsilon
+        if not config.blocks and scale not in (None, kind):
+            refuse("MUL")
+        if "bias" in part.weights:
+            try_router(part, layer, part.weights["bias"], n, k, tokens, factor, kind[0], epsilon)
+        return scale if config.blocks else kind
     ranked, count = top.inputs
     width = top.outputs[1].shape[-1]
     if width != k and not (config.blocks and part.name == "decode" and width == k + (-k % 4)):
@@ -201,39 +239,47 @@ def check_router(part, layer, config, scale):
     if not bias.place or bias in made or prod(bias.shape) != n or bias.type != "FLOAT32" or not np.isfinite(bias.values()).all():
         refuse(made[bias].kind if bias in made else "ADD")
     sigmoid = need(scores, "LOGISTIC")
-    same(sigmoid.inputs[0], part.router.outputs[0], "LOGISTIC")
+    if part.with_gate:  # the reader has checked that the cut leaves out the gate and the filling rows
+        same(need(sigmoid.inputs[0], "SLICE").inputs[0], part.router.outputs[0], "SLICE")
+    else:
+        same(sigmoid.inputs[0], part.router.outputs[0], "LOGISTIC")
 
-    product, factor = part.scale()
+    routed = scores
     if not product:
         refuse("DIV")
     if product.kind == "DIV":
         selected, denominator = product.inputs
         total = source(denominator)
         if made.get(total) and made[total].kind == "ADD":
-            total, epsilon = part.operands(made[total])
-            number(epsilon, float(np.float32(1e-20)), "ADD")
+            total, tiny = part.operands(made[total])
+            number(tiny, float(np.float32(1e-20)), "ADD")
         elif config.blocks or factor is not None:
             refuse(made[total].kind if total in made else "ADD")
         same(summed(need(total, "SUM")), selected, "SUM")
     elif product.kind == "SOFTMAX" and not config.blocks:
-        log = need(product.inputs[0], "LOG")
-        selected, floor = need(log.inputs[0], "MAXIMUM").inputs
-        number(floor, 2**-14, "MAXIMUM")
+        log = need(logs if epsilon else product.inputs[0], "LOG", "NEG")
+        if log.kind == "NEG":
+            # log(sigmoid(s)) = -softplus(-s) takes the scores themselves.
+            selected = need(softplus(need(log.inputs[0], "ADD")), "NEG").inputs[0]
+            routed = source(sigmoid.inputs[0])
+        else:
+            selected, floor = need(log.inputs[0], "MAXIMUM").inputs
+            number(floor, 2**-14, "MAXIMUM")
     elif not config.blocks and factor is None and not config.channel_gates:
         selected = shares
     else:
         refuse(product.kind)
     normalized = product.kind in ("DIV", "SOFTMAX")
     if not config.blocks:
-        if scale is not None and scale != (normalized, factor):
+        if scale is not None and scale != (normalized, factor, epsilon):
             refuse("MUL")
-        scale = normalized, factor
+        scale = normalized, factor, epsilon
 
     pick = need(first(selected), "GATHER", "GATHER_ND", "SUM")
     if pick.kind == "SUM":
         # The writer makes a one-hot mask with relu(1 - abs(id - expert)).
         mask, plain = need(summed(pick), "MUL").inputs
-        if source(mask) is scores:
+        if source(mask) is routed:
             mask, plain = plain, mask
         mask = need(mask, "RELU", "ONE_HOT")
         if mask.kind == "ONE_HOT":
@@ -255,13 +301,13 @@ def check_router(part, layer, config, scale):
             if (not offsets.place or offsets in made or offsets.type != "INT32" or prod(offsets.shape) not in (tokens, tokens * k)
                     or not np.all(offsets.values().reshape(tokens, -1) == np.arange(tokens)[:, None] * n)):
                 refuse("ADD")
-    same(plain, scores, pick.kind)
+    same(plain, routed, pick.kind)
     same(indices, top.outputs[1], pick.kind)
-    try_router(part, layer, bias, n, k, tokens, factor, normalized)
+    try_router(part, layer, bias, n, k, tokens, factor, normalized, epsilon)
     return scale
 
 
-def try_router(part, layer, bias, n, k, tokens, factor, normalized):
+def try_router(part, layer, bias, n, k, tokens, factor, normalized, epsilon):
     """Run only the old router, from its projection to its local indices and shares."""
     branch = copy(part)
     branch.inputs, branch.outputs = part.router.outputs, part.routed
@@ -279,11 +325,12 @@ def try_router(part, layer, bias, n, k, tokens, factor, normalized):
         constants[bias] = offsets.reshape(bias.shape)
         expected = 1 / (1 + np.exp(-np.take_along_axis(scores, chosen, axis=1)))
         if normalized:
-            expected /= expected.sum(-1, keepdims=True) + 1e-20
+            expected /= expected.sum(-1, keepdims=True) + (epsilon or 1e-20)
         expected *= factor or 1.
         rows = np.arange(len(scores) + (-len(scores) % tokens)) % len(scores)
         try:
-            calls = scores[rows].reshape(-1, *branch.inputs[0].shape)
+            padded = np.pad(scores[rows], ((0, 0), (0, 4 * part.with_gate)))
+            calls = padded.reshape(-1, *branch.inputs[0].shape)
             results = [run(branch, [x], constants.get) for x in calls]
         except Refused as e:
             raise Refused(f"{e} Check the router of layer {layer} in {part.name}.") from None
@@ -304,7 +351,7 @@ def prove_choices(model, c, weights, stand_in, limit):
     for name in model.signature_names:
         call = model.signature(name)
         layers = [i for i in c.expert_layers if i < c.layers - 1 or "logits" in call.outputs]
-        found = branches(call)
+        found = branches(call, grouped=getattr(m, "groups", 1) > 1)
         if c.blocks:
             layers = scheduled_layers(c.blocks, "logits" in call.outputs)
         elif len(found) == len(c.expert_layers):
@@ -325,9 +372,15 @@ def prove_choices(model, c, weights, stand_in, limit):
 
         def substitute(t):
             key = t.name.removeprefix(WEIGHT)
+            if key == router and t.shape[0] == n + 4:
+                return Joined(probes[key], weight(p + "shared_gate"))
             return probes[key] if key in probes else stand_in(t)
 
-        for scores, offsets, _ in trials(router, n, k, m.bias, h):
+        from . import expert_groups
+        probes_by_rank = expert_groups.trials(m, h) if getattr(m, "groups", 1) > 1 else trials(router, n, k, m.bias, h)
+        # All groups and all experts tie at once. The lower indices must win.
+        tie = np.zeros((1, n)), np.zeros(n) if m.bias else None, None
+        for scores, offsets, _ in chain(probes_by_rank, [tie]):
             count = len(scores)
             x = np.eye(count, h)
             probes = {router: Columns(scores, h)}

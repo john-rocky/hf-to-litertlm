@@ -17,7 +17,7 @@ from typing import Callable, NamedTuple
 
 import numpy as np
 
-from . import contract, conv_state, empty_places, forms as ledger, lift, linear, linear_counts, linear_rows, norms, precision
+from . import contract, conv_state, empty_places, forms as ledger, gate, lift, linear, linear_counts, linear_rows, norms, precision
 from .check_inplace import ABOUT, PROMPT, SCORES, Claim, compare_files, compare_graphs, only_prompt_ends
 from .container import Container
 from .errors import Refused
@@ -279,7 +279,7 @@ class Plan:
         activation = precision.requested(forms)
         self.container, self.section = container, find_decoder(container)
         self.only_on_a_gpu = precision.gpu_only(self.section.items.get("backend_constraint"))
-        self.skim = Skim(Model(container.source, self.section.begin))
+        self.skim = Skim(gate.validate(container, self.section))
         self.already_lifted = False
         if precision.plain_half(self.section):
             # The plain layer reader can mistake the extra factors for a change to the model.
@@ -470,10 +470,10 @@ class Plan:
             self.report["proof"] = compare_graphs(self.old, graph, self.claims)
         self.report["bytes_saved"] = saved + self.section.end - self.section.begin - size
 
-    def check(self, path, *, checked_embedder=False):
+    def check(self, path, *, checked_embedder=False, schedule=None):
         """Reads the finished file and compares it with the old one: every section, every table, every number."""
         result = compare_files(self.container, Container(path), find_decoder, self.claims, self.notes, self.runtime,
-                               checked_embedder=checked_embedder, restore_lifts=not self.already_lifted)
+                               checked_embedder=checked_embedder, restore_lifts=not self.already_lifted, schedule=schedule)
         if self.lifts:
             result.update(lifted=True, what="Every code is unchanged and the graph undoes each change of scale exactly.")
         return result

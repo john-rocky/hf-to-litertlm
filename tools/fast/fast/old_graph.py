@@ -8,6 +8,7 @@ import numpy as np
 from flatbuffers import flexbuffers
 from litert_lm_builder import tflite_schema_py_generated as tfl
 
+from . import whole_groups
 from .container import Table
 from .errors import Refused, Unusable
 from .lengths import Unsure
@@ -65,7 +66,8 @@ class Operator:
 
     def __init__(self, model, tensors, table, at=0):
         self.at = at  # its place in the list of the file
-        code = model.codes[table.number(0, "I")]
+        self.opcodeIndex = table.number(0, "I")
+        code = model.codes[self.opcodeIndex]
         self.options, self.body, self.attributes = table.table(4), None, {}
         self.kind = code
         if code in ("custom operator gated_delta_update", "custom operator moe"):
@@ -82,7 +84,7 @@ class Operator:
         self.inputs = [None if x < 0 else tensors[x] for x in table.numbers(1).tolist()]
         self.outputs = [tensors[x] for x in table.numbers(2).tolist()]
         if code == "FULLY_CONNECTED" and len(self.inputs) > 1 and self.inputs[1] and self.inputs[1].type == "INT2":
-            self.inputs[1].version = model.versions[table.number(0, "I")]
+            self.inputs[1].version = model.versions[self.opcodeIndex]
 
     def option(self, field, kind="i", default=0):
         return default if self.options is None else self.options.number(field, kind, default)
@@ -167,6 +169,16 @@ class Signature:
         self.graph = model.graph(table.number(4, "I"))
         ports = lambda field: {SAME_PORT.get(p.text(0), p.text(0)): self.graph.tensors[p.number(1, "I")] for p in table.tables(field)}
         self.inputs, self.outputs = ports(0), ports(1)
+        if "logits" in self.outputs:
+            if not self.outputs["logits"].shape:
+                raise Refused(f"The scores of {self.name} are a single number. They need a row with one number for each token.")
+            self.row = self.outputs["logits"].shape[-1]  # as the file gives it, with any filling
+            scores = whole_groups.real(self.graph, self.outputs["logits"])
+            self.graph.outputs[:] = [scores if x is self.outputs["logits"] else x for x in self.graph.outputs]
+            self.outputs["logits"] = scores
+        if "custom operator moe" in model.codes and not hasattr(self.graph, "layer_ops"):
+            from .awake import layers
+            self.graph.layer_ops = layers(self.graph, self.name)
         keys = self.inputs.get("kv_cache_k_0")
         for ends in (self.inputs, self.outputs) if keys and len(keys.shape) == 4 and keys.shape[2] != keys.shape[3] else ():
             for name, tensor in ends.items():

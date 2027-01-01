@@ -98,14 +98,47 @@ def half(x):
     return x.astype("f2").astype(x.dtype) if x.dtype.kind == "f" else x
 
 
-def run(graph, inputs, weights, kernels=None, watch=None, keep=True, body=False, half_width=False, copied=(), single=False, count=None):
+class Table:
+    """Keep the file's FLOAT32 view. Only the rows used at this step need widening for the proof."""
+    def __init__(self, tensor, single):
+        self.data = tensor.values()
+        self.dtype = np.float32 if single else np.float64
+
+    def take(self, rows):
+        if rows.size and (rows.min() < 0 or rows.max() >= len(self.data)):
+            raise Refused(f"A table of the graph ends at row {len(self.data)}, before the end of the context.")
+        return self.data[rows].astype(self.dtype, copy=False)
+
+
+def only_rows(graph, tensor):
+    """Widening after indexing is exact only when every reader selects complete rows."""
+    if len(tensor.shape) != 2 or tensor in graph.outputs:
+        return False
+    for op in graph.operators:
+        if tensor in op.inputs:
+            if op.kind == "EMBEDDING_LOOKUP" and op.inputs[1] is tensor:
+                continue
+            if op.kind != "GATHER" or op.inputs[0] is not tensor or op.option(0) or op.option(1):
+                return False
+    return True
+
+
+def run(graph, inputs, weights, kernels=None, watch=None, keep=True, body=False, half_width=False, copied=(), single=False, count=None, overrides=None, *, batch=False):
+    """In a batch, pause at each stored projection so several runs can share one unpacking."""
+    steps = _steps(graph, inputs, weights, kernels, watch, keep, body, half_width, copied, single, count, overrides, batch)
+    return steps if batch else next(steps)
+
+
+def _steps(graph, inputs, weights, kernels, watch, keep, body, half_width, copied, single, count, overrides, batch):
     """Computes the outputs of a graph from the values of its inputs, both as lists. An input may be a function that makes its value.
 
     weights(tensor) gives the stand-in of a constant, or None for a constant whose own numbers are to be used.
     watch(tensor, value) is called for every value on the way. Without `keep` the outputs are only shown to it, and not returned.
     count(array) can measure storage, including the temporary results inside a composite.
+    overrides maps individual operators to computations with the same arguments as COMPUTE, for replaying decisions in a second run.
     With `single` the floating-point tensors and composite bodies use float32.
     With `half_width` the result of every operator is rounded to 16 bits, but nothing inside the body of a composite.
+    A set of tensors in its place rounds only the operators that make them, and what these read from the others.
     `copied`: id() of the operators that the new graph has as they are. An activation may be built into them. Elsewhere only a matrix product may include ReLU.
     Check other activations explicitly. A comparison at small inputs could miss a cut at a large value.
     """
@@ -113,7 +146,7 @@ def run(graph, inputs, weights, kernels=None, watch=None, keep=True, body=False,
     narrow = {o.inputs[1] for o in graph.operators if o.kind == "FULLY_CONNECTED" and o.inputs[0].type == "FLOAT16"} if products else set()
     single = single or products
     values = {id(t): v for t, v in zip(graph.inputs, inputs, strict=True)}
-    rounded = set()
+    rounded, made = set(), set(graph.inputs)
     # The triangular selector for a history row is relu(1 - abs(index - position)).
     if any(o.kind == "CUMSUM" for o in graph.operators):
         absolute = {o.outputs[0] for o in graph.operators if o.kind == "ABS"}
@@ -141,9 +174,18 @@ def run(graph, inputs, weights, kernels=None, watch=None, keep=True, body=False,
         if x is None:
             if not constant(graph, tensor):
                 raise Refused(f"The graph reads the value {tensor.name}, which nothing makes.")
-            if int(np.prod(tensor.shape)) > (1 << 24 if id(tensor) in tables else 1 << 20):
+            limit = 1 << 26 if id(tensor) in tables else 1 << 20
+            if len(tensor.shape) == 4 and tensor.shape[:3] == (1, 1028, 1):
+                limit = 1028**2  # 1,024 experts plus the gate group
+            size = int(np.prod(tensor.shape))
+            if id(tensor) in tables and (1 << 20) < size < (1 << 31) and only_rows(graph, tensor):
+                x = Table(tensor, single)
+                if count:
+                    count(x.data)
+            elif size > limit:
                 raise Refused(f"The graph holds a matrix, {tensor.name}, whose part in the model this tool does not know.")
-            x = tensor.values().astype(np.float32 if single and number_type(tensor) == np.float64 else number_type(tensor))
+            else:
+                x = tensor.values().astype(np.float32 if single and number_type(tensor) == np.float64 else number_type(tensor))
         if products and isinstance(x, (StandIn, Stacked)):
             x = x.astype("f2" if tensor in narrow else "f4")
         if products and isinstance(x, np.ndarray) and x.dtype.kind == "f":
@@ -157,7 +199,17 @@ def run(graph, inputs, weights, kernels=None, watch=None, keep=True, body=False,
         if not body:
             progress.place(i + 1, len(graph.operators))
         x = [value(t) for t in o.inputs]
-        if o.body is not None:
+        rounding = half_width is True or bool(half_width) and o.outputs[0] in half_width
+        if rounding and half_width is not True:
+            x = [half(v) if t in made and t not in rounded else v for t, v in zip(o.inputs, x)]
+        made.update(o.outputs)
+        if overrides and o in overrides:
+            out = overrides[o](o, *x)
+        elif batch and o.kind == "FULLY_CONNECTED" and hasattr(x[1], "times"):
+            product = yield x[1], x[0].reshape(-1, x[1].shape[1])
+            out = fully_connected(o, *x, product=product)
+            del product
+        elif o.body is not None:
             if kernels and o.kind in kernels:
                 out = kernels[o.kind](o, x)
             else:
@@ -177,10 +229,10 @@ def run(graph, inputs, weights, kernels=None, watch=None, keep=True, body=False,
             elif single and v.dtype == np.float64:
                 v = v.astype("f4")
             # Merely moving a rounded result cannot change any of its bits.
-            if half_width and not (o.kind in ("RESHAPE", "TRANSPOSE", "SLICE", "SQUEEZE", "EXPAND_DIMS")
-                                   and o.inputs[0] in rounded):
+            if rounding and not (o.kind in ("RESHAPE", "TRANSPOSE", "SLICE", "SQUEEZE", "EXPAND_DIMS")
+                                 and o.inputs[0] in rounded):
                 v = half(v)
-            if half_width:
+            if rounding:
                 rounded.add(t)
             if count:
                 count(v)
@@ -191,7 +243,10 @@ def run(graph, inputs, weights, kernels=None, watch=None, keep=True, body=False,
         for t in o.inputs:
             if t is not None and last[id(t)] == i:
                 values.pop(id(t), None)
-    return [value(t) for t in graph.outputs] if keep else None
+    result = [value(t) for t in graph.outputs] if keep else None
+    if batch:
+        return result
+    yield result
 
 
 class Part:
@@ -248,14 +303,14 @@ def divide(a, b):
     return a / b if a.dtype.kind == "f" else np.trunc(a / b).astype(np.int64)
 
 
-def fully_connected(o, x, w, bias=None):
+def fully_connected(o, x, w, bias=None, *, product=None):
     relu = o.option(0, "b") == 1
     if not relu:
         plain(o)
     if o.option(1, "b"):
         raise Refused("The graph has a matrix with shuffled weights, which this tool does not know.")
     x = x.reshape(-1, w.shape[1])
-    y = w.times(x) if hasattr(w, "times") else x @ w.T
+    y = product if product is not None else w.times(x) if hasattr(w, "times") else x @ w.T
     y = y if bias is None else y + bias
     return shaped(o, np.maximum(y, 0) if relu else y)
 
@@ -358,6 +413,8 @@ def gather(o, x, rows):
     if not isinstance(x, np.ndarray):
         if axis:
             raise Refused("The graph gathers columns of a matrix, which this tool does not know.")
+        if isinstance(x, Table):
+            return x.take(rows)
         return shaped(o, x.take(rows.reshape(-1)))
     if rows.size and (rows.min() < 0 or rows.max() >= x.shape[axis]):
         raise Refused(f"A table of the graph ends at row {x.shape[axis]}, before the end of the context.")
@@ -419,7 +476,7 @@ def gather_nd(o, x, indices):
 
 def gelu(o, x):
     """With the error function, or, where the option says `approximate`, with tanh."""
-    return 0.5 * x * (1 + (np.tanh((2 / np.pi) ** 0.5 * (x + 0.044715 * x**3)) if o.option(0, "?", False) else erf(x / 2**0.5)))
+    return 0.5 * x * (1 + (np.tanh((2 / np.pi) ** 0.5 * (x + 0.044715 * x**3)) if o.option(0, "?", False) else erf(x / 2**0.5).astype(x.dtype, copy=False)))
 
 
 COMPUTE = {
@@ -473,6 +530,7 @@ COMPUTE = {
     "LOG": lambda o, x: np.log(x),
     "POW": two_plain(np.power),
     "NEG": lambda o, x: -x,
+    "SIGN": lambda o, x: np.sign(x),
     "ABS": lambda o, x: np.abs(x),
     "FLOOR": lambda o, x: np.floor(x),
     "FLOOR_DIV": lambda o, a, b: np.floor_divide(a, b),
@@ -511,3 +569,15 @@ def activated(function):
 
 
 COPIED = COMPUTE | {"ADD": activated(np.add), "SUB": activated(np.subtract), "MUL": activated(np.multiply), "DIV": activated(divide)}
+
+
+def router_stand_in(name, shape, chosen):
+    """Leave a gap for either sign of the projection so rounding cannot change which experts are chosen."""
+    n = shape[0]
+    value = StandIn(name, shape)
+    rows = np.linspace(-1., 1., n)
+    rows[:chosen] -= .5
+    rows[-chosen:] += .5
+    value.rows = rows[random(name, n).argsort(), None]
+    value.columns = value.columns[:, :1]
+    return value

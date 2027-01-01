@@ -197,7 +197,7 @@ class ExpertProducts(unittest.TestCase):
             "kernels": "8 kinds of operators tell a GPU what their bodies compute on a CPU, largest difference 2.8e-06",
             "logits": "prompt graphs of 64, 16 tokens from the start and behind others, single tokens up to the last slot 111: largest difference 3.4e-06, a"
                        " fault begins at 0.0001",
-            "control": "with every second row of one matrix 1 % too large (layer 1, behind the attention) the largest difference is 1.4e-04, and the test "
+            "control": "the test must notice a wrong copy: with every second row of one matrix 1 % too large (layer 1, behind the attention) the largest difference is 1.4e-04, and the test "
                        "refuses that",
             "limits": "no operator of the new file goes to a kernel that hides slots with a number",
             "prompts": "the released runtime matched 4 of 4 normalized prompts. The second question with default settings fit. Compatible prefixes in 9 attempted "

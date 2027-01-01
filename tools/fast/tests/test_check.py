@@ -116,6 +116,8 @@ class Check(unittest.TestCase):
         self.assertEqual(list(op.inputs), before)
         code, _, text = self.run_test(old, new)
         self.assertEqual(code, PASSED, text)
+        done = subprocess.run([sys.executable, "-B", str(HERE.parent / "fast.py"), "look", str(old)], capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)  # the rewrite takes this lookup away, so it is no reason to refuse the old file
 
     def test_two_views_of_one_buffer(self):
         from copy import copy
@@ -364,14 +366,14 @@ class Check(unittest.TestCase):
             ("weights", {}, False, "keep the old file"),
             ("control", {}, False, "can not judge"),
             ("limits", {"faults": [fault, fault]}, False, "fast.py file OLD RETRY.litertlm --form prompt:attention.two_products"),
-            ("limits", {"faults": [fault]}, True, "fast.py model MODEL RETRY.litertlm --bits 8 --form prompt:attention.two_products"),
+            ("limits", {"faults": [fault]}, True, "fast.py model MODEL RETRY.litertlm --bits 4 --no-gpu --threads 4 --form prompt:attention.two_products"),
             ("answers", {"backend": "cpu"}, False, "keep the old file;"),
             ("answers", {"backend": "gpu"}, False, "for this GPU"),
             ("answers", {"backend": "gpu", "now": check_answers.NEWER}, False, "update litert-lm"),
             ("prompts", {}, True, "open an issue"),
         ):
             with self.subTest(name=name, details=details, model=model):
-                line = advised(name, Line(False, "wrong", details), model)
+                line = advised(name, Line(False, "wrong", details), model, options=("--bits", "4", "--no-gpu", "--threads", "4"))
                 self.assertRegex(line.sentence, "^wrong. Now: ")
                 self.assertIn(words, line.sentence)
         for line in (Line(True, "right", {}), Line(False, "stopped", {"finished": False})):

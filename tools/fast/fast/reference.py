@@ -5,6 +5,7 @@ and a new graph is right when it does so too.
 """
 import numpy as np
 
+from . import sinks
 from .basis import changed
 from .errors import Refused
 from .graph import erf, frequencies
@@ -81,35 +82,38 @@ def rotations(c, weight, positions, in_32_bits=False, stored=True):
 
 def before_a_text(c):
     """What the layers without an ordinary attention hold before the first token, as `history` of decoder() wants it."""
-    from .gated_delta import KEY_WIDTH
-
     if c.mamba_heads:
         return lambda layer: (np.zeros((3, c.channels), "f4"), np.zeros((c.mamba_heads, c.state_size, c.mamba_width), "f4"))
     if not c.linear_heads:
         return lambda layer: np.zeros((c.conv_length - 1, c.hidden), "f4")
-    state = c.linear_heads, getattr(c, "linear_width", KEY_WIDTH), c.linear_value
+    state = c.linear_heads, c.linear_width if c.parts else c.key_width, c.linear_value
     return lambda layer: (np.zeros((c.conv_length - 1, c.channels), "f4"), np.zeros(state, "f4"))
 
 
 def linear_parts(c, weight, x, p, previous, epsilon):
     """The inputs to the recurrence, with or without a question axis before the tokens."""
-    from .gated_delta import KEY_WIDTH
+    width = c.key_width
 
     xp = arrays(x)
     projected = changed(weight, x, c.basis)
-    rows = xp.concatenate([previous, weight(p + "channels").times(projected)], axis=-2)
+    channels = (xp.concatenate([weight(p + part).times(x) for part in "qkv"], -1) if c.query_rank
+                else weight(p + "channels").times(projected))
     w = weight(p + "filter").reshape(4, c.channels)
-    first, tokens = previous.shape[-2] - 3, x.shape[-2]
-    mixed = sum(rows[..., first + i : first + i + tokens, :] * part for i, part in enumerate(w))
-    k_width = c.linear_keys * KEY_WIDTH
+    if previous is None:
+        rows, mixed = None, channels * w[-1]
+    else:
+        rows = xp.concatenate([previous, channels], axis=-2)
+        first, tokens = previous.shape[-2] - 3, x.shape[-2]
+        mixed = sum(rows[..., first + i : first + i + tokens, :] * part for i, part in enumerate(w))
+    k_width = c.linear_keys * width
     q, k, v = xp.split(ACTIVATIONS["silu"](mixed), [k_width, 2 * k_width], axis=-1)
 
     def heads(y, query):
-        y = y.reshape(*x.shape[:-1], c.linear_keys, KEY_WIDTH)
-        scale = float(np.float32(KEY_WIDTH ** -0.5))
+        y = y.reshape(*x.shape[:-1], c.linear_keys, width)
+        scale = float(np.float32(width ** -0.5))
         if c.linear_mean:
-            y = y / xp.sqrt((y * y).mean(-1, keepdims=True) + epsilon / KEY_WIDTH)
-            y = y * (1 / KEY_WIDTH if query else scale)
+            y = y / xp.sqrt((y * y).mean(-1, keepdims=True) + epsilon / width)
+            y = y * (1 / width if query else scale)
         else:
             y = y / xp.sqrt((y * y).sum(-1, keepdims=True) + epsilon)
             if query:
@@ -119,6 +123,9 @@ def linear_parts(c, weight, x, p, previous, epsilon):
     q, k = heads(q, True), heads(k, False)
     v = v.reshape(*x.shape[:-1], c.linear_heads, c.linear_value)
     b = 1 / (1 + xp.exp(-weight(p + "b").times(x)))
+    if c.query_rank:
+        from .kimi_delta import retention
+        return rows, projected, (q, k, v, b, retention(c, weight, x, p))
     a = weight(p + "a").times(x) + weight(p + "a_bias")
     rate = -xp.exp(weight(p + "a_log")) if c.log_rate else weight(p + "rate")
     keep = xp.exp(rate * xp.logaddexp(0, a))
@@ -127,6 +134,8 @@ def linear_parts(c, weight, x, p, previous, epsilon):
 
 def linear_out(c, weight, p, y, projected, epsilon):
     y = norm(y, weight(p + "out_norm"), epsilon)
+    if c.query_rank:
+        return y.reshape(*projected.shape[:-1], -1) / (1 + np.exp(-weight(p + "output_gate").times(projected)))
     z_input = projected * weight(p + "z_gain") if c.z_gain else projected
     return y.reshape(*projected.shape[:-1], -1) * ACTIVATIONS["silu"](weight(p + "z").times(z_input))
 
@@ -135,7 +144,8 @@ def linear(c, weight, x, p, initial, epsilon, ends=None, proof=False):
     """Convolve the projected channels, then read the updated matrix of each value head. Its states are the rows of the convolution, and the matrices in
     front of the last token and behind it, or with `ends` {how many tokens were read: the matrices}."""
     from .gated_delta import update
-    if proof and len(x) > 16 and c.linear_value >= 64:
+    # The fast proof factors decay out of each dot product. This requires one rate per head.
+    if proof and not c.query_rank and len(x) > 16 and c.linear_value >= 64:
         from .proof_math import corrections as update
 
     previous, state = initial
@@ -183,7 +193,7 @@ def shared_product(x, cache, keys=False):
 
 def decoder(config, weight, h, positions, slots, allowed, keys, values, hidden=-np.inf, outside=None, given=None, between=None, in_32_bits=False, history=None,
             last_only=False, attention=np.float64, ends=None, stand=None, batch=None, behind=None, by_layer=False, between_norm="norm", between_layers=False,
-            stored=True, proof=False, layers=None, carry=None, observe=None):
+            stored=True, proof=False, layers=None, carry=None, observe=None, on_best=None):
     """Yield each layer's cache updates, including attention keys and values, convolution history, and recurrent state where applicable.
     With a batch, update caches in place and yield logits only for batch.read, possibly zero rows.
     Otherwise yield logits for all input tokens, or just the final ones: last_only=True for one, a number for so many.
@@ -197,11 +207,12 @@ def decoder(config, weight, h, positions, slots, allowed, keys, values, hidden=-
     history       history(layer) gives the preceding rows of a * c, oldest first
     hidden        the score of a slot that may not be read
     outside       what is added to the score of a slot outside the window of a layer; None: such a slot is one that may not be read
-    given         cosine and sine [tokens, width] where the Config says that they come from outside
+    given         cosine and sine [tokens, width] where the Config says that they come from outside, or that a picture's tokens stand at places of their own
     between       {layer: [tokens, hidden]}, what is added to the hidden state behind a layer
     between_norm  the original gain while reading text when the head has absorbed the final gain
     in_32_bits, stored   see rotations
     attention     the kind of number that it is computed in; 32 bits are enough, and twice as fast, where nothing is compared
+    on_best       observe the best visible score of each row before softmax subtracts it
     proof         allow blocked recurrence and tiled SiLU for the stand-in comparisons
     ends          see linear()
     stand         the positions of the tokens that the slots hold, where a slot has not the number of its token's position
@@ -292,13 +303,17 @@ def decoder(config, weight, h, positions, slots, allowed, keys, values, hidden=-
         elif c.parallel_attention or layer not in c.conv_layers:
             x = changed(weight, x, c.basis)
             row = lambda n: weight(p + n).times(x) + (weight(p + n + "_bias") if c.qkv_bias else 0.0)
-            q, k, v = heads(row("q"), c.heads), heads(row("k"), c.kv_heads), heads(row("v"), c.kv_heads)
+            if c.latent or c.query_rank:
+                from .latent import plain
+                q, k, v = plain(c, weight, x, p, by_own)
+            else:
+                q, k, v = heads(row("q"), c.heads_at(layer)), heads(row("k"), c.kv_heads), heads(row("v"), c.kv_heads)
             if c.qk_norm == "whole":  # over all heads at once
                 q, k = (heads(unit(x.swapaxes(-3, -2).reshape(*h.shape[:-1], -1), p + n), x.shape[-3]) for x, n in ((q, "qn"), (k, "kn")))
             if c.qk_norm == "before":
                 q, k = unit(q, p + "qn"), unit(k, p + "kn")
-            if layer not in c.unrotated:
-                waves = given if c.given_rotation else by_own if not c.frequency_layers or layer in c.frequency_layers else by_theta
+            if not c.latent and not c.query_rank and layer not in c.unrotated:
+                waves = given if c.given_rotation or c.places and given else by_own if not c.frequency_layers or layer in c.frequency_layers else by_theta
                 q, k = turn(q, *waves), turn(k, *waves)
             if c.qk_norm == "after":
                 q, k = unit(q, p + "qn"), unit(k, p + "kn")
@@ -329,7 +344,12 @@ def decoder(config, weight, h, positions, slots, allowed, keys, values, hidden=-
                         scores = xp.where(allowed & near, scores, hidden)
                     else:
                         scores = xp.where(allowed, scores, hidden) + xp.where(near, 0.0, outside)
-                    scores = xp.exp(scores - xp.amax(scores, -1, keepdims=True))
+                    if c.sinks:
+                        return shared_product(sinks.probabilities(scores, weight(p + "sinks").reshape(-1, 1, 1), on_best), values)
+                    best = xp.amax(scores, -1, keepdims=True)
+                    if on_best is not None:
+                        on_best(best)
+                    scores = xp.exp(scores - best)
                     return shared_product(scores / scores.sum(-1, keepdims=True), values)
 
                 # Keep only one square array of scores at a time across readings.
@@ -337,8 +357,11 @@ def decoder(config, weight, h, positions, slots, allowed, keys, values, hidden=-
                     a = np.stack([attend(*reading) for reading in zip(q, all_k, all_v)])
                 else:
                     a = attend(q, all_k, all_v)
+            if c.latent or c.query_rank:
+                a = a[..., :c.kv_rank if c.query_rank else c.latent.rank]
             if c.head_gates:
-                a = a / (1 + xp.exp(-weight(p + "head_gate").times(x))).swapaxes(-2, -1)[..., None]
+                z = weight(p + "head_gate").times(x).swapaxes(-2, -1)[..., None]
+                a = a * xp.logaddexp(0., z) if c.head_activation == "softplus" else a / (1 + xp.exp(-z))
             a = a.swapaxes(-3, -2).reshape(*h.shape[:-1], -1)
             if c.channel_gates:
                 a = a / (1 + xp.exp(-weight(p + "channel_gate").times(x)))
@@ -358,7 +381,7 @@ def decoder(config, weight, h, positions, slots, allowed, keys, values, hidden=-
         x = changed(weight, x, c.basis)
         separate = layer in c.shared_layers and not (c.mixture and c.mixture.inside)
         if layer not in c.expert_layers or separate:
-            if separate and c.mixture and not c.mixture.gate:
+            if separate and c.activation == "relu2":
                 y = ACTIVATIONS[c.activation](weight(p + "up").times(x))
             else:
                 gate = weight(p + "gate").times(x)
@@ -367,6 +390,8 @@ def decoder(config, weight, h, positions, slots, allowed, keys, values, hidden=-
                 y = active * weight(p + "up").times(x)
                 scaled = active = None
             a = weight(p + "down").times(changed(weight, y, c.basis))
+            if c.down_scale != 1:
+                a = a * c.down_scale
             gate = y = None
         if layer in c.expert_layers:
             chosen = weight(p + "moe")(x)
@@ -380,14 +405,13 @@ def decoder(config, weight, h, positions, slots, allowed, keys, values, hidden=-
                 chosen = chosen + a
             a = chosen
             chosen = None
-        if c.mamba_heads:
-            a = a * c.down_scale
         h = h + (stream(a, p + "ffn_post_norm") if c.norms_behind or c.extra_norms else a)
         if layer in c.norms_between:
             h = stream(h, between_norm)
             if c.back_between:
                 h = h + weight("back").times(h)
-        if layer in c.vectors_between:
+        # Text-only calls on a picture decoder have no DeepStack additions.
+        if layer in c.vectors_between and not (c.places and given is None and between is None):
             h = h + between[layer]
         if by_layer:
             yield h

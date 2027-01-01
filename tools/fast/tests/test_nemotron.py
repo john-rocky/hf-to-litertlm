@@ -70,7 +70,7 @@ class Models(unittest.TestCase):
         from test_original import run_model
         from fast import model
         from fast.check_file import File
-        from fast.check_logits import slots_first
+        from fast.cache_layout import slots_first
         from fast.check_model import AgainstTheOriginal
         from fast.check_run import Program
 

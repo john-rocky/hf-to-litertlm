@@ -1,6 +1,6 @@
 # A mixture of experts, from its original weights
 
-`model` writes a 4-bit `.litertlm` file of a mixture of experts from the weights on Hugging Face. Such a model holds many small networks, the experts, and uses a few for each token. With Nemotron-Labs-Cascade-3-30B-A3B, the file of the command below replied 1.19 times as fast as the file on the model's LiteRT page, and read prompts 1.51 times as fast (Apple M5 Max, December 2026). You need LiteRT-LM 0.21.0 or later and a GPU that holds the whole file.
+`model` writes a 4-bit `.litertlm` file of a mixture of experts from the weights on Hugging Face. Such a model holds many small networks, the experts, and uses a few for each token. With Nemotron-Labs-Cascade-3-30B-A3B, the file of the command below replied 1.19 times as fast as the file on the model's LiteRT page, and read prompts 1.51 times as fast (Apple M5 Max, December 2026). That file needs LiteRT-LM 0.21.0 or later and a GPU that holds all of it.
 
 Run this in the folder `tools/fast` of the [README](README.md):
 
@@ -28,17 +28,20 @@ MiniCPM5-15B-A2.5B was written with `--bits 4 --rounding text` alone.
 
 ## Which models it takes
 
-By the type that `config.json` names:
+By the type that `config.json` names, among others:
 
 - `nemotron_h` with experts, such as Nemotron-Labs-Cascade-3-30B-A3B: Mamba-2 layers, a few layers with attention, and experts.
 - `minicpm5_moe`: MiniCPM5-15B-A2.5B.
-- `qwen3_5_moe`: Qwen 3.5 with experts, the text part alone. MiniCPM-o 5.5 has the same layers.
+- `qwen3_5_moe`: Qwen 3.5 with experts. MiniCPM-o 5.5 has the same layers.
+- `bailing_hybrid`: Ling 3.0 tiny and Moon-Beam 8B-A1B. In 4 bits with `--rounding text`, they had 12 and 11 of 12 short questions right (NVIDIA A100, LiteRT-LM 0.21.0, December 31, 2026).
 
-For any other kind, `model` says why it cannot take it. `--spread` and `draft` do not take models with experts yet.
+It also takes Inkling 2 Mini, for text alone; such a file has not run on a GPU yet. In this file, the routers keep 32-bit numbers. They choose the experts for each token, and rounding a single row can change the choice.
 
-Prompt and reply share up to 4,096 tokens (4,032 with Cascade-3 and MiniCPM5) unless you give `--context`. The new Cascade-3 file in the table has 8,192. Without `mamba_input.joined`, its replies were 1% slower with 8,192 than with 4,160, 3.5% with 16,448 and 8% with 32,768.
+`--spread`, `--kv-cache int8` and [drafts from the chat itself](DRAFTS.md#drafts-from-the-chat-itself) do not take models with experts. [Draft models](DRAFTS.md#which-draft-models-it-takes) can go into a file of MiniCPM5, Qwen 3.5 with experts, LFM2.5 with experts or Inkling 2 Mini, for text alone. We have no results of such a file yet. One that we tried did not pass the check with 16-bit numbers.
 
-`--prompt-lengths` sets how many tokens of a prompt the new file reads at once. For a file with experts, `file` can only choose among the lengths that the file already has. `model` can write others that fit the context.
+Prompt and reply share up to 4,096 tokens (4,032 with Cascade-3, MiniCPM5 and Ling) unless you give `--context`. The new Cascade-3 file in the table has 8,192. Without `mamba_input.joined`, its replies were 1% slower with 8,192 than with 4,160, 3.5% with 16,448 and 8% with 32,768.
+
+`--prompt-lengths` sets how many tokens of a prompt the new file reads at once: [when it helps, and what it can do with experts](MEMORY.md#large-models-on-a-phone---prompt-lengths-256).
 
 ## Matrices that keep 8 bits
 
@@ -54,14 +57,14 @@ Give `--form` once for each. `file` keeps them, and it can add the first three t
 
 | Form | What it does | When to use it |
 |---|---|---|
-| `products.fp16` | The large matrix products run in 16 bits, everything else in 32. With Cascade-3, prompts were 1.36 and replies 1.04 times as fast. **The file runs on a GPU only.** | Where the numbers of a model do not fit into 16 bits. `model` asks for 32 bits then. |
+| `products.fp16` | The large matrix products run in 16 bits, everything else in 32. With Cascade-3, prompts were 1.36 and replies 1.04 times as fast. **The file runs on a GPU only.** | Where the numbers of a model do not fit into 16 bits. `model` asks for 32 bits then. If `model` stops because a product is too large for 16 bits, build again without this form. |
 | `steps.short` | The same sums in fewer steps on the GPU. Replies were 1.01 times as fast. | `nemotron_h` |
 | `mamba_input.joined` | The three products at the start of a Mamba layer become one. With Cascade-3, replies were 1.06 times as fast, and prompts as fast as before. | `nemotron_h` |
 | `experts.with_dense` | The part of a layer that every token uses is computed together with the experts. No whole file has been timed with it yet, and prompts can get slower. | When that part is exactly one, two, three or four times as wide as an expert. |
 
 ## How it is checked
 
-`model` proves the new graph against a plain decoder, reads every weight of the finished file again, and compares scores with the original model on the CPU. With `products.fp16` the CPU computes these products in 32 bits, and if `model` finds no GPU that opens the file, the name ends with `.unchecked.litertlm`. Use that name in the commands here. Let your GPU answer before you trust the file:
+`model` proves the new graph against a plain decoder, reads every weight of the finished file again, and compares scores with the original model on the CPU. With `products.fp16` the CPU computes these products in 32 bits, and if `model` finds no GPU that opens the file, the name ends with `.unchecked.litertlm`. Use that name in the commands here. With `--no-gpu`, the file can keep its plain name although no GPU has opened it. Let your GPU answer before you trust the file:
 
 ```sh
 uv run fast.py test FOLDER-OF-THE-ORIGINAL cascade3.litertlm --gpu
@@ -73,7 +76,7 @@ With `--rounding text`, each expert is rounded for the inputs that it sees in a 
 
 **More text helps here.** With the sample text, half of the experts of MiniCPM-o 5.5 (40 layers with 256 each) saw fewer than 1,200 tokens. With 557,000 tokens, from the sample text and the texts of the command [`pieces`](LANGUAGES.md) (48 languages, novels and code), it was over 8,300, and the file came about 20% closer to the original on text that neither had seen.
 
-`--text FILE` replaces the sample text and takes up to 589,824 tokens for such a model, as pairs: `[["Question", "Answer"]]`. In the file that `pieces` writes, `given` of each piece can be the question and `rest` the answer. Add the pairs of `fast/sample_text.json`, as we did. [SMALLER.md](SMALLER.md#before-the-new-file-replaces-another) shows how to count right answers, and [LANGUAGES.md](LANGUAGES.md) how to find a language that got worse.
+`--text FILE` replaces the sample text and takes up to 589,824 tokens for such a model (98,304 for Ling), as pairs: `[["Question", "Answer"]]`. In the file that `pieces` writes, `given` of each piece can be the question and `rest` the answer. Add the pairs of `fast/sample_text.json`, as we did. [SMALLER.md](SMALLER.md#before-the-new-file-replaces-another) shows how to count right answers, and [LANGUAGES.md](LANGUAGES.md) how to find a language that got worse.
 
 ## If something goes wrong
 

@@ -4,9 +4,10 @@ from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import numpy as np
-import torch
-from torch.nn import functional as F
-from torch.utils.checkpoint import checkpoint
+from .optional_torch import no_grad, torch
+
+if torch is not None:
+    from torch.utils.checkpoint import checkpoint
 
 from . import expert_inputs, read_hf, reference, short_questions, tensor_moe, tensor_reading, tensor_writing, tune_file, tune_joined
 from .check_file import File
@@ -60,7 +61,7 @@ class Fixed:
         self.numbers = numbers
 
     def times(self, x):
-        return F.linear(x.to(self.numbers.dtype), self.numbers).to(x.dtype)
+        return torch.nn.functional.linear(x.to(self.numbers.dtype), self.numbers).to(x.dtype)
 
 
 class Learned:
@@ -137,7 +138,7 @@ class Original(Decoder):
         """Each prompt with the likeliest reply behind it, when that reply ends in time; or with a sampled one, as far as it goes."""
         return [text for text, ended in tensor_writing.replies(self, prompts, most, stops, sample) if ended or sample]
 
-    @torch.no_grad()
+    @no_grad
     def targets(self, pieces, together=1):
         """Keep one last hidden state a token in main memory."""
         parts = (torch.tensor(pieces[i : i + together], device=self.device) for i in range(0, len(pieces), together))
@@ -204,7 +205,7 @@ class Student(Decoder):
         m = self.old.matrices[name]
         return on_device(lambda at, n: numbers_of(m, at, n), m.shape, self.dtype, self.device)
 
-    @torch.no_grad()
+    @no_grad
     def load(self):
         for name, matrix in self.parts.items():
             m = self.old.matrices[name]
@@ -232,7 +233,7 @@ class Student(Decoder):
     def layers_of(self, name):
         return {int(n.partition(".")[0]) if "." in n else self.old.config.layers - 1 for n in self.names.get(name, [name])}
 
-    @torch.no_grad()
+    @no_grad
     def begin(self, source, group, start, numbers=True):
         """The layers of `group` learn: their factors and norms, and with `numbers` their whole numbers from the original's weights on."""
         for name, matrix in self.parts.items():
@@ -242,7 +243,7 @@ class Student(Decoder):
         self.moments = {name: (torch.zeros_like(p), torch.zeros_like(p), p.abs().mean() if name in self.norms else torch.ones_like(p[0, 0]))
                         for name, p in self.free().items() if self.layers_of(name) & set(group)}
 
-    @torch.no_grad()
+    @no_grad
     def finish(self):
         """From here on the numbers are those that the file will hold, so what is measured behind a training is the file."""
         for matrix in self.parts.values():
@@ -302,7 +303,7 @@ class Student(Decoder):
             self.bend(*move)
         return loss.item() / count
 
-    @torch.no_grad()
+    @no_grad
     def bend(self, t, rate, gain_rate):
         loose = self.free()
         for name, (a, v, scale) in self.moments.items():
@@ -313,7 +314,7 @@ class Student(Decoder):
             p.grad = None
 
 
-@torch.no_grad()
+@no_grad
 def prove(student, tokens, threads):
     """The scores on the device beside those of the same decoder in numpy, which reads the file by itself."""
     old, n, c = student.old, len(tokens), student.original.config

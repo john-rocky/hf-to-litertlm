@@ -158,12 +158,14 @@ def plain(c, weight, x, name, initial, epsilon, ends=None, in_32_bits=False):
 
     xp = arrays(x)
     w = lambda key: weight(name + key)
-    previous, matrix = initial
     if c.blocks:
         z, channels, time = (w(key).times(x) for key in ("z", "channels", "dt"))
     else:
         width = c.mamba_heads * c.mamba_width
         z, channels, time = xp.split(w("mamba").times(x), [width, width + c.channels], axis=-1)
+    if initial is None:
+        return _scan(c, w, z, channels, time, None, None, epsilon, ends, in_32_bits)
+    previous, matrix = initial
     rows = xp.concatenate((previous, channels), axis=-2)
     start = previous.shape[-2] - 3
     if xp is np and x.ndim == 3:
@@ -188,7 +190,7 @@ def _scan(c, w, z, rows, time, start, matrix, epsilon, ends, in_32_bits):
     xp, shape = arrays(z), z.shape[:-1]
     h, d, s = c.mamba_heads, c.mamba_width, c.state_size
     taps = w("filter").reshape(4, -1)
-    mixed = sum(rows[..., start+j:start+j+shape[-1], :] * tap for j, tap in enumerate(taps))
+    mixed = rows * taps[-1] if start is None else sum(rows[..., start+j:start+j+shape[-1], :] * tap for j, tap in enumerate(taps))
     silu = ACTIVATIONS["silu"]
     u, b, query = xp.split(silu(mixed + w("conv_bias")), [h*d, h*d + c.groups*s], axis=-1)
     b, query = (xp.repeat(a.reshape(*shape, c.groups, s), h // c.groups, axis=-2) for a in (b, query))
@@ -197,7 +199,11 @@ def _scan(c, w, z, rows, time, start, matrix, epsilon, ends, in_32_bits):
     dt = rounded_step(time) if in_32_bits and c.blocks else xp.logaddexp(0, time)
     y = u * w("skip").reshape(h, 1)
     rate = w("rate")
-    if xp is not np:
+    if matrix is None:
+        # Independent first tokens have no preceding state.
+        y += (dt * (b * query).sum(-1))[..., None] * u
+        states = None
+    elif xp is not np:
         t = shape[-1]
         read, states = xp.selective(dt, rate, u, b, query, matrix, {t - 1, t} if ends is None else ends)
         y = y + read

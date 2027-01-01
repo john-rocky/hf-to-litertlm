@@ -201,7 +201,7 @@ class Commands(Folder):
         from fast.check_opens import Probe, _line
 
         file = SimpleNamespace(path="file", decoder=SimpleNamespace(slots=lambda: 256, signatures={}), mamba_fault=lambda: None,
-                               activation_note="fp32", half_products=True, only_on_a_gpu=True)
+                               activation_note="fp32", half_products=True, only_on_a_gpu=True, passes=None)
         for software in (False, True):
             opened = _line(Probe(True, "answered", {"software": software}), None, True)
             with (patch("fast.check_file.File", return_value=file), patch("fast.check_opens.check_opens", return_value=opened),

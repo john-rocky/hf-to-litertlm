@@ -177,7 +177,7 @@ class Downloads(unittest.TestCase):
 
     def test_interrupted_then_retry(self):
         self.fail = 7
-        with self.assertRaisesRegex(Unusable, "Retry"):
+        with self.assertRaisesRegex(Unusable, r"wrong number of bytes from the server \(128 of 256\)\. Download it again\."):
             self.select()
         self.assertFalse(list((self.root / "fast").rglob("*.safetensors")))
         self.assertFalse(list(self.root.rglob("partial")))
