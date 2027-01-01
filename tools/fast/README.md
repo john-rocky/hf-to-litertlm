@@ -1,6 +1,6 @@
 # A faster `.litertlm` file with the same weights
 
-`fast.py` takes a finished `.litertlm` file, the model file of [LiteRT-LM](https://github.com/google-ai-edge/LiteRT-LM), and writes a second one that can answer faster on a GPU. The weights stay the same; what changes is the graph, the list of calculation steps in the file. On an Apple M5 Max, the six models below replied 1.05 to 2.64 times as fast (December 2026). You need Linux or a Mac with Apple silicon, and [uv](https://docs.astral.sh/uv/) or [Python 3.12 to 3.14](#without-uv). With uv you can also [install it as a command](#without-a-clone).
+`fast.py` takes a finished `.litertlm` file, the model file of [LiteRT-LM](https://github.com/google-ai-edge/LiteRT-LM), and writes a second one that can answer faster on a GPU or on a CPU. The weights stay the same; what changes is the graph, the list of calculation steps in the file. On an Apple M5 Max, the six models below replied 1.05 to 2.64 times as fast (December 2026). You need Linux or a Mac with Apple silicon, and [uv](https://docs.astral.sh/uv/) or [Python 3.12 to 3.14](#without-uv). With uv you can also [install it as a command](#without-a-clone).
 
 The tool can also put [a draft model](DRAFTS.md) into a file, which makes many replies faster still, or write a new file from the original model: [a smaller one](SMALLER.md), one of [a mixture of experts](EXPERTS.md), or one that [also reads pictures](PICTURES.md). A 4-bit file can also [learn](TUNE.md) from its original. Answers can change then.
 
@@ -13,7 +13,7 @@ uv run fast.py file MiniCPM5-2B_int4_gptq_v0200.litertlm faster.litertlm
 
 The second command gets a file to try, 1.5 GB. For your own file, leave it out and put its path in the last two. `look` says what would change, or why nothing can, and names the new file if [our list of published files](MADE.md) has it already. `file` writes the new file, checks it, and gives it its name when the checks have passed. No command changes a file of yours. If a stopped `file` left something behind, the next one names it: delete it, then repeat.
 
-With this example, `file` took about 70 seconds and 6.5 GB of memory on a Mac Studio with an M4 Max. For G9v3-3B it took 28 minutes and 7 GB on a busy Linux server. The new file was on the disk after five of them, and the checks took the rest. A machine without a GPU can write and check most files, and you then time them on another. Without `--path`, the file is for the GPU of a Mac or a PC.
+With this example, `file` took about 70 seconds and 6.5 GB of memory on a Mac Studio with an M4 Max. For G9v3-3B it took 28 minutes and 7 GB on a busy Linux server. The new file was on the disk after five of them, and the checks took the rest. A machine without a GPU can write and check most files, and you then time them on another. Without `--path`, the file is made for the GPU of a Mac or a PC; it is also the one to try first on [many CPUs](#before-you-use-the-new-file).
 
 For files of Qwen 3.5, Ternary-Bonsai-2, Falcon-H1 and Granite 4.0 H, `look` runs a long check: about 15 minutes for Qwen3.5-0.8B on 8 cores of a busy Linux server. A Mac uses only one.
 
@@ -42,6 +42,10 @@ GPU of an Apple M5 Max, macOS 27.3.1, LiteRT-LM 0.21.0, 1,024 prompt and 256 rep
 
 The new Qwen3.5-0.8B file started from the page's file for a CPU. For a GPU, its `Qwen3.5-0.8B_mixed48_h1024.litertlm` replies faster still.
 
+On a CPU, an older file can spend as much on every token of a reply as with a full context, also in a short chat. In a new file written without `--path cpu`, the cost can grow with the chat instead. On an AMD Ryzen 7 5800X, an x86 processor, the reply with the [8-bit file of Qwen3-0.6B](https://huggingface.co/litert-community/Qwen3-0.6B/blob/main/Qwen3-0.6B.litertlm) went from 15 to 48 tokens a second after a prompt of 128 tokens (3.2 times as fast) and from 15 to 24 after one of 3,000 (1.6 times), and a prompt of 1,024 tokens was read at 553 tokens a second in place of 181. On a Mac with an M4 Max, the reply went from 33 to 113 tokens a second after 128 tokens and from 33 to 57 after 1,024, but after 3,000 the new file was a little slower, 31 in place of 33; a prompt of 1,024 tokens was read at 2,500 tokens a second in place of 777. Written with `--path cpu`, the file stayed at 15 tokens a second on the Ryzen and at 34 on the Mac. These speeds say nothing about phones: [which file to write for a CPU](#before-you-use-the-new-file).
+
+After the first start, the new file took up to 2.7 GB of memory, the old one 1.9. Measured on January 1, 2027 on the processor alone with 4 threads, LiteRT-LM 0.21.0, a context of 4,096 tokens and 128 reply tokens: each speed is the median of three rounds, the old and the new file in turn. On the Ryzen, under Linux, the file with `--path cpu` was timed an hour later, in two rounds beside the new one.
+
 ## Which files it takes
 
 - **Text models**, such as MiniCPM5 1B and 2B, Granite 4.2 3B and 8B, G9v3-3B, K2 Horizon 7B and Qwen 3.5.
@@ -69,7 +73,8 @@ For models made from Qwen 3, Qwen 2.5 or MiniCPM5, `--type qwen3`, `qwen2p5` or 
 
 ## Before you use the new file
 
-- For an Android phone, add `--path opencl` to the `file` command. For a CPU, add `--path cpu` and time with `--backend cpu`. Time both files on the machine they are for.
+- For the GPU of an Android phone, add `--path opencl` to the `file` command. Time the old and the new file on the machine they are for.
+- For a CPU, start without `--path cpu`, with `file` and with `model`, on a Mac with Apple silicon and, under Linux, on an x86 computer (Intel or AMD) whose processor has AVX2: `grep -m1 avx2 /proc/cpuinfo` then prints a line. In [our tests](#how-much-faster) with one model, Qwen3-0.6B in 8 bits, the file written with it replied much slower; only on the Mac, after a prompt of 3,000 tokens, did it reply about 12 percent faster, and it read that prompt 2.6 times as slowly. Other models may differ. For long chats, on an Arm phone, on a processor without AVX2 and under Windows, only timing shows which is faster: write two files from the old one, `file OLD.litertlm NEW.litertlm` and `file OLD.litertlm NEW-cpu.litertlm --path cpu`, time both with `--backend cpu` on that machine, and keep the faster. Do not make the second from the first: `file` can leave a file alone when `look` says that it is in the fast form already. If `look` says so of your old file, `--path cpu` may change nothing.
 - For long chats, or when a large model runs out of memory on a phone, see [Less memory](MEMORY.md).
 - LiteRT-LM 0.20.0 or later opens most new files. Files with experts need 0.21.0; so do LFM3 files on a GPU, and files from `model` with a context above 4,096, unless you gave `--path cpu`. `look` and `file` print the oldest version that opens yours, and `--runtime VERSION` makes the file for the version that you name.
 - After a model's thought, LiteRT-LM 0.21.0 can end a message with the error `The new rendered string ...`, even with thinking off. A file from this version of `model` avoids this, or `model` says that it cannot. Otherwise, create the conversation in Python with `filter_channel_content_from_kv_cache=False`, or, if the file has a Hugging Face tokenizer, try `--form text.original --original MODEL`.

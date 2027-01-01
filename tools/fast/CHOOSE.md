@@ -30,7 +30,7 @@ Try three forms at most for one model, even across runs. With more, the winner l
 | `--forms down,fit` | the forms and their order |
 | `--kinds en,fr,python` | the kinds of text to read |
 | `--think` | lets the model think before it replies |
-| `--cpu` | writes, times and asks for a CPU. Asking can take a long time |
+| `--cpu` | writes, times and asks for a CPU. Asking can take a long time. It writes with `--path cpu`, and the 8-bit file that we timed [replied more slowly in that form](README.md#before-you-use-the-new-file) in most tests, on a Mac and on an x86 computer |
 | `--hours H` | starts no new form that is expected to need more than the time left. A form that has begun can take longer |
 | `--first 2` | asks only the first questions of each set. That can show a loss, but it cannot qualify a smaller file |
 | `--kv-cache int8` | stores what the model remembers of the chat in 8 bits, in every file that it writes, but not in the one from `--from`: [what that saves and costs](MEMORY.md) |
