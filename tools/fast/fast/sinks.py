@@ -3,6 +3,7 @@ import numpy as np
 
 from .errors import Refused
 from .graph import OP
+from .operators import HIDDEN_16, mask_rows, runtime_bmm
 from .precision import LARGEST
 
 
@@ -33,11 +34,23 @@ def softmax(call, scores):
         else:
             column = g.cast(g.multiply(call.input_pos, g.integers([0])))
             call.sink_zeros = g.reshape(column, [1, 1, t, 1])
-    vector = g.weight(call.layer_name + "sinks", [1, heads, 1, 1])
-    extra = g.op(OP.ADD, [call.sink_zeros, vector], [1, heads, t, 1])
+    return shares(g, scores, call.sink_zeros, g.weight(call.layer_name + "sinks", [1, heads, 1, 1]))
+
+
+def shares(g, scores, zeros, vector):
+    """`zeros` has one number for each token, [1, 1, T, 1], and `vector` one score for each query head."""
+    shape, heads, t = g.shapes[scores], g.shapes[vector][1], g.shapes[zeros][2]
+    extra = g.op(OP.ADD, [zeros, vector], [1, heads, t, 1])
     extra = g.reshape(extra, [*shape[:-1], 1])
-    shares = g.softmax(g.concat([scores, extra], 3))
-    return g.slice(shares, [0] * 4, shape)
+    return g.slice(g.softmax(g.concat([scores, extra], 3)), [0] * 4, shape)
+
+
+def block(g, q, k, v, mask, live, zeros, vector):
+    """softmax(q k^T, masked, with the sink) v for the rows of a draft block, q [1, H, T, D]. No kernel of a whole attention takes a sink."""
+    (_, h, t, d), j = g.shapes[q], g.shapes[k][1]
+    scores = runtime_bmm(g, g.reshape(q, [1, j, h // j * t, d]), k, live, values=False)
+    scores = g.select(mask_rows(g, mask, h // j), scores, g.number(HIDDEN_16))
+    return g.reshape(runtime_bmm(g, shares(g, scores, zeros, vector), v, live, values=True), [1, h, t, d])
 
 
 def stored(layer):

@@ -398,7 +398,7 @@ class Models(Folder):
 
     def test_before_download(self):
         from types import SimpleNamespace
-        from fast import drafting, model
+        from fast import model
 
         make(self.folder, "EM")
         with patch.object(model, "find_model", side_effect=AssertionError):
@@ -410,9 +410,6 @@ class Models(Folder):
         self.command("model", self.folder, path, "--bits", "4", "--scales", "128", "--no-test", "--threads", "1")
         old = read_lm.read(path)
         self.assertEqual(old.config.mixture.block, 32)
-        with patch.object(drafting, "find_model", side_effect=AssertionError):
-            with self.assertRaisesRegex(Refused, "^This tool cannot add a draft model to Nemotron-H with experts[.]$"):
-                drafting.draft(SimpleNamespace(old=path, drafter=None), {})
 
     def test_small_probabilities(self):
         from fast.grouped_experts import choice

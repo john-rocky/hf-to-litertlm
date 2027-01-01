@@ -593,6 +593,14 @@ class Contract(unittest.TestCase):
         self.assertFalse(notes(8192))
         self.assertIn(" x 65540 texture", notes(131072)[0])
 
+    def test_a_recurrent_state_gets_its_own_advice(self):
+        for name, own in (("kv_cache_r_3", True), ("kv_cache_c_3", True), ("kv_cache_k_3", False)):
+            g = Graph()
+            g.add(g.graph.operators[-1], OP.MUL, [add_port(g, name, TYPE.FLOAT32), g.tensor([], values=[2])],
+                  MASK, TYPE.FLOAT32, tfl.BuiltinOptions.MulOptions, tfl.MulOptionsT())
+            text, = [b.text for b in g.breaks() if b.check == "states"]
+            self.assertEqual("separate input and output buffers for all states" in text, own, name)
+
     def test_batch_of_a_shorter_list(self):
         for result in ([1, 3, 4], [1, 1, 3, 4]):
             for shape, wrong in (([4], True), ([1, 4], False), ([3, 4], True), ([1, 1, 4], False), ([1, 3, 4], False)):

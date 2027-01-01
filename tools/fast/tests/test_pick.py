@@ -110,12 +110,12 @@ class Files(unittest.TestCase):
         self.assertIn("The kernel stopped.", log)
         self.assertIn("This proof failed.", log)
         words = shlex.split(log.strip().splitlines()[-1])
-        self.assertEqual(words[:3], ["python", "fast.py", "file"])
+        self.assertEqual(words[:4], ["uv", "run", "fast.py", "file"])
         self.assertEqual(self.old.read_bytes(), before)
         expected = self.new.read_bytes()
         self.new.unlink()
         with patch("fast.plans.Whole.test", return_value=True):
-            self.assertEqual(cli(*words[2:]), 0)
+            self.assertEqual(cli(*words[3:]), 0)
         self.assertEqual(self.new.read_bytes(), expected)
         self.assertEqual(set(self.folder.iterdir()), {self.old, self.new})
 

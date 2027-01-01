@@ -1,6 +1,6 @@
 """The two small models that the runtime asks for beside a language model with drafts.
 
-tf_lite_mtp_drafter   The runtime calls it once for every draft and takes the token with the largest score. Here the drafts are ready when `verify` ends (drafted.py), so this model only hands
+tf_lite_mtp_drafter   The runtime calls it once for every draft and takes the token with the largest score. Here the drafts are ready when `verify` or the look-ahead `decode` ends (drafted.py), so this model only hands
                       them out: it reads the first two numbers of the row that it is given, and moves the others forward for its next call.
 tf_lite_embedder      The runtime looks up the vector of the last token for a draft model that wants it. Only the prompts of a picture file need the real vectors.
 """

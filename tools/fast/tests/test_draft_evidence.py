@@ -97,16 +97,16 @@ class Evidence(unittest.TestCase):
         p = self.model(None)
 
         def sharpen(t, x, half):
-            if t in p.scores.dense:
+            if t in p.scores.dense or t in p.first.dense:
                 x.fill(0)
                 x[..., 0] = 50 if half else 1
-            if t in p.scores.final:
+            if t in p.scores.final or t in p.first.final:
                 x.fill(0)
                 x[..., 0] = 1
 
         line, report = p.measure(sharpen)
         self.assertFalse(line.passed, line)
         self.assertGreater(report["mean_tv"], .9)
-        self.assertEqual(report["same"], 12)
+        self.assertEqual(report["same"], 16)
         self.assertEqual(report["final_mean_tv"], 0)
         self.assertIn("both stages", line.sentence)

@@ -15,6 +15,7 @@ from .graph import frequencies
 
 LOOKUPS = {"GATHER": 0, "EMBEDDING_LOOKUP": 1}  # which input is the table
 COMPARES = {"LESS", "LESS_EQUAL", "GREATER", "GREATER_EQUAL"}
+OF_DRAFTS = "draft.turns"  # the table of a draft model, which turns by frequencies of its own
 ROUNDED = 4e-7  # how far cosine and sine may lie from the formula: some last digits of 32 bits
 
 
@@ -191,7 +192,7 @@ def looked_up(flow, values):
     found = {}
     for s in flow.backward(values)[0]:
         table = s.inputs[LOOKUPS[s.kind]] if s.kind in LOOKUPS else None
-        if table in flow.fixed and flow.tensors[table].type == "FLOAT32" and len(flow.tensors[table].shape) == 2:
+        if table in flow.fixed and flow.tensors[table].type == "FLOAT32" and len(flow.tensors[table].shape) == 2 and flow.tensors[table].name != OF_DRAFTS:
             found.setdefault(flow.tensors[table].place[0], table)  # each body of a composite names the table anew
     if not found:
         return None

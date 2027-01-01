@@ -13,7 +13,7 @@ from fast.check_file import File
 from fast.container import Source
 from fast.dflash2_settings import with_kernels
 from fast.drafted import Drafted
-from fast.errors import Differs, Unusable
+from fast.errors import Differs, Refused, Unusable
 from fast.look_ahead import layer
 from fast.look_ahead_weights import Rows
 from fast.old_graph import Model
@@ -31,9 +31,18 @@ class Graphs(unittest.TestCase):
         for c, d, digest in (
             (LANGUAGE, DSPARK, "1e7732c995895b3d3041f6d70837f9c246e3cfe74ca7e2f401ab298e1b5c08eb"),
             (LANGUAGE, DFLASH, "1d344a8de8236d89b38f19004f68df5ad0d2c463f28112681c6466509606ed44"),
-            (LOOK, layer(LOOK, False), "d807dd6cabf93339d8e2ea15667231452067fba5ad37f0df23e11b4d418d6930"),
+            (LOOK, layer(LOOK, False), "6a271424069fc0f3410a6af7be20ba1171a67dddf9da12b7fe1936f6e66bee8e"),
         ):
             self.assertEqual(hashlib.sha256(made(c, d)).hexdigest(), digest)
+
+    def test_look_graphs(self):
+        graph = made(LOOK, layer(LOOK, False))
+        model = Model(Source(graph))
+        for name, count in (("prefill_16", 0), ("decode", 4), ("verify", 4)):
+            ops = model.signature(name).graph.operators
+            groups = [op.inputs[0].shape for op in ops if op.kind == "ARG_MAX" and len(op.inputs[0].shape) == 3 and op.inputs[0].shape[1] == 512]
+            self.assertEqual(groups, [(1, 512, 2)] * count)
+            self.assertEqual(sum(op.kind == "EMBEDDING_LOOKUP" and op.inputs[0].shape == (512,) for op in ops), count)
 
     def test_proof(self):
         for state, norms in ((1, 1), (64, 1), (4096, 256)):
@@ -130,6 +139,80 @@ class Models(Folder):
         items = dict(model_type="tf_lite_prefill_decode", model_drafts=d.kind)
         pack.write_file(str(path), graph, old.matrices | added, [], items=items)
         return File(path), graph
+
+    def test_every_calibration_position(self):
+        old, tokens, taps = self.language(False)
+        for settings in (FLASH, SPARK, SMALL):
+            d, added = self.draft(old, settings)
+            data = taps[:, old.config.hidden:] if d.taps == (1,) else taps
+            expected = {}
+
+            def see(name, x):
+                expected[name] = max(expected.get(name, 0), float(np.abs(x).max(initial=0)))
+                return x
+
+            with self.subTest(kind=d.kind):
+                plain = draft_range.Plainly(d, 4, draft_range.Weights(old.matrices | added, d), see)
+                context = plain.context(data)
+                ends = np.linspace(1, len(tokens) - 1, 24, dtype=int)
+                separate = [plain.block(context[:end], int(tokens[end])) for end in ends]
+                self.assertEqual(draft_range.measure(old, d, 4, added, tokens, data), expected)
+                scores, words = plain.block(context, tokens[ends], ends)
+                np.testing.assert_array_equal(scores, np.stack([s for s, w in separate]))
+                np.testing.assert_array_equal(words, np.stack([w for s, w in separate]))
+
+    def test_bad_embedding_only_at_final_position(self):
+        old, tokens, taps = self.language(False)
+        d, added = self.draft(old, SPARK)
+        table = np.ones(old.matrices["embed"].shape, "<f2")
+        table[-1, 0] = np.nan
+        old.matrices["embed"] = SimpleNamespace(shape=table.shape, bits=16, codes=lambda i, n: table[i:i+n].tobytes())
+        tokens[:] = 0
+        draft_range.measure(old, d, 4, added, tokens, taps)
+        tokens[-1] = len(table) - 1
+        with self.assertRaisesRegex(Refused, "non-finite result at embedding"):
+            draft_range.measure(old, d, 4, added, tokens, taps)
+
+    def test_last_verify_exceeds_half_limit(self):
+        from fast.graph import BOOL, OP
+
+        old, tokens, taps = self.language(False)
+        old.config = replace(old.config, cache=8192)
+        d, added = self.draft(old, SPARK)
+        d, added, _, report = draft_range.prepare(old, d, 4, added, [(tokens, taps)])
+        result = Drafted.result
+
+        def late(call, name, value):
+            if call.kind == "verify" and name == "activations":
+                g = call.g
+                first = g.slice(call.input_pos, [0], [1])
+                bad = g.op(OP.EQUAL, [first, g.integers([26])], [1], BOOL)
+                value = g.add(value, g.multiply(g.cast(bad), g.number(20000)))
+            result(call, name, value)
+
+        good, _ = self.file(old, d, added, "good")
+        with patch.object(Drafted, "result", late):
+            bad, _ = self.file(old, d, added, "bad")
+        for file in (good, bad):
+            found = report.copy()
+            got = check_draft_range.compare(file, tokens, found, threads=2)
+            self.assertEqual(got.passed, file is good, got)
+            if file is bad:
+                self.assertGreaterEqual(found["largest_half"], 20000)
+
+    def test_signed_bytes_and_blocks(self):
+        for bits in (2, 4, 8):
+            values = np.arange(256, dtype="u1")
+            for block in (0, 32):
+                shape = 4, 512 // bits
+                scales = np.linspace(0, .2, 4 * (shape[1] // block if block else 1), dtype="<f2" if block else "<f4")
+                m = SimpleNamespace(shape=shape, bits=bits, scale_bits=scales.itemsize * 8,
+                                    codes=lambda i, n: memoryview(values), scales=lambda i, n: memoryview(scales))
+                half = 1 << (bits - 1)
+                raw = [((byte >> shift) + half) % (2 * half) - half for byte in values.tolist() for shift in range(0, 8, bits)]
+                for least in (0., 2**-14):
+                    want = np.array(raw, "f4").reshape(len(scales), -1) * np.maximum(scales.astype("f4"), least)[:, None]
+                    np.testing.assert_array_equal(draft_range.numbers_of(m, 0, 4, least), want.reshape(shape))
 
     def trial(self, settings, tiny=False):
         old, tokens, taps = self.language(settings is None)
@@ -388,7 +471,9 @@ class Models(Folder):
             small_table.sample(old)
 
     def test_talks_of_the_sample(self):
-        """The small table is made from these talks. If sample_text.json changes, TALKS has to follow."""
+        """Pin both the fit and the single piece used for other drafters."""
+        words = "\n".join(words for talk in text_inputs.read_talks(small_table.SAMPLE) for words in talk)
+        self.assertEqual(hashlib.sha256(words.encode()).hexdigest(), "654d7a167dfa2dd6fd2e035ddf74abf4f3b3d23cad7ea72384a13e118df8d6b6")
         talks = text_inputs.read_talks(None)
         words = "\n".join(words for place in small_table.TALKS for words in talks[place])
         self.assertEqual(hashlib.sha256(words.encode()).hexdigest(), "e4b89fb2ccf46eaa74dff67286a022e149b7c659b0eedbda162b4ca90f4b006a")

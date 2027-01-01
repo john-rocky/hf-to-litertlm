@@ -17,6 +17,7 @@ The tool does not round with any of it. If you round a model with a text of your
 import hashlib
 import http.client
 import json
+import os
 import re
 import time
 import urllib.request
@@ -110,7 +111,13 @@ def of_a_language(lines, side):
     return found
 
 
+def offline():
+    return os.environ.get("HF_HUB_OFFLINE", "").strip().upper() in ("1", "ON", "YES", "TRUE")
+
+
 def fetch(repository, commit, path, sha256):
+    if offline():
+        raise Unusable("HF_HUB_OFFLINE prevents downloading test files from GitHub.")
     url, why = f"https://raw.githubusercontent.com/{repository}/{commit}/{path}", ""
     for wait in (0, 5, 20):
         time.sleep(wait)
@@ -136,6 +143,8 @@ def file_of(name, known):
 
 def language(file, revision):
     """The lines of a part of wmt24pp. Every part holds the English side."""
+    if offline():
+        raise Unusable("HF_HUB_OFFLINE prevents downloading test files from Hugging Face.")
     try:
         from huggingface_hub import hf_hub_download
     except ImportError:
@@ -161,7 +170,7 @@ def make(kinds, number):
     """All pieces of a set, kind by kind."""
     known, pieces = sources(), []
     files = files_of(kinds, known)
-    with ThreadPoolExecutor(8) as pool:
+    with ThreadPoolExecutor(min(8, int(os.environ.get("FAST_PIECE_THREADS", 8)))) as pool:
         for kind, file in files.items():
             if kind in known["files"]:
                 texts = pool.map(lambda x: fetch(*x), known["files"][kind])

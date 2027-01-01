@@ -92,7 +92,7 @@ class Drafts(fixture.DraftCase):
         old, base = self.work / "old.litertlm", self.work / "BASE.litertlm"
         make(old)
         drafter = write_drafter(self.work / "draft", DSPARK)
-        self.refused(self.cutoff + "First run `python fast.py file OLD BASE.litertlm --form input.tokens`, then give BASE.litertlm to draft.",
+        self.refused(self.cutoff + "First run `uv run fast.py file OLD BASE.litertlm --form input.tokens`, then give BASE.litertlm to draft.",
                      old=old, drafter=drafter)
         self.refused(self.cutoff + "Copy needs prompts of token numbers, and this table cannot serve them. Use a trained draft model.",
                      old=old, drafter="copy")

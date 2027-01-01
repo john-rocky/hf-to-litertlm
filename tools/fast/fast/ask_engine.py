@@ -1,6 +1,8 @@
 """One engine for a run of ask. Each question starts a fresh conversation."""
 import hashlib
 import json
+import re
+from datetime import date
 import sys
 
 from .ask_prompt import BAD_CHAT, BAD_TEMPLATE, dated, finish, follow_up, messages, override_for, plan_of, planned, record
@@ -26,7 +28,17 @@ def mode_notes(heads, same_prompts):
             yield "The same model file was asked both ways with otherwise matching settings. This pair shows what drafts change."
 
 
-def room_of(path, details=None, template=None):
+def on_day(template, day):
+    """Freeze literal calls in the runtime template for every turn, including after a restart."""
+    fixed = date.fromisoformat(day)
+    pattern = r"""\bstrftime_now\s*\(\s*(['"])([^'"]*)\1\s*\)"""
+    text = re.sub(pattern, lambda m: json.dumps(fixed.strftime(m[2]), ensure_ascii=False), template)
+    if "strftime_now" in re.sub(r"\bstrftime_now\s+is\s+(not\s+)?defined\b", "", text):
+        raise Unusable("The date in this template could not be fixed for the comparison.")
+    return text
+
+
+def room_of(path, details=None, template=None, day=None):
     from google.protobuf.message import DecodeError
     from litert_lm_builder.runtime.proto.llm_metadata_pb2 import LlmMetadata
 
@@ -53,6 +65,8 @@ def room_of(path, details=None, template=None):
             raise Unusable(BAD_TEMPLATE) from None
     if details is not None and meta.jinja_prompt_template:
         details["embedded_template"] = hashlib.sha256(meta.jinja_prompt_template.encode()).hexdigest()
+        if day and "strftime_now" in meta.jinja_prompt_template:
+            details["fixed_template"] = on_day(meta.jinja_prompt_template, day)
         if not template and stored_prompt_end(meta):
             details["past"] = "author"
     return room
@@ -162,7 +176,7 @@ def main(path, cache):
         more["speculative_decoding_config"] = lm.SpeculativeDecodingConfig(mode=mode)
     try:
         details = {}
-        room = room_of(path, details, settings["chat_template"])
+        room = room_of(path, details, settings["chat_template"], settings.get("fixed_day"))
         named = details.get("named_channels", False)
         think = ask_mode(settings["think"], named, details.get("thinking_switch"))
         replay = details.get("past") == "author"
@@ -170,6 +184,8 @@ def main(path, cache):
             override = settings["chat_template"]
             if override is not None:
                 override = override_for(override, think)
+            else:
+                override = details.pop("fixed_template", None)
 
             def conversation():
                 return engine.create_conversation(

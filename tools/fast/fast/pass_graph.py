@@ -242,8 +242,8 @@ def build(model, c, t, draft=None, decode=False, *, legacy=False):
                 g.cache_scale(vs, c.kv_scales[j][1])
             kc, vc = cache(g, k, v, param, ks, vs, pos, legacy=legacy)
             outs[kn], outs[vn] = kc, vc
-            if draft and draft.kind == "verify" and draft.check == "pairs" and t > 2:
-                y = draft.in_pairs(q, kc, vc, draft.masks, param)
+            if draft and draft.checking and draft.check != "one_operator" and t > 2:
+                y = draft.checked(q, kc, vc, draft.masks, param)
             else:
                 y = ops.sdpa(g, q, kc, vc, mask, param, True)
             if t > 1:

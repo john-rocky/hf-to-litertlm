@@ -33,8 +33,8 @@ def routed(call, layer, x):
     part = experts.parts["decode"][layer]
     c = call.c
     try:
-        m = mixture(part, experts.routing)
-        call.c = replace(c, mixture=m, shared_layers=c.expert_layers if m.inside else c.shared_layers,
+        m = c.mixture if c.blocks else mixture(part, experts.routing)
+        call.c = c if c.blocks else replace(c, mixture=m, shared_layers=c.expert_layers if m.inside else c.shared_layers,
                          shared_width=m.width * m.inside if m.inside else c.shared_width)
         if part.weights["router"].type == "INT8":
             return part.short(experts.tables, call, layer, x)
@@ -88,7 +88,9 @@ def reader(old, weight, pool=None):
 
 
 def choices(model, config, weights):
-    """Give each verifier row different winners. Compare the inputs of moe with single calls."""
+    """Give each verifier row different winners. Compare the inputs of moe with single calls.
+
+    The factor on all shares may stand in front of moe in one graph and in its last input in the other, so the products are compared."""
     from .graph import WEIGHT
     from .plain_experts import Columns, trials
     from .prove_new import stand_in_by_name
@@ -109,7 +111,8 @@ def choices(model, config, weights):
                     steps.append(step)
                     needed.update(t for t in step.inputs if t is not x)
             top = next((step for step in steps if step.kind == "TOPK_V2"), None)
-            yield SimpleNamespace(top=top, inputs=[x], outputs=[shares, ids], operators=steps[::-1], model=model, made=graph.made)
+            factors = op.inputs[-1].values().reshape(-1).astype("f8")
+            yield SimpleNamespace(top=top, inputs=[x], outputs=[shares, ids], operators=steps[::-1], model=model, made=graph.made, factors=factors)
 
     stand_in = stand_in_by_name(weights)
     layers = config.expert_layers
@@ -140,6 +143,7 @@ def choices(model, config, weights):
         shares, ids = run(many, [x], probe)
         singles = [run(one, [x[:, i:i+1]], probe) for i in range(w)]
         wanted, chosen = (np.concatenate(values, 1) for values in zip(*singles))
+        shares, wanted = shares * many.factors[ids], wanted * one.factors[chosen]
         if not np.array_equal(ids, chosen) or not np.allclose(shares, wanted, rtol=1e-10, atol=1e-12):
             raise Differs(f"The expert choices or shares of layer {layer} in verify differ from decode.", 1.)
 

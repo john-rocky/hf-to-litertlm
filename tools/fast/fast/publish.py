@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 from .errors import Unusable
 
 
-def exclusive_move(old, new):
+def exclusive_move(old, new, remember=None):
     """Use the system's move that fails if the destination exists."""
     import ctypes
     import sys
@@ -23,30 +23,33 @@ def exclusive_move(old, new):
     elif sys.platform == "darwin" and hasattr(libc, "renamex_np"):
         result = libc.renamex_np(source, target, 4)  # RENAME_EXCL
     elif sys.platform in ("linux", "darwin"):
-        return claimed_move(old, new)
+        return claimed_move(old, new, remember)
     else:
         raise Unusable("This system cannot give the finished file a new name safely. Use a disk with hard links.")
     if result:
         error = ctypes.get_errno()
         if error in (errno.ENOSYS, errno.ENOTSUP, errno.EINVAL):
-            return claimed_move(old, new)
+            return claimed_move(old, new, remember)
         raise OSError(error, os.strerror(error), new)
 
 
-def claimed_move(old, new):
+def claimed_move(old, new, remember=None):
     """For a disk with neither hard links nor such a move, exFAT for example. An empty file that only
     this call can have made takes the name first. The finished file then replaces that one."""
+    mine = None
     claim = os.open(new, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
     try:
-        mine = os.fstat(claim)
-    finally:
-        os.close(claim)
-    try:
+        try:
+            mine = os.fstat(claim)
+            if remember:
+                remember(mine)
+        finally:
+            os.close(claim)
         if not is_still(mine, new):
             raise Unusable(f"{new} changed before the move. Choose another name.")
         os.replace(old, new)
     except BaseException:
-        if os.path.lexists(old) and is_still(mine, new):
+        if mine and os.path.lexists(old) and is_still(mine, new):
             os.remove(new)
         raise
 
@@ -66,7 +69,7 @@ def cleanup_warning(new):
     print(f"Warning   {new} is complete. Only temporary file cleanup failed.", file=sys.stderr)
 
 
-def give_name(old, new):
+def give_name(old, new, remember=None):
     """Publish a complete file without replacing any existing name."""
     source = os.lstat(old)
     try:
@@ -75,7 +78,7 @@ def give_name(old, new):
         except FileExistsError:
             raise
         except (OSError, NotImplementedError, AttributeError):
-            exclusive_move(old, new)
+            exclusive_move(old, new, remember) if remember else exclusive_move(old, new)
             return
     except FileExistsError:
         raise Unusable(f"{new} is there already. Choose another name.") from None
@@ -105,9 +108,12 @@ def staging_directory(target, prefix=None):
     folder = TemporaryDirectory(dir=os.path.dirname(target) or ".", prefix=prefix)
     published = False
 
-    def install(source):
+    def install(source, remember=None):
         nonlocal published
-        give_name(source, target)
+        if remember:
+            give_name(source, target, remember)
+        else:
+            give_name(source, target)
         published = True
 
     try:

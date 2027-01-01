@@ -280,6 +280,9 @@ class TwoBits(unittest.TestCase):
             self.assertEqual(head.bits, 2)
             data, was = bytearray(Path(new).read_bytes()), Path(new).stat()
             data[head.at] ^= 1
+            # Give the state check a damaged copy. Rewriting the staged file
+            # would also trigger the separate check for replacement during a test.
+            new = Path(new).with_name("damaged.litertlm")
             Path(new).write_bytes(data)
             os.utime(new, ns=(was.st_atime_ns, was.st_mtime_ns))  # a later date would already keep the name back
             return run(old, new, *args)
@@ -300,6 +303,7 @@ class TwoBits(unittest.TestCase):
                 if bad:
                     self.assertIn("decode gives other numbers", out.getvalue())
                     self.assertFalse(new.exists())
+                    self.assertTrue(new.with_suffix(".failed.litertlm").is_file())
                 else:
                     self.assertEqual(paths, answers.call_args.args[:2])
                     result = json.loads(report.read_text())

@@ -142,6 +142,21 @@ def of_a_file(a, sha256, source=None):
     return notes(f"{os.path.basename(a.old)}, sha256 {sha256}", *words)
 
 
+def reading_words(a):
+    """Where the text was read. This has a say in the last bit of the sums."""
+    if getattr(a, "device", "cpu") != "cpu" or getattr(a, "torch_cpu", False):
+        return ["--device", a.device, *(["--torch-cpu"] if a.torch_cpu else []), *(["--room", a.room] if a.room is not None else [])]
+    if loops := getattr(a, "table_loops", None):
+        return [loops]
+    return ["--loops", running()] if running() else [f"(on {platform.machine()})"]
+
+
+def read_elsewhere(a, before):
+    """Mend the note of a model whose text is read on another device than planned. `before` are the reading_words of the plan."""
+    old, new = (" ".join(map(str, words)) for words in (before, reading_words(a)))
+    a.origin["made_with"] = a.origin["made_with"].replace(old, new, 1)
+
+
 def of_a_model(a, source):
     """For the command `model`, before its plan settles the scales matrix by matrix."""
     words = ["model", "--bits", a.bits]
@@ -166,16 +181,7 @@ def of_a_model(a, source):
         words += ["--rounding", a.rounding, *scales, *(["--output-scales", a.output_scales] if a.output_scales else []), "--output-bits", a.output_bits, "--table", a.table]
         words += ["--long-outputs", bits] if (bits := getattr(a, "long_outputs", None)) else []
         if a.rounding == "text":  # which loops added the sums has a say in what the file holds
-            if getattr(a, "device", "cpu") != "cpu" or getattr(a, "torch_cpu", False):
-                words += ["--device", a.device]
-                if a.torch_cpu:
-                    words.append("--torch-cpu")
-                if a.room is not None:
-                    words += ["--room", a.room]
-            elif loops := getattr(a, "table_loops", None):
-                words.append(loops)
-            else:
-                words += ["--loops", running()] if running() else [f"(on {platform.machine()})"]
+            words += reading_words(a)
             if not a.text:  # the text that comes with the tool can change
                 from .text_inputs import SAMPLE  # not at the top: it needs jinja2, and `file --no-test` does without
 

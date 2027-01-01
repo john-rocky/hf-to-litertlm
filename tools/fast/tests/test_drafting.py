@@ -54,7 +54,7 @@ class DraftCommand(LocalDraftCase):
         message = "look at   No GPU has opened the new file. Before you share it, ask it a question on the GPU that it is for."
         for path, software, warn in ((None, True, True), (None, False, False), ("cpu", None, False)):
             args = SimpleNamespace(old=self.old, new=self.random, drafter=self.drafter, path=path, gpu=False, no_test=True, why=False)
-            check = dict(name="opens", passed=software is not None, software=software)
+            check = dict(name="opens", passed=software is not None, software=software, opened=software is not None)
             report = {"test": {"checks": [check], "not_run": []}, "output": dict(path="file", bytes=1, sha256="sum")}
             with (self.subTest(path=path, software=software), patch.object(drafting, "Both") as both,
                   patch.object(drafting, "write_and_test", return_value=True), redirect_stdout(StringIO()) as out):

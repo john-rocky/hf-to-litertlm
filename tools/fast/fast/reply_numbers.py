@@ -57,7 +57,8 @@ def _boxes(text):
 
 OP = r"(?:\*\*|[-+*/×÷·x]|\\(?:times|cdot|div)|(?:times|plus|minus|multiplied by|divided by)\b)"
 CALC = re.compile(rf"\s*(?:{OP}[\s$\\({{]*-?\d|\\d?frac\{{)", re.I)
-CORRECTION = re.compile(r"\b(?:correction\s*:|no,\s*(?=(?:the )?(?:correct )?answer)|sorry,|actually,\s*+(?:it's|it is)?|I meant|corrected answer(?: is|:))"
+CORRECTION = re.compile(r"\b(?:correction\s*:|no,\s*(?=(?:the )?(?:correct )?answer)|sorry,|actually,\s*+(?:it's|it is)?|I meant|"
+                        r"I was wrong\.\s++(?:it is|it's)|corrected answer(?: is|:))"
                         r"\s*+(?:(?:the )?(?:correct )?answer (?:is|:)\s*+)?(?=####|\\boxed|[\s$*]*-?\d)", re.I)
 GROUPS = re.compile(r"(?<!\d)\d+(?:[ \u202f\xa0]\d+)+")
 CANDIDATE = r"(?:(?:\d+[.)]\s+|[-*] )(?:answer:\s*)?)?\$?[+-]?\d+(?:\.\d+)?"

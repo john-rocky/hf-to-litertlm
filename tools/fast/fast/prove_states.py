@@ -7,25 +7,32 @@ from .draft_caches import scratch
 from .drafter_weights import HALF
 from .graph import WEIGHT
 
-from . import gated_delta, short_conv
+from . import gated_delta, mamba, short_conv
 from .errors import Differs, Refused
+
+UPDATES = gated_delta.UPDATE, "gated_delta_update"  # an operator of the runtime, or a composite with this name
+
+
+def matrices(c):
+    """Whether a layer keeps the rows of a convolution and a matrix for each head."""
+    return bool(c.linear_heads or c.mamba_heads)
 
 
 def initial(c, state):
-    if c.linear_heads:
+    if matrices(c):
         return tuple(x.astype("f8") for x in state)
     return state.astype("f8")
 
 
 def after(c, result, count):
     """The plain decoder returns the old rows followed by the new ones."""
-    if c.linear_heads:
-        return result[0][count:], result[-1]
+    if matrices(c):
+        return result[0][count:], result[2 if c.parallel_attention else -1]  # keys and values stand behind the matrices there
     return result[count:]
 
 
 def items(c, layer, state):
-    if c.linear_heads:
+    if matrices(c):
         return zip(c.states(layer), state, strict=True)
     return [(f"kv_cache_c_{layer}", state)]
 
@@ -39,13 +46,15 @@ def settings(signature, c, drafter):
             expected = recurrent.attributes(c)
             if signature.name == "verify":
                 expected["norm_eps"] = late.RAW[1]
-        elif op.kind == "gated_delta_update":
-            expected = gated_delta.PLAIN if c.parts else None
+        elif op.kind in UPDATES:
+            expected = gated_delta.PLAIN if c.parts or c.mamba_heads else None
         elif op.kind == short_conv.NAME:
             expected = recurrent.conv_attributes(c) if c.linear_heads else dict(conv_L_cache=c.conv_length, is_gated=False, use_silu=False)
             state = op.inputs[1]
             if state.name in queues:
                 expected.update(conv_L_cache=state.shape[1] + 1, use_silu=False)
+            elif c.mamba_heads:
+                expected = mamba.CONV
             elif c.parts:
                 expected["channels_last"] = True
         else:
@@ -55,14 +64,19 @@ def settings(signature, c, drafter):
 
 
 class Memory:
-    def __init__(self, caches, looped=False):
+    def __init__(self, caches, alone=False):
+        """`alone`: the recurrence is an operator of its own and not inside a linear attention layer."""
         self.values, self.counts = {}, {}
         for name, x in caches.items():
             if not name.startswith(("kv_cache_k_", "kv_cache_v_")):
                 x.fill(np.nan)
-        self.kernels = {gated_delta.NAME: self.step, short_conv.NAME: self.step}
-        if looped:
-            self.kernels["gated_delta_update"] = self.step
+        self.names = (gated_delta.NAME, short_conv.NAME) + (UPDATES if alone else ())
+
+    @property
+    def kernels(self):
+        # Storing bound methods on self kept whole sets of matrices alive
+        # after each trial (and between the two activation widths).
+        return dict.fromkeys(self.names, self.step)
 
     def check(self, signature):
         """Even a read whose result never reaches a score is illegal."""
@@ -72,7 +86,7 @@ class Memory:
         for op in signature.graph.operators:
             for i, x in enumerate(op.inputs):
                 if x in states:
-                    if op.kind not in self.kernels or i != (1 if op.kind == short_conv.NAME else 5):
+                    if op.kind not in self.names or i != (1 if op.kind == short_conv.NAME else 5):
                         raise Refused(f"{op.kind} reads the unbound state input {x.name}.")
                     result = op.outputs[1]
                     scratch = any(t is result and name.startswith("w_prime_") for name, t in signature.outputs.items())
@@ -83,7 +97,7 @@ class Memory:
     def committed(self, signature, c, at, count):
         """Check the count itself. A full history can hide a count clipped by the kernel."""
         for i in c.conv_layers:
-            port = f"kv_cache_c_{i}"
+            port = c.states(i)[0] if c.mamba_heads else f"kv_cache_c_{i}"
             got = self.counts.get(signature.outputs[port].name)
             if got != count:
                 raise Differs(f"The row count for {port} in {signature.name} at position {at} is {got} instead of {count}.", 1.)
@@ -97,7 +111,7 @@ class Memory:
             scratch = result.name.startswith("out_w_prime_")
             self.values[result.name] = np.full(result.shape, 1000.0 if scratch else 0.0, dtype=inputs[i].dtype)
         inputs[i] = self.values[result.name]
-        if op.kind == "gated_delta_update":
+        if op.kind in UPDATES:
             y, new = gated_delta.custom_update(op, *inputs)
         elif i == 1 and op.attributes.get("residual_scale"):
             from .inkling_verify import filter_step
@@ -107,6 +121,7 @@ class Memory:
             if "count" in kinds:
                 self.counts[result.name] = int(inputs[kinds.index("count")].item())
             y, new = short_conv.kernel(op.attributes, **dict(zip(kinds, inputs)))
+            new = new.copy()  # a few history rows would retain the entire padded prompt
         else:
             y, new = gated_delta.kernel(op.attributes, *inputs)
         self.values[result.name] = new
@@ -132,15 +147,16 @@ class Pairs:
 
     def watch(self, graph):
         """Find both score vectors and the indices actually sent to the lookup."""
-        from .look_ahead import GROUPS
-
-        watch = {}
+        groups = self.p.d.groups
+        watch, shortlist = {}, False
         for op in graph.operators:
             if op.kind == "FULLY_CONNECTED" and op.inputs[1].name == "weight:look.small_out":
                 watch[op.outputs[0]] = "small scores"
-            if op.kind == "EMBEDDING_LOOKUP" and op.inputs[0].shape == (GROUPS,):
+                shortlist = True
+            if shortlist and op.kind == "EMBEDDING_LOOKUP" and op.inputs[0].shape == (groups,):
+                shortlist = False
                 watch[op.inputs[0]] = "candidates"
-            if op.kind == "BATCH_MATMUL" and op.outputs[0].shape == (1, 1, 1, GROUPS):
+            if op.kind == "BATCH_MATMUL" and op.option(1, "?") and op.outputs[0].shape == (1, 1, 1, groups):
                 watch[op.outputs[0]] = "true scores"
         return watch
 
@@ -168,7 +184,7 @@ class Pairs:
             made = out[f"kv_cache_{part}_{c.draft_start}"][0]
             made = made[:, :end] if part == "k" else made[:, :, :end]
             p.same(f"The {part} of the pairs", name, at, made, wanted)
-        if name != "verify":
+        if name.startswith("prefill"):
             return
         words = []
         for i in range(p.drafts):
@@ -185,7 +201,7 @@ class Pairs:
                     raise Differs(f"The candidates of draft {i + 1} at position {at} differ from those of the plain layer.", 1.0)
                 p.same(f"The {key}", name, at, made, expected.ravel())
             words.append(ids[true.argmax()])
-        p.words(at, out, np.array(words))
+        p.words(at, out, np.array(words), name)
 
 
 class Pictures:
@@ -298,4 +314,12 @@ def owners(signature, c, d, drafts):
             elif (lookups > 1 or paired) and not embedding and gain != WEIGHT + "look.kn":
                 configs[op] = d.state_config
             embedding = False
+    if d.kind == "eagle3":
+        from .eagle import carry
+        store = signature.outputs[f"kv_cache_v_{c.draft_start + 1}"]
+        for op in signature.graph.operators:
+            if store in op.outputs or store in op.inputs:
+                configs[op] = carry(own)
+            if op.kind == "odml.rms_norm" and op.inputs[1].name.startswith((WEIGHT + "d0.", WEIGHT + "draft.")):
+                configs[op] = own if op.inputs[1].name.endswith(".in_norm") else d.state_config
     return configs

@@ -12,7 +12,7 @@ from itertools import islice
 
 import numpy as np
 
-from . import bailing, convolutions, kv_cache, places, progress
+from . import bailing, convolutions, half_products, kv_cache, places, progress
 from .errors import Differs, Refused
 from .lengths import settled
 from .reference import decoder
@@ -78,7 +78,19 @@ def cache(name, shape):
     first, count = zlib.crc32(name.encode()) % NOISE.size, int(np.prod(shape))
     if first + count <= NOISE.size:  # the same numbers without copying all of NOISE
         return lambda: NOISE[first : first + count].reshape(shape).copy()
-    return lambda: np.resize(np.concatenate([NOISE[first:], NOISE[:first]]), shape)
+
+    def fill():
+        # Write just the requested rows. resize would rotate the whole
+        # sequence first and allocate an integer number of periods.
+        x = np.empty(count, NOISE.dtype)
+        start = NOISE.size - first
+        whole, tail = divmod(count - start, NOISE.size)
+        x[:start] = NOISE[first:]
+        x[start:count-tail].reshape(whole, NOISE.size)[:] = NOISE
+        x[count-tail:] = NOISE[:tail]
+        return x.reshape(shape)
+
+    return fill
 
 
 def difference(a, b):
@@ -168,10 +180,12 @@ class Slots:
     `alone` marks the tokens that see nothing but this slot. Without it the key stays as it is.
     `hidden` is the number that a graph hides with, or the two of them. Where a score of this slot falls next to it by chance, the softmax of the
     two magnifies the rounding of 64 bits by up to 10,000, in every such layer again (K2 Horizon 7B, two layers: 1e-15 becomes 1e-11). The key
-    is then made a little smaller."""
+    is then made a little smaller.
+    `split`: the cache of Ling, whose rows are read as keys and as values. `half`: products in 16 bits follow, where no number is above 65,504.
+    Such a row then stays below that as a value. The run of the same graph in 64 bits, which comes first, has the large one."""
 
-    def __init__(self, config, alone, hidden=-np.inf, low=0, split=False):
-        self.split = split
+    def __init__(self, config, alone, hidden=-np.inf, low=0, split=False, half=False):
+        self.split, self.half = split, half
         self.config, self.alone, self.low, self.sizes = config, alone, low, {}
         self.hidden = np.array([n for n in np.atleast_1d(hidden) if np.isfinite(n)])
 
@@ -191,6 +205,8 @@ class Slots:
             if self.hidden.size:
                 distance = lambda s: min(np.abs(np.subtract.outer(seen * size * s, self.hidden)).min(), APART)
                 size *= max(np.linspace(1, 0.9, 41), key=distance)  # the largest size that is far enough, else the one that is farthest
+            if self.split and self.half:
+                size *= min(1, 1e4 / np.abs(k[:, self.low] * size).max())
             self.sizes[layer] = size
         k[:, self.low] *= self.sizes[layer]
         return k
@@ -277,7 +293,8 @@ def prove(signature, config, weights, stand_in, start, kernels=None, limit=LIMIT
         allowed[alone] = full & (np.arange(c.cache) <= positions[alone, None] - c.window)
         allowed[:, low] = alone
     split = bailing.split_cache(c, signature)
-    before = Slots(c, alone, hidden if outside is None else (hidden, outside), low, split)
+    half = split and half_products.mixed(signature.graph) and not getattr(signature.graph.model, "copy_casts", False)
+    before = Slots(c, alone, hidden if outside is None else (hidden, outside), low, split, half)
     if used:
         allowed[:, slots[-1] + 1 :] = False
     supplied = allowed
@@ -300,7 +317,7 @@ def prove(signature, config, weights, stand_in, start, kernels=None, limit=LIMIT
     if references is not None and references.weights is weights and front is None and told is None:
         # Embeddings are drawn deterministically by shape. The effective mask,
         # including the low-slot challenge, matters even at identical positions.
-        key = (c, split, limit, hidden, outside, positions.tobytes(), slots.tobytes(), low,
+        key = (c, split, half, limit, hidden, outside, positions.tobytes(), slots.tobytes(), low,
                None if alone is None else alone.tobytes(), np.packbits(allowed).tobytes(),
                given["tokens"].tobytes() if tokens else None)
         saved = references.entries.get(key)

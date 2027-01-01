@@ -3,6 +3,7 @@ import errno
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor
+from threading import Lock
 
 import numpy as np
 
@@ -14,9 +15,10 @@ from .draft_range import Product, square_sum
 from .draft_scores import Scores, corrections, token_vectors
 from .drafter_weights import DIGIT
 from .errors import Refused, Unusable
+from .moe import side_by_side
 from .operators import HIDDEN_16
 from .precision import LARGEST
-from .prove_states import Memory
+from .prove_states import Memory, UPDATES
 from .quantize import LEAST_BLOCK_SCALE, RUN
 from .stored import StoredMatrix
 
@@ -79,11 +81,12 @@ class HalfLookup(Product):
 class Trial:
     """One run in 32 bits, or in 16. `wide` keeps the decoder in 32 bits and rounds only the draft model and what it reads."""
 
-    def __init__(self, model, half, pool, looped=False, checked=None, wide=False, processor_table=None):
+    def __init__(self, model, half, pool, checked=None, wide=False, processor_table=None):
         self.pool, self.wide = pool, wide
         self.processor_table = processor_table
         self.model, self.half = model, half
         self.largest, self.bytes, self.finite = 0., 0, True
+        self.counting = Lock()
         self.norm_sum = 0.
         self.passes, self.changes, self.final_changes = [], [], []
         self.active, self.words = [], []
@@ -91,7 +94,7 @@ class Trial:
         self.kv = {}
         self.caches = {k: np.empty(t.shape, "f4") for k, t in model.signature("verify").inputs.items()
                        if k.startswith("kv_cache_") and not k.startswith(("kv_cache_k_", "kv_cache_v_"))}
-        self.memory = Memory(self.caches, looped=looped)
+        self.memory = Memory(self.caches, alone=any(op.kind in UPDATES for op in model.signature("verify").graph.operators))
 
     def cache(self, key, shape):
         """Expand only the layer being read. Keep just the written prefix between passes."""
@@ -102,7 +105,8 @@ class Trial:
         return x
 
     def count(self, x):
-        self.bytes = max(self.bytes, x.nbytes)
+        with self.counting:  # several strips of a matrix are expanded at the same time
+            self.bytes = max(self.bytes, x.nbytes)
 
     def call(self, name, tokens, at, reference=None, *, picture=False):
         s, places = self.model.signature(name), np.arange(at, at + len(tokens))
@@ -122,7 +126,10 @@ class Trial:
                 draft_samples.picture_rows(given["embeddings"], at, vectors.shape[-1])
         graph = s.graph
         draft, masked = belonging(graph)
-        scores = Scores(s, draft) if name == "verify" else None
+        scores = None
+        if name in ("decode", "verify"):
+            count = self.model.signature("verify").inputs["tokens"].shape[-1] - 1
+            scores = Scores(s, draft, count)
         # Both widths see the same calls, including each piece of a long prompt.
         current = {}
         self.active.append(current)
@@ -254,15 +261,16 @@ def compare(file, tokens, report, threads=1):
                 raise Refused(f"The range check opened {name} with the wrong number of slots.")
         width = inputs["tokens"].shape[-1]
         lengths = [int(s[8:]) for s in model.signature_names if s.startswith("prefill_")]
-        samples = draft_samples.prompts(model, tokens, lengths, inputs["mask"].shape[-1], width)
+        first = any(t.name == "look.small_out" for t in model.signature("decode").graph.tensors)
+        samples = draft_samples.prompts(model, tokens, lengths, inputs["mask"].shape[-1], width, first)
         if not samples:
             return not_finished("The sample or cache has no room for a prompt and three passes. Try a shorter prompt graph.", again=False)
         start, cpu = time.monotonic(), time.process_time()
         cost = dict(weights=0, products=0)
-        with ThreadPoolExecutor(threads) as pool, np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        with ThreadPoolExecutor(threads) as pool, side_by_side(pool), np.errstate(over="ignore", invalid="ignore", divide="ignore"):
             checked, wide = {}, str(file.activation_note).lower() in precision.FULL
-            full = [Trial(model, False, pool, bool(file.passes), processor_table=file.processor_table) for _ in samples]
-            half = [Trial(model, True, pool, bool(file.passes), checked, wide, file.processor_table) for _ in samples]
+            full = [Trial(model, False, pool, processor_table=file.processor_table) for _ in samples]
+            half = [Trial(model, True, pool, checked, wide, file.processor_table) for _ in samples]
             draft_samples.read(full, half, samples, width, cost)
             for trial, sample in zip(full, samples, strict=True):
                 if sample.name == "supplied":
@@ -307,11 +315,14 @@ def verdict(full, half, samples, report):
     effect = "cannot compare non-finite scores"
     if finite and len(changes) == total and np.isfinite(changes).all():
         for sample, a, b in zip(samples, full, half, strict=True):
-            starts = [p.at for p in a.passes]
+            verified = a.passes[int(sample.first):]
+            starts = [p.at for p in verified]
             report["verify_starts"].extend(starts)
             report["prompts"].append(dict(kind=sample.name, length=sample.length, starts=starts,
                                           mean_tv=float(np.mean(b.changes)), max_tv=max(b.changes),
-                                          kept=[p.accepted for p in a.passes]))
+                                          kept=[p.accepted for p in verified]))
+            if sample.first:
+                report["prompts"][-1]["decode"] = a.passes[0].at
         change, worst = float(np.mean(changes)), max(changes)
         final = float(np.mean([v for t in half for v in t.final_changes]))
         means = [p["mean_tv"] for p in report["prompts"]]
@@ -340,6 +351,7 @@ def verdict(full, half, samples, report):
         effect += f", accepted {accepted['accepted']} of {accepted['proposed']}"
         if accepted["random_level"]:
             effect += " (random draft level, no evidence of a speedup)"
-    before = max(report["before"].values())
-    return Line(passed, f"published maximum {before:,.6g} in 32 bits, state / {report['state']}, norms / {report['norms']}, "
+    # A repeat check from the two packed files has no unrounded checkpoint.
+    source = f"published maximum {max(report['before'].values()):,.6g} in 32 bits, " if "before" in report else ""
+    return Line(passed, f"{source}state / {report['state']}, norms / {report['norms']}, "
                         f"{observed} in 16 bits, {effect}")

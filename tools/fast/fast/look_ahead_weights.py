@@ -101,6 +101,8 @@ class Checkpoint:
         base = old.config
         if not base.linear_heads or not base.channel_gates or settings["model_type"] not in KINDS or settings.get("mtp_use_dedicated_embeddings"):
             raise Refused("The draft layer needs a Qwen 3.5 checkpoint with shared token vectors. Choose one trained for this model.")
+        if bool(c.mixture) != bool(base.mixture or getattr(old, "experts", None)):
+            raise Refused("The look-ahead layer and the language model must agree on the use of experts.")
         if getattr(old, "experts", None):
             part = next(iter(old.experts.parts["decode"].values()))
             if part.inside:
@@ -174,7 +176,12 @@ def matrices(checkpoint, old, last_gain, turned, pool):
     found = {}
 
     def put(name, x, bits=4):
-        found["look." + name] = Rounded(Rows(name, x), bits, pool, search="error", least=0 if name in ("o", "down") else LEAST_BLOCK_SCALE)
+        # A scale must stay within one row, as must each pair of four-bit weights.
+        if x.shape[1] % 2:
+            bits = 8
+        block = 32 if bits == 4 and x.shape[1] % 32 == 0 else 0
+        least = 0 if name in ("o", "down") else LEAST_BLOCK_SCALE
+        found["look." + name] = Rounded(Rows(name, x), bits, pool, block, search="error", least=least)
 
     # The file's last norm keeps either the entire gain or only its mean.
     kept = numbers_of(old.matrices["norm"], 0, 1)[0]

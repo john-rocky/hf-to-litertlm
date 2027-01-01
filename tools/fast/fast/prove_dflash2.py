@@ -29,15 +29,15 @@ def stand_ins(found, d):
 def around(plain, x, name):
     if plain.d.kind != "dflash2":
         return x, lambda y: y
-    delta = plain.times(name, x).reshape(len(x), 2, 2, -1)
+    delta = plain.times(name, x).reshape(*x.shape[:-1], 2, 2, -1)
     kernel = plain.d.bases[name] + np.repeat(delta, plain.d.group, axis=-1)
 
     plain.see(name + ".kernel", kernel)
 
     def mix(rows, side):
         part = name + (".after" if side else ".before")
-        result = plain.see(part + "_product", rows * kernel[:, side, 0])
-        result[1:] += plain.see(part + "_product", rows[:-1] * kernel[1:, side, 1])
+        result = plain.see(part + "_product", rows * kernel[..., side, 0, :])
+        result[..., 1:, :] += plain.see(part + "_product", rows[..., :-1, :] * kernel[..., 1:, side, 1, :])
         return plain.see(part, result)
 
     return mix(x, 0), lambda y: mix(y, 1)
@@ -48,6 +48,13 @@ def choose(plain, x, token):
     head = plain.times("draft.turn", x) if d.back and not d.own_head else x
     scores = plain.times("draft.head", x) if d.own_head else plain.times("head", plain.see("head input", head * float(np.float32(d.head_scale))))
     state = plain.times("draft.state", x)
+    if scores.ndim == 3:
+        return scores, np.stack([select(plain, *args) for args in zip(scores, state, token, strict=True)])
+    return scores, select(plain, scores, state, token)
+
+
+def select(plain, scores, state, token):
+    d = plain.d
     plain.choices, words = [], []
     for i, row in enumerate(scores):
         if hasattr(d, "cap"):
@@ -68,7 +75,7 @@ def choose(plain, x, token):
         word = winners[np.where(allowed, total, -np.inf).argmax()]
         words.append(word)
         token = plain.weights.ids[word] if d.short else word
-    return scores, np.array(words)
+    return np.array(words)
 
 
 def compare(passes, at, out):

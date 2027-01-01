@@ -43,7 +43,7 @@ def plan_for(where, switches=(), path=None, runtime=None, head=False, preview=Fa
 
         options = " ".join(f"--form {s}" for s in picture)
         encoder = "a Pixtral or Qwen picture encoder" if PIXTRAL_OR_QWEN.intersection(picture) else "the picture encoder"
-        why = Refused(f"Rebuild {encoder} from the checkpoint with python fast.py model MODEL NEW.litertlm --bits 8 --pictures {options}.")
+        why = Refused(f"Rebuild {encoder} from the checkpoint with uv run fast.py model MODEL NEW.litertlm --bits 8 --pictures {options}.")
         why.front = ""
         raise why
     if lengths and (in_place or TEXT in switches or FORM in switches):
@@ -74,6 +74,8 @@ def plan_for(where, switches=(), path=None, runtime=None, head=False, preview=Fa
         from .pictures import drafted
 
         container = Container(where)
+        if any(s.items.get("model_drafts", "").startswith("eagle3 ") for s in container.sections):
+            raise Refused("This file already has EAGLE 3. To change the decoder, run file on its base and add the draft again.") from None
         lines = LineEnds(container)
         notice = f" {lines.reason}" if lines.notice() else ""
         if lengths and not drafted(container) and (advice := draft_advice(container)):
@@ -83,19 +85,50 @@ def plan_for(where, switches=(), path=None, runtime=None, head=False, preview=Fa
             refusal.front = ""
             raise refusal from None
         if drafted(container):
+            from . import draft_file
+
+            if not (switches or head or lengths or in_place or notice or lines.section):
+                decoder = draft_file.section(container)
+                if decoder and decoder.items["model_drafts"].startswith("look_ahead "):
+                    return WithDrafts(container, decoder)
             refusal = Refused("Use the picture file from before draft to inspect or change the decoder.")
             refusal.front = ""
             raise refusal from None
         if notice:
             raise Refused(f"{why}{notice}") from None
         if not lines.section:
+            if not (switches or head or lengths or in_place):
+                from . import draft_file
+
+                if decoder := draft_file.section(container):
+                    return WithDrafts(container, decoder)
             raise
+
         if isinstance(why, NothingToEdit) and not switches and not head:
             return TokenizerOnly(lines, reason=str(why))
         raise Refused(f"{why} {WHAT} {HOW}") from None
     if isinstance(plan, Whole) and plan.lines.section and plan.stays and not head:
         return TokenizerOnly(plan.lines, list(switches), reason="The reconstructed graph is already in this form.", route="whole")
     return plan
+
+
+class WithDrafts:
+    """A plain decoder rewrite would lose verify. Show the existing form when there is no edit to make."""
+
+    def __init__(self, container, decoder):
+        from .draft_file import read
+
+        self.container = container
+        self.gpu_only = precision.gpu_only(decoder.items.get("backend_constraint"))
+        _, self.info = read(container, decoder)
+
+    def report(self):
+        d = self.info
+        reason = f"The file already has a {d['kind']} draft model. It checks {d['for_each_pass']} drafts per pass with {d['check']}."
+        return {"tool": tool(), "versions": versions(), "taken": False, "changed": False, "rewrite": "none", "why_not": reason, "drafts": d}
+
+    def words(self, report, why=False):
+        yield report["why_not"]
 
 
 def graph_plan(where, switches, path, runtime, head, preview, in_place, lengths=None, *, for_check=False):
@@ -171,6 +204,14 @@ class Whole(Rewrite):
             form, reasons, table = super()._form([*switches, attention_scores.PRODUCTS], path, runtime)
             return form, attention_scores.automatic(reasons), table
         return proposed
+
+    def _graph_with(self, switches, **other):
+        """A question about another form leaves what is said about this one alone."""
+        kept = self.attention_choice
+        try:
+            return super()._graph_with(switches, **other)
+        finally:
+            self.attention_choice = kept
 
     def facts(self):
         return super().facts() + ([self.attention_choice] if self.attention_choice else [])
@@ -305,10 +346,14 @@ class InPlace:
         self.hashes_checked = 0
 
     def report(self):
+        from . import draft_file
         from .int2 import in_container, room
 
         plan, decode = self.plan, self.plan.operators.get("decode", {"before": 0, "after": 0})
         needs = {"output_bytes": self.output_bytes()}
+        drafts = {}
+        if decoder := draft_file.section(self.container):
+            _, drafts["drafts"] = draft_file.read(self.container, decoder)
         if in_container(self.container):
             needs["with_test"] = {"temporary_disk_bytes": room(self.container.source.size, self.output_bytes())}
         return target({
@@ -319,6 +364,7 @@ class InPlace:
             "taken": False,
             "changed": True,
             "rewrite": "in_place",
+            **drafts,
             **self.lines.report(),
             "why_not": None,
             "why_not_whole": self.why,
@@ -335,6 +381,8 @@ class InPlace:
         }, self.runtime)
 
     def words(self, report, why=False):
+        if d := report.get("drafts"):
+            yield f"verify    keeping {d['kind']} with {d['for_each_pass']} drafts per pass in {d['check']}"
         if self.why == ASKED:
             yield "what      --in-place applies supported edits to the existing graphs without rebuilding the decoder"
         else:

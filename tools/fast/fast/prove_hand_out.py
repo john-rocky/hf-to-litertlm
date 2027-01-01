@@ -22,9 +22,9 @@ def call(model, **given):
     return {k: out[t] for k, t in s.outputs.items()}
 
 
-def prove(models, vocab, drafts, vectors=None):
+def prove(models, vocab, drafts, vectors=None, *, stride=None):
     table, hand = models.get(EMBEDDER), models[DRAFTER]
-    width = vectors or row_width(drafts)
+    width = vectors or stride or row_width(drafts)
     # The runtime copies two float rows and uses the embedding byte count
     # as the stride, independently of the shape declared by the hand-off.
     signature = hand.signature("serving_default")
@@ -104,9 +104,12 @@ def packed(file, vocab, drafts, old=None):
             raise Refused("The prompts take different vector widths.")
         vectors = widths.pop()
         check_width(models[EMBEDDER], vectors)
-        for name, count in (("decode", 1), ("verify", drafts + 1)):
-            at = graph.ports(name)[1]["activations"]
-            row = graph.subgraph(name).tensors[at]
-            if row.type != TYPE.FLOAT32 or tuple(row.shape) != (1, count, vectors):
-                raise Refused(f"The activations of {name} must be float32 with shape (1, {count}, {vectors}). Rebuild the draft file.")
-    prove(models, vocab, drafts, vectors)
+    stride = vectors or row_width(drafts)
+    for name, count in (("verify", drafts + 1), ("decode", 1)):
+        at = graph.ports(name)[1]["activations"]
+        row = graph.subgraph(name).tensors[at]
+        if not vectors and drafts == 1 and name == "verify" and tuple(row.shape) == (1, 2, 4):
+            stride = 4  # Also accept a padded hand-off when both helpers agree.
+        if row.type != TYPE.FLOAT32 or tuple(row.shape) != (1, count, stride):
+            raise Refused(f"The activations of {name} must be float32 with shape (1, {count}, {stride}). Rebuild the draft file.")
+    prove(models, vocab, drafts, vectors, stride=stride)

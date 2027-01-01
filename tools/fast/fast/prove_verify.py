@@ -1,31 +1,45 @@
 """Check every live verifier row, with unrelated padding and at the real cache boundary."""
+from threading import Event
 from types import SimpleNamespace
 
 import numpy as np
 
+from . import cores, parallel, progress
 from .errors import Differs
 from .prove import cache, difference
 from .prove_new import stand_in_by_name
-from .prove_states import Memory, after, items
+from .prove_states import Memory, after, items, matrices
 from .prove_windows import draft_masks
 from .reference import decoder
 from .simulate import run
 
 
-def trials(model, c, drafter, drafts, weights, limit):
+def trials(model, c, drafter, drafts, weights, limit, threads=1):
     signature = model.signature("verify")
     width = drafts + 1
     # An unprimed pass also needs room for its first plain step.
-    cases = [(11, n) for n in range(1, width)] + [(c.cache - width - extra, width) for extra in (1, 0)]
-    worst = max(trial(signature, c, drafter, weights, at, live, limit) for at, live in cases)
+    cases = [(11, n, 0) for n in range(1, width)] + [(c.cache - width - extra, width, 0) for extra in (1, 0)]
     boundary = {1, 2, width}
     for kept in range(1, width + 1) if c.expert_layers else sorted(boundary):
         last = c.cache - width - kept
         # Test each cut at the cache end. Only three cuts need the digit boundary too.
         for start in sorted({510, 511, last}) if kept in boundary else (last,):
             if 0 <= start <= last:
-                worst = max(worst, trial(signature, c, drafter, weights, start, width, limit, kept))
+                cases.append((start, width, kept))
+    worst, ended = 0., Event()
+    found = cores.several(cases, lambda case: trial(signature, c, drafter, weights, *case[:2], limit, case[2], ended=ended), at_once(signature, threads), ended.set)
+    for n, far in enumerate(found, 1):
+        progress.part(f"{n} of {len(cases)} positions of verify")
+        worst = max(worst, far)
     return worst
+
+
+def at_once(signature, threads):
+    """How many passes to compare at the same time. Each holds up to ten caches of one layer and four times all states in 64 bits, and half of the free memory stays free."""
+    states = sum(int(np.prod(t.shape)) for name, t in signature.inputs.items() if name.startswith("kv_cache_") and not name.startswith(("kv_cache_k_", "kv_cache_v_")))
+    size = max((int(np.prod(t.shape)) for name, t in signature.inputs.items() if name.startswith(("kv_cache_k_", "kv_cache_v_"))), default=0)
+    free = parallel.available()
+    return max(1, min(threads, int((1 << 32 if free is None else free // 2) // max(80 * size + 32 * states, 1))))
 
 
 def rows(name, x):
@@ -48,7 +62,7 @@ def positions(at, live, width, slots):
     return places, mask
 
 
-def trial(s, c, drafter, weights, at, live, limit, kept=0, prior=None):
+def trial(s, c, drafter, weights, at, live, limit, kept=0, prior=None, ended=None):
     w = s.inputs["tokens"].shape[-1]
     tokens = (np.arange(w) + 7) % c.vocab
     pos, mask = positions(at, live, w, c.cache)
@@ -81,19 +95,20 @@ def trial(s, c, drafter, weights, at, live, limit, kept=0, prior=None):
             states[name] = np.empty(t.shape)
         else:
             given[name] = given[name].reshape(t.shape)
-    memory = Memory(states, looped=bool(c.parts))
+    memory = Memory(states, alone=bool(c.parts or c.mamba_heads))
     if prior:
         memory.values = prior.memory.values
     memory.check(s)
     given.update(states)
     inputs = {t: given[name] for name, t in s.inputs.items()}
-    # Linear layers queue their projections. A short convolution queues the
-    # actual rows that the plain decoder appends to its history.
+    # Linear and Mamba layers queue their projections. A short convolution queues
+    # the actual rows that the plain decoder appends to its history.
     projected = {}
+    queued = (".vkq", ".ab") if c.parts else (".channels", ".z", ".b", ".a", ".dt", ".mamba")
 
     def weight(name):
         matrix = weights(name)
-        if not name.endswith((".vkq", ".ab") if c.parts else (".channels", ".z", ".b", ".a")):
+        if not name.endswith(queued):
             return matrix
 
         def times(x):
@@ -114,7 +129,7 @@ def trial(s, c, drafter, weights, at, live, limit, kept=0, prior=None):
     committed, queues = set(), set()
     for i in c.conv_layers:
         if not prior:
-            state[i] = tuple(map(random_state, c.states(i))) if c.linear_heads else random_state(f"kv_cache_c_{i}")
+            state[i] = tuple(map(random_state, c.states(i))) if matrices(c) else random_state(f"kv_cache_c_{i}")
         for key, value in items(c, i, state[i]):
             committed.add(key)
             expected[key] = value
@@ -147,7 +162,14 @@ def trial(s, c, drafter, weights, at, live, limit, kept=0, prior=None):
         for i in range(c.layers):
             layer = next(steps)
             if i in c.conv_layers:
-                if not c.linear_heads:
+                if c.mamba_heads:
+                    width = c.mamba_heads * c.mamba_width
+                    both = ([projected[f"{i}.channels"], projected[f"{i}.dt"]] if c.blocks
+                            else np.split(projected[f"{i}.mamba"], [width, width + c.channels], axis=-1)[1:])
+                    for key, value in zip((f"kv_cache_c_{queue}", f"kv_cache_c_{queue + 1}"), both):
+                        queues.add(key)
+                        append(key, value)
+                elif not c.linear_heads:
                     key = f"kv_cache_c_{queue}"
                     queues.add(key)
                     append(key, layer[c.conv_length - 1:])
@@ -158,10 +180,11 @@ def trial(s, c, drafter, weights, at, live, limit, kept=0, prior=None):
                 else:
                     append(f"kv_cache_c_{queue}", projected[f"{i}.channels"])
                     append(f"kv_cache_c_{queue + 1}", np.concatenate([projected[f"{i}.{r}"] for r in "zba"], -1))
-                queue += 2 if c.linear_heads else 1
+                queue += 2 if matrices(c) else 1
                 state[i] = after(c, layer, end - start)
-            elif layer:
-                for part, value in zip("kv", layer):
+            pair = layer[3] if c.parallel_attention else () if i in c.conv_layers else layer
+            if pair:
+                for part, value in zip("kv", pair):
                     key = f"kv_cache_{part}_{i}"
                     append(key, value, 1)
                     if end == kept:
@@ -207,13 +230,15 @@ def trial(s, c, drafter, weights, at, live, limit, kept=0, prior=None):
                 if live == w:
                     for source, output in zip(op.inputs[:2], op.outputs, strict=True):
                         writes[source] = names[output]
-            if op.kind == "odml.sdpa_transposed":
+            if op.kind in ("odml.sdpa_transposed", "odml.runtime_bmm") and (op.kind != "odml.runtime_bmm" or drafter.config.sinks):
                 key = names.get(op.inputs[1], "")
                 draft = key.startswith("kv_cache_k_") and int(key.rsplit("_", 1)[1]) >= c.draft_start
                 if draft or op.inputs[1].shape[2] > c.cache:
                     ranges.add(op.inputs[-1])
 
     def watch(t, x):
+        if ended is not None and ended.is_set():
+            raise cores.Ended("Another pass has failed, or the command was stopped.")
         if t in masks and not np.array_equal(x, masks.pop(t)):
             raise Differs(f"The draft attention mask at position {at} does not match the first {kept} rows and the block.", 1.)
         if t in ranges:
@@ -245,13 +270,15 @@ def trial(s, c, drafter, weights, at, live, limit, kept=0, prior=None):
                 return
             if (prior or kept) and at:
                 prefix = rows(key, inputs[s.inputs[key]]) if copied is not None and key == f"kv_cache_k_{c.layers}" else before(key)
-                check(key, value[:, :at], prefix[:, :at])
+                if not np.array_equal(value[:, :at], prefix[:, :at]):
+                    check(key, value[:, :at], prefix[:, :at])
             value = value[:, at:at + live]
         elif key in queues:
             # Compare logical queue rows, including a partial pass in one wide state row.
-            if x.shape not in ((1, w, c.hidden), (1, 1, w * c.hidden)):
+            size = expected[key].shape[-1]
+            if x.shape not in ((1, w, size), (1, 1, w * size)):
                 raise Differs(f"The queue {key} cannot hold {w} convolution inputs.", 1.)
-            value = x.reshape(w, c.hidden)[:live]
+            value = x.reshape(w, size)[:live]
         elif key in expected:
             value = x[0] if key in committed else x[0, :live]
         else:
@@ -267,5 +294,5 @@ def trial(s, c, drafter, weights, at, live, limit, kept=0, prior=None):
         raise Differs(f"verify did not return {next(iter(expected))}.", 1.)
     if kept:
         prior = SimpleNamespace(memory=memory, written=written, updates=updates, pending=pending, anchor=anchor, kept=kept, shift=shift, copied=copied)
-        worst = max(worst, trial(s, c, drafter, weights, at + kept, w, limit, prior=prior))
+        worst = max(worst, trial(s, c, drafter, weights, at + kept, w, limit, prior=prior, ended=ended))
     return worst

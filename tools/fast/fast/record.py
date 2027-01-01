@@ -351,6 +351,13 @@ class Matrix:
 
 
 @dataclass(frozen=True)
+class SinkConfig(Config):
+    """Attention layers with a learned score for each head that takes part in the softmax alone."""
+
+    sinks: bool = True
+
+
+@dataclass(frozen=True)
 class MixedConfig(Config):
     """Layers with a short convolution in place of attention. Their weights are abc, filter (oldest row first) and o."""
 

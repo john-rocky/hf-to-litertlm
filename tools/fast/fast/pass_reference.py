@@ -2,7 +2,7 @@
 import numpy as np
 
 from .passes import FF, FULL
-from .reference import arrays, norm, silu
+from .reference import arrays, norm, shared_product, silu
 
 
 def scan(k, q, v, take, keep, initial, ends):
@@ -74,10 +74,12 @@ def attention(c, fc, x, layer, slots, allowed, keys, values, hidden, observe=Non
         all_k, all_v = keys(layer, q), values(layer)
         all_k[..., slots, :], all_v[..., slots, :] = k, v
     share = c.heads // c.kv_heads
-    scores = q @ xp.repeat(all_k, share, axis=-3).swapaxes(-2, -1)
+    grouped = xp is np and q.ndim == 3
+    scores = shared_product(q, all_k, keys=True) if grouped else q @ xp.repeat(all_k, share, axis=-3).swapaxes(-2, -1)
     scores = xp.where(allowed, scores, hidden)
     scores = xp.exp(scores - xp.amax(scores, -1, keepdims=True))
-    y = scores / scores.sum(-1, keepdims=True) @ xp.repeat(all_v, share, axis=-3)
+    scores = scores / scores.sum(-1, keepdims=True)
+    y = shared_product(scores, all_v) if grouped else scores @ xp.repeat(all_v, share, axis=-3)
     return (k, v), fc("o", y.swapaxes(-3, -2).reshape(*shape, -1))
 
 

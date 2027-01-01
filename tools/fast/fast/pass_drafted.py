@@ -19,8 +19,8 @@ class LoopedDrafted(LateDrafted):
         self.names = iter(queues(self.c, self.drafter.config.layers))
         n = self.count(w)
         self.checking = self.kind == "verify"
-        if self.checking and self.check == "pairs" and t > 2:
-            self.masks = self.two_by_two(self.mask)
+        if self.checking:
+            self.masks = self.check_mask(self.mask, self.c)
         self.end = n if self.checking else g.add(n, count if count is not None else g.integers([1]))
         self.length = g.multiply(self.end, g.integers([3]))
         # The unused tail can repeat the last token. Neither state takes it.

@@ -22,7 +22,7 @@ from tiny_file import write_tiny_file  # noqa: E402
 
 from litert_lm_builder.runtime.proto.llm_metadata_pb2 import LlmMetadata  # noqa: E402
 
-from fast import contract  # noqa: E402
+from fast import attention_scores, contract  # noqa: E402
 from fast.container import Container  # noqa: E402
 from fast.errors import Refused  # noqa: E402
 from fast.pack import write_sections  # noqa: E402
@@ -229,6 +229,28 @@ class LibraryOnACpu(Folder):
             with self.subTest(what=what):
                 self.assertEqual(len(self.said(file, *forms, **made_for)), often)
 
+    def test_which_computer_a_file_for_a_cpu_is_for(self):
+        """The older library computes the whole cache for every token. On an x86 computer that was the slow choice, on phones it can be the fast one."""
+        write_tiny_file(self.old)
+        slower = "can write its replies much slower than one written without --path"
+        for made_for, often in (({"path": "cpu"}, 1), ({}, 0), ({"path": "webgpu"}, 0), ({"path": "cpu", "runtime": "0.20.0"}, 0)):
+            with self.subTest(**made_for):
+                self.assertEqual(sum(slower in text for text in plan_for(str(self.old), **made_for).facts()), often)
+        self.assertFalse(any(slower in text for text in plan_for(str(self.as_gemma()), path="cpu").facts()))
+        self.assertIn(slower, fast("file", self.old, self.folder / "cpu.litertlm", "--no-test", "--path", "cpu")[1])
+        fast("file", self.old, whole := self.folder / "whole.litertlm", "--no-test", "--form", "attention.one_operator")
+        self.assertFalse(any(slower in text for text in plan_for(str(whole), path="cpu").facts()))
+        # A low score moves the prompts to two products only where they would have the one operator: not a word of it about a file for --path cpu.
+        whole_prompts = lambda c, form, switches, lengths: form["prompt"]["attention"] == "one_operator"
+        with mock.patch.object(attention_scores, "candidate", whole_prompts), mock.patch.object(attention_scores, "warning", return_value="a low score"):
+            self.assertIn("a low score", plan_for(str(self.old)).facts())
+            told = plan_for(str(self.old), path="cpu").facts()
+            self.assertNotIn("a low score", told)
+            self.assertTrue(any(slower in text for text in told))
+        # Without --path this one has two products everywhere too, so both files run with the same library.
+        both = ["attention.two_products"]
+        self.assertFalse(any(slower in text for text in plan_for(str(self.old), both, path="cpu").facts()))
+
     def test_made_for_a_cpu(self):
         """Two products in every graph, however many query heads share a key head. By default the prompt graphs have the one operator."""
         for kv_heads in (1, 2, 4):
@@ -268,6 +290,18 @@ class LibraryOnACpu(Folder):
             with self.subTest(file=path.name):
                 self.assertTrue(took, done.stderr[-2000:])
                 self.assertEqual(any("YNN" in name for name in took), newer, took)
+
+
+class LengthOfTheCache(unittest.TestCase):
+    def test_in_words(self):
+        """4,099 and 32,771 stand for the length that an app asks for; 4,096 is the length."""
+        from types import SimpleNamespace
+
+        from fast.rewrite import Rewrite
+
+        for cache, said in ((4096, "a full cache of 4,096 tokens"), (32771, "a full cache of the length that you open it with")):
+            plan = SimpleNamespace(old=SimpleNamespace(config=SimpleNamespace(cache=cache)))
+            self.assertEqual(Rewrite._full_cache(plan), said)
 
 
 if __name__ == "__main__":

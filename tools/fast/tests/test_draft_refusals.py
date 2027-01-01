@@ -15,7 +15,7 @@ class DraftRefusals(LocalDraftCase):
         old = self.work / "foreign.litertlm"
         tiny_file.write_tiny_file(old)
         self.refused(
-            "The file is not in the form in which this tool writes one. Run `python fast.py file OLD FAST.litertlm` first and take FAST.litertlm here, "
+            "The file is not in the form in which this tool writes one. Run `uv run fast.py file OLD FAST.litertlm` first and take FAST.litertlm here, "
             "or name the --form words with which it was written.",
             old=old,
         )

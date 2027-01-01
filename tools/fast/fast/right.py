@@ -96,6 +96,8 @@ def load(path):
         if (not isinstance(digests, dict) or set(digests) != set(names)
                 or not all(isinstance(d, str) and re.fullmatch("[0-9a-f]{64}", d) for d in digests.values())):
             raise Unusable(f"Run ask again to record the question digest of each set in {path}.")
+    if rows and isinstance(rows[-1], dict) and "stopped" in rows[-1]:
+        raise Unusable(f"{path} ends after {rows[-1]['stopped']} questions, because ask --against saw that the file had lost. Ask again without --against to compare.")
     if len(rows) < 2 or rows[-1] != {"asked": len(rows) - 1} or not all(reply_line(row) and row["set"] in names for row in rows[:-1]):
         raise Unusable(f"Use a complete run of ask because {path} has missing or invalid records.")
     rows = rows[:-1]

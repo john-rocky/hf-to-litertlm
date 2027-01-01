@@ -83,7 +83,7 @@ class Commands(Folder):
         checkpoint(self.folder)
         code, log = run_model(self.folder, self.old, *OPTIONS)
         self.assertEqual(code, 0, log)
-        for form, sentence in (("experts.with_dense", "needs the original weights. Run python fast.py model MODEL NEW --form experts.with_dense --bits 4."),
+        for form, sentence in (("experts.with_dense", "needs the original weights. Run uv run fast.py model MODEL NEW --form experts.with_dense --bits 4."),
                                ("steps.short", "steps.short is for Nemotron-H only.")):
             with self.subTest(form=form):
                 code, log = fast("file", self.old, self.new, "--form", form, "--threads", 1)

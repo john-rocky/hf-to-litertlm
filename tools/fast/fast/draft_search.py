@@ -3,11 +3,11 @@ import re
 from collections import defaultdict
 from dataclasses import dataclass
 
-from . import draft_hub, draft_lengths, draft_settings, drafter
+from . import draft_hub, draft_lengths, draft_settings, drafter, window_draft
 from .errors import Refused, Unusable
 from .read_hf import ADAPTER, INDEX, ONE
 
-KINDS = {"dspark": "DSpark", "dflash2": "DFlash 2", "dflash": "DFlash"}
+KINDS = {"eagle3": "EAGLE 3", "dspark": "DSpark", "dflash2": "DFlash 2", "dflash": "DFlash"}
 DRAFT_TAG = "base_model:drafter:"
 DRAFT = re.compile(r"(?:^|[-_.])(dspark|dflash[-_.]?2|dflash|speculators?|draft(?:er)?|eagle\d*|peagle|hspec)(?=$|[-_.])", re.I)
 FORMAT = re.compile(r"(?:^|[-_.])(gguf|npu\d*|mlx|nvfp4|mxfp4|gptq|hgptq|awq|exl\d+|w\d+a\d+|int[48]|fp8|onnx)(?=$|[-_.])", re.I)
@@ -39,16 +39,16 @@ def check_files(item):
     match = FORMAT.search(name)
     if not match:
         # A repository can also offer GGUF beside the original weights.
-        ordinary = files and "config.json" in files and files.intersection((ONE, INDEX))
+        ordinary = files and "config.json" in files and files.intersection((ONE, INDEX, "pytorch_model.bin"))
         match = next((m for tag in item.tags if (m := FORMAT.fullmatch(tag)) and not (tag.lower() == "gguf" and ordinary)), None)
-    if match:
+    if match and not (match[1].lower() == "nvfp4" and draft_kind(item) == "DSpark" and files and "config.json" in files and window_draft.recognized(item.settings())):
         raise Refused(f"This tool cannot read the {match[1].upper()} conversion.")
     if files is not None:
         if "config.json" not in files:
             raise Refused("There is no config.json.")
         if files.intersection(ADAPTER):
             raise Refused("The repository contains an adapter.")
-        if not files.intersection((ONE, INDEX)):
+        if not files.intersection((ONE, INDEX, "pytorch_model.bin")):
             raise Refused("There are no model.safetensors weights or shard index.")
 
 
@@ -109,7 +109,7 @@ class Candidate:
     reason: str = ""
     settings: dict | None = None
 
-    def inspect(self, model, revision, language, asked, default):
+    def inspect(self, model, revision, language, asked, default, options):
         for tag in self.item.tags:
             if not tag.lower().startswith("base_model:"):
                 continue
@@ -126,13 +126,17 @@ class Candidate:
             if not draft_settings.separate(raw):
                 return
             self.kind = "unknown kind"
+        from . import eagle_settings
         inkling = getattr(language, "inkling", False)
+        eagle = not inkling and eagle_settings.recognized(raw)
+        if not eagle and (options or self.item.files and not self.item.files.intersection((ONE, INDEX))):
+            raise Refused("These options or weights require EAGLE 3.")
         # Inkling counts visits and has an extra tap after the last visit.
         if inkling:
             from . import inkling_drafted
             s = inkling_drafted.read(raw, language)
         else:
-            s = draft_settings.read(raw, language)
+            s = draft_settings.read(eagle_settings.resolve(raw, options), language)
         self.explicit |= declared(s, model, revision)
         if not (self.explicit or matches or self.own and self.item.name.casefold().startswith(model.casefold() + "-")):
             raise Refused(f"Cannot match this draft to {model} by name or target.")
@@ -175,7 +179,7 @@ def ranked(rows):
             del groups[maker]
 
 
-def search(model, revision, language, asked, default):
+def search(model, revision, language, asked, default, options=None):
     cards = draft_hub.catalogue(model)
     base = cards.get(model.casefold())
     maker = model.split("/")[0].casefold()
@@ -187,7 +191,7 @@ def search(model, revision, language, asked, default):
             continue
         row = Candidate(item, kind, item.maker.casefold() == maker)
         try:
-            row.inspect(model, revision, language, asked, default)
+            row.inspect(model, revision, language, asked, default, options or {})
         except draft_hub.Unreadable as why:
             row.reason = str(why)
         except draft_hub.SearchError:

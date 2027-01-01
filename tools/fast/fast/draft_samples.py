@@ -22,17 +22,19 @@ class Sample:
     name: str
     tokens: np.ndarray
     chunks: tuple
+    first: bool = False
 
     @property
     def length(self):
         return sum(self.chunks)
 
 
-def prompts(model, tokens, lengths, slots, width):
+def prompts(model, tokens, lengths, slots, width, first=False):
     if not isinstance(tokens, dict):
         # A caller with one explicit token sequence can replay its supplied windows.
-        prompt = prompt_length(lengths, min(len(tokens), slots), width)
-        return [Sample("supplied", np.asarray(tokens), (prompt,))] if prompt else []
+        prompt = prompt_length(lengths, min(len(tokens), slots) - first, width)
+        return [Sample("supplied", np.asarray(tokens), (prompt,), first)] if prompt else []
+    slots -= first
     prompt = prompt_length(lengths, slots, width)
     if not prompt:
         return []
@@ -50,7 +52,7 @@ def prompts(model, tokens, lengths, slots, width):
         chunks = long if name == "long" else (short,)
         if name == "picture" and short < 4:
             chunks = (short,) * min(room // short, (4 + short - 1) // short)
-        found.append(Sample(name, np.resize(np.asarray(ids if len(ids) else [0], "i4"), sum(chunks) + width), chunks))
+        found.append(Sample(name, np.resize(np.asarray(ids if len(ids) else [0], "i4"), sum(chunks) + width), chunks, first))
     return found
 
 
@@ -82,7 +84,7 @@ def together(calls, cost):
             product = group[0][1]
             rows = [x for _, _, x in group]
             batch = np.concatenate(rows) if len(rows) > 1 else rows[0]
-            values = product.times(batch)
+            values = product.times(batch, [len(row) for row in rows])
             product.count(batch)
             product.count(values)
             cost["weights"] += int(np.prod(product.shape))
@@ -107,31 +109,35 @@ def read(full, half, samples, width, cost):
 
     # Keep the run on a supplied sequence in order. With multiple histories,
     # overlap the next full pass with replay of the preceding one.
-    lag = PASSES if len(samples) == 1 else 1
-    for step in range(PASSES + lag):
+    first = samples[0].first
+    calls_per_sample = PASSES + first
+    lag = calls_per_sample if len(samples) == 1 else 1
+    for step in range(calls_per_sample + lag):
         calls = []
         for a, b, sample in pairs:
             for trial, j in ((a, step), (b, step - lag)):
-                if not 0 <= j < PASSES:
+                if not 0 <= j < calls_per_sample:
                     continue
-                at = sample.length + j * width
-                tokens = sample.tokens[at:at+width]
+                decode = first and j == 0
+                at = sample.length if decode else sample.length + first + (j - first) * width
+                tokens = sample.tokens[at:at + (1 if decode else width)]
                 if j and sample.name != "supplied":
                     previous = a.passes[j-1]
                     at = previous.at + previous.accepted + 1
                     tokens = np.r_[previous.anchor, previous.words].astype("i4")
-                calls.append(trial.call("verify", tokens, at, a.passes[j] if trial.half else None))
+                calls.append(trial.call("decode" if decode else "verify", tokens, at, a.passes[j] if trial.half else None))
         together(calls, cost)
 
 
 def acceptance(references, samples, vocab):
-    # The first block came from the prompt. Only later blocks test this drafter.
+    # Count only guesses made by the model. A decode seeds the first look-ahead block.
     actual = [ref.passes for ref, sample in zip(references, samples, strict=True) if sample.name != "supplied"]
     kept = [p.accepted for passes in actual for p in passes[1:]]
     if not kept:
         return {}
     count = len(references[0].passes[0].words)
     chance = sum((1 / vocab)**i for i in range(1, count + 1))
-    cuts = sum(p.accepted < count for passes in actual for p in passes[:-1])
+    cuts = sum(p.accepted < count for ref, sample in zip(references, samples, strict=True) if sample.name != "supplied"
+               for p in ref.passes[int(getattr(sample, "first", False)):-1])
     return dict(passes=len(kept), accepted=sum(kept), proposed=count * len(kept), after_rejection=cuts,
                 random_per_pass=chance, random_level=sum(kept) <= len(kept) * chance)

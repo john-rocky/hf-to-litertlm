@@ -94,6 +94,19 @@ class Tests(unittest.TestCase):
                 self.assertEqual(result, self.run_choice())
                 self.assertEqual(calls, self.calls())
 
+    def test_questions_end_early(self):
+        """A form that has lost for certain is dropped without the rest of its questions and without a comparison."""
+        self.start("early")
+        result = self.run_choice()
+        row = result["files"][1]
+        self.assertEqual((result["selected"], row["questions"], row["stopped"]["stopped"]), ("down", "BELOW", 40))
+        self.assertIn("questions BELOW after 40 of 2000. sums lost 6 answers", row["reason"])
+        calls = self.calls()
+        self.assertEqual(calls[calls.index("down") - 1], "ask-row-1")
+        self.assertNotIn("questions-row-1", calls)
+        self.assertEqual(result, self.run_choice())
+        self.assertEqual(calls, self.calls())
+
     def test_name_through_a_parent_folder(self):
         self.start("checks")
         (self.folder / "here").mkdir()
@@ -117,6 +130,9 @@ class Tests(unittest.TestCase):
             self.assertIn("--rounding text --scales 32 ", steps[1]["command"])
             sample = str(choosing.SAMPLE.absolute())
             self.assertEqual([sample in s["inputs"] for s in steps[:2]], [False, True])
+            self.assertEqual(["--sums-first" in s["words"] for s in steps[:3]], [True, False, True])  # the last yardstick gets every check
+            caches = [s["command"].split("--original-side ")[1].split()[0] for s in steps[:3]]
+            self.assertEqual(len(set(caches)), 1)
             self.assertEqual(steps[3]["inputs"], {steps[1]["model"]: result["files"][0]["sha256"]})
             self.assertEqual(len(list(self.work.rglob("*.litertlm"))), left)
             self.assertEqual(self.run_choice(*more), result)
@@ -150,6 +166,20 @@ class Tests(unittest.TestCase):
 
     def fail_with_stop(self):
         raise KeyboardInterrupt
+
+    def test_shortest_way_in_the_estimate(self):
+        seen = []
+
+        def show(cost):
+            remaining, _ = cost.estimate()
+            seen.append((cost.soon, remaining))
+
+        with patch.object(choosing.Cost, "show", show):
+            self.assertEqual(self.run_choice()["selected"], "row")
+        self.assertTrue(all(soon <= remaining for soon, remaining in seen))
+        self.assertLess(seen[0][0], seen[0][1] / 2)
+        self.assertEqual(seen[-1][0], 0)
+        self.assertGreater(seen[-1][1], 0)
 
     def test_second_yardstick_in_the_estimate(self):
         seen = []
@@ -308,7 +338,7 @@ class Tests(unittest.TestCase):
         def stop(command, **kwargs):
             step = self.journal()[-1]
             if not any(s["key"] == step["key"] for s in self.journal()[:-1]):
-                with actual(command, env=os.environ | {"CHOOSE_STOP": "yes"}, **kwargs) as process:
+                with actual(command, env=kwargs.pop("env", os.environ) | {"CHOOSE_STOP": "yes"}, **kwargs) as process:
                     deadline = time.monotonic() + 10
                     while not (Path(step["folder"]) / "running").exists():
                         self.assertIsNone(process.poll())

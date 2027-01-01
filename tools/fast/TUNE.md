@@ -1,6 +1,6 @@
 # Rounding and learning on a GPU
 
-`model` calculates on your processor. With PyTorch it can use an NVIDIA GPU instead. On such a GPU, `tune` lets a 4-bit file that lost answers learn from the original model. Run both in the folder `tools/fast` of the [README](README.md).
+`model` calculates on your processor. With PyTorch it can round by text on your GPU, an NVIDIA one or that of a Mac. On an NVIDIA GPU, `tune` lets a 4-bit file that lost answers learn from the original model. Run both in the folder `tools/fast` of the [README](README.md).
 
 ## `model` on a GPU
 
@@ -20,7 +20,7 @@ Rounding leaves every matrix a little off, and the errors add up from layer to l
 uv run --with torch fast.py tune g9.litertlm g9-tuned.litertlm --original ai9stars/G9v3-3B --device cuda
 ```
 
-`--device` and `--room` work as with `model`. The default is `cpu`, which is only for very small models: there it learns from less text, without requests and calculations, in 192 steps. A model of 3 billion weights took 25 minutes on an NVIDIA RTX PRO 6000 with `--room 16`. With `--room 12`, its layers learn in two groups, one after the other, which takes longer.
+`--device` takes `cuda` or `cpu`, and `--room` works as with `model`. The default is `cpu`, which is only for very small models: there it learns from less text, without requests and calculations, in 192 steps. A model of 3 billion weights took 25 minutes on an NVIDIA RTX PRO 6000 with `--room 16`. With `--room 12`, its layers learn in two groups, one after the other, which takes longer.
 
 First the original writes: texts of its own, answers to requests in 18 languages, and short calculations. The sample talks supply the rest, or your own pairs with `--text FILE`. Then 300 steps for each group of layers move the 4-bit numbers, one factor for every row, and the norms. In an expert, only the factors of the rows learn. About one piece in eight is held back. The new file is written only if it came closer to the original on those.
 

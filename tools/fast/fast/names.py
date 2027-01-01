@@ -8,7 +8,7 @@ def test_command(old, new, original=None, *, gpu=False):
     """Build a shell command to test the two files."""
     from .next_steps import quoted
 
-    words = ["python", "fast.py", "test"]
+    words = ["uv", "run", "fast.py", "test"]
     if original is not None:
         words.extend(("--form", "head.int4", "--original", quoted(original)))
     words.extend((quoted(old), quoted(new)))
@@ -25,7 +25,7 @@ def gpu_notice(old, new, original=None, *, mixed=False, tested=True):
     return f"{check}No GPU has run this file. On the target GPU, run {retry}"
 
 
-def gpu_result(report, old, passed, original=None):
+def gpu_result(report, old, passed, original=None, tell=print):
     """Give the retry command with the name the writer actually left on disk."""
     from .half_products import requested
 
@@ -36,7 +36,7 @@ def gpu_result(report, old, passed, original=None):
     report["gpu_skipped"] = True
     if passed is None:
         report["why_not"] = why
-    print(f"gpu       {why}")
+    tell(f"gpu       {why}")
     return 0 if passed else 1
 
 

@@ -1,7 +1,7 @@
 """Compare pairs of replies from ask or readings from read.
 
-    python fast.py compare REFERENCE NEW
-    python fast.py compare REFERENCE NEW REFERENCE2 NEW2
+    uv run fast.py compare REFERENCE NEW
+    uv run fast.py compare REFERENCE NEW REFERENCE2 NEW2
 
 Sums and only
   BELOW   In either wording NEW loses more than it wins with two-sided sign test p < 0.05.

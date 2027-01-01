@@ -40,7 +40,7 @@ class Commands(unittest.TestCase):
         c = to_config(settings("ME") | EXPERTS, 256)
         with self.assertRaises(forms.LedgerError) as refusal:
             forms.pack_dense(c, copying=True)
-        words = shlex.split(str(refusal.exception).split("Run python fast.py ")[1].rstrip("."))
+        words = shlex.split(str(refusal.exception).split("Run uv run fast.py ")[1].rstrip("."))
         parser = argparse.ArgumentParser()
         model.add_model_command(parser.add_subparsers())
         args = parser.parse_args(words)

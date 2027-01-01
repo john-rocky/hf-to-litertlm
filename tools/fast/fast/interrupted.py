@@ -52,7 +52,12 @@ def exit_code():
 
 def fields(a):
     """What the report for programs says. The folder is asked, for the stop may come before the report knows of the new file."""
-    written = any(map(os.path.exists, (waiting_name(a.new), failed_name(a.new), a.new)))
+    if hasattr(a, "selection"):
+        # A failed name beside an automatic build might be another run's file.
+        output = (a.report.get("output") or {}).get("path")
+        written = bool(output and os.path.exists(output))
+    else:
+        written = any(map(os.path.exists, (waiting_name(a.new), failed_name(a.new), a.new)))
     left = {"changed": written, "why_not": "The tool was stopped from outside.", "exit": exit_code()}
     return left if written else left | {"rewrite": "none"}
 
@@ -61,6 +66,10 @@ def sentence(a):
     """What the user reads. `a`: the arguments of the command."""
     if a.command == "ask" and os.path.exists(a.replies + ".part"):
         return f"Stopped. Run the same command with the original name {a.replies}. It resumes from {a.replies}.part and skips saved errors."
+    if a.command == "model" and hasattr(a, "selection"):
+        if a.selection and a.selection.path.is_file():
+            return f"Repeat the same command to continue from {a.selection.folder}."
+        return "Stopped."
     if a.command not in ("file", "model", "draft") or a.new is None or os.path.exists(a.new):
         return "Stopped."
     waiting = waiting_name(a.new)

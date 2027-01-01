@@ -37,7 +37,7 @@ class Clock:
 def tool():
     """The tool as a program can tell it apart: the version, and one sha256 over all of its own files."""
     here, digest = Path(__file__).parent, hashlib.sha256()
-    for path in sorted([here.parent / "fast.py", *here.glob("*.py"), forms.LEDGER]):
+    for path in sorted([here.parent / "fast.py", *here.glob("*.py"), *here.glob("*.json")]):
         digest.update(f"{path.relative_to(here.parent).as_posix()} {hashlib.sha256(path.read_bytes()).hexdigest()}\n".encode())
     return {"name": "fast.py", "version": __version__, "sha256": digest.hexdigest(), "forms_sha256": hashlib.sha256(forms.LEDGER.read_bytes()).hexdigest()}
 

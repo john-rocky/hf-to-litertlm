@@ -16,6 +16,15 @@ from .text_inputs import projection_groups
 GB = 10**9
 
 
+class TooLittle(Unusable):
+    """Not even one piece of text fits beside the largest layer."""
+
+
+def memory_failure(error):
+    return (isinstance(error, (TooLittle, MemoryError)) or type(error).__name__ == "OutOfMemoryError"
+            or isinstance(error, RuntimeError) and "out of memory" in str(error).lower())
+
+
 def check(a):
     require()
     if a.device == "cuda":
@@ -29,10 +38,13 @@ def check(a):
 
 
 def available(device):
-    if device == "cuda":
-        return torch.cuda.mem_get_info()[0]
-    if device == "mps":
-        return torch.mps.recommended_max_memory() - torch.mps.driver_allocated_memory()
+    try:
+        if device == "cuda":
+            return torch.cuda.mem_get_info()[0]
+        if device == "mps":
+            return torch.mps.recommended_max_memory() - torch.mps.driver_allocated_memory()
+    except (AttributeError, OSError, RuntimeError, TypeError):
+        raise TooLittle("PyTorch could not measure free GPU memory.") from None
     return 3 * GB
 
 
@@ -84,7 +96,7 @@ def plan(a, original, pieces):
           f"one piece {per/GB:.4g}, main memory {host/GB:.4g}", flush=True)
     if min(together, rows) < 1:
         need = (fixed + max(root + row, per + routed)) / .85 / GB
-        raise Unusable(f"Too little device memory. Allow at least {need:.4g} GB for one piece and the rounding.")
+        raise TooLittle(f"Too little device memory. Allow at least {need:.4g} GB for one piece and the rounding.")
     fixed, experts = fixed + near, 0
     peak = fixed + max(per * together + routed, root + rows * row)
     if c.mixture:
@@ -136,8 +148,10 @@ def convert(rounding, original, pool, reader, head_only, tell):
     saved = Saved(a, original, pieces, head_only)
     try:
         return finish(rounding, original, pool, reader, head_only, tell, saved, together, rows, few)
-    except BaseException:
-        if hasattr(saved, "lock"):
+    except BaseException as why:
+        if getattr(a, "device_chosen", False) and memory_failure(why):
+            saved.remove()
+        elif hasattr(saved, "lock"):
             saved.lock.close()
         raise
 

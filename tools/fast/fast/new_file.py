@@ -19,7 +19,7 @@ from .publish import give_name, is_still, staging_directory
 UNFINISHED = "and another run is {} it, or an earlier one was stopped"
 
 
-def check_names(new, report=None):
+def check_names(new, report=None, *, allow_failed=False):
     """Everything about the names that would otherwise be noticed after the work."""
     new = str(new)
     if not new.endswith(".litertlm"):
@@ -32,6 +32,8 @@ def check_names(new, report=None):
         raise Unusable("the report and the new file can not have the same name")
     waiting = waiting_name(new)
     for other, why in ((f"{waiting}.part", UNFINISHED.format("writing")), (waiting, UNFINISHED.format("testing")), (failed_name(new), "from an earlier run")):
+        if allow_failed and other == failed_name(new):
+            continue
         if os.path.exists(other) or os.path.islink(other):
             raise Unusable(f"{other} is there already, {why}; remove it or choose another name")
     try:
@@ -126,7 +128,7 @@ def named_by_result(new, output):
     waiting = waiting_name(new)
     mine = os.lstat(waiting) if os.path.lexists(waiting) else None
     try:
-        yield
+        yield mine
     except BaseException as error:
         if interrupted.asked(error) or isinstance(error, (BrokenPipeError, NotFinished)) or (isinstance(error, OSError) and resource_issue(error)):
             output["passed"] = None

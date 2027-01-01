@@ -50,6 +50,31 @@ def above(n):
 
 
 class Trials(unittest.TestCase):
+    def test_wrapped_noise_is_private(self):
+        from fast import prove
+
+        name = "kv_cache_v_1"
+        with patch.object(prove, "NOISE", np.arange(37, dtype="f8")):
+            at = zlib.crc32(name.encode()) % 37
+            for n in (1, 37 - at, 38 - at, 74 - at, 273):
+                want = np.resize(np.roll(prove.NOISE, -at), (1, n))
+                make = prove.cache(name, (1, n))
+                make().fill(-1)
+                np.testing.assert_array_equal(make(), want)
+
+    def test_damage_only_before_the_live_rows(self):
+        result = Drafted.result
+
+        def overwrite(call, name, value):
+            if call.kind == "verify" and name == "kv_cache_v_0":
+                g = call.g
+                value = g.update(value, g.number(123., [1, 1, 1, 1]), g.integers([0] * 4))
+            result(call, name, value)
+
+        with patch.object(Drafted, "result", overwrite):
+            graph = Model(Source(made()))
+        with self.assertRaisesRegex(Refused, "kv_cache_v_0 differs in verify"):
+            prove_verify.trials(graph, LANGUAGE, DSPARK, 4, stand_ins(Weights(shapes(LANGUAGE)), DSPARK), LIMIT)
 
     def test_filter_channel_scales_order_and_padding(self):
         raw = np.array([[-3, 1], [-1, 2], [3, 4], [5, -2]], "i1")
@@ -90,6 +115,17 @@ class Trials(unittest.TestCase):
                 graph = Model(Source(made()))
                 with self.assertRaisesRegex(Refused, "logits"):
                     prove_verify.trials(graph, LANGUAGE, DSPARK, 4, stand_ins(Weights(shapes(LANGUAGE)), DSPARK), LIMIT)
+
+    def test_one_draft(self):
+        from fast.drafted import width
+
+        self.assertEqual([width(n) for n in range(1, 7)], [2, 4, 8, 8, 16, 16])
+        for stride in (2, 4):
+            with self.subTest(stride=stride), patch("fast.hand_out.width", return_value=stride):
+                models = {notes["model_type"]: Model(Source(data)) for _, notes, data in sections(1300, 1)}
+                prove_hand_out.prove(models, 1300, 1, stride=stride)
+                with self.assertRaises(Refused):
+                    prove_hand_out.prove(models, 1300, 1, stride=6 - stride)
 
     def test_helpers(self):
         for change in ("repeat", "lookup", "table"):
@@ -233,6 +269,27 @@ class Endings(unittest.TestCase):
                     check_drafts._main("new", "cpu", 1, "on")
                     row = json.loads(out.getvalue().splitlines()[0])
                     self.assertEqual((row["right"], row["text"]), (right, "Maybe Rome. " + word))
+
+    def test_dumps_go_while_the_runtime_writes(self):
+        import os
+        import time
+
+        with tempfile.TemporaryDirectory() as place:
+            session = Path(place, "litert_lm_debugger", "0")
+            session.mkdir(parents=True)
+            old, new, words = session / "prefill_16_pre_kv_cache_k_0_step_16.safetensors", session / "decode_pre_mask_step_17.safetensors", session / "generated_tokens.jsonl"
+            for file in (old, new, words):
+                file.write_bytes(b"1")
+            for file in (old, words):
+                os.utime(file, (time.time() - 60,) * 2)
+            with check_drafts.without_dumps(place, every=0.01, still=30):
+                for _ in range(500):
+                    if not old.exists():
+                        break
+                    time.sleep(0.01)
+            self.assertEqual([file.exists() for file in (old, new, words)], [False, True, True])
+            with check_drafts.without_dumps(Path(place, "nothing"), every=0.01):  # a runtime that has written nothing yet
+                time.sleep(0.05)
 
     def test_empty_turn(self):
         import litert_lm as lm
@@ -512,6 +569,19 @@ class Safety(unittest.TestCase):
         self.assertFalse(report["test"]["complete"])
         self.assertEqual(report["test"]["not_run"], ["opens", "replies"])
         self.assertTrue(new.with_suffix(".unchecked.litertlm").exists())
+
+    def test_an_answer_on_the_gpu_opened_the_file(self):
+        """With --gpu the short open check is left to the answers on the GPU. Only when they are right was the file opened there."""
+        both = SimpleNamespace(read_weights=lambda pool: None, range={}, prove=lambda: None, worst=0, output_bytes=lambda: 4,
+                               write=lambda path: {"bytes": Path(path).write_bytes(b"test")})
+        left = Line(None, "--gpu runs the GPU answer checks.", {"full_check": True})
+        for i, (gpu, missing) in enumerate(((True, []), (False, ["opens"]))):
+            args, report = arguments(self.args.old, self.args.drafter, self.folder / f"opened{i}.litertlm"), {}
+            checks = [(name, Line(True, "checked")) for name in ("graphs", "numbers", "range")] + [("opens", left), ("replies", Line(True, "right", {"gpu": gpu}))]
+            with self.subTest(gpu=gpu), patch.object(check_drafts, "lines", return_value=checks), redirect_stdout(StringIO()):
+                self.assertTrue(drafting.write_and_test(args, both, report))
+                self.assertEqual(report["test"]["not_run"], missing)
+                self.assertEqual(report["test"]["complete"], not missing)
 
     def test_report_name_and_disk_error(self):
         new = self.folder / "published.litertlm"

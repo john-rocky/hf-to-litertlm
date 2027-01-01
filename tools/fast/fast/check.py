@@ -134,7 +134,7 @@ def _test(old, new, gpu, threads, tell, checks, change=None, *, output_name=None
     """(exit code, verdict). Every line goes to `tell` and to `checks`."""
     if missing := [package for module, package in NEEDS.items() if importlib.util.find_spec(module) is None]:
         return UNUSABLE, f"The test needs the released runtime: pip install {' '.join(missing)}"
-    from . import copy_file, precision, awake, gate
+    from . import copy_file, draft_file, precision, awake, gate
     from .check_advice import advised, for_test
     from .check_file import File, Refused, Unusable
     from .check_opens import NOW, OPENED, ran_on_gpu
@@ -154,9 +154,12 @@ def _test(old, new, gpu, threads, tell, checks, change=None, *, output_name=None
             from .pass_file import LEGACY
             tell("look at   " + LEGACY)
             checks.append(dict(name="padding", passed=None, sentence=LEGACY, seconds=0))
+        verify = not (change or answers_only) and "verify" in files[-1].decoder.signatures
+        drafts = verify and not from_checkpoint and draft_file.repeat(*files, output_name)
         if not change and not answers_only and any("verify" in f.decoder.signatures and drafted(Container(f.path)) for f in files):
-            return UNSUPPORTED, "To check a picture file with drafts, run draft again on its base with a new output name."
-        if not answers_only and any(file.passes for file in files):
+            if not drafts or not files[-1].draft_note.startswith("look_ahead "):
+                return UNSUPPORTED, "To check a picture file with drafts, run draft again on its base with a new output name."
+        if not drafts and not answers_only and any(file.passes for file in files):
             if any("verify" in file.decoder.signatures for file in files):
                 from .prompt_lengths import DORY_DRAFT
 
@@ -172,7 +175,7 @@ def _test(old, new, gpu, threads, tell, checks, change=None, *, output_name=None
             if message := draft_layout(Container(new)):
                 checks.append({"name": "kernels", "passed": False, "sentence": message, "seconds": 0})
                 return FAILED, message
-        if not change and not answers_only and "verify" in files[-1].decoder.signatures and (from_checkpoint or "verify" not in files[0].decoder.signatures and not copy_file.description(new)):
+        if verify and not drafts and (from_checkpoint or "verify" not in files[0].decoder.signatures and not copy_file.description(new)):
             return UNSUPPORTED, (f"{name_in_verdict} has a draft model, and test compares decoders without one. "
                                  "Run draft again on the base file with a new output name to check weights, graphs and replies.")
         try:
@@ -186,7 +189,9 @@ def _test(old, new, gpu, threads, tell, checks, change=None, *, output_name=None
         elif answers_only:
             # The writer has already compared every copied section, including the graphs.
             lines, only_a_gpu = functools.partial(_answer_lines, *files), files[1].only_on_a_gpu
-        elif not change and "verify" in files[1].decoder.signatures and copy_file.description(new):
+        elif drafts:
+            lines, only_a_gpu = functools.partial(draft_file.again, *files), files[1].only_on_a_gpu
+        elif verify and copy_file.description(new):
             lines, only_a_gpu = functools.partial(copy_file.lines, *files), files[1].only_on_a_gpu
         elif not change and any(f.half_products for f in files):
             lines, only_a_gpu = functools.partial(_lines, *files), False
@@ -287,9 +292,12 @@ def _test(old, new, gpu, threads, tell, checks, change=None, *, output_name=None
         return (PASSED if skipped else NEEDS_GPU), verdict
     if only_a_gpu and not ran.get("gpu"):
         return NEEDS_GPU, f"Not finished: CPU checks cannot verify this edit on a GPU. On the target GPU, run {test_command(old, new, change.original if change else None, gpu=True)}"
+    if drafts:
+        return PASSED, "Language weights, draft layout and replies passed. Only draft checks the draft weights against the checkpoint."
     if "old" in ran.get("replies", {}):
         where = "the GPU" if restricted else "a CPU and the GPU" if ran.get("gpu") else "a CPU"
-        return PASSED, f"Passed on {where}. Compared {old} without drafts against {name_in_verdict} with drafts off and on."
+        return PASSED, f"Passed on {where}. Compared {old} without drafts against {name_in_verdict} with drafts off and on." + (
+            " Only draft checks the draft weights against the checkpoint." if files[-1].draft_note.startswith("eagle3 ") else "")
     if restricted:
         return PASSED, f"Passed on the GPU of this machine ({ran['adapter']['name']})."
     if ran.get("gpu"):
@@ -347,7 +355,8 @@ def _after_weights(old, new, gpu, threads, original, no_gpu):
             line.details["now"] = f"{KEEP}. {OLD_ANGLES}"
         return line
 
-    if not gpu and original is None and not new.only_on_a_gpu and (split := _thread_split(old, new, threads, no_gpu)):
+    from .check_memory import thread_split
+    if not gpu and original is None and not new.only_on_a_gpu and (split := thread_split(old, new, threads, no_gpu)):
         graphs, opens, cpu = split
         yield from _side_by_side(
             run_lines(__name__, *paths, graphs, beside=True),
@@ -391,17 +400,6 @@ def _answer_lines(old, new, gpu, threads, original=None, *, no_gpu=False, cpu_ad
         else:
             line = compare_answers(old.path, new.path, slots, backend, threads)
         yield "answers", cpu_advice(line) if backend == "cpu" else line
-
-
-def _thread_split(old, new, threads, no_gpu):
-    from . import parallel
-
-    opens = int(not no_gpu)
-    if threads < 2 + opens or (free := parallel.available()) is None:
-        return None
-    if free >= (8 << 30) + 12 * max(len(old.bytes), len(new.bytes)):
-        cpu = max(1, threads // 4)
-        return threads - opens - cpu, opens, cpu
 
 
 def _side_by_side(graphs, opens, answers):

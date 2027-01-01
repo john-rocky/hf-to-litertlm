@@ -455,7 +455,7 @@ class Stopped(unittest.TestCase):
             self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
             self.assertRegex(done.stdout, "answers +STOPPED .*" + WORDS)
             waiting = new.with_name("new.unchecked.litertlm")
-            self.assertIn(f"Run it again with python fast.py test {old} {waiting}", done.stdout)
+            self.assertIn(f"Run it again with uv run fast.py test {old} {waiting}", done.stdout)
             self.assertNotIn("GPU verification is incomplete", done.stdout)
             self.assertEqual(sorted(p.name for p in Path(folder).iterdir()), ["broken", "new.unchecked.litertlm", "old.litertlm", "report.json"])
             told = json.loads(report.read_text())
@@ -528,7 +528,7 @@ class FromOutside(unittest.TestCase):
                 while not waiting.exists() and process.poll() is None:
                     time.sleep(0.01)
                 text, report, left = self.stopped(process, number)
-                self.assertIn("new.unchecked.litertlm remains unchecked. Run python fast.py test old.litertlm", text)
+                self.assertIn("new.unchecked.litertlm remains unchecked. Run uv run fast.py test old.litertlm", text)
                 self.assertEqual((report["changed"], left), (True, ["new.unchecked.litertlm", "old.litertlm"]))
                 with self.start() as again:
                     self.assertIn("another run is testing it, or an earlier one was stopped", again.communicate()[0])

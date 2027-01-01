@@ -59,21 +59,22 @@ class Command(unittest.TestCase):
             for model in (False, True):
                 line = advised(name, Line(False, "wrong", details), model=model, options=("--bits", "8"))
                 for entry in (line, for_test(line), for_test(line, gpu_only=True)):
-                    if "python fast.py" in entry.sentence:
-                        commands.add(entry.sentence[entry.sentence.index("python fast.py"):])
+                    if "uv run fast.py" in entry.sentence:
+                        commands.add(entry.sentence[entry.sentence.index("uv run fast.py"):])
         for original in (None, "-author's folder"):
             for gpu in (False, True):
                 commands.add(test_command("-old file", "-new.litertlm", original, gpu=gpu))
-        commands.update(line.strip() for line in read_it("-new file", ["en"]) if "python fast.py" in line)
+        commands.update(line.strip() for line in read_it("-new file", ["en"]) if "uv run fast.py" in line)
         kinds = set()
         for command in sorted(commands):
-            python, *argv = shlex.split(command)
-            self.assertEqual(python, "python")
+            words = shlex.split(command)
+            self.assertEqual(words[:2], ["uv", "run"])
+            argv = words[2:]
             with self.subTest(command=command), mock.patch.object(sys, "argv", argv):
                 kinds.add(parser().parse_args().command)
         self.assertEqual(kinds, {"model", "file", "test", "pieces", "read", "compare"})
 
-        argv = shlex.split(test_command("-old", "-new", "-author"))[1:]
+        argv = shlex.split(test_command("-old", "-new", "-author"))[2:]
         with mock.patch.object(sys, "argv", argv):
             parsed = parser().parse_args()
         self.assertEqual((parsed.old, parsed.new, parsed.original), (Path("-old"), Path("-new"), "./-author"))

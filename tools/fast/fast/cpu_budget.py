@@ -239,3 +239,55 @@ def checking(c, lengths, threads, text, sums, mixed, *, kv_cache=False):
         yield install(plan, threads)["threads"]
     finally:
         tiles.current.reset(token)
+
+
+class LookCalibration(Plan):
+    """The language reader shares one unpacked layer across all pieces."""
+
+    def __init__(self, c, layer, pieces, length):
+        super().__init__(c, (), writing=False, checking=False, calibration=pieces * length)
+        self.pieces, self.length = pieces, length
+        # The look-ahead matrices stay in memory while the table is fitted.
+        self.look = sum(prod(s) for name, s in dimensions(layer).items() if name.startswith("0.") and len(s) == 2)
+        self.look += 4 * c.hidden**2 + c.heads * c.head_dim * c.hidden
+        self.work = self.look
+        for model in (c, layer):
+            for name, shape in dimensions(model).items():
+                if len(shape) == 3 and ".expert_" in name:
+                    self.work += prod(shape[1:]) * model.mixture.chosen
+                elif model is c and len(shape) == 2 and "." in name:
+                    self.work += prod(shape)
+
+    def peaks(self, tile):
+        from .look_ahead import COLUMNS
+        from .small_table import BATCH
+
+        c, t, n = self.c, self.length, min(tile.workers, self.pieces)
+        h, v, tokens = c.hidden, c.vocab, self.calibration
+        batch = min(v, BATCH)
+        base = PROCESS + self.vectors + 4 * self.look + 3 * self.bank + 16 * tokens * h
+        # While decoder generators are suspended they retain the piece's state.
+        state = self.pieces * 4 * c.linear_heads * c.linear_value * self.key_width()
+        worker = 24 * c.heads * t**2 + 64 * self.width * t + 16 * self.expert
+        return dict(calibration=base + 4 * self.layer + state + n * worker,
+                    moments=base + 8 * tokens * h + 32 * h**2 + min(n, 4) * (24 * batch * h + 16 * h**2),
+                    factors=base + 64 * h**2 + 4 * COLUMNS * (v + h),
+                    held_out=base + 4 * COLUMNS * (v + h) + min(n, 4) * 4 * batch * (tokens // 4 + h))
+
+
+def look_ahead(old, drafter, threads):
+    from dataclasses import replace
+    from . import check_memory, draft_experts, small_table, text_inputs
+
+    c = old.config
+    if old.experts and not c.mixture:
+        part = next(iter(old.experts.parts["decode"].values()))
+        c = replace(c, mixture=draft_experts.mixture(part, old.experts.routing))
+    plan = LookCalibration(c, drafter.config, small_table.PIECES, text_inputs.LONG)
+    tile, result = plan.fit(threads, parallel.available())
+    tokens = plan.calibration
+    workers = "worker" if tile.workers == 1 else "workers"
+    progress.say(f"memory    estimated CPU peak for calibration {result['peak_bytes'] / 1e9:.3f} GB with {tile.workers} {workers}")
+    work = tokens * plan.work + c.vocab * c.hidden * (c.hidden + tokens // 4)
+    seconds = check_memory.estimate_time(work, tile.workers, tokens, "fitting the look-ahead table")
+    return result | dict(pieces=plan.pieces, calibration_tokens=tokens, estimated_seconds=seconds)

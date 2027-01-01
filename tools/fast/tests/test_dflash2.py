@@ -133,7 +133,7 @@ class Proof(unittest.TestCase):
 
     def test_passes(self):
         for count in range(1, 7):
-            for check in ("one_operator", "pairs"):
+            for check in ("one_operator", "pairs", "rows"):
                 with self.subTest(count=count, check=check):
                     c = replace(C, back=count == 6, norm_groups=4 if count == 6 else 1)
                     d = replace(D, back=count >= 4, short={2: 100, 5: 300}.get(count, 0), block=8 if count % 2 else 16,

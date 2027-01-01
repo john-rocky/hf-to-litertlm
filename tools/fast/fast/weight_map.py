@@ -186,6 +186,7 @@ def no_other_reader(old, kept, gone):
 
 
 def named_rows(path, names):
+    from .condition import Row
     from .container import Container
     from .read_lm import OldFile
 
@@ -195,6 +196,10 @@ def named_rows(path, names):
     _, model = file._decoder()
     graph = model.signature("decode").graph
     rows = {t.name: StoredRow(graph, t) for t in graph.tensors if t.name in names}
+    for t in graph.tensors:  # kimi_norm.joined stores the rates of Ling with the other sign
+        name = (t.name or "").replace(".positive_rate", ".rate")
+        if name != t.name and name in names:
+            rows[name] = Row(-np.frombuffer(StoredRow(graph, t).codes(0, 1), "<f4"))
     if missing := set(names) - set(rows):
         raise Refused(f"The file holds no row with the name {min(missing)}. Only a file of this tool has these names.")
     return rows

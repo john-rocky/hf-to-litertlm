@@ -42,9 +42,9 @@ GPU of an Apple M5 Max, macOS 27.3.1, LiteRT-LM 0.21.0, 1,024 prompt and 256 rep
 
 The new Qwen3.5-0.8B file started from the page's file for a CPU. For a GPU, its `Qwen3.5-0.8B_mixed48_h1024.litertlm` replies faster still.
 
-On a CPU, an older file can spend as much on every token of a reply as with a full context, also in a short chat. In a new file written without `--path cpu`, the cost can grow with the chat instead. On an AMD Ryzen 7 5800X, an x86 processor, the reply with the [8-bit file of Qwen3-0.6B](https://huggingface.co/litert-community/Qwen3-0.6B/blob/main/Qwen3-0.6B.litertlm) went from 15 to 48 tokens a second after a prompt of 128 tokens (3.2 times as fast) and from 15 to 24 after one of 3,000 (1.6 times), and a prompt of 1,024 tokens was read at 553 tokens a second in place of 181. On a Mac with an M4 Max, the reply went from 33 to 113 tokens a second after 128 tokens and from 33 to 57 after 1,024, but after 3,000 the new file was a little slower, 31 in place of 33; a prompt of 1,024 tokens was read at 2,500 tokens a second in place of 777. Written with `--path cpu`, the file stayed at 15 tokens a second on the Ryzen and at 34 on the Mac. These speeds say nothing about phones: [which file to write for a CPU](#before-you-use-the-new-file).
+On a CPU, an older file can spend as much on every token of a reply as with a full context, also in a short chat. In a new file written without `--path cpu`, the cost can grow with the chat instead; `look` says when this applies. On an AMD Ryzen 7 5800X, an x86 processor, the reply with the [8-bit file of Qwen3-0.6B](https://huggingface.co/litert-community/Qwen3-0.6B/blob/main/Qwen3-0.6B.litertlm) went from 15 to 48 tokens a second after a prompt of 128 tokens (3.2 times as fast) and from 15 to 24 after one of 3,000 (1.6 times), and a prompt of 1,024 tokens was read at 553 tokens a second in place of 181. On a Mac with an M4 Max, the reply went from 33 to 113 tokens a second after 128 tokens and from 33 to 57 after 1,024, but after 3,000 the new file was a little slower, 31 in place of 33; a prompt of 1,024 tokens was read at 2,500 tokens a second in place of 777. Written with `--path cpu`, the file stayed at 15 tokens a second on the Ryzen and at 34 on the Mac. These speeds say nothing about phones: [which file to write for a CPU](#before-you-use-the-new-file).
 
-After the first start, the new file took up to 2.7 GB of memory, the old one 1.9. Measured on January 1, 2027 on the processor alone with 4 threads, LiteRT-LM 0.21.0, a context of 4,096 tokens and 128 reply tokens: each speed is the median of three rounds, the old and the new file in turn. On the Ryzen, under Linux, the file with `--path cpu` was timed an hour later, in two rounds beside the new one.
+After the first start, the new file took up to 2.7 GB of memory, the old one 1.9. Measured on January 1, 2027 on the processor alone with 4 threads, LiteRT-LM 0.21.0, a context of 4,096 tokens and 128 reply tokens: each speed is the median of three rounds, the old and the new file in turn. On the Ryzen, under Linux, the file with `--path cpu` was timed an hour later, twice in turn with the new one. Under Windows, on an Intel Core Ultra 9 386H with the same settings, the file written without `--path cpu` replied with 46 tokens a second after 128 prompt tokens and 32 after 1,000, and the one written with it with 10 after both (the median of three rounds in turn).
 
 ## Which files it takes
 
@@ -58,10 +58,27 @@ After the first start, the new file took up to 2.7 GB of memory, the old one 1.9
 ### From the original model
 
 ```sh
-uv run fast.py model openbmb/MiniCPM5-1B small.litertlm --bits 4
+uv run --with torch fast.py model openbmb/MiniCPM5-1B small.litertlm --bits 4
 ```
 
-This downloads the original model, 2.2 GB, and writes a file of 0.7 GB. After the download, a busy Linux server without a GPU took 50 minutes, 46 of them for the checks. In 4 bits, a model this small [can lose right answers](SMALLER.md); `--bits 8` keeps more of it in a larger file. `--rounding text` can make a 4-bit file [smaller or faster](SMALLER.md), but it can cost right answers too, and it takes much longer.
+This downloads the original model, 2.2 GB, and looks for a faster 4-bit file that still answers well. It writes a careful file first. Then it tries forms that are faster, above all one with a single scale (step size) for a whole row of weights. Your GPU times each form beside the careful file. A form that passes reads the same texts and answers the same questions as the careful file, more than 2,000. You get the first one that reads and answers about as well, and that either replies faster or is smaller and about as fast. If there is none, you get the careful file. The output says which one it is and why the others were dropped. Keep other work off the GPU meanwhile, or the times say little.
+
+For the small Qwen3-0.6B the file went from 503 to 315 MB, and of 1,000 short calculations 983 were right, against 989 with the careful file. After the download this took 15 minutes on a Mac Studio with an M4 Max (LiteRT-LM 0.21.0, January 1, 2027). With the larger MiniCPM5-2B it took more than 4 hours on a busy NVIDIA A100. PyTorch (`--with torch`) lets your GPU do the rounding too. Without it the processor does that, which [can take hours](SMALLER.md) for each form.
+
+- **In a hurry:** `--quick` writes the careful file without trying the others. After the download, a busy Linux server without a GPU took 50 minutes for MiniCPM5-1B, 46 of them for the checks. Where plain rounding clearly costs a model right answers, as with MiniCPM5-2B, this file fails its check, and its name ends with `.failed.litertlm`. Without `--quick`, the tool then rounds it again by reading text.
+- **No GPU on this computer:** you get the careful file, for the other forms are compared on a GPU only. Leave out `--with torch` then: `model` uses PyTorch on a GPU only.
+- **For a phone or another computer:** the choice was made by the speed of this GPU. On another GPU, the difference between the forms can be larger or smaller. Write another file with `--quick`, under another name, and time both where you will use them.
+- **Mixtures of experts** get only one faster form, `--scales fit`: one scale for a whole row in the experts (finer where a layer needs it), and one for 128, 64 or 32 weights in the other matrices, whichever should be fastest on the GPU of a large Mac. Your processor does this rounding, which can take [many hours](EXPERTS.md).
+- **Inkling 2 and the models that read documents**, such as Granite Docling and DeepSeek-OCR, get the careful file. The questions say little about them.
+- **Models with very wide matrices**, as many with 7 to 9 billion weights have: the tool can warn that it has little text for them. You can go on: the comparison still runs.
+- **Stopped halfway:** repeat the command. Finished steps stay. Once `small.litertlm` is there, the same command refuses to start: write the second file with [`draft`](DRAFTS.md).
+- **You know which form you want:** name it with the options in [SMALLER.md](SMALLER.md). Then `model` writes that one.
+
+In 4 bits, a small model such as MiniCPM5-1B [can lose right answers](SMALLER.md) against the original, also in the careful file; `--bits 8` keeps more of it in a larger file. In the comparison, both files read at least 80 pieces of text: English, novels, Python and C. The questions are short calculations, word problems and long numbers to copy. Nothing here shows what a file loses in another language: ask your own questions before it replaces another.
+
+When the file has passed its checks, `model` looks for a [draft model](DRAFTS.md). Where one fits, it writes a second file, `small-drafts.litertlm`: the same model with drafts. The first file has none. On a GPU, with its [drafts turned on](DRAFTS.md#turn-the-drafts-on), the second [can be faster](DRAFTS.md#when-it-helps-and-when-not) for code, facts and mathematics, and slower for stories and short answers: time your own questions with both. On an Apple M5 Max, the second file of SmolSwarm-9B in 8 bits replied with 129 tokens a second with its drafts, and the first file with 64 (14 questions of different kinds, LiteRT-LM 0.21.0, January 1, 2027). With Qwen 3.5, LFM2.5 and Nemotron 3.5 Lightning, the second file runs on a GPU only: on a machine without one, `model` prints the command for it instead of writing it. For most other models it writes the second file there too.
+
+`model` takes the look-ahead layer of Qwen 3.5, from your model or the one that it was trained from, or a public draft model from the same account on Hugging Face. For one from another account, for one that is private or asks for consent, and with `--no-test`, it only prints the licence and the command. If you start from a folder, it looks for nothing on Hugging Face. `--no-draft-file` leaves the second file out; with `--kv-cache int8` or `--path cpu` there is none.
 
 `model` goes by the type that the model's `config.json` names: Llama, Mistral, Ministral 3, Qwen 2 to 3.5, Granite, Olmo 2 and 3, SmolLM3, Phi-3, Hunyuan, K2 Horizon, Nanbeige, LFM2.5, LFM3, Dory 2 or Relic. MiniCPM5-2B and G9v3-3B are `llama`.
 
@@ -69,12 +86,12 @@ Of models that see or hear, such as Ministral 3, Qwen 3.5, Qwen3-VL, MiniCPM-V 4
 
 It also takes [some models with a mixture of experts](EXPERTS.md#which-models-it-takes). For a model that it cannot take, it says why. In the new file, prompt and reply share up to 4,096 tokens; `--context` changes that.
 
-For models made from Qwen 3, Qwen 2.5 or MiniCPM5, `--type qwen3`, `qwen2p5` or `minicpm5` lets LiteRT-LM read the calls of tools as it does for that family. With `minicpm5` it reads one call per answer, and every value comes as text. A GPU may then round more while it reads a prompt: ask the files with and without it the same questions.
+When `model` chooses the form itself, a file of the Qwen 3, Qwen 2.5 or MiniCPM5 family carries the name that LiteRT-LM has for it, if its chat template passes the check. Models with experts get no name. With `--bits 8`, with `--quick` or with a form that you name, add `--type qwen3`, `qwen2p5` or `minicpm5` for a model without experts. LiteRT-LM then reads the calls of tools as it does for that family: with MiniCPM5 one call per answer, and every value comes as text. A GPU may also read prompts faster, in 8 bits. Both files of the comparison carry the name, so it does not show what that costs. `--type generic_model` leaves the name out: ask the files with and without it the same questions.
 
 ## Before you use the new file
 
 - For the GPU of an Android phone, add `--path opencl` to the `file` command. Time the old and the new file on the machine they are for.
-- For a CPU, start without `--path cpu`, with `file` and with `model`, on a Mac with Apple silicon and, under Linux, on an x86 computer (Intel or AMD) whose processor has AVX2: `grep -m1 avx2 /proc/cpuinfo` then prints a line. In [our tests](#how-much-faster) with one model, Qwen3-0.6B in 8 bits, the file written with it replied much slower; only on the Mac, after a prompt of 3,000 tokens, did it reply about 12 percent faster, and it read that prompt 2.6 times as slowly. Other models may differ. For long chats, on an Arm phone, on a processor without AVX2 and under Windows, only timing shows which is faster: write two files from the old one, `file OLD.litertlm NEW.litertlm` and `file OLD.litertlm NEW-cpu.litertlm --path cpu`, time both with `--backend cpu` on that machine, and keep the faster. Do not make the second from the first: `file` can leave a file alone when `look` says that it is in the fast form already. If `look` says so of your old file, `--path cpu` may change nothing.
+- For a CPU, first write the file without `--path cpu`, with `file` and with `model`, if it will run on a Mac with Apple silicon, or under Windows or Linux on an x86 computer (Intel or AMD) whose processor has AVX2. Under Linux, `grep -m1 avx2 /proc/cpuinfo` then prints a line. In [our tests](#how-much-faster) with one model, Qwen3-0.6B in 8 bits, the file written with it replied much slower, under Windows with 10 tokens a second in place of 46; only on the Mac, after a prompt of 3,000 tokens, did it reply about 12 percent faster, and it read that prompt 2.6 times as slowly. Other models may differ. For long chats, on an Arm phone and on a processor without AVX2, only timing shows which is faster: write two files from the old one, `file OLD.litertlm NEW.litertlm` and `file OLD.litertlm NEW-cpu.litertlm --path cpu`, time both with `--backend cpu` on that machine, and keep the faster. Do not make the second from the first: `file` can leave a file alone when `look` says that it is in the fast form already. If `look` says so of your old file, `--path cpu` may change nothing.
 - For long chats, or when a large model runs out of memory on a phone, see [Less memory](MEMORY.md).
 - LiteRT-LM 0.20.0 or later opens most new files. Files with experts need 0.21.0; so do LFM3 files on a GPU, and files from `model` with a context above 4,096, unless you gave `--path cpu`. `look` and `file` print the oldest version that opens yours, and `--runtime VERSION` makes the file for the version that you name.
 - After a model's thought, LiteRT-LM 0.21.0 can end a message with the error `The new rendered string ...`, even with thinking off. A file from this version of `model` avoids this, or `model` says that it cannot. Otherwise, create the conversation in Python with `filter_channel_content_from_kv_cache=False`, or, if the file has a Hugging Face tokenizer, try `--form text.original --original MODEL`.
@@ -83,9 +100,9 @@ For models made from Qwen 3, Qwen 2.5 or MiniCPM5, `--type qwen3`, `qwen2p5` or 
 
 `file` compares the weights of both files and then runs both on your CPU. Their scores for the next token have to agree to about one part in ten thousand, and the new file has to do small tasks as well as the old one. A long reply can still take other words at some point. Some files run only on a GPU: the CPU then compares numbers, and only a GPU can answer.
 
-With `--gpu`, `file`, `test` and `draft` also run the check on your GPU. Without it, and always in `model`, your GPU only opens the new file and writes a short reply, and not even that when the file is larger than 40 percent of the free memory. The line `opens` says what was done. `--no-gpu` skips it, and `--no-test` does not run the new file at all. With either, a file can keep its plain name although checks are missing.
+With `--gpu`, `file`, `test` and `draft` also run the check on your GPU. Without it, and in the first check of a file from `model`, your GPU only opens the new file and writes a short reply, and not even that when the file is larger than 40 percent of the free memory. The comparison of the forms times such a file all the same. The line `opens` says what was done. `--no-gpu` skips it, and `--no-test` does not run the new file at all. With either, a file can keep its plain name although checks are missing.
 
-When a file of 8 GB or more, with what the check needs beside it, does not fit into the free memory, `model` checks what it can without running it. The new name then ends with `.unchecked.litertlm`, and `model` prints the `test` command that finishes the check on a larger computer.
+When a file of 8 GB or more, with what the check needs beside it, does not fit into the free memory, `model` checks what it can without running it, and tries no faster form. The new name then ends with `.unchecked.litertlm`, and `model` prints the `test` command that finishes the check on a larger computer.
 
 ### Stray `</think>` marks in a chat with Qwen 3.5
 
@@ -108,8 +125,8 @@ The new file needs LiteRT-LM 0.21.0 or later. Leave its channel filter on: do no
 | `look FILE` | what would change. `FILE` can be an https address, and `--why` gives the reasons |
 | `sixteen FILE` | tries 16-bit numbers on a CPU: ok, failed or cannot tell. Not for files that read pictures or have an 8-bit cache |
 | `file OLD NEW` | writes the faster file and checks it |
-| `test OLD NEW` | checks a new file again, but not one with a trained draft model; `OLD` can also be the original model's folder |
-| `model MODEL NEW --bits 4` | writes a file with 4 bits (or 8) from the original model, a folder or its name on Hugging Face: [which models](#from-the-original-model). With `--rounding text`: [smaller](SMALLER.md). With `--pictures`: [it reads pictures](PICTURES.md) |
+| `test OLD NEW` | checks a new file again, also one with an EAGLE 3 model or the look-ahead layer of Qwen 3.5; for most other trained draft models it tells you to run `draft` again. For a file without drafts, `OLD` can also be the original model's folder |
+| `model MODEL NEW --bits 4` | looks for a faster 4-bit file (or writes one with 8 bits) from the original model, a folder or its name on Hugging Face, and a second one with drafts where a draft model fits: [which models](#from-the-original-model). With `--rounding text`: [smaller](SMALLER.md). With `--pictures`: [it reads pictures](PICTURES.md) |
 | `choose MODEL NEW` | [looks for a smaller 4-bit file](CHOOSE.md) that answers about as well, for hours |
 | `tune OLD NEW --original MODEL` | lets a 4-bit file learn from the original model: [when it lost answers](TUNE.md) |
 | `draft OLD auto NEW` | [finds a draft model](DRAFTS.md#find-a-draft-model) on Hugging Face and puts it into a file. Without `NEW` it only lists what it finds |
@@ -136,7 +153,7 @@ Rarely needed options of `file`:
 | 3 | refused: not a model for this tool, or not with these options. From `replace`: the new file needs another name. No model is written |
 | 4 | a fault of this tool |
 
-`compare` has its own, for [right answers](SMALLER.md#before-the-new-file-replaces-another) and [languages](LANGUAGES.md). With uv, write `uv run` where a printed command says `python`. `look`, `sixteen` and `test` take `--json`; `ask`, `choose`, `compare`, `draft`, `file`, `model`, `replace` and `tune` take it with a file name.
+`compare` has its own, for [right answers](SMALLER.md#before-the-new-file-replaces-another) and [languages](LANGUAGES.md). `look`, `sixteen` and `test` take `--json`; `ask`, `choose`, `compare`, `draft`, `file`, `model`, `replace` and `tune` take it with a file name.
 
 ## Other pages
 
@@ -150,7 +167,7 @@ litertlm-fast look OLD.litertlm
 litertlm-fast file OLD.litertlm NEW.litertlm
 ```
 
-`litertlm-fast` takes the same commands as `uv run fast.py`. Use the clone for examples that name files of this folder, such as `fast/sample_text_ko_ar.json`. `tune`, `describe` and `--device cuda` need PyTorch: install with `uv tool install --with torch` and the same address. `uv tool upgrade litertlm-fast` gets the latest version.
+`litertlm-fast` takes the same commands as `uv run fast.py`. Use the clone for examples that name files of this folder, such as `fast/sample_text_ko_ar.json`. `tune` and `describe` need PyTorch, `describe` also needs Transformers, and `model` rounds on your GPU only with PyTorch: install with `uv tool install --with torch` and the same address, for `describe` with `--with transformers` too. `uv tool upgrade litertlm-fast` gets the latest version.
 
 ## Without uv
 
@@ -160,4 +177,4 @@ python3.12 -m venv .venv
 .venv/bin/python fast.py look MiniCPM5-2B_int4_gptq_v0200.litertlm
 ```
 
-In the other commands, `.venv/bin/python` stands for `uv run`, `.venv/bin/hf` for `uvx --from huggingface-hub==2.8.0 hf`, and `.venv/bin/litert-lm` for `uvx litert-lm@0.21.0`.
+In the other commands, `.venv/bin/python` stands for `uv run`, `.venv/bin/hf` for `uvx --from huggingface-hub==2.8.0 hf`, and `.venv/bin/litert-lm` for `uvx litert-lm@0.21.0`. For `uv run --with torch`, first run `.venv/bin/pip install torch`.

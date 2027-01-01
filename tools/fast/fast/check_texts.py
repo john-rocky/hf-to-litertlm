@@ -23,7 +23,7 @@ from threading import Lock
 
 import numpy as np
 
-from . import check_sums, progress, tiles
+from . import check_sums, original_side, progress, tiles
 from .check_scores import Scores, score
 from .check_file import Line, tables
 from .check_products import expert_answer
@@ -69,6 +69,38 @@ def chances(original, rows, look_up, texts, pool, tell, products=None, ranges=No
     return _batch(original, rows, look_up, texts, pool, tell, products, ranges, answers, clipping)
 
 
+def questions(texts, spans):
+    """Share identical prefixes within a bounded group of short sums.
+    A node is a token and its entire preceding path. Its rotary position is
+    its depth and its mask sees only that path, including the node itself."""
+    start = 0
+    while start < len(texts):
+        stop, count = start + 1, len(texts[start])
+        while stop < len(texts) and count + len(texts[stop]) <= LONGEST:
+            count += len(texts[stop])
+            stop += 1
+        nodes, tokens, positions, parents, wanted = {}, [], [], [], []
+        for i in range(start, stop):
+            a, b = spans[i]
+            parent = -1
+            for position, token in enumerate(texts[i][:b - 1]):
+                key = parent, token
+                if key not in nodes:
+                    nodes[key] = len(tokens)
+                    tokens.append(token)
+                    positions.append(position)
+                    parents.append(parent)
+                parent = nodes[key]
+                if position >= a - 1:
+                    wanted.append(parent)
+        mask = np.eye(len(tokens), dtype=bool)
+        for i, parent in enumerate(parents):
+            if parent >= 0:
+                mask[i, :i] = mask[parent, :i]
+        yield tokens, np.array(positions), mask, Scores(span=wanted)
+        start = stop
+
+
 def _batch(original, rows, look_up, texts, pool, tell, products, ranges, answers, clipping):
     """Read one bounded group, sharing clipping counts with the rest of the reading."""
     c, here, lock = (products or ranges or original).config, {}, Lock()
@@ -86,12 +118,14 @@ def _batch(original, rows, look_up, texts, pool, tell, products, ranges, answers
             return here[name]
 
     ordinary = len(texts) - len(answers)
-    readers = [Scores(t[1:], slice(None, -1)) for t in texts[:ordinary]]
-    readers.extend(Scores(span=slice(a - 1, b - 1)) for a, b in answers)
+    # State updates and position windows assume consecutive tokens. Keep
+    # the complete inputs for the range and cache clipping measurements.
+    share = (len(answers) > 1 and not ranges and not clipping and not c.expert_layers
+             and not c.conv_layers and not c.parts and not c.window_layers)
+    readers = []
 
-    def reading(index, tokens):
-        n, places = len(tokens), np.arange(len(tokens))
-        empty = np.zeros((c.kv_heads, n, c.head_dim), "f4")
+    def reading(index, tokens, places, mask, reader):
+        readers.append(reader)
 
         def request(x):
             pending[index] = np.asarray(x, "f4")
@@ -99,18 +133,28 @@ def _batch(original, rows, look_up, texts, pool, tell, products, ranges, answers
 
         def own(name):
             if name == "head":
-                return readers[index]
+                return reader
             return request if name.endswith(".moe") else weight(name)
 
-        return decoder(c, own, look_up(tokens), places, places, np.tri(n, dtype="?"), lambda layer, q: empty.copy(), lambda layer: empty.copy(), attention=np.float32,
-                       history=before_a_text(c), observe=clipping.observe if clipping else None)
+        return decoder(c, own, look_up(tokens), places, places, mask, None, None, attention=np.float32,
+                       history=before_a_text(c), between_layers=not getattr(c, "expert_layers", ()), observe=clipping.observe if clipping else None)
 
     def advance(step):
         with np.errstate(over="ignore", invalid="ignore"):
             next(step)
 
     pending = [None] * len(texts)
-    steps = [reading(i, tokens) for i, tokens in enumerate(texts)]
+    steps = []
+    for i, tokens in enumerate(texts[:ordinary] if share else texts):
+        if i < ordinary:
+            reader = Scores(tokens[1:], slice(None, -1))
+        else:
+            a, b = answers[i - ordinary]
+            reader = Scores(span=slice(a - 1, b - 1))
+        steps.append(reading(i, tokens, np.arange(len(tokens)), np.tri(len(tokens), dtype="?"), reader))
+    if share:
+        for group in questions(texts[ordinary:], answers):
+            steps.append(reading(len(steps), *group))
     for layer in range(c.layers):
         tell(f"layer {layer + 1} of {c.layers}")
         list(pool.map(advance, steps))
@@ -140,7 +184,11 @@ def _batch(original, rows, look_up, texts, pool, tell, products, ranges, answers
         # Callers with an in-memory matrix supply only a whole-row accessor.
         head = rows("head")
         read_head, vocab = lambda start, n: head[start:start+n], len(head)
-    return [v.tolist() for v in score(readers, read_head, vocab, getattr(c, "logit_scale", 1.), pool)]
+    results = score(readers, read_head, vocab, getattr(c, "logit_scale", 1.), pool)
+    if share:
+        picks = np.concatenate(results[ordinary:])
+        results[ordinary:] = np.split(picks, np.cumsum([b - a for a, b in answers])[:-1])
+    return [v.tolist() for v in results]
 
 
 def broken(mine, other):
@@ -260,9 +308,13 @@ def _readings(path, original, products, threads, by_text, sums, tell, ranges, tu
                     return original.weights[name].rows(0, original.weights[name].shape[0])
 
                 rows.head = lambda start, n: original.weights["head"].rows(start, n)
-                return chances(original, rows,
-                               lambda ids: np.concatenate([vector(t) for t in ids]), tokens, pool,
-                               lambda where: tell(f"the original, {where}"), ranges=ranges, answers=spans)
+
+                def read(tokens, spans):
+                    return chances(original, rows,
+                                   lambda ids: np.concatenate([vector(t) for t in ids]), tokens, pool,
+                                   lambda where: tell(f"the original, {where}"), ranges=ranges, answers=spans)
+
+                return read(tokens, spans) if ranges else original_side.answered(read, tokens, spans)
 
             first = before(tokens, spans, ranges)
             for form in forms[1:]:

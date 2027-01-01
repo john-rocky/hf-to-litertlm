@@ -127,7 +127,21 @@ def estimate(original, threads, tokens, what, *, products=False):
         # adding extra inputs for rarely chosen experts.
         visits = used + (3 * max(used, min(ENOUGH, tokens)) if products else used)
         work += math.prod(matrix.shape) * visits
+    return estimate_time(work, threads, tokens, what)
+
+
+def estimate_time(work, threads, tokens, what):
     # Two operations per multiply-add. Assume 10 GFLOP/s per worker, with no disk stalls.
     seconds = 2 * work / (threads * 1e10)
     if seconds > 600:
         progress.say(f"estimate  {what} may take about {progress.in_words(seconds)} for {tokens:,} tokens per reader on this CPU, plus disk reads")
+    return seconds
+
+
+def thread_split(old, new, threads, no_gpu):
+    opens = int(not no_gpu)
+    if threads < 2 + opens or (free := parallel.available()) is None:
+        return None
+    if free >= (8 << 30) + 12 * max(len(old.bytes), len(new.bytes)):
+        cpu = max(1, threads // 4)
+        return threads - opens - cpu, opens, cpu

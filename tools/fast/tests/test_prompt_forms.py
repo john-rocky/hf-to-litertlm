@@ -1,4 +1,5 @@
 """Prompt forms alone, together and against an independent token recurrence."""
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
@@ -10,8 +11,9 @@ from test_kimi_products import ALL
 from test_original import run_model, write_original
 from bailing_compare import programs
 from held import with_numbers_of
-from fast import attributes, decoder, forms, gated_delta, kimi_block, latent, read_hf
+from fast import attributes, bailing, decoder, forms, gated_delta, kimi_block, latent, read_hf
 from fast.check_agreement import next_scores
+from fast.check_conditions import _open
 from fast.check_file import File
 from fast.check_logits import LIMIT, Question, Text, _gap, _keep_rows, ask
 from fast.container import Source
@@ -33,21 +35,61 @@ class Layers(Calls):
         self.c = read_hf.read_model(self.folder, 256).config
 
 
+def steps(file):
+    """What the prompt graphs are made of. A form that is dropped on the way leaves them as they were."""
+    model = _open(file)
+    return [(n, o.kind, [t.shape for t in o.inputs if t is not None]) for n in model.signature_names if n.startswith("prefill") for o in model.signature(n).graph.operators]
+
+
 class Prompt(Layers):
     def test_single(self):
+        self.two_caches()
+        plain = steps(self.packed())
+        (self.folder / "4.litertlm").unlink()
         for switch in NEW:
             with self.subTest(switch=switch):
-                if switch == "kimi_values.latent":
-                    self.two_caches()
                 file = self.packed(switch)
+                self.assertNotEqual(steps(file), plain)
                 self.compare(file)
                 (self.folder / "4.litertlm").rename(self.folder / (switch + ".litertlm"))
 
     def test_all(self):
         self.two_caches()
+        plain = steps(self.packed())
+        (self.folder / "4.litertlm").unlink()
         file = self.packed(*NEW, *ALL[:-1])
+        self.assertNotEqual(steps(file), plain)
         self.assertIn("prefill_4", file.decoder.signatures)
         self.compare(file)
+
+    def test_usual(self):
+        """Nobody has to name the default forms: a file of 16 tokens a call reads a long prompt several times as slowly."""
+        self.two_caches()
+        slow = self.packed()
+        self.assertEqual(list(slow.decoder.signatures), ["prefill_16", "decode"])
+        plain = steps(slow)
+        (self.folder / "4.litertlm").unlink()
+        named = self.packed(*bailing.USUAL)
+        (self.folder / "4.litertlm").rename(self.folder / "named.litertlm")
+        path = self.folder / "4.litertlm"
+        code, told = run_model(self.folder, path, "--bits", 4, "--context", 256, "--threads", 1)
+        self.assertEqual(code, 0, told)
+        file = File(path)
+        self.assertEqual(list(file.decoder.signatures), ["prefill_256", "prefill_64", "prefill_16", "prefill_4", "decode"])
+        self.assertEqual(steps(file), steps(File(self.folder / "named.litertlm")))
+        self.assertNotEqual(steps(file), plain)
+        self.compare(file)
+        path.unlink()
+        code, told = run_model(self.folder, path, "--bits", 4, "--context", 256, "--threads", 1, "--path", "cpu")
+        self.assertEqual((code, steps(File(path))), (0, plain), told)
+
+    def test_widths_that_do_not_fit(self):
+        for change, name in ((dict(kv_rank=6), "kimi_cache.split"), (dict(linear_value=24), "kimi_unit.rms")):
+            self.assertEqual(set(bailing.USUAL) - set(bailing.usual(SimpleNamespace(**dict(kv_rank=8, linear_value=32) | change))), {name})
+        form = forms.choose(self.c, "", 4)[0]
+        self.assertEqual((form["prompt"]["kimi_scan"], form["decode"]["kimi_step"]), ("tiles", "pair"))
+        self.assertNotIn("kimi_scan", forms.choose(self.c, "", 4, path="cpu")[0]["prompt"])
+        self.assertNotIn("kimi_scan", forms.choose(EIGHT, "", 4)[0]["prompt"])
 
     def test_long_call(self):
         self.two_caches()
@@ -71,6 +113,9 @@ class Prompt(Layers):
                 forms.choose(EIGHT, "", 4, switches=[switch])
             with self.assertRaises(forms.LedgerError):
                 forms.choose(self.c, "", 4, switches=["decode:" + switch])
+            field, value = switch.split(".")
+            form = forms.choose(self.c, "", 4, switches=[switch])[0]
+            self.assertEqual((form["prompt"].get(field), form["decode"].get(field)), (value, None))
 
     def test_head_epsilon(self):
         both = dict(cache="written", attention="written", mask="float")
@@ -121,6 +166,10 @@ class Prompt(Layers):
             g = m.graph("update")
             ports = {name: g.tensor(x.shape, name=name) for name, x in args.items()}
             y, new = kimi_block.update(g, **ports, factored=True, scale=True, tile=128)
+            for off in (dict(factored=False), dict(tile=None) if t > 128 else dict(scale=False)):  # tiles need the scaled form
+                other = Model().graph("update")
+                kimi_block.update(other, **{name: other.tensor(x.shape, name=name) for name, x in args.items()}, **dict(factored=True, scale=True, tile=128) | off)
+                self.assertNotEqual(other.shapes, g.shapes, off)
             m.signature(g, ports, dict(y=y, new=new))
             run = Interpreter(model_content=m.serialize(), num_threads=1).get_signature_runner("update")
 

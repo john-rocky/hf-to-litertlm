@@ -9,7 +9,7 @@ from dataclasses import replace
 
 import numpy as np
 
-from . import attributes, draft_lengths, progress, prove_dflash2, prove_states, prove_verify, prove_windows
+from . import attributes, draft_lengths, draft_rotation, progress, prove_dflash2, prove_states, prove_verify, prove_windows, sinks
 from .container import Source
 from .draft_caches import scratch
 from .draft_lengths import Model, shortened, sizes_beside
@@ -55,6 +55,13 @@ def stand_ins(weights, drafter):
         del mine["draft.kn"]
         mine["draft.embed"] = (c.vocab, n)
         mine.update({f"draft.fc_norm.{i}": (1, n) for i in range(len(d.taps))})
+    if d.kind == "eagle3":
+        if d.has_table:
+            mine["draft.embed"] = c.vocab, n
+        if d.back:
+            mine["draft.unturn"] = n, n
+    if d.own_mask:
+        mine["draft.mask"] = 1, n
     if d.lifts is not None:
         mine["draft.lifts"] = 1, len(d.taps) * n
     if c.qkv_bias:
@@ -71,6 +78,10 @@ def stand_ins(weights, drafter):
     if d.kind == "dflash2":
         prove_dflash2.stand_ins(found, d)
     return found
+
+
+def turns_of(c, positions):
+    return draft_rotation.waves(c, positions) if c.frequencies else rotations(c, None, positions)[1]
 
 
 class Plainly:
@@ -115,35 +126,38 @@ class Plainly:
     def __call__(self, taps, token):
         return self.block(self.context(taps), token)
 
-    def block(self, context, token):
-        """Scores and words for the text up to the token just chosen by the language model."""
-        d, c, t, rows = self.d, self.c, len(context), prove_windows.block_rows(self.d, self.count)
+    def block(self, context, token, ends=None):
+        """Scores and words for the text up to the token just chosen by the language model. With `ends`, for several texts at once: each is the
+        start of the same context, and has its own token, its own attention and its own rows in each product."""
+        d, c, rows = self.d, self.c, prove_windows.block_rows(self.d, self.count)
         text = np.split(context, 2 * c.layers, axis=1)
-        own, block = np.arange(rows), np.arange(t, t + rows)
-        table = self.weights("draft.embed" if d.spark else "embed")
-        x = self.see("embedding", table.take(np.array([token] + [d.mask] * (rows - 1))))
+        own = np.arange(rows)
+        ids = np.full((*np.shape(token), rows), d.mask, dtype=int)
+        ids[..., 0] = token
+        x = self.weights("draft.embed" if d.spark else "embed").take(ids)
+        if d.own_mask:
+            x = np.concatenate([x[..., :1, :], np.broadcast_to(self.weights("draft.mask"), x[..., 1:, :].shape)], -2)
+        self.see("embedding", x)
         if getattr(d, "embed_eps", 0):
             x = norm(x, self.weights("embed_norm"), float(np.float32(d.embed_eps)))
         x = x * float(np.float32(d.table_scale))
         if d.kind == "dflash2" and d.back:
             x = self.times("draft.unturn", x)
         self.see("start", x)
-        for i in range(c.layers):
-            self.see(f"d{i}.input", x)
-            y, behind = prove_dflash2.around(self, self.norm(x, f"d{i}.in_norm"), f"d{i}.attention_conv")
-            q, k, v = (self.heads(self.times(f"d{i}.{name}", y)) for name in "qkv")
-            if d.spark:
-                before = self.heads(text[i])
-                head_gate = self.times(f"d{i}.head_gate", y)
-            else:
+
+        def attend(i, t, q, k, v, head_gate=None):
+            block = np.arange(t, t + rows)
+            q, k, v = map(self.heads, (q, k, v))
+            before = self.heads(text[i][:t])
+            if not d.spark:
                 q, k = self.norm(q, f"d{i}.qn"), self.norm(k, f"d{i}.kn")
-                unit = self.see("draft.key_norm", norm(self.heads(text[i]), 1, self.epsilon))
+                unit = self.see("draft.key_norm", norm(before, 1, self.epsilon))
                 before = unit * self.weights("draft.kn").reshape(c.layers, c.kv_heads, 1, c.head_dim)[i]
             self.see("draft.keys", before)
-            k, v = np.concatenate([before, k], 1), np.concatenate([self.heads(text[c.layers + i]), v], 1)
+            k, v = np.concatenate([before, k], 1), np.concatenate([self.heads(text[c.layers + i][:t]), v], 1)
 
             def rotated(y, at):
-                return turn(y, *(w.astype(y.dtype) for w in rotations(c, None, at)[1]))
+                return turn(y, *(w.astype(y.dtype) for w in turns_of(c, at)))
 
             q = self.see(f"d{i}.query", rotated(q, block))
             k = self.see(f"d{i}.keys", rotated(k, np.arange(t + rows)))
@@ -155,13 +169,27 @@ class Plainly:
             k, v = (np.repeat(z, c.heads // c.kv_heads, axis=0) for z in (k, v))
             query = self.see(f"d{i}.scaled_query", q * float(np.float32(c.q_scale)))
             scores = np.where(seen, query @ k.swapaxes(1, 2), -np.inf)
-            scores = np.exp(scores - scores.max(-1, keepdims=True))
-            y = scores / scores.sum(-1, keepdims=True) @ v
+            if c.sinks:
+                y = sinks.probabilities(scores, self.weights(f"d{i}.sinks").reshape(-1, 1, 1)) @ v
+            else:
+                scores = np.exp(scores - scores.max(-1, keepdims=True))
+                y = scores / scores.sum(-1, keepdims=True) @ v
             self.see(f"d{i}.attention", y)
             if d.spark:
                 factor = self.see(f"d{i}.sigmoid", 1 / (1 + np.exp(-head_gate)))
                 y = self.see(f"d{i}.gated", y * factor.T[:, :, None])
-            x = x + behind(self.times(f"d{i}.o", y.swapaxes(0, 1).reshape(rows, -1)))
+            return y.swapaxes(0, 1).reshape(rows, -1)
+
+        for i in range(c.layers):
+            self.see(f"d{i}.input", x)
+            y, behind = prove_dflash2.around(self, self.norm(x, f"d{i}.in_norm"), f"d{i}.attention_conv")
+            parts = [self.times(f"d{i}.{name}", y) for name in ("q", "k", "v", *(("head_gate",) if d.spark else ()))]
+            if ends is None:
+                y = attend(i, len(context), *parts)
+            else:
+                y = np.stack([attend(i, *args) for args in zip(ends, *parts, strict=True)])
+            del parts
+            x = x + behind(self.times(f"d{i}.o", y))
             self.see(f"d{i}.middle", x)
             y, behind = prove_dflash2.around(self, self.norm(x, f"d{i}.post_norm"), f"d{i}.mlp_conv")
             gate = self.times(f"d{i}.gate", y)
@@ -169,12 +197,15 @@ class Plainly:
             product = activated * self.times(f"d{i}.up", y)
             x = x + behind(self.times(f"d{i}.down", self.see(f"d{i}.product", product)))
             self.see(f"d{i}.output", x)
-        x = self.norm(x[d.front :][: self.count], "draft.last_norm")
+            del gate, product, behind
+        x = self.norm(x[..., d.front:d.front + self.count, :], "draft.last_norm")
         if d.kind == "dflash2":
             return prove_dflash2.choose(self, x, token)
         x = x + self.times("draft.back", x) if d.back else x
         self.see("head input", x)
         scores = self.times("draft.head" if d.own_head else "head", x)
+        if ends is not None:
+            return scores, np.stack([self.chosen(s, t) for s, t in zip(scores, token, strict=True)])
         return scores, self.chosen(scores, token)
 
     def chosen(self, scores, token):
@@ -196,7 +227,7 @@ class Reply:
     def __init__(self, config, weights, wanted, slots):
         c = self.c = config
         self.weights, self.wanted, self.slots, self.taps, self.scores = weights, wanted, slots, [], []
-        self.keys = {i: np.zeros((c.kv_heads, slots, c.head_dim)) for i in range(c.layers) if i not in c.conv_layers and (not c.parts or i in c.unrotated)}
+        self.keys = {i: np.zeros((c.kv_heads, slots, c.head_dim)) for i in range(c.layers) if (c.blocks[i] == "*" if c.blocks else i not in c.conv_layers or c.parallel_attention) and (not c.parts or i in c.unrotated)}
         self.values = {i: np.zeros((c.kv_heads, slots, c.head_dim)) for i in self.keys}
         self.history = {i: prove_states.initial(c, before_a_text(c)(i)) for i in c.conv_layers}
 
@@ -241,7 +272,7 @@ class Passes:
         self.model, self.prompt, self.c, self.d, self.drafts, self.weights = model, prompt, config, drafter, drafts, weights
         self.prefill = model
         self.stand_in, self.w, self.worst = stand_in_by_name(weights), drafts + 1, 0.0
-        self.plainly = None if drafter.kind in ("look_ahead", "copy") else Plainly(drafter, drafts, weights)
+        self.plainly = None if drafter.kind in ("look_ahead", "copy", "eagle3") else Plainly(drafter, drafts, weights)
         self.random = np.random.default_rng(5)
         self.prefixes = prefixes
         self.caches = {}
@@ -267,10 +298,14 @@ class Passes:
         """The reply that all passes are compared with, with a second prompt in it."""
         self.draw = lambda n: (prompt_ids(self.random, self.c.vocab, n) if self.c.parts else self.random.integers(0, self.c.vocab, n)).tolist()
         self.reply, self.tokens = Reply(self.c, self.weights, self.d.taps, self.c.cache), self.draw(FIRST)
-        self.memory = Memory(self.caches, looped=bool(self.c.parts))
+        self.memory = Memory(self.caches, alone=bool(self.c.parts or self.c.mamba_heads))
         self.pending = None
-        self.short_conv = bool(self.c.conv_layers and not self.c.linear_heads)
+        self.short_conv = bool(self.c.conv_layers and not prove_states.matrices(self.c))
+        self.counted = bool(self.c.conv_layers and not self.c.linear_heads)
         self.pairs = Pairs(self) if self.d.kind == "look_ahead" else None
+        if self.d.kind == "eagle3":
+            from .plain_eagle import Pairs as EaglePairs
+            self.pairs = EaglePairs(self)
         self.states = {}
         self.pictures = prove_states.Pictures(self, (1, 6)) if self.c.prefill_input == "embeddings" else None
 
@@ -311,7 +346,7 @@ class Passes:
             raise Refused(f"The graph {name} takes {left[0]}, which the runtime does not give it.")
         heads = [o.outputs[0] for o in signature.graph.operators if o.kind == "FULLY_CONNECTED" and o.inputs[1].name.endswith("head")]
 
-        watched = self.pairs.watch(signature.graph) if self.pairs and name == "verify" else {}
+        watched = self.pairs.watch(signature.graph) if self.pairs and name in ("decode", "verify") else {}
 
         def watch(tensor, value):
             if tensor in watched:
@@ -327,7 +362,7 @@ class Passes:
         if self.c.conv_layers:
             self.memory.check(signature)
         run(signature.graph, [x.reshape(settled(port.shape, x.size, port.model.unsure)) for x, port in inputs], self.stand_in, kernels=self.memory.kernels, watch=watch, keep=False)
-        if self.short_conv:
+        if self.counted:
             previous = 0 if self.pending is None else at - self.pending
             self.memory.committed(signature, self.c, at, previous + (0 if name == "verify" else real))
             self.pending = at if name == "verify" else None
@@ -379,7 +414,7 @@ class Passes:
             given = tokens[at:end] + [c.vocab - 1 if c.parts and at else 0] * (room - real)
         progress.part(f"{name} at position {at}")
         out, reply = self.call(name, given, at, real), self.reply
-        if name == "decode" and np.any(out["activations"]):
+        if name == "decode" and (not self.pairs or self.d.kind == "eagle3") and np.any(out["activations"]):
             raise Differs("The first decode must return zero activations to start drafting.", 1.)
         if self.pictures:
             self.pictures.check(name, at, end, out)
@@ -394,9 +429,9 @@ class Passes:
             self.same("The scores", name, at, actual, expected)
             if c.expert_layers and not np.array_equal(actual.argmax(1), expected.argmax(1)):
                 raise Differs(f"The greedy tokens of {name} differ from the plain reply at position {at}.", 1.)
-        tail = name == "verify" and at + self.w + prove_windows.block_rows(self.d, self.drafts) >= c.cache
+        tail, context = name == "verify" and at + self.w + prove_windows.block_rows(self.d, self.drafts) >= c.cache, None
         if self.plainly and (c.parts or self.short_conv or tail or c.window_layers or self.d.spark):
-            self.context_rows(name, at, end, out)
+            context = self.context_rows(name, at, end, out)
         if self.d.kind == "copy":
             from .prove_copy import compare
 
@@ -404,14 +439,15 @@ class Passes:
         elif self.pairs:
             self.pairs.compare(name, at, end, given, out)
         elif name == "verify":
-            self.next_drafts(at, end, out)
+            self.next_drafts(at, end, out, context)
         return end
 
     def context_rows(self, name, at, end, out):
         """Check the draft cache prefix against projections of the plain decoder's rows."""
         c, plain = self.d.config, self.plainly
-        parts = np.split(plain.context(np.stack(self.reply.taps[:end])), 2*c.layers, axis=1)
-        turns = rotations(c, None, np.arange(end))[1]
+        context = plain.context(np.stack(self.reply.taps[:end]))
+        parts = np.split(context, 2*c.layers, axis=1)
+        turns = turns_of(c, np.arange(end))
         if not self.d.spark:
             gains = self.weights("draft.kn").reshape(c.layers, c.kv_heads, 1, c.head_dim)
         for i in range(c.layers):
@@ -423,25 +459,28 @@ class Passes:
                 x = out[key][0]
                 made = x if kind == "k" else x.swapaxes(1, 2)
                 self.same(f"The rows of {key}", name, at, made[:, :end], wanted)
+        return context
 
-    def next_drafts(self, at, end, out):
-        scores, words = self.plainly(np.stack(self.reply.taps[:end]), int(self.reply.scores[end - 1].argmax()))
+    def next_drafts(self, at, end, out, context=None):
+        if context is None:
+            context = self.plainly.context(np.stack(self.reply.taps[:end]))
+        scores, words = self.plainly.block(context, int(self.reply.scores[end - 1].argmax()))
         self.same("The scores of the drafts", "verify", at, out["scores of the drafts"].reshape(scores.shape), scores)
         if self.d.kind == "dflash2":
             prove_dflash2.compare(self, at, out)
         words = self.weights.ids[words] if self.d.short else words
         self.words(at, out, words)
 
-    def words(self, at, out, words):
+    def words(self, at, out, words, name="verify"):
         digits = np.stack([words // DIGIT, words % DIGIT], 1).reshape(-1)
-        made = out["activations"].reshape(self.w, width(self.drafts, self.c))
-        if not (made == np.pad(digits, (0, width(self.drafts, self.c) - len(digits)))).all():
-            raise Differs(f"The graph verify hands on other drafts than those that the draft model writes (at position {at}).", 1.0)
-        self.compared = True
+        made, wide = out["activations"], width(self.drafts, self.c)
+        if made.shape != (1, self.w if name == "verify" else 1, wide) or not (made == np.pad(digits, (0, wide - len(digits)))).all():
+            raise Differs(f"The graph {name} hands on other drafts than those that the draft model writes (at position {at}).", 1.0)
+        self.compared |= name == "verify"
 
     def all_of_them(self):
-        p = self.one(self.prompt, 0)
-        while self.pictures and p < FIRST:
+        p = self.one(self.prompt, 0, piece=3 if self.d.kind == "eagle3" else None)
+        while (self.pictures or self.d.kind == "eagle3") and p < FIRST:
             p = self.one(self.prompt, p)
         while p <= FIRST:
             p = self.one("decode", p)
@@ -504,7 +543,7 @@ class Passes:
             self.one("decode", p)
 
 
-def prove_drafts(graph, config, drafter, drafts, weights):
+def prove_drafts(graph, config, drafter, drafts, weights, threads=1):
     """The largest difference. `weights`: see stand_ins."""
     progress.step("comparing the graphs with the draft model with a plain decoder and a plain draft model")
     if getattr(config, "inkling", False):
@@ -531,6 +570,8 @@ def prove_drafts(graph, config, drafter, drafts, weights):
             sizes[c.cache + 1] = sizes[c.cache] + 1
         if sizes and extra:
             sizes[c.cache + extra] = sizes[c.cache] + extra
+            if drafter.config.sinks:
+                sizes[c.cache + extra + 1] = sizes[c.cache] + extra + 1
         return sizes
 
     def finish(worst, compared):
@@ -539,7 +580,9 @@ def prove_drafts(graph, config, drafter, drafts, weights):
         for name in full.signature_names:
             signature = full.signature(name)
             attributes.compare(signature, c, prove_states.owners(signature, c, drafter, drafts))
-        return max(worst, prove_verify.trials(full, c, drafter, drafts, weights, tolerance(c)))
+            if drafter.config is not None and draft_rotation.tabled(drafter.config):
+                draft_rotation.check_table(signature.graph, drafter.config)
+        return max(worst, prove_verify.trials(full, c, drafter, drafts, weights, tolerance(c), threads))
 
     if c.conv_layers:
         for name in full.signature_names:
@@ -550,6 +593,12 @@ def prove_drafts(graph, config, drafter, drafts, weights):
             c = replace(c, norm_eps=float(np.float32(c.norm_eps)))
             weight = looped(weights)
             weights.made.update({name: weight(name) for name in weights.shapes if not name.startswith("d")})
+        elif c.mamba_heads:
+            from .mamba import stand_in
+
+            for i in c.conv_layers:
+                for role in ("rate", "dt_bias", "filter", "conv_bias"):
+                    stand_in(weights, f"{i}.{role}")
         else:
             weights = weights.quiet(c)
         if drafter.kind != "copy":
@@ -560,13 +609,9 @@ def prove_drafts(graph, config, drafter, drafts, weights):
         # Each prompt also has rows of length tokens + drafts + 1. Keep the graph's
         # prompt length and shorten only the cache, separately for each prompt.
         # The reserved cache length can also be a width of a language-model gate.
-        taken = sizes_beside(drafter, drafts) | proof_sizes(c)
+        taken = sizes_beside(c, drafter, drafts) | proof_sizes(c)
         if drafts > MOST:
             taken.add((drafts + 1) * c.hidden)
-        if drafter.kind == "look_ahead":
-            from .look_ahead import COLUMNS, GROUPS
-
-            taken.update((COLUMNS, GROUPS, c.vocab // GROUPS))
         # Same weights, configuration, tolerance and causal positions for
         # these prompts only. Keep one initial text, never a graph result.
         worst, compared, prefixes = 0.0, False, {} if len(prompts) > 1 else None
@@ -576,7 +621,7 @@ def prove_drafts(graph, config, drafter, drafts, weights):
             if sizes and sizes[c.cache] < needed:
                 sizes = {}
             # The selector's group numbers look exactly like a list of cache slots.
-            if drafter.kind in ("look_ahead", "dflash2") and min(256, drafter.short or drafter.config.vocab) in sizes:
+            if drafter.kind == "dflash2" and min(256, drafter.short or drafter.config.vocab) in sizes:
                 sizes = {}
             if c.parts and sizes:
                 # The fallback bodies of cache_update append room for a partial
@@ -586,6 +631,8 @@ def prove_drafts(graph, config, drafter, drafts, weights):
             if drafter.kind == "look_ahead" and sizes:
                 # The scores of the drafts before stand in front of those of the cache, in fours.
                 sizes |= {c.cache + more: sizes[c.cache] + more for more in range(4, drafts + 3, 4)}
+                if drafter.groups in sizes:
+                    sizes = {}
             # The draft layer also processes the deferred rows of the preceding pass.
             beside = taken | prompt_sizes(c, n + drafts + 1) | prompt_sizes(c, n)
             sizes = {a: Unsure(b) if a in beside else b for a, b in sizes.items()}
@@ -600,15 +647,20 @@ def prove_drafts(graph, config, drafter, drafts, weights):
                 passes.begin()
             compared |= passes.compared
             worst = max(worst, passes.worst)
+            passes.pairs = None  # drop the back reference before the next prompt
+            del passes
+        del prefixes
         return finish(worst, compared)
     sizes = cache_sizes(max(16, last - 67))
-    beside = sizes_beside(drafter, drafts)
+    beside = sizes_beside(c, drafter, drafts)
     if set(sizes) & (beside | proof_sizes(c)) or any(isinstance(n, Unsure) for n in sizes.values()):
         sizes = {}  # the length of the cache is another size as well
     # Keep cache and score widths out of the prompt substitutions.
-    beside.update((c.cache, c.cache + int(c.sinks), c.cache + extra))
+    beside.update((c.cache, c.cache + int(c.sinks), c.cache + extra, c.cache + extra + int(drafter.config.sinks)))
     if drafter.kind == "copy" and sizes:
         sizes[c.cache + 2] = sizes[c.cache] + 2
+    if drafter.kind == "eagle3" and sizes:
+        sizes.update({c.cache + i: sizes[c.cache] + i for i in range(4, drafts + 4, 4)})
     models = {n: shortened(source, sizes, n, prompts, c, beside, FIRST) for n in prompts}
     if any(len_of(model.signature(f"prefill_{n}")) > SHORT for n, model in models.items()):  # one that keeps its length needs the room of the long cache
         sizes, models = {}, dict.fromkeys(prompts, Model(source))
@@ -623,4 +675,6 @@ def prove_drafts(graph, config, drafter, drafts, weights):
             passes.begin_with(models[n], f"prefill_{n}")
             # Each prompt has its own mask. At slot zero a restarted window looks correct.
             prove_windows.crossing(passes)
-    return finish(passes.worst, passes.compared)
+    worst, compared = passes.worst, passes.compared
+    del passes
+    return finish(worst, compared)

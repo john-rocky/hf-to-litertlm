@@ -18,7 +18,7 @@ from .given import by_itself, opened
 
 # The order of rows in a joined projection. A bias has one number per row.
 PARTS = dict(qkv=("q", "k", "v"), gu=("gate", "up"), qkv_bias=("q_bias", "k_bias", "v_bias"),
-             zba=("z", "b", "a"), ba=("b", "a"))
+             zba=("z", "b", "a"), ba=("b", "a"), in_proj=("z", "channels", "dt"))
 PARTS.update({name + "_control": (name + "_forget", name + "_gain") for name in ("q", "k", "v", "mlp")})
 PARTS.update(query_parts=("q", "rel", "sink", "gate_attn"), attention_parts=("q", "rel", "sink", "gate_attn", "k", "v"))
 
@@ -42,12 +42,13 @@ def needs_vectors(container):
     return False
 
 
-def check_request(a, runtime):
+def check_request(a, runtime, *, stack=None):
     """Reject incompatible options and file headers before fetching a checkpoint."""
     from pathlib import Path
 
     from . import passes, precision
     from .check_conditions import check_input
+    from .draft_command import decoder_options
     from .forms import VERSION
     from .hand_out import DRAFTER
 
@@ -57,6 +58,13 @@ def check_request(a, runtime):
         raise Unusable(f"Omit --mask-token for {a.drafter}. Give a specific draft checkpoint to supply its mask.")
     container = Container(a.old)
     a.texture_notice = check_input(container, getattr(a, "path", None))
+    a = decoder_options(a)
+    if stack is not None:
+        from .draft_file import plain
+
+        base = stack.enter_context(plain(a.old, container))
+        if base != a.old:
+            container = Container(base)
     sections = container.sections
     if sum(s.kind in TOKENIZERS for s in sections) > 1:
         raise Refused("OLD holds more than one tokenizer. Write it again with the one that belongs to this model.")
@@ -65,8 +73,6 @@ def check_request(a, runtime):
         raise Refused("Use --inkling-embedding-norm only with an Inkling target.")
     if inkling and a.drafter == "copy":
         raise Refused("Give a DFlash 2 draft model for Inkling instead of copy.")
-    if any("E" in s.items.get("nemotron_h", "") for s in sections):
-        raise Refused("This tool cannot add a draft model to Nemotron-H with experts.")
     looped = any("model_passes" in s.items for s in sections)
     if looped:
         if any(s.model_type == DRAFTER or "model_drafts" in s.items for s in sections):
@@ -288,7 +294,7 @@ def weights(file, sizes):
                 require(np.isfinite(first).all() and (first > 0).all(), f"{name} needs positive finite values")
                 require(not steps[:, 1:].view("u1").any() and np.all(steps[:, 0].reshape(-1, length) == first), f"{name} changed across steps")
                 codes = first.copy().view("u1")
-            if block and block == t.shape[1]:
+            if block and len(t.shape) == 2 and block == t.shape[1]:
                 # A row scale holds the same value, widened exactly to 32 bits.
                 block, scales = 0, scales.astype("<f4").ravel()
                 if bits != 2:
@@ -349,7 +355,7 @@ def by_role(file, language):
             channel_filter = all(isinstance(m, StoredFilter) for _, m in roles)
             block, scales, zeros = layout(g, sub, t, channel_filter=channel_filter)
             bits, codes = BITS[t.type], g.stored(t)
-            if block and block == t.shape[1]:
+            if block and len(t.shape) == 2 and block == t.shape[1]:
                 block, scales = 0, scales.astype("<f4").ravel()
                 if bits != 2:
                     zeros = np.zeros(t.shape[0], "<i8")
@@ -525,28 +531,102 @@ def notes(file):
     return next(s.items for s in Container(file.path).sections if s.begin == file.decoder.begin)
 
 
-def compare_notes(old, new, path):
-    g, items = new.decoder, notes(new)
-    require(old.activation_note == new.activation_note, "the GPU activation precision differs from OLD")
-    sub = g.subgraph("verify")
-    w = int(sub.tensors[g.ports("verify")[0]["tokens"]].shape[-1])
-    names = {t.name for t in sub.tensors}
-    kind = "look_ahead" if b"look.h" in names else "dflash2" if b"draft.state" in names else "dspark" if b"draft.w1" in names else "dflash"
-    if not any(n.startswith((b"look.", b"draft.")) for n in names):
+def draft_info(call, note):
+    """Read the form from verify itself. A block can have a different width and number of heads from the language model."""
+    from .contract import ATTENTION, Net
+
+    net, w = Net(call), call.inputs["tokens"].shape[-1]
+    names = {t.name.removeprefix("weight:") for t in call.graph.tensors}
+    kind = "look_ahead" if "look.h" in names else "dflash2" if "draft.state" in names else "dspark" if "draft.w1" in names else "dflash"
+    if "d0.hidden_norm" in names:
+        kind = "eagle3"
+    if not any(n.startswith(("look.", "draft.")) for n in names):
         kind = "copy"
-    attention = [o for o in sub.operators if g.name(o) == "odml.sdpa_transposed"]
-    # With two products the remaining attention may be a single short block, or absent for look-ahead.
-    split = len({o.inputs[1] for o in attention}) < len(attention)
-    paired = all(sub.tensors[o.inputs[0]].shape[-2] <= 2 for o in attention) and (split or path == "metal")
-    method = "pairs" if paired else "one_operator"
-    require(items.get("model_drafts") == f"{kind} {w - 1} {method}", "model_drafts disagrees with verify")
-    state = any(k.startswith(("kv_cache_r_", "kv_cache_lr_")) or not new.passes and k.startswith("kv_cache_c_") for k in g.ports("verify")[0])
+    fault = "model_drafts disagrees with verify"
+    require(w > 1, fault)
+    parts, per_head, checked = {}, False, set()
+    net.count = w  # use a full verify pass, including its sixth and seventh rows
+    for op in call.graph.operators:
+        if op.kind != ATTENTION:
+            continue
+        require(len(op.inputs) == 5 and None not in op.inputs, fault)
+        q, k, v, mask, live = op.inputs
+        require(len(q.shape) == len(k.shape) == len(mask.shape) == 4 and len(op.outputs) == 1, fault)
+        _, h, rows, size = q.shape
+        _, j, slots, _ = k.shape
+        behind = net.rows_behind(op)
+        t = behind or w
+        require(mask.type == "BOOL" and live.type == "INT32" and op.outputs[0].shape == q.shape, fault)
+        require(j > 0 and h % j == 0 and k.shape == (1, j, slots, size) and v.shape == (1, j, size, slots), fault)
+        if mask.shape[1] > 1:
+            require(t > 2 and size <= 128 and h > 1 and (h == j or j == 1 and rows == t), fault)
+            require(rows >= t and rows % t == 0 and mask.shape == (1, h, rows, slots) and not op.attributes.get("is_causal"), fault)
+            if not behind and mask not in checked:
+                # The language mask may have a sliding window. Every copy must
+                # end at the current word, even on the last pass in the cache.
+                visible = net.value(mask, slots - w)
+                require(visible is not None and slots >= w, fault)
+                copies = visible.reshape(-1, w, slots)
+                require(all(np.array_equal(copy, copies[0]) for copy in copies[1:]), fault)
+                for at, row in enumerate(copies[0], slots - w):
+                    require(row[at] and not row[at + 1:].any(), fault)
+                checked.add(mask)
+            if rows > t:
+                shape = (1, h * (rows // t), t, size)
+                before, after = net.maker.get(id(q)), net.readers[id(op.outputs[0])]
+                require(before and before.kind == "RESHAPE" and before.inputs[0].shape == shape, fault)
+                require(len(after) == 1 and after[0].kind == "RESHAPE" and after[0].outputs[0].shape == shape, fault)
+            per_head = True
+        else:
+            require(mask.shape == (1, 1, rows, slots), fault)
+            if rows < t:
+                require(not op.attributes.get("is_causal"), fault)
+            parts.setdefault((k, t), []).append(rows)
+    split = any(len(rows) > 1 for rows in parts.values())
+    for (_, t), rows in parts.items():
+        expected = [2] * (t // 2) + [1] * (t % 2) if per_head or split else [t]
+        require(rows == expected, fault)
+    # With two products or a short block there may be nothing to split. Old Metal files still say pairs.
+    methods = {"rows"} if per_head else {"pairs"} if split else {"one_operator"}
+    if not per_head and all(t <= 2 for _, t in parts):
+        methods.add("pairs")
+    require(note in {f"{kind} {w - 1} {method}" for method in methods}, fault)
+    return {"kind": kind, "for_each_pass": w - 1, "check": note.split()[-1]}
+
+
+def score_path(signature):
+    """The steps from the output matrix to the scores: every kind that changes a number, with its constants of one value."""
+    made = {t: op for op in signature.graph.operators for t in op.outputs}
+    steps, t = [], signature.outputs["logits"]
+    while op := made.get(t):
+        constants = [x for x in op.inputs if x is not None and x.place]
+        if op.kind == "FULLY_CONNECTED":
+            return [*steps, (op.kind, *sorted(x.place[:2] for x in constants))]
+        if op.kind not in ("RESHAPE", "CONCATENATION", "PADV2", "PAD", "SLICE", "STRIDED_SLICE", "TRANSPOSE"):
+            steps.append((op.kind, *(float(x.values().flat[0]) for x in constants if np.size(x.values()) == 1)))
+        moving = [x for x in op.inputs if x is not None and not x.place]
+        if len(moving) != 1:
+            break
+        t, = moving
+    return steps
+
+
+def compare_notes(old, new, path):
+    from .check_conditions import _open
+
+    g, call, items = new.decoder, _open(new).signature("verify"), notes(new)
+    require(old.activation_note == new.activation_note, "the GPU activation precision differs from OLD")
+    info = draft_info(call, items.get("model_drafts"))
+    require(path != "metal" or info["check"] != "one_operator", "model_drafts disagrees with the Metal form")
+    state = any(k.startswith(("kv_cache_r_", "kv_cache_lr_")) or not new.passes and k.startswith("kv_cache_c_") for k in call.inputs)
     backend = "gpu" if state and "inkling2_loop" not in items else notes(old).get("backend_constraint")
     require(items.get("backend_constraint") == backend, "backend_constraint disagrees with the decoder")
     # Independently of the reader of the proof, which leaves the filling out.
     words, decode, verify = (scores_a_row(x, name) for x, name in ((old.decoder, "decode"), (g, "decode"), (g, "verify")))
     require(decode == verify == (words + 3) // 4 * 4, f"decode and verify need {(words + 3) // 4 * 4} scores a row for {words} words")
-    return w - 1, verify
+    model = _open(new)
+    require(score_path(model.signature("decode")) == score_path(call), "the scores of verify take other steps than those of decode")
+    return info["for_each_pass"], verify
 
 
 def scores_a_row(g, name):

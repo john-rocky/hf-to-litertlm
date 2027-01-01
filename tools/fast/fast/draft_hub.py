@@ -69,6 +69,8 @@ def queries(model):
     maker, stem = model.split("/")
     yield f"filter=base_model:drafter:{model}", 20
     yield f"author={maker}&search={stem}", 50
+    if stem.casefold().startswith(("qwen3", "llama")):
+        yield f"search={stem} eagle3", 30
     for word in ("speculator", "DFlash", "DSpark"):
         yield f"search={stem} {word}", 20
 
@@ -87,6 +89,7 @@ class Card:
     date: str
     gated: bool
     revision: str
+    public: bool = False  # everybody gets it without a login. Only an answer that says so counts
 
     @property
     def maker(self):
@@ -110,19 +113,22 @@ def card(row):
     tags = words(row.get("tags"))
     licences = [t[8:] for t in tags if t.startswith("license:")]
     details = row.get("cardData")
-    licence = licence_of(details) if isinstance(details, dict) else ""
+    sha = row.get("sha")
+    sha = sha if isinstance(sha, str) and re.fullmatch("[0-9a-fA-F]{40}", sha) else ""
+    licence = licence_of(details, f"{HUB.rstrip('/')}/{name}/blob/{sha or 'main'}/") if isinstance(details, dict) else ""
     files = row.get("siblings")
     if isinstance(files, list):
         files = frozenset(words([f.get("rfilename") if isinstance(f, dict) else f for f in files]))
     else:
         files = None
-    downloads, sha = row.get("downloads"), row.get("sha")
+    downloads = row.get("downloads")
     date = str(row.get("createdAt") or row.get("lastModified") or "")[:10]
     return Card(name, tags, files, " ".join((licence or ", ".join(licences)).split()),
                 downloads if type(downloads) is int and downloads >= 0 else None,
                 date if re.fullmatch(r"\d{4}-\d{2}-\d{2}", date) else "unknown date",
                 row.get("gated") in (True, "true", "auto", "manual"),
-                sha if isinstance(sha, str) and re.fullmatch("[0-9a-fA-F]{40}", sha) else "")
+                sha,
+                row.get("private") is False and row.get("gated") is False)
 
 
 def catalogue(model):

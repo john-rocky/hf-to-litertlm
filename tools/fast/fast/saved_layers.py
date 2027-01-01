@@ -2,7 +2,6 @@
 import hashlib
 import json
 import os
-import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 from zipfile import BadZipFile
@@ -12,6 +11,8 @@ from .optional_torch import torch
 
 from . import by_inputs
 from .errors import Unusable
+from .original_side import remember, stamp
+from .publish import is_still, staging_directory
 
 
 def identity(a, original, pieces, head_only):
@@ -30,16 +31,19 @@ class Saved:
     """Only numeric arrays and JSON. An unfinished visit can always be written again."""
 
     def __init__(self, a, original, pieces, head_only):
-        self.path = Path(str(a.new) + ".layers")
         self.state, self.start, self.counts = None, 0, []
         self.original = original
         self.key = identity(a, original, pieces, head_only)
+        self.shared = shared = getattr(a, "original_side", None)
+        self.path = shared / (self.key + ".layers") if shared else Path(str(a.new) + ".layers")
         mark = self.path / "source"
         self.file = self.path / "state"
         if not self.path.exists():
             self.path.mkdir(mode=0o700)
-            mark.write_text(self.key)
-        elif self.path.is_symlink() or not mark.is_file() or mark.read_text() != self.key:
+            with mark.open("x") as stream:
+                stream.write(self.key)
+            remember(shared, mark, mark)
+        elif self.path.is_symlink() or mark.is_symlink() or not mark.is_file() or mark.read_text() != self.key:
             raise Unusable(f"{self.path} already exists and does not match this run. Choose another output name.")
         if os.name == "posix":
             import fcntl
@@ -50,7 +54,23 @@ class Saved:
             except BlockingIOError:
                 self.lock.close()
                 raise Unusable(f"Another run is writing {self.path}.") from None
+        self.mark = mark.lstat()
+        self.record = self.path / "files.json"
+        if self.record.is_symlink():
+            raise Unusable(f"Remove the link at {self.record} before continuing.")
+        self.previous = self.record.lstat() if self.record.exists() else None
+        self.files = {}
+        self.source = stamp(mark)
+        if self.previous:
+            try:
+                record = json.loads(self.record.read_text())
+                if record["source"] != self.source or not isinstance(record["files"], dict):
+                    raise ValueError
+                self.files = record["files"]
+            except (ValueError, KeyError, TypeError):
+                raise Unusable(f"The record of saved layers changed in {self.path}.") from None
         if self.file.exists():
+            self.check(self.file)
             try:
                 with np.load(self.file, allow_pickle=False) as data:
                     self.start = int(data["start"])
@@ -66,16 +86,39 @@ class Saved:
                 raise Unusable(f"Cannot resume from {self.path} ({why}).") from None
             print(f"resume    {self.start} visits already finished in {self.path}", flush=True)
 
+    def check(self, path):
+        current = stamp(path)
+        if path.is_symlink() or current not in self.files.get(path.name, ()):
+            raise Unusable(f"{path} does not belong to these saved layers, so it stays in place.")
+        return current
+
     @contextmanager
     def output(self, target):
-        with tempfile.NamedTemporaryFile(dir=self.path, delete=False) as out:
-            try:
+        with staging_directory(target) as (folder, install):
+            temporary = Path(folder) / "array"
+            with temporary.open("xb") as out:
                 yield out
-                out.close()
-                os.replace(out.name, target)
-            finally:
-                out.close()
-                Path(out.name).unlink(missing_ok=True)
+            old = []
+            if os.path.lexists(target):
+                old.append(self.check(target))
+            # A stop on either side of the move leaves a known file.
+            self.files[target.name] = [*old, remember(self.shared, target, temporary)]
+            with staging_directory(self.record) as (place, save):
+                data = Path(place) / "files"
+                data.write_text(json.dumps({"source": self.source, "files": self.files}))
+                remember(self.shared, self.record, data)
+                if self.previous is None:
+                    save(data)
+                elif is_still(self.previous, self.record):
+                    os.replace(data, self.record)
+                else:
+                    raise Unusable(f"The record of saved layers changed in {self.path}.")
+            self.previous = self.record.lstat()
+            if old:
+                self.check(target)
+                os.replace(temporary, target)
+            else:
+                install(temporary)
 
     def commit(self, layer, reading):
         state = reading.state if layer + 1 < self.original.config.layers + int(reading.head) else []
@@ -88,6 +131,7 @@ class Saved:
             np.save(out, data, allow_pickle=False)
 
     def read(self, name):
+        self.check(self.path / name)
         return np.load(self.path / name, mmap_mode="c", allow_pickle=False)
 
     def matrix(self, name, block):
@@ -109,15 +153,24 @@ class Saved:
         return made
 
     def remove(self):
-        names = {"source", "state", "head.sample", *(f"{i}.peaks" for i in range(self.original.config.layers))}
-        for k in self.original.weights:
-            names.update(k + suffix for suffix in (".codes", ".scales", ".floors", ".sum", ".rows", "_codes", "_scales"))
-            if k.endswith(".expert_up"):
-                names.add(k.removesuffix("up") + "gate_scales")
-        for item in self.path.iterdir():
-            if item.name in names:
-                item.unlink()
-        if os.name == "posix":
-            self.lock.close()
-        if not any(self.path.iterdir()):
+        try:
+            for name in self.files:
+                path = self.path / name
+                if path.parent != self.path or not path.is_file():
+                    continue
+                try:
+                    self.check(path)
+                except Unusable:
+                    continue
+                path.unlink()
+            if self.previous and is_still(self.previous, self.record):
+                self.record.unlink()
+            mark = self.path / "source"
+            if is_still(self.mark, mark):
+                mark.unlink()
             self.path.rmdir()
+        except OSError:
+            print(f"Files left in {self.path} could not be removed safely.", flush=True)
+        finally:
+            if os.name == "posix":
+                self.lock.close()

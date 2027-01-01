@@ -1,7 +1,7 @@
 """What the reader does now. Every line of a test that fails ends with it."""
 import shlex
 
-ISSUE = "if this tool wrote the new one, open an issue with the output of: python fast.py test OLD NEW --json"
+ISSUE = "if this tool wrote the new one, open an issue with the output of: uv run fast.py test OLD NEW --json"
 KEEP = f"keep the old file; {ISSUE}"
 OLD_ANGLES = "`--form rotation.computed` keeps the old way of computing the angles; in this test the new file then gives the same scores as the old one"
 MODEL_ISSUE = "open an issue with the name of the model and the report that --json REPORT writes"
@@ -37,7 +37,7 @@ def for_test(line, gpu_only=False):
     now = line.details.get("now", "")
     if MODEL_ISSUE not in now:
         return line
-    said = now.replace("the report that --json REPORT writes", f"the output of: python fast.py test MODEL NEW{' --gpu' if gpu_only else ''} --json")
+    said = now.replace("the report that --json REPORT writes", f"the output of: uv run fast.py test MODEL NEW{' --gpu' if gpu_only else ''} --json")
     return line._replace(sentence=line.sentence.replace(now, said), details=line.details | {"now": said})
 
 
@@ -46,9 +46,9 @@ def retry_options(a):
     from . import metadata
 
     words = []
-    defaults = {"rounding": "plain", "device": "cpu", "type": metadata.TYPES[0]}
+    defaults = {"rounding": "plain", "device": "auto", "type": metadata.TYPES[0]}
     for name, value in vars(a).items():
-        if name in ("command", "run", "model", "new", "no_test") or value is False or value == defaults.get(name):
+        if name in ("command", "run", "model", "new", "no_test", "type_named", "rounding_named", "sums_first", "original_side", "report", "holds_all") or value is False or value == defaults.get(name):
             continue
         if name == "json":
             value = "RETRY.json"
@@ -70,4 +70,4 @@ def _other_form(line, model, options):
     if model and not options:  # test MODEL FILE has no record of the writer's local paths and options
         return f"repeat the model command with the same options, a new output name and {forms}"
     command = "model MODEL RETRY.litertlm " + shlex.join(options) if model else "file OLD RETRY.litertlm"
-    return f"write a new file with another form of attention. Run python fast.py {command} {forms}"
+    return f"write a new file with another form of attention. Run uv run fast.py {command} {forms}"

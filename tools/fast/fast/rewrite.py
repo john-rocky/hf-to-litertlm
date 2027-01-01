@@ -325,7 +325,7 @@ class Rewrite:
     def facts(self):
         mixed = self.old.section.items.get("products") == "fp16"
         note = "products.fp16 runs the large layer products in 16 bits on a GPU and keeps 32-bit activations." if mixed else precision.fact(self.old.section)
-        found = [other_senses(self.old.container), note, None if self.gpu_only else self._on_a_cpu(), empty_places.unnamed(self.old.container, self.old.decode)]
+        found = [other_senses(self.old.container), note, None if self.gpu_only else self._on_a_cpu() or self._slower_somewhere(), empty_places.unnamed(self.old.container, self.old.decode)]
         if self.old.config.mamba_heads and mamba.prefix_mask(self.old.decode, self.old.config):
             found.append("The old decode reads up to the live end in param_tensor and ignores the mask. The new decode obeys the mask.")
         if self.old.config.token_lift and not self.takes_tokens_now("decode"):
@@ -355,10 +355,16 @@ class Rewrite:
             return None
         text = (
             "On a CPU under Linux, macOS or Android the runtime runs the new file with another library than the old one, because its attention is one "
-            "operator now: its speed there is another, and an answer can differ in a word."
+            f"operator now. There a token costs more as the chat grows; with the old file each one costs as much as {self._full_cache()}, also in a short "
+            "chat. On an Arm processor, as in phones, the new file can still write its replies slower, so time both there. An answer can differ in a word."
         )
         other = self._graph_with([*self.asked_for, PRODUCTS])
         return text if other is None or contract.newer_library(other) else f"{text} --form {PRODUCTS} writes a file that stays with the library of the old one."
+
+    def _full_cache(self):
+        """The length that the older library computes for every token, in words."""
+        cache = self.old.config.cache
+        return f"a full cache of {cache:,} tokens" if contract.opened(cache) == cache else "a full cache of the length that you open it with"
 
     def takes_tokens_now(self, place):
         """Whether a graph that took vectors is to look up its tokens itself."""
@@ -408,10 +414,14 @@ class Rewrite:
         """Nothing is left to do: the old graphs are fast, and none is added."""
         return not self.biases and self.lengths == self.old.lengths and self.is_fast and not any(m.block and m.block == m.shape[1] for m in self.old.matrices.values())
 
-    def _graph_with(self, switches):
+    def _slower_somewhere(self):
+        kind = model_type(self.old.container)
+        return contract.slower_somewhere(self.path, self.runtime, self.form, kind, lambda: self._graph_with(self.asked_for, path=None))
+
+    def _graph_with(self, switches, **other):
         """Build the graph with these switches without running the proof."""
         try:
-            form, _, _ = self._form(switches, self.path, self.runtime)
+            form, _, _ = self._form(switches, other.get("path", self.path), self.runtime)
             return Model(Source(write_graph(self.old.config, without_precision(form), self.old.lengths, self.old.front, self.old.experts)))
         except (Unusable, ValueError):
             return None

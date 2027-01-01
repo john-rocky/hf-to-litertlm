@@ -65,6 +65,10 @@ def draft_setting(path, cpu, wanted):
         controls = {"tokens", "embeddings", "input_pos", "mask", "param_tensor"}
         if model.only_on_a_gpu or any(name not in controls and not name.startswith(("kv_cache_k_", "kv_cache_v_")) for name in inputs):
             raise Unusable("Use a GPU with --drafts because this model keeps state beyond its key and value caches.")
+    if model.drafts.startswith("eagle3 "):
+        from .copy_file import description
+        info = description(path)["drafts"]
+        progress.say(f"EAGLE 3   {info['for_each_pass']} guesses per pass")
     return wanted
 
 
@@ -110,10 +114,10 @@ class Engine:
         self.log.check()
         return reply
 
-    def groups(self, start):
-        for index in range(start, len(self.ready["ready"])):
-            name = self.ready["ready"][index]["id"]
-            progress.part(f"question {index + 1} of {len(self.ready['ready'])}, {name}")
+    def groups(self, start, order=None):
+        plan = self.ready["ready"]
+        for count, index in enumerate((order or range(len(plan)))[start:], start + 1):
+            progress.part(f"question {count} of {len(plan)}, {plan[index]['id']}")
             yield [self.reply(index)]
 
 
@@ -245,6 +249,11 @@ def _read(stream, part):
             if type(starts) is not int or starts < 1:
                 raise _take_away(part, "its start count is invalid")
             continue
+        if rows and set(row) == {"stopped", "of", "why"} and row["stopped"] == len(rows) - 1 and isinstance(row["why"], str):
+            # Recheck the stopping rule against the supplied reference.
+            if stream.read(1):
+                raise _take_away(part, "it has records after the stopping point")
+            break
         check_draft_fields(row, part)
         rows.append(row)
         end += len(line)
@@ -347,7 +356,7 @@ def _worker_rows(stream, path, stamp, pending):
         raise
 
 
-def ask(path, out, sets=DEFAULTS, first=None, cpu=False, threads=8, think=None, tokens=None, template=None, drafts=False, report=None):
+def ask(path, out, sets=DEFAULTS, first=None, cpu=False, threads=8, think=None, tokens=None, template=None, drafts=False, report=None, against=None):
     """Ask the selected questions and give the file its name when all replies are in it."""
     if os.path.basename(out) == "":
         raise Unusable("Give ask a file name for the replies. Leave off the final slash.")
@@ -355,6 +364,12 @@ def ask(path, out, sets=DEFAULTS, first=None, cpu=False, threads=8, think=None, 
     template_text, template_hash = template_of(template)
     part = Path(str(out) + ".part")
     _occupied(out)
+    if against is not None:
+        from .stop_early import Against, order
+
+        if path.suffix != ".litertlm" or path.is_dir():
+            raise Unusable("Use --against with a packaged .litertlm file.")
+        Against(against, sets, first)  # it has to be readable before the model opens
     with ExitStack() as files:
         lines, end, starts = [], 0, 0
         if os.path.lexists(part):
@@ -383,7 +398,8 @@ def ask(path, out, sets=DEFAULTS, first=None, cpu=False, threads=8, think=None, 
             progress.step("the author's weights answer questions on the processor")
         if settings.get("drafts") is None:
             settings.pop("drafts", None)
-        settings |= {"day": date.today().isoformat(), "template": template_hash, "machine": platform.machine(), "system": platform.system(),
+        day = os.environ.get("FAST_ASK_DAY")
+        settings |= {"day": day or date.today().isoformat(), "template": template_hash, "machine": platform.machine(), "system": platform.system(),
                      "sets": sets, "first": first, "think": bool(think), "tokens": tokens, "threads": threads}
         if lines:
             if lines[0]["format"] == PREVIOUS:
@@ -397,18 +413,24 @@ def ask(path, out, sets=DEFAULTS, first=None, cpu=False, threads=8, think=None, 
         crashes, errors = [], []
         while True:
             unchanged(path, stamp)
-            with ExitStack() as attempt, open_worker(settings | {"fixed": fixed, "chat_template": template_text, "think": think}) as worker:
+            with ExitStack() as attempt, open_worker(settings | {"fixed": fixed, "fixed_day": day, "chat_template": template_text, "think": think}) as worker:
                 unchanged(path, stamp)
                 if worker.ready.get("named_channels") and not worker.ready.get("thinking_switch"):
                     from .reply_channels import DEFAULT
                     progress.say(DEFAULT)
                     settings["think"] = None
-                plan = worker.ready["ready"]
+                ready = plan = worker.ready["ready"]
+                places = None
+                if against is not None:
+                    places, watch = order(ready), Against(against, sets, first)
+                    plan = [ready[i] for i in places]
                 header = settings | {key: worker.ready[key] for key in ("dated", "questions_sha256")} | {"gpu": worker.gpu}
                 if "set_sha256" in worker.ready:
                     header["set_sha256"] = worker.ready["set_sha256"]
                 if "embedded_template" in worker.ready:
                     header["embedded_template"] = worker.ready["embedded_template"]
+                if against is not None:
+                    watch.check(header, plan)
                 add_digests = bool(lines) and "set_sha256" in header and "set_sha256" not in lines[0]
                 update_mode = bool(lines) and ("drafts" in header) != ("drafts" in lines[0])
                 if lines:
@@ -418,7 +440,7 @@ def ask(path, out, sets=DEFAULTS, first=None, cpu=False, threads=8, think=None, 
                     if "embedded_template" in lines[0] and "embedded_template" not in header:
                         raise _take_away(part, "the run differs in embedded_template")
                 rows, ended, changed = _resume(lines, plan, part)
-                header["prompts_sha256"] = digest(plan)
+                header["prompts_sha256"] = digest(ready)
                 if lines:
                     if "prompts_sha256" not in lines[0]:
                         lines[0]["prompts_sha256"] = header["prompts_sha256"]
@@ -453,9 +475,10 @@ def ask(path, out, sets=DEFAULTS, first=None, cpu=False, threads=8, think=None, 
                 if pending:
                     # Keep the count until a reply is ready.
                     _save(stream, {"starting": starts})
+                why = next(filter(None, map(watch.sees, rows)), None) if against is not None else None
                 if rows and not crashes and not ended:
                     progress.say(f"resuming  {part} after {len(rows)} of {len(plan)} questions")
-                for group in worker.groups(len(rows)):
+                for group in () if why else worker.groups(len(rows), places) if places else worker.groups(len(rows)):
                     for reply in group:
                         question = plan[len(rows)]
                         if reply is None and question["set"] in CHATS:
@@ -480,14 +503,31 @@ def ask(path, out, sets=DEFAULTS, first=None, cpu=False, threads=8, think=None, 
                             progress.say(f"broken    the runtime could not answer {question['id']}")
                         else:
                             errors.clear()
-                    if len(errors) == BREAKS:
+                        why = against is not None and watch.sees(row)
+                    if len(errors) == BREAKS and not day:
                         raise Unusable(f"Run ask again to go on after errors on {', '.join(errors)}.")
+                    broken = sum("error" in row for row in rows) if day else 0
+                    if broken > max(BREAKS, len(plan) // 100):
+                        if against is None:
+                            raise Unusable(f"The runtime failed on {broken} of {len(rows)} replies.")
+                        why = why or f"The runtime failed on {broken} of {len(rows)} replies"
                     if group[-1] is None:
                         crashes.append(question["id"])
                         progress.say(f"broken    the runtime stopped while answering {question['id']}")
                         break
+                    if why:
+                        break
                 if not pending:
                     end = stream.tell()
+            if why and len(rows) < len(plan):
+                if pending:  # the saved replies already said so
+                    stream.seek(end)
+                    stream.truncate()
+                last = {"stopped": len(rows), "of": len(plan), "why": why}
+                _save(stream, last)
+                if report is not None:
+                    report.update(last)
+                return rows
             if len(crashes) == BREAKS:
                 raise Unusable(f"Run ask again to go on after the runtime stopped on {', '.join(crashes)}.")
             if len(rows) == len(plan):
@@ -520,6 +560,8 @@ def add_ask_command(parsers):
     p.add_argument("--cpu", action="store_true", help="use CPU for packaged files (default GPU). Original weights always use CPU")
     p.add_argument("--drafts", action="store_true",
                    help="enable copying or the draft model in a packaged file. A model with state beyond its key and value caches needs a GPU")
+    p.add_argument("--against", metavar="REFERENCE", help="replies of another file to the same sets. Ask the calculations with three digits first, and stop as soon as "
+                   "compare would say BELOW whatever the other replies are")
     p.add_argument("--template", metavar="FILE", help="use this Jinja template. For chats it must accept alternating user and assistant messages")
     add_threads(p, "asking on a CPU")
     p.add_argument("--think", nargs="?", const="on", choices=("on", "off"),
@@ -556,7 +598,7 @@ def _run(a):
     print(f"questions {sum(sizes.values())} ({counts}), requested token cap {limits}", flush=True)
     think = {"on": True, "off": False}.get(a.think, a.think)
     report = {}
-    rows = ask(a.file, a.replies, sets, a.first, a.cpu, a.threads, think, a.tokens, a.template, a.drafts, report)
+    rows = ask(a.file, a.replies, sets, a.first, a.cpu, a.threads, think, a.tokens, a.template, a.drafts, report, getattr(a, "against", None))
     print(BROKEN_WORDS)
     for name in sets:
         found = [row for row in rows if row["set"] == name]
@@ -572,8 +614,11 @@ def _run(a):
               f"{sum(row['cut'] for row in found)} cut, {sum(row['broken'] for row in found)} broken{rate}")
     if out:
         save_report(out, report, a.replies)
+    if "stopped" in report:
+        print(f"stopped   after {report['stopped']} of {report['of']} questions. {report['why']}\nwritten   {a.replies}")
+        return 0
     if report:
         print(*report["coverage"]["lines"], sep="\n")
     print(f"written   {a.replies}")
-    print(f"compare   python fast.py compare REFERENCE {quoted(a.replies)}")
+    print(f"compare   uv run fast.py compare REFERENCE {quoted(a.replies)}")
     return 0

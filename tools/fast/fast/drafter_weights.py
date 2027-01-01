@@ -6,6 +6,7 @@ state of the draft model is spread by the same R:
     draft.embed              Spark's own input table is spread like the language model's table, which the other block drafts share
     draft.fc                 reads the results of some layers of the language model side by side, each of them spread. It makes a row in the draft model's own coordinates
     draft.lifts              multiplies the taps by the factors taken out of draft.fc
+    draft.mask               the vector of the rows that hold no token yet, where it is another one than in the language model's table
     draft.kv                 the keys and values of all its layers for a token of the text, out of that row: first the keys of all layers, then the values
     q, k, v, head_gate,      W' = W diag(gain / mean) R, as in the language model itself. The norms in front keep one number, the mean.
     gate, up                 Spark's head_gate keeps its small matrix in float.
@@ -141,6 +142,9 @@ def matrices(checkpoint, pool, groups=1, turned=False, last_gain=None):
     """{name in the graph: Matrix}. `turned`: the hidden state of the language model is spread in its file, over `groups` groups of channels. `last_gain`: the gain of its last norm, divided
     by its mean, where the output matrix holds it."""
     d = checkpoint.drafter
+    if d.kind == "eagle3":
+        from .eagle_weights import rounded
+        return rounded(checkpoint, pool, groups, turned)
     c, found = d.config, {}
     few = lambda w, least=LEAST_BLOCK_SCALE: Rounded(w, 4, pool, 0 if turned or w.shape[1] % 32 else 32, "error", least)  # 0 = one scale for a row
     fine = lambda w: Rounded(w, 8, pool, least=LEAST_BLOCK_SCALE)
@@ -168,6 +172,9 @@ def matrices(checkpoint, pool, groups=1, turned=False, last_gain=None):
     gain, mean = by_mean(checkpoint, "context_norm")
     found["draft.context_norm"] = Numbers(np.full(c.hidden, mean))
     found["draft.kv"] = fine(Below([checkpoint(f"{i}.{role}") for role in "kv" for i in range(c.layers)], gain))
+    if d.own_mask:  # in the units of the table in the file, whose rows go through the same factor
+        row = checkpoint.table().rows(d.mask, 1)
+        found["draft.mask"] = Numbers((spread.spread(row, groups) if turned else row) / np.float32(d.table_scale))
     if c.qkv_bias:
         found["draft.kv_bias"] = Numbers(np.concatenate([checkpoint.row(f"{i}.{role}_bias") for role in "kv" for i in range(c.layers)]))
     if not d.spark:
@@ -185,6 +192,8 @@ def matrices(checkpoint, pool, groups=1, turned=False, last_gain=None):
         found |= {f"d{i}.{role}": few(writes(f"{i}.{role}"), 0) for role in ("o", "down")}
         if not d.spark:
             found |= {f"d{i}.{role}": Numbers(checkpoint.row(f"{i}.{role}")) for role in ("qn", "kn")}
+        if c.sinks:
+            found[f"d{i}.sinks"] = Numbers(checkpoint.row(f"{i}.sinks"))
         if c.qkv_bias:
             for role in "qkvo":
                 bias = checkpoint.row(f"{i}.{role}_bias")
@@ -220,6 +229,8 @@ def multipliers(d):
     """Only the projections added to a residual carry the state divisor."""
     if d.kind == "look_ahead":
         return {"look." + role: 1 / d.state for role in ("o", "down")}
+    if d.kind == "eagle3":
+        return {"draft.fc": 1 / d.state, "d0.o": d.inner / d.state, "d0.down": d.inner / d.state}
     roles = dict(o=d.inner / d.state, down=d.inner / d.state)
     if d.config.qkv_bias:
         roles["o_bias"] = 1 / d.state

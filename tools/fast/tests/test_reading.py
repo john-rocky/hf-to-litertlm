@@ -679,7 +679,7 @@ with whole_or_none(sys.argv[1]) as out:
         for more in (["--cpu"], ["--plain"], ["--original", str(original)]):  # through the command itself, where other options have the same names
             done = subprocess.run([sys.executable, "-B", str(HERE.parent / "fast.py"), "read", str(new), str(text), str(named), *more, "--threads", "2"], capture_output=True, text=True)
             self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
-            self.assertIn(f"python fast.py compare REFERENCE '{named}'", done.stdout)
+            self.assertIn(f"uv run fast.py compare REFERENCE '{named}'", done.stdout)
             named.unlink()
         self.assertEqual(next_steps.quoted("-out.json"), "./-out.json")
         first = reading.identity(find_model(str(original)))

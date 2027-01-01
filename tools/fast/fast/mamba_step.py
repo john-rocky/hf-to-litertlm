@@ -39,6 +39,54 @@ def joined_input(call, x, name, last):
     return [None if last and i == 0 else g.slice(row, [0, 0, sum(widths[:i])], [1, call.t, n]) for i, n in enumerate(widths)]
 
 
+def projections(call, index, x, last):
+    """The gate, the channels of the convolution and the time steps of the rows of x."""
+    g, c, name = call.g, call.c, f"{index}."
+    h, width = c.mamba_heads, c.mamba_heads * c.mamba_width
+    if c.blocks and call.form.mamba_input == "joined":
+        return joined_input(call, x, name, last)
+    if c.blocks:
+        z = None if last else call.linear(x, name + "z", width)
+        channels = call.linear(x, name + "channels", c.channels)
+        return z, channels, call.linear(x, name + "dt", h)
+    return split(g, call.linear(x, name + "mamba", width + c.channels + h), [width, c.channels, h])
+
+
+def time_step(g, c, name, time):
+    """log(1 + exp(time + bias)), head by head."""
+    time = g.add(time, g.weight(name + "dt_bias", [c.mamba_heads]))
+    safe = g.op(OP.MINIMUM, [time, g.number(80)], g.shapes[time])
+    dt = g.each(OP.LOG, g.add(g.each(OP.EXP, safe), g.number(1)))
+    if c.blocks:
+        # Softplus is at least its input. Above the cap they agree to float32 precision.
+        return g.op(OP.MAXIMUM, [time, dt], g.shapes[time])
+    large = g.op(OP.GREATER, [time, g.number(20)], g.shapes[time], BOOL)
+    return g.select(large, time, dt)
+
+
+def recurrence(g, inputs, previous):
+    """gated_delta_update on q, k, v, the step, the fade and the matrices. Returns the answers and the new matrices."""
+    y = g.op(OP.CUSTOM, [*inputs, previous], g.shapes[inputs[2]])
+    op = g.sub.operators[-1]
+    g.model.schema.operatorCodes[op.opcodeIndex].customCode = b"gated_delta_update"
+    op.customOptions = np.frombuffer(bytes(flexbuffers.Dumps(gated_delta.PLAIN)), "u1")
+    new = g.tensor(g.shapes[previous])
+    op.outputs.append(new)
+    return y, new
+
+
+def gated(call, name, y, z):
+    """The gate and the norm behind the recurrence, on [1, T, width]."""
+    g, c = call.g, call.c
+    _, t, width = g.shapes[y]
+    y = g.multiply(y, activated(g, z, "silu"))
+    if c.blocks and c.groups > 1:
+        grouped = g.reshape(y, [1, t, c.groups, width // c.groups])
+        unit = rms_norm(g, grouped, g.constant(np.ones(width // c.groups), [width // c.groups]), c)
+        return g.multiply(g.reshape(unit, g.shapes[y]), g.weight(name + "out_norm", [width]))
+    return rms_norm(g, y, g.weight(name + "out_norm", [width]), c) if c.mamba_norm else y
+
+
 def layer(call, index, x, last):
     g, c, t = call.g, call.c, call.t
     name, h, d, s = f"{index}.", c.mamba_heads, c.mamba_width, c.state_size
@@ -48,15 +96,7 @@ def layer(call, index, x, last):
         call.real = convolutions.real_tokens(g, call.mask, t) if t > 1 else (None, None)
     up, down = call.scales
     mask, count = call.real
-    if c.blocks and call.form.mamba_input == "joined":
-        z, channels, time = joined_input(call, x, name, last)
-    elif c.blocks:
-        z = None if last else call.linear(x, name + "z", h * d)
-        channels = call.linear(x, name + "channels", c.channels)
-        time = call.linear(x, name + "dt", h)
-    else:
-        row = call.linear(x, name + "mamba", h * d + c.channels + h)
-        z, channels, time = split(g, row, [h * d, c.channels, h])
+    z, channels, time = projections(call, index, x, last)
     mixed, new = convolve(g, channels, call.port(conv, [1, 3, c.channels]), name, count)
     call.result(conv, new)
 
@@ -69,15 +109,7 @@ def layer(call, index, x, last):
             return g.reshape(a, [1, shape[0], 1, *shape[1:]])
         return g.transpose(g.reshape(a, [1, t, *shape]), [0, 2, 1, *range(3, len(shape) + 2)])
 
-    time = g.add(time, g.weight(name + "dt_bias", [h]))
-    safe = g.op(OP.MINIMUM, [time, g.number(80)], g.shapes[time])
-    dt = g.each(OP.LOG, g.add(g.each(OP.EXP, safe), g.number(1)))
-    if c.blocks:
-        # Softplus is at least its input. Above the cap they agree to float32 precision.
-        dt = g.op(OP.MAXIMUM, [time, dt], g.shapes[time])
-    else:
-        large = g.op(OP.GREATER, [time, g.number(20)], g.shapes[time], BOOL)
-        dt = g.select(large, time, dt)
+    dt = time_step(g, c, name, time)
     if mask is not None:
         dt = g.multiply(dt, mask)
     short = call.short
@@ -111,26 +143,14 @@ def layer(call, index, x, last):
         values = heads(u, [h, d])
         v = g.multiply(values, up)
     previous = call.port(state, [1, h, s, d])
-    y = g.op(OP.CUSTOM, [q, k, v, take, fade, previous], g.shapes[v])
-    op = g.sub.operators[-1]
-    g.model.schema.operatorCodes[op.opcodeIndex].customCode = b"gated_delta_update"
-    op.customOptions = np.frombuffer(bytes(flexbuffers.Dumps(gated_delta.PLAIN)), "u1")
-    new = g.tensor(g.shapes[previous])
-    op.outputs.append(new)
+    y, new = recurrence(g, [q, k, v, take, fade], previous)
     call.result(state, new)
     if last:
         return
     y = g.add(y, g.multiply(values, g.weight(name + "skip", [1, h, 1, 1])))
     if t > 1:
         y = g.transpose(y, [0, 2, 1, 3])
-    y = g.reshape(y, g.shapes[z])
-    y = g.multiply(y, activated(g, z, "silu"))
-    if c.blocks and c.groups > 1:
-        width = h * d // c.groups
-        grouped = g.reshape(y, [1, t, c.groups, width])
-        unit = rms_norm(g, grouped, g.constant(np.ones(width), [width]), c)
-        return g.multiply(g.reshape(unit, g.shapes[y]), g.weight(name + "out_norm", [h*d]))
-    return rms_norm(g, y, g.weight(name + "out_norm", [h*d]), c) if c.mamba_norm else y
+    return gated(call, name, g.reshape(y, g.shapes[z]), z)
 
 
 def rounded_step(x):

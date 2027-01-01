@@ -1,10 +1,24 @@
 """The mixture of experts, with either the stored numbers or low-rank stand-ins."""
+from contextlib import contextmanager
+from contextvars import ContextVar
+
 import numpy as np
 
 from .errors import Refused
 from .reference import ACTIVATIONS
 
 MOE = "custom operator moe"
+_pool = ContextVar("experts", default=None)
+
+
+@contextmanager
+def side_by_side(pool):
+    """Within this block the experts of a call are unpacked by the threads of `pool`."""
+    token = _pool.set(pool)
+    try:
+        yield
+    finally:
+        _pool.reset(token)
 
 
 def options(a):
@@ -89,11 +103,20 @@ class Projection:
 def product(codes, scales, x, ids):
     if isinstance(codes, Projection):
         return codes.apply(x, ids, scales)
-    return np.stack([rows(codes, scales, int(i), row[None])[0] for i, row in zip(ids, x, strict=True)])
+    # Unpack each expert once, however many tokens chose it. NumPy has no fast product for 16 bits and adds up in 32 itself.
+    wide = "f4" if x.dtype == np.float16 else x.dtype
+    out = np.empty((len(ids), len(codes)), x.dtype)
+    warnings = np.geterr()  # a thread starts with its own
 
+    def answer(i):
+        at = np.flatnonzero(ids == i)
+        with np.errstate(**warnings):
+            out[at] = x[at].astype(wide) @ unpack(codes, scales, int(i), x).astype(wide).T
 
-def rows(codes, scales, expert, x):
-    return x @ unpack(codes, scales, expert, x).T
+    pool = _pool.get()
+    for _ in (pool.map if pool else map)(answer, np.unique(ids)):
+        pass
+    return out
 
 
 def unpack(codes, scales, expert, x):

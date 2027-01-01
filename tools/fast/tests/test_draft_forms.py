@@ -258,20 +258,56 @@ class DraftForms(DraftCase):
             head = next(t for t in sub.tensors if t.name == b"head")
             self.assertEqual(decoder.place(table), decoder.place(head))
 
-    def test_dflash_with_six_drafts_uses_pairs_for_metal(self):
+    def test_dflash_with_six_drafts_uses_rows_for_metal(self):
         drafter = drafter_at(self.work, "full-dflash", "dflash")
         output, report, done = self.write(self.old, drafter, "--drafts", 6, "--path", "metal", "--no-test")
         self.check_results(report, done, None)
         self.assertEqual(report["meant_for"], {"path": "metal", "oldest_runtime": "0.21.0"})
         self.assertEqual(report["drafts"], {
             "kind": "dflash", "for_each_pass": 6, "layers": 2, "reads_layers": [1], "tokens_known": VOCAB,
-            "check": "pairs", "table_scale": 1.0, "head_scale": 1.0, "spread": False,
+            "check": "rows", "table_scale": 1.0, "head_scale": 1.0, "spread": False,
         })
         graph = File(output).decoder
         sub = graph.subgraph("verify")
-        rows = [sub.tensors[op.inputs[0]].shape[-2] for op in sub.operators if graph.name(op) == "odml.sdpa_transposed"]
-        self.assertIn(2, rows)
-        self.assertLessEqual(max(rows), 2)
+        ops = [op for op in sub.operators if graph.name(op) == "odml.sdpa_transposed"]
+        self.assertEqual(len(ops), 6)
+        for op, slots in zip(ops, [80] * 4 + [88] * 2, strict=True):
+            self.assertEqual(tuple(sub.tensors[op.inputs[0]].shape), (1, 2, 14, 16))
+            self.assertEqual(tuple(sub.tensors[op.inputs[3]].shape), (1, 2, 14, slots))
+
+    def test_replacing_drafts(self):
+        import json
+        from unittest.mock import patch
+        from fast.check import test_report
+        from fast.check_file import Line
+        from tests.draft_fixture import command, draft
+
+        drafter = drafter_at(self.work, "dflash", "dflash")
+        old = self.old
+        for method, path in (("pairs", "metal"), ("rows", "webgpu"), ("pairs", "metal")):
+            name = self.work / f"{old.stem}-{method}.litertlm"
+            self.ended(draft(self.work, old, drafter, name, "--drafts", 6, "--path", path, "--form", f"verify:attention.{method}", "--no-test"), 0)
+            graph = File(name).decoder
+            sub = graph.subgraph("verify")
+            rows = [sub.tensors[op.inputs[0]].shape[-2] for op in sub.operators if graph.name(op) == "odml.sdpa_transposed"]
+            self.assertEqual(rows, ([2, 2, 2, 1] if method == "pairs" else [14]) * 6)
+            look = command(self.work, "look", name, "--json")
+            self.ended(look, 0)
+            self.assertEqual(json.loads(look.stdout)["drafts"]["check"], method)
+            self.ended(command(self.work, "file", name, self.work / f"copy-{name.name}", "--no-test", "--threads", 1), 0)
+            # Random weights cannot answer the questions. Exercise the independent file comparison.
+            with patch("fast.check._answer_lines", return_value=[]), patch("fast.check_drafts.cpu_replies", return_value=Line(True, "answers")):
+                report = test_report(str(old), str(name), threads=1, no_gpu=True, tell=lambda text: None)
+            self.assertTrue(report["passed"], report)
+            self.assertIn("numbers", [line["name"] for line in report["checks"]])
+            old = name
+        # Another kind in the place of these drafts, and then the comparison with the file that had them.
+        name = self.work / "copied.litertlm"
+        self.ended(draft(self.work, old, "copy", name, "--drafts", 3, "--no-test"), 0)
+        with patch("fast.check_drafts.cpu_replies", return_value=Line(True, "answers")):
+            report = test_report(str(old), str(name), threads=1, no_gpu=True, tell=lambda text: None)
+        self.assertTrue(report["passed"], report)
+        self.assertIn("proof", [line["name"] for line in report["checks"]])
 
     def test_granite_and_a_dflash_with_its_own_table_and_short_list(self):
         original = original_at(self.work, "scaled-language", "granite")

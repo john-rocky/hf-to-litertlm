@@ -140,7 +140,7 @@ def readers(graph, sub, i):
     # The look-ahead layer reads candidates from the very head that scored
     # the verifier tokens. Both uses must undo the product's lift.
     if len({name for name, _ in found}) != 1:
-        if not (sub.name == b"verify" and sub.tensors[i].name == b"head" and found[0][0] == PRODUCT
+        if not (sub.name in (b"decode", b"verify") and sub.tensors[i].name == b"head" and found[0][0] == PRODUCT
                 and any(t.name == b"look.h" for t in sub.tensors)):
             raise Unsafe("Two kinds of operators read the same matrix with small scales.")
         for kind, op in found:

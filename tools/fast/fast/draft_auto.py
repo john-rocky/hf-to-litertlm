@@ -3,7 +3,7 @@ import json
 from copy import copy
 from pathlib import Path
 
-from . import draft_hub, draft_search, origin, read_lm
+from . import eagle_settings, draft_hub, draft_search, origin, read_lm
 from .check_draft_source import check_ports
 from .errors import Refused, Unusable
 from .next_steps import quoted
@@ -53,7 +53,7 @@ def supplied(author):
 def original(a, box):
     named = origin.named_model(box.system)
     if not named or not draft_hub.repository(named[0]):
-        named = reported(a.old)
+        named = reported(getattr(a, "previous", {}).get("path", a.old))
         if named and not a.author:
             a.author = "@".join(filter(None, named))
             return named
@@ -68,13 +68,15 @@ def original(a, box):
 
 
 def command(a, draft="DRAFTER"):
-    words = ["python fast.py draft", quoted(a.old), quoted(draft), quoted(a.new or "NEW.litertlm")]
+    words = ["uv run fast.py draft", quoted(getattr(a, "previous", {}).get("path", a.old)), quoted(draft), quoted(a.new or "NEW.litertlm")]
     if a.author:
         words += ["--original", quoted(a.author)]
     if a.drafts:
         words += ["--drafts", str(a.drafts)]
     if getattr(a, "inkling_embedding_norm", False):
         words.append("--inkling-embedding-norm")
+    for key, value in eagle_settings.options(a).items():
+        words += ["--" + key.replace("_", "-"), quoted(str(value))]
     return " ".join(words)
 
 
@@ -99,24 +101,30 @@ def listing(model, base, rows):
         print(f"{item.name} | {row.kind} | {maker} | {details(row, base)} | {count} downloads | {item.date} | {verdict}")
 
 
+def language_of(old, box):
+    """(the settings of the language model in a file, whether that file holds all that its drafts need)"""
+    from .check_file import File
+
+    if any("inkling2_loop" in s.items for s in box.sections):
+        from .inkling_draft_file import Language
+
+        return Language(File(old)).config, True
+    if any("model_passes" in s.items for s in box.sections):
+        from .pass_file import Language
+
+        return Language(File(old)).config, False
+    return read_lm.read(box, for_draft=True).config, False
+
+
 def choose(a, box, default, report):
     a = copy(a)
     try:
         model, revision = original(a, box)
-        if any("inkling2_loop" in s.items for s in box.sections):
-            from .check_file import File
-            from .inkling_draft_file import Language
-
-            language = Language(File(a.old)).config
+        language, whole = language_of(a.old, box)
+        if whole:
             a.author = None  # The name identifies the search. Inkling reads all target weights from OLD.
-        elif any("model_passes" in s.items for s in box.sections):
-            from .check_file import File
-            from .pass_file import Language
-
-            language = Language(File(a.old)).config
-        else:
-            language = read_lm.read(box, for_draft=True).config
-        base, rows = draft_search.search(model, revision, language, a.drafts, default)
+        options = eagle_settings.options(a)
+        base, rows = draft_search.search(model, revision, language, a.drafts, default, **({"options": options} if options else {}))
     except Unusable as why:
         raise Unusable(f"{why}\n{command(a)}") from None
 

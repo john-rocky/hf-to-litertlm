@@ -272,6 +272,16 @@ class DraftFormats(Folder):
                 self.read(SECTIONS | dict(transformer_layer_config=layers | dict(rope_parameters=dict(mrope_section=sections))), C)
         with self.assertRaisesRegex(Refused, "mrope_section"):
             self.read(SECTIONS, replace(C, places=(3, 3, 2)))
+        # Qwen3-VL spreads the axes over the pairs. With one position on all three the turns are the same.
+        rope = layers["rope_parameters"]
+        woven = SECTIONS | dict(transformer_layer_config=layers | dict(rope_parameters=rope | dict(mrope_interleaved=True)))
+        self.assertEqual(self.read(woven, C), self.read(SECTIONS, C))
+        with self.assertRaisesRegex(Refused, "mrope_section"):
+            self.read(woven, replace(C, places=(3, 3, 2)))
+        for wrong in (dict(mrope_interleaved=1), dict(mrope_interleaved=True, mrope_section=None)):
+            values = {k: v for k, v in (rope | wrong).items() if v is not None}
+            with self.subTest(wrong=wrong), self.assertRaisesRegex(Refused, "mrope_interleaved"):
+                self.read(SECTIONS | dict(transformer_layer_config=layers | dict(rope_parameters=values)), C)
 
     def test_incomplete_or_contradictory_settings(self):
         for data, key in (

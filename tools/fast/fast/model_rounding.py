@@ -4,7 +4,7 @@ from pathlib import Path
 
 import numpy as np
 
-from . import hf_config, long_outputs, progress
+from . import device_choice, hf_config, long_outputs, origin, progress
 from .by_inputs import AT_ONCE, need_room, rounded_by_inputs
 from .check_template import tokens_of
 from .errors import Unusable
@@ -160,6 +160,32 @@ class Rounding:
                     made[name].energy = energy
         return made
 
+    def on_device(self, original, pool, reader, head_only):
+        """None if the tool chose a GPU that is too small. Then the processor reads the text."""
+        from .device import TooLittle, convert, memory_failure
+
+        before = origin.reading_words(self.a)
+        try:
+            made, self.saved = convert(self, original, pool, reader, head_only, progress.part)
+            return made
+        except (TooLittle, RuntimeError, MemoryError) as why:
+            if not memory_failure(why) or not device_choice.processor(self.a, "the GPU has too little free memory."):
+                raise
+            self.timings.clear()
+            self.counts.clear()
+            if self.balance:
+                from .kv_balance import Balance
+
+                self.balance = Balance(original)
+            if self.trial:
+                self.trial = Trial(self.pieces)
+        if head_only:
+            self.a.mixed_device = before[1] + "+cpu"
+            self.a.origin["made_with"] += f" (layers on {before[1]}, output on cpu)"
+        else:
+            origin.read_elsewhere(self.a, before)
+        need_room(self.a, original, self.pieces, AT_ONCE, head_only=head_only)
+
     def matrices(self, original, pool, reader=None):
         if self.made is not None:
             # A second writer has a new pool for the matrices rounded on demand.
@@ -183,7 +209,7 @@ class Rounding:
         if taken and taken["head"] is not None:
             self.made = taken
             return taken
-        tensors = getattr(self.a, "device", "cpu") != "cpu" or getattr(self.a, "torch_cpu", False)
+        made, tensors = None, getattr(self.a, "device", "cpu") != "cpu" or getattr(self.a, "torch_cpu", False)
         eight = getattr(self.a, "bits", 4) == 8
         if not eight:
             need_room(self.a, original, self.pieces, 1 if tensors else AT_ONCE, head_only=bool(taken))
@@ -193,10 +219,8 @@ class Rounding:
                 self.made = self.eight_by_text(original, pool)
                 return self.made
             if tensors:
-                from .device import convert
-
-                made, self.saved = convert(self, original, pool, reader, bool(taken), progress.part)
-            else:
+                made = self.on_device(original, pool, reader, bool(taken))
+            if made is None:
                 made = rounded_by_inputs(original, self.pieces, pool, Path(self.a.new).parent, progress.part,
                                          self.a.scales, self.a.table, self.timings, self.a.threads, reader, self.a.output_bits, self.counts, head_only=bool(taken),
                                          eight=self.eight, coarse=self.coarse, blocks=self.blocks, balance=self.balance,
@@ -205,6 +229,8 @@ class Rounding:
         except MemoryError:
             raise Unusable("There is too little memory for rounding by text. Try fewer threads or --rounding plain.") from None
         except RuntimeError as why:
+            if "out of memory" in str(why):
+                raise Unusable("The GPU ran out of memory. Close other programs, or repeat the command with --room and fewer GB, or with --device cpu.") from None
             if "new thread" not in str(why):
                 raise
             raise Unusable("The system does not allow so many threads. Take fewer with --threads.") from None

@@ -9,7 +9,7 @@ FORM = "tokenizer.line_ends"
 LINE = "<0x0A>"
 WHAT = ('Keeping line ends before an emoji prevents “INTERNAL: Stable text shrunk compared to released.” '
         'The text of a finished reply stays the same. Only broken letters beside a line end can look different.')
-HOW = f"To fix only the tokenizer, run python fast.py file OLD.litertlm NEW.litertlm --form {FORM}"
+HOW = f"To fix only the tokenizer, run uv run fast.py file OLD.litertlm NEW.litertlm --form {FORM}"
 
 
 def entries(tokenizer):

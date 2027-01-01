@@ -212,7 +212,7 @@ class Stored(unittest.TestCase):
         result = SimpleNamespace(name="out")
         op = SimpleNamespace(kind="gated_delta_update", inputs=[None]*5+[state], outputs=[None, result], attributes=dict(mode=42))
         s = SimpleNamespace(name="decode", graph=SimpleNamespace(operators=[op]), inputs={state.name: state}, outputs={state.name: result})
-        memory = Memory({}, looped=True)
+        memory = Memory({}, alone=True)
         memory.check(s)
         with patch.object(s, "outputs", {state.name: SimpleNamespace(name="other")}):
             with self.assertRaisesRegex(Refused, "no unique owner"):

@@ -48,6 +48,8 @@ class Kernels(DraftCase):
         for kind, folder in (("dspark", drafter_at(self.folder, "dspark")), ("dflash", drafter_at(self.folder, "dflash", "dflash")), ("dflash2", self.dflash2())):
             made[kind] = self.work / f"{kind}.litertlm"
             self.ended(draft(self.work, self.old, folder, made[kind], "--no-test"), 0)
+        made["rows"] = self.work / "rows.litertlm"
+        self.ended(draft(self.work, self.old, self.folder / "dflash", made["rows"], "--path", "metal", "--no-test"), 0)
         parent = self.work / "parent"
         parent.mkdir()
         checkpoint(parent)

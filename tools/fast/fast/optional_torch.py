@@ -5,9 +5,7 @@ from .errors import Unusable
 
 try:
     import torch
-except ModuleNotFoundError as error:
-    if error.name != "torch":
-        raise
+except (ImportError, OSError, RuntimeError, AttributeError):
     torch = None
 
 

@@ -209,11 +209,10 @@ def _steps(graph, inputs, weights, kernels, watch, keep, body, half_width, copie
             product = yield x[1], x[0].reshape(-1, x[1].shape[1])
             out = fully_connected(o, *x, product=product)
             del product
+        elif kernels and o.kind in kernels:
+            out = kernels[o.kind](o, x)
         elif o.body is not None:
-            if kernels and o.kind in kernels:
-                out = kernels[o.kind](o, x)
-            else:
-                out = run(graph.model.graph(o.body), x, weights, kernels, body=True, single=single, count=count)
+            out = run(graph.model.graph(o.body), x, weights, kernels, body=True, single=single, count=count)
         elif o.kind in COMPUTE:
             try:
                 out = (COPIED if id(o) in copied else COMPUTE)[o.kind](o, *x)

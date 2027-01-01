@@ -1,4 +1,5 @@
 """Keep calibration rows, prompt examples and short vocabulary rows separate."""
+import json
 import unittest
 from contextlib import nullcontext
 from dataclasses import replace
@@ -37,8 +38,11 @@ class Tables(unittest.TestCase):
         old = SimpleNamespace(container=container, config=SimpleNamespace(vocab=128))
         with (patch.object(small_table.check_template, "small_model", return_value=nullcontext(None)),
               patch.object(small_table.text_inputs, "sample_talks", return_value=["a", "b"]),
-              patch.object(small_table, "in_own_process", return_value=(lists, None))):
-            return small_table.tokenize(old, texts) if texts else small_table.sample(old, 1, 4)
+              patch.object(small_table, "in_own_process", return_value=(lists, None)) as asked):
+            try:
+                return small_table.tokenize(old, texts) if texts else small_table.sample(old, 1, 4)
+            finally:
+                self.assertEqual(json.loads(asked.call_args.kwargs["data"]), texts or ["a", "b"])
 
     def test_examples_are_separate(self):
         texts = list(draft_samples.TEXTS.values())

@@ -39,7 +39,7 @@ class Language(Whole):
             only = "Copy" if self.copy else "A draft for a model with experts"
             now = (f"{only} needs prompts of token numbers, and this table cannot serve them. Use a trained draft model." if self.copy and not self.old.experts else
                    f"{only} needs a text-only file without such rows." if self.old.experts else
-                   f"First run `python fast.py file OLD BASE.litertlm --form {FORM}`, then give BASE.litertlm to draft.")
+                   f"First run `uv run fast.py file OLD BASE.litertlm --form {FORM}`, then give BASE.litertlm to draft.")
             raise Refused(f"The token table has {rows:,} {'row' if rows == 1 else 'rows'} with nonzero codes and a scale below the GPU rewrite's 2^-14 cutoff. {now}")
 
     def _kept(self):

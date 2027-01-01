@@ -58,7 +58,7 @@ class Calls(Folder):
     def packed(self, *names):
         path = self.folder / "4.litertlm"
         code, told = run_model(self.folder, path, "--bits", 4, "--context", 256, "--threads", 1,
-                               *(arg for name in names for arg in ("--form", name)))
+                               *(arg for name in ("kimi.rows", *names) for arg in ("--form", name)))
         self.assertEqual(code, 0, told)
         file = File(path)
         self.assertIsNone(fault(file))

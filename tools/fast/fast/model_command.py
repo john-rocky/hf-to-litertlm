@@ -2,7 +2,7 @@
 import argparse
 from pathlib import Path
 
-from . import pictures, precision, prompt_lengths
+from . import pictures, precision, prompt_lengths, second_file
 from .errors import Unusable
 from .arguments import add_forms, add_model_options, add_threads
 from .check import NO_GPU, NO_SUMS
@@ -14,8 +14,11 @@ def add_model_command(parsers):
 
     p = parsers.add_parser("model", help="write a file from the original model", description=description.splitlines()[0])
     add_model_options(p)
-    p.add_argument("--device", choices=("cpu", "cuda"), default="cpu",
-                   help="read and round by text on this device. For cuda add --with torch to uv run. Repeat to resume from NEW.litertlm.layers")
+    p.add_argument("--quick", action="store_true", help="with --bits 4 and no form named, write one careful file at once. Without it the command tries faster forms first, "
+                   "compares them with the careful file on your GPU, and delivers the first that keeps its answers")
+    p.add_argument("--device", choices=("auto", "cpu", "cuda", "mps"), default="auto",
+                   help="read and round by text on this device. auto (default) takes a GPU that PyTorch can use, else the processor. "
+                   "For a GPU add --with torch to uv run. After a stop the same command goes on from NEW.litertlm.layers")
     p.add_argument("--room", type=float, metavar="GB", help="limit device memory for text rounding in decimal GB. Read fewer pieces at once to fit")
     p.add_argument("--torch-cpu", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--kv-cache", choices=("int8",), help="store the conversation's keys and values in 8 bits for long chats or little memory. "
@@ -30,7 +33,10 @@ def add_model_command(parsers):
     p.add_argument("--no-command", action="store_true", help="omit the command line from JSON. Other fields can still contain names and paths")
     p.add_argument("--no-test", action="store_true", help="do not run the released runtime on the new file")
     p.add_argument("--no-gpu", action="store_true", help=NO_GPU)
+    second_file.add_option(p)
     p.add_argument("--no-sums", action="store_true", help=NO_SUMS)
+    p.add_argument("--sums-first", action="store_true", help=argparse.SUPPRESS)  # these two are for choose
+    p.add_argument("--original-side", type=Path, help=argparse.SUPPRESS)
     add_forms(p)
     prompt_lengths.add_to(p)
     add_threads(p)

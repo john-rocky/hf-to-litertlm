@@ -8,7 +8,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_late import BASE, prove
 
-from fast.errors import Differs, Refused
+from fast.errors import Differs
 from fast.look_ahead import Look, layer
 
 C = replace(BASE, vocab=1024, turned=8)
@@ -30,15 +30,34 @@ class Graph(unittest.TestCase):
                 prove(c, layer(c, False), drafts, "one_operator", (16, 64) if drafts == 3 else (16,))
 
     def test_vocabulary(self):
-        with self.assertRaisesRegex(Refused, "divisible"):
-            layer(BASE, False)
+        for vocab in (128, 512, 768, 1300, 4097):
+            c = replace(C, vocab=vocab, cache=512)
+            with self.subTest(vocab=vocab):
+                prove(c, layer(c, False), 1)
+
+    def test_empty_first_drafts(self):
+        digits = Look.digits
+
+        def empty(call, ids):
+            return digits(call, call.g.multiply(ids, call.g.integers([0])) if call.kind == "decode" else ids)
+
+        with mock.patch.object(Look, "digits", empty), self.assertRaisesRegex(Differs, "decode hands"):
+            prove(C, layer(C, False))
+
+    def test_swapped_halves(self):
+        """The proof takes the candidates from the words themselves, so it sees a writer that reads the groups in another order."""
+        d = layer(C, False)
+        with mock.patch.object(type(d), "runs", return_value=[(512, 256, 2), (0, 256, 2)]), self.assertRaisesRegex(Differs, "candidates"):
+            prove(C, d, 1)
 
     def test_faults(self):
         ahead, linear, candidates = Look.ahead, Look.linear, Look.candidates
         gate, project = Look.head_gate, Look.project_pairs
 
         def more(call, kept, row, x, q, caches):
-            return ahead(call, call.g.add(kept, call.g.integers([1])), row, x, q, caches)
+            if call.kind == "verify":
+                kept = call.g.add(kept, call.g.integers([1]))
+            return ahead(call, kept, row, x, q, caches)
 
         def no_gain(call, x, name, *args):
             return call.g.multiply(x, call.g.number(0)) if name == "look.back" else linear(call, x, name, *args)
@@ -54,7 +73,8 @@ class Graph(unittest.TestCase):
 
         def shifted(call, scores):
             ids = candidates(call, scores)
-            return call.g.subtract(call.g.integers(range(C.vocab - 256, C.vocab + 256, 2)), ids)
+            groups = call.drafter.groups
+            return call.g.subtract(call.g.integers(range(C.vocab - groups, C.vocab + groups, 2)), ids)
 
         for name, fault in (("ahead", more), ("linear", no_gain), ("head_gate", no_gate), ("project_pairs", one_late), ("candidates", shifted)):
             with self.subTest(name), mock.patch.object(Look, name, fault), self.assertRaises(Differs):

@@ -163,7 +163,12 @@ class Flash(DraftCase):
         new, report, _ = self.write(old, folder, "--no-test", "--drafts", 6, "--path", "metal")
         self.assertTrue(File(new).only_on_a_gpu)
         self.assertEqual(report["drafts"]["kind"], "dflash")
-        self.assertEqual(report["drafts"]["check"], "pairs")
+        self.assertEqual(report["drafts"]["check"], "rows")
+        paired = self.work / "paired"
+        paired.mkdir()
+        with patch.object(self, "work", paired):
+            _, pairs, _ = self.write(old, folder, "--no-test", "--drafts", 6, "--path", "metal", "--form", "verify:attention.pairs")
+        self.assertEqual(pairs["drafts"]["check"], "pairs")
 
     def test_dflash2(self):
         from tests.draft_fixture import LANGUAGE

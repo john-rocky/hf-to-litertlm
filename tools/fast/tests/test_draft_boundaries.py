@@ -54,6 +54,21 @@ class Windows(unittest.TestCase):
         with self.assertRaisesRegex(Differs, "draft attention mask"):
             prove_drafts.prove_drafts(graph, c, d, 4, weights)
 
+    def test_several_passes_at_the_same_time(self):
+        c, d = replace(LANGUAGE, cache=1024), replace(DFLASH, config=replace(DFLASH.config, cache=1024))
+        weights = prove_drafts.stand_ins(Weights(shapes(c)), d)
+        limit, model = prove_drafts.tolerance(c), draft_lengths.Model(Source(made(c, d)))
+        alone, together = (prove_verify.trials(model, c, d, 4, weights, limit, n) for n in (1, 5))
+        self.assertEqual(alone, together)
+        # A fault ends the other passes too, and its own words are the message.
+        for n in (1, 5):
+            with self.assertRaisesRegex(Differs, "differs in verify at position"):
+                prove_verify.trials(model, replace(c, norm_eps=.5), d, 4, weights, limit, n)
+        size = max(int(np.prod(t.shape)) for name, t in model.signature("verify").inputs.items() if name.startswith("kv_cache_k_"))
+        for free, count in ((0, 1), (320 * size, 2), (1 << 50, 8), (None, 8)):
+            with patch.object(prove_verify.parallel, "available", lambda: free):
+                self.assertEqual(prove_verify.at_once(model.signature("verify"), 8), count)
+
     def test_conditional_logits(self):
         c = replace(LANGUAGE, cache=512)
         scaled = replace(c, logit_scale=.5)

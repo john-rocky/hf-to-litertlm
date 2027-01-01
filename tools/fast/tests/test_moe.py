@@ -1,5 +1,6 @@
 """The custom operator with stored codes, compared to the CPU kernel."""
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import numpy as np
@@ -10,7 +11,7 @@ from fast.check_experts import compute
 from fast.check_file import Graph
 from fast.errors import Refused
 from fast.graph import Model, INT32, OP, tfl
-from fast.moe import mixture, one_hot, options, top
+from fast.moe import mixture, one_hot, options, product, side_by_side, top
 
 
 def example(activation="gelu"):
@@ -105,3 +106,26 @@ class Mixture(unittest.TestCase):
             inputs["ids"][0, 0, 0] = number
             with self.assertRaises(Refused):
                 mixture(SimpleNamespace(attributes=attrs), *inputs.values(), *data, factors)
+
+
+class SideBySide(unittest.TestCase):
+    def test_threads_change_no_number(self):
+        rng = np.random.default_rng(3)
+        codes, scales = rng.integers(-128, 128, (16, 7, 1, 20), "i1"), rng.uniform(.01, .06, (16, 7, 1, 1)).astype("f4")
+        ids = rng.integers(0, 7, 30)
+        for kind in "f2", "f4":
+            x = rng.normal(size=(30, 40)).astype(kind)
+            expected = product(codes, scales, x, ids)
+            self.assertEqual(expected.dtype, x.dtype)
+            with ThreadPoolExecutor(3) as pool, side_by_side(pool):
+                np.testing.assert_array_equal(product(codes, scales, x, ids), expected)
+            np.testing.assert_array_equal(product(codes, scales, x, ids), expected)
+
+    def test_the_callers_rule_for_overflow_holds_in_the_threads(self):
+        codes, scales = np.full((2, 2, 1, 2), 119, "i1"), np.full((2, 2, 1, 1), 9000., "f4")
+        x, ids = np.full((2, 4), 60000., "f2"), np.array([0, 1])
+        with ThreadPoolExecutor(2) as pool, side_by_side(pool):
+            with np.errstate(over="ignore"):
+                self.assertTrue(np.isinf(product(codes, scales, x, ids)).all())
+            with np.errstate(over="raise"), self.assertRaises(FloatingPointError):
+                product(codes, scales, x, ids)

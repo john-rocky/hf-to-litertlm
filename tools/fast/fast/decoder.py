@@ -131,7 +131,7 @@ class Call:
                 continue
             parallel = c.parallel_attention
             if c.mamba_heads and layer in c.conv_layers:
-                y = mamba_step.layer(self, layer, x, last)
+                y = self.mamba_layer(layer, x, last)
                 if parallel and not last:
                     other = self.linear(y, name + "mo", c.hidden)
             if c.linear_heads and layer in c.conv_layers:
@@ -176,6 +176,9 @@ class Call:
         if self.short:
             return branch.short(self.experts.tables, self, layer, x)
         return branch.copy(self.experts.tables, self, x, name)
+
+    def mamba_layer(self, layer, x, last):
+        return mamba_step.layer(self, layer, x, last)
 
     def state_layer(self, layer, x):
         return (kimi_delta if self.c.query_rank else delta_block).layer(self, layer, x)

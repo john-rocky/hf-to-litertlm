@@ -135,11 +135,14 @@ class AttentionScores(Folder):
         model.add_model_command(parser.add_subparsers(dest="command"))
         args = parser.parse_args(["model", "M", "N", "--bits", "4", "--no-gpu", "--threads", "4", "--scales", "64",
                                   "--context", "512", "--template", "my template", "--prompt-lengths", "64,16",
-                                  "--form", "decode:attention.two_products", "--json", "old.json", "--pictures", "--picture-cells", "phone,computer"])
+                                  "--form", "decode:attention.two_products", "--json", "old.json", "--pictures", "--picture-cells", "phone,computer",
+                                  "--no-draft-file"])
+        given = vars(args).copy()
+        args.report = {"changed": False}  # what the running command keeps for itself
         line = Line(False, "wrong", {"faults": [{"part": "prompt"}]})
         now = advised("limits", line, model=True, options=model.retry_options(args)).details["now"]
-        retry = parser.parse_args(shlex.split(now.split("python fast.py ")[1]))
-        self.assertEqual(vars(retry), vars(args) | dict(model="MODEL", new=Path("RETRY.litertlm"), json=Path("RETRY.json"),
+        retry = parser.parse_args(shlex.split(now.split("uv run fast.py ")[1]))
+        self.assertEqual(vars(retry), given | dict(model="MODEL", new=Path("RETRY.litertlm"), json=Path("RETRY.json"),
                                                         form=[*args.form, "prompt:attention.two_products"]))
 
     def test_retry_preserves_picture_grid(self):
@@ -148,6 +151,6 @@ class AttentionScores(Folder):
         args = parser.parse_args(["model", "M", "N", "--bits", "4", "--pictures", "--picture-grid", "2x3"])
         line = Line(False, "wrong", {"faults": [{"part": "decode"}]})
         now = advised("limits", line, model=True, options=model.retry_options(args)).details["now"]
-        retry = parser.parse_args(shlex.split(now.split("python fast.py ")[1]))
+        retry = parser.parse_args(shlex.split(now.split("uv run fast.py ")[1]))
         self.assertEqual(retry.picture_grid, (2, 3))
         self.assertEqual(retry.form, ["decode:attention.two_products"])

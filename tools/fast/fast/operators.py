@@ -117,10 +117,10 @@ def phase(g, positions, c):
     return g.each(OP.COS, angle), g.each(OP.SIN, angle)
 
 
-def turn(g, x, positions, c):
-    """Turns x [1, n, T, D] by its positions [1, T], all numbers of it."""
+def turn(g, x, positions, c, waves=None):
+    """Turns x [1, n, T, D] by its positions [1, T], all numbers of it. `waves`: their cosine and sine, where the caller has them."""
     t, half = g.shapes[positions][1], turned_width(c) // 2
-    cosine, sine = phase(g, positions, c)
+    cosine, sine = waves or phase(g, positions, c)
     if t > 1:
         cosine, sine = g.reshape(cosine, [1, t, 1, half]), g.reshape(sine, [1, t, 1, half])
     x = time_first(g, x)
@@ -272,23 +272,30 @@ def mask_rows(g, mask, group):
     return g.reshape(g.op(OP.NOT_EQUAL, [every, g.number(0)], g.shapes[every], BOOL), [1, 1, group * s[2], s[3]])
 
 
-def mask_heads(g, mask, heads):
-    """The mask [1, 1, 1, C] once for every key head: [1, J, 1, C]."""
-    every = g.concat([g.cast(mask)] * heads, 1)
+def mask_heads(g, mask, heads, group=1):
+    """Give each head a copy of the T rows, in the same order as the queries."""
+    every = g.concat([g.cast(mask)] * (heads * group), 1)
+    if group > 1:
+        _, _, t, slots = g.shapes[mask]
+        every = g.reshape(every, [1, heads, group * t, slots])
     return g.op(OP.NOT_EQUAL, [every, g.number(0)], g.shapes[every], BOOL)
 
 
 def sdpa(g, q, k, v, mask, live, causal):
     """softmax(q k^T, masked) v with q [1, H, T, D] and the two caches; q is scaled already.
 
-    The query heads that share a key head may also come as the rows of one head, [1, J, H / J, D]. The mask is then [1, J, 1, C]: with one mask
-    for all heads a GPU would take these rows for the tokens of a prompt."""
+    The query heads that share a key head may also come as the rows of one head, [1, J, H / J * T, D]. Each key head then needs its own
+    mask. For a single token one row of that mask suffices."""
 
     def body(b, q, k, v, mask, live):
         k, v = b.unpack_cache(k), b.unpack_cache(v)
         s, j = b.shapes[q], b.shapes[k][1]
         group = s[1] // j
-        q, mask = b.reshape(q, [1, j, group * s[2], s[3]]), mask_rows(b, mask, group)
+        q = b.reshape(q, [1, j, group * s[2], s[3]])
+        if group > 1 and b.shapes[mask][1] == s[1]:
+            mask = b.reshape(mask, [1, j, group * s[2], b.shapes[mask][3]])
+        else:
+            mask = mask_rows(b, mask, group)
         scores = b.softmax(b.select(mask, b.product(q, k), b.number(HIDDEN)))
         return [b.reshape(b.product(scores, v), s)]
 

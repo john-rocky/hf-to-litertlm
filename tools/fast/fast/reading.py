@@ -1,6 +1,6 @@
 """The command `read`: how likely a .litertlm file finds pieces of text, token by token.
 
-    python fast.py read FILE PIECES READING
+    uv run fast.py read FILE PIECES READING
 
 PIECES is a file of the command `pieces`, or a JSON list of your own: [{"id": "1", "kind": "poem", "given": "Tyger Tyger, ", "rest": "burning bright"}].
 The first part of a piece is given, and the released runtime (with --plain and --original the decoder of this tool) says for every token of the rest the
@@ -187,14 +187,24 @@ def read(path, pieces, cpu=False, floats32=False, threads=8, front=""):
 
 def numbers_of(m, start, count, least=0):
     """Rows of a stored matrix as 32-bit numbers."""
-    codes = np.frombuffer(bytes(m.codes(start, count)), "u1").reshape(count, -1)
+    codes = np.frombuffer(m.codes(start, count), "u1").reshape(count, -1)
     if m.bits in (16, 32):
         return codes.reshape(-1).view(f"<f{m.bits // 8}").astype("f4").reshape(count, -1)
-    each = 8 // m.bits  # numbers a byte, the first in the lowest bits
-    whole = np.empty((count, m.shape[1]), "i1")
-    for n in range(each):
-        whole[:, n::each] = (codes << (8 - m.bits * (n + 1))).view("i1") >> (8 - m.bits)
-    scales = np.frombuffer(bytes(m.scales(start, count)), "<f2" if m.scale_bits == 16 else "<f4").astype("f4").reshape(count, -1)
+    if m.bits == 8:
+        whole = codes.view("i1")
+    elif m.bits == 4:
+        # Spread both nibbles into adjacent bytes, then sign extend together.
+        pair = np.left_shift(codes, 4, dtype=np.uint16)
+        pair |= codes
+        pair &= 0x0F0F
+        pair ^= 0x0808
+        whole = pair.astype("<u2", copy=False).view("i1")
+        whole -= 8
+    else:
+        whole = np.empty((count, m.shape[1]), "i1")
+        for n in range(4):
+            whole[:, n::4] = (codes << (6 - 2 * n)).view("i1") >> 6
+    scales = np.frombuffer(m.scales(start, count), "<f2" if m.scale_bits == 16 else "<f4").astype("f4").reshape(count, -1)
     if least:
         np.maximum(scales, least, out=scales)
     return (whole.reshape(count, scales.shape[1], -1) * scales[:, :, None]).reshape(count, -1)
@@ -432,7 +442,7 @@ def _run(a):
     where = reading["gpu"]["name"] if reading["gpu"] else reading["runtime"] if plain else f"a {reading['backend'].upper()}"
     print(f"read      {len(pieces)} pieces, {sum(map(len, by.values())):,} tokens on {where}; the logarithm of a token's chance in the mean:")
     print("          " + ", ".join(f"{kind} {sum(s) / len(s):.3f}" for kind, s in by.items()))
-    print(f"written   {a.out}. These numbers say something only beside those of another file of the same model: python fast.py compare REFERENCE {quoted(a.out)}")
+    print(f"written   {a.out}. These numbers say something only beside those of another file of the same model: uv run fast.py compare REFERENCE {quoted(a.out)}")
     return 0
 
 

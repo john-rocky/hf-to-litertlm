@@ -8,6 +8,7 @@ Spark DSpark supplies its own input table.
 DSpark   every row of the block drafts the token behind it. A matrix of low rank shifts the scores of each draft by the draft in front of it
 DFlash   row 0 of the block is the last token of the reply so far, and every row behind it drafts its own token
 DFlash 2 mixes neighbouring rows around the attention and feed-forward parts, and lets each word help choose the next.
+EAGLE 3  pairs three projected target states with the next token, then feeds each guess back to the same layer.
 
 Their makers write config.json in several ways: with all words side by side, with those of the block under `dflash_config`, or as the library `speculators` writes it.
 """
@@ -17,22 +18,24 @@ from pathlib import Path
 import numpy as np
 
 from . import dflash2_settings as second
-from . import draft_rotation, draft_settings, spark_draft
+from . import draft_rotation, draft_settings, nvfp4, spark_draft
 from .drafter_weights import DIGIT, SMALL
 from .errors import Refused, Unusable
 from .look_ahead_download import table_rows
 from .read_hf import Weight, read_settings as read_language, read_tensors, weight_at
 from .reading import numbers_of
-from .record import Config
+from .record import Config, SinkConfig
 
 FACTORS = (1, 4, 16, 64, 256, 1024, 4096)
 LAYER = {
+    "hidden_norm": "hidden_norm.weight",
     "in_norm": "input_layernorm.weight",
     "q": "self_attn.q_proj.weight",
     "k": "self_attn.k_proj.weight",
     "v": "self_attn.v_proj.weight",
     "o": "self_attn.o_proj.weight",
     "head_gate": "self_attn.g_proj.weight",
+    "sinks": "self_attn.attention_sink_bias",
     "qn": "self_attn.q_norm.weight",
     "kn": "self_attn.k_norm.weight",
     "post_norm": "post_attention_layernorm.weight",
@@ -41,7 +44,7 @@ LAYER = {
     "down": "mlp.down_proj.weight",
     **{f"{role}_bias": f"self_attn.{role}_proj.bias" for role in "qkvo"},
 }
-OUTER = {"fc": "fc.weight", "context_norm": "hidden_norm.weight", "last_norm": "norm.weight"}
+OUTER = {"fc": "fc.weight", "taps_norm": "input_norm.weight", "context_norm": "hidden_norm.weight", "last_norm": "norm.weight"}
 SHIFT = {"w1": "markov_head.markov_w1.weight", "w2": "markov_head.markov_w2.weight"}
 SHORT = {"head": "lm_head.weight", "ids": "d2t", "known": "t2d"}
 TABLE = "embed_tokens.weight"  # independent for Spark, otherwise checked against the language model
@@ -50,7 +53,7 @@ TABLE = "embed_tokens.weight"  # independent for Spark, otherwise checked agains
 @dataclass(frozen=True)
 class Drafter:
     config: Config             # its layers, in the words of a decoder. `cache` is that of the language model
-    kind: str                  # dspark | dflash | dflash2
+    kind: str                  # dspark | dflash | dflash2 | eagle3
     taps: tuple                # the layers of the language model whose results it reads, counted from 0
     block: int                 # the rows of the block that it was trained with
     mask: int                  # the token whose vector stands in the rows of the drafts
@@ -76,6 +79,7 @@ class Drafter:
     spark: bool = False        # Spark-X2.5/2.6 DSpark, with its own embedding and a shared context window
     best: int = second.BEST
     reserve_anchor: bool = False  # DSpark trained on the rows after the anchor
+    own_mask: bool = False     # its vector for `mask` is not the one in the token table of the language model
     check_queries: bool = False
     has_head: bool | None = None
 
@@ -92,7 +96,7 @@ class Drafter:
             if len(self.windows) != self.config.layers or any(n <= 0 for n in self.windows):
                 raise Refused("Spark needs a positive dspark_sliding_window in every draft layer.")
         elif any(0 < window < self.block for window in self.windows):
-            raise Refused(f"The draft setting sliding_window must cover block_size={self.block}. Choose a model with a window at least that long.")
+            raise Refused(f"The draft setting sliding_window must be at least {self.block}, the {'most tokens that EAGLE 3 guesses here' if self.kind == 'eagle3' else 'block_size'}. Choose a model with a longer window.")
         if self.state not in FACTORS or self.norms not in FACTORS or self.norms != 1 and self.kind != "dflash2":
             raise ValueError(f"invalid draft factors for {self.kind}: {self.state}, {self.norms}")
         if self.inner not in FACTORS or self.state % self.inner or self.inner != 1 and self.kind == "look_ahead":
@@ -129,6 +133,8 @@ class Drafter:
         if self.spark:
             del layer["qn"], layer["kn"]
             layer["head_gate"] = (c.heads, n)
+        if c.sinks:
+            layer["sinks"] = (c.heads,)
         if c.qkv_bias:
             layer.update(q_bias=(q,), k_bias=(k,), v_bias=(k,), o_bias=(n,))
         found = {f"{i}.{role}": shape for i in range(c.layers) for role, shape in layer.items()}
@@ -170,6 +176,9 @@ def read_settings(folder, language, table_scale=1.0, *, mask_token=None):
 
 def configured(s, language, table_scale=1.0, head_scale=None):
     """`head_scale` is the factor that the output matrix of the file carries, where it is another one."""
+    from . import eagle_settings
+    if eagle_settings.recognized(s):
+        return eagle_settings.configured(s, language, table_scale)
     carried = table_scale, table_scale if head_scale is None else head_scale
     s = second.settings(s) if second.recognized(s) else s
     if draft_settings.library(s):
@@ -183,7 +192,7 @@ def flat(s, language, carried):
     kinds = s.get("layer_types") or ["full_attention"] * asked(s, "num_hidden_layers")
     rank = s.get("markov_rank") or 0
     always = s.get("is_causal")
-    causal = [not rank and (x == "sliding_attention" if always is None else always) for x in kinds]
+    causal = [bool(s.get("sinks")) or not rank and (x == "sliding_attention" if always is None else always) for x in kinds]
     short = s["draft_vocab_size"] if s.get("draft_vocab_size") not in (None, asked(s, "vocab_size")) else 0
     return made(s, s, kinds, kind, asked(s, "target_layer_ids"), causal, s.get("sliding_window"), short, language, carried)
 
@@ -264,7 +273,7 @@ def made(s, layers, kinds, kind, taps, causal, window, short, language, carried)
         raise Refused("The draft setting block_size leaves no room for a draft. Choose a larger training block.")
     theta = float(rope.get("rope_theta") or asked(layers, "rope_theta"))
     width = asked(layers, "head_dim")
-    config = Config(
+    config = (SinkConfig if s.get("sinks") else Config)(
         layers=count, hidden=hidden, heads=asked(layers, "num_attention_heads"), kv_heads=asked(layers, "num_key_value_heads"), head_dim=width,
         ffn=asked(layers, "intermediate_size"), vocab=vocab, cache=language.cache if language else block, theta=theta,
         norm_eps=asked(layers, "rms_norm_eps"), qk_norm="none" if spark else "before", qkv_bias=layers.get("attention_bias", False),
@@ -302,8 +311,15 @@ class Paired(Weight):
 class Checkpoint:
     """The tensors of the draft model by the names of LAYER, OUTER, SHIFT and SHORT."""
 
-    def __init__(self, folder, drafter):
-        self.tensors = read_tensors(Path(folder))
+    def __init__(self, folder, drafter, tensors=None):
+        self.tensors = nvfp4.joined(read_tensors(Path(folder)) if tensors is None else tensors)
+        if drafter.kind == "eagle3":
+            from .eagle_settings import standard
+            self.tensors = standard(self.tensors)
+            if (drafter.has_table is True or drafter.trained_table) and TABLE not in self.tensors:
+                raise Refused("The EAGLE 3 settings require embed_tokens.weight.")
+            if drafter.has_table is None:
+                drafter = replace(drafter, has_table=TABLE in self.tensors)
         if drafter.has_table is False and TABLE in self.tensors:
             raise Refused("has_embed_tokens is false but embed_tokens.weight is present. Get matching settings and weights.")
         if drafter.has_head is False and SHORT["head"] in self.tensors:
@@ -334,6 +350,12 @@ class Checkpoint:
         if drafter.spark:
             for name in self.sizes:
                 self(name)  # Check the whole fused tensor before reading even a slice.
+        if drafter.kind == "eagle3":
+            for name in self.sizes.keys() - {"ids", "known"}:
+                self(name)
+            self.token_headers()
+            if drafter.has_table:
+                self.table()
         if drafter.full_head:
             self("head")
             shape = (drafter.config.vocab, drafter.config.hidden)
@@ -355,9 +377,18 @@ class Checkpoint:
                 called = f"layers.{layer}.self_attn.out_proj.weight"
         return called, 0, shape
 
+    def table(self):
+        c = self.drafter.config
+        shape = (c.vocab, c.hidden)
+        return weight_at(TABLE, self.tensors[TABLE], 0, shape, shape, 1.0)
+
     def __call__(self, name):
         """The matrix or row `name`, as 32-bit numbers when it is asked for them."""
         called, first, whole = self.source(name)
+        if isinstance(self.tensors[called], nvfp4.Coded):
+            if self.drafter.pairs and name.rpartition(".")[2] in ("q", "k"):
+                raise Refused("4-bit NVFP4 weights whose rotation turns neighbouring numbers are not supported.")
+            return self.tensors[called].checked(whole)
         w = weight_at(called, self.tensors[called], first, whole, self.sizes[name], 1.0)
         if self.drafter.pairs and name.rpartition(".")[2] in ("q", "k", "qn", "kn", "q_bias", "k_bias"):
             w.__class__, w.width = Paired, self.drafter.config.head_dim

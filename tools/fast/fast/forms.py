@@ -266,7 +266,7 @@ def pack_dense(config, copying=False):
     count = dense_pieces(config)
     unknown = config.expert_layers and not config.mixture and set(config.expert_layers) <= set(config.shared_layers)
     if copying and (unknown or 1 <= count <= 4 and count != config.mixture.inside):
-        raise LedgerError("experts.with_dense needs the original weights. Run python fast.py model MODEL NEW --form experts.with_dense --bits 4.")
+        raise LedgerError("experts.with_dense needs the original weights. Run uv run fast.py model MODEL NEW --form experts.with_dense --bits 4.")
     if not 1 <= count <= 4:
         raise LedgerError("Use experts.with_dense only when every expert layer has a dense part as wide as one to four whole experts.")
     return replace(config, mixture=replace(config.mixture, inside=count))
@@ -482,7 +482,7 @@ def not_timed(taken, defaults, path, models):
         return any(x["timed"] == place for x in timings(entry, path, models))
 
     for place in PLACES["both"]:
-        bare = [e["id"] for key, e in taken.items() if key[0] == place and not timed(e, place) and not (key in defaults and timed(defaults[key], place))]
+        bare = [e["id"] for key, e in taken.items() if key[0] == place and not timed(e, place) and not (path == "cpu" and e["id"] == "attention.two_products") and not (key in defaults and timed(defaults[key], place))]
         if bare:
             yield f"not timed on {path} for the {place} so far: {', '.join(bare)}"
 
@@ -553,10 +553,19 @@ def choose(config, kind, bits, path=None, runtime=None, switches=(), ledger=None
     sinks = getattr(config, "sinks", False)
     if sinks:
         defaults |= asked_for("attention.two_products", entries, config, bits, paths, runtime)
+    if getattr(config, "query_rank", 0) and path != "cpu":
+        from .bailing import PLAIN, usual
+
+        if not any(s.rpartition(":")[2] == PLAIN for s in switches):
+            for name in usual(config):
+                if name not in without:
+                    defaults |= asked_for(name, entries, config, bits, paths, runtime)
     taken = dict(defaults)
     for name in switches:
         if name != NORM:  # the writer already gives each RMS norm one operator
             taken |= asked_for(name, entries, config, bits, paths, runtime)
+    if taken.get(("decode", "kimi_read"), {}).get("id") == "kimi_read.direct":
+        taken.pop(("decode", "kimi_step"), None)  # the direct reads take the place of the paired one
     for place, part in sorted({key for e in entries if e["status"] == "default" for key in parts_of(e) if key[1] not in absent} - set(taken)):
         names = sorted({e["id"] for e in entries if e["status"] in WRITABLE and (place, part) in parts_of(e)})
         raise Unavailable(
@@ -586,7 +595,7 @@ def choose(config, kind, bits, path=None, runtime=None, switches=(), ledger=None
     if sinks:
         reasons.append("attention.two_products lets each head add a learned score before softmax. This use has no GPU timing.")
     if path == "cpu" and {parts.get("attention") for parts in form.values()} == {"two_products"}:
-        reasons.append(f"{ON_A_CPU} for a CPU: one joined attention operator anywhere in a file moves the whole decoder to another CPU library; this tool holds no timing there")
+        reasons.append(f"{ON_A_CPU} for a CPU: one joined attention operator anywhere in a file moves the whole decoder to another CPU library. README.md has times of both with Qwen3-0.6B")
     for new, old in once((e, defaults[key]) for key, e in taken.items() if key in defaults and defaults[key]["id"] != e["id"]):
         reasons.append(f"asked for: {new['id']} instead of {old['id']}{timing_of(old, bits, paths, models)}")
     if apart:

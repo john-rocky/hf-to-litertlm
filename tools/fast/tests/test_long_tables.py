@@ -99,6 +99,18 @@ class LongTables(unittest.TestCase):
         weights = Weights({name: (1, prod(s)) if len(s) == 1 else s for name, s in shapes(c).items()})
         self.assertLess(prove(model.signature("decode"), c, weights, stand_in_by_name(weights), 3, limit=3e-6), 3e-6)
 
+    def test_a_large_table_that_is_read_whole_too(self):
+        """Not only its rows are read, so all of it is taken: between 2**24 and 2**26 numbers."""
+        model = graph.Model()
+        g = model.graph("decode")
+        pos = g.tensor([1], graph.INT32, "input_pos")
+        table = g.constant(np.repeat(np.arange((1 << 16) + 1, dtype="f4"), 256), [(1 << 16) + 1, 256])
+        row = g.op(graph.OP.EMBEDDING_LOOKUP, [pos, table], [1, 256])
+        model.signature(g, {"input_pos": pos}, {"row": row, "all": g.linear(row, table)})
+        signature = Model(Source(model.serialize())).signature("decode")
+        found = simulate.run(simulate.Part(signature, [signature.outputs[x] for x in ("row", "all")]), [np.array([3])], lambda t: None)
+        self.assertEqual([x.ravel()[-1] for x in found], [3, 3 * 256 * (1 << 16)])
+
 
 if __name__ == "__main__":
     unittest.main()

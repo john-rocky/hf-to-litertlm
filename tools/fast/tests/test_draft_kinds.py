@@ -27,8 +27,9 @@ from fast.find_model import find_model
 KIND = "qwen3_5_text"
 
 
-def checkpoint(folder, tied=False):
-    data = tensors(KIND)
+def checkpoint(folder, tied=False, kind=None):
+    kind = KIND if kind is None else kind
+    data = tensors(kind)
     random = np.random.default_rng(12)
     for name in ("model.embed_tokens.weight", "lm_head.weight"):
         data[name] = random.normal(0, 0.12, (1024, 64)).astype("f4")
@@ -38,7 +39,7 @@ def checkpoint(folder, tied=False):
     data["mtp.fc.weight"] = random.normal(0, 0.12, (64, 128)).astype("f4")
     for role in ("norm", "pre_fc_norm_embedding", "pre_fc_norm_hidden"):
         data[f"mtp.{role}.weight"] = random.normal(0, 0.2, 64).astype("f4")
-    write_original(folder, KIND, data, vocab_size=1024, tie_word_embeddings=tied, mtp_num_hidden_layers=1)
+    write_original(folder, kind, data, vocab_size=1024, tie_word_embeddings=tied, mtp_num_hidden_layers=1)
     tokenizer = folder / "tokenizer.json"
     tokenizer.write_text(json.dumps(json.loads(tokenizer.read_text()) | {"pre_tokenizer": {"type": "Whitespace"}}))
     return data
@@ -53,7 +54,15 @@ def old_file(folder, turned=False, bits=8, form="max", context=128, output_bits=
     c = replace(original.config, prefill_input="tokens", decode_input="tokens", conv_length=5 if turned else 4)
     old = folder / "old.litertlm"
     with ThreadPoolExecutor(1) as pool:
-        matrices = dict(quantize.rounded(original.weights, bits, pool, table=8, output=output_bits)) | original.vectors
+        from fast.expert_weights import Bank, Tables
+
+        plain = {k: v for k, v in original.weights.items() if not isinstance(v, Bank)}
+        matrices = dict(quantize.rounded(plain, bits, pool, table=8, output=output_bits)) | original.vectors
+        if c.mixture:
+            c = replace(c, mixture=replace(c.mixture, bits=bits, block=32 if bits == 4 else 0))
+            tables = Tables(c.mixture, pool, 1)
+            for name in original.weights.keys() - plain.keys():
+                matrices.update(tables.tables(name, original.weights[name]))
         pack.write_file(old, write_graph(c, form, (16,)), matrices, metadata.describe(folder, c)[0], items=items)
     return old
 
@@ -120,8 +129,8 @@ class Command(unittest.TestCase):
             for a, b in ((1, 2), (0, 0), (0, 2), (1, 0), (1, -2), (np.nan, 2)):
                 mine[9], theirs[9] = a, b
                 with self.subTest(draft=a, old=b):
-                    if b == 2 * a:
-                        self.assertEqual(both._table_factor(own, 9), 2)
+                    if np.isfinite(a):  # another vector goes into the new file beside the table
+                        self.assertEqual((both._table_factor(own, 9), both.own_mask), (2, b != 2 * a))
                     else:
                         with self.assertRaises(Refused):
                             both._table_factor(own, 9)
@@ -175,10 +184,9 @@ class Command(unittest.TestCase):
                 return both._table_factor(look_ahead_weights.Rows("own", mine), mask)
 
         theirs[9] = 1.35
-        with self.assertRaisesRegex(Refused, "mask vector"):
-            factor(9)
+        self.assertEqual((factor(9), both.own_mask), (1, True))
         theirs[9] = .81
-        self.assertEqual(factor(9), 1)
+        self.assertEqual((factor(9), both.own_mask), (1, False))
         theirs[:] = 1.234
         theirs[9] = .986
         self.assertEqual(factor(9), 1.23)
@@ -186,13 +194,14 @@ class Command(unittest.TestCase):
         mine[sample] = theirs[sample] = 0
         self.assertEqual(factor(0), 1.23)
         mine[0], theirs[0] = 1, 2
-        with self.assertRaisesRegex(Refused, "mask vector"):
-            factor(0)
+        self.assertEqual((factor(0), both.own_mask), (1.23, True))
         mine[1:] = theirs[1:] = 0
         with self.assertRaisesRegex(Refused, "find the token table scale"):
             factor(0)
         mine[1], theirs[1] = 1, 2
         mine[0], theirs[0] = 1e-30, 0
+        self.assertEqual((factor(0), both.own_mask), (2, True))
+        mine[0] = np.nan
         with self.assertRaisesRegex(Refused, "mask vector"):
             factor(0)
 
@@ -257,6 +266,16 @@ class Command(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.folder = Path(directory.name)
 
+    def test_mixture(self):
+        for bits in (4, 8):
+            with self.subTest(bits=bits):
+                folder = self.folder / str(bits)
+                folder.mkdir()
+                checkpoint(folder, kind="qwen3_5_moe_text")
+                old = old_file(folder, bits=bits)
+                args = arguments(old, folder, folder / "draft.litertlm", "--no-test")
+                self.assertEqual(args.run(args), 0)
+
     def test_parent_table_and_state_weights(self):
         from fast import check_draft_source, drafter_weights
         from fast.look_ahead_download import table_rows
@@ -309,7 +328,14 @@ class Command(unittest.TestCase):
             found = json.loads(report.read_text())
             self.assertEqual(found["drafts"]["kind"], "look_ahead")
             self.assertEqual(found["drafts"]["for_each_pass"], 3)
-            self.assertEqual(found["small_table"]["tokens"], 4096)
+            self.assertIn("among the 512", words.getvalue())
+            self.assertEqual(found["small_table"]["candidates"], 512)
+            self.assertEqual(found["small_table"]["tokens"], 16384)
+            self.assertEqual(found["cpu_memory"]["pieces"], 32)
+            self.assertEqual(found["cpu_memory"]["calibration_tokens"], 16384)
+            self.assertGreater(found["cpu_memory"]["estimated_seconds"], 0)
+            self.assertEqual(found["range"]["drafts"], 4 * 12)  # four histories with decode and three checks
+            self.assertEqual(found["range"]["acceptance"]["passes"], 4 * 3)
             self.assertEqual(found["small_table"]["held_out"] * 4, found["small_table"]["states"])
             self.assertGreater(found["small_table"]["share"], 0.95)
             self.assertFalse(found["test"]["checks"][-1]["finished"])
@@ -321,6 +347,28 @@ class Command(unittest.TestCase):
         files = [file.with_suffix(".unchecked.litertlm") for file in files]
         self.assertEqual(files[0].read_bytes(), files[1].read_bytes())
         self.check_ports(files[0])
+        self.check_existing(old, files[0])
+
+    def check_existing(self, old, path):
+        from tests.draft_fixture import command
+
+        self.assertEqual(File(path).draft_note, "look_ahead 3 one_operator")
+        report = self.folder / "file.json"
+        for words in (("look", path, "--json"),
+                      ("file", path, self.folder / "copy.litertlm", "--json", report, "--no-test", "--threads", 1),
+                      ("test", old, path, "--json", "--no-gpu", "--threads", 1)):
+            with self.subTest(command=words[0]):
+                result = command(self.folder, *words)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                data = json.loads(report.read_text() if words[0] == "file" else result.stdout)
+                if words[0] == "test":
+                    self.assertIn("numbers", [line["name"] for line in data["checks"]])
+                else:
+                    self.assertEqual(data["drafts"], {"kind": "look_ahead", "for_each_pass": 3, "check": "one_operator"})
+        new = self.folder / "again.litertlm"
+        args = arguments(path, self.folder, new, "--no-test", "--path", "metal")
+        self.assertEqual(args.run(args), 0)
+        self.assertEqual(File(new).draft_note, "look_ahead 3 rows")
 
     def test_no_adapter(self):
         checkpoint(self.folder)
@@ -391,7 +439,7 @@ class Command(unittest.TestCase):
         args = arguments(old, parent, new, "--original", str(self.folder), "--gpu", "--path", "metal", "--drafts", "6")
         both = drafting.Both(args, find_model(str(parent)))
         self.assertEqual(both.drafter.table, "embed")
-        self.assertEqual(both.check, "pairs")
+        self.assertEqual(both.check, "rows")
         gain = 1 + data["model.norm.weight"]
         np.testing.assert_allclose(both.last_gain, gain / gain.mean())
         both.prove()
@@ -402,9 +450,17 @@ class Command(unittest.TestCase):
         self.assertIn("reduce the number of accepted drafts", words.getvalue())
         self.assertEqual(report["small_table"]["share"], 0.94)
         replies.assert_called_once_with(mock.ANY, "gpu", 1, 6, old=str(old))
+        from fast.draft_file import plain
+
+        with plain(report["output"]["path"]) as base:
+            self.assertEqual(base, str(old))
+        with mock.patch("fast.draft_file.digest_of", return_value="changed"), self.assertRaisesRegex(Refused, "original base"):
+            with plain(report["output"]["path"]):
+                self.fail("used a different base model")
         for name, matrix in both.new.items():
             if name.startswith("look.") and matrix.shape[0] > 1:
                 self.assertEqual(matrix.bits, 8 if name[5:] in ("h", "h2", "back", "small_in") else 4)
+                self.assertEqual(matrix.block, 32 if matrix.bits == 4 and name != "look.small_out" else 0)
 
     def test_turned_output_matrix(self):
         data = checkpoint(self.folder)
@@ -423,6 +479,22 @@ class Command(unittest.TestCase):
         write_tensors(self.folder / read_hf.ONE, data)
         with self.assertRaisesRegex(Refused, "token table"):
             both._table_factor(both.look.table, None)
+
+    def test_uneven_table(self):
+        from fast.reading import numbers_of
+
+        # The last row crosses a fitting batch boundary and belongs to the first group.
+        size, groups = 4097, 512
+        data = np.zeros((size, 4), "f4")
+        data[[4096, 4095, 1, 514]] = x = np.eye(4, dtype="f4")
+        with ThreadPoolExecutor(2) as pool, ThreadPoolExecutor(1) as rounding:
+            table = quantize.Rounded(look_ahead_weights.Rows("table", data), 8, rounding)
+            cov, square = small_table.moments(table, x, np.arange(4), pool)
+            small = small_table.factors(table, cov, square, x, pool, groups)
+            self.assertEqual(small_table.share(table, small, x, x, pool, groups), 1)
+            inner, outer = (numbers_of(w, 0, w.shape[0]) for w in small)
+            order = np.concatenate([np.arange(i, size, groups) for i in range(groups)])
+            np.testing.assert_allclose(outer @ inner, data[order], atol=.002)
 
     def test_covariance(self):
         x = np.diag([2., 1.])

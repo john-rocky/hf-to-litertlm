@@ -62,6 +62,13 @@ class Products(Calls):
     def test_first_five(self):
         self.compare(self.packed(*ALL[:-1]))
 
+    def test_split_cache(self):
+        """Its rows are values too. The trial with a very large key must not leave the range of 16 bits."""
+        for name in ("products.fp16", "kimi_products.fp16"):
+            with self.subTest(name=name):
+                self.packed("kimi_cache.split", name)
+                (self.folder / "4.litertlm").unlink()
+
     def test_with_existing_products(self):
         file = self.packed("products.fp16", *ALL[:-1])
         self.assertTrue(file.half_products)

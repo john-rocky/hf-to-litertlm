@@ -32,15 +32,15 @@ class Notes(Folder):
         code, out, err = self.look(path)
         self.assertNotEqual(code, 0)
         self.assertIn("original checkpoint", err)
-        made = origin.notes("Maker/Model@abc", "model", "--bits", 4)
-        with patch.object(cli, "notes", return_value=made):
-            code, out, err = self.look(path)
-            self.assertEqual((code, err), (0, ""))
-            for part in ("made from Maker/Model@abc", "made with model --bits 4", "run the model command again"):
-                self.assertIn(part, out)
-            code, out, err = self.look(path, "--json")
-            self.assertEqual((code, json.loads(out)["made_from"], json.loads(out)["changed"]), (0, "Maker/Model@abc", False))
-            self.assertNotEqual(self.look(path, "--form", "attention.one_operator")[0], 0)
+        path = self.folder / "noted.litertlm"
+        write_tiny_file(path, notes=origin.notes("Maker/Model@abc", "model", "--bits", 4))
+        code, out, err = self.look(path)
+        self.assertEqual((code, err), (0, ""))
+        for part in ("made from Maker/Model@abc", "made with model --bits 4", "run the model command again"):
+            self.assertIn(part, out)
+        code, out, err = self.look(path, "--json")
+        self.assertEqual((code, json.loads(out)["made_from"], json.loads(out)["changed"]), (0, "Maker/Model@abc", False))
+        self.assertNotEqual(self.look(path, "--form", "attention.one_operator")[0], 0)
 
 
 if __name__ == "__main__":

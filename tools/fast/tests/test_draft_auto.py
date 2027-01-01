@@ -5,7 +5,7 @@ from contextlib import chdir, redirect_stdout
 from io import StringIO
 from unittest.mock import patch
 
-from fast import draft_auto, draft_hub, drafting, pack
+from fast import draft_auto, draft_command, draft_hub, drafting, pack
 from fast.container import Container
 from fast.errors import Refused, Unusable
 from fast.find_model import find_model
@@ -35,6 +35,22 @@ class Auto(LocalDraftCase):
         self.fetch = self.enterContext(patch.object(draft_hub, "fetch"))
         self.fetch.side_effect = [[self.choice], [self.base], [], [], [], self.config]
 
+    def test_only_an_answer_that_says_so_is_public(self):
+        """A login can open more than other people get, and an answer without the two words says nothing."""
+        row = dict(id="Maker/Draft", sha="a" * 40, private=False, gated=False, cardData=dict(license="other", license_name="own", license_link="LICENSE"))
+        card = draft_hub.card(row)
+        self.assertTrue(card.public)
+        self.assertEqual(card.licence, f"own (https://huggingface.co/Maker/Draft/blob/{'a' * 40}/LICENSE)")
+        for change in (dict(private=True), dict(private=None), dict(gated="auto"), dict(gated="manual"), dict(gated=True), dict(gated=None)):
+            self.assertFalse(draft_hub.card(row | change).public, change)
+
+    def test_a_gpu_that_refused_is_no_gpu_to_test_on(self):
+        opens = dict(name="opens", passed=True, software=False, opened=True)
+        self.assertTrue(draft_command.opened_on_gpu([opens]))
+        for change in (dict(opened=False), dict(opened=None), dict(software=True), dict(passed=None)):
+            self.assertFalse(draft_command.opened_on_gpu([opens | change]), change)
+        self.assertTrue(draft_command.opened_on_gpu([dict(name="answers", passed=True, gpu=True)]))
+
     def test_listing_from_renewed_file(self):
         old = self.work / "old file.litertlm"
         box = Container(self.old)
@@ -57,7 +73,7 @@ class Auto(LocalDraftCase):
             self.assertIn(part, lines[1])
         self.assertIn("same maker", lines[2])
         self.assertIn("num_target_layers", lines[2])
-        self.assertEqual(lines[-1], f"python fast.py draft 'old file.litertlm' {DRAFT}@" + "a"*40 + " NEW.litertlm")
+        self.assertEqual(lines[-1], f"uv run fast.py draft 'old file.litertlm' {DRAFT}@" + "a"*40 + " NEW.litertlm")
         self.assertEqual(len(lines), 4)
         self.assertEqual(self.fetch.call_count, 7)
 
@@ -126,13 +142,13 @@ class Auto(LocalDraftCase):
         done = command(self.work, "draft", self.old, "auto", "--original", MODEL, "--threads", "1")
         self.ended(done, 2)
         self.assertIn("HF_HUB_OFFLINE", done.stderr)
-        self.assertIn(f"python fast.py draft {self.old} DRAFTER NEW.litertlm --original {MODEL}", done.stderr)
+        self.assertIn(f"uv run fast.py draft {self.old} DRAFTER NEW.litertlm --original {MODEL}", done.stderr)
 
     def test_failure_and_no_match_leave_no_output(self):
         a = args(self.old, "auto", self.new, "--original", MODEL)
         for failure in ("busy", "private", "incomplete"):
             self.fetch.side_effect = draft_hub.SearchError(failure)
-            with self.assertRaisesRegex(Unusable, failure + r"\npython fast.py draft .* DRAFTER "):
+            with self.assertRaisesRegex(Unusable, failure + r"\nuv run fast.py draft .* DRAFTER "):
                 drafting.run(a)
         self.fetch.side_effect = [[], [self.base], [], [], []]
         with self.assertRaisesRegex(Refused, "No compatible draft"):

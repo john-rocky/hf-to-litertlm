@@ -202,6 +202,16 @@ def filters(checkpoint, i, width):
     return joined
 
 
+PLAIN = "kimi.rows"
+USUAL = ("kimi.block", "kimi_scan.tiles", "kimi_step.pair", "kimi_groups.compact", "kimi_norm.joined", "kimi_cache.split", "kimi_router.reuse", "kimi_unit.rms")
+
+
+def usual(c):
+    """The forms of a new file, which were timed together on a GPU, without those that the widths of this model do not allow. PLAIN leaves all of them out."""
+    allowed = {"kimi_cache.split": c.kv_rank % 4 == 0, "kimi_unit.rms": c.linear_value & (c.linear_value - 1) == 0}
+    return [name for name in USUAL if allowed.get(name, True)]
+
+
 def forms_for(form, reasons, sizes=None):
     """The Qwen block and joint rotation in forms.json cannot express this model."""
     for parts in form.values():
@@ -209,6 +219,8 @@ def forms_for(form, reasons, sizes=None):
             raise Refused("Keep 32-bit activations for the Ling router and state.")
         parts.pop("linear_attention", None)
         parts.pop("prompt", None)
+        if parts.get("kimi") == "rows":
+            del parts["kimi"]
         if parts.get("rotation") == "fused":
             parts["rotation"] = "operator"
         # No kernel changes the matrix states in place, and one file keeps all its states in the same way.

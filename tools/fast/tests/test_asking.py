@@ -123,7 +123,7 @@ class Asking(unittest.TestCase):
         self.runtime_errors = set()
         self.settings = []
         self.model = SimpleNamespace(decoder=SimpleNamespace(signatures={}, ports=lambda _: ({}, {})),
-                                     helpers=[], only_on_a_gpu=False, activation_note=None)
+                                     helpers=[], only_on_a_gpu=False, activation_note=None, drafts="")
         patch = mock.patch("fast.check_file.File", return_value=self.model)
         patch.start()
         self.addCleanup(patch.stop)
@@ -277,6 +277,13 @@ class Asking(unittest.TestCase):
         self.assertEqual([row["right"] for row in rows], [False, False, True, False])
         self.assertEqual([row["broken"] for row in rows], [True, True, False, True])
         self.assertEqual([row.get("error") for row in rows], ["could not answer", "could not answer", None, "could not answer"])
+
+    def test_runtime_failures_in_selection(self):
+        self.runtime_errors = {0, 1, 2}
+        with mock.patch.dict(os.environ, FAST_ASK_DAY="2000-01-02"):
+            rows = self.ask()
+        self.assertEqual([r["right"] for r in rows], [False, False, False, True])
+        self.assertEqual(right.load(self.out)[0]["day"], "2000-01-02")
 
     def test_three_errors_leave_three_saved_replies(self):
         self.runtime_errors = {0, 1, 2}
@@ -796,3 +803,18 @@ class Engine(unittest.TestCase):
                 self.assertTrue(ask_prompt.dated(day, f"Today is {text}.\n{question}", question))
                 self.assertFalse(ask_prompt.dated(day, f"user: {question}\nassistant:", question))
         self.assertFalse(ask_prompt.dated(day, "11/2/2026", "question"))
+
+
+class OneDay(unittest.TestCase):
+    """All questions of a run see the day on which it began."""
+
+    def test_a_template_that_asks_whether_there_is_a_date(self):
+        for asks in ("{% if strftime_now is defined %}", "{%- if strftime_now is not defined -%}", ""):
+            text = asks + "{{ strftime_now('%d %b %Y') }}"
+            with self.subTest(asks=asks):
+                self.assertEqual(ask_engine.on_day(text, "2026-12-31"), asks + '{{ "31 Dec 2026" }}')
+
+    def test_a_date_that_cannot_be_fixed(self):
+        for text in ("{% set now = strftime_now %}", "{{ strftime_now(form) }}"):
+            with self.subTest(text=text), self.assertRaises(Unusable):
+                ask_engine.on_day(text, "2026-12-31")

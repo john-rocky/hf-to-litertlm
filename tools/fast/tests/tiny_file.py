@@ -52,7 +52,8 @@ def write_tiny_file(path, bits=8, seed=0, **sizes):
             "jinja_prompt_template: \"{%- for m in messages -%}{{ m['role'] + ': ' }}{%- for c in m['content'] -%}{{ c['text'] }}{%- endfor -%}{{ ' ' }}{%- endfor -%}\"\n"
         )
         builder = litertlm_builder.LitertLmFileBuilder()
-        builder.add_system_metadata(litertlm_builder.Metadata("Authors", "a test", litertlm_builder.DType.STRING))
+        for name, words in {"Authors": "a test", **sizes.get("notes", {})}.items():
+            builder.add_system_metadata(litertlm_builder.Metadata(name, words, litertlm_builder.DType.STRING))
         builder.add_llm_metadata(str(folder / "settings.pbtext"))
         builder.add_hf_tokenizer(str(folder / "tokenizer.json"))
         if sizes["values_like_keys"]:

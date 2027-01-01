@@ -151,7 +151,7 @@ class OldPrompt(unittest.TestCase):
         self.assertEqual(report["output"]["path"], str(unchecked))
         self.assertEqual((report["test"]["exit"], report["test"]["finished"]), (UNSUPPORTED, False))
         self.assertRegex(report["test"]["verdict"], r"^Not tested: the old file itself gives an error, prefill_256 from the start: .*composite_attributes")
-        self.assertIn(f"python fast.py test {self.old} {unchecked} --gpu", output)
+        self.assertIn(f"uv run fast.py test {self.old} {unchecked} --gpu", output)
         self.assertNotIn(DECODE_READ, output)
 
     def test_answers_only_needs_the_old_file_for_a_missed_task(self):

@@ -49,13 +49,15 @@ class Samples(unittest.TestCase):
         paths = report["prompts"]
         self.assertEqual(len(paths), 4 + picture)
         self.assertEqual(report["distinct_texts"], 4)
-        self.assertEqual(report["drafts"], len(paths) * 12)
+        self.assertEqual(report["drafts"], len(paths) * (16 if kind is None else 12))
         self.assertGreater(paths[3]["length"], paths[0]["length"])
-        self.assertEqual(report["acceptance"]["passes"], len(paths) * 2)
+        self.assertEqual(report["acceptance"]["passes"], len(paths) * (3 if kind is None else 2))
         self.assertTrue(any(p["kept"][1] < 4 for p in paths))
         for p in paths:
             start, second, third = p["starts"]
-            self.assertEqual(start, p["length"])
+            if kind is None:
+                self.assertEqual(p["decode"], p["length"])
+            self.assertEqual(start, p["length"] + (kind is None))
             self.assertEqual(second, start + 1 + p["kept"][0])
             self.assertEqual(third, second + 1 + p["kept"][1])
         self.assertLess(report["max_tv"], check.MAX_ROW)

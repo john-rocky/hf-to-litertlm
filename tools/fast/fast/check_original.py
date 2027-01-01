@@ -44,9 +44,9 @@ from .errors import Unusable
 from .thought_rewind import outcome
 
 
-def checks(path, chat, original, threads, by_text=False, author=None, *, no_sums=False, tuned=False, expected=None, file=None, options=(), prior=None):
+def checks(path, chat, original, threads, by_text=False, author=None, *, no_sums=False, tuned=False, expected=None, file=None, options=(), prior=None, sums_first=False):
     """Yields (name, Line). `original` is the read_hf.Original that the file was made from. `by_text`: see check_rounding.py. `author`: the author's own
-    model, where `original` has its hidden state spread."""
+    model, where `original` has its hidden state spread. `sums_first`: a file that loses the short sums is not looked at any further."""
     from . import tiles
     lengths, mixed, sums = [], False, False
     if not tiles.current.get().workers:
@@ -62,6 +62,16 @@ def checks(path, chat, original, threads, by_text=False, author=None, *, no_sums
             tokenizer = metadata.Tokenizer(original.folder, original.config.vocab)
             chat = file_chat(file, tokenizer.special, original.config.vocab)
             del tokenizer
+        if sums_first and not no_sums:
+            file = file or File(path)
+            plain = not getattr(original.config, "hybrid", None) and not getattr(original.config, "inkling", False) and not file.kv_scales
+            if plain and four_bits(file) and not file.half_products and not file.only_on_a_gpu and not check_memory.shortage(file):
+                progress.step("the check sums, before the others", progress.BY_SIZE)
+                for name, line in readings(path, original, Products(file, original), threads, False, True, tuned=tuned):
+                    yield name, line
+                    if line.passed is False:
+                        return
+                no_sums = True
         if author:
             yield "spread", same_model(author, original, threads)
         for name, line in _lines(path, chat, original, threads, by_text, no_sums, tuned, expected, file, prior):
@@ -106,7 +116,7 @@ def stored_chat(content, special, round_trip=None):
         ):
             if actual != expected:
                 raise Refused(f"The stored {name} is {actual!r}. The template and tokenizer give {expected!r}. "
-                              "To write the marks anew, run python fast.py file FILE NEW --form text.original --original MODEL")
+                              "To write the marks anew, run uv run fast.py file FILE NEW --form text.original --original MODEL")
     return chat
 
 

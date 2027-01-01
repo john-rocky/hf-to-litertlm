@@ -1,5 +1,5 @@
 """The checks of a file that the command `model` has just written, one line after the other."""
-from . import check_checkpoint, check_memory, half_products, progress
+from . import check_checkpoint, check_memory, half_products, original_side, progress
 from .arguments import CPU_TABLE
 from .check_opens import ran_on_gpu, reason_not_to_ask
 from .check_original import checks, ends_told, opens_alone
@@ -37,13 +37,16 @@ def test(a, path, matrices, chat, original, report, clock, by_text, author=None,
     report["test"] = {"passed": False, "checks": []}
     if not getattr(original.config, "inkling", False):
         say_next(NEXT["scores" if author else "numbers"])
-    half, sums = half_products.requested(report["form"]["decode"]), a.bits == 4 and not a.no_sums
+    early = getattr(a, "sums_first", False)
+    original_side.folder.set(getattr(a, "original_side", None))
+    original_side.written.set(report.setdefault("original_files", {}) if original_side.folder.get() else None)
+    half, sums = half_products.requested(report["form"]["decode"]), a.bits == 4 and not a.no_sums and not early
     texts = by_text or "kv_cache" in report
     reads = reading_work(texts, sums)
 
     def lines():
         checked = checks(path, chat, original, a.threads, by_text, author, no_sums=a.no_sums, expected=expected,
-                         options=getattr(a, "retry_options", ()), prior=prior)
+                         options=getattr(a, "retry_options", ()), prior=prior, sums_first=early)
         for name, line in checked:
             yield name, line
             if "runtime_bytes" in line.details:

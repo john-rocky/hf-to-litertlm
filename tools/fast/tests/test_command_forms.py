@@ -78,7 +78,7 @@ class Commands(Folder):
         words = cli(*self.args, "--scales", "fit", "--no-test")
         self.assertEqual(read_lm.read(self.old).config.mixture.block, 32)
         refused = cli("file", self.old, self.new, "--form", DENSE, "--no-test", code=2)
-        self.assertIn("python fast.py model MODEL NEW --form experts.with_dense", refused)
+        self.assertIn("uv run fast.py model MODEL NEW --form experts.with_dense", refused)
         self.assertIn("experts with one 16-bit scale for 32 weights", next(s for s in words.splitlines() if s.startswith("rounding ")))
         c = to_config(settings("ME") | EXPERTS | dict(moe_intermediate_size=48), 256)
         with self.assertRaisesRegex(Refused, "48 columns.*--bits 8"):

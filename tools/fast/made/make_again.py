@@ -27,7 +27,7 @@ a prompt graph that these texts do not use. The new file has today's graph, so i
 
 --folder DIR  where the files are laid (default: ./again). A file that is there with the right SHA-256 is not fetched twice.
 --tool DIR    this copy of tools/fast in place of the version in the list. A newer version may write other bytes: it adds graphs for short prompts, for
-              instance. `python fast.py test PUBLISHED NEW` then compares the weights, the scores and a few answers of the two files.
+              instance. `uv run fast.py test PUBLISHED NEW` then compares the weights, the scores and a few answers of the two files.
 
 Exit code: 0 the same bytes (older.json: the same matrices, and scores close by), 1 others, 2 a file or a version did not come, 3 the tool wrote no file, or
 can not compare the two."""

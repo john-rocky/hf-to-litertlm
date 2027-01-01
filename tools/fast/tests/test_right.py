@@ -118,6 +118,12 @@ class Replies(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertFalse(right.right(text, "42", False, False)[0])
 
+    def test_retracted_answer(self):
+        text = "The answer is 42. I was wrong. It is 43."
+        self.assertEqual(right.right(text, "42", False), (False, "43"))
+        self.assertEqual(right.right(text, "43", False), (True, "43"))
+        self.assertEqual(right.extract("The answer is 42. I was wrong about the 43 items."), "42")
+
     def test_final_number_in_prose(self):
         for text in ("**42** (= 41 + 1)", "The total is 42 for all 3 groups.", "\\boxed{43}\nActually, it's 42."):
             with self.subTest(text=text):

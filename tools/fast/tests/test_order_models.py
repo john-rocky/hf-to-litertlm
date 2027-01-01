@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 import numpy as np
 
-from fast import forms, hf_config, simulate
+from fast import bailing, forms, hf_config, simulate
 from fast.container import Source
 from fast.decoder import write_graph
 from fast.moe import Projection
@@ -29,6 +29,8 @@ def examples():
         if c.mixture:
             c = replace(c, mixture=replace(c.mixture, bits=4))
         form, _ = forms.choose(c, name, 4)
+        if name == bailing.KIND:  # as in the command model
+            bailing.forms_for(form, [])
         yield name, c, without_precision(form)
         if name == "qwen3_5_moe_text":
             m = replace(c.mixture, inside=3, chosen=8, block=32)

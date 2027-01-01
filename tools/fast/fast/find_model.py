@@ -8,6 +8,7 @@ The small files come first. The weights are gigabytes, so they are fetched only 
 import math
 import re
 import shutil
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -177,6 +178,13 @@ def find_model(model, head=False, small=None, *, text_only=False):
         if len(files) == 1 and not names.intersection((INDEX, ONE, *ADAPTER)):
             source.missing(files[0])
             return source
+    if small is not None and "config.json" in small:
+        from . import eagle_settings, draft_settings
+        names = source.sizes if source.sizes is not None else {p.name for p in source.folder.iterdir()}
+        if "pytorch_model.bin" in names and not set(names).intersection((ONE, INDEX, *ADAPTER)):
+            if eagle_settings.recognized(draft_settings.load(source.folder)):
+                source.missing("pytorch_model.bin")
+                return source
     source.missing()
     return source
 
@@ -187,7 +195,7 @@ def ask_server(model, revision=None, small=SMALL):
     except ImportError:
         raise Unusable("Install huggingface_hub to download a model, or name a folder that holds it.") from None
     try:
-        now = HfApi().model_info(model, revision=revision, files_metadata=True)
+        now = patiently(lambda: HfApi().model_info(model, revision=revision, files_metadata=True))
     except Exception as e:
         raise not_downloaded(model, e) from None
     sizes = {f.rfilename: f.size for f in now.siblings or [] if "/" not in f.rfilename}
@@ -213,9 +221,34 @@ def download(model, revision, files):
     from huggingface_hub import snapshot_download
 
     try:
-        return Path(snapshot_download(model, revision=revision, allow_patterns=files, ignore_patterns=FOLDERS))
+        return Path(patiently(lambda: snapshot_download(model, revision=revision, allow_patterns=files, ignore_patterns=FOLDERS)))
     except Exception as e:
         raise not_downloaded(model, e) from None
+
+
+def patiently(ask):
+    """ask(), and again when Hugging Face takes no more requests from here. It counts them over five minutes, and says how long the wait is."""
+    from .container import pause
+
+    for attempt in range(3):
+        try:
+            return ask()
+        except Exception as e:
+            answer = answer_behind(e)
+            if attempt == 2 or getattr(answer, "status_code", None) != 429:
+                raise
+            left = re.search(r";\s*t=(\d+)", answer.headers.get("ratelimit") or "")  # "api";r=0;t=55
+            wait = pause(answer.headers.get("retry-after") or left and left[1], attempt)
+        progress.say(f"waiting   Hugging Face takes no more requests from here at the moment. Trying again in {wait + 1} seconds ({attempt + 2} of 3)")
+        time.sleep(wait + 1)
+
+
+def answer_behind(error):
+    """The answer of the server; it can lie behind another error."""
+    while error is not None:
+        if getattr(answer := getattr(error, "response", None), "status_code", None) is not None:
+            return answer
+        error = error.__cause__ or error.__context__
 
 
 def not_downloaded(model, error):
@@ -232,11 +265,11 @@ def old_copy(model):
 
 
 def why(error):
-    """One sentence for what the download library reports in many lines. The answer of the server can lie behind another error."""
-    text, answer, kinds = f"{type(error).__name__}: {' '.join(str(error).split())}", None, set()
-    while error is not None and answer is None:
+    """One sentence for what the download library reports in many lines."""
+    text, answer, kinds = f"{type(error).__name__}: {' '.join(str(error).split())}", getattr(answer_behind(error), "status_code", None), set()
+    while error is not None:
         kinds.add(type(error).__name__)
-        answer, error = getattr(getattr(error, "response", None), "status_code", None), error.__cause__ or error.__context__
+        error = error.__cause__ or error.__context__
     if "RevisionNotFoundError" in kinds:
         return "it has no such revision."
     if "GatedRepoError" in kinds or answer == 403:

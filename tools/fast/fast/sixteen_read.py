@@ -49,6 +49,8 @@ def vocabulary(container):
                     cut = lambda text: vocab.cut("".join(letters.get(b, chr(b)) for b in text.encode()))
                 continue
             tokenizer = Tokenizer.from_str(zlib.decompress(data[8:]).decode())
+            if hasattr(tokenizer, "compile"):  # from version 1.0 on
+                tokenizer = tokenizer.compile()
             cut = lambda text: tokenizer.encode(text, add_special_tokens=False).ids
     return vocab, cut, template
 

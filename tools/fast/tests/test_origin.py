@@ -1,8 +1,10 @@
 """The notes in the header of a new file: how it was made, in words that somebody else can use, and nothing about this machine."""
 import hashlib
+import io
 import re
 import sys
 import unittest
+from contextlib import redirect_stderr
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -13,7 +15,7 @@ from test_file import Folder, fast  # noqa: E402
 from test_original import run_model, write_original  # noqa: E402
 from tiny_file import write_tiny_file  # noqa: E402
 
-from fast import __version__, find_model, origin, precision  # noqa: E402
+from fast import __version__, find_model, origin, precision, progress  # noqa: E402
 from fast.container import Container  # noqa: E402
 from fast.errors import Unusable  # noqa: E402
 
@@ -167,6 +169,41 @@ class OriginTest(Folder):
             server().model_info.side_effect = RevisionNotFoundError("404")
             self.assertRaisesRegex(Unusable, "no such revision", find_model.find_model, "owner/model@0123abcd")
             server().model_info.assert_called_with("owner/model", revision="0123abcd", files_metadata=True)
+
+    def test_too_many_requests(self):
+        """Hugging Face says how long to wait. The tool waits, and gives up at the third refusal."""
+
+        class Busy(Exception):
+            response = SimpleNamespace(status_code=429, headers={"retry-after": "143"})
+
+        def behind():
+            try:
+                raise Busy
+            except Busy as e:
+                raise RuntimeError("not in the cache") from e
+
+        def second():
+            asked.append(1)
+            return behind() if len(asked) < 2 else "the answer"
+
+        asked = []
+        with mock.patch.object(find_model.time, "sleep") as slept, redirect_stderr(io.StringIO()) as out, progress.told():
+            self.assertEqual(find_model.patiently(second), "the answer")
+            self.assertEqual([x.args for x in slept.call_args_list], [(144,)])
+            slept.reset_mock()
+            asked.clear()
+            with mock.patch.object(Busy.response, "headers", {"ratelimit": '"api";r=0;t=143'}):
+                self.assertEqual(find_model.patiently(second), "the answer")
+            self.assertEqual([x.args for x in slept.call_args_list], [(144,)])
+            with mock.patch("huggingface_hub.HfApi") as server:
+                server().model_info.side_effect = Busy("429")
+                self.assertRaisesRegex(Unusable, "no more requests from here for a while", find_model.find_model, "owner/model")
+                self.assertEqual(server().model_info.call_count, 3)
+            with self.assertRaises(ZeroDivisionError):
+                find_model.patiently(lambda: 1 / 0)
+            self.assertEqual(slept.call_count, 3)
+        line = "waiting   Hugging Face takes no more requests from here at the moment. Trying again in 144 seconds ({} of 3)"
+        self.assertEqual(out.getvalue().splitlines(), [line.format(n) for n in (2, 2, 2, 3)])
 
 
 if __name__ == "__main__":

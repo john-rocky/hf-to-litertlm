@@ -61,6 +61,7 @@ class File:
         if end > len(self.bytes):
             raise Unusable(f"{path} is cut short: it should have {end:,} bytes and has {len(self.bytes):,}. Copy or download it again.")
         self.sections = [(s.dataType, _model_type(s), s.beginOffset, s.endOffset) for s in sections]
+        self.drafts = next((x for s in sections if (x := _item(s, b"model_drafts"))), "")
         graphs = [Graph(self, *s) for s in self.sections if s[0] == KIND.TFLiteModel]
         decoders = [g for g in graphs if "decode" in g.signatures]
         if len(decoders) != 1:
@@ -81,10 +82,11 @@ class File:
             from .metadata import check_cache_ports
             check_cache_ports(self)
         section = next(s for s in sections if s.beginOffset == self.decoder.begin)
+        self.draft_note = _item(section, b"model_drafts")
         backends = _item(section, b"backend_constraint").lower()
         note = next((item.value.value for item in section.items or [] if item.key == precision.NOTE.encode()), None)
         self.activation_note = note.decode("utf-8", "replace") if isinstance(note, bytes) else note
-        self.copied = _item(section, b"model_drafts").startswith("copy ") and "verify" in self.decoder.signatures
+        self.copied = self.draft_note.startswith("copy ") and "verify" in self.decoder.signatures
         self.blocks = _item(section, b"nemotron_h")
         self.half_products = _item(section, b"products") == "fp16"
         self.kimi_products = _item(section, b"kimi_products")
@@ -128,6 +130,13 @@ class File:
                 if any(inputs[n] not in read for n in wanted):
                     return f"A Mamba state of {name} is not read."
                 continue
+            if "verify" in graph.signatures:  # with drafts there are queues of rows and a second recurrence too, so go by the state that each one reads
+                reads = lambda ops, index, port: next((op for op in ops if op.inputs is not None and len(op.inputs) > index and op.inputs[index] == inputs[port]), None)
+                conv = [reads(conv, 1, f"kv_cache_mc_{i}") for i in layers]
+                updates = [next((op for op in updates if reads([op], 5, f"kv_cache_mr_{i}") and op.outputs is not None
+                                 and len(op.outputs) > 1 and op.outputs[1] == outputs[f"kv_cache_mr_{i}"]), None) for i in layers]
+                if None in (*conv, *updates):
+                    return f"A Mamba layer of {name} has no convolution or no state update for its own state."
             if len(conv) != len(layers) or len(updates) != len(layers):
                 return f"Each Mamba layer of {name} needs one convolution and one state update."
             for i, step, update in zip(layers, conv, updates):

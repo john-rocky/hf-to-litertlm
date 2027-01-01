@@ -241,13 +241,14 @@ class Visits(Folder):
                 lengths.add(inputs[6].item())
             return compare_body(memory, op, inputs)
 
-        for count in range(1, 7):
-            with self.subTest(drafts=count):
+        cases = [(n, "pairs" if n == 6 else "one_operator") for n in range(1, 7)]
+        for count, check in [*cases, (4, "rows")]:
+            with self.subTest(drafts=count, check=check):
                 bodies.clear()
                 slots.clear()
                 config = replace(c, cache={2: 324, 5: 176}.get(count, c.cache))
                 draft_model = d.with_a_last_matrix() if count == 6 else d
-                graph = write_drafted(config, "published", [16], draft_model, count, "pairs" if count == 6 else "one_operator")
+                graph = write_drafted(config, "published", [16], draft_model, count, check)
                 self.assertFalse([f for f in contract.broken(Model(Source(graph))) if f.effect in (contract.WRONG, contract.REFUSED)])
                 with patch.object(Memory, "step", checked):
                     worst = prove_drafts(graph, config, draft_model, count, stand_ins(Weights(sizes), draft_model))

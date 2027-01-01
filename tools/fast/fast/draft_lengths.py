@@ -14,16 +14,26 @@ class Model(GraphModel):
     copy_casts = True  # Prove the graph in full precision. The range trial uses the stored casts.
 
 
-def sizes_beside(drafter, drafts):
+def sizes_beside(language, drafter, drafts):
     """Numbers in the graphs that are neither the length of a prompt nor that of the cache."""
     d, c = drafter, drafter.config
     heads = c.layers * c.kv_heads
     keys = heads * c.head_dim
     fixed = {DIGIT, SMALL, d.mask, d.short, d.rank, d.block, heads, keys, 2 * keys, len(d.taps) * c.hidden, *d.windows}
+    fixed.update(h // language.kv_heads * (drafts + 1) for h in (language.heads, *language.heads_per_layer))
     fixed.update(i * c.kv_heads for i in range(c.layers))
-    if d.kind != "look_ahead":
+    if d.kind == "look_ahead":
+        from .look_ahead import COLUMNS
+
+        fixed.update((COLUMNS, d.groups))
+        for m in (language.mixture, c.mixture):
+            if m:
+                fixed.update((m.experts, m.chosen, m.width))
+        for start, count, size in d.runs():
+            fixed.update((start, count, size, count * size))
+    else:
         rows = d.rows(drafts)
-        fixed.update((rows - 1, rows, rows + drafts + 1))
+        fixed.update((rows - 1, rows, rows + drafts + 1, c.heads // c.kv_heads * rows))
         fixed.update(range(0, rows, 2))  # starts of pairs of rows
     if d.kind == "dflash2":
         fixed.update(prove_dflash2.fixed_sizes(d, drafts))
@@ -54,9 +64,16 @@ def count(c, d, asked, default):
 
     drafts = draft_settings.count(asked, maximum(c, d), default, d.kind)
     width = d.config.head_dim
-    if width % 8 or width & (width - 1) and d.config.norm_eps < 1e6:
+    if width % 8 or d.kind != "eagle3" and width & (width - 1) and d.config.norm_eps < 1e6:
         raise Refused("The draft head width must be a power of two and at least eight for the GPU norm.")
     return drafts
+
+
+def has_rows(model):
+    """Inspect both kinds of attention, including a block beside two language products."""
+    from .contract import ATTENTION
+
+    return any(op.kind == ATTENTION and op.inputs[3].shape[1] > 1 for op in model.signature("verify").graph.operators)
 
 
 def check_logits(s, c, name):

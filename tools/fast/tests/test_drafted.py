@@ -115,7 +115,7 @@ class Proof(unittest.TestCase):
 
     def test_two_products_for_language_layers_even_with_pairs(self):
         form = dict(form="max", prompt=dict(attention="two_products"))
-        for check in ("one_operator", "pairs"):
+        for check in ("one_operator", "pairs", "rows"):
             graph, worst = proved(LANGUAGE, DSPARK, 4, form, check)
             self.assertLess(worst, 1e-12)
             model = Read(Source(graph))
@@ -126,7 +126,7 @@ class Proof(unittest.TestCase):
                 for kind in "kv":
                     self.assertIn(verify.outputs[f"kv_cache_{kind}_{layer}"], products)
             rows = [op.inputs[0].shape[2] for op in verify.graph.operators if op.kind == "odml.sdpa_transposed"]
-            self.assertEqual(rows, [2, 2, 1] * 2 if check == "pairs" else [5, 5])
+            self.assertEqual(rows, {"pairs": [2, 2, 1] * 2, "one_operator": [5, 5], "rows": [10, 10]}[check])
 
     def right(self, *arguments):
         graph, worst = proved(*arguments)

@@ -44,6 +44,7 @@ WATCH = {"qa", "qb", "q", "abc", "channels", "o", "gate", "down", "head"}  # of 
 FIRST = 32  # the first input counts as this many ordinary tokens
 LARGE = 3.0  # clip the other inputs at this multiple of the usual size
 RUN = 512  # columns of the sum that are added at once
+PANEL = 320  # one full OpenBLAS column panel for the float32 products
 FRONT = 600  # after a template first adds more characters than this, use a short explicit system message in subsequent conversations
 
 
@@ -134,6 +135,7 @@ class Sum:
     def __init__(self, columns):
         self.half, self.lock = np.zeros((columns, columns), "f4"), Lock()
         self.unit, self.weight = None, 0.0
+        self.started = False
 
     def add(self, x):
         x = self.clipped(x)
@@ -142,7 +144,8 @@ class Sum:
                 self.add_columns([x], a)
 
     def clipped(self, x):
-        size = np.sqrt(np.square(x).mean(1, keepdims=True))
+        squares = np.square(x)
+        size = np.sqrt(squares.mean(1, keepdims=True))
         median = np.median(size)
         if median == 0:
             # A silent majority gives no bound for the tokens that did reach this matrix.
@@ -158,13 +161,48 @@ class Sum:
                     self.unit = unit
                 self.weight += float(median) ** 2
         usual = LARGE * median
-        return x[1:] * np.minimum(1, usual / np.maximum(size[1:], usual))
+        factor = np.minimum(1, usual / np.maximum(size[1:], usual))
+        return np.multiply(x[1:], factor, out=squares[1:] if squares.dtype == factor.dtype else None)
 
     def add_columns(self, inputs, a):
         for x in inputs:
             part = x[:, a : a + RUN].T @ x[:, a:]
             with self.lock:
+                self.started = True
                 self.half[a : a + RUN, a:] += part
+
+    def strips(self, inputs):
+        """One writer per strip, with the pieces in text order. The first
+        product can go straight into the sum, without a temporary or a lock."""
+        first, self.started = not self.started, True
+        for a in range(0, len(self.half), RUN):
+            # Skip a rectangle below the diagonal. Keep both edges on full
+            # BLAS panels (12 rows and 320 columns on Haswell). The final
+            # eight rows use a different kernel, so keep their original width.
+            # Leave the square last block intact for NumPy's symmetric product.
+            if len(self.half) - a >= 3 * PANEL:
+                split = a + (PANEL + 11) // 12 * 12
+                tail = a + RUN // 12 * 12
+                yield self.half[a:split, a:], inputs, a, a, first
+                yield self.half[split:tail, a + PANEL:], inputs, split, a + PANEL, first
+                yield self.half[tail:a + RUN, a:], inputs, tail, a, first
+            else:
+                yield self.half[a:a + RUN, a:], inputs, a, a, first
+
+    @staticmethod
+    def collect(job):
+        dest, inputs, i, j, first = job
+        scratch = None
+        for x in inputs:
+            left, right = x[:, i:i + len(dest)].T, x[:, j:]
+            if first:
+                np.matmul(left, right, out=dest)
+                first = False
+            else:
+                if scratch is None:
+                    scratch = np.empty(dest.shape, "f4")
+                np.matmul(left, right, out=scratch)
+                dest += scratch
 
     def runs(self):
         return [self.half[a : a + RUN, a:] for a in range(0, len(self.half), RUN)]
@@ -260,9 +298,8 @@ class Reading:
         table = self.original.weights["embed"]
         table.pass_over()
         rows = {token: finite_rows(table, token, 1) for token in dict.fromkeys(token for piece in self.pieces for token in piece)}
-        empty = {n: np.zeros((c.kv_heads, n, c.head_dim), "f4") for n in {len(piece) for piece in self.pieces}}
         steps = [
-            self.steps(np.concatenate([rows[token] for token in tokens]), empty[len(tokens)], part, i)
+            self.steps(np.concatenate([rows[token] for token in tokens]), None, part, i)
             for i, (tokens, part) in enumerate(zip(self.pieces, seen, strict=True))
         ]
         rows.clear()
@@ -274,10 +311,6 @@ class Reading:
         def clip(job):
             total, inputs = job
             return total, [part for x in inputs if (part := total.clipped(x)) is not None]
-
-        def collect(job):
-            total, inputs, a = job
-            total.add_columns(inputs, a)
 
         def advance_all():
             # Float32 sums depend on order. Add each column in text order, with
@@ -296,14 +329,14 @@ class Reading:
                     part.clear()
                 clipped = list(self.pool.map(clip, groups.items()))
                 groups.clear()
-                jobs = ((total, xs, a) for total, xs in clipped if xs for a in range(0, xs[0].shape[1], RUN))
-                list(self.pool.map(collect, jobs))
+                jobs = (job for total, xs in clipped if xs for job in total.strips(xs))
+                list(self.pool.map(Sum.collect, jobs))
                 clipped.clear()
                 self.sum_seconds += time.monotonic() - began
             return True
 
         for layer in range(c.layers + 1):
-            # Expert models pause before the next layer so that only one batch holds its queries and caches.
+            # Pause between whole layers so only one batch holds its queries and caches.
             self.tell(f"the original reads the text, layer {min(layer + 1, c.layers)} of {c.layers}")
             if layer - 1 in c.expert_layers:
                 if self.scratch:
@@ -330,14 +363,16 @@ class Reading:
             yield None, "head", self.sums.pop((None, "head"))
 
     def steps(self, vectors, empty, seen, piece=0):
+        """A whole piece supplies its own keys and values. The empty cache
+        argument remains for readers that override this method."""
         c, n = self.original.config, len(vectors)
         places = np.arange(n)
         if c.mixture and c.mixture.inside:
             # The checkpoint still has a single dense matrix across all pieces.
             c = replace(c, mixture=replace(c.mixture, inside=0))
         return decoder(
-            c, lambda name: self.weight(name, seen, piece), vectors, places, places, np.tri(n, dtype="?"), lambda layer, q: empty.copy(), lambda layer: empty.copy(),
-            history=before_a_text(c), attention=np.float32, between_layers=bool(c.mixture), stored=False, observe=self.observe,
+            c, lambda name: self.weight(name, seen, piece), vectors, places, places, np.tri(n, dtype="?"), None, None,
+            history=before_a_text(c), attention=np.float32, between_layers=True, stored=False, observe=self.observe,
             between_norm="between_norm" if "between_norm" in self.original.vectors else "norm",
         )  # fmt: skip
 

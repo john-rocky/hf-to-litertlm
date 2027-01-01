@@ -37,7 +37,7 @@ class DraftCount(argparse.Action):
 def count(asked, limit, default, kind):
     if asked and asked > limit:
         raise Unusable(f"--drafts {asked}: this draft model writes 1 to {limit} drafts for a pass.")
-    default = {"look_ahead": 3, "dflash2": 5}.get(kind, default)
+    default = {"eagle3": 3, "look_ahead": 3, "dflash2": 5}.get(kind, default)
     return asked or min(limit, default)
 
 
@@ -101,7 +101,8 @@ def library(settings):
 def separate(settings):
     from .dflash2_settings import recognized
 
-    return recognized(settings) or any(
+    from . import eagle_settings
+    return recognized(settings) or eagle_settings.recognized(settings) or any(
         isinstance(part, dict) and {"target_layer_ids", "dflash_config", "transformer_layer_config"} & part.keys()
         for part in (settings, settings.get("native_model_kwargs"))
     )
@@ -167,7 +168,7 @@ def reserved_anchor(s):
 
 
 def read(settings, language=None, *, mask_token=None):
-    from . import draft_rotation, spark_draft
+    from . import draft_rotation, spark_draft, window_draft
     from .draft_parent import DIGESTS
 
     s = settings.copy()
@@ -183,15 +184,19 @@ def read(settings, language=None, *, mask_token=None):
         flat_spellings(s)
     if spark_draft.recognized(s):
         s = spark_draft.settings(s, language)
+    if window_draft.recognized(s):
+        s = window_draft.settings(s)
     layers = s.get("transformer_layer_config", {})
     check(isinstance(layers, dict), "transformer_layer_config", "must be an object")
     if library(s):
         layers = s["transformer_layer_config"] = layers.copy()
-    if s.get("speculators_model_type") == "eagle3":
-        raise Refused("The speculators_model_type 'eagle3' needs a recurrent draft. Choose DSpark or DFlash for this target.")
-    if not library(s) and "target_layer_ids" not in s:
-        if "eagle3" in str(s.get("architectures")).lower():
-            raise Refused("The EAGLE 3 architectures need a recurrent draft. Choose DSpark or DFlash for this target.")
+    from . import eagle_settings
+    eagle = eagle_settings.recognized(s)
+    if eagle:
+        if mask_token is not None:
+            raise Refused("An EAGLE 3 draft model uses no mask token. Leave --mask-token out.")
+        eagle_settings.validate(s)
+    if not eagle and not library(s) and "target_layer_ids" not in s:
         if s.get("model_type") in ("deepseek_v3", "deepseek_v4", "deepseek_v41"):
             raise Refused(f"Unsupported draft model_type {s['model_type']}. Use a decoder and a separate draft with grouped queries.")
         if s.get("container") and "num_hidden_layers" not in s:
@@ -206,7 +211,8 @@ def read(settings, language=None, *, mask_token=None):
         if "mask_token_id" in combined and combined["mask_token_id"] != mask_token:
             raise Refused(f"--mask-token {mask_token} disagrees with the draft model's mask_token_id ({combined['mask_token_id']}).")
         s["mask_token_id"] = combined.setdefault("mask_token_id", mask_token)
-    declarations(s, combined)
+    if not eagle:
+        declarations(s, combined)
     # Earlier speculators DFlash configs give the proposal span instead
     # of the anchor flag and identify windows directly in layer_types.
     if (library(s) and s.get("speculators_model_type") == "dflash" and s.get("architectures") == ["DFlashDraftModel"]
@@ -251,25 +257,25 @@ def read(settings, language=None, *, mask_token=None):
     if "norm_eps" in combined and "rms_norm_eps" in combined:
         check(combined["rms_norm_eps"] == combined["norm_eps"], "norm_eps", "disagrees with rms_norm_eps")
     if "sample_from_anchor" in combined and not library(s):
-        check(combined["sample_from_anchor"] == bool(s.get("markov_rank")), "sample_from_anchor", "disagrees with the draft type")
+        check(combined["sample_from_anchor"] == (bool(s.get("markov_rank")) and not s.get("sinks")), "sample_from_anchor", "disagrees with the draft type")
     mode = combined.get("attention_mode", "gqa")
     if mode != "gqa":
         raise Refused(f"The draft setting attention_mode={mode!r} is unsupported. Choose a draft with attention_mode='gqa'.")
     if combined.get("kv_lora_rank") and combined.get("qk_nope_head_dim"):
         raise Refused("The draft setting kv_lora_rank requires latent attention. Choose a draft with grouped queries.")
     if library(s):
-        check("is_causal" not in combined, "is_causal", "is unsupported with transformer_layer_config")
+        check(eagle or "is_causal" not in combined, "is_causal", "is unsupported with transformer_layer_config")  # EAGLE 3 has checked its own
         check(combined.get("hidden_act", "silu") == "silu", "hidden_act", "must be silu")
         check(combined.get("markov_head_type", "vanilla") == "vanilla", "markov_head_type", "must be vanilla")
     else:
-        check("sliding_window_non_causal" not in combined, "sliding_window_non_causal", "needs transformer_layer_config")
+        check(eagle or "sliding_window_non_causal" not in combined, "sliding_window_non_causal", "needs transformer_layer_config")
         check(not (s.get("markov_rank") and s.get("is_causal")), "is_causal", "cannot be true for this DSpark model")
     kinds = combined.get("layer_types")
     if kinds is not None:
         check(isinstance(kinds, list) and kinds and all(isinstance(x, str) for x in kinds), "layer_types", "needs a nonempty list of layer types")
         if "sliding_attention" in kinds:
             window = combined.get("sliding_window")
-            check(combined.get("use_sliding_window", not library(s)) and type(window) is int and window > 0,
+            check(combined.get("use_sliding_window", eagle or not library(s)) and type(window) is int and window > 0,
                   "sliding_window", "needs a positive window with use_sliding_window enabled")
     draft_rotation.normalize(s, combined, language)
     for key in ("rope_theta", "rms_norm_eps", "norm_eps"):
@@ -284,7 +290,7 @@ def read(settings, language=None, *, mask_token=None):
                 layers[key] = s[key]
         for key in ("sliding_window_non_causal", "target_model", "mask_token_id", "aux_hidden_state_layer_ids", "sample_from_anchor",
                     "draft_vocab_size", "block_size", "markov_rank", "prediction_tokens", "verified_anchor_tokens", "speculators_config",
-                    "target_revision", "base_model_name_or_path", *DIGESTS):
+                    "target_revision", "base_model_name_or_path", "target_model_id", "target_model_name_or_path", *DIGESTS):
             if key in layers:
                 s[key] = layers[key]
     if "norm_eps" in combined:
@@ -300,6 +306,7 @@ pretraining_tp training_block_size num_anchors initial_context_length shift_labe
 rope_scaling rope_type partial_rotary_factor rotary_pct rope_interleaved attention_type attention_multiplier attn_logit_softcapping final_logit_softcapping
 """.split())
 COMPUTES = re.compile("bias|scal|multiplier|norm|gate|causal|softcap|lora|expert|residual|rope_interleave$|tap_mode")
+READ = {"has_embed_tokens", "has_lm_head", "sinks"}  # by drafter.py
 FACTOR = re.compile("scal|multiplier")  # one changes nothing here; elsewhere it can be a switch or a cap
 TRAINING = re.compile("^(loss|grad|gradient|max_grad|train|training|optimizer)_")
 
@@ -308,7 +315,7 @@ def unknown(settings):
     """Names that no reader knows, and those of this kind that change what a layer computes."""
     from .dflash2_settings import WORDS
 
-    return sorted(k for k in settings if k not in WORDS and (k not in NO_EFFECT or k == "final_logit_softcapping"))
+    return sorted(k for k in settings if k not in WORDS | READ and (k not in NO_EFFECT or k == "final_logit_softcapping"))
 
 
 def declarations(s, combined):
@@ -428,7 +435,8 @@ def preflight(a, folder, most, default, old=None):
     from . import dflash2_settings, drafter, look_ahead_weights, spark_draft
     from .container import Container
 
-    settings = checked_settings(a, folder)
+    from . import eagle_settings
+    settings = eagle_settings.resolve(checked_settings(a, folder), eagle_settings.options(a))
     kind = settings.get("model_type")
     separate_model = separate(settings)
     if not separate_model and kind == "flint":
@@ -470,7 +478,9 @@ def preflight(a, folder, most, default, old=None):
                     raise Refused(f"The look-ahead layer has another {field} size. Take a checkpoint with the same sizes as the file.")
         # Tying changes which table is read, not the layer dimensions.
         return settings, look_ahead_weights.layer(c, tied=False)
-    if experts and not d.spark:
+    if d.kind == "eagle3":
+        most = d.most
+    elif experts and not d.spark:
         most = 8
     check_header(s, d, looped, embed, layers)
     drafts = count(a.drafts, min(d.most, most), default, d.kind)

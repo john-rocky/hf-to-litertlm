@@ -3,7 +3,7 @@
 This makes a smaller 4-bit file from the original model; a `.litertlm` file alone is not enough. [`choose`](CHOOSE.md) tries several forms itself. Run it in the folder `tools/fast` of the [README](README.md):
 
 ```sh
-uv run fast.py model openbmb/MiniCPM5-2B smaller.litertlm --bits 4 --rounding text --scales fit
+uv run fast.py model openbmb/MiniCPM5-2B smaller.litertlm --bits 4 --rounding text --scales fit --no-draft-file
 ```
 
 The new file has 1.35 GB, the README's `faster.litertlm`, also in 4 bits, 1.54 GB. On the GPU of an Apple M5 Max, the new file replied at 244 tokens a second, `faster.litertlm` at 235, and one without `--scales fit` at 212. All three read the prompt equally fast. These are medians of six launches each, in turn, with LiteRT-LM 0.21.0, 1,024 prompt and 256 reply tokens. [One scale for a whole row](#one-scale-for-a-whole-row) can reply faster still on a Mac; its answers need more care.
@@ -91,7 +91,7 @@ If you let the model think before it answers, ask that way too: add `--think --t
 With `--rounding text`, the layers take most of the time. When you change only the length of the context (`--context`), the bits of the token table (`--table`) or those of the output matrix (`--output-bits`), name the file that you have:
 
 ```sh
-uv run fast.py model openbmb/MiniCPM5-2B longer.litertlm --bits 4 --rounding text --scales fit --context 32768 --layers-from smaller.litertlm
+uv run fast.py model openbmb/MiniCPM5-2B longer.litertlm --bits 4 --rounding text --scales fit --context 32768 --layers-from smaller.litertlm --no-draft-file
 ```
 
 The tool then copies the rounded layers from `smaller.litertlm`. On a Linux PC with 8 cores, their rounding had taken 24 minutes, and the new file was written in half a minute. With the longer context, the checks took 35 minutes and 26 GB of memory.

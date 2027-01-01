@@ -1,7 +1,7 @@
-"""Short convolutions and linear attention beside a draft model.
+"""Short convolutions and linear attention beside a draft model. late_mamba.py has the Mamba layers.
 
 A checking pass leaves its convolution inputs in a queue per layer. Linear attention
-has a second queue for gates. The distance between the two start positions tells the
+has a second queue for gates, and Mamba for time steps. The distance between the two start positions tells the
 next call how many rows to commit.
 Prompts and single tokens commit their own rows at once.
 
@@ -13,7 +13,7 @@ from dataclasses import replace
 
 import numpy as np
 
-from . import convolutions, delta_block, gated_delta, short_conv
+from . import convolutions, delta_block, gated_delta, late_mamba, short_conv
 from .drafted import Drafted
 from .drafter_weights import DIGIT
 from .graph import BOOL, INT32, OP, WEIGHT, filled, tfl
@@ -30,7 +30,7 @@ def queues(c, layers):
     if getattr(c, "inkling", False):
         start = c.draft_start + layers
         return [f"kv_cache_c_{start + i}" for i in range(1 + 4 * len(c.order))]
-    per_layer = 2 if c.linear_heads else 1
+    per_layer = 2 if c.linear_heads or c.mamba_heads else 1
     return [f"kv_cache_c_{c.draft_start + layers + i}" for i in range(1 + per_layer * len(c.conv_layers))]
 
 
@@ -100,10 +100,12 @@ class LateDrafted(Drafted):
             self.end = n
             if self.c.linear_heads:
                 self.taken = g.concat([flags(w, n), g.constant(np.ones(2 * w), [1, 2 * w, 1])], 1)
+            elif self.c.mamba_heads:
+                self.taken = flags(w, n)
             return
         own = convolutions.real_tokens(g, self.mask, t)[1] if t > 1 else g.integers([1])
         self.end = g.add(n, own)
-        if self.c.linear_heads:
+        if self.c.linear_heads or self.c.mamba_heads:
             self.taken = flags(w + t, self.end)
         places = g.integers(range(w + t))
         move = g.cast(g.op(OP.GREATER_EQUAL, [places, n], [w + t], BOOL), INT32)
@@ -143,6 +145,9 @@ class LateDrafted(Drafted):
         self.result(port, history)
         y = self.filtered(history, rows, name) if self.kind == "verify" else self.select_rows(y, self.behind)
         return g.multiply(gate, y)
+
+    def mamba_layer(self, layer, x, last):
+        return late_mamba.layer(self, layer, x, last)
 
     def state_layer(self, layer, x):
         g, c = self.g, self.c

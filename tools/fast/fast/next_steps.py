@@ -64,10 +64,10 @@ def read_it(new, kinds, named=True):
     """For a file whose rounding followed a text: how to see what it lost. The checks of this tool find only gross faults."""
     yield "read it     has it lost a language, or the thread in a longer text? Fetch text in the languages that it is made for, let this file and one"
     yield "            that you trust read it, and lay the two side by side (GOOD.litertlm stands for the file that you trust):"
-    yield f"            python fast.py pieces pieces.json --kinds {','.join(kinds)}"
-    yield f"            python fast.py read {quoted(new)} pieces.json new.json"
-    yield "            python fast.py read GOOD.litertlm pieces.json good.json"
-    yield "            python fast.py compare good.json new.json"
+    yield f"            uv run fast.py pieces pieces.json --kinds {','.join(kinds)}"
+    yield f"            uv run fast.py read {quoted(new)} pieces.json new.json"
+    yield "            uv run fast.py read GOOD.litertlm pieces.json good.json"
+    yield "            uv run fast.py compare good.json new.json"
     if not named:
         yield "            No language was found in the model's card. Is it made for others than English? Put their codes in front: --kinds ja,de,..."
 

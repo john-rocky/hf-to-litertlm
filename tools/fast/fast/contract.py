@@ -263,6 +263,21 @@ def oldest_runtime(model, *, cpu=False, runtime=None):
     return LONG_STEP if any(a.get("conv_L_cache", 0) > 4 for a in found) else OLDEST_RUNTIME
 
 
+def slower_somewhere(path, runtime, form, kind, other):
+    """What a reader of --path cpu has to know: the attention in two products keeps the older one of the two libraries, which computes the whole cache for
+    every token. Which library is faster depends on the processor. Every Gemma keeps the older one anyhow.
+
+    `other` builds the graph without --path. Where that one stays with the older library as well, or is not known, there is nothing to say."""
+    chooses = not runtime or version(runtime) >= version(TWO_LIBRARIES)
+    if path != "cpu" or not chooses or "gemma" in (kind or "") or {parts.get("attention") for parts in form.values()} != {"two_products"}:
+        return None
+    graph = other()
+    if graph is None or not newer_library(graph):
+        return None
+    return ("Under Linux or Windows on an x86 computer, a file written with --path cpu can write its replies much slower than one written without --path. On an Arm "
+            "processor, as in Android phones, it can be the faster one. Write both and time them on the machine that they are for.")
+
+
 def newer_library(model):
     """Whether the runtime runs this decoder with the newer one of its two libraries on a CPU when nobody chooses: it does as soon as any graph has the
     attention as one operator (runtime/executor/llm_executor_settings_utils.cc in LiteRT-LM 0.21.0, 355-367). iOS and every Gemma keep the older one, and
@@ -435,10 +450,11 @@ class Net(Given):
             elif not all(np.all(np.atleast_2d(sees)[..., : self.count, :] ^ hides) for sees, hides in both):
                 yield "causal_mask", WRONG, "with is_causal a GPU ignores its mask of BOOL, which hides not only later tokens."
         if rows > 2 and width <= 128 and (mask is None or dropped or len(mask.shape) < 4 or mask.shape[1] == 1):  # the kernel of Metal for a prompt
+            count = self.tokens if causal else self.rows_behind(o) or self.tokens
             if causal and not ranged:
                 yield "causal_mask", WRONG, "is_causal is set without the slots in use, and Metal then takes the first token of a prompt for slot 0."
-            elif ranged and self.tokens and rows != self.tokens and (causal or rows > self.rows_behind(o)):
-                yield "rows_of_heads", WRONG, f"q has {rows} rows for {self.tokens} tokens, and Metal takes each row for a token."
+            elif ranged and count and rows != count:
+                yield "rows_of_heads", WRONG, f"q has {rows} rows for {count} tokens, and Metal takes each row for a token."
 
     def mask_behind_product(self, o):
         """A product writes only the slots in use, rounded up to 32. An operator right behind it that works number by number becomes a part of

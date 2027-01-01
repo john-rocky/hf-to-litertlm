@@ -171,7 +171,7 @@ def candidate_args(a, names, new):
 
 def command(a):
     paths = [f"./{p}" if p.startswith("-") else p for p in (a.old, a.new)]
-    args = ["python", "fast.py", "file", *paths, *choices(a), "--threads", str(a.threads)]
+    args = ["uv", "run", "fast.py", "file", *paths, *choices(a), "--threads", str(a.threads)]
     if a.original:
         args += ["--original", a.original]
     if a.gpu:

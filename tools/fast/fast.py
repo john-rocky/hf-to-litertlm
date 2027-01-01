@@ -13,24 +13,24 @@
 # ///
 """Faster .litertlm files.
 
-    python fast.py look  FILE               what the file is and what would change; writes nothing
-    python fast.py sixteen FILE             check 16-bit activations on a CPU
-    python fast.py file  OLD NEW            the faster file, same weights by default
-    python fast.py pick  OLD NEW            time forms here and check the fastest file
-    python fast.py file  --form head.int4 --original PATH OLD NEW   round the original output weights to four bits
-    python fast.py file  OLD NEW --form text.original --original MODEL   update the chat settings and tokenizer
-    python fast.py describe FOLDER          try to infer a decoder from a local configuration
-    python fast.py file  OLD NEW --past author    leave the empty thought out of earlier answers in a known file
-    python fast.py model MODEL NEW --bits 8 a file from the original model
-    python fast.py tune  OLD NEW --original MODEL   learn whole numbers, scales and norms of a 4-bit file
+    uv run fast.py look  FILE               what the file is and what would change; writes nothing
+    uv run fast.py sixteen FILE             check 16-bit activations on a CPU
+    uv run fast.py file  OLD NEW            the faster file, same weights by default
+    uv run fast.py pick  OLD NEW            time forms here and check the fastest file
+    uv run fast.py file  --form head.int4 --original PATH OLD NEW   round the original output weights to four bits
+    uv run fast.py file  OLD NEW --form text.original --original MODEL   update the chat settings and tokenizer
+    uv run --with torch --with transformers fast.py describe FOLDER   try to infer a decoder from a local configuration
+    uv run fast.py file  OLD NEW --past author    leave the empty thought out of earlier answers in a known file
+    uv run fast.py model MODEL NEW --bits 8 a file from the original model
+    uv run --with torch fast.py tune OLD NEW --original MODEL   learn whole numbers, scales and norms of a 4-bit file
     Add --form order to model or file to arrange GPU operations last. Use look FILE --form order for the step counts.
-    python fast.py choose MODEL NEW         choose a checked 4-bit file by speed, size, reading and right answers
-    python fast.py test  OLD NEW            same weights? same answers?
-    python fast.py replace OLD NEW OUT      NEW in a form that may take OLD's name: a broken-off download of OLD ends as a whole file (`replace --help` names one exception)
-    python fast.py pieces, read, compare    has a file lost a language, or the thread in a text?
-    python fast.py ask MODEL REPLIES        count right answers for a file, folder or repository
-    python fast.py draft OLD DRAFTER NEW    copy earlier tokens or add a draft model to guess several tokens per pass
-    python fast.py draft OLD auto [NEW]     list matching drafts or add the first compatible one to NEW
+    uv run fast.py choose MODEL NEW         choose a checked 4-bit file by speed, size, reading and right answers
+    uv run fast.py test  OLD NEW            same weights? same answers?
+    uv run fast.py replace OLD NEW OUT      NEW in a form that may take OLD's name: a broken-off download of OLD ends as a whole file (`replace --help` names one exception)
+    uv run fast.py pieces, read, compare    has a file lost a language, or the thread in a text?
+    uv run fast.py ask MODEL REPLIES        count right answers for a file, folder or repository
+    uv run fast.py draft OLD DRAFTER NEW    copy earlier tokens or add a draft model to guess several tokens per pass
+    uv run fast.py draft OLD auto [NEW]     list matching drafts or add the first compatible one to NEW
 
 Exit code: 0 done, or nothing to do · 1 a check failed or did not finish · 2 a file, an argument or a download can not be used
 3 unsupported model · 4 a fault of this tool
@@ -128,12 +128,19 @@ def check_decoder(path, args):
     stream = sys.stderr if args.command == "look" and args.json else None
     if args.form not in ([TEXT], [FORM]):  # these copy every graph
         args.texture_notice = check_input(container, args.path, stream=stream)
+    if args.command == "file" and not (args.form or args.change or args.prompt_lengths or args.in_place):
+        if any(s.items.get("model_drafts", "").startswith("eagle3 ") for s in container.sections):
+            from fast.copy_file import description
+
+            message = "This file already has EAGLE 3. To change the decoder, run file on its base and add the draft again."
+            return no_change(message, DONE) | description(path)
     if not remote and any("model_passes" in s.items for s in container.sections):
+        from fast.draft_file import section
         from fast.pass_file import warning
         from fast.plans import draft_advice
 
         message = warning(container)
-        if args.form in ([TEXT], [FORM]):
+        if args.form in ([TEXT], [FORM]) or section(container) and not args.prompt_lengths:
             if message:
                 print("look at   " + message, file=sys.stderr)
             return
@@ -177,7 +184,11 @@ def look(a):
             if a.json and "drafts" in info:
                 print(json.dumps(info, indent=1))
             elif not a.json:
-                if drafts := info.get("drafts"):
+                drafts = info.get("drafts")
+                if drafts and drafts["kind"] == "eagle3":
+                    print(f"drafts    EAGLE 3, {drafts['for_each_pass']} tokens per pass, context {info['context']:,}, {drafts['bits']} bits")
+                    print(f"          Reads layer outputs {drafts['reads_layers']}. Use ask --drafts to try it.")
+                elif drafts:
                     print(f"drafts    {drafts['kind']}, {drafts['for_each_pass']} tokens per pass, context {info['context']:,}")
                     if drafts["kind"] == "copy":
                         print("          Use ask --drafts to try copying from earlier text." + (" GPU only." if info["gpu_only"] else ""))
@@ -588,6 +599,15 @@ def arguments():
     return parser
 
 
+def arguments_of_draft(words):
+    """The options of `draft`, for the second file of `model`: arguments() adds only those of the command that was typed."""
+    from fast.draft_command import add_draft_command
+
+    parser = argparse.ArgumentParser()
+    add_draft_command(parser.add_subparsers(dest="command"))
+    return parser.parse_args(words)
+
+
 def exit_code(error):
     return REFUSED if isinstance(error, Refused) else UNUSABLE
 
@@ -664,7 +684,12 @@ def _main():
                     return a.run(a, prepared(a))
                 with prepared(a):
                     return a.run(a)
-            return a.run(a)
+            code = a.run(a)
+            if a.command == "model" and code == DONE:
+                from fast.second_file import write
+
+                write(a, arguments_of_draft)
+            return code
     except BrokenPipeError:
         raise
     except BaseException as e:

@@ -127,13 +127,13 @@ class Graph:
             return x
         return self.op(OP.DEQUANTIZE, [x], self.shapes[x], version=2)
 
-    def constant(self, values, shape, type=FLOAT32, shared=True):
+    def constant(self, values, shape, type=FLOAT32, shared=True, name=None):
         """A constant tensor; an equal one of this graph is used again unless `shared` is False."""
         data = np.asarray(values, NUMPY[type]).tobytes()
         key = type, tuple(shape), data
         if shared and key in self.constants:
             return self.constants[key]
-        x = self.tensor(shape, type)
+        x = self.tensor(shape, type, name)
         self.sub.tensors[x].buffer = self.model.buffer(data)
         return self.constants.setdefault(key, x) if shared else x
 

@@ -59,11 +59,15 @@ def layer(c, weight, rows, last=False, state=1, see=lambda name, x: x, waves=Non
 
 
 def choose(d, weights, state, see=lambda name, x: x):
-    from .look_ahead import GROUPS
-
     low = see("look.small_in", weights("look.small_in").times(state))
     scores = see("look.small_out", weights("look.small_out").times(low))
-    ids = scores.reshape(GROUPS, -1).argmax(1) * GROUPS + np.arange(GROUPS)
+    # Read each residue class independently of the graph's slices and reshapes.
+    flat, at, ids = scores.ravel(), 0, []
+    for group in range(d.groups):
+        words = range(group, d.config.vocab, d.groups)
+        ids.append(words[flat[at:at + len(words)].argmax()])
+        at += len(words)
+    ids = np.asarray(ids)
     vectors = see("look.candidates", weights(d.table).take(ids))
     back = see("look.back", weights("look.back").times(state))
     true = vectors @ see("look.head", state + back)[0]

@@ -26,15 +26,17 @@ class Packed(unittest.TestCase):
         self.model_graph = check._open(self.file)
         self.verify = self.model_graph.signature("verify")
         self.scores = Scores(self.verify, check.belonging(self.verify.graph)[0])
+        self.decode = self.model_graph.signature("decode") if settings is None else None
+        self.first = Scores(self.decode, check.belonging(self.decode.graph)[0], self.scores.count) if self.decode else None
 
     def measure(self, fault=None):
         report = dict(before={"sample": 1}, state=1, norms=1)
         run, calls = simulate.run, []
 
         def observe(graph, *args, **kwargs):
-            if graph is self.verify.graph:
+            if graph is self.verify.graph or self.decode and graph is self.decode.graph:
                 half = kwargs["half_width"]
-                calls.append(half)
+                calls.append((graph is self.verify.graph, half))
                 watch = kwargs["watch"]
 
                 def change(t, x):
@@ -47,7 +49,8 @@ class Packed(unittest.TestCase):
 
         with patch.object(check, "_open", return_value=self.model_graph), patch.object(simulate, "run", observe):
             line = check.compare(self.file, self.tokens, report)
-        self.assertEqual(calls, [False] * 3 + [True] * 3, line)
+        order = ([False] if self.decode else []) + [True] * 3
+        self.assertEqual(calls, [(verify, half) for half in (False, True) for verify in order], line)
         self.assertIn("mean_tv", report, line)
         return line, report
 
@@ -57,10 +60,10 @@ class Packed(unittest.TestCase):
         # The verifier would accept a different prefix. Also arrange opposite
         # winners of a close race in the first draft of every pass.
         def close(t, x, half):
-            if t is self.verify.outputs["logits"]:
+            if t is self.verify.outputs["logits"] or self.decode and t is self.decode.outputs["logits"]:
                 x.fill(0)
                 x[..., int(half)] = 1
-            if t is head.final[0]:
+            if t is head.final[0] or self.first and t is self.first.final[0]:
                 scores = x.ravel()
                 live = np.flatnonzero(scores > -60000)
                 scores[live] = 0
@@ -77,7 +80,7 @@ class Packed(unittest.TestCase):
             return lookup(op, ids, table)
 
         def replay(op, ids, table):
-            if op in head.previous or op in head.tied:
+            if op in head.previous or op in head.tied or self.first and op in self.first.tied:
                 after.append(ids.copy())
             return lookup(op, ids, table)
 
@@ -86,10 +89,12 @@ class Packed(unittest.TestCase):
         self.assertTrue(line.passed, line)
         self.assertIn("%", line.sentence)
         self.assertLess(report["mean_tv"], .1)
-        self.assertLessEqual(report["same"], 9)
+        self.assertEqual(report["drafts"], 16 if settings is None else 12)
+        self.assertGreaterEqual(report["drafts"] - report["same"], 4 if self.first else 3)
         if picture:
             self.assertEqual(len(head.tied), 3)
-            self.assertEqual(len(after), 9)
+            self.assertEqual(len(self.first.tied), 3)
+            self.assertEqual(len(after), 12)
         else:
             self.assertEqual(len(before), 12)
             np.testing.assert_array_equal(before, after)

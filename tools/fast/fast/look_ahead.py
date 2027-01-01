@@ -18,26 +18,37 @@ from .late import LateDrafted
 from .operators import HIDDEN_16, heads_first, qkv_norm_rope, rms_norm, rope, runtime_bmm, swiglu
 from .record import Config, ExpertConfig
 
-GROUPS, COLUMNS = 256, 512
+GROUPS, COLUMNS = 512, 512
 
 
 @dataclass(frozen=True)
 class LookAhead(Drafter):
     table: str = "head"
 
+    @property
+    def groups(self):
+        return min(GROUPS, self.config.vocab)
+
+    def runs(self):
+        """(first score, groups, scores per group). Word i belongs to group i % groups.
+        Store the longer groups first so no padding can win a lookup."""
+        width, extra = divmod(self.config.vocab, self.groups)
+        if extra:
+            yield 0, extra, width + 1
+        yield extra * (width + 1), self.groups - extra, width
+
     def rows(self, drafts):
         return 0  # no extra slots in the cache
 
 
 def layer(c, tied, scale=1.0):
-    if c.vocab % GROUPS:
-        raise Refused(f"The look-ahead layer needs a vocabulary divisible by {GROUPS}. Choose another draft model for these {c.vocab} tokens.")
     if not c.linear_heads or not c.channel_gates or c.qk_norm != "before":
         raise Refused("The look-ahead layer needs a Qwen 3.5 language model. Take the file made from that model.")
     own = Config(1, c.hidden, c.heads, c.kv_heads, c.head_dim, c.ffn, c.vocab, c.cache, c.theta, c.norm_eps, qk_norm="before")
     if c.mixture:
         block = 32 if not (c.hidden % 32 or c.mixture.width % 32) else 0
-        own = ExpertConfig(**vars(own), mixture=replace(c.mixture, bits=4, block=block, inside=0, blocks=()),
+        bits = 8 if c.hidden % 2 or c.mixture.width % 2 else 4
+        own = ExpertConfig(**vars(own), mixture=replace(c.mixture, bits=bits, block=block, inside=0, blocks=()),
                            expert_layers=(0,), shared_layers=(0,), gated_shared=(0,), shared_width=c.ffn)
     if c.turned:
         # The kernel pairs across the whole head. The checkpoint pairs across the part that turns.
@@ -70,20 +81,21 @@ class Look(LateDrafted):
             vectors = self.vectors(words, t)
         rows = self.pair(vectors, state, "h")
         x = self.unit(rows)
-        if self.kind != "verify":
+        if self.kind == "prompt":
             size = c.kv_heads * c.head_dim
             k, v = (heads_first(g, self.linear(x, "look." + part, size), c.head_dim) for part in "kv")
             k = rms_norm(g, k, g.weight("look.kn", [c.head_dim]), self.drafter.config)
             k = self.picture_keys(k) if self.told else rope(g, k, self.positions, self.drafter.config)
             self.remember(c.draft_start, k, v)
-            if self.kind == "decode":
-                self.empty_drafts()
             return
 
-        kept = self.right(words)
         q, k, v = self.project_pairs(x, self.positions)
         caches = self.remember(c.draft_start, k, v)
-        row, x, q = (self.picked(y, kept, axis) for y, axis in ((rows, 1), (x, 1), (q, 2)))
+        if self.kind == "verify":
+            kept = self.right(words)
+            row, x, q = (self.picked(y, kept, axis) for y, axis in ((rows, 1), (x, 1), (q, 2)))
+        else:
+            row, kept = rows, g.integers([0])
         self.result("activations", self.digits(self.ahead(kept, row, x, q, caches)))
 
     def successors(self, vectors):
@@ -132,14 +144,18 @@ class Look(LateDrafted):
     def ahead(self, kept, row, x, q, caches):
         g, c = self.g, self.drafter.config
         group = c.heads // c.kv_heads
-        mask = self.picked(self.mask, self.plus(kept, g.integers([0] * group), [group]), 2)
-        first = self.picked(g.reshape(self.positions, [self.t]) if self.c.places else self.input_pos, kept, 0)
+        indices = g.integers([0] * group)
+        positions = g.reshape(self.positions, [self.t]) if self.c.places else self.input_pos
+        if self.kind == "verify":
+            indices = self.plus(kept, indices, [group])
+            positions = self.picked(positions, kept, 0)
+        mask = self.picked(self.mask, indices, 2)
         extra, words = [], []
         for i in range(self.drafts):
             if i:
                 row = self.pair(vector, state, "h2")
                 x = self.unit(row)
-                at = g.reshape(g.add(first, g.integers([i])), [1, 1])
+                at = g.reshape(g.add(positions, g.integers([i])), [1, 1])
                 q, k, v = self.project_pairs(x, at)
                 extra.append((k, v))
             query = g.reshape(self.scaled(q, c.q_scale), [1, c.kv_heads, group, c.head_dim])
@@ -177,23 +193,27 @@ class Look(LateDrafted):
         return g.add(local, runtime_bmm(g, there, values, self.live, True))
 
     def candidates(self, scores):
-        g = self.g
-        best = self.largest(g.reshape(scores, [1, GROUPS, self.c.vocab // GROUPS]), 2)
-        offsets = g.constant(np.arange(GROUPS), [1, GROUPS], INT32)
-        return g.reshape(g.add(g.multiply(best, g.integers([GROUPS])), offsets), [GROUPS])
+        g, groups = self.g, self.drafter.groups
+        winners = []
+        for start, count, width in self.drafter.runs():
+            part = scores if count == groups else g.slice(scores, [0, 0, start], [1, 1, count * width])
+            winners.append(self.largest(g.reshape(part, [1, count, width]), 2))
+        best = winners[0] if len(winners) == 1 else g.concat(winners, 1)
+        offsets = g.constant(np.arange(groups), [1, groups], INT32)
+        return g.reshape(g.add(g.multiply(best, g.integers([groups])), offsets), [groups])
 
     def choose(self, state, more):
-        g, c, table = self.g, self.c, self.drafter.table
+        g, c, table, groups = self.g, self.c, self.drafter.table, self.drafter.groups
         scores = self.linear(self.linear(state, "look.small_in", COLUMNS), "look.small_out", c.vocab)
         ids = self.candidates(scores)
-        vectors = self.token_rows(ids, GROUPS) if table == "embed" else g.op(
-            OP.EMBEDDING_LOOKUP, [ids, g.weight(table, [c.vocab, c.hidden])], [GROUPS, c.hidden])
+        vectors = self.token_rows(ids, groups) if table == "embed" else g.op(
+            OP.EMBEDDING_LOOKUP, [ids, g.weight(table, [c.vocab, c.hidden])], [groups, c.hidden])
         x = g.add(state, self.linear(state, "look.back", c.hidden))
-        true = g.product(g.reshape(x, [1, 1, 1, c.hidden]), g.reshape(vectors, [1, 1, GROUPS, c.hidden]))
+        true = g.product(g.reshape(x, [1, 1, 1, c.hidden]), g.reshape(vectors, [1, 1, groups, c.hidden]))
         best = g.reshape(self.largest(true, 3), [1])
         word = g.reshape(self.picked(ids, best, 0), [1, 1])
         if not more:
             return word, None
         if table == "embed":
-            return word, self.picked(g.reshape(vectors, [1, GROUPS, c.hidden]), best, 1)
+            return word, self.picked(g.reshape(vectors, [1, groups, c.hidden]), best, 1)
         return word, self.vectors(word, 1)

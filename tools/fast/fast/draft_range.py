@@ -9,6 +9,7 @@ from .drafter_weights import DIGIT, NORM_READERS, SMALL, Scaled, active_scales, 
 from .errors import Refused
 from .precision import LARGEST
 from .prove_drafts import Plainly
+from .prove_windows import block_rows
 from .quantize import LEAST_BLOCK_SCALE, RUN
 from .reading import numbers_of
 from .reference import norm
@@ -37,14 +38,24 @@ class Product:
         self.count(w)
         return w
 
-    def times(self, x):
+    def times(self, x, lengths=()):
+        """A larger product can round to another float16. With `lengths` each history in `x` keeps the product that it has alone."""
+        if not lengths:
+            return self.many([x])[0]
+        return np.concatenate(self.many(np.split(x, np.cumsum(lengths)[:-1])))
+
+    def many(self, inputs):
+        """Share an expanded strip without joining the rows of different passes."""
         rows, columns = self.shape
-        step = max(1, (RUN if self.pool else ELEMENTS) // columns)
-        out = np.empty((*x.shape[:-1], rows), "f4")
+        # A calibration batch also has more live activations.
+        limit = ELEMENTS // 2 if inputs[0].ndim == 3 else ELEMENTS
+        step = max(1, (RUN if self.pool else limit) // columns)
+        outputs = [np.empty((*x.shape[:-1], rows), "f4") for x in inputs]
 
         def part(i):
             w = self.rows(i, min(step, rows - i))
-            np.matmul(x, w.T, out=out[..., i:i + step])
+            for x, out in zip(inputs, outputs):
+                np.matmul(x, w.T, out=out[..., i:i + step])
 
         # Workers write disjoint rows of the result. Never queue expanded strips.
         strips = range(0, rows, step)
@@ -53,7 +64,7 @@ class Product:
         else:
             for i in strips:
                 part(i)
-        return out
+        return outputs
 
     def take(self, ids):
         ids = np.asarray(ids)
@@ -116,22 +127,41 @@ def measure(old, d, drafts, added, tokens, taps, sums=None):
             raise Refused(f"The sample gave a non-finite result at {name} in the draft model.")
         peaks[name] = max(peaks.get(name, 0), top)
         if sums is not None and name.endswith((".input", ".middle", ".output")):
-            # Only the prediction rows go through the final norm.
-            rows = values[d.front:d.front + drafts] if name == f"d{d.config.layers - 1}.output" else values
+            # Only the prediction rows go through the final norm. EAGLE 3 gives one for each place of the sample.
+            last = d.kind != "eagle3" and name == f"d{d.config.layers - 1}.output"
+            rows = values[d.front:d.front + drafts] if last else values
             sums[name] = max(sums.get(name, 0), square_sum(rows))
         return values
 
     weights = Weights(old.matrices | added, d)
     places = np.linspace(1, len(tokens) - 1, PLACES, dtype=int)
     with np.errstate(over="ignore"):
-        if d.kind == "look_ahead":
+        if d.kind == "eagle3":
+            from .plain_eagle import Loop
+            loop = Loop(d, weights, see)
+            context = loop.prefix(taps, tokens)
+            progress.part("drafting behind the places of the sample")
+            loop.many(context, places, tokens[places], drafts)
+        elif d.kind == "look_ahead":
             look(d, drafts, weights, tokens, taps, old.config, places, see)
         else:
             plain = Plainly(d, drafts, weights, see)
+            c = d.config
+            # Pay for extra live blocks from the existing 64 MiB cache.
+            # Include temporaries of the convolutions, gate, max and selector.
+            width = max(c.hidden, c.heads * c.head_dim, c.kv_heads * c.head_dim)
+            space = max(block_rows(d, drafts) * (16 * width + 6 * c.ffn),
+                        drafts * (6 * width + 3 * (d.short or c.vocab) + 2 * d.selector))
+            batch = min(len(places), 1 + weights.room // space)
+            weights.room -= (batch - 1) * space
             context = plain.context(taps)
-            for end in places:
-                progress.part(f"drafting behind token {end}")
-                plain.block(context[:end], int(tokens[end]))
+            for i in range(0, len(places), batch):
+                ends = places[i:i + batch]
+                progress.part(f"drafting behind tokens {ends[0]} to {ends[-1]}")
+                if len(ends) == 1:
+                    plain.block(context[:ends[0]], int(tokens[ends[0]]))
+                else:
+                    plain.block(context, tokens[ends], ends)
     return peaks
 
 
@@ -160,7 +190,10 @@ def choose(d, matrices, peaks):
         divide = kind == "state"
         found, ceiling = {}, FACTORS[-1]
         readers = ("o", "down") if divide else NORM_READERS if roles else ()
-        for key in (f"{prefix}.{role}" for prefix in layers for role in readers):
+        keys = [f"{prefix}.{role}" for prefix in layers for role in readers]
+        if divide and d.kind == "eagle3":
+            keys.append("draft.fc")
+        for key in keys:
             m = matrices[key]
             scales = np.frombuffer(m.scales(0, m.shape[0]), f"<f{m.scale_bits // 8}")
             if not divide:
@@ -234,17 +267,19 @@ def prompt_length(lengths, room, width):
     return next((n for n in fitting if n >= 16), max(fitting, default=0))
 
 
-def prepare(old, d, drafts, added, sample_states, lengths=()):
+def prepare(old, d, drafts, added, sample_states, lengths=(), pool=None):
     progress.step("measuring the draft model on sample conversations")
-    prompt = prompt_length(lengths, old.config.cache, drafts + 1)
-    needed = max(text_inputs.LONG, prompt + PASSES * (drafts + 1))
+    first = int(d.kind == "look_ahead")
+    prompt = prompt_length(lengths, old.config.cache - first, drafts + 1)
+    needed = max(text_inputs.LONG, prompt + first + PASSES * (drafts + 1))
     if sample_states:
         tokens, taps = sample_states[0]
         if len(tokens) < needed:
-            tokens = small_table.sample(old, 1, needed)[0]
+            extra = small_table.sample(old, 1, needed)[0]
+            tokens = np.concatenate((tokens, extra[len(tokens):]))
     else:
         piece = small_table.sample(old, 1, needed)
-        tokens, taps = piece[0], small_table.read_sample(old, piece[:, :text_inputs.LONG], d.taps)[2]
+        tokens, taps = piece[0], small_table.read_sample(old, piece[:, :text_inputs.LONG], d.taps, pool)[2]
     # The extra tokens are only for checking the packed file. Keep calibration unchanged.
     sums = {}
     peaks = measure(old, d, drafts, added, tokens[:len(taps)], taps, sums)

@@ -5,7 +5,6 @@ from . import simulate
 from .drafter_weights import DIGIT, SMALL
 from .errors import Refused
 from .lift import PREFIX
-from .look_ahead import GROUPS
 from .operators import HIDDEN_16
 
 
@@ -59,13 +58,13 @@ def ranked_distance(a, b, ids):
 
 
 class Scores:
-    """One verify call. Keep only the decisions needed for replay and the score rows."""
+    """One decode or verify call. Keep only the decisions needed for replay and the score rows."""
 
-    def __init__(self, signature, draft):
+    def __init__(self, signature, draft, count=None):
         self.values = {}
         self.previous = {}
         self.dense, self.candidates, self.final = [], [], []
-        self.count = signature.inputs["tokens"].shape[-1] - 1
+        self.count = count if count is not None else signature.inputs["tokens"].shape[-1] - 1
         self.verifier = None
         self.names = None
         self.ranked = False
@@ -73,6 +72,7 @@ class Scores:
         ops = signature.graph.operators
         self.steps = corrections(ops)
         makers = {t: o for o in ops for t in o.outputs}
+        shortlist = False
         for op in ops:
             if op.kind == "ARG_MAX" and op.inputs[0] is signature.outputs["logits"]:
                 self.verifier = op
@@ -86,13 +86,17 @@ class Scores:
                     self.candidates.append(ids)
                 elif table.name == "draft.names":
                     self.names = table
-                elif table.name in ("embed", "head"):
-                    if ids.shape == (1,):  # untied look-ahead feeds the preceding word back to embed
-                        self.previous[op] = ids
-                    elif ids.shape == (GROUPS,):  # look-ahead shortlist
+                elif table.name in ("embed", "head", "draft.embed"):
+                    # A shortlist follows the small projection. Its length can
+                    # match a block of input words or be smaller than 512.
+                    if shortlist:
+                        shortlist = False
                         self.candidates.append(ids)
+                    elif ids.shape == (1,):
+                        self.previous[op] = ids
             elif op.kind == "FULLY_CONNECTED" and op.inputs[1].name in ("head", "draft.head", "look.small_out"):
                 self.dense.append(self.steps.get(op.outputs[0], op).outputs[0])
+                shortlist = op.inputs[1].name == "look.small_out"
             elif op.kind == "TOPK_V2" and op.inputs[0] in self.dense:
                 self.ranked = True
             elif op.kind == "ARG_MAX":

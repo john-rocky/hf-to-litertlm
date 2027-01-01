@@ -173,7 +173,7 @@ class Head(unittest.TestCase):
                 verdict = report["test"]["verdict"]
                 self.assertNotIn(verdict, [call.args[0] for call in printed.call_args_list])  # the writer says it behind the name
                 self.assertEqual(shlex.split(verdict.split("run ", 1)[1]), [
-                    "python", "fast.py", "test", "--form", "head.int4", "--original", str(original), str(old), str(current), "--gpu",
+                    "uv", "run", "fast.py", "test", "--form", "head.int4", "--original", str(original), str(old), str(current), "--gpu",
                 ])
 
     def test_half_embedder(self):

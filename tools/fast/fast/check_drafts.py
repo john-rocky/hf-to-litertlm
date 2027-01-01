@@ -8,7 +8,9 @@ import os
 import re
 import sys
 import tempfile
-from contextlib import nullcontext
+import threading
+import time
+from contextlib import contextmanager, nullcontext, suppress
 from pathlib import Path
 
 import numpy as np
@@ -66,6 +68,10 @@ def lines(both, path, a):
     else:
         yield "range", Line(None, "not asked: --no-test") if a.no_test else check_draft_range.compare(file, both.tokens, both.range, a.threads)
     yield "opens", Line(None, "not asked: --no-test") if a.no_test else check_opens(a.old, path, a.gpu, reason_not_to_ask(a))
+    yield from replies(file, a, both.drafts)
+
+
+def replies(file, a, drafts):
     if file.only_on_a_gpu and not a.gpu:
         if a.no_test or a.no_gpu:
             yield "replies", Line(None, "This file needs a GPU. Run draft with --gpu and a new output name to check replies.")
@@ -83,9 +89,9 @@ def lines(both, path, a):
         try:
             options = {"copy": True} if a.drafter == "copy" else {}
             if backend == "cpu":
-                line = cpu_replies(file, a.old, a.threads, both.drafts, **options)
+                line = cpu_replies(file, a.old, a.threads, drafts, **options)
             else:
-                line = compare_replies(path, backend, a.threads, both.drafts, old=a.old, **options)
+                line = compare_replies(file.path, backend, a.threads, drafts, old=a.old, **options)
         except NotFinished as why:
             line = not_finished(str(why), why.again)
         # The writer stops at the first unfinished check. Ask the GPU before reporting a CPU limitation.
@@ -237,6 +243,26 @@ def below_floor(graph, tensor, scales):
     return np.count_nonzero(tiny & codes.any(1))
 
 
+OF_DRAFTS = re.compile(r"(draft|look|d[0-9]+)\.")
+
+
+def small_scales(file):
+    """What `draft` refuses to write, found again in a finished file: numbers of a draft model that a GPU would take for zero."""
+    g, seen = file.decoder, set()
+    for sub in g.model.subgraphs:
+        for t in sub.tensors:
+            name = (t.name or b"").decode(errors="replace").removeprefix(WEIGHT)
+            if not OF_DRAFTS.match(name) or t.quantization is None or g.stored(t) is None:
+                continue
+            place = g.stored(t).ctypes.data
+            if (name, place) in seen:
+                continue
+            seen.add((name, place))
+            block, scales, _ = check_draft_source.layout(g, sub, t)
+            if count := below_floor(g, t, scales):
+                return f"{name} has {count:,} nonzero {'block' if block else 'row'}{'s' if count != 1 else ''} with scales below 2^-14, which a GPU loses in 16 bits"
+
+
 def compare_numbers(file, proved, matrices, *, plain=None):
     notices = []
     try:
@@ -263,7 +289,7 @@ def compare_numbers(file, proved, matrices, *, plain=None):
                     if count := below_floor(file.decoder, stored, scales):
                         unit = ("block" if block else "row") + ("s" if count != 1 else "")
                         note = f"{name} has {count:,} nonzero {unit} with scales below 2^-14"
-                        if re.match(r"(draft|look|d[0-9]+)\.", name):
+                        if OF_DRAFTS.match(name):
                             return Line(False, f"{note}, which a GPU loses in 16 bits")
                         notices.append(f"{note}. A GPU loses precision there, in the language model as in OLD")
                     if fault := wrong(found, b, y, Weight(name, matrices)):
@@ -556,6 +582,34 @@ def stop_tokens(file, engine):
     return ends
 
 
+@contextmanager
+def without_dumps(folder, every=2.0, still=5.0):
+    """Remove what the runtime's debugger writes beside the list of reply tokens, while it writes.
+
+    Around every prompt graph it writes the whole cache, twice: 17 GB each time for a model of 8 billion weights with room for 32,768 tokens. Nobody
+    reads these files. One that has not grown for `still` seconds goes; where a system does not let go of an open file, the next round takes it."""
+    done = threading.Event()
+
+    def sweep():
+        while not done.wait(every):
+            try:
+                found = list(Path(folder, "litert_lm_debugger").rglob("*.safetensors"))
+            except OSError:
+                continue
+            for file in found:
+                with suppress(OSError):
+                    if time.time() - file.stat().st_mtime > still:
+                        file.unlink(missing_ok=True)
+
+    thread = threading.Thread(target=sweep, daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        done.set()
+        thread.join()
+
+
 def _main(path, backend, threads, mode):
     import litert_lm as lm
 
@@ -573,7 +627,7 @@ def _main(path, backend, threads, mode):
     mode = mode.removeprefix("copy_")
     drafts = lm.SpeculativeDecodingConfig(mode=getattr(lm.SpeculativeDecodingMode, mode.upper()))
     cache_dir = os.environ.get("FAST_TEST_CACHE")
-    with (nullcontext(cache_dir) if cache_dir else tempfile.TemporaryDirectory(prefix="fast-test-")) as cache, lm.Engine(
+    with (nullcontext(cache_dir) if cache_dir else tempfile.TemporaryDirectory(prefix="fast-test-")) as cache, nullcontext() if cache_dir else without_dumps(cache), lm.Engine(
         path, backend=where, max_num_tokens=room, cache_dir=cache, enable_benchmark=True, speculative_decoding_config=drafts, **more
     ) as engine:
         ends = stop_tokens(file, engine)

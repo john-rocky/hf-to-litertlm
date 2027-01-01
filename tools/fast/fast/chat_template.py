@@ -216,18 +216,30 @@ class Chat:
         for x in nothing:
             body = none_is_no_list(body, x)
         self.unrepaired = self.template = front + body
-        question = self.second_question_fails() and self.opening([USER, ASSISTANT], ANSWER, AGAIN)
+        fails, stray = self.second_question_fails(), self.stray_mark_fails()
+        question = (fails or stray) and self.opening([USER, ASSISTANT], ANSWER, AGAIN)
         result = self.calls and self.stops_behind([USER], call(FIRST), RESULT) and self.opening([USER, call(FIRST)], self.calls.end, RESULT)
         if not (question or result):
             return self.template
         text = json.dumps(NEXT)
         user = f"[dict(type='text', text={text})]" if self.as_parts else text
         tool = f"[dict(type='tool_response', name={CALL_NAME}, response={text})]" if self.as_parts else text
-        inside = BEHIND_ANSWER % (json.dumps(question + NEXT, ensure_ascii=False), user) if question else ""
-        if self.calls:
-            line = BEHIND_CALL % (json.dumps(result + NEXT, ensure_ascii=False), tool) if result else ""
-            inside = f"{{%- if (messages | last).tool_calls -%}}{line}{{%- else -%}}{inside}{{%- endif -%}}"
-        return front + OPEN_END % (inside, body.removesuffix("\n"))
+
+        def repaired(question):
+            inside = BEHIND_ANSWER % (json.dumps(question + NEXT, ensure_ascii=False), user) if question else ""
+            if self.calls:
+                line = BEHIND_CALL % (json.dumps(result + NEXT, ensure_ascii=False), tool) if result else ""
+                inside = f"{{%- if (messages | last).tool_calls -%}}{line}{{%- else -%}}{inside}{{%- endif -%}}"
+            return front + OPEN_END % (inside, body.removesuffix("\n"))
+
+        if fails or not question:
+            return repaired(question)
+        # Only a stray mark asked for the header behind an answer. Keep it where it costs nothing else.
+        plain, self.template = repaired("") if result else self.template, repaired(question)
+        if (self.difference() or self.second_question_fails() or self.stray_mark_fails()
+                or self.calls and (self.difference(self.tool_cases()) or self.stops_behind([USER, call(FIRST), RESULT], ASSISTANT, AGAIN))):
+            self.template = plain
+        return self.template
 
     def prompt(self, messages, **context):
         """Render the source with normalized input and defaults."""
@@ -370,6 +382,13 @@ class Chat:
 
     def second_question_fails(self):
         return self.stops_behind([USER], ASSISTANT, AGAIN)
+
+    def stray_mark_fails(self):
+        """A model can close a thought that it never opened. Some authors cut an earlier answer there and leave the last one whole; the runtime then
+        refuses the next question."""
+        if not self.thought:
+            return False
+        return self.stops_behind([USER], ASSISTANT | {"content": ANSWER + self.thought[1].strip() + ANSWER}, AGAIN)
 
     def stops_behind(self, talk, answer, follow):
         """The runtime must be able to continue from the completed answer, with or without thoughts."""

@@ -3,10 +3,11 @@ import math
 import os
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from dataclasses import replace
 from pathlib import Path
 
-from . import (attention_scores, blocks, contract, cpu_budget, forms, half_products, hf_config, interrupted, long_outputs, metadata, pack, passes, pictures, precision, progress, tiles,
+from . import (attention_scores, best_form, blocks, contract, cpu_budget, device_choice, forms, half_products, hf_config, interrupted, long_outputs, metadata, pack, passes, pictures, precision, progress, tiles,
                prompt_lengths, read_hf, spread)
 from .model_command import add_model_command, check_precision
 from .check_advice import retry_options
@@ -47,15 +48,26 @@ FAMILY = {"qwen3": "qwen3", "qwen2p5": "qwen2"}  # {type of the runtime: model_t
 
 def run(a):
     """The report for programs is written whatever the end is."""
-    check_names(a.new, a.json)
+    with ExitStack() as stack:
+        return _run(a, stack)
+
+
+def _run(a, stack):
+    select = best_form.wanted(a)
+    if select:
+        a.selection = None
+    resume = select and Path(str(a.new) + ".work", "steps.json").is_file()
+    if not resume:
+        check_names(a.new, a.json, allow_failed=select)
     if not a.no_test:
         need_runtime()
-    out = report_path(a.json, a.new) if a.json else None
+    out = a.json if resume else report_path(a.json, a.new) if a.json else None
     report, clock = {"changed": False}, Clock()
+    a.report = report  # for the second file, which `model` writes after this one
     if getattr(a, "no_command", False) is not True:
         report["command"] = sys.argv
     try:
-        report["exit"] = convert(a, report, clock)
+        report["exit"] = best_form.convert(a, report, stack, clock, resume) if select else convert(a, report, clock)
     except BrokenPipeError:
         report.update(why_not="The output pipe closed.", exit=1)
         raise
@@ -66,7 +78,14 @@ def run(a):
             report["form_refused"] = not isinstance(e, NotFinished) and "settings" in clock.parts and "graph" not in clock.parts
         raise
     finally:
-        if out:
+        work = getattr(a, "selection", None) if select else None
+        installed = (report.get("output") or {}).get("path", a.new)
+        if work and out and sys.exception() and not os.path.lexists(out) and not os.path.lexists(installed):
+            try:
+                work.publish(out.absolute(), report=report)
+            except (OSError, Unusable) as why:
+                print(f"The report at {out} could not be saved ({why}).", file=sys.stderr)
+        elif out and not work and not resume and not (select and sys.exception()):
             # The file already has its unchecked name while the writer computes its hash.
             report["changed"] = report["changed"] or os.path.exists(waiting_name(a.new))
             report |= {"seconds": clock.total(), "seconds_by_part": clock.parts, "peak_memory_bytes": peak_memory(), "peak_memory_by_part": clock.memory,
@@ -102,6 +121,7 @@ def _convert(a, report, clock, source=None):
         raise Refused("Omit --layers-from so --kv-cache int8 can balance the layers before rounding.")
     if getattr(a, "layers_from", None) and passes.is_looped(a.layers_from):
         raise Refused("--layers-from cannot take layers from a dory2 file.")
+    device_choice.settle(a)
     if getattr(a, "device", "cpu") != "cpu" or getattr(a, "torch_cpu", False):
         if a.rounding != "text" or a.bits != 4:
             raise Unusable("A device requires --bits 4 --rounding text.")
@@ -115,7 +135,7 @@ def _convert(a, report, clock, source=None):
             raise Unusable(f"Run uv run --with torch fast.py model MODEL NEW.litertlm --bits 4 --rounding text --device {a.device} ({why}).") from None
         check(a)
     elif getattr(a, "room", None) is not None:
-        raise Unusable("--room limits device memory. Give --device cuda.")
+        raise Unusable("--room limits the memory of a GPU. Give --device cuda or --device mps.")
     check_precision(a.form)
     mixture = None
     if a.rounding == "text" or a.spread:
@@ -156,6 +176,8 @@ def _convert(a, report, clock, source=None):
     progress.step("finding the original model")
     source = source or find_model(a.model)
     settings = read_hf.read_settings(source.folder, a.context, a.passes)
+    if why := device_choice.unfit(settings[2], a):
+        device_choice.processor(a, why)
     hf_config.check_options(settings[2], a)
     if getattr(a, "kv_cache", None):
         from .kv_balance import eligible
@@ -220,7 +242,7 @@ def _convert(a, report, clock, source=None):
         line = low_scores(report.get("test", {}).get("checks", []))
         if not passed and line and line.get("faults"):  # without them the check itself did not get to its end
             passed = second_round(a, line, source.folder, rounding, report, clock, plan)
-    if rounding.saved and passed is not False:  # they stay only when a check failed, for the look at the reason
+    if rounding.saved and (passed is not False or getattr(a, "original_side", None)):  # a failed direct build keeps them for inspection
         rounding.saved.remove()
     print("written   {path}, {bytes} bytes, sha256 {sha256}".format(**report["output"]))
     if rounding.blocks:
@@ -230,16 +252,24 @@ def _convert(a, report, clock, source=None):
         report["layers_from"]["compared"] = False
         print(f"look at   The layers of --layers-from were copied and not compared with the original. Run {test_command(source.folder, report['output']['path'])}")
     finish(report, a, passed)
+    best_form.weak_sums(report)
     if passed is None and report.get("why_not"):
         print(f"unchecked {report['why_not']}")
         return 1
     if half_products.requested(report["form"]["decode"]) and passed is not False:
         if a.no_gpu or a.no_test or passed is None:
-            return gpu_result(report, source.folder, passed)
-    if passed:
+            def tell(text):
+                a.last_word = text  # said again behind the second file
+                print(text)
+
+            return gpu_result(report, source.folder, passed, tell=tell)
+    if passed and not getattr(a, "original_side", None):  # a file that the choice of a form writes has no lasting name yet
         if rounding.made:
             print(f"on a GPU    {test_command(source.folder, a.new, None, gpu=True)}. It also looks for short replies that break off")
         print("\n".join([*try_it(a.new), *(read_it(a.new, *kinds(source.languages)) if by_text else ())]))
+    if "warning" in report:
+        a.last_word = report["warning"]
+        print(a.last_word)
     return 0 if passed else 1
 
 
@@ -322,6 +352,8 @@ def write_and_test(a, plan, folder, rounding, report, clock):
             else:
                 print(f"experts   {rounding.timings['reading_experts']:g} s for the experts to answer, "
                       f"{rounding.timings['rounding_experts']:g} s to round them", flush=True)
+        if hasattr(a, "mixed_device"):
+            report["device"] = a.mixed_device
         if rounding.timings:
             report["text_rounding_seconds"] = rounding.timings
             if rounding.saved:
@@ -386,14 +418,19 @@ def write_and_test(a, plan, folder, rounding, report, clock):
             names += tuple(f"{plan.config.expert_layers[0]}.{role}" for role in ("expert_router", "shared_gate"))
         report |= {"changed": True, "why_not": None, "weights": {name: scheme(matrices[name]) for name in names if name in matrices}}
         clock.stop("codes and file")
-        with named_by_result(a.new, output):
+        with named_by_result(a.new, output) as mine:
             if "order" in a.form:
                 finished(Container(waiting_name(a.new)), plan.config)
             passed = output["passed"] = test(a, waiting_name(a.new), written, plan.chat, plan.original, report, clock, bool(rounding.made), plan.author,
                                              graph=plan.graph, expected=expected)
             if a.checkpoint is not None:
                 check_checkpoint(folder, a.checkpoint, output["path"])
+        if not passed:
+            a.failed_identity = mine
     return passed
+
+
+KIMI_BLOCKS = {"kimi.block", "kimi_prompt.long", "kimi_scan.tiles", "kimi_decay.factored", "kimi_state.scale"}  # forms of the prompt that need blocks
 
 
 class Plan(PlanReport):
@@ -505,6 +542,8 @@ class Plan(PlanReport):
             if getattr(config, "hybrid", None):
                 from .small_hybrids import choose as chooser
             switches = [s for s in (*a.form, *names) if s != "order" and not s.startswith("picture_")]
+            if c.query_rank and requested and any(n & (n - 1) for n in requested) and not any(s.rpartition(":")[2] in KIMI_BLOCKS for s in switches):
+                switches.insert(0, "kimi.rows")  # the blocks take powers of two only, and nobody asked for blocks
             self.form, self.reasons = chooser(self.config, self.kind, a.bits, a.path, a.runtime, switches, **({"exact_lengths": True} if requested else {}))
             self.check_scores = not names and attention_scores.candidate(c, self.form, switches, self.lengths)
             if c.query_rank:
@@ -533,6 +572,18 @@ class Plan(PlanReport):
                 self.config = replace(self.config, activation_note=precision.NOTES[form])
                 self.oldest_runtime = max(self.oldest_runtime, precision.oldest_runtime(form), key=forms.version)
                 self.notes.append(f"The file has room for {self.config.cache:,} tokens, so it asks a GPU for sums in 32 bits. In 16 bits, a model can lose what stands far back.")
+            def without_path():
+                more = {"exact_lengths": True} if requested else {}
+                try:
+                    form, _ = chooser(self.config, self.kind, a.bits, None, a.runtime, switches, **more)
+                    if form["decode"].get("attention") == "two_products" and attention_scores.candidate(c, form, switches, self.lengths):
+                        return None  # a low score can still move the prompts, and then no graph has the one operator
+                    return Model(Source(write_graph(forms.model_layout(self.config, form), without_precision(form), self.lengths)))
+                except (Refused, Unusable, ValueError):
+                    return None
+
+            if slower := contract.slower_somewhere(a.path, a.runtime, self.form, self.kind, without_path):
+                self.notes.append(slower)
             if cache_int8 and self.form["decode"].get("cache") == "written":
                 raise Refused("--kv-cache int8 needs cache.operator. Omit the cache.written form.")
             self.graph = write_graph(self.config, without_precision(self.form), self.lengths)

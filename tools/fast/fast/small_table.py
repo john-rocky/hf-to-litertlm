@@ -16,19 +16,20 @@ from .check_original import in_own_process
 from .check_text import TOKENIZERS
 from .drafter_weights import Scaled, active_scales
 from .errors import Refused, Unusable
-from .look_ahead import COLUMNS, GROUPS
+from .look_ahead import COLUMNS
 from .look_ahead_weights import Rows
 from .quantize import Rounded
 from .reading import numbers_of
 from .reference import before_a_text, decoder, norm
 
-PIECES = 8
-# Where the talks that are read stand in sample_text.json. A change of that text must not change the table: a test keeps the talks fixed.
+PIECES = 32
+SAMPLE = text_inputs.SAMPLE.with_name("sample_text_ko_ar.json")
+# Keep the single piece used for range checks of other draft models unchanged.
 TALKS = (0, 89, 34, 123, 68, 157, 13, 102, 47, 136, 81, 26, 115, 60, 149, 5, 94, 39, 128, 73, 18, 107, 52, 141, 86, 31, 120, 65, 154, 10, 99, 44, 133, 78, 23, 112, 57, 146, 2, 91)
 BATCH = 4096  # rows of the vocabulary at once
 
 
-def conversations(meta):
+def conversations(meta, pieces):
     if not meta.jinja_prompt_template:
         raise Refused("The file has no chat template. Make it again with a template for this model.")
 
@@ -36,13 +37,14 @@ def conversations(meta):
         return chat_template.render(meta.jinja_prompt_template, chat_template.parts(messages), **context)
 
     try:
-        return text_inputs.sample_talks(SimpleNamespace(prompt=prompt), places=TALKS)
+        chat = SimpleNamespace(prompt=prompt)
+        return text_inputs.sample_talks(chat, places=TALKS) if pieces == 1 else text_inputs.sample_talks(chat, SAMPLE)
     except Unusable:
         raise Unusable("The chat template in OLD cannot write a question with its answer, and draft reads such texts as a sample. First run "
-                       "python fast.py file OLD.litertlm BASE.litertlm --form text.original --original MODEL, then give BASE.litertlm to draft.") from None
+                       "uv run fast.py file OLD.litertlm BASE.litertlm --form text.original --original MODEL, then give BASE.litertlm to draft.") from None
 
 
-def tokenize(old, texts=None):
+def tokenize(old, texts=None, *, pieces=PIECES):
     """Use the tokenizer in OLD. Only calibration conversations need the chat template."""
     config = old.config
     found = [s for s in old.container.sections if s.kind in ("LlmMetadataProto", *TOKENIZERS)]
@@ -50,7 +52,7 @@ def tokenize(old, texts=None):
     if len(found) != 2 or len(data) != 2 or "LlmMetadataProto" not in data:
         raise Refused("Reading the sample needs the tokenizer and chat template. Take a file written by the model command.")
     if texts is None:
-        texts = conversations(metadata.LlmMetadata.FromString(data["LlmMetadataProto"]))
+        texts = conversations(metadata.LlmMetadata.FromString(data["LlmMetadataProto"]), pieces)
     small = check_template.Config(**check_template.SMALL, vocab=config.vocab, cache=512, theta=10000., norm_eps=1e-6)
     data["ExecutorMetadataProto"] = metadata.caches(small).SerializeToString(deterministic=True)
     sections = [(kind, {}, value) for kind, value in data.items()]
@@ -68,7 +70,7 @@ def tokenize(old, texts=None):
 def sample(old, pieces=PIECES, length=text_inputs.LONG):
     """Build the calibration rows without any of the held-out prompts."""
     needed = 1 + pieces * (length - 1)
-    tokens = [token for talk in tokenize(old) for token in talk]
+    tokens = [token for talk in tokenize(old, pieces=pieces) for token in talk]
     if len(tokens) < needed:
         if pieces != 1 or not tokens:
             raise Refused(f"The sample gives fewer than {needed:,} tokens. Check the tokenizer and the chat template in the language model.")
@@ -80,7 +82,7 @@ def sample(old, pieces=PIECES, length=text_inputs.LONG):
     return rows
 
 
-def reader(matrices):
+def reader(matrices, products=None):
     """The decoder asks for the same layer once per piece. Clear the cache after the last piece."""
     cache, lock = {}, Lock()
 
@@ -88,6 +90,13 @@ def reader(matrices):
         with lock:  # one of the pieces unpacks a matrix for all of them
             if name not in cache:
                 w = matrices[name]
+                if products and w.bits in (2, 4, 8) and w.shape[0] > 1:
+                    from .stored import StoredMatrix
+                    if isinstance(w, StoredMatrix):  # never call Rounded.codes from its own pool
+                        from .draft_range import Product
+                        matrix = Product(w, pool=products)
+                        cache[name] = SimpleNamespace(times=lambda x: matrix.times(np.asarray(x, "f4")))
+                        return cache[name]
                 data = numbers_of(w, 0, w.shape[0])
                 if name in ("cos", "sin"):
                     cache[name] = data
@@ -102,11 +111,11 @@ def reader(matrices):
 
 def read_sample(old, tokens, taps, pool=None):
     """Run complete pieces together, stopping before the output matrix. With a pool each piece has a thread of its own."""
-    each = pool.map if pool else map
+    each = pool.map if pool and len(tokens) > 1 else map
     c, length = old.config, tokens.shape[1]
     from .draft_experts import reader as with_experts
 
-    weight, cache = reader(old.matrices)
+    weight, cache = reader(old.matrices, products=pool if len(tokens) == 1 else None)
     weight = with_experts(old, weight)
     ids, indices = np.unique(tokens, return_inverse=True)
     vectors = np.concatenate([numbers_of(old.matrices["embed"], int(i), 1) for i in ids])[indices.reshape(tokens.shape)]
@@ -187,7 +196,14 @@ def moments(table, x, tokens, pool=None):
     return cov, square
 
 
-def factors(table, cov, square, correction, pool):
+def group_starts(size, groups):
+    """Offsets in the small table, including the end of the last group."""
+    width, extra = divmod(size, groups)
+    i = np.arange(groups + 1)
+    return i * width + np.minimum(i, extra)
+
+
+def factors(table, cov, square, correction, pool, groups):
     size, n = table.shape
     root = np.linalg.cholesky(cov)
     values, axes = np.linalg.eigh(root.T @ square @ root)
@@ -198,15 +214,16 @@ def factors(table, cov, square, correction, pool):
     project = ((root @ axes[:, take]) / scale).astype("f4")
     inner = np.zeros((COLUMNS, n), "f4")
     inner[:len(take)] = (np.linalg.solve(root.T, axes[:, take]) * scale).T @ correction
-    outer = np.zeros((GROUPS, size // GROUPS, COLUMNS), "f4")
+    outer = np.zeros((size, COLUMNS), "f4")
+    starts = group_starts(size, groups)
 
     def put(at, rows):  # each block has rows of its own in the result
-        part = (rows @ project).reshape(-1, GROUPS, len(take))
-        outer[:, at // GROUPS:(at + len(rows)) // GROUPS, :len(take)] = part.swapaxes(0, 1)
+        words = np.arange(at, at + len(rows))
+        outer[starts[words % groups] + words // groups, :len(take)] = rows @ project
 
     for _ in by_blocks(table, put, pool):
         pass
-    return balance(Rounded(Rows("small_in", inner), 8, pool), Rounded(Rows("small_out", outer.reshape(size, COLUMNS)), 4, pool))
+    return balance(Rounded(Rows("small_in", inner), 8, pool), Rounded(Rows("small_out", outer), 4, pool))
 
 
 def balance(inner, outer):
@@ -224,7 +241,7 @@ def balance(inner, outer):
     return Scaled(inner, factor), Scaled(outer, 1 / factor)
 
 
-def share(table, small, x, corrected, pool=None):
+def share(table, small, x, corrected, pool, groups):
     """How often the winner of the full table also wins its group after both factors are rounded."""
     best, winners = np.full(len(x), -np.inf), np.zeros(len(x), int)
 
@@ -238,18 +255,20 @@ def share(table, small, x, corrected, pool=None):
         best = np.maximum(best, value)
     inner, outer = small
     low = x @ numbers_of(inner, 0, COLUMNS).T
-    width = table.shape[0] // GROUPS
+    starts = group_starts(table.shape[0], groups)
     hits = 0
-    for group in np.unique(winners % GROUPS):
-        use = winners % GROUPS == group
-        scores = low[use] @ numbers_of(outer, int(group) * width, width).T
-        hits += np.count_nonzero(scores.argmax(1) == winners[use] // GROUPS)
+    for group in np.unique(winners % groups):
+        use = winners % groups == group
+        start, stop = map(int, starts[group:group + 2])
+        scores = low[use] @ numbers_of(outer, start, stop - start).T
+        hits += np.count_nonzero(scores.argmax(1) == winners[use] // groups)
     return float(hits / len(x))
 
 
 def fit(old, d, added, pool, sample_states=None):
-    progress.step("reading 4,096 sample tokens through the language model and look-ahead layer")
+    progress.step("reading the sample conversations")
     tokens = sample(old)
+    progress.step(f"reading {tokens.size:,} sample tokens through the language model and look-ahead layer")
     x = states(old, d, added, tokens, pool, sample_states)
     progress.step("fitting the small table and checking the words that it finds")
     table = old.matrices[d.table]
@@ -257,7 +276,7 @@ def fit(old, d, added, pool, sample_states=None):
     corrected = x @ correction.T
     test, train = np.split(np.random.default_rng(0).permutation(len(x)), [len(x) // 4])
     cov, square = moments(table, corrected[train], tokens, pool)
-    small = factors(table, cov, square, correction, pool)
-    hit = share(table, small, x[test], corrected[test], pool)
+    small = factors(table, cov, square, correction, pool, d.groups)
+    hit = share(table, small, x[test], corrected[test], pool, d.groups)
     added["look.small_in"], added["look.small_out"] = small
-    return {"tokens": int(tokens.size), "states": len(x), "held_out": len(test), "share": hit}
+    return {"candidates": d.groups, "tokens": int(tokens.size), "states": len(x), "held_out": len(test), "share": hit}

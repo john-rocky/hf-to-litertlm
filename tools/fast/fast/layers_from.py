@@ -25,6 +25,8 @@ FIRST_TEXT = "5c289140ba26"  # the sample text of the versions that wrote no not
 
 def choices(words):
     """The layer settings as origin.of_a_model writes them, including the fallback for an unnamed set of loops."""
+    if "(layers on " in words:
+        raise Refused("The layers and output were rounded on different devices, so build without --layers-from.")
     if not words.startswith("model "):
         raise Refused("--layers-from needs a file written by the model command.")
     words = re.sub(r"\(on ([^)]+)\)", r"--loops on-\1", words)
@@ -43,6 +45,14 @@ def choices(words):
     if found.get("--rounding") == "text":
         found.setdefault("--text", f"sample-{FIRST_TEXT}")
     return found
+
+
+def device_of(path):
+    """The device in the note of an older file. check_origin says what is wrong with a note that cannot be read."""
+    try:
+        return choices(str(Container(path).system.get("made_with", ""))).get("--device")
+    except Refused:
+        return None
 
 
 def check_origin(notes, wanted):

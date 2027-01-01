@@ -24,6 +24,11 @@ def silu(x):
     if arrays(x) is not np:
         return arrays(x).silu(x)
     with np.errstate(over="ignore"):  # an infinite divisor gives the right 0
+        if x.dtype == np.float32 and x.size >= 65536:
+            divisor = np.negative(x)
+            np.exp(divisor, out=divisor)
+            divisor += 1
+            return np.divide(x, divisor, out=divisor)
         return x / (1 + np.exp(-x))
 
 
@@ -191,6 +196,42 @@ def shared_product(x, cache, keys=False):
     return product.reshape(len(x), *product.shape[2:])
 
 
+def text_attention(q, k, v, allowed):
+    """Full texts have no preceding cache. Reuse a short stack of score
+    matrices for the softmax. Keep the two BLAS products per head and the
+    full row length for the reduction, including the masked zeros."""
+    n = q.shape[1]
+    limit = 1 << 18  # one MiB of float32 scores
+    if len(q) * n * n <= limit:
+        # Small questions fit together. Broadcasting over shared heads
+        # avoids a Python loop over them.
+        scores = shared_product(q, k, keys=True)
+        softmax(scores, ~allowed)
+        return shared_product(scores, v)
+
+    share = len(q) // len(k)
+    step = min(share, limit // (n * n) or 1)
+    scores = np.empty((step, n, n), q.dtype)
+    masked = ~allowed
+    result = np.empty(q.shape, q.dtype)
+    for head, (keys, values) in enumerate(zip(k, v)):
+        keys, values = np.ascontiguousarray(keys), np.ascontiguousarray(values)
+        for i in range(0, share, step):
+            part = slice(head * share + i, head * share + min(i + step, share))
+            block = scores[:min(step, share - i)]
+            np.matmul(q[part], keys.T, out=block)
+            softmax(block, masked)
+            np.matmul(block, values, out=result[part])
+    return result
+
+
+def softmax(scores, masked):
+    np.copyto(scores, -np.inf, where=masked)
+    scores -= scores.max(-1, keepdims=True)
+    np.exp(scores, out=scores)
+    scores /= scores.sum(-1, keepdims=True)
+
+
 def decoder(config, weight, h, positions, slots, allowed, keys, values, hidden=-np.inf, outside=None, given=None, between=None, in_32_bits=False, history=None,
             last_only=False, attention=np.float64, ends=None, stand=None, batch=None, behind=None, by_layer=False, between_norm="norm", between_layers=False,
             stored=True, proof=False, layers=None, carry=None, observe=None, on_best=None):
@@ -203,7 +244,7 @@ def decoder(config, weight, h, positions, slots, allowed, keys, values, hidden=-
     slots         where in the cache the tokens go
     allowed       [tokens, cache], true where a slot may be read
     keys, values  keys(layer, q) and values(layer) give [key heads, cache, width], what the cache holds before. q [heads, tokens, width] is what the
-                  scores are made with
+                  scores are made with. Pass None for both when the input fills the entire cache in order.
     history       history(layer) gives the preceding rows of a * c, oldest first
     hidden        the score of a slot that may not be read
     outside       what is added to the score of a slot outside the window of a layer; None: such a slot is one that may not be read
@@ -242,7 +283,7 @@ def decoder(config, weight, h, positions, slots, allowed, keys, values, hidden=-
         h = h * c.embed_scale
     if batch is None:
         stand = np.arange(allowed.shape[1]) if stand is None else stand
-        near = stand > positions[:, None] - c.window
+        near = stand > positions[:, None] - c.window if c.window_layers or xp is not np else None
         if xp is not np:
             allowed, near = (xp.torch.as_tensor(a, device=h.device) for a in (allowed, near))
     for layer in range(c.layers) if layers is None else layers:
@@ -270,6 +311,8 @@ def decoder(config, weight, h, positions, slots, allowed, keys, values, hidden=-
             x = a = None
             if behind:
                 behind(layer, h)
+            if by_layer:
+                yield h
             continue
         if c.mamba_heads and layer in c.conv_layers:
             from .mamba_step import plain
@@ -302,7 +345,11 @@ def decoder(config, weight, h, positions, slots, allowed, keys, values, hidden=-
             a = weight(p + "o").times(gate * y)
         elif c.parallel_attention or layer not in c.conv_layers:
             x = changed(weight, x, c.basis)
-            row = lambda n: weight(p + n).times(x) + (weight(p + n + "_bias") if c.qkv_bias else 0.0)
+
+            def row(n):
+                projected = weight(p + n).times(x)
+                return projected + weight(p + n + "_bias") if c.qkv_bias else projected
+
             if c.latent or c.query_rank:
                 from .latent import plain
                 q, k, v = plain(c, weight, x, p, by_own)
@@ -331,6 +378,8 @@ def decoder(config, weight, h, positions, slots, allowed, keys, values, hidden=-
                     yield (*states, (k, v)) if c.parallel_attention else (k, v)
                 if keys is None:
                     all_k, all_v = k, v
+                    if xp is np and attention == np.float32:
+                        all_k, all_v = np.asarray(k, "f4"), np.asarray(v, "f4")
                 else:
                     all_k, all_v = keys(layer, q * scale), values(layer)
                     all_k[..., slots, :], all_v[..., slots, :] = k, v
@@ -353,7 +402,11 @@ def decoder(config, weight, h, positions, slots, allowed, keys, values, hidden=-
                     return shared_product(scores / scores.sum(-1, keepdims=True), values)
 
                 # Keep only one square array of scores at a time across readings.
-                if xp is np and q.ndim == 4:
+                if (xp is np and keys is None and attention == np.float32 and q.ndim == 3 and q.dtype == np.float32
+                        and q.shape[1:] == all_k.shape[1:] == all_v.shape[1:]
+                        and layer not in c.window_layers and not c.sinks and hidden == -np.inf and on_best is None):
+                    a = text_attention(q * scale, all_k, all_v, allowed)
+                elif xp is np and q.ndim == 4:
                     a = np.stack([attend(*reading) for reading in zip(q, all_k, all_v)])
                 else:
                     a = attend(q, all_k, all_v)
@@ -375,6 +428,8 @@ def decoder(config, weight, h, positions, slots, allowed, keys, values, hidden=-
             x = None
             if behind:
                 behind(layer, h)
+            if by_layer:
+                yield h
             continue
         if not c.side_by_side:
             x = h if c.norms_behind else stream(h, p + "post_norm")

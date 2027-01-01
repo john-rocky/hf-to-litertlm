@@ -93,6 +93,7 @@ class LastCheck(unittest.TestCase):
         expected = SimpleNamespace(
             graph=self.both.graph if graph is None else graph,
             matrices=self.both.matrices,
+            drafts=self.both.drafts,
         )
         lines = {}
         for name, line in check_drafts.lines(expected, str(path or self.path), self.args):

@@ -88,6 +88,14 @@ def add_in_place(parser):
     parser.add_argument("--in-place", action="store_true", help="apply supported edits to the existing graphs without rebuilding the decoder")
 
 
+class NamedOption(argparse.Action):
+    """Remember explicit choices even when they match the default."""
+
+    def __call__(self, parser, namespace, value, option=None):
+        setattr(namespace, self.dest, value)
+        setattr(namespace, self.dest + "_named", True)
+
+
 def add_threads(parser, used="the rounding and the test"):
     parser.add_argument("--threads", type=above_zero, default=min(8, os.cpu_count() or 1), metavar="N", help=f"CPU threads for {used} (default %(default)s)")
 
@@ -122,7 +130,7 @@ def add_model_options(p):
                    help="a folder with config.json and safetensors files, or a name on Hugging Face: owner/model for the newest revision, owner/model@REVISION for another")
     p.add_argument("new", type=Path, help="the file to write; its name ends with .litertlm")
     p.add_argument("--bits", type=int, choices=(4, 8), required=True, help="4: smaller and faster; 8: closer to the original")
-    p.add_argument("--rounding", choices=("plain", "text"), default="plain",
+    p.add_argument("--rounding", choices=("plain", "text"), default="plain", action=NamedOption,
                    help=f"plain rounds from weight values alone. Text works at 4 bits and also at 8 bits for LFM experts and Qwen3 Next. It uses {TEXT} (up to {MOST} with --text, {MANY:,} for a model with "
                         "experts except Flint and Bailing) to reduce error in projection "
                         "products. Text is on trial: it can lose right answers on tasks unlike its text, so compare both files on your own questions.")
@@ -161,7 +169,7 @@ def add_model_options(p):
                         "and less if the model was made for less)")
     p.add_argument("--template", type=Path, help="a chat template to use in place of the author's")
     add_past(p)
-    p.add_argument("--type", choices=metadata.TYPES, default=metadata.TYPES[0],
+    p.add_argument("--type", choices=metadata.TYPES, default=metadata.TYPES[0], action=NamedOption,
                    help="the model's type as the runtime calls it. With a name other than generic_model, the runtime may let a GPU round the inputs of the matrices with one "
                         "scale a row to 8 bits while it reads a prompt, to save time at the risk of worse answers: time both files on your GPU, and ask both the same "
                         "questions. It then also reads the calls of tools as it does for that family. For Qwen3, Qwen2.5 and MiniCPM5 and models made from them")
@@ -180,7 +188,7 @@ def add_choose_command(parsers):
 
     p = parsers.add_parser("choose", help="choose a checked 4-bit file", description=(
         "Write a careful 4-bit file, then take the first lighter form worth keeping that clears both comparisons. "
-        "Use a text-only checkpoint. Each build chooses its output matrix width as model does. "
+        "Of a checkpoint with an encoder for pictures, the files hold the text model alone. Each build chooses its output matrix width as model does. "
         "Where plain rounding loses answers, the careful file is rounded again by reading text, which takes longer. "
         "If none clears, deliver the careful file. Run the same command to continue after a stop. Allow space for the download and three files."))
     p.add_argument("model", metavar="MODEL", help="original checkpoint folder or owner/model[@REVISION]")
