@@ -1,9 +1,11 @@
 """Fixed detail grids and a bicubic overview of the same pixels."""
 import numpy as np
 
-from . import minicpm_graph as graph
+from . import contract, minicpm_graph as graph
 from .graph import INT32, OP
 from .picture_graph import integer
+
+LONGEST = contract.WIDEST // 2  # places side by side in one result: half of the limit, in case a GPU works in smaller groups
 
 
 def resample(g, pixels, source, target):
@@ -23,24 +25,28 @@ def source_pixels(g, extent, target, side, shape):
 
 
 def raster(g, c, images, axes, height, width):
-    """Gather the fixed raster. If the runtime sent a smaller grid, use the nearest pixel."""
+    """The fixed raster by the nearest pixel, whatever grid the runtime sent. One lookup of all pixels is more than WebGPU starts at once.
+    So the first takes whole lines of cells for every row of the raster, and the second a pixel of each row for every column."""
     side = 2*c.patch
     _, _, w, h = axes
+    # Room for a grid with four times the columns of the raster. Of a wider one, every second cell of a row is read, or every third.
+    columns = min(c.cells, max(1, min(4*width//side, LONGEST//height)))
+    step = g.op(OP.FLOOR_DIV, [g.add(w, integer(g, columns - 1)), integer(g, columns)], [1, 1], INT32)
 
-    def axis(extent, target, row):
-        shape = [target, 1] if row else [1, target]
+    def places(extent, target, shape):
         pos = source_pixels(g, extent, target, side, shape)
-        cell = g.op(OP.FLOOR_DIV, [pos, integer(g, side)], shape, INT32)
-        within = g.op(OP.FLOOR_MOD, [pos, integer(g, side)], shape, INT32)
-        if row:
-            cell = g.multiply(cell, w)
-            within = g.multiply(within, integer(g, side))
-        return g.add(g.multiply(cell, integer(g, side*side)), within)
+        return [g.op(kind, [pos, integer(g, side)], shape, INT32) for kind in (OP.FLOOR_DIV, OP.FLOOR_MOD)]
 
-    ids = g.op(OP.ADD, [axis(h, height, True), axis(w, width, False)], [height, width], INT32)
-    pixels = g.reshape(images, [c.cells*side*side, 3])
-    selected = g.gather(pixels, g.reshape(ids, [height*width]))
-    return g.reshape(selected, [1, height, width, 3])
+    row, line = places(h, height, [height, 1])
+    column, dot = places(w, width, [1, width])
+    across = g.multiply(g.constant(np.arange(columns), [1, columns], INT32), step)
+    cell = g.op(OP.ADD, [g.multiply(row, w), across], [height, columns], INT32)
+    cell = g.op(OP.FLOOR_MOD, [cell, integer(g, c.cells)], [height, columns], INT32)  # past the last column lies nothing that is read
+    lines = g.op(OP.ADD, [g.multiply(cell, integer(g, side)), line], [height, columns], INT32)
+    strips = g.gather(g.reshape(images, [c.cells*side, 3*side]), g.reshape(lines, [height*columns]))
+    place = g.op(OP.FLOOR_DIV, [column, step], [1, width], INT32)
+    place = g.add(g.multiply(place, integer(g, side)), dot)
+    return g.gather(g.reshape(strips, [1, height, columns*side, 3]), g.reshape(place, [width]), 2)
 
 
 def tiles(g, pixels, rows, cols, size):

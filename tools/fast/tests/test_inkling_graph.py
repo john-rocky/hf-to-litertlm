@@ -1,10 +1,11 @@
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 
-from fast import contract, decoder, graph, moe_layer, old_graph, pack, read_hf, simulate
+from fast import contract, decoder, graph, inkling_attention, moe_layer, old_graph, pack, read_hf, simulate
 from fast.check_conditions import _inkling
 from fast.condition import Row
 from fast.container import Source
@@ -90,6 +91,39 @@ class Proof(Folder):
                 router = made[f"{i}.expert_router"]
                 self.assertEqual(router.bits, 32)
                 self.assertEqual(router.codes(0, router.shape[0]), original[f"layers.{i}.mlp.gate.weight"].tobytes())
+
+    def test_no_axis_is_too_long_for_a_gpu(self):
+        """128 rows with 4,096 places each, in one line, were more than WebGPU starts in one direction: it left the operator out, and the replies were wrong."""
+        checkpoint(self.folder)
+        c = replace(read_hf.read_model(self.folder, 128).config, cache=4096)
+        model = old_graph.Model(Source(decoder.write_graph(c, lengths=[128, 1])))
+        for name in model.signature_names:
+            sub = model.signature(name).graph
+            for step in sub.operators:
+                for value in step.outputs:
+                    self.assertLessEqual(max(value.shape, default=1), inkling_attention.WIDEST, (name, step.kind, value.shape))
+        self.assertNotIn("too_wide", [found.check for found in contract.broken(model)])
+        with patch.object(inkling_attention, "WIDEST", 128 * 4096):
+            model = old_graph.Model(Source(decoder.write_graph(c, lengths=[128, 1])))
+        found = [b for b in contract.broken(model) if b.check == "too_wide"]
+        self.assertEqual({(b.effect, b.where.split(",")[0]) for b in found}, {(contract.WRONG, "prefill_128")})
+        self.assertIn("524,288 places", found[0].text)
+
+    def test_places_in_pieces(self):
+        checkpoint(self.folder)
+        original = read_hf.read_model(self.folder, 128)
+        shapes = {k: v.shape for k, v in (original.weights | original.vectors).items() if not isinstance(v, Bank)}
+        c = original.config
+        whole = None  # how often the places are looked up when they stay in one line
+        for widest, pieces in ((8 * 128, 1), (8 * 128 - 1, 2), (3 * 128, 4), (1, 8)):
+            with self.subTest(pieces=pieces), patch.object(inkling_attention, "WIDEST", widest):
+                graph = decoder.write_graph(c, lengths=[8, 1])
+                found = sum(step.kind == "GATHER" and step.outputs[0].shape == (1, c.heads, 8 // pieces * 128)
+                            for step in old_graph.Model(Source(graph)).signature("prefill_8").graph.operators)
+                whole = whole or found
+                self.assertGreater(whole, c.layers)
+                self.assertEqual(found, pieces * whole)
+                self.assertLess(prove_graph(graph, c, ExpertWeights(shapes)), 1e-5)
 
     def test_graph(self):
         data = checkpoint(self.folder)

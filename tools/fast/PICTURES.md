@@ -33,7 +33,7 @@ with litert_lm.Engine("reader.litertlm", backend=gpu, vision_backend=gpu, max_nu
 | [LightOnOCR-3-1B](https://huggingface.co/lightonai/LightOnOCR-3-1B) | 8 | 1.03 GB | 0 of 7,682 |
 | [LightOnOCR-3-4B](https://huggingface.co/lightonai/LightOnOCR-3-4B) | 4 | 3.03 GB | 0 of 7,682 |
 | [LightOnOCR-2-1B](https://huggingface.co/lightonai/LightOnOCR-2-1B) | 8 | 1.03 GB | 0 of 7,682 |
-| [MiniCPM-OCR-1.0](https://huggingface.co/openbmb/MiniCPM-OCR-1.0), `--picture-grid 3x2` | 4 | 1.01 GB | 29 of 7,682 (a CPU) |
+| [MiniCPM-OCR-1.0](https://huggingface.co/openbmb/MiniCPM-OCR-1.0), `--picture-grid 3x2` | 4 | 1.01 GB | 29 of 7,682 (a CPU, and the GPU of an Apple M5 Max) |
 | [DeepSeek-OCR](https://huggingface.co/deepseek-ai/DeepSeek-OCR), [pages laid out first](#deepseek-ocr-lay-out-the-page-first) | 8 | 3.38 GB | 628 of 7,682 (a CPU), all in the list of part numbers: the file writes its table as two, one below the other, as the original program does. 0 of 6,742 on the other seven pages |
 
 The pages were a letter, a receipt, two columns, small print, a form, a notice in Japanese, a table and a list of part numbers. A program drew them, so every letter is known. NVIDIA A100 where the table names no CPU, LiteRT-LM 0.21.0, December 31, 2026 to January 1, 2027.
@@ -81,7 +81,7 @@ If you named a smaller size with `--picture-default`, LiteRT-LM does not open th
 - **The encoder of Qwen 3.5:** models built like Qwen 3.5, such as Qwen3.5-4B, LightOnOCR-3-0.8B and LightOnOCR-3-4B. All three have run on a GPU.
 - **Qwen3-VL:** the 2B and 4B models. They read pictures; videos are refused. We have run these files on a CPU only.
 - **Pixtral:** Ministral 3 (3B and 8B), LightOnOCR-3-1B and LightOnOCR-2-1B. All four have run on a GPU.
-- **MiniCPM-OCR 1.0 and MiniCPM-V 4.7:** one view of the picture, or an overview and a fixed grid of 2 to 9 slices, such as `--picture-grid 3x2` for three rows of two. Pictures of another shape are stretched to fit. Ask MiniCPM-OCR `Text Recognition:`. We have run these files on a CPU only. MiniCPM-V 4.7 1B needs `--rounding text` in 4 bits: with plain rounding, `model` refused the file, because it lost 13 of 117 short calculations.
+- **MiniCPM-OCR 1.0 and MiniCPM-V 4.7:** one view of the picture, or an overview and a fixed grid of 2 to 9 slices, such as `--picture-grid 3x2` for three rows of two. Pictures of another shape are stretched to fit. Ask MiniCPM-OCR `Text Recognition:`. With `3x2`, it read our eight pages equally well on a CPU and on the GPU of an Apple M5 Max. We have run MiniCPM-V 4.7 on a CPU only. **If you wrote your file with a grid before January 2, 2027, or with a copy of this tool from before that day, update the tool and write the file again: with LiteRT-LM 0.21.0 on a computer's GPU, such a file can misread the picture.** On the same Mac, an earlier `3x2` file of MiniCPM-OCR read none of our eight pages right. The fault was the same as in [the files of Inkling 2 Mini](EXPERTS.md#which-models-it-takes). MiniCPM-V 4.7 1B needs `--rounding text` in 4 bits: with plain rounding, `model` refused the file, because it lost 13 of 117 short calculations.
 - **DeepSeek-OCR, Unlimited-OCR and Unlimited-SVG:** one size for each file, 256, 656, 856 or 1156 cells. We have run only DeepSeek-OCR, and only on a CPU: [how to use it](#deepseek-ocr-lay-out-the-page-first). A GPU can refuse its encoder.
 
 For any other encoder, `model` says so and writes nothing. If you have finished graphs for one, `--media PARTS` puts them into the file; `fast/media.py` describes the JSON file that names them.

@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 import numpy as np
 
-from fast import check_minicpm, minicpm_eye as eye, minicpm_graph as graph, minicpm_slices, picture_graph, pictures, read_hf
+from fast import check_minicpm, contract, minicpm_eye as eye, minicpm_graph as graph, minicpm_slices, picture_graph, pictures, read_hf
 from fast.errors import Refused, Unusable
 from fast.graph import OP
 from tests.picture_model import save
@@ -156,10 +156,40 @@ class Graphs(Folder):
         from fast.container import Source
         from fast.old_graph import Model
         ops = Model(Source(self.folder/"eye")).signature("serving_default").graph.operators
-        lookup, = [op for op in ops if op.kind == "GATHER" and op.inputs[0].shape[-1] == 3]
-        self.assertEqual(len(lookup.inputs[1].shape), 1)
+        lookups = [op for op in ops if op.kind == "GATHER" and op.inputs[0].shape[-1] in (3, 3*2*c.patch)]
+        self.assertEqual([len(op.inputs[1].shape) for op in lookups], [1, 1])
         self.assertFalse(any(o.kind == "EMBEDDING_LOOKUP" for o in ops))
         self.assertTrue(all(o.outputs[0].shape[1] <= 5 for o in ops if o.kind == "SOFTMAX"))
+
+    def test_raster(self):
+        """Every grid that the runtime can send, wider and higher than the raster, against the nearest pixel."""
+        from ai_edge_litert.interpreter import Interpreter
+
+        from fast.graph import INT32, Model
+        checkpoint(self.folder, OCR)
+        c = settings(self.folder, (4,), grid=(3, 2))
+        side, (height, width) = 2*c.patch, (6, 4)
+        model = Model()
+        g = model.graph("serving_default")
+        x, size = g.tensor([1, c.cells, 3*side*side], name="images"), g.tensor([1, 2], INT32, "size")
+        axes = None, None, g.slice(size, [0, 1], [1, 1]), g.slice(size, [0, 0], [1, 1])
+        y = minicpm_slices.raster(g, c, x, axes, height*side, width*side)
+        picture_graph.signed(g, {"images": x, "size": size}, {"raster": y})
+        run = Interpreter(model_content=bytes(model.serialize()), num_threads=1).get_signature_runner("serving_default")
+        seen = 0
+        for h, w in ((h, w) for h in range(1, c.cells + 1) for w in range(1, c.cells // h + 1)):
+            image = np.random.default_rng([h, w]).random((h*side, w*side, 3), "f4")
+            cells = np.full((1, c.cells, 3*side*side), 7, "f4")
+            cells[0, :h*w] = image.reshape(h, side, w, 3*side).swapaxes(1, 2).reshape(h*w, -1)
+            got = run(images=cells, size=np.array([[h, w]], "i4"))["raster"]
+            rows = (2*np.arange(height*side) + 1)*h // (2*height)
+            columns = (2*np.arange(width*side) + 1)*w // (2*width)
+            if w <= 4*width:
+                np.testing.assert_array_equal(got[0], image[rows[:, None], columns], f"{h} by {w}")
+                seen += 1
+            else:
+                self.assertLess(got.max(), 1, f"{h} by {w}")  # nothing that the runtime left unused
+        self.assertGreater(seen, 60)
 
     def test_parts_and_sizes(self):
         weights, marks = checkpoint(self.folder)
@@ -237,6 +267,16 @@ class Graphs(Folder):
                 largest = graph.statistics(model.schema)[0]["largest_bytes"]
                 self.assertIs(type(largest), int)
                 self.assertLessEqual(largest, 256 << 20)
+            for grid in ((1, 2), (3, 2), (2, 4), (3, 3), (1, 9), (9, 1)):
+                # WebGPU leaves out an operator whose result is wider, and then every page is read wrong
+                c = settings(folder, (), grid=grid)
+                weights = {k: np.zeros(shape, "f4") for k, shape in c.shapes() if len(shape) == 1 or k == eye.TABLE}
+                model = Model()
+                graph.one_size(model.graph("serving_default"), c, weights, np.zeros((5, c.text), "f4"))
+                shapes = [tuple(s.tensors[i].shape) for s in model.schema.subgraphs for o in s.operators for i in o.outputs]
+                self.assertIn((1, *(448*n for n in grid), 3), shapes)
+                self.assertLessEqual(max(map(contract.batch_width, shapes)), contract.WIDEST // 2, grid)
+                self.assertLessEqual(graph.statistics(model.schema)[0]["largest_bytes"], 256 << 20)
 
 
 def plain(path, c, weights, marks, tokens, rgb):

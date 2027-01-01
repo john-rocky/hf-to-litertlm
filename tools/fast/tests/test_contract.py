@@ -177,6 +177,12 @@ def gathered(g, places, shape=(192,), type=TYPE.INT32):
     through(g, GATE, 0, OP.GATHER, g.tensor(shape, type, places), [1, 1, 192], TYPE.FLOAT32, tfl.BuiltinOptions.GatherOptions, options)
 
 
+def many(g, numbers, shape=None):
+    """The position, as often as the shape has places."""
+    shape = shape or [numbers]
+    g.add(g.graph.operators[-1], OP.BROADCAST_TO, [g.port("input_pos"), g.tensor([len(shape)], TYPE.INT32, shape)], shape, TYPE.INT32)
+
+
 def behind(g, which, make):
     """What `make` makes of the result of a product goes to the operator that reads it. 0: the product with k, 1: the one with v."""
     x = g.all(PRODUCT)[which].outputs[0]
@@ -544,6 +550,11 @@ case("a column behind the last", {"table_rows": WRONG}, lambda g: gathered(g, [*
 case("a column before the first", {"table_rows": WRONG}, lambda g: gathered(g, [*range(191), -1]))
 case("places in two axes", {"gather": REFUSED}, lambda g: gathered(g, np.arange(192), [1, 192]))
 case("places in 64 bits", {"gather": REFUSED}, lambda g: gathered(g, np.arange(192), type=TYPE.INT64))
+right("as many places as a GPU takes at once", lambda g: many(g, 8 * 65535))
+case("one group of places too many", {"too_wide": WRONG}, lambda g: many(g, 8 * 65535 + 1))
+right("as many numbers in a row of channels", lambda g: many(g, 8 * 65535 + 1, [1, 8 * 65535 + 1]))
+right("a list for a context whose length is not known yet", lambda g: many(g, 32 * 32771))
+case("rows of a list, too many with the batch", {"too_wide": WRONG}, lambda g: many(g, 128 * 4097, [128, 4097, 1]))
 case("a table for the usual length", {"table_rows": UNREAD}, lambda g: shorten_table(g, 4096), "published", cache=4099, **STRETCHED)
 
 

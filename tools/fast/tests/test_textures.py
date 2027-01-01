@@ -170,8 +170,8 @@ class Checks(Folder):
         gather = Graph.gather
 
         def previous(g, table, ids, axis=0):
-            if g.shapes[table][-1] == 3:
-                return g.op(OP.EMBEDDING_LOOKUP, [ids, table], [*g.shapes[ids], 3])
+            if axis == 0 and g.shapes[table][-1] == 3*8:  # lines of 8 pixels in three colours
+                return g.op(OP.EMBEDDING_LOOKUP, [ids, table], [*g.shapes[ids], 3*8])
             return gather(g, table, ids, axis)
 
         with patch.object(Graph, "gather", previous), patch.object(picture_graph.Bound, "graph", side_effect=AssertionError):

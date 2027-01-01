@@ -1,10 +1,13 @@
 """Attention and the four filters per visit. All visits share the position arithmetic."""
 import numpy as np
 
+from . import contract
 from . import operators as ops
 from .convolutions import last_rows, real_tokens
 from .graph import BOOL, INT32, OP, filled, single, tfl
 from .pass_graph import cache, shared
+
+WIDEST = contract.WIDEST // 2  # half of the limit, in case a GPU works in smaller groups
 
 
 def convolution(call, j, name, x, dynamic=None):
@@ -89,7 +92,7 @@ def positions(call):
         if t > 1:
             index = g.add(index, g.constant(np.arange(t) * extent, [t, 1], INT32))
         valid = g.op(OP.LESS, [dist, g.integers([extent])], [t, c.cache], BOOL)
-        call.distance[extent] = g.reshape(index, [t*c.cache]), g.reshape(valid, [1, 1, t, c.cache])
+        call.distance[extent] = pieces(g, index), g.reshape(valid, [1, 1, t, c.cache])
     call.local = g.op(OP.LOGICAL_AND, [call.mask, call.distance[c.window][1]], g.shapes[call.mask], BOOL)
     # Even the last slot of a short cache is below the onset of log scaling.
     call.tau = None
@@ -107,6 +110,16 @@ def positions(call):
     log = g.each(OP.LOG, g.op(OP.MAXIMUM, [ratio, g.number(1.)], [t, 1]))
     call.tau = g.reshape(g.add(g.multiply(log, g.number(c.alpha)), g.number(1.)), [1, t, 1, 1])
     call.scaled_tau = g.multiply(call.tau, g.number(c.q_scale))
+
+
+def pieces(g, index):
+    """The rows of a table of places, one behind the other, in lists that are not too long for a GPU."""
+    t, slots = g.shapes[index]
+    rows = t
+    while rows > 1 and rows * slots > WIDEST:
+        rows = (rows + 1) // 2
+    cut = [index] if rows == t else [g.slice(index, [at, 0], [min(rows, t - at), slots]) for at in range(0, t, rows)]
+    return [g.reshape(x, [g.shapes[x][0] * slots]) for x in cut]
 
 
 def project(call, x, local):
@@ -158,10 +171,11 @@ def attend(call, j, local, x, key, value):
     rel = g.op(OP.BATCH_MATMUL, [rel, profile], [1, t, h, extent], options=tfl.BatchMatMulOptionsT())
     if t > 1:
         rel = g.reshape(g.transpose(rel, [0, 2, 1, 3]), [1, h, t*extent])
-        rel = g.reshape(g.gather(rel, index, 2), [1, h, t, c.cache])
+        found = [g.reshape(g.gather(rel, at, 2), [1, h, g.shapes[at][0]//c.cache, c.cache]) for at in index]
+        rel = g.concat(found, 2) if len(found) > 1 else found[0]
         q = g.transpose(q, [0, 2, 1, 3])
     else:
-        rel = g.gather(rel, index, 3)
+        rel = g.gather(rel, index[0], 3)
     if not local:
         rel = g.select(valid, rel, g.number(0.))
     grouped = [1, k, h//k*t]

@@ -9,6 +9,7 @@ check_kernels compares the numbers of kernel and body. Here stand the conditions
 No graph shows whether a true score is so low that a GPU takes it for a hidden one: check_limits works that out from the weights.
 The conditions were read in LiteRT e12b78b3, the one of LiteRT-LM 0.21.0, and in ML Drift 22c0ba79. Files named below without a folder
 lie in ml_drift_delegate/delegate/composite of LiteRT."""
+import math
 from collections import defaultdict
 from dataclasses import dataclass
 
@@ -36,6 +37,7 @@ CONSTANTS_ALONE = {OPERATORS[code] for code in CONSTANT_INPUT_OPS}
 IN_PAIRS, LISTS = {OPERATORS[code] for code in SIDE_BY_SIDE}, {"INT64", "INT32", "INT16", "BOOL"}
 ONCE = {OPERATORS[code] for code in TWO_TENSORS} | {WRITE}
 WHOLE_ATTENTION = {ATTENTION, "odml.scaled_dot_product_attention"}  # as one operator, in the newer and the older spelling
+WIDEST = 8 * 65535  # batch times width of one result. A GPU works on 8 of them in a group, and WebGPU starts 65,535 groups in one direction
 LONG_STEP = "0.21.0"  # from this version on a GPU takes a short convolution over 7 tokens as one operator, before it over 2 to 4
 TWO_LIBRARIES = "0.21.0"  # from this version on LiteRT-LM chooses between two libraries of kernels on a CPU
 KINDS = {  # name: (numbers of inputs and outputs, types of the inputs, {attribute that is read: what a GPU does without it})
@@ -134,6 +136,23 @@ def gpu_inputs(models):
     return (Break(*finding) for finding in input_rules(models))
 
 
+def batch_width(shape):
+    """Batch times width as the GPU path lays a tensor out: [b], [b, c], [b, w, c], [b, h, w, c]. Seen with LiteRT-LM 0.21.0 on an Apple M5 Max:
+    a list of 524,288 places and 1,204,224 picked pixels were too much. Both files opened and gave wrong answers.
+    A large prime in a side only holds the place of the context (`opened`), which is 4,096 where nobody asks for more."""
+    def real(side):
+        rest, n = side, 2
+        while n * n <= rest:
+            if rest % n:
+                n += 1
+            else:
+                rest //= n
+        return side // rest * 4096 if rest > 4096 else side
+
+    sides = [shape[0], shape[-2]] if len(shape) > 2 else [*shape[:1]]
+    return math.prod(sides) if math.prod(sides) <= WIDEST else math.prod(map(real, sides))
+
+
 def input_rules(models):
     """Common to builders and readers. A refusal applies everywhere. Report
     the largest required texture just once across layers and signatures."""
@@ -147,6 +166,11 @@ def input_rules(models):
                 if o.added:
                     continue
                 where = f"{prefix}{name}, operator {o.at} ({o.kind})"
+                # A composite operator is a kernel of its own, which need not touch every place of its result: a cache gets one row.
+                if o.body is None and (side := max((batch_width(t.shape) for t in o.outputs if t is not None), default=1)) > WIDEST:
+                    text = (f"{side:,} places side by side are more than WebGPU starts at once. It leaves the operator out with no more than a line in the log, "
+                            "and the replies are wrong. Write the file again with this version, or cut the operator into pieces.")
+                    yield "too_wide", WRONG, text, where
                 if o.kind == "EMBEDDING_LOOKUP":
                     table = o.inputs[1]
                     if id(table) in graph.made and id(table) not in widened:

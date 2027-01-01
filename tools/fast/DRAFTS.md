@@ -107,10 +107,10 @@ A draft model works with one language model, or with close relatives of it.
 - **The look-ahead layer of Qwen 3.5.** Its makers trained it with the model and left it in the original weights. A model that somebody trained further from Qwen 3.5 can use the layer of its parent.
 - **DFlash, DFlash 2 and DSpark models** that name your language model.
 - **DSpark for Spark-X2.5 and Spark-X2.6:** give `draft` a finished `.litertlm` file of the language model and a folder with the makers' DSpark model, in its original BF16 weights.
-- **DFlash 2 for Inkling 2 Mini:** start from the text-only file that `model` writes. If few guesses are right, write the file again with `--inkling-embedding-norm`: the draft model may have been trained that way.
+- **DFlash 2 for Inkling 2 Mini:** start from the text-only file that `model` writes. One written before January 2, 2027, or with a copy of this tool from before that day, [gives wrong answers on a GPU](EXPERTS.md#which-models-it-takes). If few guesses are right, write the file again with `--inkling-embedding-norm`: the draft model may have been trained that way.
 - **A draft model that leaves out `mask_token_id`:** name it yourself, without `auto`, and add `--mask-token N` with the number from its maker's config or GGUF file. For Liquid AI's DFlash 2 model of LFM3-1.7B it is `--mask-token 124893`. With a wrong number, the replies can stay the same while almost every guess is rejected.
 
-The files for Inkling and Spark-X have not run on a GPU yet.
+A file with drafts for Inkling has not given right answers on a GPU yet: the one that we tried was made from a file with that fault.
 
 `--drafts N` sets how many tokens it guesses in a step, from 1 to 6 (to 7 for Inkling and Spark-X, to 8 for LFM2.5 with experts). A draft model can allow fewer. Without it, a look-ahead layer guesses 3, DFlash 2 guesses 5 (7 for Inkling), and the others 4. With Qwen3.5-4B, one step gave 2.7 tokens in the tasks and 1.8 in the short answers.
 
