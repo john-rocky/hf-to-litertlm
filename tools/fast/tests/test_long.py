@@ -368,7 +368,7 @@ class Run(unittest.TestCase):
         parser = ArgumentParser()
         asking.add_ask_command(parser.add_subparsers())
         asking.ask(self.file, self.out, ["long"], cpu=True)
-        args = parser.parse_args(["ask", str(self.file), "--against", str(self.out), "--cpu", "--sets", "long"])
+        args = parser.parse_args(["ask", str(self.file), "--against", str(self.out), "--cpu", "--threads", "8", "--sets", "long"])
         with redirect_stdout(StringIO()) as out:
             self.assertEqual(args.run(args), 0)
         self.assertIn("only reference 0, only new 0", out.getvalue())
@@ -426,7 +426,8 @@ class Run(unittest.TestCase):
         report, path = self.out.with_name("report"), self.out.with_name("answers")
         model = self.file.with_name("new.litertlm")
         model.write_bytes(b"second")
-        args = parser.parse_args(["ask", str(model), str(path), "--against", str(self.out), "--cpu", "--first", "5", "--json", str(report)])
+        args = parser.parse_args(["ask", str(model), str(path), "--against", str(self.out), "--cpu", "--threads", "8", "--first", "5",
+                                  "--json", str(report)])
         with redirect_stdout(StringIO()) as out:
             self.assertEqual(args.run(args), 0)
         result = right.verdict(right.load(self.out), right.load(path))
@@ -484,7 +485,7 @@ class Run(unittest.TestCase):
         self.part.write_text(json.dumps(header) + "\n" + first + "\n")
         parser = ArgumentParser()
         asking.add_ask_command(parser.add_subparsers())
-        args = parser.parse_args(["ask", str(self.file), str(self.out), "--first", "1", "--cpu"])
+        args = parser.parse_args(["ask", str(self.file), str(self.out), "--first", "1", "--cpu", "--threads", "8"])
         with redirect_stdout(StringIO()) as out:
             args.run(args)
         self.assertIn("long is pending", out.getvalue())

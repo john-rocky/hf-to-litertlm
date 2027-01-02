@@ -395,8 +395,11 @@ class PhoneTest(unittest.TestCase):
         return phone.Phone(a, work), self.home / Path(pending[0]).name, ".owner-" + pending[1]
 
     def sleeper(self, path):
-        shutil.copy("/bin/sleep", path)
-        process = subprocess.Popen([path, "3600"])
+        """A program that waits. Some systems have one program for sleep, ls and the rest, which goes by its name: a copy of dash runs under any."""
+        dash = Path("/bin/dash").exists()
+        shutil.copy("/bin/dash" if dash else "/bin/sleep", path)
+        process = subprocess.Popen([path, "-c", "read line"] if dash else [path, "3600"], stdin=subprocess.PIPE)
+        self.addCleanup(process.stdin.close)
         self.addCleanup(process.wait)
         self.addCleanup(process.kill)
         return process
@@ -429,6 +432,7 @@ class PhoneTest(unittest.TestCase):
                 self.assertIsNone(foreign.poll())
 
     def test_deleted_engine_and_empty_folder(self):
+        self.linux()
         (self.home / "case").write_text("")
         trial, folder, marker = self.cleanup_trial()
         folder.mkdir()

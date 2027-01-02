@@ -32,7 +32,7 @@ class Best(unittest.TestCase):
         self.enterContext(patch.object(best_form, "try_it", return_value=["talk to it"]))
 
     def start(self, case="first"):
-        self.folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.folder = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.enterContext(patch.dict(os.environ, CHOOSE_TEST=str(self.folder)))
         self.model = self.folder / "model"
         self.model.mkdir()
@@ -1217,7 +1217,7 @@ class Best(unittest.TestCase):
             self.assertEqual(self.run_model("--example", example, "--one-question"), 0)
         careful = self.a.selection.latest["careful"]
         self.assertIn(str(example), careful["inputs"])
-        command = next(line for line in self.said.getvalue().splitlines() if "fast.py model " in line)
+        command = next(line for line in self.said.getvalue().splitlines() if "fast.py model " in line and not line.endswith("model ..."))
         for words in (careful["words"], shlex.split(command)):
             self.assertIn("--one-question", words)
             self.assertEqual(words[words.index("--example") + 1], str(example))

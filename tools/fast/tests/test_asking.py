@@ -112,7 +112,7 @@ class Asking(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
-        self.file, self.out = (Path(folder.name, name) for name in ("model.litertlm", "replies"))
+        self.file, self.out = (Path(folder.name, name).resolve() for name in ("model.litertlm", "replies"))
         self.file.write_bytes(b"model")
         self.part = self.out.with_suffix(".part")
         self.rows = questions.questions(["sums"], 4)
