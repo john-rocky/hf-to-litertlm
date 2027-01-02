@@ -603,6 +603,30 @@ bash tools/externalize/externalize_repo.sh litert-community/WeVisOne-VL-4B <file
 As in the section above, compare a rebuilt file with the published one section by section (`python scripts/section_identity.py <published> <rebuilt>`), not by its sha256.
 
 
+## 2027-01-02 — metadata update: the end tokens last in the stop list (5 pages, 8 files, weights unchanged)
+
+With the previous files, LiteRT-LM 0.17.0 to 0.21.0 could drop the last punctuation mark of an answer (which marks are lost depends on the file, see the table): with one file on each of the two sarashina2.2 pages, `Look at this:` came back as `Look at this`. The stop list holds the end token alone (twice, as a number and as text) and, for each of 13 characters (a space and 12 punctuation marks), that character with the end token behind it. When both are complete at once, the runtime cuts the tokens of the entry that stands later in the list; of the two copies of the end token, only the first counts. In the new files the same entries stand in another order, with the end token alone last. Every other section keeps its bytes (tokenizer, graphs, weights), and the file sizes stay the same.
+
+`previous.litertlm` is each file at the previous commit in the table, saved in `tools/fast`. From the root of a copy of this repo, with [uv](https://docs.astral.sh/uv/):
+
+```
+cd tools/fast
+uv run fast.py file previous.litertlm new.litertlm --form metadata.stop_list
+```
+
+The metadata section that this command writes is byte for byte the one of the published file, for all 8 files. The whole file is not the same: the tool writes the header anew, with a new id, a SHA-256 for each section, notes on how it was made, and no creation time.
+
+| Page | File | Lost at the end of an answer | Previous commit | New commit | SHA-256 of the new file |
+|---|---|---|---|---|---|
+| [litert-community/sarashina2.2-0.5b-instruct-v0.1](https://huggingface.co/litert-community/sarashina2.2-0.5b-instruct-v0.1) | `sarashina2.2-0.5b-instruct-v0.1_int4.litertlm` | one of the 13, but not `;` | `0c0d1ad3f42d` | `31fce8a8c36a` | `16cbcc65cf1e0e831dcfc223e87ba5233c5e9ebb8fe8a0da56364f63f3da6704` |
+| [litert-community/sarashina2.2-0.5b-instruct-v0.1](https://huggingface.co/litert-community/sarashina2.2-0.5b-instruct-v0.1) | `sarashina2.2-0.5b-instruct-v0.1_int8.litertlm` | one of the 13 | `0c0d1ad3f42d` | `31fce8a8c36a` | `db55f31698250e5266dd28baf7fa8393089f709eaca9d1b556423b2d903189be` |
+| [litert-community/sarashina2.2-1b-instruct-v0.1](https://huggingface.co/litert-community/sarashina2.2-1b-instruct-v0.1) | `sarashina2.2-1b-instruct-v0.1_int4.litertlm` | one of the 13 | `e2594c0bfa73` | `b2402bce35b5` | `2825feff49a723139edb68180379c5a8bb281993a460e2af9928b19082e52c7b` |
+| [litert-community/sarashina2.2-1b-instruct-v0.1](https://huggingface.co/litert-community/sarashina2.2-1b-instruct-v0.1) | `sarashina2.2-1b-instruct-v0.1_int8.litertlm` | one of the 13, but not `:` or `]` | `e2594c0bfa73` | `b2402bce35b5` | `3be43d978ec982da763e24150e5396b5771b1f9534a0ba78d710c62a79d7a70e` |
+| [litert-community/DeepSeek-R1-Distill-Qwen-7B](https://huggingface.co/litert-community/DeepSeek-R1-Distill-Qwen-7B) | `DeepSeek-R1-Distill-Qwen-7B_q4_block32_ekv4096.litertlm` | `'` | `1f39aabb977c` | `fff43a7dd102` | `9af549241862a217e051656c5c1ff168a1b2ec027fdd6ec23810f61df543e061` |
+| [litert-community/DeepSeek-R1-Distill-Qwen-7B](https://huggingface.co/litert-community/DeepSeek-R1-Distill-Qwen-7B) | `DeepSeek-R1-Distill-Qwen-7B_q4_block32_ekv4096_long_prompt_fix.litertlm` | `'` | `1f39aabb977c` | `fff43a7dd102` | `e42215d87bcb34720d837c42a60df2bde0505a62ebf72065505920336c596059` |
+| [mlboydaisuke/DeepSeek-R1-Distill-Qwen-7B-LiteRT](https://huggingface.co/mlboydaisuke/DeepSeek-R1-Distill-Qwen-7B-LiteRT) | `model.litertlm` | `'` | `2b7f74a5bfc8` | `49ec7842f18d` | `2e6470c33f951ed765d12f7e223fcdaf239a7a1c74428cb79aab1f10ac5c41cb` |
+| [mlboydaisuke/DeepSeek-R1-Distill-Qwen-1.5B-LiteRT](https://huggingface.co/mlboydaisuke/DeepSeek-R1-Distill-Qwen-1.5B-LiteRT) | `model.litertlm` | a space or one of `. , : ; ' }` | `eeeaf92679ad` | `d1a2f253f29d` | `01e0a65cad9576bda9f9c840cb46448033bc654462f5a574ea225905a5e5d2cc` |
+
 ## 2026-11-16 — metadata update: a comment removed from the chat template, Spark-X2.6-1.7B (2 files, weights unchanged)
 
 The previous files (the ones at the Hub commit in the table) carried a Jinja comment at the top of the bundle's chat template. The update removes that comment and changes nothing else. A Jinja comment renders nothing, so the template builds the same prompts. Every section other than the metadata keeps its bytes (tokenizer, graphs, weights); in the metadata only the chat template differs, by the removed comment. The header's format version stays 1.9.0 and the file sizes stay the same.
