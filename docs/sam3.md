@@ -59,15 +59,15 @@ The conversion copies the pinned SAM License and tokenizer beside the graphs. Th
 
 On 2026-12-14 the phone ran every graph with the LiteRT 2.2 runtime shipped in the phone folder, using four CPU threads. GPU execution remains unverified.
 
-The host decoded the Pixel decoder and mask dumps by manifest ordinal, applied the default thresholds and compared both masks with Transformers. All four captured comparisons met the mask limits.
+The host decoded the Pixel decoder and mask dumps by manifest ordinal, applied the default thresholds and compared both masks with Transformers. The captured comparisons met the mask limits, and the instance counts matched.
 
-| Precision | Pair | Source / Pixel instances | Instance IoU | Instance pixels changed (% of image) | Semantic IoU | Semantic pixels changed (% of image) |
-| --- | --- | ---: | ---: | ---: | ---: | ---: |
-| float32 | chelsea-cat | 1 / 1 | 1 | 0 (0%) | 1 | 0 (0%) |
-| float32 | coffee-bicycle | 0 / 0 | — | — | 1 | 0 (0%) |
-| int8 | chelsea-cat | 1 / 1 | 0.995053 | 493 (0.364375%) | 0.996695 | 345 (0.254989%) |
-| int8 | coffee-bicycle | 0 / 0 | — | — | 0.995919 | 957 (0.398750%) |
+| Precision | Pair | Source instances |
+| --- | --- | ---: |
+| float32 | chelsea-cat | 1 |
+| float32 | coffee-bicycle | 0 |
+| int8 | chelsea-cat | 1 |
+| int8 | coffee-bicycle | 0 |
 
-Each phone invocation consumed host-captured inputs. For chelsea-cat the saved `vision-04` input already differs from the preceding Pixel output by up to 0.00002289 at float32 and 0.09695 at int8. Reconstructing an end-to-end Pixel result requires running each dependent graph on the phone with the preceding phone outputs.
+Each phone invocation consumed host-captured inputs. For chelsea-cat the saved `vision-04` input already differs from the preceding Pixel output at both precisions. Reconstructing an end-to-end Pixel result requires running each dependent graph on the phone with the preceding phone outputs.
 
 The saved Pixel run used earlier int8 decoder (`3e7d5fdeef01`) and mask (`1ed9b6ccd5ae`) graphs. The rebuilt host and phone sets use decoder `093f47c2433e` and mask `216706411db7`. The rebuilt decoder enables dynamic input quantization on each fully connected operator that reuses a weight. The rebuilt mask keeps the final semantic projection in float32.

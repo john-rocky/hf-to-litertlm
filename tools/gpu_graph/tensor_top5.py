@@ -4,7 +4,7 @@
 For every signature subgraph of the bundle's prefill_decode TFLite section, every tensor's shape x 4 B (= the float32 size a GPU
 delegate would allocate for it) is computed, and two top-5 lists are written per signature:
   - non-constant tensors (activations, inputs, outputs, state): the check. PASS = no non-constant tensor of any signature reaches
-    LIMIT_GIB (default 1 = the max single allocation the Pixel 11 Pro's PowerVR OpenCL reported: 1,073,741,824 B);
+    LIMIT_GIB (default 1);
   - constant tensors (weights): their shape x 4 B and their bytes as stored. Listed as a note, not judged: on the GPU a quantized
     weight is not necessarily held as float32, and the phone's failure was an activation (prefill_1024's attention score
     {1, 4, 4096, 1, 32768} float32 = 2 GiB, in Qwen3.5-4B-3D-Coder's 32,768-token file).

@@ -52,7 +52,9 @@ We compared the files with the source model in PyTorch (fp32, CPU, transformers 
 | Mac | int8, GPU / GPU | 12 | 1.000 / 0.986 | 12 |
 | Mac | mixed int4, GPU / GPU | 12 | 0.944 / 0.932 | not run |
 | Galaxy S26 | mixed int4, GPU / CPU | 12 | 0.944 / 0.970 | 12 |
-| Pixel 11 Pro | mixed int4, GPU / CPU | 12 | 0.944 / 0.971 | 12 |
+| Pixel 11 Pro | mixed int4, GPU / CPU | — | — | — |
+
+On the Pixel 11 Pro the mixed int4 file answered every question correctly in both sets and met the same-answer bar.
 
 ## The shipped files
 

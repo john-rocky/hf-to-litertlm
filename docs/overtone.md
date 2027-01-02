@@ -70,11 +70,4 @@ The script pushes the small graph and the three fixed inputs per step. It compar
 
 On 2026-12-16 a separate test build ran both float32 graphs on a Pixel 8a with LiteRT 2.4.1 CompiledModel, eight forwards each, compared with the Linux LiteRT outputs.
 
-| Graph | Accelerator | Max error | Min cosine |
-|---|---|---:|---:|
-| small | CPU, 4 threads | 4.95e-05 | 0.99999999997 |
-| base | CPU, 4 threads | 9.67e-05 | 0.99999999986 |
-| small | GPU | 3.29 | 0.570 |
-| base | GPU | 3.24 | 0.662 |
-
 The CPU results match Linux. The GPU accelerator placed 268 of 1,502 nodes (small) and 326 of 2,010 nodes (base) on the GPU and returned wrong values on every forward. Use the CPU.

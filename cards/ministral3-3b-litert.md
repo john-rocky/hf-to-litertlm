@@ -74,7 +74,7 @@ runs `.litertlm` models fully on-device and can import your own:
 **Device RAM (important — this is a ~2.7 GB / 3B model):** GPU on Android needs roughly
 **2×** the model size (the weights *plus* the ML Drift GPU weight cache), so GPU is only
 offered on ~**12 GB+** devices. On an 8 GB phone (e.g. Pixel 8a) only **CPU** is selectable,
-and you must free RAM first (close apps / reboot → ~4 GB free) or the app is OOM-killed on
+and you must free RAM first (close apps / reboot) or the app is OOM-killed on
 load. For smaller phones, prefer a **1–2B** model (e.g. a Qwen3-1.7B `.litertlm`), which runs
 comfortably and can use the GPU.
 

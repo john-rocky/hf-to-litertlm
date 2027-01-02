@@ -408,7 +408,7 @@ def test_documented_forecast_horizon_and_cpu_runtime():
 
 def test_documented_pixel_results():
     guide = (ROOT / "docs/chronos3.md").read_text()
-    for measurement in ("Pixel 11 Pro", "2.3.2", "+4.88924%", "+5.27107%", "status 3", "Run it on the CPU"):
+    for measurement in ("Pixel 11 Pro", "2.3.2", "status 3", "Run it on the CPU"):
         assert measurement in guide
 
 

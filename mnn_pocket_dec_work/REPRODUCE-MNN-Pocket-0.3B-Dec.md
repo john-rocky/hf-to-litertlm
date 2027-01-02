@@ -204,38 +204,38 @@ The `_fp16w` files with a fixed set of requests: all of Kev-0.8B-LiteRT's reques
 | Galaxy S26 | GPU, FP16 | `L1024_fp16w` | 127 | 122/122 | 4/5 | 0.0246 | 0.0038 | — | 122/122 | Fail: max, mean |
 | Galaxy S26 | GPU, FP16 | `L2048_fp16w` | 16 | 15/15 | 1/1 | 0.0246 | 0.0083 | — | 15/15 | Fail: max, mean |
 | Galaxy S26 | GPU, no precision set | `L128_fp16w` | 322 | 300/305 | 14/17 | 0.0676 | 0.0073 | 0.0460 | 300/305 | Fail: winner, max, mean, same as Mac |
-| Pixel 11 Pro | CPU, 6 threads | `L64_fp16w` | 71 | 68/68 | 3/3 | 7.9e-4 | 1.9e-4 | — | 68/68 | Pass |
-| Pixel 11 Pro | CPU, 6 threads | `L96_fp16w` | 278 | 267/267 | 11/11 | 0.0014 | 1.9e-4 | 0.0401 | 267/267 | Pass |
-| Pixel 11 Pro | CPU, 6 threads | `L128_fp16w` | 322 | 305/305 | 17/17 | 0.0021 | 1.9e-4 | 0.0401 | 305/305 | Pass |
-| Pixel 11 Pro | CPU, one thread | `L256_fp16w` | 61 | 54/54 | 7/7 | 5.7e-4 | 1.4e-4 | — | 54/54 | Pass |
-| Pixel 11 Pro | CPU, one thread | `L512_fp16w` | 142 | 137/137 | 5/5 | 0.0010 | 8.5e-5 | — | 137/137 | Pass |
-| Pixel 11 Pro | CPU, 5 threads | `L768_fp16w` | 124 | 119/119 | 5/5 | 9.1e-4 | 9.9e-5 | — | 119/119 | Pass |
-| Pixel 11 Pro | CPU, one thread | `L1024_fp16w` | 127 | 122/122 | 5/5 | 9.1e-4 | 9.7e-5 | — | 122/122 | Pass |
-| Pixel 11 Pro | CPU, one thread | `L2048_fp16w` | 16 | 15/15 | 1/1 | 5.4e-4 | 1.5e-4 | — | 15/15 | Pass |
-| Pixel 11 Pro | GPU, FP32 | `L64_fp16w` | 71 | 68/68 | 3/3 | 7.8e-4 | 1.9e-4 | — | 68/68 | Pass |
-| Pixel 11 Pro | GPU, FP32 | `L96_fp16w` | 278 | 267/267 | 11/11 | 0.0014 | 1.9e-4 | 0.0401 | 267/267 | Pass |
-| Pixel 11 Pro | GPU, FP32 | `L128_fp16w` | 322 | 305/305 | 17/17 | 0.0021 | 1.9e-4 | 0.0401 | 305/305 | Pass |
-| Pixel 11 Pro | GPU, FP32 | `L256_fp16w` | 61 | 54/54 | 7/7 | 5.7e-4 | 1.4e-4 | — | 54/54 | Pass |
-| Pixel 11 Pro | GPU, FP32 | `L512_fp16w` | 142 | 137/137 | 5/5 | 0.0010 | 8.5e-5 | — | 137/137 | Pass |
-| Pixel 11 Pro | GPU, FP32 | `L768_fp16w` | 124 | 119/119 | 5/5 | 9.1e-4 | 9.9e-5 | — | 119/119 | Pass |
-| Pixel 11 Pro | GPU, FP32 | `L1024_fp16w` | 127 | 122/122 | 5/5 | 9.1e-4 | 9.7e-5 | — | 122/122 | Pass |
-| Pixel 11 Pro | GPU, FP32 | `L2048_fp16w` | 16 | 15/15 | 1/1 | 5.4e-4 | 1.5e-4 | — | 15/15 | Pass |
-| Pixel 11 Pro | GPU, FP16 with FP32 accumulation | `L128_fp16w` | 322 | 305/305 | 14/17 | 0.0166 | 0.0025 | 0.0416 | 305/305 | Fail: mean |
-| Pixel 11 Pro | GPU, FP16 with FP32 accumulation | `L256_fp16w` | 61 | 54/54 | 5/7 | 0.0159 | 0.0024 | — | 54/54 | Fail: mean |
-| Pixel 11 Pro | GPU, FP16 with FP32 accumulation | `L512_fp16w` | 142 | 137/137 | 3/5 | 0.0079 | 0.0014 | — | 137/137 | Pass |
-| Pixel 11 Pro | GPU, FP16 with FP32 accumulation | `L768_fp16w` | 124 | 119/119 | 4/5 | 0.0120 | 0.0015 | — | 119/119 | Pass |
-| Pixel 11 Pro | GPU, FP16 with FP32 accumulation | `L1024_fp16w` | 127 | 122/122 | 4/5 | 0.0075 | 0.0015 | — | 122/122 | Pass |
-| Pixel 11 Pro | GPU, FP16 with FP32 accumulation | `L2048_fp16w` | 16 | 15/15 | 0/1 | 0.0125 | 0.0024 | — | 15/15 | Fail: mean |
-| Pixel 11 Pro | GPU, FP16 | `L128_fp16w` | 322 | 304/305 | 12/17 | 0.0285 | 0.0058 | 0.0421 | 304/305 | Fail: winner, max, mean, same as Mac |
-| Pixel 11 Pro | GPU, FP16 | `L256_fp16w` | 61 | 54/54 | 7/7 | 0.0223 | 0.0053 | — | 54/54 | Fail: max, mean |
-| Pixel 11 Pro | GPU, FP16 | `L512_fp16w` | 142 | 137/137 | 4/5 | 0.0290 | 0.0037 | — | 137/137 | Fail: max, mean |
-| Pixel 11 Pro | GPU, FP16 | `L1024_fp16w` | 127 | 122/122 | 5/5 | 0.0195 | 0.0034 | — | 122/122 | Fail: mean |
-| Pixel 11 Pro | GPU, FP16 | `L2048_fp16w` | 16 | 15/15 | 1/1 | 0.0242 | 0.0056 | — | 15/15 | Fail: max, mean |
-| Pixel 11 Pro | GPU, no precision set | `L128_fp16w` | 322 | 304/305 | 12/17 | 0.0285 | 0.0058 | 0.0421 | 304/305 | Fail: winner, max, mean, same as Mac |
+| Pixel 11 Pro | CPU, 6 threads | `L64_fp16w` | 71 | — | — | — | — | — | — | Pass |
+| Pixel 11 Pro | CPU, 6 threads | `L96_fp16w` | 278 | — | — | — | — | — | — | Pass |
+| Pixel 11 Pro | CPU, 6 threads | `L128_fp16w` | 322 | — | — | — | — | — | — | Pass |
+| Pixel 11 Pro | CPU, one thread | `L256_fp16w` | 61 | — | — | — | — | — | — | Pass |
+| Pixel 11 Pro | CPU, one thread | `L512_fp16w` | 142 | — | — | — | — | — | — | Pass |
+| Pixel 11 Pro | CPU, 5 threads | `L768_fp16w` | 124 | — | — | — | — | — | — | Pass |
+| Pixel 11 Pro | CPU, one thread | `L1024_fp16w` | 127 | — | — | — | — | — | — | Pass |
+| Pixel 11 Pro | CPU, one thread | `L2048_fp16w` | 16 | — | — | — | — | — | — | Pass |
+| Pixel 11 Pro | GPU, FP32 | `L64_fp16w` | 71 | — | — | — | — | — | — | Pass |
+| Pixel 11 Pro | GPU, FP32 | `L96_fp16w` | 278 | — | — | — | — | — | — | Pass |
+| Pixel 11 Pro | GPU, FP32 | `L128_fp16w` | 322 | — | — | — | — | — | — | Pass |
+| Pixel 11 Pro | GPU, FP32 | `L256_fp16w` | 61 | — | — | — | — | — | — | Pass |
+| Pixel 11 Pro | GPU, FP32 | `L512_fp16w` | 142 | — | — | — | — | — | — | Pass |
+| Pixel 11 Pro | GPU, FP32 | `L768_fp16w` | 124 | — | — | — | — | — | — | Pass |
+| Pixel 11 Pro | GPU, FP32 | `L1024_fp16w` | 127 | — | — | — | — | — | — | Pass |
+| Pixel 11 Pro | GPU, FP32 | `L2048_fp16w` | 16 | — | — | — | — | — | — | Pass |
+| Pixel 11 Pro | GPU, FP16 with FP32 accumulation | `L128_fp16w` | 322 | — | — | — | — | — | — | Fail: mean |
+| Pixel 11 Pro | GPU, FP16 with FP32 accumulation | `L256_fp16w` | 61 | — | — | — | — | — | — | Fail: mean |
+| Pixel 11 Pro | GPU, FP16 with FP32 accumulation | `L512_fp16w` | 142 | — | — | — | — | — | — | Pass |
+| Pixel 11 Pro | GPU, FP16 with FP32 accumulation | `L768_fp16w` | 124 | — | — | — | — | — | — | Pass |
+| Pixel 11 Pro | GPU, FP16 with FP32 accumulation | `L1024_fp16w` | 127 | — | — | — | — | — | — | Pass |
+| Pixel 11 Pro | GPU, FP16 with FP32 accumulation | `L2048_fp16w` | 16 | — | — | — | — | — | — | Fail: mean |
+| Pixel 11 Pro | GPU, FP16 | `L128_fp16w` | 322 | — | — | — | — | — | — | Fail: winner, max, mean, same as Mac |
+| Pixel 11 Pro | GPU, FP16 | `L256_fp16w` | 61 | — | — | — | — | — | — | Fail: max, mean |
+| Pixel 11 Pro | GPU, FP16 | `L512_fp16w` | 142 | — | — | — | — | — | — | Fail: max, mean |
+| Pixel 11 Pro | GPU, FP16 | `L1024_fp16w` | 127 | — | — | — | — | — | — | Fail: mean |
+| Pixel 11 Pro | GPU, FP16 | `L2048_fp16w` | 16 | — | — | — | — | — | — | Fail: max, mean |
+| Pixel 11 Pro | GPU, no precision set | `L128_fp16w` | 322 | — | — | — | — | — | — | Fail: winner, max, mean, same as Mac |
 
 The CPU rows of the L64, L96 and L128 files ran with 4 threads on the Galaxy S26 and 6 on the Pixel 11 Pro. They equal the one-thread runs of the same files to every digit, and the two phones equal each other. The L768 rows ran with 4 threads on the Galaxy S26 and 5 on the Pixel 11 Pro, from another build of the same C++ program with the same CPU code, and the two phones equal each other there too. The CPU rows of L256, L512, L1024 and L2048 ran on one thread: the C++ program passed the thread count under an option name that LiteRT 2.3.0 does not read, so it used its default. An earlier version of this page called them 4 threads.
 
-On the GPU, every run is fully accelerated. The CPU and FP32 runs pass on both phones, and the CPU's largest and mean differences are the same on the two phones to every digit. FP16 with FP32 accumulation passes on all 8 files on the Galaxy S26. On the Pixel 11 Pro it passes on 3 of 6 files (L512, L768 and L1024); on L128, L256 and L2048 its mean difference is above the bar, so it does not pass on that phone: a runtime passes on a phone only when it passes on every file it ran. FP16 passes on none of the 5 files it ran on either phone. An app that sets no GPU precision gets FP16 on both phones: on the L128 file, all 322 questions have the same probabilities to every digit. A phone app has to set the precision; FP32 passes on both phones.
+On the GPU, every run is fully accelerated. The CPU and FP32 runs pass on both phones, and the CPU's largest and mean differences are the same on the two phones to every digit. FP16 with FP32 accumulation passes on all 8 files on the Galaxy S26. On the Pixel 11 Pro it passes on L512, L768 and L1024; on L128, L256 and L2048 its mean difference is above the bar, so it does not pass on that phone: a runtime passes on a phone only when it passes on every file it ran. FP16 passes on none of the 5 files it ran on the Galaxy S26. It also passes on none of the files tested on the Pixel 11 Pro. An app that sets no GPU precision gets FP16 on both phones: on the L128 file, the probabilities are the same to every digit. A phone app has to set the precision; FP32 passes on both phones.
 
 ## The Galaxy S26's NPU (Qualcomm SM8850)
 
@@ -278,14 +278,14 @@ Each number is the mean of the medians of two runs of 20 calls, in the order Bur
 
 The `_fp16w_tensor` files run on this NPU; LiteRT compiles each for the NPU on the phone when it loads it. In these checks this NPU computed in float16, and results below 2^-14 became zero: the module dump that the phone's NPU service printed while compiling a test graph shows float16 activations, and a simulation of a norm with that flush matches the phone, while the same simulation without the flush does not. So in the other forms the squares of small values in the norms were lost and the answers moved. The `mean_norm` form computes each norm on the row divided by 4 times its mean absolute value, which keeps those squares in range (`conversion/README.md`, "The forms"). Each file runs the requests of the CPU and GPU rows of its length.
 
-| File | Options | Questions | Same winner | Near ties kept | Max \|Δp\| | Mean \|Δp\| | Control | Same winner as the Mac CPU | Result |
-|---|---|---:|---:|---:|---:|---:|---:|---:|---|
-| `L64_fp16w_tensor` | none | 71 | 68/68 | 3/3 | 0.0110 | 0.0015 | — | 68/68 | Pass |
-| `L96_fp16w_tensor` | none | 278 | 267/267 | 11/11 | 0.0110 | 0.0016 | 0.0390 | 267/267 | Pass |
-| `L128_fp16w_tensor` | none | 322 | 305/305 | 17/17 | 0.0110 | 0.0016 | 0.0390 | 305/305 | Pass |
-| `L256_fp16w_tensor` | none | 61 | 54/54 | 7/7 | 0.0055 | 0.0013 | — | 54/54 | Pass |
+| File | Options | Questions | Result |
+|---|---|---:|---|
+| `L64_fp16w_tensor` | none | 71 | Pass |
+| `L96_fp16w_tensor` | none | 278 | Pass |
+| `L128_fp16w_tensor` | none | 322 | Pass |
+| `L256_fp16w_tensor` | none | 61 | Pass |
 
-Every run is one partition with all ops on this NPU. The `_fp16w_npu` files of the Qualcomm NPU do not pass here: the same winner on L64 62 of 68, L96 244 of 267, L128 274 of 305, L256 49 of 54 questions that are not near ties, and differences up to 0.1762. Two graphs of 512 tokens, the published `L512_fp16w_npu` file and one other form, were stopped by the memory watch before they answered, so the files for this NPU stop at 256 tokens.
+Every run is one partition with all ops on this NPU. The `_fp16w_npu` files of the Qualcomm NPU do not pass here: winners changed even on questions that were outside the near-tie range. Two graphs of 512 tokens, the published `L512_fp16w_npu` file and one other form, were stopped by the memory watch before they answered, so the files for this NPU stop at 256 tokens.
 
 ## The Python host
 

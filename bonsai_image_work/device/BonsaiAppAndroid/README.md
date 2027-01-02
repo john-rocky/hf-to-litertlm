@@ -6,7 +6,7 @@ An Android application demonstrating fully on-device text-to-image generation wi
 
 - **Fully on-device**: prompt in, 512×512 PNG out; airplane mode works.
 - **Arbitrary prompts**: byte-level BPE Qwen3 tokenizer in Kotlin, verified token-exact against the Python `transformers` tokenizer on a 26-case golden set (CJK, emoji, NFD, whitespace edges).
-- **Cross-platform reproducibility**: the seeded noise generator (SplitMix64 + Box-Muller) is bit-compatible with the iOS app — verified against Swift-generated golden values in the JVM test suite. Measured end-to-end: the same (prompt, seed, steps) produced the same image on Pixel 8a and iPhone 17 Pro (34 dB pixel agreement; the residual is XNNPACK per-CPU kernel accumulation differences amplified through the sampling steps).
+- **Cross-platform reproducibility**: the seeded noise generator (SplitMix64 + Box-Muller) is bit-compatible with the iOS app — verified against Swift-generated golden values in the JVM test suite. Measured end-to-end: the same (prompt, seed, steps) produced similar images on Pixel 8a and iPhone 17 Pro. The remaining difference comes from XNNPACK per-CPU kernel accumulation differences amplified through the sampling steps.
 - **Memory-safe sequencing**: graphs load and close one at a time, so peak footprint stays near the DiT size instead of the ~4 GiB sum — the difference between running and an LMK kill on 8 GB devices.
 - **Progress + cancel**, share via the system sheet, PNGs also land in `Android/data/com.bonsai.imagegen/files/outputs/` (adb-pullable).
 - **CLI-drivable**: `adb shell am start` intent extras trigger a headless generation (see below).

@@ -63,7 +63,9 @@ LD_LIBRARY_PATH=. ./omni_runner --backend=cpu --model_name=whisper --model_path=
 |---|---|---|
 | Ubuntu server CPU (Intel Xeon Platinum 8488C, 16 vCPUs), MediaPipe 1.2.0 | 73 LibriSpeech dev-clean clips ([hf-internal-testing/librispeech_asr_dummy](https://huggingface.co/datasets/hf-internal-testing/librispeech_asr_dummy)), 1.6–29.4 s each, 481.0 s in all | 2.78% (32 errors in 1,150 words) |
 | same | 3 files of 59.6–70.1 s, each made of consecutive clips of that set with 0.3 s gaps, one transcribe call per file | 2.01% (9 errors in 448 words) |
-| Pixel 11 Pro CPU (Android 17), LiteRT-LM v0.19.0 | the first 3 of the 73 clips | 0% (all 3 transcripts match the reference words) |
+| Pixel 11 Pro CPU (Android 17), LiteRT-LM v0.19.0 | the first 3 of the 73 clips | — |
+
+On the Pixel 11 Pro the transcripts matched the reference words.
 
 On the Ubuntu server, the 73 transcribe calls took 93.8 s. Speed is still being tuned (updates follow).
 

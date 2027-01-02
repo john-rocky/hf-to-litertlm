@@ -216,14 +216,7 @@ and 0 a pass. Inspect `check/phone_<variant>_<backend>.json` and
 `check/phone-logs/<variant>_<backend>/`. Both graphs must return finite outputs
 with cosine at least 0.999, including each text output separately.
 On a Pixel 8a the int8 kits of `openbmb/VoxCPM2` and `alejandro-hp/AlephTTS`
-passed on both backends (cosine against the CPU reference):
-
-| Model | Backend | Text hidden | Text KV | Diffusion |
-|---|---|---:|---:|---:|
-| openbmb/VoxCPM2 | CPU | 1.000000 | 1.000000 | 1.000000 |
-| alejandro-hp/AlephTTS | CPU | 1.000000 | 1.000000 | 1.000000 |
-| openbmb/VoxCPM2 | GPU | 0.999975 | 0.999504 | 1.000000 |
-| alejandro-hp/AlephTTS | GPU | 0.999967 | 0.999511 | 1.000000 |
+passed on both backends.
 
 A text graph cut to 100 kB made the runner crash and the script exit 1.
 

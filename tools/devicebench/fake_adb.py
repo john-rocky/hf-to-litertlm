@@ -284,7 +284,7 @@ def dumpsys(args) -> int:
         t = (ROOT / "_fault/thermal").read_text().strip() if (ROOT / "_fault/thermal").exists() else "0"
         if GPU == "mali":
             gc = (ROOT / "_fault/gpu_cooling").read_text().strip() if (ROOT / "_fault/gpu_cooling").exists() else "0"
-            # the cached section holds old values (a recorded Pixel 8a dump: G3D 58.0 there, 31.0 current): every
+            # the cached section holds old values: every
             # temperature must come from the HAL's current temperatures
             print(f"IsStatusOverride: false\nThermal Status: {t}\nCached temperatures:\n"
                   "\tTemperature{mValue=74.0, mType=0, mName=BIG, mStatus=0}\n\tTemperature{mValue=53.0, mType=1, mName=G3D, mStatus=0}\n"

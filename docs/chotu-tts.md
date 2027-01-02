@@ -69,10 +69,4 @@ chotu_tts_work/phone_check.sh "$SERIAL" out/chotu cpu float32
 
 The builder also accepts `linux` with the Linux library. The phone script accepts `float32` (alias `f32`) and `int8`. Only CPU is supported. `CHOTU_REMOTE_DIR` can name a fresh scratch directory directly under `/data/local/tmp`. It replays the shortest and longest gate sentences from `check/`, checking every chunk length, finite outputs and the same pooled SNR floors. The result is `check/phone_<variant>_<backend>.json`. Exit codes are 0 for pass, 1 for execution or comparison failure and 2 for usage or missing prerequisites.
 
-On 2026-12-19 the script passed on a Pixel 8a CPU with one thread, using the folders from the table above.
-
-| Release | Recipe | Phone chunks | Phone dB |
-|---|---|---:|---:|
-| v0.3 | float32 | 33/33 | 48.80 |
-| v0.3 | int8 | 33/33 | 37.55 |
-| v0.2 | float32 | 6/6 | 53.61 |
+On 2026-12-19 the script passed on a Pixel 8a CPU with one thread, using the folders from the table above: v0.3 in float32 and int8, and v0.2 in float32.

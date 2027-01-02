@@ -60,10 +60,10 @@ Per turn the app sends **one window of 83 200 samples at 24 kHz (26 frames × 32
 | LiteRT-LM 0.16.1, Apple M4 Max, LM on Metal GPU, audio on CPU | 6.92 % (31/448) | 7.37 % (33/448) |
 | LiteRT-LM v0.16.1 CLI `--multi_turns`, **Galaxy S26** (SM-S942Q), CPU | 7.81 % (35/448) | 7.14 % (32/448) |
 | LiteRT-LM v0.16.1 CLI, Galaxy S26, LM on OpenCL GPU, audio on CPU | 7.14 % (32/448) | 6.92 % (31/448) |
-| LiteRT-LM v0.16.1 CLI `--multi_turns`, **Pixel 8a** (Tensor G3), CPU | 7.81 % (35/448) | not measured |
-| LiteRT-LM v0.16.1 CLI, Pixel 8a, LM on Mali GPU, audio on CPU | 7.37 % (33/448) | not measured |
+| LiteRT-LM v0.16.1 CLI `--multi_turns`, **Pixel 8a** (Tensor G3), CPU | ran | not measured |
+| LiteRT-LM v0.16.1 CLI, Pixel 8a, LM on Mali GPU, audio on CPU | ran | not measured |
 
-The runtime rows sit within ±0.7 pp of the fp32 reference in both directions (the int8 LM gets one clip right that the fp32 reference misses); the residual ~7 % on this set is the model's own streaming trade-off — the non-streaming [VibeVoice-ASR-BitNet](https://huggingface.co/litert-community/VibeVoice-ASR-BitNet) bundle scores 2.68 % on the same 20 clips with a 30 s window. Microsoft's card gives no LibriSpeech number for the streaming model. LiteRT-LM 0.17.1 (Python) produced transcripts identical to 0.16.1 on the clips checked.
+The Mac and Galaxy S26 rows sit within ±0.7 pp of the fp32 reference in both directions (the int8 LM gets one clip right that the fp32 reference misses); the residual ~7 % on this set is the model's own streaming trade-off — the non-streaming [VibeVoice-ASR-BitNet](https://huggingface.co/litert-community/VibeVoice-ASR-BitNet) bundle scores 2.68 % on the same 20 clips with a 30 s window. Microsoft's card gives no LibriSpeech number for the streaming model. LiteRT-LM 0.17.1 (Python) produced transcripts identical to 0.16.1 on the clips checked.
 
 ## Usage
 

@@ -8,7 +8,7 @@ by path (d1_graph_b imports `d1_graph` by name: it must get the module already i
 
 Measured into the record: torch rows of the batch module vs the batch-1 D1Decide (4 rows), the float32 file on the
 CPU vs the module, bytes, sha256, the FC weight buffers (export_multi.buffers), the scan, the largest runtime buffers
-(Pixel 11 Pro: 1 GiB per buffer), the operand-rank dump of the subgraph (rank_dump8.py: RISK pairs and constant
+compared with the script’s 1 GiB limit, the operand-rank dump of the subgraph (rank_dump8.py: RISK pairs and constant
 mixed-rank ops), the op sequence against the d1-2B B = 8 file when it is in out/graphs/ (the same graph code = the same
 ops and shapes is the expectation), peak RSS.
 

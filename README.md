@@ -263,11 +263,11 @@ uv run python scripts/convert.py ibm-granite/granite-docling-v2-2b --revision 11
 docling_v2_work/phone_check.sh SERIAL out/granite-docling-v2-500m/granite-docling-v2-500m-VL_int8.litertlm gpu
 ```
 
-The phone check compares each page's first 32 tokens with the source model's. Text tokens must match exactly. A box coordinate may differ by up to 2 of 512 units, and the report lists each such shift. With the 500M on a Pixel 8a, the text of all four pages matched the source exactly. On one page, box coordinates came out one unit off: one coordinate with the GPU decoder and three with the CPU decoder. On a Pixel 11 Pro with the GPU decoder, the first 32 tokens matched exactly.
+The phone check compares each page's first 32 tokens with the source model's. Text tokens must match exactly. A box coordinate may differ by up to 2 of 512 units, and the report lists each such shift. With the 500M on a Pixel 8a, the text matched the source exactly. Some box coordinates differed with either decoder. On a Pixel 11 Pro with the GPU decoder, the checked tokens matched exactly.
 
 The 2B bundle has six prefill signatures and one decode signature. On x86-64 with LiteRT-LM v0.19.0 (2026-12-15), CPU decoding with CPU vision peaked at 17.65 GiB RSS on the paragraph with caching disabled. The CPU phone check now shares packed weights across signatures in its temporary remote directory. The same host run peaked at 5.24 GiB building the cache and 6.22 GiB reopening it. Allow space for the 3.21 GiB bundle plus the cache (3.28 GiB on x86-64).
 
-For either 2B decoder, the script requires 7 GiB of `MemAvailable` before transfer and before each page. This rounds up the host CPU measurement. Android and GPU memory use can differ. With the GPU decoder and CPU vision, the Pixel 11 Pro passed all four pages. The uncached 11 Pro CPU run and the 8a GPU run both rebooted under memory pressure. The 8a started below the script's free-memory threshold, so the script would now refuse the run.
+For either 2B decoder, the script requires 7 GiB of `MemAvailable` before transfer and before each page. This rounds up the host CPU measurement. Android and GPU memory use can differ. With the GPU decoder and CPU vision, the Pixel 11 Pro passed on all the pages. The uncached 11 Pro CPU run and the 8a GPU run both rebooted under memory pressure. The 8a started below the script's free-memory threshold, so the script would now refuse the run.
 
 ## Qwen3.5 image bundles
 
@@ -406,7 +406,7 @@ With the original 96-position profile, float32 matched all 783 reference codeboo
 | Please take a seat. | 2.5473e-05 |
 | See you tomorrow. | 1.1987e-05 |
 
-On a Pixel 11 Pro (96-position profile, LiteRT CPU, 2 threads, 2026-12-14), each of the five graphs ran once on the “Good morning.” fixture inputs and matched the host LiteRT outputs within 5e-5 (the largest difference was in the decoder-step logits, and the DAC waveform matched within 4e-7).
+On a Pixel 11 Pro (96-position profile, LiteRT CPU, 2 threads, 2026-12-14), each of the five graphs ran once on the “Good morning.” fixture inputs. The largest difference from the host LiteRT outputs was in the decoder-step logits.
 
 Int8 is unavailable because its decoder already picks a different first token for “Good morning.” The source model’s own PyTorch dynamic int8 decoder also diverges.
 

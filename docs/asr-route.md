@@ -693,10 +693,10 @@ gated):
 - Phones: MediaPipe on Android and iOS is not run here. `omni_runner` on Android (2026-12-08, CPU, one process
   per clip): the CohereLabs/cohere-transcribe-2.0-nano file (sha256 `728798b8…`) on a Pixel 11 Pro (Android 17)
   through LiteRT-LM v0.19.0's `omni_runner` (arm64, built from the v0.19.0 tag with the Linux NDK),
-  `--model_name=whisper`: the first three gate clips came out with the reference words. The
+  `--model_name=whisper`: the tested gate clips came out with the reference words. The
   nvidia/parakeet-tdt-0.6b-v2 file (`--model_name=parakeet-tdt`) on all 73 gate clips: the same text on a Galaxy S26
   (Android 16) and a Pixel 11 Pro through `omni_runner` built from LiteRT-LM main at 583d8bae, and on the Galaxy S26
-  through the v0.19.0 build too, WER 0.0304; the nvidia/parakeet-tdt-1.1b file on the Pixel 11 Pro, WER 0.0357
+  through the v0.19.0 build too, WER 0.0304 on the Galaxy S26; the nvidia/parakeet-tdt-1.1b file also transcribed the gate clips on the Pixel 11 Pro
   (REPRODUCE.md, both entries). On the GPU (`--backend=gpu`, OpenCL) the 0.6b-v2 file exited 0 with an empty
-  transcript (Galaxy S26, one clip) and with 2 of 3 transcripts differing from the CPU's (Pixel 11 Pro): the route's
+  transcript (Galaxy S26, one clip) and with some transcripts differing from the CPU's (Pixel 11 Pro): the route's
   Parakeet files run on the CPU.

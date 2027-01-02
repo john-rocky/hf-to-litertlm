@@ -2,8 +2,7 @@
 litert-torch, cast its FULLY_CONNECTED weights to float16 (export_decide.fp16fc), check the float32 file on the CPU
 against the module and four of its rows against the batch-1 D1Decide (the module form's own identity), scan both
 files, dump the operand ranks (rank_dump: runtime rank 3 + constant rank 4 pairs = 0 wanted), list the largest runtime
-buffers (DEQUANTIZE outputs excluded: the GPU takes the float16 constants as weights; Pixel 11 Pro caps one buffer at
-1 GiB).
+buffers (DEQUANTIZE outputs excluded: the GPU takes the float16 constants as weights).
 
   PYTHONHASHSEED=0 $EXPORT conversion/export_batch.py --B 8 --causal-runtime [--L 128] [--keep-fp32]
 

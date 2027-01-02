@@ -72,11 +72,11 @@ After a checked conversion, run `chronos3_work/phone_check.sh SERIAL out/chronos
 
 ## Pixel 11 Pro
 
-**Run it on the CPU.** On 2026-12-14 the route’s phone check replayed the signed fixture inputs with LiteRT 2.3.2 CompiledModel. The GPU used OpenCL at default precision. Percentages below compare mean held-out WQL with the eight-thread PyTorch reference.
+**Run it on the CPU.** On 2026-12-14 the route’s phone check replayed the signed fixture inputs with LiteRT 2.3.2 CompiledModel. The GPU used OpenCL at default precision.
 
 | Checkpoint | Precision | CPU | GPU |
 |---|---|---|---|
-| Base | Float32 | Passed (+0.00007%) | Failed the raw-head and mean WQL limits (+4.88924%). UKgas rose 8.01249% and JohnsonJohnson rose 6.01410%. |
-| Base | Int8 | Passed (+1.70846%) | Failed (+5.27107% mean WQL, +26.17048% on austres). |
+| Base | Float32 | Passed | Failed the raw-head and mean WQL limits. WQL rose on UKgas and JohnsonJohnson. |
+| Base | Int8 | Passed | Failed. WQL rose on austres. |
 | Large | Float32 | Not run | Failed to load. `LiteRtCreateCompiledModel` returned status 3 after the delegate failed to apply. |
-| Large | Block-only int8 | Passed (+0.00272%) | Not run |
+| Large | Block-only int8 | Passed | Not run |
